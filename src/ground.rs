@@ -22,6 +22,25 @@ const LIFT_MAX: f32 = 96.0;
 const FOOT_SHARE: f32 = 0.6;
 const FOOT_MAX: f32 = 48.0;
 
+/// A model with a face looking up within this of its bottom (a floor ornament, a rug, a paper) would lie in the
+/// plane of the floor it is set on, units.
+const FLAT_FACE: f32 = 1.0;
+/// Such a model is set this far above the surface. Coplanar with the floor it flickers or vanishes under it, here
+/// and in the game alike: Source's 24-bit depth with its near plane at 7 units tells surfaces 0.5 apart out to
+/// about 7000 units, the editor's far finer. Half a unit is a centimetre, not seen as a gap.
+pub const FLAT_LIFT: f32 = 0.5;
+
+/// Lift for a model whose lowest face looking up is `up_face` above its bottom.
+pub fn rest_lift(up_face: f32) -> f32 {
+    if up_face <= FLAT_FACE { FLAT_LIFT } else { 0.0 }
+}
+
+/// Lift of a placed thing's model (0 for markers and models not loaded).
+pub fn lift_of(world: &World, id: u64) -> f32 {
+    let Some(m) = world.resource::<Ents>().pick.get(&id).and_then(|p| p.model.clone()) else { return 0.0 };
+    world.resource::<Lib>().models.get(&m).map_or(0.0, |r| r.info.rest_lift)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Spot {
     /// Height of the surface (Bevy y).
@@ -71,7 +90,7 @@ fn down(world: &World, o: Vec3, skip: &HashSet<u64>) -> Option<pick::Hit> {
 /// `o` is inside a hill: the first surface above it within `reach` is the top of a displacement that faces up and
 /// whose brush reaches down to `o`. A cave ceiling (a displacement facing down, or one whose brush lies wholly
 /// above `o`) is not ground. Distance up and the surface normal there.
-fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, Vec3)> {
+pub(crate) fn under_terrain(world: &World, o: Vec3, reach: f32) -> Option<(f32, Vec3)> {
     let b = world.get_resource::<crate::brushes::Brushes>()?;
     let terrain = b.terrain()?;
     let t = terrain.ray(o, Vec3::Y, reach)?;
@@ -124,13 +143,57 @@ pub fn under(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Spot> {
     }
     let half = Vec2::new(p.hi.x - p.lo.x, p.hi.z - p.lo.z) * 0.5;
     let r = (half * FOOT_SHARE).min(Vec2::splat(FOOT_MAX));
+    let mut feet = vec![Vec2::new(r.x, r.y), Vec2::new(-r.x, r.y), Vec2::new(r.x, -r.y), Vec2::new(-r.x, -r.y)];
+    if lift_of(world, id) > 0.0 {
+        feet.extend(flat_feet(half));
+    }
     let mut y = centre.y;
-    for (sx, sz) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
-        if let Some(s) = surface_at(world, c.x + r.x * sx, c.y + r.y * sz, start, reach, skip) {
+    for f in feet {
+        if let Some(s) = surface_at(world, c.x + f.x, c.y + f.y, start, reach, skip) {
             if s.y > y && s.y - centre.y <= lift {
                 y = s.y;
             }
         }
     }
     Some(Spot { y, normal: centre.normal })
+}
+
+/// A flat thing lies with all of its underside on the ground, so its edges must not dip into a slope or a hump
+/// either: points over its whole footprint (half size `half`) besides the middle ones. A round one does not reach
+/// the corners of its box.
+fn flat_feet(half: Vec2) -> [Vec2; 8] {
+    let (e, d) = (half * 0.95, half * 0.67);
+    [Vec2::new(d.x, d.y), Vec2::new(-d.x, d.y), Vec2::new(d.x, -d.y), Vec2::new(-d.x, -d.y), Vec2::new(e.x, 0.0), Vec2::new(-e.x, 0.0), Vec2::new(0.0, e.y), Vec2::new(0.0, -e.y)]
+}
+
+/// Where a flat thing with the footprint `lo`..`hi` rests when the surface under its middle is at `base`: the
+/// highest surface under the footprint, ignoring any more than a step above `base` (a wall or a thing beside it).
+pub fn flat_rest(world: &World, lo: Vec3, hi: Vec3, base: f32, skip: &HashSet<u64>) -> f32 {
+    // the placement ghost asks every frame, mostly for the same spot of an unchanged map
+    thread_local!(static LAST: std::cell::Cell<Option<([u32; 7], u64, f32)>> = const { std::cell::Cell::new(None) });
+    let key = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, base].map(f32::to_bits);
+    let n = world.resource::<Editor>().revision;
+    let cached = skip.is_empty().then(|| LAST.get()).flatten().filter(|(k, c, _)| *k == key && *c == n);
+    if let Some((_, _, y)) = cached {
+        return y;
+    }
+    let y = flat_rest_now(world, lo, hi, base, skip);
+    if skip.is_empty() {
+        LAST.set(Some((key, n, y)));
+    }
+    y
+}
+
+fn flat_rest_now(world: &World, lo: Vec3, hi: Vec3, base: f32, skip: &HashSet<u64>) -> f32 {
+    let c = Vec2::new((lo.x + hi.x) * 0.5, (lo.z + hi.z) * 0.5);
+    let half = Vec2::new(hi.x - lo.x, hi.z - lo.z) * 0.5;
+    let mut y = base;
+    for f in flat_feet(half).into_iter().chain([half * FOOT_SHARE, -half * FOOT_SHARE]) {
+        if let Some(s) = surface_at(world, c.x + f.x, c.y + f.y, base + LIFT_MIN, 64.0, skip) {
+            if s.y > y && s.y - base <= LIFT_MIN {
+                y = s.y;
+            }
+        }
+    }
+    y
 }

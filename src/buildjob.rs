@@ -80,11 +80,24 @@ pub struct JobState {
     pub finished: Option<Value>,
     pub area: Option<Value>,
     pub pak: Option<Value>,
+    /// What the compilers threw away and went on, in words.
+    pub notes: Vec<String>,
     /// What the build kept from the last one, in words for the window.
     pub reused: Vec<String>,
     pub exit: Option<i32>,
     pub cancelled: bool,
     pub stage_started: Option<Instant>,
+    /// A line about the map itself shown on the window, not only in the details; true when it warns.
+    pub note: Option<(String, bool)>,
+}
+
+/// The area line of the window, as shown.
+fn area_words(a: &Value) -> String {
+    format!(
+        "В области блоков {}, вещей {}",
+        a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
+        a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
+    )
 }
 
 pub struct Job {
@@ -204,12 +217,15 @@ fn no_window(c: &mut Command) {
 #[cfg(not(windows))]
 fn no_window(_: &mut Command) {}
 
+/// The project's own content folder: the compilers search it first and the packer takes from it. The plan gets
+/// it too — what a build may reuse depends on the folders it reads.
+const OWN_CONTENT: &str = "WF_PROJECT_CONTENT";
+
 fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], own: Option<&std::path::Path>) -> Result<(u32, Arc<Mutex<JobState>>), String> {
     let mut c = Command::new(python);
     c.arg("-u").arg(script).args(args).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    // the project's own content folder: the compilers search it first and the packer takes from it
     if let Some(d) = own {
-        c.env("WF_PROJECT_CONTENT", d);
+        c.env(OWN_CONTENT, d);
     }
     if let Some(dir) = script.parent() {
         c.current_dir(dir);
@@ -454,6 +470,18 @@ fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
     }
     let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
+    // ground or water dug under the map's floor is lost in the game; this flow cannot lower the floor
+    {
+        let (text, st) = (world.resource::<Editor>().doc.render(), state.clone());
+        crate::bg::spawn(move || {
+            if let Some(line) = crate::plainbuild::seal_under(&edit_vmf, text).ok().and_then(|(_, u)| u.say_generated()) {
+                crate::wlog!("сборка: {line}");
+                let mut s = st.lock().unwrap();
+                s.lines.push(line.to_string());
+                s.note = Some((line.to_string(), true));
+            }
+        });
+    }
     let mut b = world.resource_mut::<BuildUi>();
     b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
     b.dialog = false;
@@ -465,6 +493,8 @@ fn plan(world: &mut World) -> Result<Value, String> {
     let plain = crate::app::is_plain(world);
     world.resource_mut::<BuildUi>().plain = plain;
     if plain {
+        // the readiness list at the top of the dialog, without the hole test: the build itself finds holes
+        crate::ready::scan(world);
         let v = crate::plainbuild::plan(world);
         let mut b = world.resource_mut::<BuildUi>();
         // a map of its own goes into the game only when ticked for this build
@@ -481,10 +511,12 @@ fn plan(world: &mut World) -> Result<Value, String> {
     let tmp = out.join(".plan.vmf");
     let _ = std::fs::create_dir_all(&out);
     std::fs::write(&tmp, ed.doc.render()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let slot = Arc::new(Mutex::new(PlanState::default()));
     let s2 = slot.clone();
     crate::bg::spawn(move || {
-        let r = crate::owner::run(&python, &script, &["plan", &tmp.display().to_string()]).and_then(|(code, lines)| {
+        let env: Vec<(&str, &std::path::Path)> = own.iter().map(|d| (OWN_CONTENT, d.as_path())).collect();
+        let r = crate::owner::run_env(&python, &script, &["plan", &tmp.display().to_string()], &env).and_then(|(code, lines)| {
             let last = lines.iter().rev().find(|l| l.trim_start().starts_with('{')).cloned().unwrap_or_default();
             if code != 0 {
                 return Err(lines.join(" | "));
@@ -510,12 +542,36 @@ fn header_tail(st: &JobState, el: f64, running: bool) -> String {
         let took = st.done.get(s).copied().or_else(|| (st.current.as_deref() == Some(s.as_str())).then(|| st.stage_started.map_or(0.0, |t| t.elapsed().as_secs_f64())));
         matches!((took, st.estimate.get(s)), (Some(t), Some(e)) if stage_late(t, *e))
     });
-    if !running || total_est <= 0.0 {
+    // a total is promised only when every stage still to come has a measured time; a stage that ran late is late
+    // whatever the others have
+    let known = st.stages.iter().all(|s| st.done.contains_key(s) || st.estimate.contains_key(s)) && total_est > 0.0;
+    if !running {
         String::new()
-    } else if late_stage || el > total_est * 1.2 + 2.0 {
+    } else if late_stage || (known && el > total_est * 1.2 + 2.0) {
         " · дольше обычного".to_string()
-    } else {
+    } else if known {
         format!(" из ≈ {}", secs(total_est.max(1.0)))
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_stage_shows_even_when_a_later_stage_has_no_time() {
+        let mut st = JobState { stages: ["vbsp", "vvis", "vrad", "install"].map(String::from).to_vec(), ..Default::default() };
+        st.estimate = [("vbsp", 1.0), ("vvis", 1.0), ("vrad", 2.0)].map(|(k, v)| (k.to_string(), v)).into();
+        st.done.insert("vbsp".into(), 9.0);
+        st.current = Some("vvis".into());
+        st.stage_started = Some(Instant::now());
+        assert_eq!(header_tail(&st, 9.5, true), " · дольше обычного");
+        st.done.insert("vbsp".into(), 1.0);
+        assert_eq!(header_tail(&st, 1.5, true), "");
+        st.estimate.insert("install".into(), 0.0);
+        assert!(header_tail(&st, 1.5, true).starts_with(" из ≈"));
     }
 }
 
@@ -542,11 +598,13 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "reused": s.reused,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
                 "running": s.current.as_ref().filter(|_| s.exit.is_none()).map(|c| running_words(&s, c).0),
+                "area": s.area.as_ref().map(area_words),
+                "note": s.note.as_ref().map(|n| &n.0),
             },
         })
     });
@@ -623,6 +681,9 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
     Ok(())
 }
 
+/// Readiness rows shown at the top of the build dialog; the rest are in «Проверить карту».
+const READY_ROWS: usize = 4;
+
 fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize) {
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
@@ -635,6 +696,27 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut over: Vec<String> = Vec::new();
     egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+        if b.plain {
+            let rows = crate::ready::rows();
+            if !rows.is_empty() {
+                ui.label(egui::RichText::new("Перед сборкой").size(13.5).color(theme::TEXT));
+                for r in rows.iter().take(READY_ROWS) {
+                    if crate::ui::ready::row(ui, r, &format!("build:ready:{}", r.key)) {
+                        crate::ui::ready::run(actions, r);
+                        close_for_settings = true;
+                    }
+                    ui.add_space(3.0);
+                }
+                let more = rows.len().saturating_sub(READY_ROWS);
+                let r = ui.button(if more > 0 { format!("Ещё {more} — «Проверить карту»") } else { "Проверить карту…".to_string() }).on_hover_text("Весь список, и проверка на дыры наружу");
+                theme::mark(ui.ctx(), "build:ready_open", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                    close_for_settings = true;
+                }
+                theme::rule(ui);
+            }
+        }
         for (id, label, about) in MODES {
             let est = match &plan {
                 // before the map's first build the time is only a guess by its size, and often far off
@@ -828,6 +910,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut copy = None;
     let mut open_log = None;
     let mut launch_now = false;
+    let mut aside = false;
     egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
@@ -845,11 +928,12 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             ui.label(theme::faint(format!("· {r}")));
         }
         if let Some(a) = &st.area {
-            ui.label(theme::faint(format!(
-                "В области брашей {}, вещей {}",
-                a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
-                a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
-            )));
+            let r = ui.label(theme::faint(area_words(a)));
+            theme::mark(ui.ctx(), "job:area", r.rect);
+        }
+        if let Some((n, warn)) = &st.note {
+            let r = ui.label(if *warn { egui::RichText::new(n).size(12.5).color(theme::WARN) } else { theme::dim(n) });
+            theme::mark(ui.ctx(), "job:note", r.rect);
         }
         for s in &st.stages {
             // the compiler's own step name («ComputeLeafAmbientGPU») only on hover, the line says it plainly
@@ -898,14 +982,29 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
                     }
                 }
-                if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
+                if e.get("trail").is_some() && crate::leak::get().is_some() {
+                    let r = ui.button("Показать, где").on_hover_text("Яркая линия в виде пройдёт от вещи до дыры, вид встанет у дыры. Линия останется до следующей сборки или «Скрыть».");
+                    theme::mark(ui.ctx(), "job:leak_show", r.rect);
+                    if r.clicked() {
+                        jumps.push(json!({"cmd": "leak", "op": "show"}));
+                        // the window would hide the hole; the card over the view carries on
+                        aside = true;
+                    }
+                    if crate::leak::shown() {
+                        let r = ui.button("Скрыть линию");
+                        theme::mark(ui.ctx(), "job:leak_hide", r.rect);
+                        if r.clicked() {
+                            jumps.push(json!({"cmd": "leak", "op": "hide"}));
+                        }
+                    }
+                } else if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
                     let p: Vec<f64> = p.iter().filter_map(|x| x.as_f64()).collect();
                     if p.len() == 3 && ui.button("К дыре").clicked() {
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
                     }
                 }
                 if let Some(id) = e.get("brush").and_then(|x| x.as_u64()) {
-                    if ui.button(format!("Выбрать браш {id}")).clicked() {
+                    if ui.button(format!("Выбрать блок {id}")).clicked() {
                         jumps.push(json!({"cmd": "brush", "op": "select", "ids": [id]}));
                         if let Some(c) = ed.and_then(|e| e.doc.solid(id)).map(crate::limits::solid_stats).map(|s| s.2) {
                             jumps.push(json!({"cmd": "camera", "pos": [c[0], c[1] - 256.0, c[2] + 160.0]}));
@@ -947,6 +1046,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let bytes = st.pak.as_ref().and_then(|p| p.get("workshop_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
                 let r = ui.label(theme::dim(format!("Модели мастерской в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
                 theme::mark(ui.ctx(), "job:workshop", r.rect);
+            }
+            for (k, n) in st.notes.iter().enumerate() {
+                let r = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN).size(12.5)).wrap());
+                theme::mark(ui.ctx(), format!("job:note:{k}"), r.rect);
             }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
@@ -1045,6 +1148,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 kill_tree(j.pid);
             }
         }
+    }
+    if aside {
+        b.show_job = false;
     }
     if close || !open {
         b.show_job = false;

@@ -241,7 +241,7 @@ fn counts_line(e: &recent::Entry) -> String {
         parts.push(format!("{} {}", time::count(e.points), time::plural(e.points, "объект", "объекта", "объектов")));
     }
     if e.brushes > 0 {
-        parts.push(format!("{} {}", time::count(e.brushes), time::plural(e.brushes, "браш", "браша", "брашей")));
+        parts.push(format!("{} {}", time::count(e.brushes), time::plural(e.brushes, "блок", "блока", "блоков")));
     }
     if e.bytes > 0 {
         parts.push(time::size(e.bytes));
@@ -624,6 +624,18 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if about.clicked() {
         s.about = true;
     }
+    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
+    let gr = egui::Rect::from_min_size(egui::pos2(ar.right() + 18.0, ar.top()), guide_g.size() + egui::vec2(0.0, 6.0));
+    let guide = ui.interact(gr, egui::Id::new("start_guide"), egui::Sense::click()).on_hover_text(format!("Что делает каждый инструмент и как им пользоваться ({})", cmds::keys_text(Cmd::Help, settings)));
+    theme::mark(ctx, "start:guide", gr);
+    let gc = if guide.hovered() { ACCENT } else { TEXT_DIM };
+    p.text(egui::pos2(gr.left(), gr.center().y), egui::Align2::LEFT_CENTER, "Справочник по инструментам", egui::FontId::proportional(13.0), gc);
+    if guide.hovered() {
+        p.line_segment([egui::pos2(gr.left(), gr.bottom()), egui::pos2(gr.right(), gr.bottom())], egui::Stroke::new(1.0, gc));
+    }
+    if guide.clicked() {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_guide"), true));
+    }
 
     // right: an error if the last open failed, then the recent maps
     let mut top = right.top();
@@ -921,7 +933,6 @@ pub fn system(
         screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
-        let zoom = ctx.zoom_factor();
         actions.ui_report = serde_json::json!({
             "screen": "start",
             "recent": s.recent.len(),
@@ -930,7 +941,7 @@ pub fn system(
             "about": s.about,
             "asking": s.confirm.is_some(),
             "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
-            "rects": rects.iter().map(|(n, r)| (n.clone(), serde_json::json!([r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom]))).collect::<serde_json::Map<String, serde_json::Value>>(),
+            "rects": theme::marks_json(&rects),
         });
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
@@ -1018,6 +1029,18 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             }
         }
         if s.mode == Some(MapMode::Plain) {
+            let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
+            theme::mark(ui.ctx(), "file:ready", r.rect);
+            if r.clicked() {
+                actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                ui.close();
+            }
+            let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
+            theme::mark(ui.ctx(), "file:sendpack", r.rect);
+            if r.clicked() {
+                actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
+                ui.close();
+            }
             let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
             theme::mark(ui.ctx(), "file:buildset", r.rect);
             if r.clicked() {
@@ -1071,7 +1094,7 @@ pub fn saved_note(dirty: bool, ready: bool, s: &Session) -> String {
     } else {
         match s.saved_at {
             Some(t) => format!("сохранено {}", time::ago(t)),
-            None => "сохранено".into(),
+            None => "без изменений".into(),
         }
     }
 }

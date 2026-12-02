@@ -60,6 +60,12 @@ impl Rigid {
         mul(&self.r, d)
     }
 
+    /// Turns space inside out: a mirror, alone or with a turn.
+    pub fn mirrors(&self) -> bool {
+        let r = &self.r;
+        r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1]) - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0]) + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]) < 0.0
+    }
+
     pub fn is_identity(&self) -> bool {
         self.r == I3 && self.t.iter().all(|c| c.abs() < 1e-9)
     }
@@ -105,6 +111,11 @@ pub fn plane_points(s: &str) -> Vec<V3> {
 }
 
 fn tf_points(m: &Rigid, pts: &[V3], nd: usize) -> String {
+    // a mirror turns the winding round, and the plane would face inward: two points swap back
+    let mut pts = pts.to_vec();
+    if pts.len() == 3 && m.mirrors() {
+        pts.swap(1, 2);
+    }
     pts.iter()
         .map(|p| {
             let q = m.point(*p);
@@ -212,8 +223,13 @@ pub fn corner_points(planes: &[Vec<V3>]) -> Vec<Vec<V3>> {
 
 /// Not a quarter turn: the planes are then written through the face corners, with a fourth decimal,
 /// so touching faces of different sizes stay within 0.001 of each other.
-fn free_turn(m: &Rigid) -> bool {
+pub fn free_turn(m: &Rigid) -> bool {
     m.r.iter().flatten().any(|x| *x != -1.0 && *x != 0.0 && *x != 1.0)
+}
+
+/// Faces the brush really has: sides whose plane is sound and leaves a polygon of at least three corners.
+pub fn face_count(text: &str) -> usize {
+    parse(text).map_or(0, |s| crate::brush::solid_faces(&s).0.len())
 }
 
 /// "[x y z shift] scale" moved with the brush: the texture stays where it was on the surface.
@@ -616,6 +632,47 @@ mod tests {
         // a quarter turn keeps the written points
         let q = transform(&b, &Rigid::rot_z(90.0, [0.0, 0.0, 0.0]));
         assert!(q.contains("\"plane\" \"(-1 0 64) (-1 1 64) (0 1 64)\""), "{q}");
+    }
+
+    #[test]
+    fn a_mirrored_brush_keeps_its_planes_facing_out() {
+        let b = box_solid([0.0, 0.0, 0.0], [64.0, 32.0, 16.0], "DEV/X", {
+            let mut n = 0;
+            move || {
+                n += 1;
+                n
+            }
+        });
+        let facing = |text: &str, c: V3| -> Vec<f64> {
+            side_values(text, "plane")
+                .iter()
+                .map(|p| {
+                    let q = plane_points(p);
+                    let n = cross(sub(q[0], q[1]), sub(q[2], q[1]));
+                    dot(n, sub(c, q[1])).signum()
+                })
+                .collect()
+        };
+        let before = facing(&b, [32.0, 16.0, 8.0]);
+        for k in 0..3 {
+            let mut r = I3;
+            r[k][k] = -1.0;
+            let mut t = [0.0; 3];
+            t[k] = 200.0;
+            let m = Rigid { r, t, lock: true };
+            assert!(m.mirrors());
+            let c = m.point([32.0, 16.0, 8.0]);
+            let after = transform(&b, &m);
+            assert_eq!(facing(&after, c), before, "axis {k}: {after}");
+            // the texture stays where it was on each face
+            let (u0, u1) = (nums(side_values(&b, "uaxis")[0]), nums(side_values(&after, "uaxis")[0]));
+            let p = [10.0, 20.0, 16.0];
+            let q = m.point(p);
+            let s0 = (p[0] * u0[0] + p[1] * u0[1] + p[2] * u0[2]) / u0[4] + u0[3];
+            let s1 = (q[0] * u1[0] + q[1] * u1[1] + q[2] * u1[2]) / u1[4] + u1[3];
+            assert!((s0 - s1).abs() < 1e-3, "{s0} {s1}");
+        }
+        assert!(!Rigid::rot_z(90.0, [0.0; 3]).mirrors());
     }
 
     #[test]

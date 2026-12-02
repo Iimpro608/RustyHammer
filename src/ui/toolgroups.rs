@@ -1,6 +1,7 @@
 //! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's row of tools opens to the
 //! right of the strip and stays while one of its tools is in hand; keys 1–4 open them, Esc goes back to
-//! «Двигать». A new tool is one row in [`TOOLS`].
+//! «Двигать». A new tool is one row in [`TOOLS`]; the work modes (`crate::modes`) take their tools from
+//! the same rows.
 
 use std::collections::HashMap;
 
@@ -18,10 +19,15 @@ pub enum Group {
     Build,
     Ground,
     Light,
+    /// Doors, buttons and links: shown once it has tools.
+    Game,
+    /// Only in the «Оптимизация» mode, never on the strip of «Всё».
+    Opt,
 }
 
 impl Group {
-    pub const ALL: [Group; 4] = [Group::Things, Group::Build, Group::Ground, Group::Light];
+    /// The groups on the strip of «Всё»; one without tools is not shown.
+    pub const ALL: [Group; 5] = [Group::Things, Group::Build, Group::Ground, Group::Light, Group::Game];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -29,6 +35,8 @@ impl Group {
             Group::Build => "Строить",
             Group::Ground => "Земля",
             Group::Light => "Свет",
+            Group::Game => "Игровое",
+            Group::Opt => "Оптимизация",
         }
     }
 
@@ -38,6 +46,8 @@ impl Group {
             Group::Build => "build",
             Group::Ground => "ground",
             Group::Light => "light",
+            Group::Game => "game",
+            Group::Opt => "opt",
         }
     }
 
@@ -47,24 +57,32 @@ impl Group {
             Group::Build => Icon::GroupBuild,
             Group::Ground => Icon::GroupGround,
             Group::Light => Icon::GroupLight,
+            Group::Game => Icon::EntSpawn,
+            Group::Opt => Icon::Stats,
         }
     }
 
+    /// The command that opens the group's row.
     pub fn cmd(self) -> Cmd {
         match self {
             Group::Things => Cmd::GroupThings,
             Group::Build => Cmd::GroupBuild,
             Group::Ground => Cmd::GroupGround,
             Group::Light => Cmd::GroupLight,
+            Group::Game => Cmd::GroupGame,
+            // never on the strip: only the «Оптимизация» mode shows its tools
+            Group::Opt => Cmd::Heavy,
         }
     }
 
-    fn about(self) -> &'static str {
+    pub fn about(self) -> &'static str {
         match self {
-            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, линейка",
+            Group::Things => "Поставить, повернуть, рассыпать и стереть вещи, игровые вещи, линейка",
             Group::Build => "Стены, комнаты, грани и материалы",
             Group::Ground => "Рельеф и вода",
             Group::Light => "Источники света и как карта выглядит в игре",
+            Group::Game => "Двери, кнопки и связи",
+            Group::Opt => "Что нагружает карту и лимиты",
         }
     }
 }
@@ -118,13 +136,14 @@ pub fn apply_mode(u: &mut super::UiState, mode: &str) {
 /// Every tool of the groups, in the order of their rows.
 pub static TOOLS: &[ToolDef] = &[
     t("tool.move", Group::Things, Cmd::ToolMove, Icon::Move, "Стрелки", "Только стрелки, без рамки", false, true),
-    t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольцо вокруг вещи; Ctrl — по 15°", true, true),
+    t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "Тяните кольца вокруг вещи: повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа и щёлкайте по земле", true, true),
+    t("tool.thing", Group::Things, Cmd::ToolThing, Icon::EntSpawn, "Игровые", "Точка появления, звук, огонь, дым, пар, искры, свечение — щелчком по месту", true, false),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl+колесо — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; Ctrl+колесо — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; колесо — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
-    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока, 72 единицы", false, false),
+    t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока ростом 1,4 м", false, false),
     tm("build.room", Group::Build, Cmd::ToolBuild, Icon::BuildRoom, "Комната", "Тяните прямоугольник — четыре стены, пол и потолок разом", true, "room"),
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "Тяните по земле — стена; щелчками — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "Щелчок внутри стен — пол на всю комнату; тяните — прямоугольник", false, "floor"),
@@ -139,9 +158,11 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Тяните от низа к верху — наклонный клин: пандус, откос", false, "ramp"),
     tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "Щелчок по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
-    t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по земле — браш по сетке: блок, клин, цилиндр или пирамида", false, false),
-    t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного браша; Alt — вверх и вниз", false, false),
-    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного браша — он распадётся на два", false, false),
+    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; тяните — размер", true, false),
+    t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по сетке, чтобы создать выбранную форму", false, false),
+    t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного блока; Alt — вверх и вниз", false, false),
+    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного блока — он распадётся на два", false, false),
+    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::BuildStairs, "Приставная", "Тяните по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
@@ -149,6 +170,10 @@ pub static TOOLS: &[ToolDef] = &[
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
+    // doors, buttons and links go here as Group::Game rows
+    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
+    t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
 /// At most this many tools of a group in «Простой»; the rest behind «…».
@@ -160,6 +185,13 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
 
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
+}
+
+/// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
+/// as [`row`] lays them out. A tool not on the strip at all counts as shown.
+pub fn in_simple(id: &str) -> bool {
+    let Some(d) = def(id) else { return true };
+    of(d.group).filter(|t| t.simple).take(SIMPLE_ROW).any(|t| t.id == id)
 }
 
 fn same(a: &Tool, b: &Tool) -> bool {
@@ -189,6 +221,9 @@ pub struct Groups {
     pub light_at: Option<egui::Pos2>,
     /// The open «Свет» row itself: a bar too wide to sit after it goes under it.
     pub light_row: Option<egui::Rect>,
+    /// The light bar stays without its row (no row open): it goes to the top corner of the view, where it
+    /// does not cover what is being picked and moved.
+    pub light_float: bool,
     pub tiles: HashMap<Group, egui::Rect>,
     /// The mode the row just pressed asked for, put on the tool when its command runs.
     pub mode_req: Option<&'static str>,
@@ -223,7 +258,8 @@ impl Groups {
 
     /// A press on a group's tile or key: opens it and takes its last tool, or closes it when open.
     pub fn press(&mut self, g: Group, run: &mut Vec<Cmd>) {
-        if self.shown() == Some(g) {
+        // the light bar kept on screen alone is not an open row: a press opens «Свет»
+        if self.open == Some(g) {
             self.open = None;
             self.more = false;
             if self.held == Some(g) {
@@ -252,11 +288,16 @@ impl Groups {
 
 /// The open group's row of tools, to the right of the strip next to its tile.
 #[allow(clippy::too_many_arguments)]
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) {
+/// The open group's row beside the strip; returns where it was drawn.
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
-    let Some(open) = g.shown() else { return };
-    let Some(tile) = g.tiles.get(&open).copied() else { return };
+    g.light_float = g.open.is_none() && g.light_pin;
+    if g.light_float {
+        return None;
+    }
+    let open = g.shown()?;
+    let tile = g.tiles.get(&open).copied()?;
     let all: Vec<&ToolDef> = of(open).collect();
     let (front, back): (Vec<&ToolDef>, Vec<&ToolDef>) = if simple {
         let mut front = Vec::new();
@@ -285,7 +326,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
     // egui squeezes tiles to the room left on screen and their captions then run together: what does not
     // fit goes behind «…» instead (a large interface on a small window)
-    let room = theme::work_rect().right() - strip.right() - 16.0;
+    let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
     let (mut front, mut back) = (front, back);
     let held_id = holding(tool, mode).map(|h| h.id);
     loop {
@@ -334,6 +375,73 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
         g.light_row = Some(r.response.rect);
     }
+    Some(r.response.rect)
+}
+
+/// The step strip shown while moving or turning things: how far one step goes, smaller and larger, and
+/// whether steps are on at all. Changes go out as view actions, the same the `[` `]` keys make.
+pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate::editor::ViewState, blocks: bool, st: &Settings, out: &mut Vec<crate::actions::Action>) {
+    use crate::actions::Action;
+    use crate::editor::{angle_step, grid_step};
+    let set = |grid: Option<f32>, angle: Option<f32>, snap: Option<bool>| Action::View { foliage: None, foliage_distance: None, snap, grid, angle_snap: angle };
+    let r = egui::Area::new(egui::Id::new("step_strip")).order(egui::Order::Middle).fixed_pos(at).constrain_to(theme::work_rect()).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let value = if turn && blocks {
+                    format!("шаг {}° (блоки)", crate::names::num(st.block_turn as f64, 0))
+                } else if turn {
+                    format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
+                } else if blocks && view.block_grid() != view.grid {
+                    // blocks keep a coarser step than things; say which one they are moved by
+                    format!("шаг {} (блоки)", crate::names::num(view.block_grid() as f64, 0))
+                } else {
+                    format!("шаг {}", crate::names::num(view.grid as f64, 0))
+                };
+                let col = if view.snap { theme::TEXT } else { theme::TEXT_FAINT };
+                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается вещь за один шаг; для сравнения, игрок ростом 72" };
+                let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
+                theme::mark(ui.ctx(), "step:value", r.rect);
+                let keys = |c: Cmd| cmds::keys_text(c, st);
+                if turn && blocks {
+                    for a in crate::editor::BLOCK_TURN_STEPS {
+                        let r = ui.selectable_label(st.block_turn == a, format!("{}°", crate::names::num(a as f64, 0))).on_hover_text("Блоки поворачиваются этим шагом; Ctrl — без шага");
+                        theme::mark(ui.ctx(), format!("step:turn:{a}"), r.rect);
+                        if r.clicked() {
+                            out.push(crate::actions::Action::Brush(crate::brushes::BrushReq { op: "turn_step".into(), deg: Some(a as f64), ..Default::default() }));
+                        }
+                    }
+                }
+                let (lo_tip, hi_tip) = if turn {
+                    ("Меньше угол шага".to_string(), "Больше угол шага".to_string())
+                } else {
+                    (format!("Шаг мельче ({})", keys(Cmd::GridSmaller)), format!("Шаг крупнее ({})", keys(Cmd::GridBigger)))
+                };
+                if !(turn && blocks) {
+                    let b = ui.add(egui::Button::new(egui::RichText::new("−").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(lo_tip);
+                    theme::mark(ui.ctx(), "step:smaller", b.rect);
+                    if b.clicked() {
+                        out.push(if turn { set(None, Some(angle_step(view.angle_snap, false)), None) } else { set(Some(grid_step(view.grid, false)), None, None) });
+                    }
+                    let b = ui.add(egui::Button::new(egui::RichText::new("+").size(15.0)).min_size(egui::vec2(26.0, 22.0))).on_hover_text(hi_tip);
+                    theme::mark(ui.ctx(), "step:bigger", b.rect);
+                    if b.clicked() {
+                        out.push(if turn { set(None, Some(angle_step(view.angle_snap, true)), None) } else { set(Some(grid_step(view.grid, true)), None, None) });
+                    }
+                }
+                ui.add_space(4.0);
+                let mut on = view.snap;
+                let label = if turn { "Шагами" } else { "К сетке" };
+                let tip = "Выключено — вещь двигается и поворачивается плавно, без шага. Ctrl во время перетаскивания делает то же";
+                let c = ui.checkbox(&mut on, label).on_hover_text(tip);
+                theme::mark(ui.ctx(), "step:snap", c.rect);
+                if c.changed() {
+                    out.push(set(None, None, Some(on)));
+                }
+            });
+        });
+    });
+    theme::mark(ctx, "step:strip", r.response.rect);
 }
 
 /// A group's tile on the strip; true when pressed.

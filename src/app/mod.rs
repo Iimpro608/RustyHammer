@@ -503,6 +503,11 @@ fn close_after_shot(world: &mut World) -> AppOut {
 /// Back to the start screen: the map's things leave the scene and the editor forgets the document.
 pub fn close_map(world: &mut World) {
     crate::actions::drop_picture(world);
+    // windows about this map close with it
+    crate::leak::set(None);
+    crate::ready::set_open(false);
+    crate::plainbuild::stop_hole_test();
+    crate::content::sendpack::close();
     project::closed(world);
     if let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
         if let Some(view) = camera_view(world) {
@@ -686,7 +691,6 @@ fn watch_load(world: &mut World) {
         retarget_autosave(world, &path);
     }
     let e = entry_now(world, &path, mode);
-    let saved = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let list = recent::touch(e);
     let mut s = world.resource_mut::<Session>();
     s.recent = list;
@@ -696,7 +700,8 @@ fn watch_load(world: &mut World) {
     s.current = Some(path.clone());
     s.mode = Some(mode);
     if new_map {
-        s.saved_at = saved;
+        // the file's own time is not a save: a map just copied or downloaded would read «сохранено только что»
+        s.saved_at = None;
         queue_thumb(world, &path);
     }
     crate::wlog!("открыта {} — {}", path.display(), mode.label().0);

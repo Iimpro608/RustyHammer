@@ -140,6 +140,8 @@ pub struct MapState {
     pub autosave_min: Option<u32>,
     /// Backups kept of the map file; none = 30.
     pub backups: Option<usize>,
+    /// The work mode the map was left in; none = «Всё».
+    pub mode: Option<String>,
 }
 
 impl PartialEq for crate::work::Bookmark {
@@ -516,6 +518,12 @@ pub fn detect_gmod() -> Option<PathBuf> {
         .clone()
 }
 
+/// The game a map of this project is read with: its content goes in only when the project takes it and the
+/// folder really holds Garry's Mod.
+pub fn read_game(l: &Located) -> Option<PathBuf> {
+    l.proj.game_content.then(|| l.game_dir()).flatten().filter(|g| is_gmod(g))
+}
+
 /// Whether the game the editor would use without a project is there.
 pub fn gmod_found() -> bool {
     cli().1.clone().or_else(detect_gmod).is_some_and(|g| is_gmod(&g))
@@ -571,6 +579,8 @@ pub struct ProjectState {
     pub cur: Option<Located>,
     /// The content key the open map was loaded with.
     pub loaded_key: String,
+    /// The game whose content the open map was read with; none when it was read without one.
+    pub loaded_game: Option<PathBuf>,
     /// Set when a load starts; becomes `cur` when it succeeds.
     pub pending: Option<(Located, String)>,
     /// Shared with code that only sees `&World` (bookmarks).
@@ -647,8 +657,14 @@ pub fn loaded(world: &mut World) {
     };
     adopt_old_bookmarks(world, &mut l, &map);
     let ms = l.map_state(&map);
+    // the tool of the map open before would take this map out of its own saved mode
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        u.drop_tool();
+    }
     {
         let mut v = world.resource_mut::<crate::editor::ViewState>();
+        // a map without stored steps gets the defaults, not the steps of the map open before it
+        reset_steps(&mut v);
         if let Some(g) = ms.grid {
             v.grid = g.clamp(0.25, 1024.0);
         }
@@ -658,6 +674,7 @@ pub fn loaded(world: &mut World) {
         if let Some(a) = ms.angle_snap {
             v.angle_snap = a;
         }
+        v.mode = ms.mode.as_deref().and_then(crate::modes::Mode::from_code).unwrap_or_default();
         if l.proj.maps.contains_key(&l.map_key(&map)) {
             v.layers_off = ms.layers_off.iter().filter_map(|c| crate::layers::Layer::from_code(c)).collect();
         }
@@ -667,6 +684,7 @@ pub fn loaded(world: &mut World) {
     }
     let mut st = world.resource_mut::<ProjectState>();
     st.loaded_key = key;
+    st.loaded_game = read_game(&l);
     st.error = None;
     st.set(Some(l));
 }
@@ -706,16 +724,34 @@ fn apply_tools(world: &mut World, l: &Located) {
     }
 }
 
-pub fn closed(world: &mut World) {
-    world.resource_mut::<ProjectState>().set(None);
+fn reset_steps(v: &mut crate::editor::ViewState) {
+    let d = crate::editor::ViewState::default();
+    v.grid = d.grid;
+    v.snap = d.snap;
+    v.angle_snap = d.angle_snap;
 }
 
+pub fn closed(world: &mut World) {
+    world.resource_mut::<ProjectState>().set(None);
+    let mut v = world.resource_mut::<crate::editor::ViewState>();
+    reset_steps(&mut v);
+    v.mode = Default::default();
+}
+
+type Tracked = (std::path::PathBuf, f32, bool, f32, Vec<String>, crate::modes::Mode);
+
 /// Keeps the open map's grid, layers and autosave policy in its project as they change.
-pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<String>)>>, mut since: Local<Option<std::time::Instant>>) {
+pub fn track(world: &mut World, mut last: Local<Option<Tracked>>, mut since: Local<Option<std::time::Instant>>) {
     let Some(map) = map_path(world) else {
         *last = None;
+        *since = None;
         return;
     };
+    // another map came up: what was seen on the one before says nothing about this one
+    if last.as_ref().is_some_and(|l| l.0 != map) {
+        *last = None;
+        *since = None;
+    }
     let Some(l) = world.resource::<ProjectState>().cur.clone() else { return };
     let ms = l.map_state(&map);
     if let Some(m) = ms.autosave_min {
@@ -727,18 +763,26 @@ pub fn track(world: &mut World, mut last: Local<Option<(f32, bool, f32, Vec<Stri
     let v = world.resource::<crate::editor::ViewState>();
     let mut off: Vec<String> = v.layers_off.iter().map(|l| l.code().to_string()).collect();
     off.sort();
-    let now = (v.grid, v.snap, v.angle_snap, off);
+    let now = (map.clone(), v.grid, v.snap, v.angle_snap, off, v.mode);
     if last.as_ref() == Some(&now) {
         if since.is_some_and(|t| t.elapsed().as_secs_f32() > 1.5) {
             *since = None;
-            let (grid, snap, angle, off) = now.clone();
-            let changed = ms.grid != Some(grid) || ms.snap != Some(snap) || ms.angle_snap != Some(angle) || ms.layers_off != off;
+            let (_, grid, snap, angle, off, mode) = now.clone();
+            // a value never stored and still at the default stays unstored: switching a layer must not pin
+            // today's grid into the project, or a later default would never reach this map
+            let d = crate::editor::ViewState::default();
+            let keep = |stored: Option<f32>, now: f32, default: f32| if stored.is_none() && now == default { None } else { Some(now) };
+            let (grid, angle) = (keep(ms.grid, grid, d.grid), keep(ms.angle_snap, angle, d.angle_snap));
+            let snap = if ms.snap.is_none() && snap == d.snap { None } else { Some(snap) };
+            let mode = (ms.mode.is_some() || mode != crate::modes::Mode::All).then(|| mode.def().code.to_string());
+            let changed = ms.grid != grid || ms.snap != snap || ms.angle_snap != angle || ms.layers_off != off || ms.mode != mode;
             if changed {
                 let _ = edit_map(world, |m| {
-                    m.grid = Some(grid);
-                    m.snap = Some(snap);
-                    m.angle_snap = Some(angle);
+                    m.grid = grid;
+                    m.snap = snap;
+                    m.angle_snap = angle;
                     m.layers_off = off;
+                    m.mode = mode;
                 });
             }
         }
@@ -882,7 +926,9 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
     let get = |world: &World| -> Result<Value, String> {
         let st = world.resource::<ProjectState>();
         let l = st.cur.as_ref().ok_or("Проект не открыт: сначала откройте карту")?;
-        Ok(json_of(l, map_path(world).as_deref(), &st.loaded_key))
+        let mut v = json_of(l, map_path(world).as_deref(), &st.loaded_key);
+        v["read_with_game"] = json!(st.loaded_game.as_ref().map(|g| g.display().to_string()));
+        Ok(v)
     };
     match req {
         ProjectReq::Get => get(world),

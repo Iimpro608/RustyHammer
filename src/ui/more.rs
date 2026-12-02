@@ -13,6 +13,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
         "Инструменты",
         &[
             (Cmd::ToolLight, "Свет", "Источник света — щелчком по месту"),
+            (Cmd::ToolThing, "Игровые", "Точка появления, звук, огонь, дым, пар, искры — щелчком по месту"),
             (Cmd::ToolScatter, "Рассыпать", "Кисть раскладывает деревья, траву, камни"),
             (Cmd::ToolErase, "Стереть", "Кисть убирает вещи выбранных видов"),
             (Cmd::ToolFaces, "Грани", "Материал и текстура граней построек, пипетка"),
@@ -22,6 +23,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::ToolMeasure, "Линейка", "Расстояние между двумя точками, в метрах"),
             (Cmd::ToolFigure, "Фигура", "Человек в полный рост — для масштаба"),
             (Cmd::ToolMove, "Стрелки", "Двигать только стрелками, без рамки выбора"),
+            (Cmd::Heavy, "Что тяжёлое", "Что нагружает карту и как облегчить"),
         ],
     ),
     (
@@ -56,7 +58,6 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::Problems, "Проблемы", "Что висит в воздухе, утонуло или стоит внутри"),
             (Cmd::History, "История", "Все шаги правки и сохранённые варианты"),
             (Cmd::Stats, "Статистика", "Сколько чего на карте"),
-            (Cmd::Heavy, "Что тяжёлое", "Что нагружает карту и как облегчить"),
             (Cmd::Keys, "Клавиши", "Шпаргалка сочетаний"),
             (Cmd::Tour, "Знакомство", "Короткий показ редактора заново"),
             (Cmd::Palette, "Найти команду", "Любая команда словами — Ctrl+K"),
@@ -72,6 +73,7 @@ pub fn short(c: Cmd) -> Option<&'static str> {
 pub fn tool_of(c: Cmd) -> Option<Tool> {
     Some(match c {
         Cmd::ToolLight => Tool::Light,
+        Cmd::ToolThing => Tool::Thing,
         Cmd::ToolScatter => Tool::Scatter,
         Cmd::ToolFoliage => Tool::Foliage,
         Cmd::ToolErase => Tool::Erase,
@@ -83,6 +85,9 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolBlock => Tool::Block,
         Cmd::ToolVertex => Tool::Vertex,
         Cmd::ToolClip => Tool::Clip,
+        Cmd::ToolCutout => Tool::Cutout,
+        Cmd::ToolLadder => Tool::Ladder,
+        Cmd::ToolDecal => Tool::Decal,
         Cmd::ToolMove => Tool::Move,
         Cmd::ToolRotate => Tool::Rotate,
         Cmd::ToolPlace => Tool::Place(String::new()),
@@ -101,7 +106,7 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
         ui.label(theme::faint("Звёздочка закрепляет инструмент на панели слева"));
         // on a short window (1600×900 and less, or a large interface) the last rows would fall below the edge
         let room = (crate::ui::theme::work_rect().height() - 90.0).max(160.0);
-        egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, |ui| {
+        let list = egui::ScrollArea::vertical().max_height(room).auto_shrink([true, true]).show(ui, |ui| {
             for (title, items) in ITEMS {
                 theme::section(ui, title);
                 egui::Grid::new(("more_grid", *title)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
@@ -146,6 +151,7 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
                 });
             }
         });
+        theme::mark(ui.ctx(), "more:list", list.inner_rect);
     });
     if let Some(r) = resp {
         u.extra.marks.insert("more_win", r.response.rect);

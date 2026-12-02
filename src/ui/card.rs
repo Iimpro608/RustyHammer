@@ -101,7 +101,14 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         return;
     }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
-        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple)));
+        egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
+            theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+            let first = super::mech::brush_first(ui, u, actions, ed, b);
+            u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
+            if !first {
+                super::mech::brush_block(ui, u, actions, ed, b);
+            }
+        });
         return;
     }
     if sel.ids.is_empty() {
@@ -109,6 +116,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         return;
     }
     egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
+        theme::mark(ui.ctx(), "card:view", ui.clip_rect());
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;
@@ -286,7 +294,7 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
     u.card.more = more;
 }
 
-fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx, e: Option<&Ent>, model_static: Option<bool>) {
+fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx, e: Option<&Ent>) {
     if !u.card.more || u.simple {
         return;
     }
@@ -312,18 +320,10 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
         if !c.view.hidden.is_empty() && ui.button(format!("Показать всё скрытое ({})", c.view.hidden.len())).clicked() {
             actions.push(Action::Show { ids: None });
         }
-        if let (Some(e), Some(st)) = (e, model_static) {
-            let class = e.class().to_string();
-            ui.horizontal(|ui| {
-                ui.label(theme::dim("Класс"));
-                let is_static = class.eq_ignore_ascii_case("prop_static");
-                if ui.add_enabled(st, egui::Button::selectable(is_static, "prop_static")).on_disabled_hover_text("У модели нет $staticprop: в игре она встанет в позу привязки").clicked() && !is_static {
-                    actions.push(Action::Set { ids: None, model: None, skin: None, class: Some("prop_static".into()), kv: None });
-                }
-                if ui.add(egui::Button::selectable(!is_static, "prop_dynamic")).clicked() && is_static {
-                    actions.push(Action::Set { ids: None, model: None, skin: None, class: Some("prop_dynamic".into()), kv: None });
-                }
-            });
+        if let Some(e) = e {
+            // the engine's name, for those who know Hammer; the card itself speaks plainly
+            let r = ui.label(theme::dim(format!("Класс в игре: {}", e.class())));
+            theme::mark(ui.ctx(), "card:class", r.rect);
         }
         if let Some(e) = e {
             egui::CollapsingHeader::new("Все ключи").default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, true));
@@ -355,8 +355,8 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.label(egui::RichText::new(if detail.is_empty() { kind.clone() } else { detail.clone() }).size(16.0).strong());
-            let mut tech = if detail.is_empty() { e.class().to_string() } else { format!("{kind} · {}", e.class()) };
-            tech.push_str(&format!(" · №{id}"));
+            let mut tech = if detail.is_empty() { String::new() } else { format!("{kind} · ") };
+            tech.push_str(&format!("№{id}"));
             if let Some(g) = groups.of.get(&id) {
                 tech.push_str(&format!(" · группа {g}"));
             }
@@ -397,7 +397,7 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         });
     }
     if commit {
-        actions.push(Action::Transform { items: vec![TfItem { id, origin: Some(u.num.origin), angles: Some(u.num.angles), scale: has_model.then_some(u.num.scale) }] });
+        actions.push(Action::Transform { items: vec![TfItem { id, origin: Some(u.num.origin), angles: Some(u.num.angles), scale: has_model.then_some(u.num.scale) }], notice: None });
     }
 }
 
@@ -413,13 +413,19 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     ui.add_space(4.0);
     toolbar(ui, u, actions, &c);
     let info = model.as_ref().and_then(|m| c.lib.and_then(|l| l.models.get(m)).map(|r| r.info.clone()));
-    more_block(ui, u, actions, &c, Some(e), info.as_ref().map(|i| i.static_prop));
+    more_block(ui, u, actions, &c, Some(e));
     theme::rule(ui);
     transform(ui, u, actions, id, e, ed.revision, model.is_some());
     let lc = e.class().to_ascii_lowercase();
+    // a working door is what it is; «decoration or movable» would only turn it into a still one
+    let door = lc == "prop_door_rotating";
+    if let (Some(m), Some(info), false) = (&model, &info, door) {
+        theme::rule(ui);
+        super::things::model_kind(ui, u, actions, e, m, info);
+    }
     if let (Some(m), Some(info), false) = (&model, &info, u.simple) {
         theme::rule(ui);
-        prop_block(ui, u, actions, e, m, info, &mut c, skin);
+        prop_block(ui, u, actions, m, info, &mut c, skin);
     }
     match lc.as_str() {
         "light" | "light_spot" | "light_dynamic" => {
@@ -430,6 +436,25 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
             theme::rule(ui);
             fire_block(ui, actions, e);
         }
+        "env_fog_controller" | "light_environment" | "env_sun" | "shadow_control" | "env_tonemap_controller" => {
+            // the atmosphere has its plain controls in «Мир», where every change shows in the view at once
+            theme::rule(ui);
+            let (what, about) = match lc.as_str() {
+                "env_fog_controller" => ("Настроить туман", "Цвет, где туман начинается, где он сплошной и насколько густой — ползунками, вид меняется сразу"),
+                "light_environment" => ("Настроить луну и свет", "Где луна, её цвет и яркость, свет в тени; готовые «День», «Ночь» и другие"),
+                _ => ("Открыть «Мир»", "Луна, туман, небо и остальная погода карты простыми словами"),
+            };
+            ui.label(theme::dim(about));
+            let r = ui.button(what);
+            theme::mark(ui.ctx(), "card:to_world", r.rect);
+            if r.clicked() {
+                u.tab = Tab::World;
+            }
+            if !u.simple {
+                theme::section(ui, "Ключи");
+                kv_table(ui, u, actions, e, false);
+            }
+        }
         "env_sprite" | "env_glow" => {
             theme::rule(ui);
             sprite_block(ui, u, actions, e, c.lib);
@@ -437,6 +462,14 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         "ambient_generic" | "env_soundscape" | "env_soundscape_triggerable" => {
             theme::rule(ui);
             sound_block(ui, u, actions, id, e, ed.revision, &mut c);
+            if lc == "ambient_generic" {
+                let playing = c.sounds.playing.as_ref().map(|p| p.0.clone());
+                super::things::sound_extra(ui, u, actions, id, e, c.lib.map(|l| &l.vfs), playing.as_deref());
+            }
+        }
+        c if crate::things::is_spawn(c) || matches!(c, "env_smokestack" | "env_steam" | "env_spark" | "env_cubemap") => {
+            theme::rule(ui);
+            super::things::card_block(ui, u, actions, id, e);
         }
         _ if model.is_none() && !u.simple => {
             theme::rule(ui);
@@ -445,16 +478,13 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         }
         _ => {}
     }
+    super::mech::point_block(ui, u, actions, ed, id);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
+fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
     theme::section(ui, "Модель");
     if !info.ok {
         ui.colored_label(theme::ERROR, format!("Модель не загрузилась: {}", crate::log::ru_ui(info.error.as_deref().unwrap_or_default())));
-    }
-    if !info.static_prop && e.class().eq_ignore_ascii_case("prop_static") {
-        ui.colored_label(WARN, "Нет $staticprop, а стоит как prop_static: смените класс в «Ещё».");
     }
     if let Some(cat) = c.cat.as_deref() {
         let tags = cat.tags_of(m);
@@ -586,7 +616,7 @@ fn fire_block(ui: &mut egui::Ui, actions: &mut Actions, e: &Ent) {
 }
 
 fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, lib: Option<&Lib>) {
-    theme::section(ui, "Спрайт");
+    theme::section(ui, "Свечение");
     let mat = e.get("model").unwrap_or("").to_string();
     let rc = rgb_of(e, "rendercolor", [255, 255, 255]);
     let amt = num(e, "renderamt").unwrap_or(255.0);
@@ -892,7 +922,7 @@ fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor:
     });
     ui.add_space(4.0);
     toolbar(ui, u, actions, c);
-    more_block(ui, u, actions, c, None, None);
+    more_block(ui, u, actions, c, None);
     egui::CollapsingHeader::new("Числа для всех").default_open(false).show(ui, |ui| multi_numbers(ui, u, actions));
     egui::CollapsingHeader::new("Ключи выбранных").default_open(false).show(ui, |ui| multi_keys(ui, u, actions, ed, sel));
     let _ = (TEXT, ACCENT_BG);

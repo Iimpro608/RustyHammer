@@ -80,7 +80,7 @@ pub fn even(h: &[f64], width: f64) -> Vec<f64> {
 }
 
 /// (distance across, index of the nearest sample) of (x, y) from the sampled path.
-fn nearest(samples: &[V3], x: f64, y: f64) -> (f64, usize) {
+pub(crate) fn nearest(samples: &[V3], x: f64, y: f64) -> (f64, usize) {
     let mut best = (f64::MAX, 0);
     for i in 0..samples.len().saturating_sub(1) {
         let (a, b) = (samples[i], samples[i + 1]);
@@ -155,7 +155,7 @@ fn requests(world: &mut World) {
 }
 
 /// The patch whose surface lies under (x, y) nearest to height `z`.
-fn patch_at(t: &Terrain, x: f64, y: f64, z: f64) -> Option<usize> {
+pub(crate) fn patch_at(t: &Terrain, x: f64, y: f64, z: f64) -> Option<usize> {
     let mut best: Option<(f64, usize)> = None;
     for (i, p) in t.patches.iter().enumerate() {
         if p.normal[2] < 0.5 {

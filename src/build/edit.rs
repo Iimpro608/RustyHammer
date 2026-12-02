@@ -347,8 +347,8 @@ pub fn face_set(world: &World, solid: u64, side: usize, dist: f64) -> Option<(u6
 }
 
 pub fn as_wall(world: &World, sid: u64) -> Result<Wall, String> {
-    let text = world.resource::<crate::editor::Editor>().doc.solid(sid).ok_or("нет такого браша")?.to_string();
-    let solid = crate::brushedit::parse(&text).ok_or("браш не читается")?;
+    let text = world.resource::<crate::editor::Editor>().doc.solid(sid).ok_or("нет такого блока")?.to_string();
+    let solid = crate::brushedit::parse(&text).ok_or("блок не читается")?;
     if solid.sides.iter().any(|s| s.dispinfo.is_some()) {
         return Err(FLAT.into());
     }

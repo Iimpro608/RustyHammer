@@ -36,7 +36,7 @@ impl Fix {
             Fix::Layer(_) => "Включить слой",
             Fix::AllNotOnlyMine => "Показать всё",
             Fix::FoliageNoLimit => "Без предела",
-            Fix::BrushesShowAll => "Показать браши",
+            Fix::BrushesShowAll => "Показать блоки",
         }
     }
 
@@ -119,7 +119,7 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
     let (os, ds) = (to_source(o), to_source(d));
     let (os, ds) = ([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
     let brushes = world.get_resource::<Brushes>();
-    let picked = brushes.and_then(|b| b.ray(os, ds, &none, false)).filter(|(_, t)| ground.is_none_or(|g| g as f64 + 1.0 >= *t));
+    let picked = brushes.and_then(|b| b.pick_ray(os, ds)).filter(|(_, t)| ground.is_none_or(|g| g as f64 + 1.0 >= *t));
     let front = picked.map(|(_, t)| t as f32).or(ground).unwrap_or(f32::MAX);
     if let Some(w) = filtered_ent(world, o, d, inv, front) {
         return Some(w);
@@ -151,9 +151,9 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
     if let Some((id, t, kind)) = skipped.filter(|s| (s.1 as f32) <= g + 2.0 || s.2 == "displacement" && (s.1 as f32 - g).abs() < 512.0) {
         let _ = t;
         let text = match kind {
-            "brush_hidden" => format!("Браш {id} скрыт — щелчком не выбирается"),
-            "tool_brush" => format!("Браш {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): щелчком не выбирается"),
-            _ => format!("Рельеф (браш {id}): земля карты, а не вещь — щелчком не выбирается"),
+            "brush_hidden" => format!("Блок {id} скрыт — щелчком не выбирается"),
+            "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): щелчком не выбирается"),
+            _ => "Рельеф: земля карты, а не вещь — щелчком не выбирается; её лепят в «Земля»".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
@@ -161,7 +161,7 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
         return Some(Why { code: "displacement", text: "Рельеф: земля карты, а не вещь — щелчком не выбирается".into(), id: None, fix: None });
     }
-    Some(Why { code: "ground", text: "Геометрия карты без браша в этом редакторе: не выбирается".into(), id: None, fix: None })
+    Some(Why { code: "ground", text: "Геометрия карты без блока в этом редакторе: не выбирается".into(), id: None, fix: None })
 }
 
 /// A hidden or culled entity in front of `limit`.

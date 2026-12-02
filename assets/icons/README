@@ -27,6 +27,9 @@ lamp_window                 28  Свет из окна
 lamp_street                 28  Уличный фонарь
 act_ground                  18  Поставить на землю
 act_align                   18  Встать по склону земли
+act_mirror                  18  Зеркально: отразить выбранное
+act_line_up                 18  Выровнять края или середины по одной линии
+act_spread                  18  Расставить поровну: равные промежутки
 act_focus                   18  Показать: подлететь к выбранному
 act_hide                    18  Скрыть в редакторе
 act_show                    18  Показать скрытое
@@ -85,6 +88,10 @@ ent_rope                    26  Верёвка
 ent_env_fog_controller      26  Туман
 ent_sky_camera              26  Камера 3D-неба
 ent_particles               26  Частицы, дым, пар
+ent_env_smokestack          26  Дым
+ent_env_steam               26  Пар
+ent_env_spark               26  Искры
+ent_env_cubemap             26  Точка отражений
 ent_generic                 26  Прочая сущность
 kind_tree                   14  Деревья
 kind_stump                  14  Пни, брёвна, коряги
@@ -150,6 +157,9 @@ view_2d_side                18  2D-вид сбоку
 ui_grid_smaller             14  Сетка мельче
 ui_grid_bigger              14  Сетка крупнее
 ui_snap                     14  Привязка к сетке
+view_grid                   18  Сетка на земле: размер карты в метрах
+view_markers                18  Значки сущностей над видом
+view_catalog_big            18  Каталог крупно, на месте 3D-вида
 ui_kit                      14  Мой набор моделей
 warn_floating               16  Висит над землёй
 warn_sunk                   16  Утонула в земле
@@ -157,7 +167,7 @@ warn_twin                   16  Двойник на том же месте
 warn_banned                 16  Запрещённая модель
 warn_not_static             16  Статичная без $staticprop
 warn_outside                16  Далеко за краем карты
-ent_brush                   40  Браш: кусок постройки или стены (заголовок карточки)
+ent_brush                   40  Блок: кусок постройки или стены (заголовок карточки)
 act_structure               18  Вся постройка (двойной щелчок)
 act_reach_more              14  Охват постройки больше ( ] )
 act_reach_less              14  Охват постройки меньше ( [ )
@@ -168,11 +178,11 @@ act_turn_right              18  Повернуть на 90° вправо
 act_name_structure          14  Запомнить постройку под именем
 act_apply_here              14  Применить правку всё равно сюда
 act_forget                  14  Забыть правку
-warn_stale                  16  Правка браша не нашла свой браш
+warn_stale                  16  Правка блока не нашла свой блок
 warn_height                 16  Постройка висит или утоплена
 tool_faces                  22  Грани и материал
-tool_vertex                 22  Вершины и рёбра браша
-tool_clip                   22  Разрезать браш
+tool_vertex                 22  Вершины и рёбра блока
+tool_clip                   22  Разрезать блок
 act_eyedrop                 14  Пипетка: взять вид грани
 act_fit                     14  Текстура по размеру грани
 act_align_world             14  Текстура по осям мира
@@ -205,6 +215,6 @@ ui_down                     14  Ниже в списке
 ui_locked                   14  Нельзя выбрать или изменить
 kind_terrain                14  Рельеф: земля карты
 kind_water                  14  Вода
-kind_block                  14  Блок: браш постройки или стены
+kind_block                  14  Часть постройки или стены
 view_terrain                18  Показать рельеф и его участки
 tool_terrain                22  Рельеф: кисть для земли

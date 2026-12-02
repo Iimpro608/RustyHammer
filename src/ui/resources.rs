@@ -250,6 +250,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
     let mut want_thumb: Vec<String> = Vec::new();
     let mut place: Option<String> = None;
     let mut paint: Option<String> = None;
+    let mut sound: Option<String> = None;
     let ctx = ui.ctx().clone();
     egui::ScrollArea::vertical().id_salt("res_scroll").auto_shrink([false, false]).show_rows(ui, cell.y + 4.0, rows.len().div_ceil(cols), |ui, range| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -298,8 +299,8 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                     theme::mark(ui.ctx(), format!("res:{}", e.rel), rect);
                     let what = match e.kind {
                         Kind::Model => "Щелчок — поставить на карту",
-                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или браши",
-                        Kind::Sound => "Звук",
+                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или блоки",
+                        Kind::Sound => "Щелчок — поставить звук на карту",
                     };
                     let size = content::mb(e.bytes);
                     let resp = resp.on_hover_text(format!("{}\n{} · {size}{}\n{what} · ПКМ — ещё", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default()));
@@ -307,6 +308,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                         match e.kind {
                             Kind::Model => place = Some(e.rel.clone()),
                             Kind::Material => paint = Some(e.name.clone()),
+                            Kind::Sound => sound = Some(e.rel.clone()),
                             _ => {}
                         }
                     }
@@ -356,10 +358,13 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
             u.tool = Tool::Place(p);
         }
     }
+    if let Some(s) = sound {
+        super::things::take(u, "sound", Some(s));
+    }
     if let Some(m) = paint {
         if sel.ids.is_empty() && u.tool != Tool::Faces {
             u.tool = Tool::Faces;
-            actions.last_ui = Some("Выберите грань (или браш) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
+            actions.last_ui = Some("Выберите грань (или блок) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
         } else {
             push(actions, json!({"cmd": "face", "op": "material", "material": m}));
         }

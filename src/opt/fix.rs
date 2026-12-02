@@ -37,7 +37,7 @@ pub const SHOWN: [(&str, &str); 6] = [
     ("vertexes", "Вершины"),
     ("models", "Отдельные модели"),
     ("entities", "Сущности"),
-    ("brushes", "Браши"),
+    ("brushes", "Блоки"),
 ];
 
 #[derive(Clone, Debug)]
@@ -122,7 +122,7 @@ pub fn verdict(c: &Checked) -> (Vec<String>, Option<String>) {
     // The GMod engine takes 4096 brush models, but tools and addons built for the SDK's 1024 still meet these maps.
     if let Some(&m) = c.after.get("models") {
         if m >= MODELS_SAFE * NEAR {
-            refuse.get_or_insert(format!("браш-моделей станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
+            refuse.get_or_insert(format!("частей из блоков станет {} — близко к 1024, на которые рассчитаны инструменты Source SDK", crate::limits::fmt_n(m)));
         }
     }
     for d in crate::limits::DEFS {
@@ -159,9 +159,9 @@ pub fn to_model(doc: &mut Doc, ids: &[u64]) -> Result<Vec<(u64, Option<String>, 
     let mut out = Vec::with_capacity(ids.len() * 2);
     let mut made: HashMap<u64, (u64, Vec<(String, String)>, String)> = HashMap::new();
     for &id in ids {
-        let own = doc.solid_owner(id).cloned().ok_or_else(|| format!("браш {id} уже убран"))?;
-        let src = own.entity().ok_or_else(|| format!("браш {id} мировой"))?;
-        let text = doc.solid(id).ok_or_else(|| format!("браш {id} уже убран"))?.to_string();
+        let own = doc.solid_owner(id).cloned().ok_or_else(|| format!("блок {id} уже убран"))?;
+        let src = own.entity().ok_or_else(|| format!("блок {id} мировой"))?;
+        let text = doc.solid(id).ok_or_else(|| format!("блок {id} уже убран"))?.to_string();
         if !made.contains_key(&src) {
             let mut kv: Vec<(String, String)> = doc.owner_kv(&own).unwrap_or_default().into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("id") && !k.eq_ignore_ascii_case("classname")).collect();
             kv.insert(0, ("classname".into(), "func_brush".into()));
@@ -193,12 +193,12 @@ pub fn apply(world: &mut World, ids: &[u64]) -> Result<usize, String> {
 }
 
 /// How a check build compiles: the working copy through edits.py, any other map with its project's own vbsp.
-enum Checker {
+pub(super) enum Checker {
     Wf { python: PathBuf, script: PathBuf },
     Plain(crate::plainbuild::Setup),
 }
 
-fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
+pub(super) fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static str, f64>, bool), String> {
     let (exit, leaked) = match how {
         Checker::Wf { python, script } => {
             let (code, lines) = crate::owner::run(python, script, &["check", &vmf.display().to_string(), &dir.display().to_string()])?;
@@ -228,8 +228,9 @@ fn run_check(how: &Checker, vmf: &Path, dir: &Path) -> Result<(HashMap<&'static 
 }
 
 /// Compiles the document as it is and with the change, in `out`/check, on a thread.
-pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
-    let (how, dir) = if crate::app::is_plain(world) {
+/// How this map is check-built, and the folder under its build output where check builds go.
+pub(super) fn checker(world: &World) -> Result<(Checker, PathBuf), String> {
+    Ok(if crate::app::is_plain(world) {
         let (_, s) = crate::plainbuild::current(world).ok_or("карта ещё не открыта")?;
         let s = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
         let dir = s.out.join("check");
@@ -237,7 +238,11 @@ pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
     } else {
         let paths = &world.resource::<crate::AppPaths>().0;
         (Checker::Wf { python: paths.python.clone(), script: paths.edits_py.clone() }, crate::limits::out_dir(paths).join("check"))
-    };
+    })
+}
+
+pub fn start_check(world: &mut World, fix: &mut Fix) -> Result<(), String> {
+    let (how, dir) = checker(world)?;
     let ed = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?;
     let rev = ed.revision;
     let text = ed.doc.render();

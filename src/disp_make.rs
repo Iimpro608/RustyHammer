@@ -383,7 +383,7 @@ fn without_disp(text: &str, side: usize) -> Option<String> {
 /// Why this face cannot be made into terrain, in the owner's words; None when it can.
 fn refusal(world: &World, id: u64, side: usize) -> Option<String> {
     let ed = world.resource::<Editor>();
-    let Some(text) = ed.doc.solid(id) else { return Some("браша больше нет".into()) };
+    let Some(text) = ed.doc.solid(id) else { return Some("блока больше нет".into()) };
     match ed.doc.solid_owner(id) {
         Some(SolidOwner::World) => {}
         Some(o) => {
@@ -392,9 +392,9 @@ fn refusal(world: &World, id: u64, side: usize) -> Option<String> {
                 SolidOwner::Entity(e) => ed.doc.owner_kv(&SolidOwner::Entity(*e)).and_then(|kv| kv.iter().find(|(k, _)| k == "classname").map(|(_, c)| c.clone())),
                 SolidOwner::World => None,
             };
-            return Some(format!("браш входит в «{}»: рельеф бывает только у брашей мира, такой карта не соберёт", class.unwrap_or_else(|| "сущность".into())));
+            return Some(format!("блок входит в «{}»: рельеф бывает только у блоков мира, такой карта не соберёт", class.unwrap_or_else(|| "сущность".into())));
         }
-        None => return Some("браша больше нет".into()),
+        None => return Some("блока больше нет".into()),
     }
     let lines: Vec<&str> = text.split(nl_of(text)).collect();
     let spans = side_spans(&lines);
@@ -831,7 +831,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
             }
         });
         let label = if v.tiles > v.ready { format!("Сделать рельефом ({} квадрата по ≤{} ед.)", v.tiles, TILE as i64) } else { "Сделать рельефом".to_string() };
-        let b = ui.button(label).on_hover_text("Грань станет ровной землёй, которую можно лепить кистью «Рельеф». Остальные грани этого браша в игре не видны.");
+        let b = ui.button(label).on_hover_text("Грань станет ровной землёй, которую можно лепить кистью «Рельеф». Остальные грани этого блока в игре не видны.");
         theme::mark(ui.ctx(), "disp:make", b.rect);
         if b.clicked() {
             actions.push(Action::Disp(DispReq { op: "make".into(), ..Default::default() }));
@@ -844,7 +844,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
             if s.clicked() {
                 actions.push(Action::Disp(DispReq { op: "sew".into(), ..Default::default() }));
             }
-            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной браша; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
+            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
             theme::mark(ui.ctx(), "disp:remove", r.rect);
             if r.clicked() {
                 actions.push(Action::Disp(DispReq { op: "remove".into(), ..Default::default() }));

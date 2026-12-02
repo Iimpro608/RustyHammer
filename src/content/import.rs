@@ -149,6 +149,7 @@ pub fn mdl_head(b: &[u8]) -> Result<MdlHead, String> {
 const TEX_KEYS: &[&str] = &[
     "$basetexture", "$basetexture2", "$bumpmap", "$bumpmap2", "$normalmap", "$envmapmask", "$detail", "$blendmodulatetexture", "$phongexponenttexture",
     "$lightwarptexture", "$selfillummask", "$texture2", "$basetexture3", "$basetexture4", "$iris", "$ambientoccltexture",
+    "$detail2", "$dudvmap", "$normalmap2", "$corneatexture", "$phongwarptexture", "$tintmasktexture", "$flowmap", "$flow_noise_texture", "$envmap", "$hdrcompressedtexture", "$hdrbasetexture",
 ];
 
 /// Texture paths (under materials/, no extension) a .vmt names, and a material it includes (patch shader).
@@ -160,7 +161,8 @@ pub fn vmt_refs(text: &str) -> (Vec<String>, Option<String>) {
         for c in n.children() {
             if let Some(v) = c.str() {
                 let k = c.key.to_ascii_lowercase();
-                if TEX_KEYS.contains(&k.as_str()) && !v.trim().is_empty() && !v.starts_with('_') {
+                // `$envmap env_cubemap` names no file: the map's reflection points stand in
+                if TEX_KEYS.contains(&k.as_str()) && !v.trim().is_empty() && !v.starts_with('_') && !v.eq_ignore_ascii_case("env_cubemap") {
                     tex.push(normalize(v).trim_start_matches("materials/").trim_end_matches(".vtf").to_string());
                 } else if k == "include" {
                     *include = Some(normalize(v).trim_start_matches("materials/").trim_end_matches(".vmt").to_string());

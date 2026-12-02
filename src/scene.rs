@@ -145,6 +145,8 @@ pub struct ModelInfo {
     /// Bevy-space bounds of the rest pose.
     pub min: Vec3,
     pub max: Vec3,
+    /// How far above a surface the model is set down (`ground::rest_lift`).
+    pub rest_lift: f32,
     pub tris: usize,
     /// Levels of detail in the VTX (1: the model has none).
     pub lods: usize,
@@ -272,7 +274,7 @@ pub fn mesh_solid(solid: &source_vmf::prelude::Solid, ctx: &BrushCtx, out: &mut 
         if has_disp && side.dispinfo.is_none() {
             continue;
         }
-        if mname.starts_with("tools/") {
+        if mname.starts_with("tools/") && !crate::layers::shown_tool(&mname) {
             n.skipped += 1;
             continue;
         }
@@ -474,7 +476,11 @@ pub struct SolidGeo {
     pub disp: bool,
     /// Every side a tool texture (clips, nodraw, skybox): not drawn, not pickable.
     pub tools: bool,
-    /// Some side is water: the brush belongs to the «Вода» layer, not «Браши мира».
+    /// A tool brush with the trigger texture: a zone, drawn see-through and picked like a block.
+    pub trigger: bool,
+    /// A tool brush with a clip texture: an invisible wall, drawn see-through and picked like a block.
+    pub clip: bool,
+    /// Some side is water: the brush belongs to the «Вода» layer, not «Блоки мира».
     pub water: bool,
 }
 
@@ -499,6 +505,8 @@ pub fn solid_geo(s: &source_vmf::prelude::Solid) -> SolidGeo {
         planes: planes.into_iter().flatten().map(|p| (p.n, p.d)).collect(),
         disp: s.sides.iter().any(|d| d.dispinfo.is_some()),
         tools: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")),
+        trigger: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")) && s.sides.iter().any(|d| normalize(&d.material) == crate::mech::TRIGGER_MATERIAL),
+        clip: s.sides.iter().all(|d| normalize(&d.material).starts_with("tools/")) && s.sides.iter().any(|d| matches!(normalize(&d.material).as_str(), crate::layers::CLIP_PLAYERS | crate::layers::CLIP_ALL | "tools/toolsnpcclip")),
         water: s.sides.iter().any(|d| crate::layers::of_world(&d.material) == crate::layers::Layer::Water),
     }
 }
@@ -539,6 +547,10 @@ pub struct LoadArgs {
 const SKIP_BRUSH_CLASSES: &[&str] =
     &["func_areaportal", "func_areaportalwindow", "func_viscluster", "func_occluder", "func_ladder", "func_clip_vphysics"];
 
+/// Where the first view stands, best first: maps of other games and modes (DM, TTT, CS:S, TF2) often
+/// have no info_player_start at all.
+const SPAWN_CLASSES: &[&str] = &["info_player_start", "info_player_deathmatch", "info_player_terrorist", "info_player_counterterrorist", "info_player_teamspawn"];
+
 pub const IDENT: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 pub fn is_prop_class(class: &str) -> bool {
@@ -573,7 +585,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let vmf = VmfFile::parse(&text).map_err(|e| anyhow::anyhow!("VMF: {e}"))?;
     st.vmf_parse_s = t.elapsed().as_secs_f32();
     st.entities = vmf.entities.len();
-    log(p, format!("VMF: {} сущностей, {} брашей мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
+    log(p, format!("VMF: {} сущностей, {} блоков мира, {:.1} с", vmf.entities.len(), vmf.world.solids.len(), st.vmf_parse_s));
 
     let vfs = match vfs {
         Some(v) => v,
@@ -609,15 +621,17 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .map(|g| ([g.lo[0] as f32, g.lo[1] as f32, g.lo[2] as f32], [g.hi[0] as f32, g.hi[1] as f32, g.hi[2] as f32]))
         .collect();
 
-    let mut spawn = None;
+    // rank in SPAWN_CLASSES, origin, angles
+    let mut spawn: Option<(usize, [f32; 3], [f32; 3])> = None;
     let mut model_set: HashSet<String> = HashSet::new();
     let mut static_users: HashSet<String> = HashSet::new();
     for (_, e) in doc.points() {
         let class = e.class().to_ascii_lowercase();
-        if class == "info_player_start" && spawn.is_none() {
-            if let Some(o) = e.vec3("origin") {
-                let a = e.vec3("angles").unwrap_or([0.0; 3]);
-                spawn = Some((o, a));
+        if let Some(rank) = SPAWN_CLASSES.iter().position(|c| *c == class) {
+            if spawn.is_none_or(|s| rank < s.0) {
+                if let Some(o) = e.vec3("origin") {
+                    spawn = Some((rank, o, e.vec3("angles").unwrap_or([0.0; 3])));
+                }
             }
         }
         if let Some(m) = prop_model(e) {
@@ -649,7 +663,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     }
 
     // brushes and displacements, merged per material and 4096-unit cell
-    set_stage(p, "Браши и дисплейсменты", solids.len());
+    set_stage(p, "Блоки и дисплейсменты", solids.len());
     let t = Instant::now();
     let mat_size = |name: &str| -> (u32, u32) {
         batch
@@ -743,9 +757,9 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let world_bvh = Arc::new(Bvh::new(world_tris));
     let water_bvh = Arc::new(Bvh::new(water_tris));
     st.brushes_s = t.elapsed().as_secs_f32();
-    log(p, format!("Браши: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
+    log(p, format!("Блоки: {} граней, {} дисплейсментов, {} треугольников, {:.1} с", st.brush_faces, st.disp_faces, st.world_tris, st.brushes_s));
 
-    let spawn = spawn.map(|(o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
+    let spawn = spawn.map(|(_, o, a)| (Vec3::from_array(to_bevy32([o[0], o[1], o[2] + 64.0])), a[0], a[1]));
     st.total_s = t0.elapsed().as_secs_f32();
     st.models_missing.sort();
     st.models_failed.sort();
@@ -921,24 +935,33 @@ pub fn build_assets(
                 let mut lo = Vec3::splat(f32::MAX);
                 let mut hi = Vec3::splat(f32::MIN);
                 let mut tris = Vec::new();
+                // the lowest top of any face that looks up: a floor ornament or a rug has one at its very bottom
+                let mut up_face = f32::MAX;
                 for sm in m.meshes {
                     let mats: Vec<String> = sm.materials.iter().map(|c| choice.get(c).cloned().unwrap_or_default()).collect();
                     let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
+                    let nrm: Vec<[f32; 3]> = sm.nrm.iter().map(|p| to_bevy32(*p)).collect();
                     for v in &pos {
                         lo = lo.min(Vec3::from_array(*v));
                         hi = hi.max(Vec3::from_array(*v));
                     }
                     for t in sm.idx.chunks_exact(3) {
-                        tris.push([Vec3::from_array(pos[t[0] as usize]), Vec3::from_array(pos[t[1] as usize]), Vec3::from_array(pos[t[2] as usize])]);
+                        let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(pos[t[k] as usize]));
+                        let up = (0..3).filter_map(|k| nrm.get(t[k] as usize)).map(|n| n[1]).sum::<f32>() / 3.0;
+                        if up > 0.5 {
+                            up_face = up_face.min(a.y.max(b.y).max(c.y));
+                        }
+                        tris.push([a, b, c]);
                     }
-                    let mesh = MeshCpu { pos, nrm: sm.nrm.iter().map(|p| to_bevy32(*p)).collect(), uv: sm.uv, color: None, idx: sm.idx };
+                    let mesh = MeshCpu { pos, nrm, uv: sm.uv, color: None, idx: sm.idx };
                     parts.push((mesh, mats));
                 }
                 if lo.x > hi.x {
                     lo = Vec3::ZERO;
                     hi = Vec3::ZERO;
                 }
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
+                let rest_lift = crate::ground::rest_lift(up_face - lo.y);
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -958,6 +981,7 @@ pub fn build_assets(
                     tris: 12,
                     lods: 1,
                     card_share: 0.0,
+                    rest_lift: 0.0,
                     error: Some(msg.clone()),
                 };
                 (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))

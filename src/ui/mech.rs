@@ -1,0 +1,866 @@
+//! «Механизмы» in the card: a door's settings in plain words, «Сделать дверью» for blocks, zones, and
+//! «Что происходит» — the links of a thing, added by clicking the target in the view.
+
+use std::collections::HashSet;
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+
+use super::{UiState, theme};
+use crate::actions::{Action, Actions};
+use crate::doc::{Head, fmt_num};
+use crate::editor::{self, Editor};
+use crate::mech::{self, Index, Kind, MechReq};
+use crate::outputs::IoReq;
+
+#[derive(Default)]
+pub struct MechUi {
+    ix: Option<Index>,
+    /// Choosing the target of a new action: the source and its moment (the output).
+    pub pick: Option<(u64, String)>,
+    /// The thing under the pointer while choosing.
+    pub hover: Option<u64>,
+    /// The target is chosen, the action not yet: source, moment, target.
+    pub chosen: Option<(u64, String, u64)>,
+    moment: usize,
+    delay: f32,
+    name: Option<(u64, String)>,
+    /// A number being dragged: entity, key, value.
+    drag: Option<(u64, &'static str, f32)>,
+    /// The «Блок» tool draws a zone.
+    pub zone: bool,
+    /// The «Блок» tool draws an invisible wall; for NPCs too when `clip_all`.
+    pub clip: bool,
+    pub clip_all: bool,
+    /// The layer of invisible walls and zones is switched off in the view.
+    pub helpers_off: bool,
+    /// The end of the selected mechanism's way being dragged in the view: entity, way so far.
+    pub end_drag: Option<(u64, f64)>,
+    /// Where the pointer pressed on the grip, until it moves.
+    pub end_press: Option<Vec2>,
+}
+
+/// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
+/// turn on its plane (grid 8 units / 5°, Ctrl free). The release writes it as one step; Esc drops it.
+/// Returns whether the view's input was taken.
+fn end_grip(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, esc: bool) -> Option<bool> {
+    // the grip is drawn only for the selected mechanism, with the selecting tools, while no motion plays
+    let shown = matches!(world.resource::<UiState>().tool, super::Tool::Select | super::Tool::Move | super::Tool::Rotate)
+        && world.resource::<UiState>().mech.pick.is_none()
+        && mech::preview_phase(world.resource::<mech::Preview>()).is_none();
+    let end = world.get_resource::<mech::Lines>().and_then(|l| l.end).filter(|_| shown);
+    let stale = world.resource::<UiState>().mech.end_drag.is_some_and(|d| end.is_none_or(|e| e.id != d.0));
+    if stale {
+        world.resource_mut::<UiState>().mech.end_drag = None;
+    }
+    let end = end?;
+    let held = world.resource::<ButtonInput<MouseButton>>().pressed(MouseButton::Left);
+    let free = {
+        let k = world.resource::<ButtonInput<KeyCode>>();
+        k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight)
+    };
+    let src = |v: Vec3| {
+        let s = crate::scene::to_source(v);
+        [s[0] as f64, s[1] as f64, s[2] as f64]
+    };
+    let dragging = world.resource::<UiState>().mech.end_drag.is_some_and(|d| d.0 == end.id);
+    if !dragging {
+        if !pressed || over_ui {
+            return None;
+        }
+        let (_, r) = ray?;
+        let (o, d) = (src(r.origin), src(*r.direction));
+        let g = end.moved(end.c, end.now());
+        let w = [g[0] - o[0], g[1] - o[1], g[2] - o[2]];
+        let t = w[0] * d[0] + w[1] * d[1] + w[2] * d[2];
+        let off = [w[0] - d[0] * t, w[1] - d[1] * t, w[2] - d[2] * t];
+        // the grip's sphere, a little larger far away so it stays easy to hit
+        if t <= 0.0 || (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt() > (10.0f64).max(t * 0.015) {
+            return None;
+        }
+        world.resource_mut::<UiState>().mech.end_drag = Some((end.id, end.now()));
+        world.resource_mut::<UiState>().mech.end_press = ray.map(|r| r.0);
+        return Some(true);
+    }
+    if esc {
+        world.resource_mut::<UiState>().mech.end_drag = None;
+        return Some(true);
+    }
+    if held {
+        // the grip moves once the pointer does: a press and release in place leaves the way as it was
+        let at = ray.map(|r| r.0);
+        let still = world.resource::<UiState>().mech.end_press.zip(at).is_some_and(|(a, b)| a.distance(b) < 3.0);
+        if still {
+            return Some(true);
+        }
+        world.resource_mut::<UiState>().mech.end_press = None;
+        if let Some(v) = ray.and_then(|(_, r)| end.value_at(src(r.origin), src(*r.direction), free)) {
+            world.resource_mut::<UiState>().mech.end_drag = Some((end.id, v));
+        }
+        return Some(true);
+    }
+    let v = world.resource_mut::<UiState>().mech.end_drag.take()?.1;
+    let h = world.resource::<Editor>().doc.head(end.id)?;
+    if (v - end.now()).abs() > 1e-6 {
+        let kv = end.keys(&h, v).into_iter().map(|(k, v)| (k.to_string(), serde_json::Value::String(v))).collect();
+        world.resource_mut::<Actions>().push(Action::Io(IoReq::Set { id: end.id, kv }));
+    }
+    Some(true)
+}
+
+/// Whether the selected blocks are one kind of invisible wall, every side of every one: Some(true) when it
+/// stops NPCs too. A mix is neither: the card offers to make it one.
+fn clip_of(ed: &Editor, ids: &[u64]) -> Option<bool> {
+    let mut mats: HashSet<String> = HashSet::new();
+    for id in ids {
+        let text = ed.doc.solid(*id)?;
+        mats.extend(crate::brushedit::side_kvs(text).iter().map(|kv| crate::vfs::normalize(kv.iter().find(|(k, _)| k == "material").map(|(_, v)| v.as_str()).unwrap_or(""))));
+    }
+    match (mats.len(), mats.iter().next().map(String::as_str)) {
+        (1, Some(crate::layers::CLIP_ALL)) => Some(true),
+        (1, Some(crate::layers::CLIP_PLAYERS)) => Some(false),
+        _ => None,
+    }
+}
+
+/// What an invisible wall is, in one sentence.
+pub const CLIP_WHAT: &str = "В игре её не видно, но сквозь неё не пройти; пули и брошенные вещи пролетают.";
+
+/// «Невидимая стена» on the card of selected blocks: make them one, switch who it stops, or show them again.
+fn clip_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) {
+    let ids: Vec<u64> = v.ids.iter().copied().collect();
+    let now = clip_of(ed, &ids);
+    theme::rule(ui);
+    theme::section(ui, "Невидимая стена");
+    ui.label(theme::faint(CLIP_WHAT));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        if now.is_some() {
+            ui.label(super::kb("Не пускает"));
+        }
+        for (all, label, tip) in [(false, "только игроков", "Игроки упираются; NPC и машины проходят"), (true, "игроков и NPC", "Не проходит никто живой")] {
+            let label = if now.is_some() { label.to_string() } else { format!("Сделать невидимой: {label}") };
+            if chip(ui, u, &format!("clip:{}", if all { "all" } else { "players" }), &label, now == Some(all), tip) && now != Some(all) {
+                actions.push(Action::Mech(MechReq::Clip { all, ids: None, material: None }));
+            }
+        }
+    });
+    if now.is_some() {
+        let r = ui.button("Сделать видимой").on_hover_text("Блок получит обычный материал и станет виден в игре");
+        named(ui, "mech:clip:show", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Clip { all: false, ids: None, material: Some(u.block_material.clone()) }));
+        }
+    }
+    let mut shown = !u.mech.helpers_off;
+    let r = ui.checkbox(&mut shown, "Показывать в редакторе невидимые стены и зоны");
+    named(ui, "mech:helpers", &r);
+    if shown == u.mech.helpers_off {
+        let l = vec![crate::layers::Layer::Helpers.code().to_string()];
+        actions.push(Action::Layers { show: shown.then(|| l.clone()), hide: (!shown).then_some(l), only: None, only_mine: None });
+    }
+}
+
+fn index<'a>(m: &'a mut MechUi, ed: &Editor) -> &'a Index {
+    if m.ix.as_ref().is_none_or(|ix| ix.rev != ed.doc.links_rev()) {
+        m.ix = Some(mech::index(&ed.doc, ed.doc.links_rev()));
+    }
+    m.ix.as_ref().unwrap()
+}
+
+fn set(actions: &mut Actions, id: u64, pairs: &[(&str, String)]) {
+    let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone()))).collect();
+    actions.push(Action::Io(IoReq::Set { id, kv }));
+}
+
+fn committed(r: &egui::Response) -> bool {
+    r.drag_stopped() || (r.changed() && !r.dragged())
+}
+
+/// A number of a thing, written when the drag ends or the typed value is taken.
+#[allow(clippy::too_many_arguments)]
+fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key: &'static str, cur: f64, range: std::ops::RangeInclusive<f32>, suffix: &str, tip: &str) {
+    let mut v = match m.drag {
+        Some((i, k, v)) if i == id && k == key => v,
+        _ => cur as f32,
+    };
+    // a value from the file outside the range is shown clamped, not written back clamped
+    let outside = !range.contains(&(cur as f32));
+    let r = ui.add(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1).suffix(suffix)).on_hover_text(tip);
+    theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
+    if r.dragged() {
+        m.drag = Some((id, key, v));
+    }
+    let touched = r.drag_stopped() || r.lost_focus();
+    if committed(&r) && (!outside || touched) {
+        m.drag = None;
+        if (v as f64 - cur).abs() > 1e-4 {
+            set(actions, id, &[(key, fmt_num(v))]);
+        }
+    }
+}
+
+fn chip(ui: &mut egui::Ui, u: &UiState, mark: &str, label: &str, on: bool, tip: &str) -> bool {
+    let r = theme::chip(ui, &u.icons, None, label, None, on);
+    named(ui, &format!("mech:{mark}"), &r);
+    r.on_hover_text(tip).clicked()
+}
+
+/// Names a widget for the port and the lessons; one a lesson step points at scrolls itself into view, the
+/// card is longer than the window and a beginner would not look below.
+fn named(ui: &egui::Ui, name: &str, r: &egui::Response) {
+    theme::mark(ui.ctx(), name.to_string(), r.rect);
+    if crate::lessons::points_at(ui.ctx(), name) {
+        r.scroll_to_me(None);
+    }
+}
+
+fn with_flag(h: &Head, flag: u32, on: bool) -> String {
+    let f = mech::flags(h);
+    (if on { f | flag } else { f & !flag }).to_string()
+}
+
+/// A thing's name for a row: its own name, else what it is and its number.
+fn title(ix: &Index, id: u64) -> String {
+    match ix.info.get(&id) {
+        Some((_, _, shown)) if !shown.is_empty() => shown.clone(),
+        Some((class, _, _)) => format!("{} №{id}", ix.heads.get(&id).map_or_else(|| mech::kind_of(class).word(), mech::word_of)),
+        None => format!("№{id}"),
+    }
+}
+
+// ------------------------------------------------------------------------------------------ cards
+
+/// Under the card of a point entity: the door's settings and its links.
+pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64) {
+    let Some(h) = ed.doc.head(id) else { return };
+    if h.class().eq_ignore_ascii_case("prop_door_rotating") {
+        theme::rule(ui);
+        door(ui, u, actions, id, &h);
+    }
+    if h.class().eq_ignore_ascii_case(crate::ladder::CLASS) {
+        super::ladder::card(ui, u, actions, ed, id);
+    }
+    links(ui, u, actions, ed, id, &h);
+}
+
+/// The one entity the selected blocks belong to, with its head.
+fn brush_owner(ed: &Editor, v: &crate::brushes::BrushView) -> Option<(u64, Head)> {
+    if v.ids.is_empty() || v.water.is_some() {
+        return None;
+    }
+    let owners: HashSet<Option<u64>> = v.ids.iter().map(|s| ed.doc.solid_owner(*s).and_then(|o| o.entity())).collect();
+    let one = (owners.len() == 1).then(|| owners.into_iter().next().flatten()).flatten();
+    one.and_then(|id| ed.doc.head(id).map(|h| (id, h)))
+}
+
+/// Over the card of selected blocks that are a mechanism or a zone: its settings and links come first, they
+/// are what the blocks are for. Returns whether it drew them.
+pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) -> bool {
+    let Some((id, h)) = brush_owner(ed, v) else { return false };
+    let kind = mech::kind_of(h.class());
+    if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone | Kind::Breakable) {
+        return false;
+    }
+    match kind {
+        Kind::Zone => zone(ui, u, actions, id, &h),
+        Kind::Breakable => breakable(ui, u, actions, id, &h, v),
+        _ => brush_mech(ui, u, actions, id, &h, v),
+    }
+    links(ui, u, actions, ed, id, &h);
+    theme::rule(ui);
+    true
+}
+
+/// Under the card of plain blocks: make them a mechanism.
+pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) {
+    if v.ids.is_empty() || v.water.is_some() {
+        return;
+    }
+    let head = brush_owner(ed, v);
+    theme::rule(ui);
+    theme::section(ui, "Механизм");
+    ui.label(theme::faint("Блоки станут одной вещью, которая в игре двигается или ломается."));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for m in mech::MECHS {
+            let label = match m.key {
+                "slide" | "swing" => format!("Сделать дверью: {}", if m.key == "slide" { "едет" } else { "на петлях" }),
+                _ => m.label.to_string(),
+            };
+            if chip(ui, u, &format!("make:{}", m.key), &label, false, m.what) {
+                actions.push(Action::Mech(MechReq::Make { kind: m.key.into(), ids: None }));
+            }
+        }
+    });
+    let r = theme::chip(ui, &u.icons, None, "Приставить лестницу…", None, false);
+    named(ui, "mech:ladder", &r);
+    if super::cutout::taken(&r.on_hover_text("Лестница, по которой лезут вверх по этой стене: нажмите на стену внизу и тяните вверх")) {
+        actions.tool_req = Some(crate::actions::ToolReq::Ladder);
+    }
+    if head.as_ref().is_none_or(|(_, h)| h.class().eq_ignore_ascii_case("func_detail")) {
+        clip_block(ui, u, actions, ed, v);
+    }
+    // a foreign brush entity with outputs of its own still shows them
+    if let Some((id, h)) = head.filter(|(_, h)| !h.conn.is_empty()) {
+        links(ui, u, actions, ed, id, &h);
+    }
+}
+
+fn door(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    theme::section(ui, "Дверь");
+    let dir = mech::num(h, "opendir", 0.0) as i32;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Открывается"));
+        for (v, label, tip) in [
+            (1, "от себя", "Только в одну сторону: от лицевой стороны двери"),
+            (2, "на себя", "Только в другую сторону: к лицевой стороне двери"),
+            (0, "в обе стороны", "От того, кто открывает, с какой бы стороны он ни стоял"),
+        ] {
+            if chip(ui, u, &format!("opendir:{v}"), label, dir == v, tip) && dir != v {
+                set(actions, id, &[("opendir", v.to_string())]);
+            }
+        }
+    });
+    egui::Grid::new("door_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Угол"));
+        number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 10.0..=180.0, "°", "На сколько градусов открывается");
+        ui.end_row();
+        ui.label(super::kb("Скорость"));
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 10.0..=1000.0, "", "Градусов в секунду; 100 — обычная дверь");
+        ui.end_row();
+    });
+    common(ui, u, actions, id, h, "returndelay", false);
+    preview_button(ui, actions, id);
+}
+
+/// «Заперта» and «Закрывается сама через … с»: the wait key is `returndelay` on a prop door, `wait` on a
+/// brush door, −1 for never.
+fn common(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, wait_key: &'static str, toggle_flag: bool) {
+    let locked = mech::flags(h) & mech::SF_DOOR_LOCKED != 0;
+    let mut l = locked;
+    let r = ui.checkbox(&mut l, "Заперта").on_hover_text("Не открывается, пока её не отопрут действием «Отпереть»");
+    theme::mark(ui.ctx(), "mech:locked", r.rect);
+    if l != locked {
+        set(actions, id, &[("spawnflags", with_flag(h, mech::SF_DOOR_LOCKED, l))]);
+    }
+    let wait = mech::num(h, wait_key, -1.0);
+    ui.horizontal(|ui| {
+        let mut auto = wait >= 0.0;
+        let r = ui.checkbox(&mut auto, "Закрывается сама через");
+        theme::mark(ui.ctx(), "mech:autoclose", r.rect);
+        if auto != (wait >= 0.0) {
+            let mut kv = vec![(wait_key, if auto { "3".to_string() } else { "-1".to_string() })];
+            // the Toggle flag keeps a brush door where it is until used again
+            if toggle_flag {
+                kv.push(("spawnflags", with_flag(h, mech::SF_DOOR_TOGGLE, !auto)));
+            }
+            set(actions, id, &kv);
+        }
+        // shown from the next frame: the field would clamp the −1 of «never» and write it as 0
+        if wait >= 0.0 {
+            number(ui, &mut u.mech, actions, id, wait_key, wait, 0.0..=600.0, " с", "Сколько секунд стоит открытой");
+        }
+    });
+}
+
+fn preview_button(ui: &mut egui::Ui, actions: &mut Actions, id: u64) {
+    let r = ui.button("Показать движение").on_hover_text("Проиграть в окне, как она откроется и закроется");
+    theme::mark(ui.ctx(), "mech:preview", r.rect);
+    if r.clicked() {
+        actions.push(Action::Mech(MechReq::Preview { id }));
+    }
+}
+
+/// Directions a block can move: up, down, and both ways along its long side.
+fn directions(lo: [f64; 3], hi: [f64; 3]) -> [(&'static str, &'static str); 4] {
+    if hi[0] - lo[0] >= hi[1] - lo[1] {
+        [("Вверх", "-90 0 0"), ("Вниз", "90 0 0"), ("Вбок ←", "0 180 0"), ("Вбок →", "0 0 0")]
+    } else {
+        [("Вверх", "-90 0 0"), ("Вниз", "90 0 0"), ("Вбок ←", "0 270 0"), ("Вбок →", "0 90 0")]
+    }
+}
+
+fn same_dir(a: &str, b: &str) -> bool {
+    let p = |s: &str| -> Vec<f64> { s.split_whitespace().filter_map(|t| t.parse().ok()).collect() };
+    let (x, y) = (p(a), p(b));
+    x.len() == 3 && y.len() == 3 && {
+        let (d, e) = (mech::dir_of([x[0], x[1], x[2]]), mech::dir_of([y[0], y[1], y[2]]));
+        (0..3).all(|k| (d[k] - e[k]).abs() < 1e-3)
+    }
+}
+
+/// «Лифт»: how high it goes and how fast; its buttons show under «Что с ней делают».
+fn lift(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, v: &crate::brushes::BrushView) {
+    theme::section(ui, "Лифт");
+    ui.label(theme::faint("Нажали кнопку у любой остановки — лифт едет к другой. Голубая рамка в окне — где он остановится наверху; шар на ней тянут мышью."));
+    let span = mech::slide_span(v.lo, v.hi, [0.0, 0.0, 1.0]);
+    egui::Grid::new("lift_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Поднимается на"));
+        let mut up = match u.mech.drag {
+            Some((i, "lip", x)) if i == id => x,
+            _ => mech::lift_travel(h, v.lo, v.hi) as f32,
+        };
+        let r = ui.add(egui::DragValue::new(&mut up).range(8.0..=8192.0).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text("Сколько проедет вверх от нижней остановки");
+        theme::mark(ui.ctx(), "mech:num:travel", r.rect);
+        if r.dragged() {
+            u.mech.drag = Some((id, "lip", up));
+        }
+        if committed(&r) {
+            u.mech.drag = None;
+            set(actions, id, &[("lip", fmt_num((span - up as f64) as f32))]);
+        }
+        ui.end_row();
+        ui.label(super::kb("Скорость"));
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 80.0), 8.0..=1000.0, " ед./с", "Единиц в секунду");
+        ui.end_row();
+    });
+    preview_button(ui, actions, id);
+}
+
+/// «Подъёмный мост»: which end its hinge is at, how far it rises and how fast.
+fn bridge(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, v: &crate::brushes::BrushView) {
+    theme::section(ui, "Подъёмный мост");
+    ui.label(theme::faint("Игрок нажимает E, глядя на мост, — он поднимается или опускается; «Открыть» — поднять, «Закрыть» — опустить. Голубая рамка — мост поднятый; шар на ней тянут мышью."));
+    let end = mech::bridge_end(h, v.lo, v.hi);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Петли"));
+        for (at, label) in [(0, "у этого края"), (1, "у того края")] {
+            if chip(ui, u, &format!("bridge:end:{at}"), label, end == at, "Красная линия в окне — петли; мост поднимается вокруг неё") && end != at {
+                let (o, f) = mech::bridge_hinge(v.lo, v.hi, at);
+                let keep = mech::flags(h) & !(mech::SF_ROT_X | mech::SF_ROT_Y | mech::SF_ROT_REVERSE);
+                set(actions, id, &[("origin", format!("{} {} {}", fmt_num(o[0] as f32), fmt_num(o[1] as f32), fmt_num(o[2] as f32))), ("spawnflags", (keep | f).to_string())]);
+            }
+        }
+    });
+    egui::Grid::new("bridge_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Угол"));
+        number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 5.0..=180.0, "°", "На сколько градусов поднимается");
+        ui.end_row();
+        ui.label(super::kb("Скорость"));
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 40.0), 5.0..=500.0, "", "Градусов в секунду");
+        ui.end_row();
+    });
+    preview_button(ui, actions, id);
+}
+
+fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, v: &crate::brushes::BrushView) {
+    match mech::mech_kind(h) {
+        "lift" => return lift(ui, u, actions, id, h, v),
+        "bridge" => return bridge(ui, u, actions, id, h, v),
+        _ => {}
+    }
+    let class = h.class().to_ascii_lowercase();
+    let (lo, hi) = (v.lo, v.hi);
+    let title = match class.as_str() {
+        "func_door" => "Дверь, которая едет",
+        "func_door_rotating" => "Дверь на петлях",
+        "func_button" => "Кнопка",
+        _ => "Подвижная часть",
+    };
+    theme::section(ui, title);
+    match class.as_str() {
+        "func_door" | "func_movelinear" => {
+            let cur = h.get("movedir").unwrap_or("0 0 0").to_string();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(super::kb("Куда"));
+                for (label, d) in directions(lo, hi) {
+                    if chip(ui, u, &format!("dir:{label}"), label, same_dir(&cur, d), "Стрелка в окне показывает, куда она поедет") && !same_dir(&cur, d) {
+                        set(actions, id, &[("movedir", d.to_string())]);
+                    }
+                }
+            });
+            egui::Grid::new("slide_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.label(super::kb("Насколько"));
+                if class == "func_door" {
+                    // the engine takes the size along the way less the lip; the card speaks of the way itself
+                    let d = mech::dir_of(mech::num3(h, "movedir"));
+                    let span = mech::slide_span(lo, hi, d);
+                    let lip = mech::num(h, "lip", 0.0);
+                    let mut dist = match u.mech.drag {
+                        Some((i, "lip", x)) if i == id => x,
+                        _ => (span - lip) as f32,
+                    };
+                    let r = ui.add(egui::DragValue::new(&mut dist).range(1.0..=(span.max(2.0) as f32 * 2.0)).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text("Сколько проедет");
+                    theme::mark(ui.ctx(), "mech:num:distance", r.rect);
+                    if r.dragged() {
+                        u.mech.drag = Some((id, "lip", dist));
+                    }
+                    if committed(&r) {
+                        u.mech.drag = None;
+                        set(actions, id, &[("lip", fmt_num((span - dist as f64) as f32))]);
+                    }
+                } else {
+                    number(ui, &mut u.mech, actions, id, "movedistance", mech::num(h, "movedistance", 100.0), 1.0..=8192.0, " ед.", "Сколько проедет");
+                }
+                ui.end_row();
+                ui.label(super::kb("Скорость"));
+                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=2000.0, " ед./с", "Единиц в секунду");
+                ui.end_row();
+            });
+            if class == "func_door" {
+                common(ui, u, actions, id, h, "wait", true);
+            } else {
+                ui.label(theme::faint("Едет по действию «Поехать» и возвращается по «Вернуться»: добавьте их кнопке или зоне."));
+            }
+        }
+        "func_door_rotating" => {
+            let o = mech::num3(h, "origin");
+            let f = mech::flags(h);
+            let axis = if f & mech::SF_ROT_X != 0 { 1 } else if f & mech::SF_ROT_Y != 0 { 2 } else { 0 };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(super::kb("Петли"));
+                for (at, (p, ax)) in mech::hinges(lo, hi).into_iter().enumerate() {
+                    let label = ["с одного края", "с другого края", "снизу", "сверху"][at];
+                    let on = ax == axis && (0..3).all(|k| (p[k] - o[k]).abs() < 0.5);
+                    if chip(ui, u, &format!("hinge:{at}"), label, on, "Красная линия в окне — петли") && !on {
+                        actions.push(Action::Mech(MechReq::Hinge { id, at }));
+                    }
+                }
+            });
+            egui::Grid::new("swing_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.label(super::kb("Угол"));
+                number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 1.0..=360.0, "°", "На сколько градусов поворачивается");
+                ui.end_row();
+                ui.label(super::kb("Скорость"));
+                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=1000.0, "", "Градусов в секунду");
+                ui.end_row();
+            });
+            let rev = f & mech::SF_ROT_REVERSE != 0;
+            let mut r2 = rev;
+            let r = ui.checkbox(&mut r2, "В другую сторону");
+            theme::mark(ui.ctx(), "mech:reverse", r.rect);
+            if r2 != rev {
+                set(actions, id, &[("spawnflags", with_flag(h, mech::SF_ROT_REVERSE, r2))]);
+            }
+            common(ui, u, actions, id, h, "wait", true);
+        }
+        _ => {
+            egui::Grid::new("button_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+                ui.label(super::kb("Снова через"));
+                number(ui, &mut u.mech, actions, id, "wait", mech::num(h, "wait", 1.0).max(0.0), 0.0..=600.0, " с", "Через сколько секунд её можно нажать снова");
+                ui.end_row();
+            });
+            let locked = mech::flags(h) & mech::SF_DOOR_LOCKED != 0;
+            let mut l = locked;
+            let r = ui.checkbox(&mut l, "Заперта").on_hover_text("Не нажимается, пока её не отопрут");
+            theme::mark(ui.ctx(), "mech:locked", r.rect);
+            if l != locked {
+                set(actions, id, &[("spawnflags", with_flag(h, mech::SF_DOOR_LOCKED, l))]);
+            }
+            ui.label(theme::faint("Игрок нажимает E, глядя на неё. Что она делает — ниже, в «Что происходит»."));
+            return;
+        }
+    }
+    preview_button(ui, actions, id);
+}
+
+/// «Ломается»: what it is made of, how hard it is, what the player will see, and a glass look for glass.
+fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, v: &crate::brushes::BrushView) {
+    theme::section(ui, "Ломается");
+    let code = mech::num(h, "material", 1.0) as i32;
+    let health = mech::num(h, "health", 1.0);
+    let mat = mech::break_mat(code);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Из чего"));
+        for m in mech::BREAK_MATS {
+            let tip = format!("Звук и куски, на которые разлетится: {}", m.pieces);
+            if chip(ui, u, &format!("break:mat:{}", m.code), m.word, m.code == code, &tip) && m.code != code {
+                set(actions, id, &[("material", m.code.to_string())]);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Прочность"));
+        for (at, (label, tip, hp)) in mech::STRENGTHS.iter().enumerate() {
+            let on = (health - hp).abs() < 0.5;
+            if chip(ui, u, &format!("break:strength:{at}"), label, on, tip) && !on {
+                set(actions, id, &[("health", fmt_num(*hp as f32))]);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(theme::faint("точнее:"));
+        number(ui, &mut u.mech, actions, id, "health", health, 1.0..=10000.0, "", "Сколько урона выдержит; удар монтировкой — около 25");
+    });
+    let glass_look = v.mats.iter().all(|(m, _)| {
+        let m = m.to_ascii_lowercase();
+        m.contains("glass") || m.contains("window")
+    });
+    if code == 0 && !glass_look {
+        let r = ui.button("Сделать похожим на стекло").on_hover_text("Все стороны получат прозрачное оконное стекло");
+        named(ui, "mech:break:glasslook", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Look { material: mech::GLASS_LOOK.into() }));
+        }
+    }
+    ui.label(theme::faint(format!("В игре: когда наберёт {} урона, разлетится — {}. Что при этом случится — ниже, «Когда разбили».", fmt_num(health as f32), mat.map_or("куски", |m| m.pieces))));
+    let r = ui.button("Показать, как разобьётся").on_hover_text("Проиграть в окне, как он разлетится на куски");
+    theme::mark(ui.ctx(), "mech:preview", r.rect);
+    if r.clicked() {
+        actions.push(Action::Mech(MechReq::Preview { id }));
+    }
+}
+
+fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    theme::section(ui, "Зона");
+    ui.label(theme::faint("Невидимая в игре. Срабатывает, когда в неё входят; что при этом происходит — ниже."));
+    let once = h.class().eq_ignore_ascii_case("trigger_once");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Срабатывает"));
+        if chip(ui, u, "zone:many", "каждый раз", !once, "Каждый раз, когда в неё входят") && once {
+            set(actions, id, &[("classname", "trigger_multiple".into()), ("wait", "1".into())]);
+        }
+        if chip(ui, u, "zone:once", "один раз", once, "Только в первый раз; потом зона исчезает") && !once {
+            set(actions, id, &[("classname", "trigger_once".into())]);
+        }
+    });
+    let all = mech::flags(h) & mech::SF_TRIGGER_ALL != 0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("На кого"));
+        if chip(ui, u, "zone:players", "игроки", !all, "Только игроки") && all {
+            set(actions, id, &[("spawnflags", with_flag(h, mech::SF_TRIGGER_ALL, false))]);
+        }
+        if chip(ui, u, "zone:all", "всё", all, "Игроки, NPC и предметы") && !all {
+            set(actions, id, &[("spawnflags", with_flag(h, mech::SF_TRIGGER_ALL | mech::SF_TRIGGER_CLIENTS, true))]);
+        }
+    });
+}
+
+// ------------------------------------------------------------------------------------------ links
+
+fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
+    let moments = mech::moments(h.class());
+    let ix = index(&mut u.mech, ed).clone_view(id);
+    let kind = mech::kind_of(h.class());
+    if moments.is_empty() && ix.links.is_empty() && ix.incoming.is_empty() && kind == Kind::Other && mech::shown_name(h).is_empty() {
+        return;
+    }
+    theme::rule(ui);
+    // the plain name; the map name follows it, and so does every link to the thing
+    ui.horizontal(|ui| {
+        ui.label(super::kb("Имя"));
+        let cur = mech::shown_name(h);
+        if u.mech.name.as_ref().is_none_or(|n| n.0 != id) {
+            u.mech.name = Some((id, cur.clone()));
+        }
+        let buf = &mut u.mech.name.as_mut().unwrap().1;
+        let r = ui.add(egui::TextEdit::singleline(buf).hint_text("без имени").desired_width(ui.available_width() - 8.0));
+        theme::mark(ui.ctx(), "mech:name", r.rect);
+        if r.lost_focus() && buf.trim() != cur && !buf.trim().is_empty() {
+            actions.push(Action::Mech(MechReq::Rename { id, name: buf.trim().to_string() }));
+        }
+        if !r.has_focus() && !r.lost_focus() && *buf != cur {
+            *buf = cur;
+        }
+    });
+    if !moments.is_empty() || !ix.links.is_empty() {
+        theme::section(ui, "Что происходит");
+        if ix.links.is_empty() {
+            ui.label(theme::faint("Пока ничего. «Добавить действие» — и щёлкните в окне по вещи, с которой это сделать."));
+        }
+        for l in &ix.links {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                ui.label(egui::RichText::new(format!("{} →", l.moment)).color(theme::TEXT_DIM));
+                let broken = l.targets.is_empty() && !l.row.target.starts_with('!');
+                let t = egui::RichText::new(&l.target_name).color(if broken { theme::WARN } else { theme::ACCENT });
+                let r = ui.add(egui::Label::new(t).sense(egui::Sense::click())).on_hover_text(if broken { "Такой вещи на карте нет" } else { "Щелчок — выбрать её" });
+                theme::mark(ui.ctx(), format!("mech:link:{}:target", l.index), r.rect);
+                if r.clicked() && l.targets.len() == 1 {
+                    actions.push(Action::Mech(MechReq::Select { id: l.targets[0], focus: false }));
+                }
+                let mut act = format!("→ {}", l.act);
+                if l.row.delay_s() > 0.0 {
+                    act.push_str(&format!(" через {} с", fmt_num(l.row.delay_s())));
+                }
+                ui.label(act);
+                let x = ui.small_button("×").on_hover_text("Убрать это действие");
+                theme::mark(ui.ctx(), format!("mech:link:{}:remove", l.index), x.rect);
+                if x.clicked() {
+                    actions.push(Action::Mech(MechReq::Unlink { from: id, index: l.index }));
+                }
+            });
+        }
+        if !moments.is_empty() {
+            add_row(ui, u, actions, ed, id, moments);
+        }
+    }
+    if !ix.incoming.is_empty() {
+        theme::section(ui, "Что с ней делают");
+        for (from, row) in &ix.incoming {
+            let (fclass, _, _) = ix.info_of(*from);
+            let text = format!("{}: {} → {}", ix.title_of(*from), mech::moment_label(&fclass, &row.event), mech::act_label(h.class(), &row.input));
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Щелчок — выбрать, откуда это");
+            if r.clicked() {
+                actions.push(Action::Mech(MechReq::Select { id: *from, focus: false }));
+            }
+        }
+    }
+    if !ix.links.is_empty() {
+        egui::CollapsingHeader::new(theme::faint("Подробно")).id_salt(("mech_raw", id)).show(ui, |ui| {
+            for l in &ix.links {
+                let r = &l.row;
+                let mut t = format!("{} → {} · {}", r.event, r.target, r.input);
+                if !r.param.is_empty() {
+                    t.push_str(&format!(" ({})", r.param));
+                }
+                t.push_str(&format!(" · {} с · {}", r.delay, if r.times == "-1" { "всегда".to_string() } else { format!("{} раз", r.times) }));
+                ui.label(egui::RichText::new(t).monospace().size(11.5));
+            }
+        });
+    }
+}
+
+fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, moments: &[mech::Moment]) {
+    if u.mech.moment >= moments.len() {
+        u.mech.moment = 0;
+    }
+    if let Some((from, _)) = &u.mech.pick {
+        if *from == id {
+            ui.label(egui::RichText::new("Щёлкните в окне по вещи, с которой это сделать").color(theme::ACCENT));
+            let r = ui.button("Отмена");
+            theme::mark(ui.ctx(), "mech:pick:cancel", r.rect);
+            if r.clicked() {
+                u.mech.pick = None;
+                u.mech.hover = None;
+            }
+            return;
+        }
+    }
+    if let Some((from, event, to)) = u.mech.chosen.clone() {
+        if from == id {
+            let tclass = ed.doc.head(to).map(|h| h.class().to_string()).unwrap_or_default();
+            let ix = index(&mut u.mech, ed);
+            let who = title(ix, to);
+            ui.label(format!("{} → {who} → что сделать?", mech::moment_label(ed.doc.head(id).map(|h| h.class().to_string()).unwrap_or_default().as_str(), &event)));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for (label, input) in mech::acts(&tclass) {
+                    if chip(ui, u, &format!("act:{input}"), label, false, "") {
+                        let delay = (u.mech.delay > 0.0).then_some(u.mech.delay);
+                        actions.push(Action::Mech(MechReq::Link { from, event: event.clone(), to, input: input.into(), delay }));
+                        u.mech.chosen = None;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(super::kb("Через"));
+                let r = ui.add(egui::DragValue::new(&mut u.mech.delay).range(0.0..=600.0).speed(0.1).max_decimals(1).suffix(" с"));
+                theme::mark(ui.ctx(), "mech:delay", r.rect);
+                let c = ui.button("Отмена");
+                theme::mark(ui.ctx(), "mech:chosen:cancel", c.rect);
+                if c.clicked() {
+                    u.mech.chosen = None;
+                }
+            });
+            return;
+        }
+    }
+    if moments.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            for (i, (label, _)) in moments.iter().enumerate() {
+                if chip(ui, u, &format!("moment:{i}"), label, u.mech.moment == i, "Когда это случится") {
+                    u.mech.moment = i;
+                }
+            }
+        });
+    }
+    let r = ui.button(format!("Добавить действие: {}…", moments[u.mech.moment].0.to_lowercase()));
+    named(ui, "mech:add", &r);
+    if r.clicked() {
+        u.mech.pick = Some((id, moments[u.mech.moment].1.to_string()));
+        u.mech.chosen = None;
+        u.mech.delay = 0.0;
+    }
+}
+
+/// What the card shows of one thing's links, copied out of the index so the UI state can change.
+pub struct View {
+    pub links: Vec<mech::Link>,
+    pub incoming: Vec<(u64, crate::outputs::Output)>,
+    info: Vec<(u64, (String, String, String))>,
+}
+
+impl View {
+    fn info_of(&self, id: u64) -> (String, String, String) {
+        self.info.iter().find(|x| x.0 == id).map(|x| x.1.clone()).unwrap_or_default()
+    }
+
+    fn title_of(&self, id: u64) -> String {
+        match self.info.iter().find(|x| x.0 == id) {
+            Some((_, (_, _, shown))) if !shown.is_empty() => shown.clone(),
+            Some((_, (class, _, _))) => format!("{} №{id}", mech::kind_of(class).word()),
+            None => format!("№{id}"),
+        }
+    }
+}
+
+impl Index {
+    pub fn clone_view(&self, id: u64) -> View {
+        let incoming = self.incoming(id);
+        let info = incoming.iter().filter_map(|(f, _)| self.info.get(f).map(|i| (*f, i.clone()))).collect();
+        View { links: self.links(id), incoming, info }
+    }
+}
+
+// ------------------------------------------------------------------------------------------ the view
+
+/// While a target is being chosen, clicks in the view choose it; returns true when the click was taken.
+pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, esc: bool) -> bool {
+    if let Some(taken) = end_grip(world, ray, over_ui, pressed, esc) {
+        return taken;
+    }
+    let Some((from, event)) = world.resource::<UiState>().mech.pick.clone() else { return false };
+    if esc {
+        let mut u = world.resource_mut::<UiState>();
+        u.mech.pick = None;
+        u.mech.hover = None;
+        return true;
+    }
+    let target = match ray {
+        Some((p, r)) if !over_ui => target_at(world, p, r),
+        _ => None,
+    };
+    let mut u = world.resource_mut::<UiState>();
+    u.mech.hover = target;
+    if !pressed || over_ui {
+        return false;
+    }
+    if let Some(t) = target {
+        u.mech.chosen = Some((from, event, t));
+        u.mech.pick = None;
+        u.mech.hover = None;
+    }
+    true
+}
+
+/// The thing under a window point: an icon, a model, or the blocks of a brush entity, the nearest.
+fn target_at(world: &World, p: Vec2, r: Ray3d) -> Option<u64> {
+    let (c, markers) = super::overlay::candidates_split(world, p, Some(r));
+    let ed = world.resource::<Editor>();
+    let real = |id: &u64| ed.doc.head(*id).is_some_and(|h| !h.class().eq_ignore_ascii_case("worldspawn"));
+    if markers > 0 {
+        return c.iter().find(|id| real(id)).copied();
+    }
+    let model = editor::cast(world, r.origin, *r.direction, &Default::default(), true).filter(|h| h.id.is_some()).map(|h| (h.id.unwrap(), h.t as f64));
+    let (o, d) = (crate::scene::to_source(r.origin), crate::scene::to_source(*r.direction));
+    let brush = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.ray([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64], &HashSet::new(), false));
+    let brush = brush.and_then(|(s, t)| ed.doc.solid_owner(s).and_then(|o| o.entity()).map(|e| (e, t)));
+    match (model, brush) {
+        (Some(m), Some(b)) => Some(if b.1 < m.1 { b.0 } else { m.0 }),
+        (Some(m), None) => Some(m.0),
+        (None, Some(b)) => Some(b.0),
+        (None, None) => None,
+    }
+    .filter(real)
+}

@@ -165,7 +165,7 @@ try:
     save(e)
     check(pid not in water_boxes(open(VMF, encoding='utf-8').read()) and not gone['ids'], 'the delete button removes the pool')
     hist = [h['label'] for h in e.call(cmd='history')['undo']]
-    check(hist == ['Создать воду', 'Уровень воды', 'Уровень воды', 'Размер воды', 'Удалить браши'], f'five steps, nothing else: {hist}')
+    check(hist == ['Создать воду', 'Уровень воды', 'Уровень воды', 'Размер воды', 'Удалить блоки'], f'five steps, nothing else: {hist}')
     for _ in range(5):
         undo(e)
     save(e)

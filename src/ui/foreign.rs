@@ -57,10 +57,14 @@ pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Se
     Ok(())
 }
 
-/// Outlines past this distance are not drawn, units; names only within `NAME_DIST`, the nearest `NAMES` of them.
+/// Outlines past this distance are not drawn, units. A name is written only for what is close (`NAME_DIST`) or
+/// under the cursor (`CURSOR_PX`), at most `NAMES` of them; the rest get a dot: a map can hold hundreds of decals,
+/// and their names laid over the view hid it.
 const LINE_DIST: f32 = 9000.0;
-const NAME_DIST: f32 = 2500.0;
-const NAMES: usize = 60;
+const NAME_DIST: f32 = 700.0;
+const CURSOR_PX: f32 = 90.0;
+const NAMES: usize = 12;
+const DOT_DIST: f32 = 4000.0;
 
 /// Instance contents, overlays and decals of a map made elsewhere, as thin outlines with a plain name over
 /// the 3D view; drawn only, never picked.
@@ -68,7 +72,7 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
     use crate::foreign::Kind;
     let shapes = crate::foreign::shapes();
     if shapes.is_empty() {
-        *crate::foreign::DRAWN.lock().unwrap() = (0, 0);
+        *crate::foreign::DRAWN.lock().unwrap() = (0, 0, 0);
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "foreign_outlines".into())).with_clip_rect(view_rect);
@@ -97,7 +101,7 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
                 lines += 1;
             }
         }
-        if d < NAME_DIST {
+        if d < DOT_DIST {
             if let Some(q) = project(s.anchor) {
                 if view_rect.contains(q) {
                     names.push((d, q, s));
@@ -105,7 +109,19 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
             }
         }
     }
-    names.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cursor = u.cursor.map(|c| egui::pos2(c.x / u.zoom, c.y / u.zoom)).filter(|c| view_rect.contains(*c));
+    let near_cursor = |q: egui::Pos2| cursor.is_some_and(|c| c.distance(q) < CURSOR_PX);
+    let mut dots = 0;
+    names.retain(|(d, q, s)| {
+        if *d < NAME_DIST || near_cursor(*q) {
+            return true;
+        }
+        painter.circle_filled(*q, 2.5, colour(s.kind).to_opaque());
+        dots += 1;
+        false
+    });
+    // under the cursor first, then the nearest
+    names.sort_by(|a, b| (!near_cursor(a.1)).cmp(&!near_cursor(b.1)).then(a.0.total_cmp(&b.0)));
     // nearest first; a name that would cover one already drawn is left out
     let mut placed: Vec<egui::Rect> = Vec::new();
     for (_, q, s) in &names {
@@ -120,8 +136,8 @@ pub fn outlines(ctx: &egui::Context, u: &UiState, view_rect: egui::Rect, cam: &C
             continue;
         }
         placed.push(r);
-        painter.rect_filled(r, 4.0, egui::Color32::from_rgba_unmultiplied(20, 21, 24, 200));
+        theme::over_view_box(&painter, r, 4.0);
         painter.galley(r.min + egui::vec2(5.0, 2.0), g, col);
     }
-    *crate::foreign::DRAWN.lock().unwrap() = (lines, placed.len());
+    *crate::foreign::DRAWN.lock().unwrap() = (lines, placed.len(), dots);
 }

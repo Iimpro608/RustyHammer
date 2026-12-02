@@ -45,11 +45,12 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     let win = egui::Window::new("Настройки").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
         let h = crate::ui::theme::work_rect().height().min(ctx.content_rect().height()) - 150.0;
         ui.set_width(540.0);
-        egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
-            ui.set_width(524.0);
+        let sa = egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             head(ui, set, Icon::SetDisplay, "Экран и кадры");
             row(ui, "Скорость", |ui| {
-                ui.label(theme::dim(crate::perf::line()));
+                let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());
+                theme::mark(ui.ctx(), "settings:speed", r.rect);
             });
             row(ui, "Качество картинки", |ui| {
                 let on = s.preset_on();
@@ -128,6 +129,10 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                     s.ui_scale = zoom;
                 }
             });
+            if (zoom - 1.0).abs() > 1e-3 {
+                let r = ui.label(egui::RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0));
+                theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
+            }
             row(ui, "Значки сущностей", |ui| {
                 ui.checkbox(&mut s.markers, "показывать");
             });
@@ -200,6 +205,7 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             ui.add_space(6.0);
             ui.add(egui::Label::new(theme::faint(crate::settings::file().display().to_string())).wrap());
         });
+        theme::mark(ui.ctx(), "settings:scroll", sa.inner_rect);
         // outside the scroll, so it is found without scrolling past the key list
         ui.separator();
         let ask = egui::Id::new("settings_reset_ask");
@@ -249,7 +255,7 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
             }
         }
     }
-    let rows: [(Icon, &str); 12] = [
+    let rows: [(Icon, &str); 16] = [
         (Icon::EntLight, "Свет (цвет значка — цвет света)"),
         (Icon::EntSpot, "Прожектор"),
         (Icon::EntSun, "Солнце и небо"),
@@ -260,7 +266,11 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
         (Icon::EntSpawn, "Точка появления"),
         (Icon::EntRope, "Верёвка"),
         (Icon::EntFog, "Туман"),
-        (Icon::EntParticles, "Частицы, дым"),
+        (Icon::EntSmoke, "Дым"),
+        (Icon::EntSteam, "Пар"),
+        (Icon::EntSpark, "Искры"),
+        (Icon::EntCubemap, "Точка отражений"),
+        (Icon::EntParticles, "Частицы"),
         (Icon::EntGeneric, "Прочие сущности"),
     ];
     for (icon, text) in rows {
@@ -300,26 +310,22 @@ pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, e
     !open
 }
 
-pub fn help(ctx: &egui::Context, u: &mut UiState, ed: Option<&editor::Editor>, ents: &Ents, s: &Settings) -> bool {
-    let mut open = true;
-    let mut lessons = false;
-    egui::Window::new("Как пользоваться").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("help")).collapsible(false).resizable(false).default_width(720.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
-        let b = ui.button("Обучение — построить дом, замок или поляну по шагам");
-        crate::ui::theme::mark(ui.ctx(), "help:lessons", b.rect);
-        if b.clicked() {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
-            lessons = true;
+/// The keys and the map's icons, one under the other: the «Клавиши и значки» part of «Справочник».
+/// One column on purpose: grid labels don't wrap, and half the window is too narrow for them.
+pub fn keys_and_icons(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>, ents: Option<&Ents>, s: &Settings, height: f32) {
+    egui::ScrollArea::vertical().id_salt("help_keys").max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        ui.label(egui::RichText::new("Клавиши").strong());
+        keys_grid(ui, s);
+        ui.add_space(12.0);
+        if let Some(ents) = ents {
+            ui.label(egui::RichText::new("Значки").strong());
+            legend_body(ui, set, ed, ents);
+            ui.add_space(10.0);
         }
-        ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            cols[0].label(egui::RichText::new("Клавиши").strong());
-            egui::ScrollArea::vertical().id_salt("help_keys").max_height(460.0).show(&mut cols[0], |ui| keys_grid(ui, s));
-            cols[1].label(egui::RichText::new("Значки").strong());
-            legend_body(&mut cols[1], &u.icons, ed, ents);
-            cols[1].add_space(10.0);
-            cols[1].label(egui::RichText::new("Сохранность").strong());
-            cols[1].label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
-        });
+        ui.label(egui::RichText::new("Режимы").strong());
+        ui.label(theme::dim("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд (Ctrl+K) находит всё и сам переключит режим."));
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("Сохранность").strong());
+        ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));
     });
-    !open || lessons
 }

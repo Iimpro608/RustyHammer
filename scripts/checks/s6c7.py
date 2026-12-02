@@ -63,8 +63,8 @@ try:
     m = say(e)
     print('notice:', m)
     hist = e.call(cmd='history').get('undo') or []
-    check(len(hist) == h0 + 1 and hist[-1].get('label') == 'Браши в func_detail', f'one undo step: {hist[-1:]}')
-    check('Постройка стала обычными брашами' in m, f'and a word about the wall: {m}')
+    check(len(hist) == h0 + 1 and hist[-1].get('label') == 'Блоки в func_detail', f'one undo step: {hist[-1:]}')
+    check('Постройка стала обычными блоками' in m, f'and a word about the wall: {m}')
     left = [p for p in parts(e) if p.get('ent') == ent]
     check(not left, f'the wall is no longer a part of «Строить»: {left}')
     gone = [s for s in sids if e.try_call(cmd='brush', op='corners', brush=s)[0]]
@@ -88,7 +88,7 @@ try:
     sids = (w or {}).get('solids') or []
     release(e, sids[0])
     m = say(e)
-    check('Постройка стала обычными брашами' in m, f'released wall with a door: {m}')
+    check('Постройка стала обычными блоками' in m, f'released wall with a door: {m}')
     lv1 = info(e).get('leaves') or []
     prop = e.call(cmd='list', expr=f'id={leaf_id}') if leaf_id else {}
     check(not lv1, f'the leaf no longer carries rh_leaf: {lv1}')

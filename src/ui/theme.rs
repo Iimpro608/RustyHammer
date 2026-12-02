@@ -21,6 +21,23 @@ pub const WARN: Color32 = Color32::from_rgb(230, 160, 80);
 pub const ERROR: Color32 = Color32::from_rgb(232, 110, 100);
 pub const AXIS: [Color32; 3] = [Color32::from_rgb(226, 104, 96), Color32::from_rgb(134, 190, 104), Color32::from_rgb(98, 150, 230)];
 
+/// Backing of any text drawn straight over the 3D view (hints, read-outs, labels). Opaque: egui blends in
+/// linear light, so even 5 % of white snow through it lifts the backing to mid grey under pale text.
+pub const OVER_VIEW: Color32 = Color32::from_rgb(17, 18, 21);
+pub const OVER_VIEW_EDGE: Color32 = Color32::from_rgb(64, 67, 74);
+/// Secondary text over the 3D view; TEXT_DIM is too dark for the 4.5:1 a hint needs there.
+pub const OVER_VIEW_DIM: Color32 = Color32::from_rgb(190, 191, 188);
+
+/// Paints the backing of a text over the 3D view.
+pub fn over_view_box(p: &egui::Painter, r: Rect, radius: f32) {
+    p.rect(r, radius, OVER_VIEW, Stroke::new(1.0, OVER_VIEW_EDGE), egui::StrokeKind::Inside);
+}
+
+/// A frame for a small panel of words and buttons floating over the 3D view.
+pub fn over_view_frame() -> egui::Frame {
+    egui::Frame::new().fill(OVER_VIEW).stroke(Stroke::new(1.0, OVER_VIEW_EDGE)).corner_radius(RADIUS)
+}
+
 pub const GAP: f32 = 8.0;
 pub const RADIUS: u8 = 5;
 
@@ -56,11 +73,32 @@ pub fn setup(ctx: &egui::Context) {
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(78, 82, 90));
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
+    // egui drops a click whose button stayed down longer than 0.8 s by its frame clock: one slow frame
+    // between press and release lost the press of a button or chip. A click is decided by distance only;
+    // a drag is still a drag once the pointer moves past max_click_dist (in points, so it scales with the UI).
+    ctx.options_mut(|o| o.input_options.max_click_duration = f64::INFINITY);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(6.0, 6.0);
         s.spacing.button_padding = vec2(8.0, 4.0);
         s.spacing.interact_size.y = 24.0;
         s.spacing.window_margin = egui::Margin::same(12);
+        // egui's default bar floats over the content and hides the right end of every row: the bar keeps
+        // a gutter of its own and stays faintly visible, so a beginner sees there is more below. The gutter
+        // is reserved at once rather than animated in as with the solid style, whose growing bar widened a
+        // resizable side panel a little on every appearance until it reached its largest size.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            floating: true,
+            floating_allocated_width: 12.0,
+            bar_width: 8.0,
+            floating_width: 5.0,
+            bar_outer_margin: 2.0,
+            foreground_color: false,
+            dormant_background_opacity: 0.15,
+            dormant_handle_opacity: 0.45,
+            active_background_opacity: 0.4,
+            active_handle_opacity: 0.7,
+            ..egui::style::ScrollStyle::solid()
+        };
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.0));
@@ -111,12 +149,29 @@ pub fn set_work_rect(r: Rect) {
     }
 }
 
+/// A named widget area for the control port: name, rect in points, and the window pixels per point of the
+/// pass that laid it out.
+pub type Mark = (String, Rect, f32);
+
+/// The scale is read here, inside the pass, because a scale set during a pass takes effect only on the next
+/// one: whoever reports the mark a frame later may already be at another scale.
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects")).push((name.into(), r)));
+    let px = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name.into(), r, px)));
 }
 
-pub fn take_marks(ctx: &egui::Context) -> Vec<(String, Rect)> {
-    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<(String, Rect)>>(egui::Id::new("wf_rects"))))
+pub fn take_marks(ctx: &egui::Context) -> Vec<Mark> {
+    ctx.data_mut(|d| std::mem::take(d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects"))))
+}
+
+/// The latest rect under `name` marked so far in this pass.
+pub fn marked(ctx: &egui::Context, name: &str) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects"))).and_then(|v| v.iter().rev().find(|(n, _, _)| n == name).map(|(_, r, _)| *r))
+}
+
+/// Marks in window pixels, each by its own scale; a later mark of the same name wins.
+pub fn marks_json(marks: &[Mark]) -> serde_json::Map<String, serde_json::Value> {
+    marks.iter().map(|(n, r, z)| (n.clone(), serde_json::json!([r.min.x * z, r.min.y * z, r.max.x * z, r.max.y * z]))).collect()
 }
 
 pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32) -> Response {
@@ -253,6 +308,36 @@ pub fn segmented(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], curre
             out = Some(k);
         }
         x += w;
+    }
+    out
+}
+
+/// Width `segmented` takes for these pieces.
+pub fn segmented_width(ui: &Ui, items: &[(Icon, &str, &str)]) -> f32 {
+    let font = FontId::proportional(13.0);
+    items.iter().map(|(_, t, _)| ui.painter().layout_no_wrap(t.to_string(), font.clone(), TEXT).size().x + 40.0).sum()
+}
+
+/// `segmented` with icons only, for a narrow place: the names go into the tooltips.
+pub fn segmented_icons(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)], current: usize) -> Option<usize> {
+    let mut out = None;
+    let (h, w) = (28.0, 36.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w * items.len() as f32, h), Sense::hover());
+    ui.painter().rect(rect, RADIUS, SURFACE, Stroke::new(1.0, LINE), egui::StrokeKind::Inside);
+    for (k, (icon, text, tip)) in items.iter().enumerate() {
+        let r = Rect::from_min_size(egui::pos2(rect.left() + w * k as f32, rect.top()), vec2(w, h));
+        let resp = ui.interact(r, ui.id().with(("seg", k, *text)), Sense::click()).on_hover_text(format!("{text}: {tip}"));
+        mark(ui.ctx(), format!("seg:{text}"), r);
+        let on = k == current;
+        if on {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, ACCENT_BG);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r.shrink(2.0), RADIUS - 1, SURFACE_HI);
+        }
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), *icon, if on { ACCENT } else { Color32::from_gray(190) }, set);
+        if resp.clicked() {
+            out = Some(k);
+        }
     }
     out
 }

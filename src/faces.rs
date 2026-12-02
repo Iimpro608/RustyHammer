@@ -384,6 +384,15 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
     Ok(json!({"faces": n}))
 }
 
+/// Every side of the selected brushes gets `name`, as one step called `label`.
+pub fn material_whole(world: &mut World, label: &str, name: &str) -> ActionResult {
+    let name = crate::vfs::normalize(name);
+    if !brushes::ensure_material(world, &name) {
+        return Err(format!("нет материала {name}"));
+    }
+    edit(world, label, &Edit::Material(name), None, true)
+}
+
 /// With no face picked, a texture change goes to every side of the selected brushes.
 fn no_faces(world: &World) -> bool {
     world.resource::<FaceSel>().faces.is_empty()
@@ -771,7 +780,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVie
     if v.count == 0 {
         ui.label(theme::dim("Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани."));
         if v.brushes > 0 {
-            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных брашей ({}).", v.brushes)));
+            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes)));
         }
         ui.add_space(6.0);
     } else {

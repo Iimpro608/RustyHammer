@@ -130,7 +130,24 @@ pub struct WorldReq {
 
 /// The first entity of a class, with its id.
 pub fn find(ed: &Editor, class: &str) -> Option<(u64, Ent)> {
+    if class.eq_ignore_ascii_case("env_fog_controller") {
+        return fog_controller(&ed.doc).map(|(id, e)| (id, e.clone()));
+    }
     ed.doc.points().find(|(_, e)| e.class().eq_ignore_ascii_case(class)).map(|(id, e)| (id, e.clone()))
+}
+
+/// The fog controller the game gives the players: the one flagged «Master» (spawnflags 1), else the first one,
+/// whether or not its fog is on (CFogSystem::LevelInitPostEntity).
+pub fn fog_controller(doc: &crate::doc::Doc) -> Option<(u64, &Ent)> {
+    let mut first = None;
+    for (id, e) in doc.points().filter(|(_, e)| e.class().eq_ignore_ascii_case("env_fog_controller")) {
+        let flags = e.get("spawnflags").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0);
+        if flags & 1 != 0 {
+            return Some((id, e));
+        }
+        first = first.or(Some((id, e)));
+    }
+    first
 }
 
 fn count(ed: &Editor, class: &str) -> usize {
@@ -235,8 +252,12 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
         return res;
     }
     // an edit of the weather is seen at once, even where the flat view had it switched off
-    if matches!(r.op.as_str(), "set" | "moon" | "add" | "preset" | "sky_fog" | "sky") {
+    if matches!(r.op.as_str(), "set" | "moon" | "add" | "preset" | "fog_preset" | "sky_fog" | "sky") {
         crate::env::show_weather(world);
+    }
+    // fog put on the map is meant to be seen, even where the light bar had the view's fog switched off
+    if matches!(r.op.as_str(), "preset" | "fog_preset") {
+        world.resource_mut::<crate::env::EnvState>().fog_off = false;
     }
     match r.op.as_str() {
         "info" => info_shown(world),
@@ -294,6 +315,16 @@ pub fn op(world: &mut World, r: WorldReq) -> ActionResult {
             if let Some(v) = sky {
                 editor::apply_world_key_stroke(world, &label, "skyname", v, stroke)?;
             }
+            crate::env::sync(world);
+            info(world)
+        }
+        "fog_preset" => {
+            // only the fog of a weather preset: «Добавить туман» of the light bar
+            let code = r.preset.as_deref().ok_or("preset")?;
+            let p = PRESETS.iter().find(|p| p.code == code).ok_or_else(|| format!("{code}: нет такой погоды"))?;
+            let state = fog_state(world.resource::<Editor>(), p)?;
+            let states = alloc_new(world, vec![state]);
+            editor::apply_stroke(world, "Мир: туман", states, None)?;
             crate::env::sync(world);
             info(world)
         }
@@ -365,6 +396,33 @@ pub fn weather_now(ed: &Editor) -> Option<&'static str> {
         .map(|p| p.code)
 }
 
+fn fog_keys(p: &Preset, e: &mut Ent) {
+    let c = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
+    e.set("fogenable", "1");
+    e.set("fogcolor", c.clone());
+    e.set("fogcolor2", c);
+    e.set("fogstart", fmt_num(p.fog_start));
+    e.set("fogend", fmt_num(p.fog_end));
+    e.set("fogmaxdensity", fmt_num(p.fog_density));
+    // the world is cut off a little past the solid fog, so nothing pops in front of it
+    e.set("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0));
+}
+
+/// The map's fog with a preset's values, made if the map has none (id 0 for «new»).
+fn fog_state(ed: &Editor, p: &Preset) -> Result<(u64, Option<Ent>), String> {
+    Ok(match find(ed, "env_fog_controller") {
+        Some((id, mut e)) => {
+            fog_keys(p, &mut e);
+            (id, Some(e))
+        }
+        None => {
+            let mut e = fresh(ed, "fog")?;
+            fog_keys(p, &mut e);
+            (0, Some(e))
+        }
+    })
+}
+
 fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, String> {
     let classes = ["light_environment", "env_fog_controller", "env_sun", "shadow_control"];
     if code == FROM_FILE {
@@ -397,30 +455,17 @@ fn preset_states(ed: &Editor, code: &str) -> Result<Vec<(u64, Option<Ent>)>, Str
         e.set("overlaycolor", p.glow);
     });
     take("shadow_control", &|e| e.set("color", p.shadow));
-    let fog = |e: &mut Ent| {
-        let c = format!("{} {} {}", p.fog[0], p.fog[1], p.fog[2]);
-        e.set("fogenable", "1");
-        e.set("fogcolor", c.clone());
-        e.set("fogcolor2", c);
-        e.set("fogstart", fmt_num(p.fog_start));
-        e.set("fogend", fmt_num(p.fog_end));
-        e.set("fogmaxdensity", fmt_num(p.fog_density));
-        // the world is cut off a little past the solid fog, so nothing pops in front of it
-        e.set("farz", fmt_num(((p.fog_end * 1.23) / 100.0).round() * 100.0));
-    };
-    match find(ed, "env_fog_controller") {
-        Some((id, mut e)) => {
-            fog(&mut e);
-            out.push((id, Some(e)));
-        }
-        None => {
-            let mut e = fresh(ed, "fog")?;
-            fog(&mut e);
-            out.push((0, Some(e)));
-        }
+    // a map without its own moon or sun gets one: the weather is mostly its light
+    if find(ed, "light_environment").is_none() {
+        let mut e = fresh(ed, "moon")?;
+        e.set("pitch", fmt_num(-p.height));
+        e.set("_light", p.moon);
+        e.set("_ambient", p.ambient);
+        out.push((0, Some(e)));
     }
+    out.push(fog_state(ed, p)?);
     // a map without the disc gets one, so the sun or the moon of the weather stands in the sky
-    if find(ed, "env_sun").is_none() && find(ed, "light_environment").is_some() {
+    if find(ed, "env_sun").is_none() {
         let mut e = fresh(ed, "disc")?;
         let yaw = fmt_num(light_yaw(bearing));
         e.set("angles", format!("0 {yaw} 0"));
@@ -726,4 +771,26 @@ fn leave_overview(world: &mut World) {
 
 pub fn add(app: &mut App) {
     app.init_resource::<WorldUi>().add_systems(Update, leave_overview);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(ents: &[&str]) -> crate::doc::Doc {
+        let mut t = String::from("world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n");
+        for (k, kv) in ents.iter().enumerate() {
+            t += &format!("entity\n{{\n\t\"id\" \"{}\"\n\t\"classname\" \"env_fog_controller\"\n{kv}}}\n", 10 + k);
+        }
+        crate::doc::Doc::from_text("t.vmf".into(), t).unwrap()
+    }
+
+    #[test]
+    fn the_game_takes_the_master_fog_controller_else_the_first() {
+        let d = doc(&["\t\"spawnflags\" \"0\"\n\t\"fogenable\" \"1\"\n", "\t\"spawnflags\" \"1\"\n\t\"fogenable\" \"0\"\n"]);
+        assert_eq!(fog_controller(&d).map(|(id, _)| id), Some(11));
+        let d = doc(&["\t\"fogenable\" \"0\"\n", "\t\"fogenable\" \"1\"\n"]);
+        assert_eq!(fog_controller(&d).map(|(id, _)| id), Some(10));
+        assert!(fog_controller(&doc(&[])).is_none());
+    }
 }

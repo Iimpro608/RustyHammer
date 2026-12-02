@@ -46,6 +46,9 @@ icon_table! {
     // actions: tool strip, card toolbar, menus
     Ground "act_ground" 18 "Поставить на землю";
     Align "act_align" 18 "Встать по склону земли";
+    Mirror "act_mirror" 18 "Зеркально: отразить выбранное";
+    LineUp "act_line_up" 18 "Выровнять края или середины по одной линии";
+    Spread "act_spread" 18 "Расставить поровну: равные промежутки";
     Focus "act_focus" 18 "Показать: подлететь к выбранному";
     Hide "act_hide" 18 "Скрыть в редакторе";
     Show "act_show" 18 "Показать скрытое";
@@ -106,6 +109,10 @@ icon_table! {
     EntFog "ent_env_fog_controller" 26 "Туман";
     EntSkyCamera "ent_sky_camera" 26 "Камера 3D-неба";
     EntParticles "ent_particles" 26 "Частицы, дым, пар";
+    EntSmoke "ent_env_smokestack" 26 "Дым";
+    EntSteam "ent_env_steam" 26 "Пар";
+    EntSpark "ent_env_spark" 26 "Искры";
+    EntCubemap "ent_env_cubemap" 26 "Точка отражений";
     EntGeneric "ent_generic" 26 "Прочая сущность";
     // catalogue tags: kind
     KindTree "kind_tree" 14 "Деревья";
@@ -176,6 +183,9 @@ icon_table! {
     GridSmaller "ui_grid_smaller" 14 "Сетка мельче";
     GridBigger "ui_grid_bigger" 14 "Сетка крупнее";
     Snap "ui_snap" 14 "Привязка к сетке";
+    ViewGrid "view_grid" 18 "Сетка на земле: размер карты в метрах";
+    ViewMarkers "view_markers" 18 "Значки сущностей над видом";
+    CatalogBig "view_catalog_big" 18 "Каталог крупно, на месте 3D-вида";
     Kit "ui_kit" 14 "Мой набор моделей";
     // problem markers over the 3D view and in the list
     WarnFloating "warn_floating" 16 "Висит над землёй";
@@ -185,7 +195,7 @@ icon_table! {
     WarnNotStatic "warn_not_static" 16 "Статичная без $staticprop";
     WarnOutside "warn_outside" 16 "Далеко за краем карты";
     // brushes (stage 6)
-    Brush "ent_brush" 40 "Браш: кусок постройки или стены (заголовок карточки)";
+    Brush "ent_brush" 40 "Блок: кусок постройки или стены (заголовок карточки)";
     Structure "act_structure" 18 "Вся постройка (двойной щелчок)";
     ReachMore "act_reach_more" 14 "Охват постройки больше ( ] )";
     ReachLess "act_reach_less" 14 "Охват постройки меньше ( [ )";
@@ -196,12 +206,12 @@ icon_table! {
     NameStructure "act_name_structure" 14 "Запомнить постройку под именем";
     ApplyHere "act_apply_here" 14 "Применить правку всё равно сюда";
     Forget "act_forget" 14 "Забыть правку";
-    WarnStale "warn_stale" 16 "Правка браша не нашла свой браш";
+    WarnStale "warn_stale" 16 "Правка блока не нашла свой блок";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
     // faces and materials (stage 6b)
     ToolFaces "tool_faces" 22 "Грани и материал";
-    ToolVertex "tool_vertex" 22 "Вершины и рёбра браша";
-    ToolClip "tool_clip" 22 "Разрезать браш";
+    ToolVertex "tool_vertex" 22 "Вершины и рёбра блока";
+    ToolClip "tool_clip" 22 "Разрезать блок";
     Eyedrop "act_eyedrop" 14 "Пипетка: взять вид грани";
     Fit "act_fit" 14 "Текстура по размеру грани";
     AlignWorld "act_align_world" 14 "Текстура по осям мира";
@@ -237,7 +247,7 @@ icon_table! {
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
     KindWater "kind_water" 14 "Вода";
-    KindBlock "kind_block" 14 "Блок: браш постройки или стены";
+    KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
 }
@@ -483,6 +493,33 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
                 p.circle_stroke(pt(x, y), u * r, s);
             }
         }
+        Icon::EntSmoke => {
+            for (x, y, r) in [(0.0, 0.55, 0.28), (0.15, 0.0, 0.24), (-0.1, -0.45, 0.2), (0.2, -0.8, 0.12)] {
+                p.circle_stroke(pt(x, y), u * r, s);
+            }
+            p.line_segment([pt(-0.5, 0.9), pt(0.5, 0.9)], s);
+        }
+        Icon::EntSteam => {
+            p.line_segment([pt(-0.8, 0.8), pt(-0.8, -0.1)], s);
+            for y in [-0.6f32, 0.0, 0.6] {
+                let pts: Vec<egui::Pos2> = (0..=10).map(|k| {
+                    let x = -0.6 + 1.5 * k as f32 / 10.0;
+                    pt(x, y * 0.6 - 0.1 + 0.1 * (x * 7.0).sin())
+                }).collect();
+                p.add(egui::Shape::line(pts, s));
+            }
+        }
+        Icon::EntSpark => {
+            p.add(egui::Shape::line(vec![pt(-0.1, -0.9), pt(-0.35, 0.0), pt(0.1, 0.0), pt(-0.15, 0.9)], s));
+            for (a, b) in [((0.35, -0.5), (0.8, -0.75)), ((0.4, 0.0), (0.9, 0.0)), ((0.35, 0.5), (0.8, 0.75))] {
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], s);
+            }
+        }
+        Icon::EntCubemap => {
+            p.circle_stroke(ctr, u * 0.8, s);
+            p.add(egui::Shape::line(arc(0.0, 0.0, 0.8, 0.15, PI - 0.15).into_iter().map(|q| egui::pos2(q.x, ctr.y + (q.y - ctr.y) * 0.35)).collect(), s));
+            p.circle_filled(pt(-0.3, -0.35), u * 0.14, c);
+        }
         Icon::EntGeneric => {
             p.add(egui::Shape::closed_line(vec![pt(0.0, -0.8), pt(0.8, 0.0), pt(0.0, 0.8), pt(-0.8, 0.0)], s));
             p.circle_filled(ctr, u * 0.15, c);
@@ -503,6 +540,22 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             let (sn, cs) = a.sin_cos();
             let q = |x: f32, y: f32| pt(-0.1 + x * cs - y * sn, 0.35 + x * sn + y * cs);
             p.add(egui::Shape::closed_line(vec![q(-0.4, -0.05), q(0.4, -0.05), q(0.4, -0.85), q(-0.4, -0.85)], s));
+        }
+        Icon::Mirror => {
+            p.line_segment([pt(0.0, -0.95), pt(0.0, 0.95)], egui::Stroke::new(s.width * 0.6, c));
+            p.add(egui::Shape::closed_line(vec![pt(-0.2, -0.6), pt(-0.9, 0.6), pt(-0.2, 0.6)], s));
+            p.add(egui::Shape::closed_line(vec![pt(0.2, -0.6), pt(0.9, 0.6), pt(0.2, 0.6)], s));
+        }
+        Icon::LineUp => {
+            p.line_segment([pt(-0.85, -0.95), pt(-0.85, 0.95)], s);
+            rect((-0.6, -0.7), (0.7, -0.2));
+            rect((-0.6, 0.2), (0.2, 0.7));
+        }
+        Icon::Spread => {
+            for x in [-0.75f32, 0.0, 0.75] {
+                rect((x - 0.2, -0.5), (x + 0.2, 0.5));
+            }
+            p.line_segment([pt(-0.9, 0.85), pt(0.9, 0.85)], s);
         }
         Icon::Focus => {
             p.circle_stroke(ctr, u * 0.5, s);
@@ -814,6 +867,34 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             rect((-0.85, -0.85), (0.85, 0.85));
             if icon == Icon::Snap {
                 p.circle_filled(pt(0.0, 0.0), u * 0.22, c);
+            }
+        }
+        Icon::ViewGrid => {
+            // a ground plane in perspective with lines across it
+            let q = |x: f32, y: f32| pt(x * (0.55 + 0.45 * (y + 0.8) / 1.6), y);
+            p.add(egui::Shape::closed_line(vec![q(-1.0, -0.8), q(1.0, -0.8), q(1.0, 0.8), q(-1.0, 0.8)], s));
+            for k in [-0.5f32, 0.0, 0.5] {
+                p.line_segment([q(k, -0.8), q(k, 0.8)], egui::Stroke::new(1.0, c));
+            }
+            for y in [-0.3f32, 0.25] {
+                p.line_segment([q(-1.0, y), q(1.0, y)], egui::Stroke::new(1.0, c));
+            }
+        }
+        Icon::ViewMarkers => {
+            // a light marker pinned over the ground
+            p.circle_stroke(pt(0.0, -0.3), u * 0.5, s);
+            p.circle_filled(pt(0.0, -0.3), u * 0.16, c);
+            p.line_segment([pt(0.0, 0.2), pt(0.0, 0.85)], s);
+            p.line_segment([pt(-0.5, 0.85), pt(0.5, 0.85)], s);
+        }
+        Icon::CatalogBig => {
+            // corners of a whole screen around four small tiles
+            for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                p.line_segment([pt(x, y), pt(x * 0.45, y)], s);
+                p.line_segment([pt(x, y), pt(x, y * 0.45)], s);
+            }
+            for (x, y) in [(-0.5, -0.5), (0.08, -0.5), (-0.5, 0.08), (0.08, 0.08)] {
+                rect((x, y), (x + 0.42, y + 0.42));
             }
         }
         Icon::Kit => {

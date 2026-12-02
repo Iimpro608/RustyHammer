@@ -183,7 +183,12 @@ pub enum Action {
         kv: Option<Map<String, Value>>,
     },
     /// Exact placement of several entities as one step (what a gizmo drag produces).
-    Transform { items: Vec<TfItem> },
+    Transform {
+        items: Vec<TfItem>,
+        /// Said in the status line once it is done (a drag's thing fell off an edge).
+        #[serde(default)]
+        notice: Option<String>,
+    },
     /// Put each entity on whatever is under it.
     Ground {
         #[serde(default)]
@@ -360,6 +365,11 @@ pub enum Action {
         #[serde(default)]
         seed: Option<u64>,
     },
+    /// Mirror, line up or space out the selected blocks, or else the selected things: op is mirror_x|y,
+    /// align_x|y|z_min|mid|max or spread_x|y.
+    Arrange {
+        op: String,
+    },
     /// Stand each entity on the slope under it: up follows the ground normal, yaw stays.
     Align {
         #[serde(default)]
@@ -475,11 +485,16 @@ pub enum Action {
     },
     /// Make sure thumbnails exist for these models; replies with their files once rendered.
     Thumbs { models: Vec<String> },
-    /// Switch the UI tool: select, move, rotate, place (with `model`).
+    /// Switch the UI tool: select, move, rotate, place (with `model`), thing (with `kind`: spawn, sound, fire,
+    /// smoke, steam, spark, glow, cubemap; `sound` for the sound one).
     Tool {
         name: String,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        sound: Option<String>,
     },
     /// Editor settings; `set` changes the given fields and saves them.
     Settings {
@@ -699,11 +714,26 @@ pub enum Action {
     Heightmap(crate::heightmap::HeightmapReq),
     /// Hammer visgroups in «Слои»: op list, hide / show / only (ids), all.
     Visgroups(crate::visgroups::VisReq),
+    /// Keyvalues and outputs of any entity, brush entities included (see outputs).
+    Io(crate::outputs::IoReq),
+    /// «Механизмы»: make (kind, ids), zone (lo, hi, once), link, unlink, rename, hinge, links, broken, owner, preview, select.
+    Mech(crate::mech::MechReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
         close: bool,
     },
+    /// The leak trail of the last build: op state, show (draw it, fly to the hole), hide.
+    Leak(crate::leak::LeakReq),
+    /// «Проверить карту»: op state, scan, open (with the hole test), close, holes.
+    Ready(crate::ready::ReadyReq),
+    /// «Собрать отражения»: op state, ask, cancel, run (the game takes them), close.
+    Cubemaps(crate::cubemaps::CubeReq),
+    /// «Упаковать карту для отправки»: op state, open, refresh, pack, close.
+    SendPack(crate::content::sendpack::SendReq),
+    /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
+    /// stroke), reattach (overlay), info, materials (query).
+    Decal(crate::decal::DecalReq),
     Quit,
 }
 
@@ -811,7 +841,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -856,6 +886,8 @@ pub enum ToolReq {
     Rotate,
     Place(String),
     PlaceLight,
+    /// «Игровые» with a kind and, for the sound, a file.
+    Thing(Option<String>, Option<String>),
     Scatter,
     Erase,
     Measure,
@@ -869,6 +901,11 @@ pub enum ToolReq {
     /// «Вершины» for a slope: only the top edges, and they go up and down.
     Slope,
     Clip,
+    /// «Проём»: a hole of a chosen shape dragged on a wall.
+    Cutout,
+    /// «Приставная лестница»: a climb dragged up a wall.
+    Ladder,
+    Decal,
 }
 
 #[derive(Resource)]
@@ -989,6 +1026,10 @@ struct ShotJob {
 #[derive(Component)]
 pub struct ShotCam;
 
+/// A shot in the editor's even light, whatever light the view has.
+#[derive(Component)]
+pub struct EvenShot;
+
 pub fn camera_json(tf: &Transform, ctl: &CamCtl) -> Value {
     let p = tf.translation;
     let d = tf.forward().as_vec3();
@@ -1011,12 +1052,17 @@ fn source_angles(tf: &Transform, ctl: &CamCtl) -> (f32, f32) {
 /// Points the view at the entities from a little above, keeping the heading.
 pub(crate) fn focus_ids(world: &mut World, ids: &[u64]) -> ActionResult {
     let ents = world.resource::<Ents>();
+    let brushes = world.get_resource::<crate::brushes::Brushes>();
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     for id in ids {
         if let Some(pi) = ents.pick.get(id) {
             lo = lo.min(pi.lo);
             hi = hi.max(pi.hi);
+        } else if let Some(i) = brushes.and_then(|b| b.info.get(id)) {
+            let (a, b) = (Vec3::from_array(to_bevy32(i.geo.lo.map(|v| v as f32))), Vec3::from_array(to_bevy32(i.geo.hi.map(|v| v as f32))));
+            lo = lo.min(a.min(b));
+            hi = hi.max(a.max(b));
         }
     }
     if lo.x > hi.x {
@@ -1135,6 +1181,14 @@ fn perf_report(world: &mut World) -> Value {
 
 fn status(world: &mut World) -> Value {
     let cam = main_cam(world).map(|(_, t)| t);
+    // what the main camera spans: vertical field of view in degrees and the window in logical pixels
+    let cam_view = {
+        let mut q = world.query_filtered::<(&Camera, &Projection), (With<MainCam>, Without<ShotCam>)>();
+        q.single(world).ok().map(|(c, p)| {
+            let fov = if let Projection::Perspective(p) = p { Some(r1(p.fov.to_degrees())) } else { None };
+            json!({"fov": fov, "size": c.logical_viewport_size().map(|s| [s.x, s.y])})
+        })
+    };
     let loader = world.resource::<Loader>();
     let loaded = world.resource::<Loaded>();
     let diag = world.resource::<DiagnosticsStore>();
@@ -1149,6 +1203,7 @@ fn status(world: &mut World) -> Value {
         "fps": fps.map(|f| f.round()),
         "frame_ms": ms.map(|m| (m * 100.0).round() / 100.0),
         "camera": cam.map(|t| camera_json(&t, ctl)),
+        "camera_view": cam_view,
         "busy": actions.busy(),
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
@@ -1242,7 +1297,7 @@ fn status(world: &mut World) -> Value {
         v["light_check"] = c.json();
     }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "brighter": l.brighter, "lift": l.lift(), "farz": l.farz, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "same_map": r.same, "changes": r.count(), "brushes": r.solids.len(), "world": r.world.len()});
@@ -1410,7 +1465,11 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
 
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
-    if let Some(r) = brush_route(world, &action) {
+    if let Some(mut r) = brush_route(world, &action) {
+        // Delete pressed in the editor asks before taking what is inside; the control port deletes at once
+        if r.op == "delete" && p.reply.is_none() {
+            r.ask = Some(true);
+        }
         action = Action::Brush(r);
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
@@ -1479,8 +1538,6 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            // the game-light views shade by their own lights: even light only replaces the flat view's night
-            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
             let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
             let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
@@ -1497,7 +1554,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 ))
                 .id();
             if even {
-                world.entity_mut(cam).insert(AmbientLight::default());
+                // alpha −3: wf.wgsl draws the editor's even light and leaves out a moon this view may still see (the
+                // game view's shadowed moon stands on layer 0 too); lit.rs keeps its game flag off this camera
+                world.entity_mut(cam).insert((AmbientLight { color: Color::linear_rgba(0.0, 0.0, 0.0, -3.0), brightness: 1.0, ..default() }, EvenShot));
             }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);
@@ -1562,7 +1621,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Bounds(r) => crate::bounds::op(world, r),
         Action::Heightmap(r) => crate::heightmap::op(world, r),
         Action::Visgroups(r) => crate::visgroups::action(world, r),
+        Action::Io(r) => crate::outputs::action(world, r),
+        Action::Mech(r) => crate::mech::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
+        Action::Leak(r) => crate::leak::op(world, r),
+        Action::Ready(r) => crate::ready::op(world, r),
+        Action::Cubemaps(r) => crate::cubemaps::op(world, r),
+        Action::SendPack(r) => crate::content::sendpack::op(world, r),
+        Action::Decal(r) => crate::decal::op(world, r),
         Action::BuildSettings { show } => {
             if let Some(s) = show {
                 crate::ui::buildset::set_open(s);
@@ -1686,7 +1752,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 let ed = world.resource::<Editor>();
                 chosen.into_iter().filter(|id| ed.doc.get(*id).is_some() && ed.doc.is_point(*id)).collect()
             };
-            let ed_ok = if exact { ed_ok } else { world.resource::<tools::Groups>().expand(&ed_ok) };
+            if !remove && !toggle {
+                crate::modes::follow(world, &ed_ok, &[]);
+            }
+            let ed_ok = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
             let mut sel = world.resource_mut::<Selection>();
             if clear {
                 sel.ids.clear();
@@ -1887,7 +1956,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(r)
         })(),
-        Action::Transform { items } => (|| {
+        Action::Transform { items, notice } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
             target_ids(world, &Some(ids))?;
             let states = items
@@ -1922,7 +1991,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 (true, true) => "Перемещение и поворот",
                 _ => "Перемещение",
             };
-            edited(world, label, states)
+            let mut r = edited(world, label, states)?;
+            if let Some(n) = notice {
+                r["notice"] = json!(n);
+            }
+            Ok(r)
         })(),
         Action::Ground { ids } => (|| {
             let ids = target_ids(world, &ids)?;
@@ -1960,7 +2033,8 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         }
                     }
                     if lo.x > hi.x {
-                        let g = world.resource::<ViewState>().grid.max(1.0);
+                        // a fine nudging grid would leave the copy almost on top of the original
+                        let g = world.resource::<ViewState>().grid.max(editor::BLOCK_GRID);
                         [g, g, 0.0]
                     } else {
                         beside_offset(world, lo, hi)
@@ -2011,7 +2085,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     if cls == "light" {
                         editor::new_light(to_source(at_bevy), color.unwrap_or([255, 200, 140]), brightness.unwrap_or(200.0))
                     } else {
-                        Ent { kv: vec![("classname".into(), cls), ("origin".into(), fmt_vec3(to_source(at_bevy)))], subs: String::new() }
+                        let mut kv = vec![("classname".into(), cls)];
+                        if let Some(a) = angles {
+                            kv.push(("angles".into(), fmt_vec3(a)));
+                        }
+                        kv.push(("origin".into(), fmt_vec3(to_source(at_bevy))));
+                        Ent { kv, subs: String::new() }
                     }
                 }
             };
@@ -2090,8 +2169,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 None => Err(world.resource_mut::<History>().failed.take().unwrap_or_else(|| if redo { "nothing to redo" } else { "nothing to undo" }.into())),
             }
         }
+        // brush ids are framed as well as things
         Action::Focus { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
+            let ids = match ids {
+                Some(v) if !v.is_empty() && v.iter().all(|id| world.resource::<Editor>().doc.solid(*id).is_some() || world.resource::<Editor>().doc.get(*id).is_some()) => v,
+                other => target_ids(world, &other)?,
+            };
             focus_ids(world, &ids)
         })(),
         Action::Teleport { name } => {
@@ -2194,6 +2277,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ids = target_ids(world, &ids)?;
             tools::randomize(world, &ids, yaw.unwrap_or(180.0).clamp(0.0, 180.0), tilt.unwrap_or(0.0).clamp(0.0, 45.0), scale, seed)
         })(),
+        Action::Arrange { op } => crate::arrange::run(world, &op),
         Action::Align { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             tools::align_to_ground(world, &ids)
@@ -2203,7 +2287,15 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 return Err("give same_model, radius or layers".into());
             }
             let ls = layer_list(&layers)?;
-            let found = tools::select_like(world, same_model, radius, center, ls)?;
+            let mut found = tools::select_like(world, same_model, radius, center, ls)?;
+            // run inside a mode it stays with the mode's kind; when that leaves nothing, it is a way to
+            // the things it found, and the mode follows them
+            let fits: Vec<u64> = found.iter().copied().filter(|id| crate::modes::ent_ok(world, *id)).collect();
+            if fits.is_empty() {
+                crate::modes::follow(world, &found, &[]);
+            } else {
+                found = fits;
+            }
             let mut sel = world.resource_mut::<Selection>();
             if !add {
                 sel.ids.clear();
@@ -2305,6 +2397,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                     if !r.states.is_empty() || !r.solids.is_empty() {
                         editor::apply_mixed(world, label, r.states, r.solids)?;
+                    }
+                    if !r.heads.is_empty() {
+                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
                     }
                     for (k, v) in r.world {
                         editor::apply_world_key(world, label, &k, v)?;
@@ -2426,13 +2521,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             return Some(Job::Thumbs { pending: p, models, until: Instant::now() + Duration::from_secs(300) });
         }
-        Action::Tool { name, model } => {
+        Action::Tool { name, model, kind, sound } => {
             let t = match name.as_str() {
                 "select" => Some(ToolReq::Select),
                 "move" => Some(ToolReq::Move),
                 "rotate" => Some(ToolReq::Rotate),
                 "place" => model.map(|m| ToolReq::Place(crate::vfs::normalize(&m))),
                 "light" => Some(ToolReq::PlaceLight),
+                "thing" => Some(ToolReq::Thing(kind, sound)),
                 "scatter" => Some(ToolReq::Scatter),
                 "erase" => Some(ToolReq::Erase),
                 "measure" => Some(ToolReq::Measure),
@@ -2445,6 +2541,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "vertex" => Some(ToolReq::Vertex),
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
+                "cutout" | "opening" => Some(ToolReq::Cutout),
+                "ladder" => Some(ToolReq::Ladder),
+                "decal" => Some(ToolReq::Decal),
                 _ => None,
             };
             match t {
@@ -2781,6 +2880,28 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     let proc = owner::spawn(&python, &script, &args)?;
     world.resource_mut::<Actions>().build = Some(BuildState { proc, started: Instant::now() });
     Ok(json!({"started": true, "install": install, "gentle": gentle}))
+}
+
+/// `ids` widened to their whole groups. A group is one thing even in a work mode that picks only some of
+/// its kinds: all of it is selected, and the note by the cursor says what else came along.
+fn group_note(world: &mut World, ids: Vec<u64>, remove: bool) -> Vec<u64> {
+    let all = world.resource::<tools::Groups>().expand(&ids);
+    let m = crate::modes::current(world);
+    if remove || m == crate::modes::Mode::All || all.len() == ids.len() {
+        return all;
+    }
+    let mut other: Vec<crate::modes::Thing> = Vec::new();
+    for id in all.iter().filter(|id| !ids.contains(id) && !crate::modes::ent_ok(world, **id)) {
+        if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
+            other.push(t);
+        }
+    }
+    if !other.is_empty() {
+        let before = world.resource::<crate::ui::UiState>().mode_note.as_ref().map(|n| n.text.clone()).filter(|t| t.starts_with("Режим:"));
+        let text = format!("Выбрана вся группа: в ней есть и {}. «Удалить» и «Скрыть» действуют на всю группу", crate::modes::words_of(&other));
+        crate::ui::modebar::say(world, before.map_or(text.clone(), |b| format!("{b}. {text}")), None);
+    }
+    all
 }
 
 fn finish(world: &mut World, p: Pending, r: ActionResult) {

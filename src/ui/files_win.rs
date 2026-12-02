@@ -313,7 +313,7 @@ fn copies_window(ctx: &egui::Context, w: &mut Win, d: &mut Diffs, actions: &mut 
                         }
                     };
                     let hover = match &diff {
-                        Some(Ok(x)) => format!("Если восстановить: вещей +{} −{} изменится {}; брашей +{} −{} изменится {}", x.add, x.remove, x.change, x.brushes_add, x.brushes_remove, x.brushes_change),
+                        Some(Ok(x)) => format!("Если восстановить: вещей +{} −{} изменится {}; блоков +{} −{} изменится {}", x.add, x.remove, x.change, x.brushes_add, x.brushes_remove, x.brushes_change),
                         _ => String::new(),
                     };
                     col(ui, 110.0, &mut |ui| {

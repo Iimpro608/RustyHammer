@@ -18,11 +18,13 @@ pub enum Layer {
     Other,
     Brushes,
     Water,
+    /// Blocks that are not seen in the game: invisible walls and zones.
+    Helpers,
 }
 
 impl Layer {
-    pub const ALL: [Layer; 9] =
-        [Layer::Trees, Layer::Plants, Layer::Rocks, Layer::Buildings, Layer::Furniture, Layer::Lights, Layer::Other, Layer::Brushes, Layer::Water];
+    pub const ALL: [Layer; 10] =
+        [Layer::Trees, Layer::Plants, Layer::Rocks, Layer::Buildings, Layer::Furniture, Layer::Lights, Layer::Other, Layer::Brushes, Layer::Water, Layer::Helpers];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -33,8 +35,9 @@ impl Layer {
             Layer::Furniture => "Мебель и утварь",
             Layer::Lights => "Свет",
             Layer::Other => "Прочие сущности",
-            Layer::Brushes => "Браши мира",
+            Layer::Brushes => "Блоки мира",
             Layer::Water => "Вода",
+            Layer::Helpers => "Невидимое в игре: стены и зоны",
         }
     }
 
@@ -49,6 +52,7 @@ impl Layer {
             Layer::Other => "other",
             Layer::Brushes => "brushes",
             Layer::Water => "water",
+            Layer::Helpers => "helpers",
         }
     }
 
@@ -58,7 +62,7 @@ impl Layer {
 
     /// Layers that hold point entities (the eraser and the list work on these).
     pub fn is_entity_layer(self) -> bool {
-        !matches!(self, Layer::Brushes | Layer::Water)
+        !matches!(self, Layer::Brushes | Layer::Water | Layer::Helpers)
     }
 
     /// Trees and plants fade with distance when the fade is on.
@@ -108,8 +112,26 @@ pub fn of(e: &Ent, cat: Option<&Catalog>) -> Layer {
     }
 }
 
-/// World geometry: water by material name, everything else is the brush layer.
+/// World geometry: water by material name, the tool textures the editor shows (invisible walls, zones) apart,
+/// everything else is the brush layer.
 pub fn of_world(material: &str) -> Layer {
     let m = material.to_ascii_lowercase();
-    if m.contains("water") || m.contains("liquid") { Layer::Water } else { Layer::Brushes }
+    if shown_tool(&m) {
+        Layer::Helpers
+    } else if m.contains("water") || m.contains("liquid") {
+        Layer::Water
+    } else {
+        Layer::Brushes
+    }
 }
+
+/// Tool textures drawn in the editor, see-through: a zone and the invisible walls. Other tool faces (nodraw,
+/// skybox, hint) are not drawn at all.
+pub fn shown_tool(material: &str) -> bool {
+    let m = crate::vfs::normalize(material);
+    matches!(m.as_str(), crate::mech::TRIGGER_MATERIAL | CLIP_PLAYERS | CLIP_ALL | "tools/toolsnpcclip")
+}
+
+/// Invisible walls: for players only, and for players and NPCs.
+pub const CLIP_PLAYERS: &str = "tools/toolsplayerclip";
+pub const CLIP_ALL: &str = "tools/toolsclip";

@@ -4,7 +4,7 @@ beginner: its advice followed top to bottom by input, then measured before and a
   before: draft build (time, BSP size), limits, frame time at every named place (the heaviest is the fixed «heavy»
           camera), shots from three fixed cameras;
   apply:  «Модели» → «Сделать LOD» → «Собрать уровни» → «Поставить на карту» for the three heaviest models it offers;
-          «Браши и швы» → «Облегчить» → «Проверить» → «Применить» for the top three rows; the relief card and the
+          «Блоки и швы» → «Облегчить» → «Проверить» → «Применить» for the top three rows; the relief card and the
           copy fixes if offered; Ctrl+S;
   after:  reopened, the same draft build and the same measurements.
 
@@ -103,7 +103,7 @@ def into_view(e, mark):
         w, r = e.rect('opt:win'), e.rect(mark)
         if r is None or w is None:
             return None
-        # on «Браши и швы» the list scrolls under a fixed head that ends with «Подсветить на виде»
+        # on «Блоки и швы» the list scrolls under a fixed head that ends with «Подсветить на виде»
         heat = e.rect('opt:heat')
         top, bot = max(w[1] + 150, heat[3] + 6 if heat else 0), w[3] - 8
         if r[1] >= top and r[3] <= bot:

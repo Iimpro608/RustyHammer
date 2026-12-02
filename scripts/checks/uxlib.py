@@ -117,11 +117,20 @@ class Ed:
     def reset_input(self):
         self.inp({'key_up': 'Shift'}, {'key_up': 'Control'}, {'key_up': 'Alt'}, {'release': 'left'}, {'release': 'right'}, frames=2)
 
-    def mark(self, name):
-        """A named interface area laid out last frame, in window pixels: (x0, y0, x1, y1) or None."""
-        m = self.ui().get('rects', {})
-        r = m.get(name)
-        return r
+    def mark(self, name, timeout=2.0):
+        """A named interface area in window pixels, (x0, y0, x1, y1) or None, once it stays put from one frame to
+        the next. A window, menu or popup is placed only after its first frame (a menu near the edge is pushed
+        back inside), so a click at its first rect lands on whatever was under it. Something that keeps moving
+        past `timeout` s is returned where it was last."""
+        r = self.ui().get('rects', {}).get(name)
+        end = time.time() + timeout
+        while r is not None:
+            self.settle(1)
+            r2 = self.ui().get('rects', {}).get(name)
+            if r2 is None or r2 == r or time.time() > end:
+                return r2
+            r = r2
+        return None
 
     def done(self):
         print('FAILS:', len(self.fails))
@@ -140,3 +149,32 @@ def lerp(a, b, t):
 
 def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def new_map(e, name):
+    """A small empty map of its own beside the shots, made from the start screen; returns its folder."""
+    d = os.path.join(os.path.dirname(os.path.abspath(SHOTS)), 'maps', f'{name}_{TAG}').replace('\\', '/')
+    e.call(cmd='new_map', name=name, size='small', ground='grass', time='day', dir=d, force=True)
+    end = time.time() + 300
+    while time.time() < end:
+        s = e.call(cmd='status')
+        if s.get('loaded') or s.get('state') == 'ready':
+            return d
+        time.sleep(0.5)
+    raise RuntimeError('the new map did not load')
+
+
+def until(f, secs=8.0):
+    """Polls f by the clock; its last value."""
+    end = time.time() + secs
+    while True:
+        v = f()
+        if v or time.time() > end:
+            return v
+        time.sleep(0.1)
+
+
+def png_size(path):
+    import struct
+    with open(path, 'rb') as f:
+        return struct.unpack_from('>II', f.read(24), 16)

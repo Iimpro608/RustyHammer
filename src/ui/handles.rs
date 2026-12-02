@@ -14,6 +14,7 @@ use super::{Tool, UiState, overlay, select_one, surface_snap, theme};
 use crate::actions::{Action, Actions, TfItem};
 use crate::editor::{self, Ents, Selection, ViewState};
 use crate::scene::{quat_to_angles, to_source};
+use crate::names;
 use crate::settings::Settings;
 use crate::MainCam;
 
@@ -41,7 +42,11 @@ pub enum Part {
     XZ,
     YZ,
     Centre,
+    /// The ring about the vertical (yaw).
     Ring,
+    /// The ring about the thing's own side axis (pitch) and about its forward axis (roll).
+    Pitch,
+    Roll,
     Body,
 }
 
@@ -56,12 +61,24 @@ impl Part {
             Part::YZ => "yz",
             Part::Centre => "centre",
             Part::Ring => "ring",
+            Part::Pitch => "ring_pitch",
+            Part::Roll => "ring_roll",
             Part::Body => "body",
         }
     }
 }
 
 const AXES: [Part; 3] = [Part::X, Part::Y, Part::Z];
+/// Rings by the Source axis they turn about: roll about X, pitch about Y, yaw about Z; each is drawn in
+/// the colour of that axis's arrow.
+const RINGS: [Part; 3] = [Part::Roll, Part::Pitch, Part::Ring];
+
+fn ring_of(p: Part) -> Option<usize> {
+    RINGS.iter().position(|r| *r == p)
+}
+
+/// Which of the Source `angles` (pitch, yaw, roll) a ring changes.
+const RING_ANGLE: [usize; 3] = [2, 0, 1];
 const PLANES: [(Part, usize, usize); 3] = [(Part::XY, 0, 1), (Part::XZ, 0, 2), (Part::YZ, 1, 2)];
 
 /// Source X, Y, Z in the 3D view's axes.
@@ -91,6 +108,8 @@ pub struct Handles {
     /// the tag's «на землю».
     pub above: Option<f32>,
     pub ground_req: bool,
+    /// What the snapping does in the drag going on, for the status line.
+    pub drag_hint: Option<String>,
 }
 
 impl Handles {
@@ -108,7 +127,7 @@ impl Handles {
         let s = self.shape.as_ref()?;
         let k = self.size.max(0.5);
         let mut r = egui::Rect::from_center_size(egui::pos2(s.centre.x, s.centre.y), egui::vec2(2.0 * CENTRE * k * zoom, 2.0 * CENTRE * k * zoom));
-        for p in s.tips.iter().flatten().chain(s.planes.iter().flatten().flatten()).chain(s.ring.iter()) {
+        for p in s.tips.iter().flatten().chain(s.planes.iter().flatten().flatten()).chain(s.rings.iter().flatten()) {
             r.extend_with(egui::pos2(p.x, p.y));
         }
         Some(egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()).expand(GRAB * k))
@@ -116,6 +135,7 @@ impl Handles {
 
     pub fn json(&self) -> serde_json::Value {
         let v = |p: Vec2| serde_json::json!([p.x, p.y]);
+        let ring = |i: usize| self.shape.as_ref().filter(|s| !s.rings[i].is_empty()).map(|s| s.rings[i].iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>());
         serde_json::json!({
             "hover": self.hover.map(Part::code),
             "drag": self.drag.as_ref().map(|d| d.part.code()),
@@ -128,8 +148,12 @@ impl Handles {
             "centre": self.shape.as_ref().map(|s| v(s.centre)),
             "tips": self.shape.as_ref().map(|s| s.tips.iter().map(|t| t.map(v)).collect::<Vec<_>>()),
             "z_from": self.shape.as_ref().map(|s| s.z_from),
+            "z_on_screen": self.shape.as_ref().map(|s| s.z_on_screen),
             "planes": self.shape.as_ref().map(|s| s.planes.iter().map(|q| q.map(|q| v((q[0] + q[1] + q[2] + q[3]) / 4.0))).collect::<Vec<_>>()),
-            "ring": self.shape.as_ref().filter(|s| !s.ring.is_empty()).map(|s| s.ring.iter().step_by(8).map(|p| v(*p)).collect::<Vec<_>>()),
+            "ring": ring(2),
+            "ring_pitch": ring(1),
+            "ring_roll": ring(0),
+            "drag_hint": self.drag_hint,
         })
     }
 }
@@ -142,7 +166,10 @@ pub struct Shape {
     pub tips: [Option<Vec2>; 3],
     /// XY, XZ, YZ squares; none when seen edge-on.
     pub planes: [Option<[Vec2; 4]>; 3],
-    pub ring: Vec<Vec2>,
+    /// Rings about Source X, Y, Z (roll, pitch, yaw) on screen, 65 points each; empty when not offered.
+    pub rings: [Vec<Vec2>; 3],
+    /// Each ring's axis and the two directions it is drawn from: point(a) = u cos a + v sin a.
+    pub basis: [(Vec3, Vec3, Vec3); 3],
     /// World units per window pixel at the pivot.
     pub unit: f32,
     /// The Z arrow points straight up the screen because the real one points at the eye (seen from above).
@@ -170,7 +197,16 @@ pub struct Drag {
     by_px: Option<(Vec2, f32, Vec2)>,
     /// Normal of the upright plane a body drag runs in when the level one runs along the view.
     facing: Option<Vec3>,
-    phi: f32,
+    /// Ring drags: the axis turned about and its drawing directions, the angle on the ring where the drag
+    /// began, the last angle on the ring's plane and the last screen angle around the pivot.
+    axis: Vec3,
+    ring_u: Vec3,
+    ring_v: Vec3,
+    phi0: f32,
+    prev_plane: Option<f32>,
+    prev_screen: f32,
+    centre_px: Vec2,
+    /// The turn so far, radians about `axis`.
     yaw: f32,
     /// A kit piece stands flush against a neighbour on its floor: not dropped onto the surface at the end.
     against: bool,
@@ -190,6 +226,26 @@ fn camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
     q.iter(world).next().map(|(c, g)| (c.clone(), *g))
 }
 
+/// Source angles of the thing the tilt rings follow, or none when only the turn about the vertical is
+/// offered: blocks (tilted, they leave the grid and open cracks), things whose direction lives in a
+/// separate `pitch` key the rings would not change (spot lights, the sun), and player starts, which the
+/// game stands upright anyway.
+fn tilt_frame(world: &World) -> Option<[f32; 3]> {
+    if crate::brushes::handle_pivot(world).is_some() {
+        return None;
+    }
+    let ed = world.resource::<editor::Editor>();
+    let mut first = None;
+    for id in world.resource::<Selection>().ids.iter().take(4000) {
+        let Some(e) = ed.doc.get(*id) else { continue };
+        if e.get("pitch").is_some() || e.class().to_ascii_lowercase().starts_with("info_player") {
+            return None;
+        }
+        first.get_or_insert_with(|| e.vec3("angles").unwrap_or([0.0; 3]));
+    }
+    first
+}
+
 fn pivot(world: &World) -> Option<Vec3> {
     if let Some(p) = crate::brushes::handle_pivot(world) {
         return Some(p);
@@ -207,7 +263,22 @@ fn pivot(world: &World) -> Option<Vec3> {
     (n > 0).then(|| sum / n as f32)
 }
 
-fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32) -> Option<Shape> {
+/// The drawing frame of each ring: its axis in the 3D view, and two directions across it. The yaw ring
+/// starts from +Z of the view so that its angle is the one the drag has always measured.
+fn ring_basis(tilt: Option<[f32; 3]>) -> [(Vec3, Vec3, Vec3); 3] {
+    let yaw = (Vec3::Y, Vec3::Z, Vec3::X);
+    let Some(a) = tilt else { return [yaw; 3] };
+    // pitch turns about the side axis after the yaw, roll about the forward axis after yaw and pitch
+    let pitch_n = (crate::scene::angles_to_quat(0.0, a[1], 0.0) * axis(1)).normalize();
+    let roll_n = (crate::scene::angles_to_quat(a[0], a[1], 0.0) * Vec3::X).normalize();
+    let frame = |n: Vec3, hint: Vec3| {
+        let u = (hint - n * hint.dot(n)).normalize_or(n.any_orthonormal_vector());
+        (n, u, n.cross(u))
+    };
+    [frame(roll_n, Vec3::Y), frame(pitch_n, Vec3::Y), yaw]
+}
+
+fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32, tilt: Option<[f32; 3]>, only: Option<usize>) -> Option<Shape> {
     let fwd = gt.forward().as_vec3();
     if (pivot - gt.translation()).dot(fwd) < 8.0 {
         return None;
@@ -223,15 +294,22 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     // world units for one window pixel at the pivot
     let unit = 1.0 / px;
     let k = zoom * unit;
-    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], ring: Vec::new(), unit, z_on_screen: false, z_from: 0.22 };
+    let basis = ring_basis(tilt);
+    let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], rings: Default::default(), basis, unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
-        s.ring = (0..=64).filter_map(|i| {
-            let a = i as f32 / 64.0 * TAU;
-            w2v(pivot + Vec3::new(a.sin(), 0.0, a.cos()) * r)
-        }).collect();
-        if s.ring.len() < 65 {
-            s.ring.clear();
+        for (i, (_, u, v)) in basis.iter().enumerate() {
+            let shown = if tilt.is_some() { only.is_none_or(|o| o == i) } else { i == 2 };
+            if !shown {
+                continue;
+            }
+            let pts: Vec<Vec2> = (0..=64).filter_map(|j| {
+                let a = j as f32 / 64.0 * TAU;
+                w2v(pivot + (*u * a.cos() + *v * a.sin()) * r)
+            }).collect();
+            if pts.len() == 65 {
+                s.rings[i] = pts;
+            }
         }
         return Some(s);
     }
@@ -349,9 +427,16 @@ fn quad_dist(p: Vec2, q: &[Vec2; 4]) -> f32 {
 /// centre first on a tie, then arrows, then squares.
 fn hit(s: &Shape, p: Vec2, k: f32) -> Option<Part> {
     let grab = GRAB * k;
-    if !s.ring.is_empty() {
-        let d = s.ring.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f32::MAX, f32::min);
-        return (d <= grab).then_some(Part::Ring);
+    if s.rings.iter().any(|r| !r.is_empty()) {
+        // where rings cross, the turn about the vertical wins a tie
+        let mut best: Option<(f32, Part)> = None;
+        for i in [2, 1, 0] {
+            let d = s.rings[i].windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f32::MAX, f32::min);
+            if d <= grab && best.is_none_or(|b| d < b.0) {
+                best = Some((d, RINGS[i]));
+            }
+        }
+        return best.map(|b| b.1);
     }
     let mut best: Option<(f32, u8, Part)> = None;
     let mut offer = |d: f32, rank: u8, part: Part| {
@@ -417,6 +502,18 @@ fn snap(v: f32, step: f32) -> f32 {
     (v / step).round() * step
 }
 
+/// An offset `v` from `o` snapped so that `o + v` lies on the grid (or the offset itself, with `abs` off).
+/// No offset yet stays none: a press without a move must not shift the thing.
+fn on_grid(abs: bool, o: f32, v: f32, step: f32) -> f32 {
+    if !abs {
+        snap(v, step)
+    } else if v.abs() < 1e-3 {
+        0.0
+    } else {
+        snap(o + v, step) - o
+    }
+}
+
 pub fn update(world: &mut World) {
     // drawing new water or new ground takes the mouse: a press on a thing must not grab it
     if world.resource::<crate::water::WaterDraw>().armed || world.get_resource::<crate::disp_new::TerrainDraw>().is_some_and(|d| d.armed) {
@@ -462,9 +559,11 @@ pub fn update(world: &mut World) {
         } else if let (Some(r), Some(p)) = (ray, pointer) {
             drag_to(world, r, p, &keys);
         }
-        let piv = world.resource::<UiState>().hd.drag.as_ref().map(|d| d.pivot + d.t);
+        let (piv, only) = world.resource::<UiState>().hd.drag.as_ref().map(|d| (Some(d.pivot + d.t), ring_of(d.part))).unwrap_or((None, None));
+        let tilt = if rotate { tilt_frame(world) } else { None };
         let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+            // while a ring is dragged only that ring is drawn
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, tilt, only.or(Some(3))).map(|mut s| {
                 clear_z(world, &mut s, c, gt, k);
                 s
             }),
@@ -475,8 +574,9 @@ pub fn update(world: &mut World) {
     }
 
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
+    let tilt = if rotate { tilt_frame(world) } else { None };
     let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k).map(|mut s| {
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, tilt, None).map(|mut s| {
             if crate::brushes::handle_pivot(world).is_none() {
                 clear_z(world, &mut s, c, gt, k);
             }
@@ -595,15 +695,48 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
-    let (unit, zdir) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y))).unwrap_or((1.0, Vec2::NEG_Y));
-    let mut d = Drag { part, pivot, target, anchor: pivot, s0: 0.0, t: Vec3::ZERO, base: Vec3::ZERO, lifting: false, lifted: false, by_px: None, facing: None, phi: 0.0, yaw: 0.0, against: false, copy: false, alt_from_press: false };
+    // the pointer's travel stands for height only on the Z arrow drawn up the screen when the real one
+    // points at the eye; an arrow seen in the view, however steep, follows the pointer's ray: perspective
+    // makes a unit longer on screen as the thing comes nearer, and one factor from the press runs ahead
+    let (drawn_z, unit, zdir) = world
+        .resource::<UiState>()
+        .hd
+        .shape
+        .as_ref()
+        .map(|s| (s.z_on_screen, s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y)))
+        .unwrap_or((steep(ray), 1.0, Vec2::NEG_Y));
+    let (basis, centre_px) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.basis, s.centre)).unwrap_or((ring_basis(None), Vec2::ZERO));
+    let mut d = Drag {
+        part,
+        pivot,
+        target,
+        anchor: pivot,
+        s0: 0.0,
+        t: Vec3::ZERO,
+        base: Vec3::ZERO,
+        lifting: false,
+        lifted: false,
+        by_px: None,
+        facing: None,
+        axis: Vec3::Y,
+        ring_u: Vec3::Z,
+        ring_v: Vec3::X,
+        phi0: 0.0,
+        prev_plane: None,
+        prev_screen: 0.0,
+        centre_px,
+        yaw: 0.0,
+        against: false,
+        copy: false,
+        alt_from_press: false,
+    };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
         let k = world.resource::<ButtonInput<KeyCode>>();
         d.alt_from_press = alt_at_press && (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight));
     }
     match part {
-        Part::Z if steep(ray) => d.by_px = at.map(|p| (p, unit, zdir)),
+        Part::Z if drawn_z || axis_param(ray, pivot, Vec3::Y).is_none() => d.by_px = at.map(|p| (p, unit, zdir)),
         Part::X | Part::Y | Part::Z => {
             let i = AXES.iter().position(|a| *a == part).unwrap();
             d.s0 = axis_param(ray, pivot, axis(i)).unwrap_or(0.0);
@@ -626,9 +759,12 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
                 }
             }
         }
-        Part::Ring => {
-            let h = ray_plane(ray, pivot, Vec3::Y).unwrap_or(pivot + Vec3::Z);
-            d.phi = (h.x - pivot.x).atan2(h.z - pivot.z);
+        Part::Ring | Part::Pitch | Part::Roll => {
+            let (n, u, v) = basis[ring_of(part).unwrap()];
+            (d.axis, d.ring_u, d.ring_v) = (n, u, v);
+            d.prev_plane = ring_angle(&d, ray);
+            d.phi0 = d.prev_plane.unwrap_or(0.0);
+            d.prev_screen = at.map(|p| screen_angle(&d, p)).unwrap_or(0.0);
         }
     }
     let mut u = world.resource_mut::<UiState>();
@@ -639,21 +775,42 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
     u.overlay.pick = None;
 }
 
+/// Where the pointer's ray meets a ring's plane, as an angle on the ring; none when the plane is seen
+/// nearly edge-on, where a pixel would sweep tens of degrees.
+fn ring_angle(d: &Drag, ray: Ray3d) -> Option<f32> {
+    if d.axis.dot(*ray.direction).abs() < 0.2 {
+        return None;
+    }
+    let h = ray_plane(ray, d.pivot, d.axis)? - d.pivot;
+    Some(h.dot(d.ring_v).atan2(h.dot(d.ring_u)))
+}
+
+/// The pointer's angle around the pivot on screen, turned into the ring's sense: a turn that looks
+/// anticlockwise is positive about an axis pointing at the eye (window y runs down).
+fn screen_angle(d: &Drag, p: Vec2) -> f32 {
+    let q = p - d.centre_px;
+    -q.y.atan2(q.x)
+}
+
+fn wrap_pi(a: f32) -> f32 {
+    (a + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0
+}
+
 fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
-    let (grid, snap_on, angle_snap) = {
-        let v = world.resource::<ViewState>();
-        (v.grid.max(1.0), v.snap || ctrl, if ctrl { 15.0 } else if v.snap { v.angle_snap } else { 0.0 })
-    };
     let Some(mut d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
+    let (grid, snap_on, angle_snap, hint) = steps(world, &d, ctrl);
+    // things land on the grid itself, not a whole number of steps from where they stood; blocks snap
+    // their own way when the drag ends
+    let abs = matches!(d.target, Target::Ents(_));
     match d.part {
         Part::Z if d.by_px.is_some() => {
             let (p0, unit, dir) = d.by_px.unwrap();
             let mut v = (p - p0).dot(dir) * unit;
             if snap_on {
-                v = snap(v, grid);
+                v = on_grid(abs, d.pivot.y, v, grid);
             }
             d.t = Vec3::Y * v;
         }
@@ -662,7 +819,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
                 let mut v = s - d.s0;
                 if snap_on {
-                    v = snap(v, grid);
+                    v = on_grid(abs, d.pivot.dot(axis(i)), v, grid);
                 }
                 d.t = axis(i) * v;
             }
@@ -671,7 +828,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
                 let mut t = h - d.anchor;
                 if snap_on {
-                    t = Vec3::new(snap(t.x, grid), snap(t.y, grid), snap(t.z, grid));
+                    t = Vec3::new(on_grid(abs, d.pivot.x, t.x, grid), on_grid(abs, d.pivot.y, t.y, grid), on_grid(abs, d.pivot.z, t.z, grid));
                 }
                 d.t = t;
             }
@@ -723,25 +880,25 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                     }
                     let mut t = d.base + m;
                     if snap_on {
-                        t.x = snap(t.x, grid);
-                        t.z = snap(t.z, grid);
+                        t.x = on_grid(abs, d.pivot.x, t.x, grid);
+                        t.z = on_grid(abs, d.pivot.z, t.z, grid);
                     }
                     d.t = t;
                 }
             }
         }
-        Part::Ring => {
-            if let Some(h) = ray_plane(ray, d.pivot, Vec3::Y) {
-                let phi = (h.x - d.pivot.x).atan2(h.z - d.pivot.z);
-                let mut dp = phi - d.phi;
-                if dp > TAU / 2.0 {
-                    dp -= TAU;
-                } else if dp < -TAU / 2.0 {
-                    dp += TAU;
-                }
-                d.phi = phi;
-                d.yaw += dp;
-            }
+        Part::Ring | Part::Pitch | Part::Roll => {
+            // on the ring's plane while it faces the eye enough; seen edge-on, by the pointer going round
+            // the pivot on screen
+            let plane = ring_angle(&d, ray);
+            let screen = screen_angle(&d, p);
+            let dp = match (plane, d.prev_plane) {
+                (Some(a), Some(b)) => wrap_pi(a - b),
+                _ => wrap_pi(screen - d.prev_screen) * if d.axis.dot(-*ray.direction) >= 0.0 { 1.0 } else { -1.0 },
+            };
+            d.prev_plane = plane;
+            d.prev_screen = screen;
+            d.yaw += dp;
         }
     }
     let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
@@ -761,8 +918,13 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         crate::kit::set_stay(start_boxes(world, &d));
     }
     apply(world, &d, yaw);
-    let readout = if d.part == Part::Ring {
-        format!("поворот {:+.0}°", yaw.to_degrees())
+    let readout = if let Some(i) = ring_of(d.part) {
+        let deg = yaw.to_degrees();
+        let already = world.get_resource::<crate::brushes::BrushView>().is_some_and(|v| v.off_turn > 0);
+        let off = matches!(d.target, Target::Brushes) && (already || (yaw.to_degrees() / 90.0 - (yaw.to_degrees() / 90.0).round()).abs() > 1e-4);
+        let deg = if angle_snap > 0.0 && angle_snap.fract() == 0.0 { format!("{:+.0}", deg + 0.0) } else { format!("{:+.1}", deg + 0.0).replace('.', ",") };
+        // a block turned off the right angle has its corners off the grid: said while it can still be changed
+        format!("{} {deg}°{}", ["крен", "наклон", "поворот"][i], if off { " · не прямой угол: углы не на сетке" } else { "" })
     } else {
         // rounded before printing, so a hair below zero does not show as "-0"
         let s = to_source(d.t).map(|v| v.round() + 0.0);
@@ -771,14 +933,35 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     };
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
+    u.hd.drag_hint = Some(hint);
     u.hd.drag = Some(d);
+}
+
+/// The move step, whether moving snaps, the angle step (0 = free) and what to say about it in the status
+/// line. Ctrl means «without snapping» here as everywhere else in the editor.
+fn steps(world: &World, d: &Drag, ctrl: bool) -> (f32, bool, f32, String) {
+    let v = world.resource::<ViewState>();
+    let blocks = matches!(d.target, Target::Brushes);
+    let grid = if blocks { v.block_grid() } else { v.grid.max(1.0) };
+    let snap = v.snap && !ctrl;
+    // blocks keep a step of their own: a 5° step suits a crate, not a wall
+    let step = if blocks { world.get_resource::<crate::settings::Settings>().map_or(15.0, |s| s.block_turn) } else { v.angle_snap };
+    let angle = if snap { step } else { 0.0 };
+    let turn = ring_of(d.part).is_some();
+    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { names::num(grid as f64, 0) };
+    let hint = match (v.snap, ctrl) {
+        (true, false) => format!("шаг {what} · Ctrl — без привязки"),
+        (true, true) => format!("Ctrl — без привязки; отпустите — снова шаг {what}"),
+        (false, _) => "привязка к сетке выключена — двигается плавно".into(),
+    };
+    (grid, snap, angle, hint)
 }
 
 /// Kit pieces carried by their body: the whole group's box after this move, pulled against the pieces around it.
 /// None when no carried model is a kit piece.
 fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
     let Target::Ents(items) = &d.target else { return None };
-    let rot = Quat::from_rotation_y(yaw);
+    let rot = Quat::from_axis_angle(d.axis, yaw);
     let ents = world.resource::<Ents>();
     let (mut lo, mut hi, mut step) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN), None::<f32>);
     for (id, _, st) in items {
@@ -810,6 +993,19 @@ fn start_boxes(world: &World, d: &Drag) -> Vec<(Vec3, Vec3)> {
         .collect()
 }
 
+/// A ring turn written as the one angle it changes, when for this thing that is the whole turn: the
+/// thing the rings were drawn for, or one standing the same way. A round trip through the quaternion
+/// would also be right, but past 90° of pitch it rewrites all three numbers.
+fn own_angle(e: &crate::doc::Ent, ring: usize, turn: f32, now: Quat) -> Option<[f32; 3]> {
+    let mut a = e.vec3("angles").unwrap_or([0.0; 3]);
+    let k = RING_ANGLE[ring];
+    let v = a[k] + turn.to_degrees();
+    let v = ((v + 180.0).rem_euclid(360.0) - 180.0) * 100.0;
+    a[k] = v.round() / 100.0 + 0.0;
+    let q = crate::scene::angles_to_quat(a[0], a[1], a[2]);
+    (q.angle_between(now) < 2e-3).then_some(a)
+}
+
 fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {
     if step_deg > 0.0 {
         snap(d.yaw.to_degrees(), step_deg).to_radians()
@@ -819,7 +1015,7 @@ fn shown_yaw(d: &Drag, step_deg: f32) -> f32 {
 }
 
 fn apply(world: &mut World, d: &Drag, yaw: f32) {
-    let rot = Quat::from_rotation_y(yaw);
+    let rot = Quat::from_axis_angle(d.axis, yaw);
     match &d.target {
         Target::Brushes => crate::brushes::drag_apply(world, d.pivot, rot, d.t),
         Target::Ents(items) => {
@@ -833,21 +1029,30 @@ fn apply(world: &mut World, d: &Drag, yaw: f32) {
     }
 }
 
+/// Drops a drag in progress without applying it: what it carried goes back.
+pub(super) fn cancel(world: &mut World) {
+    if world.resource::<UiState>().hd.drag.is_some() {
+        end(world, false);
+    }
+    world.resource_mut::<UiState>().hd.press = None;
+}
+
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
     {
         let mut u = world.resource_mut::<UiState>();
         u.drag = None;
         u.hd.readout = None;
+        u.hd.drag_hint = None;
     }
     let angle_snap = {
         let keys = world.resource::<ButtonInput<KeyCode>>();
-        let v = world.resource::<ViewState>();
-        if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) { 15.0 } else if v.snap { v.angle_snap } else { 0.0 }
+        steps(world, &d, keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight)).2
     };
     let yaw = shown_yaw(&d, angle_snap);
+    let ring = ring_of(d.part);
     match d.target {
-        Target::Brushes => crate::brushes::drag_end(world, d.pivot, Quat::from_rotation_y(yaw), d.t, commit),
+        Target::Brushes => crate::brushes::drag_end(world, d.pivot, Quat::from_axis_angle(d.axis, yaw), d.t, commit),
         Target::Ents(items) => {
             if !commit {
                 for (_, e, st) in &items {
@@ -867,14 +1072,16 @@ fn end(world: &mut World, commit: bool) {
                 if !(pos_changed || rot_changed) {
                     continue;
                 }
-                out.push(TfItem { id: *id, origin: pos_changed.then(|| to_source(tf.translation)), angles: rot_changed.then(|| quat_to_angles(tf.rotation)), scale: None });
+                let angles = rot_changed.then(|| ring.and_then(|i| own_angle(&ent, i, yaw, tf.rotation)).unwrap_or_else(|| quat_to_angles(tf.rotation)));
+                out.push(TfItem { id: *id, origin: pos_changed.then(|| to_source(tf.translation)), angles, scale: None });
             }
             if out.is_empty() {
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
+            let mut notice = None;
             if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
-                surface_snap(world, &mut out);
+                notice = surface_snap(world, &mut out);
             }
             if d.copy {
                 // the originals go back; copies stand where the drag ended
@@ -885,7 +1092,7 @@ fn end(world: &mut World, commit: bool) {
                 }
                 world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
             } else {
-                world.resource_mut::<Actions>().push(Action::Transform { items: out });
+                world.resource_mut::<Actions>().push(Action::Transform { items: out, notice });
             }
         }
     }
@@ -908,7 +1115,9 @@ fn part_hint(p: Part) -> &'static str {
         Part::XZ => "двигать в стене X–Z",
         Part::YZ => "двигать в стене Y–Z",
         Part::Centre | Part::Body => "двигать по земле за мышью · Alt при нажатии — копия, Alt в пути — выше/ниже",
-        Part::Ring => "повернуть",
+        Part::Ring => "повернуть вокруг вертикали",
+        Part::Pitch => "наклонить вперёд или назад",
+        Part::Roll => "завалить на бок",
     }
 }
 
@@ -918,7 +1127,7 @@ fn label(painter: &egui::Painter, at: egui::Pos2, text: &str, col: Color32, view
     let dx = (view.max.x - 4.0 - r.max.x).min(0.0) + (view.min.x + 4.0 - r.min.x).max(0.0);
     let dy = (view.max.y - 4.0 - r.max.y).min(0.0) + (view.min.y + 4.0 - r.min.y).max(0.0);
     r = r.translate(egui::vec2(dx, dy));
-    painter.rect(r, 5.0, Color32::from_rgba_unmultiplied(20, 21, 24, 235), Stroke::new(1.5, col), egui::StrokeKind::Inside);
+    painter.rect(r, 5.0, theme::OVER_VIEW, Stroke::new(1.5, col), egui::StrokeKind::Inside);
     painter.galley(r.min + egui::vec2(7.0, 3.0), g, Color32::WHITE);
 }
 
@@ -928,7 +1137,7 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
         let at = egui::pos2(s.centre.x / zoom, s.centre.y / zoom) + egui::vec2(-20.0, 22.0) * h.size.max(0.5);
         let mut down = false;
         egui::Area::new(egui::Id::new("lift_tag")).order(egui::Order::Middle).pivot(egui::Align2::RIGHT_TOP).fixed_pos(at).show(ctx, |ui| {
-            egui::Frame::new().fill(Color32::from_rgba_unmultiplied(20, 21, 24, 225)).corner_radius(5).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+            theme::over_view_frame().inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let r = ui.label(egui::RichText::new(format!("над землёй: {}", crate::names::num(a as f64, 0))).size(12.5).color(theme::TEXT));
                     theme::mark(ui.ctx(), "lift:tag", r.rect);
@@ -955,28 +1164,34 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
     let shadow = Color32::from_black_alpha(150);
     let c = pt(s.centre);
     let mut hint: Option<(egui::Pos2, Color32)> = None;
-    if !s.ring.is_empty() {
-        let on = active == Some(Part::Ring);
-        let pts: Vec<egui::Pos2> = s.ring.iter().map(|p| pt(*p)).collect();
-        if on {
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(18.0 * sz, theme::ACCENT.gamma_multiply(0.25))));
-        }
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 10.0 } else { 7.0 } * sz, shadow)));
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 7.0 } else { 4.0 } * sz, if on { lighten(theme::ACCENT) } else { theme::ACCENT })));
-        if on && h.drag.is_none() {
-            let top = pts.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(c);
-            hint = Some((top + egui::vec2(10.0, -26.0), theme::ACCENT));
-        }
-        if let Some(d) = h.drag.as_ref().filter(|d| d.part == Part::Ring) {
-            // where the turn started and where it is now
-            let n = s.ring.len() - 1;
-            let at = |a: f32| {
-                let i = ((a.rem_euclid(TAU) / TAU) * n as f32).round() as usize % n;
-                pt(s.ring[i])
-            };
-            let a0 = d.phi - d.yaw;
-            painter.line_segment([c, at(a0)], Stroke::new(1.5, theme::TEXT_DIM));
-            painter.line_segment([c, at(d.phi)], Stroke::new(2.5, theme::ACCENT));
+    if s.rings.iter().any(|r| !r.is_empty()) {
+        let mut order: Vec<usize> = (0..3).filter(|i| !s.rings[*i].is_empty()).collect();
+        // the active ring last, on top
+        order.sort_by_key(|i| active == Some(RINGS[*i]));
+        for i in order {
+            let ring = &s.rings[i];
+            let on = active == Some(RINGS[i]);
+            let col = COL[i];
+            let pts: Vec<egui::Pos2> = ring.iter().map(|p| pt(*p)).collect();
+            if on {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(18.0 * sz, col.gamma_multiply(0.3))));
+            }
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 10.0 } else { 7.0 } * sz, shadow)));
+            painter.add(egui::Shape::line(pts.clone(), Stroke::new(if on { 7.0 } else { 4.0 } * sz, if on { lighten(col) } else { col })));
+            if on && h.drag.is_none() {
+                let top = pts.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or(c);
+                hint = Some((top + egui::vec2(10.0, -26.0), col));
+            }
+            if let Some(d) = h.drag.as_ref().filter(|d| d.part == RINGS[i]) {
+                // where the turn started and where it is now
+                let n = ring.len() - 1;
+                let at = |a: f32| {
+                    let j = ((a.rem_euclid(TAU) / TAU) * n as f32).round() as usize % n;
+                    pt(ring[j])
+                };
+                painter.line_segment([c, at(d.phi0)], Stroke::new(1.5, theme::TEXT_DIM));
+                painter.line_segment([c, at(d.phi0 + d.yaw)], Stroke::new(2.5, col));
+            }
         }
         painter.circle_filled(c, 4.0 * sz, theme::ACCENT);
     } else {
@@ -1055,7 +1270,7 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
             at.y = pt(*p).y - 20.0 - galley.size().y;
         }
         let r = egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(8.0, 4.0));
-        painter.rect_filled(r, 5.0, Color32::from_rgba_unmultiplied(20, 21, 24, 235));
+        theme::over_view_box(&painter, r, 5.0);
         painter.galley(at, galley, theme::TEXT);
     }
 }
@@ -1067,8 +1282,10 @@ fn paint_debug(ctx: &egui::Context, h: &Handles, s: &Shape, zoom: f32, view: egu
     let pt = |v: Vec2| egui::pos2(v.x / zoom, v.y / zoom);
     let grab = GRAB * k / zoom;
     let zone = |c: Color32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60);
-    if !s.ring.is_empty() {
-        p.add(egui::Shape::line(s.ring.iter().map(|v| pt(*v)).collect(), Stroke::new(2.0 * grab, zone(theme::ACCENT))));
+    if s.rings.iter().any(|r| !r.is_empty()) {
+        for (i, r) in s.rings.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
+            p.add(egui::Shape::line(r.iter().map(|v| pt(*v)).collect(), Stroke::new(2.0 * grab, zone(COL[i]))));
+        }
     } else {
         p.circle_filled(pt(s.centre), CENTRE * k / zoom + grab, zone(Color32::WHITE));
         for (i, t) in s.tips.iter().enumerate() {
@@ -1111,7 +1328,8 @@ mod tests {
             centre: c,
             tips: [Some(c + Vec2::X * ARM), Some(c - Vec2::Y * ARM), Some(c + Vec2::new(-0.3, 0.3) * ARM)],
             planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
-            ring: Vec::new(),
+            rings: Default::default(),
+            basis: ring_basis(None),
             unit: 1.0,
             z_on_screen: false,
             z_from: 0.22,
@@ -1141,6 +1359,25 @@ mod tests {
         s.tips[2] = Some(c + Vec2::new(90.0, -90.0));
         assert_eq!(hit(&s, c + Vec2::new(43.0, -43.0), 1.0), Some(Part::XY));
         assert_eq!(hit(&s, c + Vec2::new(85.0, -85.0), 1.0), Some(Part::Z));
+    }
+
+    /// Each ring turns exactly its own number of the Source angles.
+    #[test]
+    fn rings_change_their_own_angle() {
+        let a0 = [10.0, 40.0, 5.0];
+        let q0 = crate::scene::angles_to_quat(a0[0], a0[1], a0[2]);
+        let basis = ring_basis(Some(a0));
+        for i in 0..3 {
+            let q = Quat::from_axis_angle(basis[i].0, 30f32.to_radians()) * q0;
+            let got = quat_to_angles(q);
+            let mut want = a0;
+            want[RING_ANGLE[i]] += 30.0;
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() < 0.05, "ring {i}: {got:?} vs {want:?}");
+            }
+        }
+        // the yaw ring's frame is the one the drag has always measured in
+        assert_eq!(basis[2], (Vec3::Y, Vec3::Z, Vec3::X));
     }
 
     #[test]

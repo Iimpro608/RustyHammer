@@ -23,6 +23,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/castle.json"),
     include_str!("../assets/lessons/nature.json"),
     include_str!("../assets/lessons/blocks.json"),
+    include_str!("../assets/lessons/door.json"),
 ];
 
 #[derive(Deserialize, Clone, Debug)]
@@ -248,6 +249,8 @@ pub struct Lessons {
     ground0: Option<((usize, usize), Vec<Vec<f64>>, Vec<Vec<f64>>)>,
     /// Since the step began: most the ground rose, sank, and most a blend alpha moved (shown to checks).
     moved: [f64; 3],
+    /// The step the work mode was last switched for: once per step, so a user who leaves the mode keeps it.
+    mode_for: Option<(usize, usize)>,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -306,7 +309,10 @@ fn holds(world: &mut World, d: &Done) -> bool {
     let n = d.n.max(1);
     if let Some(g) = &d.group {
         let u = world.resource::<UiState>();
-        if u.tg.shown().map(|x| x.code()) != Some(g.as_str()) {
+        // a work mode lays its group out on the strip itself
+        let m = crate::modes::current(world);
+        let in_mode = m != crate::modes::Mode::All && m.def().groups.iter().any(|x| x.code() == g.as_str());
+        if !in_mode && u.tg.shown().map(|x| x.code()) != Some(g.as_str()) {
             return false;
         }
     }
@@ -322,7 +328,7 @@ fn holds(world: &mut World, d: &Done) -> bool {
         }
     }
     if let Some(m) = &d.mark {
-        if !world.resource::<UiState>().extra.rects.iter().any(|(k, _)| k == m) {
+        if !world.resource::<UiState>().extra.rects.iter().any(|(k, _, _)| k == m) {
             return false;
         }
     }
@@ -440,7 +446,7 @@ fn begin_stroke(world: &mut World, v: Value) {
     let water = v.get("water").and_then(|t| t.as_bool()).unwrap_or(false);
     let mut a = world.resource_mut::<Actions>();
     if !water {
-        a.push(Action::Tool { name: "terrain".into(), model: None });
+        a.push(Action::Tool { name: "terrain".into(), model: None, kind: None, sound: None });
     }
     // from the south, looking down at 55°: every point well inside the view and clear of the side panels
     a.push(Action::Camera { pos: Some([c[0] as f32, (c[1] - r * 1.15) as f32, (gz + r * 1.65) as f32]), ang: Some([55.0, 90.0]) });
@@ -652,6 +658,31 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
     v
 }
 
+/// A step that needs a tool of another work mode switches there by itself, once.
+fn follow_mode(world: &mut World, at: (usize, usize), d: &Done) {
+    use crate::modes::{self, Mode};
+    if world.resource::<Lessons>().mode_for == Some(at) {
+        return;
+    }
+    world.resource_mut::<Lessons>().mode_for = Some(at);
+    let cur = modes::current(world);
+    if cur == Mode::All {
+        return;
+    }
+    let group = d.group.as_deref().and_then(|g| crate::ui::toolgroups::Group::ALL.into_iter().find(|x| x.code() == g));
+    let fits_group = group.is_none_or(|g| cur.def().groups.contains(&g));
+    let fits_row = d.row.as_deref().is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
+    if fits_group && fits_row {
+        return;
+    }
+    let home = match (d.row.as_deref(), group) {
+        (Some(r), _) => modes::MODES.iter().find(|m| m.mode != Mode::All && modes::tools(m.mode, false).iter().any(|t| t.id == r)).map(|m| m.mode),
+        (None, Some(g)) => modes::home_of_group(g),
+        _ => None,
+    };
+    world.resource_mut::<UiState>().mode_req = Some(home.unwrap_or(Mode::All));
+}
+
 /// Starts a pending lesson once its map is open, and moves a running one on when its step is done.
 pub fn check(world: &mut World) {
     drive_stroke(world);
@@ -692,6 +723,7 @@ pub fn check(world: &mut World) {
         finish(world);
         return;
     };
+    follow_mode(world, (li, si), &step.done);
     if (step.done.rise.is_some() || step.done.dig.is_some() || step.done.painted) && world.resource::<Lessons>().ground0.as_ref().is_none_or(|(k, z, _)| *k != (li, si) || z.len() != world.get_resource::<crate::terrain::Terrain>().map_or(0, |t| t.patches.len())) {
         let (z, a) = ground_now(world);
         world.resource_mut::<Lessons>().ground0 = Some(((li, si), z, a));
@@ -804,6 +836,13 @@ fn chrono_free_stamp() -> String {
     format!("{:02}{:02}{:02}", (s / 3600) % 24, (s / 60) % 60, s % 60)
 }
 
+const POINTED: &str = "wf_lesson_point";
+
+/// Whether the step of the running lesson points at this widget (as of the last frame).
+pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
+}
+
 /// The picker window and the step card with its highlight.
 pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<UiState>>, settings: Res<crate::settings::Settings>, mut actions: ResMut<Actions>, presets: Res<crate::foliage::Presets>) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
@@ -817,15 +856,17 @@ pub fn system(mut contexts: EguiContexts, mut l: ResMut<Lessons>, u: Option<Res<
         let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
     }
+    ctx.data_mut(|d| d.remove_temp::<Vec<String>>(egui::Id::new(POINTED)));
     let Some(u) = u else { return Ok(()) };
     let Some((li, si)) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return Ok(()) };
     let Some(lesson) = l.list.get(li).cloned() else { return Ok(()) };
     let Some(step) = lesson.steps.get(si) else { return Ok(()) };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(POINTED), step.point.clone()));
     // the full layout keeps the kinds inside the folded filter block
     if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
     }
-    let target =step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _)| k == m).map(|(_, r)| *r));
+    let target = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _, _)| k == m).map(|(_, r, _)| *r));
     if let Some(t) = target {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;

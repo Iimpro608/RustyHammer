@@ -700,9 +700,55 @@ What a newcomer wants under a roof is one of three things; the roof's card offer
   - h3_open 16/1. The fail is `3e_arch_low`, a colour sample in a dark view; the start commit f1e4d23 fails the same way.
 - Codex reads: HOUSE_FLUSH2 none; HOUSE_PLINTH 2 (1 fixed, 2 open, listed above); HOUSE_HEAL 3 fixed; HOUSE_SHAPECUT none.
 - Tomorrow, in order:
-  1. The roof («Под крышей»), from the design above.
+  1. The roof: the rest of the design above. «Под крышей» itself is done (see below). Still to come: openings in the slopes with «Вырезать форму…», and a ladder up through the hatch.
   2. «Отрезать по линии».
   3. Group the pieces of a world block cut to a shape, so that one click takes them all.
   4. Whole-unit points on slanted faces.
   5. The plinth gaps from HOUSE_PLINTH.
   6. Check the stock wall texture sizes against the 4096 shift.
+## «Под крышей» on the roof card (2026-12-02, 3a622fc 2df158e)
+
+- **The card row:** «Под крышей: чердак / закрыто / открыто до крыши» on the roof card (`build:attic:0|1|2`), with a plain line under it saying what each one does.
+  - It is chosen before building and changed later in «Править».
+  - Recipe: `Roof.attic`, saved as ` at=shut|open`. Absent means an attic, as for roofs saved before the choice.
+  - The card shows an older roof with no ceiling under it as open.
+- **Открыто до крыши:**
+  - The ceiling under the roof is removed.
+  - The gables are forced on and close the ends.
+  - The roof's underside is drawn.
+  - Refused, with the reason, while that ceiling has a hatch or a stairwell: a ceiling laid again would come back without them.
+- **Закрыто:**
+  - The ceiling stays, its top nodraw.
+  - The roof's underside and the gables' inner faces are nodraw.
+  - The gables are forced on, so the nodraw underside never shows from outside.
+  - The attic is left as an empty leaf with no faces in it. That is the cheapest option:
+    - a detail fill does not seal vis;
+    - a world fill would cost blocks, and its corners would meet the slopes off their corners (t-junctions).
+  - Measured on the test map:
+
+| Choice | Faces | Leaves | Lump 39 |
+|---|---|---|---|
+| Чердак | 199 | 65 | 144 |
+| Закрыто | 192 | 65 | 144 |
+| Открыто до крыши | 193 | 65 | 144 |
+
+- **Чердак:**
+  - A ceiling is laid where there is none (wall loop at the roof's level); its top is the room's floor material.
+  - Built with «чердак» chosen, a roof leaves the room as it was.
+  - A hatch into the attic is the existing «Проём» over the ceiling.
+- Each switch is one undo step: the ceiling change goes into the roof's plan.
+- **Checks:**
+  - unit tests in `attic.rs`, `roof.rs` and `parts.rs`;
+  - `scripts/checks/h19_attic.py`:
+    - built open by a click; Ctrl+Z / Ctrl+Y;
+    - attic, then closed, in «Править»;
+    - a hatch, after which open is refused;
+    - each state saved; reopened;
+    - draft compiles of the three;
+    - frames from inside looking up: `sbhouse/shots/h19_*_up.png`.
+- **Codex HOUSE_ATTIC:** two real findings, both fixed: closed with the gables off, and a ceiling with holes lost.
+- **Not done:**
+  - openings in the slopes;
+  - a ladder from the hatch;
+  - dormers;
+  - L and T roofs were not tried in h19. The ceiling search works on any outline, but the ceiling laid anew follows the wall loop under the roof's inner point.

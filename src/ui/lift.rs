@@ -229,10 +229,15 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         lines.push(("мышь вверх — выше, вниз — ниже · основание стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if hints {
         let line = match which {
+            Which::Block if u.block_shape == "pipe" => format!("Тяните от края до края — ляжет круг трубы. Зажмите Alt и ведите мышь вверх-вниз — высота трубы ({}). Esc — хватит", words(u.block_height)),
+            Which::Block if u.block_shape == "dome" => "Тяните от края до края — ляжет круг купола. Зажмите Alt и ведите мышь вверх-вниз — своя высота купола. Esc — хватит".into(),
             Which::Block => format!("тяните — блок · зажмите Alt и ведите мышь вверх-вниз — высота блока ({}) · Esc — хватит", words(u.block_height)),
             _ => "щелчок — поставить на землю · поднять выше — потом, стрелкой вверх · Esc — хватит".into(),
         };
         lines.push((line, theme::OVER_VIEW_DIM, 12.0));
+    }
+    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()) {
+        lines.insert(0, (format!("Так нельзя: {w}"), egui::Color32::from_rgb(255, 120, 110), 14.0));
     }
     if lines.is_empty() {
         return;

@@ -14,6 +14,7 @@ mod cutout;
 mod shapecut;
 mod freecut;
 mod polyblock;
+mod roundblock;
 mod lightcheck;
 mod lamp;
 mod lit;

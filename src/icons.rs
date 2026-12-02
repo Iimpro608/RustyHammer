@@ -249,6 +249,8 @@ icon_table! {
     Hole "act_hole" 18 "Отверстие в блоке: круглое, квадратное или арка, насквозь или на глубину";
     ToolBevel "tool_bevel" 22 "Срезать угол блока: ровно или скруглить";
     BlockOutline "act_block_outline" 18 "Блок по точкам: углы контура, их можно тянуть";
+    BlockPipe "act_block_pipe" 18 "Труба: полый круглый блок из ровных кусков";
+    BlockDome "act_block_dome" 18 "Купол: половина шара из ровных кусков";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";
@@ -1046,6 +1048,17 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             for q in corners {
                 p.rect_filled(egui::Rect::from_center_size(q, egui::vec2(u * 0.36, u * 0.36)), 0.0, c);
             }
+        }
+        Icon::BlockPipe => {
+            // two rings at the top of an upright tube
+            p.add(egui::Shape::ellipse_stroke(pt(0.0, -0.6), egui::vec2(u * 0.75, u * 0.25), s));
+            p.add(egui::Shape::ellipse_stroke(pt(0.0, -0.6), egui::vec2(u * 0.4, u * 0.12), s));
+            p.add(egui::Shape::line(vec![pt(-0.75, -0.6), pt(-0.75, 0.6), pt(0.0, 0.8), pt(0.75, 0.6), pt(0.75, -0.6)], s));
+        }
+        Icon::BlockDome => {
+            p.add(egui::Shape::line(vec![pt(-0.8, 0.6), pt(-0.6, 0.0), pt(-0.3, -0.45), pt(0.0, -0.6), pt(0.3, -0.45), pt(0.6, 0.0), pt(0.8, 0.6)], s));
+            p.add(egui::Shape::line(vec![pt(-0.8, 0.6), pt(0.0, 0.8), pt(0.8, 0.6)], s));
+            p.line_segment([pt(-0.6, 0.0), pt(0.6, 0.0)], s);
         }
         Icon::KindBlock => {
             p.add(egui::Shape::closed_line(vec![pt(-0.7, -0.3), pt(-0.2, -0.75), pt(0.75, -0.75), pt(0.75, 0.3), pt(0.25, 0.75), pt(-0.7, 0.75)], s));

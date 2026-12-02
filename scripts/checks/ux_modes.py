@@ -221,7 +221,8 @@ for simple in (False, True):
             e.check(not any(k.startswith('group:') and not k.startswith('group:row') for k in rects), f'{lay}, «{code}»: no group tiles of other modes')
         counts[code] = len(want)
         if code == 'opt':
-            e.check(u.get('tab') == 'opt' and e.mark('opt:heavy') is not None and e.mark('opt:limits') is not None, f'{lay}: «Оптимизация» opens its panel with «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
+            e.check(u.get('tab') == 'opt' and e.mark('opt:answer') is not None and e.mark('opt:do:view.heavy') is not None and e.mark('opt:do:view.limits') is not None,
+                    f'{lay}: «Оптимизация» opens its panel with the answer, «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
         if not simple:
             ents, br = pick(pm)
             e.check((M in ents) == ('model' in WHAT[code]) and (not br or 'block' in WHAT[code]), f'«{code}»: a click on the model {"selects it" if "model" in WHAT[code] else "selects nothing"} ({sorted(ents)}, blocks {br})')

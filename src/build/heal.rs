@@ -160,7 +160,6 @@ pub fn stale_why(world: &World) -> (Vec<u64>, Vec<u64>, Vec<String>) {
     let nl = ed.doc.line_break();
     let (mut old, mut hand) = (Vec::new(), Vec::new());
     for (f, (_, brushes)) in walls.iter().zip(&p.add) {
-        let Part::Wall(w) = &f.built.part else { continue };
         let mut id = 0;
         let want_t: Vec<String> = brushes.iter().map(|b| super::geom::solid_text(b, nl, &mut || { id += 1; id }).1).collect();
         let Some(have_t): Option<Vec<String>> = f.solids.iter().map(|s| ed.doc.solid(*s).map(str::to_string)).collect() else { continue };
@@ -169,9 +168,8 @@ pub fn stale_why(world: &World) -> (Vec<u64>, Vec<u64>, Vec<String>) {
             continue;
         }
         let inside = (0..3).all(|k| have.bx[0][k] >= want.bx[0][k] - 1.0 && have.bx[1][k] <= want.bx[1][k] + 1.0);
-        // the older pieces stood half a unit back around the openings: at most that much volume differs
-        let recess: f64 = w.openings.iter().map(|o| 0.5 * w.t * 2.0 * (o.w + o.h)).sum::<f64>() + 1.0;
-        let same = (have.vol - want.vol).abs() <= recess;
+        // no test on the volume: the older pieces fall short of the recipe near their openings by more than a
+        // recess, and what they fill tells them from hand edits on its own
         let mats = materials(&want_t);
         let dressed = materials(&have_t).iter().all(|m| *m == nodraw || mats.contains(m));
         let wp: Option<Vec<_>> = want_t.iter().map(|t| planes(t)).collect();
@@ -181,8 +179,8 @@ pub fn stale_why(world: &World) -> (Vec<u64>, Vec<u64>, Vec<String>) {
             _ => (1, 0),
         };
         let filled = bad * 100 <= all;
-        why.push(format!("{}: box {inside}, volume {:.0} of {:.0} (±{recess:.0}), materials {dressed}, points off {bad} of {all}", f.ent, have.vol, want.vol));
-        if inside && same && dressed && filled {
+        why.push(format!("{}: box {inside}, volume {:.0} of {:.0}, materials {dressed}, points off {bad} of {all}", f.ent, have.vol, want.vol));
+        if inside && dressed && filled {
             old.push(f.ent);
         } else {
             hand.push(f.ent);

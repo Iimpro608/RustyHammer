@@ -813,6 +813,9 @@ pub struct Plan {
     pub neighbours: usize,
     /// Plain brushes the plan replaces («Считать стеной»).
     pub drop_solids: Vec<u64>,
+    /// Per part of `add`, the removed part it is known to be, written again (a neighbour redrawn for its
+    /// joints, a part an operation carries over one for one). The rest are paired by place.
+    pub from: Vec<Option<u64>>,
 }
 
 fn touches(w: &Wall, o: &Wall) -> bool {
@@ -866,6 +869,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     let mut remove: Vec<u64> = remove.to_vec();
     let mut add = add;
     let n_new = add.len();
+    let mut from = vec![None; n_new];
     for f in parts {
         if gone.contains(&f.ent) {
             continue;
@@ -874,6 +878,7 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
             if changed.iter().any(|c| touches(w, c) || touches(c, w)) {
                 remove.push(f.ent);
                 add.push(f.built.clone());
+                from.push(Some(f.ent));
             }
         }
     }
@@ -919,14 +924,22 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
         out.push((b, sides));
     }
     let neighbours = out.len() - n_new;
-    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
+    Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new(), from })
 }
 
 /// For each part a plan adds, the entity of a part it removes that it takes over, if any.
 fn reused_entities(world: &World, p: &Plan) -> Vec<Option<u64>> {
     let cache = world.resource::<BuiltCache>();
-    let gone: Vec<(u64, &Built)> = p.remove.iter().filter_map(|e| cache.parts.iter().find(|f| f.ent == *e).map(|f| (*e, &f.built))).collect();
-    pair_entities(&gone, &p.add.iter().map(|(b, _)| b).collect::<Vec<_>>())
+    let known = |i: usize| p.from.get(i).copied().flatten().filter(|e| p.remove.contains(e));
+    let claimed: HashSet<u64> = (0..p.add.len()).filter_map(known).collect();
+    let gone: Vec<(u64, &Built)> = p.remove.iter().filter(|e| !claimed.contains(e)).filter_map(|e| cache.parts.iter().find(|f| f.ent == *e).map(|f| (*e, &f.built))).collect();
+    let open: Vec<usize> = (0..p.add.len()).filter(|i| known(*i).is_none()).collect();
+    let paired = pair_entities(&gone, &open.iter().map(|i| &p.add[*i].0).collect::<Vec<_>>());
+    let mut out: Vec<Option<u64>> = (0..p.add.len()).map(known).collect();
+    for (k, i) in open.into_iter().enumerate() {
+        out[i] = paired[k];
+    }
+    out
 }
 
 /// Plan and height box of a part from its recipe: lo x, lo y, lo z, hi x, hi y, hi z.
@@ -1027,10 +1040,11 @@ fn own_key(k: &str) -> bool {
 
 /// What the entities of removed parts that no added part takes over carried of the user's (keys, outputs),
 /// handed to the added part of the same kind sharing the most with each (two walls made one). Per added part.
-fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> Vec<Option<crate::doc::Head>> {
+fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> (Vec<Option<crate::doc::Head>>, usize) {
     let cache = world.resource::<BuiltCache>();
     let ed = world.resource::<Editor>();
     let mut out: Vec<Option<crate::doc::Head>> = vec![None; p.add.len()];
+    let mut unsure = 0;
     let ab: Vec<[f64; 6]> = p.add.iter().map(|(b, _)| part_box(b)).collect();
     for e in &p.remove {
         if reuse.contains(&Some(*e)) {
@@ -1041,12 +1055,18 @@ fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> Vec<Option<c
             continue;
         }
         let gb = part_box(&f.built);
-        let best = (0..p.add.len())
+        let mut near: Vec<(f64, usize)> = (0..p.add.len())
             .filter(|i| std::mem::discriminant(&p.add[*i].0.part) == std::mem::discriminant(&f.built.part))
             .map(|i| (box_overlap(&ab[i], &gb), i))
             .filter(|x| x.0 > 0.0)
-            .max_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, i)) = best {
+            .collect();
+        near.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // two parts that take as much of it: handing its name to either could be the wrong one
+        if near.len() > 1 && near[0].0 - near[1].0 <= 0.02 * near[0].0 {
+            unsure += 1;
+            continue;
+        }
+        if let Some(&(_, i)) = near.first() {
             let c = out[i].get_or_insert_with(crate::doc::Head::default);
             for (k, v) in h.kv.iter().filter(|(k, _)| !own_key(k)) {
                 if c.get(k).is_none() {
@@ -1056,7 +1076,7 @@ fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> Vec<Option<c
             c.conn = merged_conn(&c.conn, &h.conn, ed.doc.line_break());
         }
     }
-    out
+    (out, unsure)
 }
 
 /// One connections block from two: the outputs of `extra` after those of `base`.
@@ -1115,7 +1135,7 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     // A part built anew keeps the entity of the part it replaces: the file
     // keeps its block, only the recipe and the brushes change, and undo after a save finds it again.
     let reuse = reused_entities(world, &p);
-    let carried = carried_heads(world, &p, &reuse);
+    let (carried, unsure) = carried_heads(world, &p, &reuse);
     let mut ents = Vec::new();
     let mut heads = Vec::new();
     {
@@ -1166,6 +1186,10 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     editor::apply_mixed(world, label, leaves, solids)?;
     editor::join_heads(world, heads)?;
     refresh(world);
+    if unsure > 0 {
+        let msg = "Имя и выходы убранной части не перенесены: две новые части стоят на её месте одинаково. Задайте их на нужной части заново (Ctrl+Z вернёт как было)".to_string();
+        crate::ui::modebar::say(world, msg, None);
+    }
     // the slope note was for a place still to be built on; once something stands there it would level under it
     world.resource_mut::<BuildUi>().steep = None;
     Ok(ents)
@@ -1835,10 +1859,16 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                         add.push(Built { part: Part::Slab(parts::Slab { poly: p, ..s.clone() }), group: f.built.group.clone() });
                     }
                 }
+                let mut same = moved.clone();
                 gone.extend(moved);
+                same.extend(shared.iter().map(|x| x.0));
                 add.extend(shared.into_iter().map(|x| x.1));
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
-                (plan(&c.parts, &gone, add)?, label)
+                let mut p = plan(&c.parts, &gone, add)?;
+                for (i, e) in same.into_iter().enumerate() {
+                    p.from[i] = Some(e);
+                }
+                (p, label)
             };
             let n = p.neighbours;
             commit(world, label, p)?;
@@ -4754,6 +4784,22 @@ mod tests {
         // two the same in one place, crosswise as good: neither is guessed
         let d = wall_in("0,0", "0,100", "r1");
         assert_eq!(pair_entities(&[(50, &d), (51, &d)], &[&d, &d]), vec![None, None]);
+    }
+
+    #[test]
+    fn a_neighbour_drawn_again_is_known_by_its_entity() {
+        // the north wall moved: the east and west walls touching it are written again as themselves
+        let f = |ent: u64, b: Built| Found { ent, solids: vec![], built: b };
+        let parts = vec![f(1, wall("-256,384", "192,384")), f(2, wall("192,384", "192,32")), f(3, wall("-256,32", "-256,384"))];
+        let p = plan(&parts, &[1], vec![wall("-256,448", "192,448")]).unwrap();
+        assert_eq!(p.from.len(), p.add.len());
+        assert_eq!(p.from[0], None);
+        let known: Vec<u64> = p.from[1..].iter().map(|x| x.unwrap()).collect();
+        assert_eq!(known.len(), 2);
+        for (i, e) in known.iter().enumerate() {
+            let at = parts.iter().find(|x| x.ent == *e).unwrap();
+            assert_eq!(parts::format(&p.add[i + 1].0), parts::format(&at.built));
+        }
     }
 
     #[test]

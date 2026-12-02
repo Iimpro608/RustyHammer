@@ -7,6 +7,10 @@
 3. A value typed into the card's «Высота» while the wall's recipe changes under it (a neighbour moved): the
    typed text is not lost, Enter sets it on the changed wall.
 4. A map with no entities at all, `cameras` and `cordons` at its end: a room made in it is written before them.
+5. A house whose east and west walls each have a window, a name and an output to their own lamp: taken by a
+   double click and moved about 50 m by the arrow, mirrored from «Расставить», turned 90° from the card. Each
+   wall keeps its name, window and lamp every time; saved, Ctrl+Z puts them back with the same, in the file
+   too; reopened.
 Frames: sbhouse/shots/part_id_*.png
 usage: part_identity.py"""
 import os, re, shutil, sys, time
@@ -16,6 +20,7 @@ from hlib import *
 tag = 'part_id'
 MAP = f'{W}/maps/{tag}.vmf'
 BARE = f'{W}/maps/{tag}_bare.vmf'
+MOVED = f'{W}/maps/{tag}_moved.vmf'
 shutil.copy2(TESTMAP, MAP)
 install_copy()
 A, B = (-256, 64), (192, 384)
@@ -68,6 +73,13 @@ def save(path):
 def entity_block(text, eid):
     m = re.search(r'(?ms)^entity\r?\n\{\r?\n\t"id" "' + str(eid) + r'"\r?\n.*?^\}', text)
     return m.group(0) if m else ''
+
+
+def wait_rect(name, t=10):
+    t0 = time.time()
+    while time.time() - t0 < t and ed.rect(name) is None:
+        ed.settle(2)
+    return ed.rect(name)
 
 
 def lamps(i):
@@ -204,6 +216,133 @@ try:
     ed.wait_loaded()
     time.sleep(2)
     check(len(parts('wall')) == 4, f'opened again: the room is there ({len(parts("wall"))} walls)')
+    ed.stop()
+    ed = None
+
+    # 5. a house whose two windowed walls are named and wired, moved 50 m, mirrored, turned 90°
+    shutil.copy2(TESTMAP, MOVED)
+    ed = Ed(tag + 'e', {'WF_SCALE': '1.0'}, args=(MOVED,))
+    ed.wait_loaded()
+    time.sleep(2)
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None
+    ed.click('tool:Стена')
+    ed.house(op='settings', plinth=False)
+    ed.house(op='room', a=list(A), b=list(B))
+    for nm, at in (('wall_e', 'east'), ('wall_w', 'west')):
+        x = side(at)
+        ed.house(op='opening', ent=x['ent'], u=120, kind='window')
+        x = side(at)
+        ed.call(cmd='io', op='set', ent=x['ent'], kv={'targetname': nm})
+        ed.call(cmd='io', op='add', ent=x['ent'], event='OnUser1', target='lamp_' + nm[-1], input='TurnOn')
+    ed.key('Escape')
+    ed.call(cmd='tool', name='select')
+
+    def named():
+        """Name → (the wall's plan ends, its windows, its lamps) for every named wall part."""
+        out = {}
+        for w in parts('wall'):
+            n = head(w['ent'])['k'].get('targetname')
+            if n:
+                out.setdefault(n, []).append((w['a'], w['b'], len(w['ops']), lamps(w['ent'])))
+        return out
+
+    def ok_names(tag_, xform):
+        got = named()
+        for nm in ('wall_e', 'wall_w'):
+            want = [(xform(home[nm][0][0]), xform(home[nm][0][1]))]
+            have = got.get(nm, [])
+            ends_ok = len(have) == 1 and sorted(map(tuple, have[0][:2])) == sorted(map(tuple, want[0]))
+            check(ends_ok and have[0][2] == 1 and have[0][3] == ['lamp_' + nm[-1]], f'{tag_}: {nm} keeps its name, window and lamp at {want}: {have}')
+
+    def pick_house():
+        ed.call(cmd='tool', name='select')
+        ed.key('Escape', frames=4)
+        cam([MID[0] - 200, A[1] - 700, 400], [20, 75])
+        q = px((A[0] + 64, A[1] - 7, 80))[0]
+        ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+        if len(ed.call(cmd='brush', op='info').get('ids') or []) < 4:
+            ed.inp({'move': q}, {'wait': 2}, {'key_down': 'Control'}, {'click': 'left'}, {'key_up': 'Control'}, frames=10)
+        return ed.call(cmd='brush', op='info')
+
+    def drag_x(d):
+        ed.click('tool:Двигать', frames=6) if ed.rect('tool:Двигать') else ed.key('w')
+        ed.settle(6)
+        h = ed.call(cmd='ui').get('handles') or {}
+        tip = (h.get('tips') or [None])[0]
+        if not (tip and h.get('pivot')):
+            return False
+        piv = h['pivot']
+        a, b = px(piv, (piv[0] + d, piv[1], piv[2]))
+        start = [tip[0] * 0.85 + h['centre'][0] * 0.15, tip[1] * 0.85 + h['centre'][1] * 0.15]
+        end = [start[0] + b[0] - a[0], start[1] + b[1] - a[1]]
+        ed.inp({'move': start}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2], 'frames': 10}},
+               {'drag': {'to': end, 'frames': 10}}, {'wait': 3}, {'release': 'left'}, frames=12)
+        ed.settle(10)
+        return True
+
+    home = named()
+    check(set(home) == {'wall_e', 'wall_w'} and all(len(v) == 1 and v[0][2] == 1 for v in home.values()), f'two named walls with a window each: {home}')
+    same = lambda p: p
+
+    # a) moved about 50 m along X by the arrow, from far enough to see both places
+    sel = pick_house()
+    check(len(sel.get('ids') or []) >= 4, f'a double click takes the house: {len(sel.get("ids") or [])} brushes')
+    cam([MID[0] + 1300, MID[1], 3600], [89, 90])
+    moved_ok = drag_x(2624)
+    walls_now = parts('wall')
+    dx = (min(w['a'][0] for w in walls_now) - A[0]) if walls_now else 0
+    check(moved_ok and dx > 2400, f'the house went {dx} units (about {dx / 52.49:.0f} m) along X')
+    ok_names('moved', lambda p: [p[0] + dx, p[1]])
+    ed.shot('5a_moved')
+    save(MOVED)
+    ctrl('z')
+    ok_names('moved, saved, Ctrl+Z', same)
+    text = save(MOVED)
+    for nm in ('wall_e', 'wall_w'):
+        blocks = [b for b in re.findall(r'(?ms)^entity\r?\n\{.*?^\}', text) if f'"targetname" "{nm}"' in b]
+        check(len(blocks) == 1 and f'lamp_{nm[-1]},TurnOn' in blocks[0], f'in the file after the undo: one {nm}, wired ({len(blocks)})')
+
+    # b) mirrored along X from «Расставить»
+    pick_house()
+    wait_rect('bar:arrange')
+    ed.click('bar:arrange', frames=6)
+    wait_rect('arrange:sel.mirror_x')
+    ed.click('arrange:sel.mirror_x', frames=12)
+    ed.settle(10)
+    walls_now = parts('wall')
+    xs = sorted({w['a'][0] for w in walls_now if w['a'][0] == w['b'][0]})
+    c2 = (xs[0] + xs[-1]) if xs else 0
+    check(xs and abs(xs[-1] - xs[0] - (B[0] - A[0])) < 1, f'mirrored in place: x {xs}')
+    ok_names('mirrored', lambda p: [c2 - p[0], p[1]])
+    ed.shot('5b_mirrored')
+    save(MOVED)
+    ctrl('z')
+    ok_names('mirrored, saved, Ctrl+Z', same)
+
+    # c) turned 90° from the card
+    sel = pick_house()
+    wait_rect('brush:rot_r')
+    ed.click('brush:rot_r', frames=12)
+    ed.settle(10)
+    walls_now = parts('wall')
+    turned = walls_now and {round(w['a'][0] - w['b'][0]) == 0 for w in walls_now} == {True, False}
+    e_now = next((v for k, v in named().items() if k == 'wall_e'), [])
+    horiz = e_now and abs(e_now[0][0][1] - e_now[0][1][1]) < 1
+    check(turned and horiz, f'turned 90°: the east wall now runs along X: {e_now}')
+    got = named()
+    for nm in ('wall_e', 'wall_w'):
+        have = got.get(nm, [])
+        check(len(have) == 1 and have[0][2] == 1 and have[0][3] == ['lamp_' + nm[-1]], f'turned: {nm} keeps its name, window and lamp: {have}')
+    ed.shot('5c_turned')
+    save(MOVED)
+    ctrl('z')
+    ok_names('turned, saved, Ctrl+Z', same)
+    text = save(MOVED)
+    ed.stop()
+    ed = Ed(tag + 'f', {'WF_SCALE': '1.0'}, args=(MOVED,))
+    ed.wait_loaded()
+    time.sleep(2)
+    ok_names('reopened', same)
     ed.stop()
     ed = None
 finally:

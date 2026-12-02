@@ -1615,7 +1615,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Build => crate::build::viewport(world, ray, over_ui, typing),
         Tool::Faces => {
-            crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
+            crate::faces::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left), shift, alt);
         }
         Tool::Block => {
             world.resource_mut::<UiState>().ghost_origin = None;

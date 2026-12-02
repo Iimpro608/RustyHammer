@@ -196,6 +196,13 @@ pub struct UiState {
     focus_drop: bool,
     /// A text field has the keys (no question on screen).
     text_typing: bool,
+    /// The last ui pass began with no field holding the keys: whatever was typed has been written by the field
+    /// itself, for the thing it was typed for.
+    fields_written: bool,
+    /// A click in the view that came while a number was typed: handled right after the field wrote it.
+    late_click: bool,
+    /// The replayed click was let go before it was handled: let it go on the next frame.
+    late_release: bool,
     /// The right button is down: the letters fly the camera.
     flying: bool,
     /// A menu or a drop-down of the interface is open: letter keys stay off the map.
@@ -310,14 +317,14 @@ pub struct UiState {
 }
 
 impl UiState {
-    /// A text field has the keys, or a question is on screen.
-    pub fn is_typing(&self) -> bool {
-        self.typing
-    }
-
-    /// The field being typed into writes what it holds on the next frame.
+    /// Ask the field being typed into to write what it holds (it does so in the next ui pass).
     pub fn drop_focus(&mut self) {
         self.focus_drop = true;
+    }
+
+    /// No field holds a typed value that is not written yet.
+    pub fn fields_written(&self) -> bool {
+        self.fields_written && !self.text_typing
     }
 
     /// Something is being carried by its handles.
@@ -361,6 +368,9 @@ impl UiState {
             typing: false,
             focus_drop: false,
             text_typing: false,
+            fields_written: true,
+            late_click: false,
+            late_release: false,
             flying: false,
             popup_open: false,
             toast: None,
@@ -454,9 +464,10 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
-        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
+        .add_systems(Update, (late_release, fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(EguiPrimaryContextPass, late_click.after(ui_system))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, cutout::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutout::draw.after(actions::run_actions))
@@ -1427,11 +1438,47 @@ fn clip_line(world: &World, r0: Ray3d, r1: Ray3d, ground: Option<Vec3>) -> Optio
 }
 
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
+    viewport_step(world, &mut memo, false);
+}
+
+/// The click held back while a number was typed: once the field has written it for its own thing (and that
+/// write has run), the click does what it always does: picks, places, drags.
+fn late_click(world: &mut World, mut memo: Local<HoverMemo>) {
+    let Some(u) = world.get_resource::<UiState>() else { return };
+    if !u.late_click || !u.fields_written() {
+        return;
+    }
+    world.resource_mut::<UiState>().late_click = false;
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
     }
-    frame::top(world);
-    keypanel::update(world);
+    actions::run_actions(world);
+    let held = {
+        let mut b = world.resource_mut::<ButtonInput<MouseButton>>();
+        let held = b.pressed(MouseButton::Left);
+        b.reset(MouseButton::Left);
+        b.press(MouseButton::Left);
+        held
+    };
+    viewport_step(world, &mut memo, true);
+    world.resource_mut::<UiState>().late_release = !held;
+}
+
+/// The replayed click let go, a frame after it was pressed, so what waits for the release sees one.
+fn late_release(mut u: ResMut<UiState>, mut b: ResMut<ButtonInput<MouseButton>>) {
+    if std::mem::take(&mut u.late_release) {
+        b.release(MouseButton::Left);
+    }
+}
+
+fn viewport_step(world: &mut World, memo: &mut HoverMemo, late: bool) {
+    if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
+        return;
+    }
+    if !late {
+        frame::top(world);
+        keypanel::update(world);
+    }
     let tool = world.resource::<UiState>().tool.clone();
     let place_model = match &tool {
         Tool::Place(m) => Some(m.clone()),
@@ -1441,11 +1488,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let ray = cursor_ray(world);
     let over_ui = world.resource::<UiState>().over_ui;
     let typing = world.resource::<UiState>().typing;
-    // a click in the view while a number is typed takes the number for the thing it was typed for and does
-    // nothing else: picking another thing on the same click would show its card before the field could write
-    if world.resource::<UiState>().text_typing && !over_ui && world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left) {
-        world.resource_mut::<ButtonInput<MouseButton>>().reset(MouseButton::Left);
-        world.resource_mut::<UiState>().focus_drop = true;
+    // a click in the view while a number is typed: the field writes it for its own thing first, then the click
+    // is handled (`late_click`); picking now would show the next thing's card before the field could write
+    if !late && world.resource::<UiState>().text_typing && !over_ui && world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left) {
+        let mut u = world.resource_mut::<UiState>();
+        u.late_click = true;
+        u.focus_drop = true;
         return;
     }
     let buttons = world.resource::<ButtonInput<MouseButton>>().clone();
@@ -2471,6 +2519,8 @@ fn ui_system(
     let tex: HashMap<String, egui::TextureId> = tex_ids.into_iter().collect();
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
+    // read before any widget: a field that gave up the keys writes its value in this pass
+    ui_st.fields_written = ctx.memory(|m| m.focused()).is_none();
     ui_st.extra.rects = theme::take_marks(&ctx);
     (ui_st.extra.key_caps, ui_st.extra.menu_keys) = keycap::take(&ctx);
     keycap::set_frame(key_ctx(&ui_st, &view, &settings), settings.key_caps);

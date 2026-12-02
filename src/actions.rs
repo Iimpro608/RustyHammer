@@ -922,9 +922,9 @@ pub struct Actions {
     tx: mpsc::Sender<Pending>,
     rx: Mutex<mpsc::Receiver<Pending>>,
     queue: VecDeque<Pending>,
-    /// Actions that leave what a field is typed into (save, build, open, select), held a few frames while the
-    /// field gives up its focus and writes what was typed: (frames left, the actions in their order).
-    held: Option<(u8, VecDeque<Pending>)>,
+    /// Actions that leave what a field is typed into (save, build, open, select), held until the field has
+    /// written what was typed for its own thing; then they run after that write, in their order.
+    held: Option<VecDeque<Pending>>,
     job: Option<Job>,
     /// A window shot taken while a map loads, so the loading screen itself can be checked.
     side: Option<Job>,
@@ -3248,30 +3248,22 @@ pub fn run_actions(world: &mut World) {
         }
     }
     // what was typed into a field goes in before the action that leaves it
-    let released = {
-        let mut a = world.resource_mut::<Actions>();
-        match a.held.take() {
-            Some((0, held)) => {
-                a.queue.extend(held);
-                true
-            }
-            Some((n, held)) => {
-                a.held = Some((n - 1, held));
-                false
-            }
-            None => false,
+    // the start screen has no cards: nothing to wait for there
+    let written = world.get_resource::<crate::app::Session>().is_some_and(|s| s.start) || world.get_resource::<crate::ui::UiState>().is_none_or(|u| u.fields_written());
+    if written {
+        if let Some(held) = world.resource_mut::<Actions>().held.take() {
+            world.resource_mut::<Actions>().queue.extend(held);
         }
-    };
-    let typing = world.get_resource::<crate::ui::UiState>().is_some_and(|u| u.is_typing());
+    }
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
         if world.resource::<Actions>().held.is_some() {
             return;
         }
-        if typing && !released && world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
+        if !written && world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
             let mut a = world.resource_mut::<Actions>();
             let rest = std::mem::take(&mut a.queue);
-            a.held = Some((2, rest));
+            a.held = Some(rest);
             if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
                 u.drop_focus();
             }

@@ -523,6 +523,18 @@ fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
                 }
             }
         });
+        if s.unplaced > 0 {
+            prop::note(ui, &format!("Не построено окон в крыше: {}. Они не помещаются в скат после смены уклона или размера. Верните уклон или уберите их.", s.unplaced));
+            prop::bare(ui, |ui| {
+                let r = ui.button("Убрать непоместившиеся").on_hover_text("Остальные окна останутся; Ctrl+Z вернёт");
+                theme::mark(ui.ctx(), "build:drop_holes", r.rect);
+                if r.clicked() {
+                    if let Some(x) = b.sel.as_mut() {
+                        x.drop_holes = true;
+                    }
+                }
+            });
+        }
         if s.room && s.tower {
             chips(ui, "Вид", "tower", &mut b.tower_shape, &crate::build::tower::TOWERS.iter().map(|t| t.1).collect::<Vec<_>>());
             let expert = b.expert;

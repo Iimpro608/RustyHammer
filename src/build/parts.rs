@@ -260,19 +260,24 @@ pub fn parse(s: &str) -> Option<Built> {
                 return None;
             }
             let poly: Option<Vec<V2>> = get("p")?.split(';').map(v2).collect();
-            let holes = match get("h") {
-                Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>()).collect::<Option<Vec<_>>>()?,
+            // a hole or ladder that does not read is dropped on its own; ladders are renumbered to the holes kept
+            let read: Vec<Option<Vec<V2>>> = match get("h") {
+                Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>().filter(|p| p.len() >= 3)).collect(),
                 None => Vec::new(),
             };
+            let kept: Vec<Option<usize>> = read.iter().scan(0, |n, h| Some(h.as_ref().map(|_| { *n += 1; *n - 1 }))).collect();
+            let holes: Vec<Vec<V2>> = read.into_iter().flatten().collect();
             let ladders = match get("l") {
                 Some(l) => l
                     .split('|')
-                    .map(|x| {
+                    .filter_map(|x| {
                         let f: Vec<&str> = x.split(',').collect();
                         (f.len() == 3).then_some(())?;
-                        Some(HatchLadder { hole: f[0].parse().ok()?, edge: f[1].parse().ok()?, z0: f[2].parse().ok()? })
+                        let hole = (*kept.get(f[0].parse::<usize>().ok()?)?)?;
+                        let z0 = f[2].parse::<f64>().ok().filter(|z| z.is_finite())?;
+                        Some(HatchLadder { hole, edge: f[1].parse().ok()?, z0 })
                     })
-                    .collect::<Option<Vec<_>>>()?,
+                    .collect(),
                 None => Vec::new(),
             };
             Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes, ladders })
@@ -325,18 +330,20 @@ pub fn parse(s: &str) -> Option<Built> {
                 out: get("mo")?.into(),
                 inn: get("mi")?.into(),
                 attic: get("at").unwrap_or("").into(),
+                // an opening that does not read is dropped on its own: the roof itself stays editable
                 holes: match get("ho") {
                     Some(v) => v
                         .split('|')
-                        .map(|x| {
+                        .filter_map(|x| {
                             let f: Vec<&str> = x.split(',').collect();
-                            if f.len() != 5 {
+                            if f.len() != 5 || f[0].is_empty() {
                                 return None;
                             }
-                            let n = |i: usize| f[i].parse::<f64>().ok();
-                            Some(super::roof::RoofHole { kind: f[0].into(), fx: n(1)?, fy: n(2)?, w: n(3)?, l: n(4)? })
+                            let n = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite());
+                            let h = super::roof::RoofHole { kind: f[0].into(), fx: n(1)?, fy: n(2)?, w: n(3)?, l: n(4)? };
+                            (h.w > 0.0 && h.l > 0.0).then_some(h)
                         })
-                        .collect::<Option<Vec<_>>>()?,
+                        .collect(),
                     None => Vec::new(),
                 },
             })
@@ -414,5 +421,29 @@ mod tests {
         assert_eq!(parse(&format(&f)), Some(f));
         let r = Built { part: Part::Ramp(Ramp { a: [0.0, 0.0], b: [64.0, 0.0], w: 48.0, bottom: 0.0, z0: 0.0, z1: 32.0, top: "T".into(), side: "S".into() }), group: None };
         assert_eq!(parse(&format(&r)), Some(r));
+    }
+
+    #[test]
+    fn a_bad_opening_or_ladder_is_dropped_and_the_part_stays() {
+        let roof = "roof1 k=gable p=0,0;256,0;256,192;0,192 s=0 z=128 a=40 ov=12 th=8 wt=8 f=1 mr=R mu=U me=E mo=O mi=I";
+        let Some(Built { part: Part::Roof(r), .. }) = parse(&format!("{roof} ho=window,0.3,0.2,32,40|hatch,0.5,x,32,32|dormer,0.1,0.2|window,0.6,0.7,0,40")) else {
+            panic!("the roof is lost")
+        };
+        assert_eq!(r.holes.len(), 1);
+        assert_eq!((r.holes[0].kind.as_str(), r.holes[0].fx), ("window", 0.3));
+
+        let slab = "slab1 k=ceiling p=0,0;256,0;256,192;0,192 z=120,128 mt=T mb=B mr=R";
+        // the first hole does not read: the ladder on the second goes over to it as hole 0, the one on the bad
+        // hole and the one past the end are dropped
+        let Some(Built { part: Part::Slab(s), .. }) = parse(&format!("{slab} h=1,2|100,80;148,80;148,120;100,120 l=0,1,0|1,1,0|5,0,0|1,x,0")) else {
+            panic!("the ceiling is lost")
+        };
+        assert_eq!(s.holes.len(), 1);
+        assert_eq!(s.ladders, vec![HatchLadder { hole: 0, edge: 1, z0: 0.0 }]);
+        // an empty hole never reaches the ladder's maths
+        let mut bad = s.clone();
+        bad.holes[0].clear();
+        assert!(super::super::hatch::brushes(&bad, &bad.ladders[0]).is_empty());
+        assert!(super::super::hatch::fits(&bad, &bad.ladders[0]).is_err());
     }
 }

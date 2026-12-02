@@ -25,9 +25,12 @@ const STEP_OUT: f64 = 32.0;
 
 /// The ladder's edge in plan: its middle, along the edge, and into the hole.
 fn edge_of(s: &Slab, l: &HatchLadder) -> Option<(V2, V2, V2, f64, f64)> {
-    let h = s.holes.get(l.hole)?;
+    let h = s.holes.get(l.hole).filter(|h| h.len() >= 3)?;
     let m = h.len();
     let (a, b) = (h[l.edge % m], h[(l.edge + 1) % m]);
+    if len2(sub2(b, a)) < 1e-6 {
+        return None;
+    }
     let e = unit2(sub2(b, a));
     let n = geom::left(e);
     let deep = h.iter().map(|p| dot2(sub2(*p, a), n)).fold(0.0, f64::max);

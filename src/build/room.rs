@@ -515,6 +515,44 @@ pub fn move_wall(parts: &[Found], ent: u64, by: f64) -> Result<(Vec<u64>, Vec<Bu
     Ok((remove, add))
 }
 
+/// Walls a delete of `gone` would take from a room left standing: a wall of a deleted room that the next
+/// room was built against (it has no wall of its own there) closes that room too. Each goes over to that
+/// room's group instead. (wall, the same with the new group)
+pub fn kept_shared(parts: &[Found], gone: &[u64]) -> Vec<(u64, Built)> {
+    let stay: Vec<(&Wall, &str)> = parts
+        .iter()
+        .filter(|f| !gone.contains(&f.ent))
+        .filter_map(|f| match (&f.built.part, f.built.group.as_deref()) {
+            (Part::Wall(w), Some(g)) => Some((w, g)),
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for f in parts.iter().filter(|f| gone.contains(&f.ent)) {
+        let (Part::Wall(w), Some(g)) = (&f.built.part, f.built.group.as_deref()) else { continue };
+        // only when its whole room goes: the shared wall picked alone is what was asked for
+        if stay.iter().any(|s| s.1 == g) {
+            continue;
+        }
+        let near = |p: V2, x: &Wall| seg_dist(p, x.a, x.b).0 < w.t.max(x.t);
+        let level = |x: &Wall| x.base < w.top - 1.0 && w.base < x.top - 1.0;
+        let mut groups: Vec<&str> = stay.iter().map(|s| s.1).filter(|o| *o != g).collect();
+        groups.sort();
+        groups.dedup();
+        let to = groups.into_iter().find(|o| {
+            let ws: Vec<&Wall> = stay.iter().filter(|s| s.1 == *o && level(s.0)).map(|s| s.0).collect();
+            let ends = ws.iter().any(|x| near(w.a, x)) && ws.iter().any(|x| near(w.b, x));
+            // the room has a wall of its own along this one: nothing to keep
+            let own = ws.iter().any(|x| seg_dist(x.a, w.a, w.b).0 < w.t && seg_dist(x.b, w.a, w.b).0 < w.t);
+            ends && !own
+        });
+        if let Some(o) = to {
+            out.push((f.ent, Built { part: f.built.part.clone(), group: Some(o.to_string()) }));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +560,32 @@ mod tests {
 
     fn w(a: V2, b: V2) -> Wall {
         Wall { a, b, bottom: -16.0, base: 0.0, top: 128.0, t: 8.0, mats: Mats { out: "A".into(), inn: "B".into(), edge: "C".into() }, openings: vec![], crenel: 0.0 }
+    }
+
+    #[test]
+    fn a_wall_the_next_room_leans_on_stays_with_it() {
+        let f = |ent: u64, a: V2, b: V2, g: &str| Found { ent, solids: vec![], built: Built { part: Part::Wall(w(a, b)), group: Some(g.into()) } };
+        // r1 is the square on the left; r2 was built against its east wall and has three of its own
+        let parts = vec![
+            f(1, [0.0, 0.0], [256.0, 0.0], "r1"),
+            f(2, [256.0, 0.0], [256.0, 192.0], "r1"),
+            f(3, [256.0, 192.0], [0.0, 192.0], "r1"),
+            f(4, [0.0, 192.0], [0.0, 0.0], "r1"),
+            f(5, [256.0, 0.0], [512.0, 0.0], "r2"),
+            f(6, [512.0, 0.0], [512.0, 192.0], "r2"),
+            f(7, [512.0, 192.0], [256.0, 192.0], "r2"),
+        ];
+        let k = kept_shared(&parts, &[1, 2, 3, 4]);
+        assert_eq!(k.len(), 1);
+        assert_eq!((k[0].0, k[0].1.group.as_deref()), (2, Some("r2")));
+        let after: Vec<Wall> = parts.iter().filter(|p| p.ent > 4 || p.ent == 2).filter_map(|p| if let Part::Wall(x) = &p.built.part { Some(x.clone()) } else { None }).collect();
+        assert!(!loops_at(&after, [384.0, 96.0]).is_empty(), "the second room is still closed");
+        // with a wall of its own there, the first room's goes
+        let mut own = parts.clone();
+        own.push(f(8, [256.0, 192.0], [256.0, 0.0], "r2"));
+        assert!(kept_shared(&own, &[1, 2, 3, 4]).is_empty());
+        // the shared wall deleted alone goes: that is what was asked
+        assert!(kept_shared(&parts, &[2]).is_empty());
     }
 
     #[test]

@@ -247,6 +247,9 @@ fn tilt_frame(world: &World) -> Option<[f32; 3]> {
 }
 
 fn pivot(world: &World) -> Option<Vec3> {
+    if let Some(p) = crate::pivot::get(world) {
+        return Some(p);
+    }
     if let Some(p) = crate::brushes::handle_pivot(world) {
         return Some(p);
     }
@@ -616,6 +619,18 @@ pub fn update(world: &mut World) {
         let d = crate::scene::to_source(*r.direction);
         let other = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64]));
         if other.is_some_and(|(id, _)| world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.contains(&id))) {
+            hover = None;
+        }
+    }
+    // Alt over the selection itself with the rings shown: the click is for the turning point, the rings give way
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    if let (Tool::Rotate, true, Some(_), Some(r)) = (&tool, alt, hover, ray) {
+        let o = crate::scene::to_source(r.origin);
+        let d = crate::scene::to_source(*r.direction);
+        let block = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64]));
+        let on_block = block.is_some_and(|(id, _)| world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.ids.contains(&id)));
+        let on_thing = pointer.and_then(|p| overlay::candidates(world, p, Some(r)).first().copied()).is_some_and(|id| world.resource::<Selection>().ids.contains(&id));
+        if on_block || on_thing {
             hover = None;
         }
     }

@@ -14,7 +14,7 @@ use crate::editor::{Editor, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
-    /// Across the middle of the selection, along axis 0 (X) or 1 (Y).
+    /// Across the middle of the selection, along axis 0 (X), 1 (Y) or 2 (Z: upside down in place).
     Mirror(usize),
     /// Edges or middles on one line along an axis: -1 the low edge, 0 the middle, 1 the high edge.
     Align(usize, i8),
@@ -32,7 +32,7 @@ impl Op {
             _ => None,
         };
         match s.split('_').collect::<Vec<_>>().as_slice() {
-            ["mirror", a] => ax(a).filter(|k| *k < 2).map(Op::Mirror),
+            ["mirror", a] => ax(a).map(Op::Mirror),
             ["align", a, w] => Some(Op::Align(
                 ax(a)?,
                 match *w {
@@ -125,9 +125,12 @@ pub fn mirror_axis(r: &crate::brushedit::M3) -> Option<usize> {
     (diag && neg.len() == 1 && (0..3).all(|i| r[i][i].abs() == 1.0)).then(|| neg[0])
 }
 
-/// Pitch, yaw, roll seen in a mirror across axis `k` (0 X, 1 Y): the thing faces the mirrored way. A model
-/// itself is not turned inside out: an unsymmetric one stands turned, not mirrored.
+/// Pitch, yaw, roll seen in a mirror across axis `k` (0 X, 1 Y, 2 Z): the thing faces the mirrored way. A model
+/// itself is not turned inside out: an unsymmetric one stands turned, not mirrored; across Z it hangs upside down.
 pub fn mirror_angles(a: [f32; 3], k: usize) -> [f32; 3] {
+    if k == 2 {
+        return [-a[0], a[1], (a[2] + 180.0).rem_euclid(360.0)];
+    }
     let yaw = if k == 0 { 180.0 - a[1] } else { -a[1] };
     let roll = if a[2] == 0.0 { 0.0 } else { -a[2] };
     [a[0], yaw.rem_euclid(360.0), roll]
@@ -322,7 +325,7 @@ mod tests {
         assert_eq!(Op::parse("mirror_y"), Some(Op::Mirror(1)));
         assert_eq!(Op::parse("align_z_min"), Some(Op::Align(2, -1)));
         assert_eq!(Op::parse("spread_x"), Some(Op::Spread(0)));
-        assert_eq!(Op::parse("mirror_z"), None);
+        assert_eq!(Op::parse("mirror_z"), Some(Op::Mirror(2)));
         assert_eq!(Op::parse("align_x"), None);
     }
 

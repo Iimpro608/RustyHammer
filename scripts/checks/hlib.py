@@ -162,7 +162,7 @@ class Ed:
             raise RuntimeError(f'no rect {name}')
         # a row of the «Строить» card may lie below the fold of its scroll area: marks are not clipped
         # so may the kind tiles at its top, scrolled away above it once a long card was scrolled down
-        card_tile = name.startswith('seg:') and (lambda v: v is not None and v[0] - 1 <= r[0] and r[2] <= v[2] + 1)(self.rect('build:view'))
+        card_tile = name.startswith('seg:') and any(k.startswith('build:kind:') and v == r for k, v in ((self.ui() or {}).get('rects') or {}).items())
         if (name.startswith(('build:', 'prop:')) or card_tile) and name != 'build:view':
             # without a mark for the card's scroll area: the side panel above the status bar
             view = lambda: self.rect('build:view') or [r[0], 90.0, r[2], 860.0]

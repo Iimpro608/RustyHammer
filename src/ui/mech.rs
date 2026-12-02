@@ -238,8 +238,19 @@ fn unit_value<'a>(dv: egui::DragValue<'a>, suffix: &str) -> egui::DragValue<'a> 
     match suffix {
         LEN => dv.custom_formatter(|n, _| super::prop::metres(n)).custom_parser(super::prop::parse_len),
         SPEED => dv.custom_formatter(|n, _| format!("{}/с", super::prop::metres(n))).custom_parser(|t| super::prop::parse_len(t.trim().trim_end_matches("/с"))),
-        s => dv.suffix(s.to_string()),
+        s => comma(dv, s),
     }
+}
+
+/// A plain number with a decimal comma, as the rest of the editor writes it; a typed dot is taken too.
+fn comma<'a>(dv: egui::DragValue<'a>, suffix: &str) -> egui::DragValue<'a> {
+    let (a, b) = (suffix.to_string(), suffix.trim().to_string());
+    dv.custom_formatter(move |n, d| format!("{}{a}", egui::emath::format_with_decimals_in_range(n, d).replace('.', ",")))
+        .custom_parser(move |t| {
+            let t = t.trim();
+            let t = if b.is_empty() { t } else { t.trim_end_matches(b.as_str()) };
+            t.trim().replace(',', ".").parse().ok()
+        })
 }
 
 /// The engine units beside a length or speed in metres, faint.
@@ -894,7 +905,7 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         }
         if let crate::mechfix::Restore::After(s) = back {
             let mut v = s;
-            let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=3600.0).speed(1.0).suffix(" с"));
+            let r = ui.add(comma(egui::DragValue::new(&mut v).range(1.0..=3600.0).speed(1.0), " с"));
             theme::mark(ui.ctx(), "mech:fix:secs", r.rect);
             if committed(&r) && (v - s).abs() > 0.01 {
                 actions.push(Action::Mech(MechReq::Restore { id, mode: "after".into(), secs: Some(v) }));
@@ -1167,7 +1178,7 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
                     u.mech.pick = Some((from, event.clone()));
                 }
                 ui.label(super::kb("Через"));
-                let r = ui.add(egui::DragValue::new(&mut u.mech.delay).range(0.0..=600.0).speed(0.1).max_decimals(1).suffix(" с"));
+                let r = ui.add(comma(egui::DragValue::new(&mut u.mech.delay).range(0.0..=600.0).speed(0.1).max_decimals(1), " с"));
                 theme::mark(ui.ctx(), "mech:delay", r.rect);
                 let c = ui.button("Отмена");
                 theme::mark(ui.ctx(), "mech:chosen:cancel", c.rect);
@@ -1526,7 +1537,7 @@ fn rpm_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64,
         Some((i, k, v)) if i == id && k == "rpm" => v,
         _ => cur as f32,
     };
-    let r = ui.add(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1).suffix(" об/мин")).on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
+    let r = ui.add(comma(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1), " об/мин")).on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
     theme::mark(ui.ctx(), "mech:num:rpm", r.rect);
     let taken = held(ui, &r, &mut m.drag, id, "rpm", v);
     if taken {
@@ -1765,7 +1776,7 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
                     Some((i, "reset", v)) if i == id => v,
                     _ => t,
                 };
-                let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1).suffix(" с"));
+                let r = ui.add(comma(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1), " с"));
                 theme::mark(ui.ctx(), "mech:count:secs", r.rect);
                 let taken = held(ui, &r, &mut u.mech.count_drag, id, "reset", v);
                 if taken {

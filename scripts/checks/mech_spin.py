@@ -68,8 +68,8 @@ try:
 
     # 3. speed, start, reverse, preview
     R.cclick('mech:num:rpm', frames=4)
-    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '30'}, {'key': 'Enter'}, frames=8)
-    check(R.head(wheel).get('maxspeed') == '180', f'30 turns a minute: {R.head(wheel).get("maxspeed")}')
+    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '30.0'}, {'key': 'Enter'}, frames=8)
+    check(R.head(wheel).get('maxspeed') == '180', f'«30.0» typed with a dot: 30 turns a minute: {R.head(wheel).get("maxspeed")}')
     R.cclick('mech:spin:start:off', frames=6)
     check(flags(wheel) & 1 == 0, 'stands at the start')
     R.cclick('mech:reverse', frames=6)

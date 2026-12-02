@@ -90,6 +90,8 @@ pub struct Settings {
     pub game_view_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
+    /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
+    pub keys_panel: bool,
 }
 
 impl Default for Settings {
@@ -137,6 +139,7 @@ impl Default for Settings {
             daylight_hint_seen: false,
             game_view_hint_seen: false,
             ground_grid: false,
+            keys_panel: true,
         }
     }
 }

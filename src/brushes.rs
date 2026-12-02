@@ -24,6 +24,14 @@ use crate::scene::{self, Acc, BrushCtx, BrushSet, ChunkKey, SolidGeo, to_bevy32,
 #[derive(Component)]
 pub struct WorldChunk(pub ChunkKey);
 
+/// Faces of zones: on a map with many of them they are drawn only in «Игровое».
+#[derive(Component)]
+pub struct ZoneFaces;
+
+pub fn zone_faces(material: &str) -> bool {
+    crate::vfs::normalize(material) == crate::mech::TRIGGER_MATERIAL
+}
+
 /// A brush drawn on its own.
 #[derive(Component)]
 pub struct BrushLive;
@@ -146,6 +154,8 @@ pub struct Brushes {
     pub hidden: HashSet<u64>,
     /// Layer switches of the view: «Блоки мира» off, «Вода» off. What is not drawn is not picked.
     off: (bool, bool, bool),
+    /// Zones are left out of the view and of picking: many of them, and not «Игровое».
+    zones_quiet: bool,
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
     pub stale: Vec<Stale>,
@@ -808,6 +818,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         cols: std::sync::OnceLock::new(),
         hidden: HashSet::new(),
         off: (false, false, false),
+        zones_quiet: false,
         moved: Vec::new(),
         stale,
         rev: 1,
@@ -900,12 +911,12 @@ impl Brushes {
     }
 
     fn shown(&self, i: &Info) -> bool {
-        !(if i.geo.trigger || i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
+        !(if i.geo.trigger { self.off.2 || self.zones_quiet } else if i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
     }
 
     /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
     pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
-        let off: HashSet<u64> = if self.off == (false, false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        let off: HashSet<u64> = if self.off == (false, false, false) && !self.zones_quiet { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
         self.ray(o, d, &off, false)
     }
 
@@ -1164,7 +1175,10 @@ fn respawn(world: &mut World, id: u64) {
         let Some(m) = world.resource::<Lib>().mats.get(&mat).cloned() else { continue };
         let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(disp));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
-        world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root)));
+        let e = world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root))).id();
+        if zone_faces(&mat) {
+            world.entity_mut(e).insert(ZoneFaces);
+        }
     }
     world.resource_mut::<Brushes>().live.insert(id, root);
 }
@@ -1572,6 +1586,10 @@ fn update(world: &mut World) {
     if world.resource::<Brushes>().off != off {
         world.resource_mut::<Brushes>().off = off;
     }
+    let quiet = world.resource::<ViewState>().zones_quiet();
+    if world.resource::<Brushes>().zones_quiet != quiet {
+        world.resource_mut::<Brushes>().zones_quiet = quiet;
+    }
     if world.get_resource::<crate::work::BrushBoxes>().is_none_or(|b| b.1.is_empty()) && !world.resource::<Brushes>().info.is_empty() {
         refresh_boxes(world);
     }
@@ -1813,6 +1831,8 @@ fn refresh_view(world: &mut World) {
         }
         let o = match &i.owner {
             SolidOwner::World => "мир".to_string(),
+            // a part that turns by an angle is a rotating door to the engine, not to the one who made it
+            o if ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, v)| k == crate::mech::MECH_KEY && v == "turn")) => "поворачивается".to_string(),
             o => ed.doc.owner_kv(o).and_then(|kv| kv.iter().find(|(k, _)| k == "classname").map(|(_, c)| c.clone())).unwrap_or_else(|| "сущность".into()),
         };
         *owners.entry(o).or_default() += 1;
@@ -2001,7 +2021,8 @@ fn carried(world: &World, since: u64) -> Carried {
     let skip: HashSet<u64> = s.ids.iter().copied().collect();
     let faces: HashSet<u64> = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
     for (id, e) in ed.doc.points() {
-        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) {
+        // a counter is not seen in the view: one going along would be a thing nobody can find
+        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) || crate::mechcount::backstage(e) || crate::rope::is_node(e) {
             continue;
         }
         if crate::carry::is_overlay(e) && crate::carry::overlay_sides(e).iter().any(|f| faces.contains(f)) {
@@ -2090,9 +2111,24 @@ fn bevy_quat_to_src_m3(q: Quat) -> [[f64; 3]; 3] {
 }
 
 /// The selection moved: new brush texts and carried entity states.
+/// The brushes with the other leaf of every double door one of them is in: a pair moves and copies whole.
+fn with_pairs(world: &World, ids: impl IntoIterator<Item = u64>) -> Vec<u64> {
+    let ed = world.resource::<Editor>();
+    let mut out: Vec<u64> = ids.into_iter().collect();
+    let leaves: HashSet<u64> = out.iter().filter_map(|id| ed.doc.solid_owner(*id).and_then(|o| o.entity())).filter_map(|e| crate::mechpair::leaves(&ed.doc, e)).flatten().collect();
+    if leaves.is_empty() {
+        return out;
+    }
+    let mut more: Vec<u64> = ed.doc.solids().filter(|(i, o)| !out.contains(i) && o.entity().is_some_and(|e| leaves.contains(&e))).map(|(i, _)| i).collect();
+    more.sort_unstable();
+    out.extend(more);
+    out
+}
+
 fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwner)>, Vec<(u64, Option<Ent>)>) {
     let s = world.resource::<BrushSel>();
-    let mut ids: Vec<u64> = s.ids.iter().chain(s.carried_solids.iter().filter(|id| !s.ids.contains(id))).copied().collect();
+    let picked = with_pairs(world, s.ids.iter().copied());
+    let mut ids: Vec<u64> = picked.iter().copied().chain(s.carried_solids.iter().filter(|id| !picked.contains(id)).copied()).collect();
     ids.extend(plinths_of_sel(world).into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>());
     states_of(world, &ids, &s.carried, m)
 }
@@ -2200,6 +2236,16 @@ fn states_of(world: &World, ids: &[u64], carried: &[u64], m: &Rigid) -> (Vec<(u6
         editor::set_transform(&mut e, &tf);
         ents.push((*id, Some(e)));
     }
+    // ropes on what moves: a rope with both ends on it goes whole, one end of another rope goes with its thing
+    let things: HashSet<u64> = solids.iter().filter_map(|s| s.2.entity()).chain(carried.iter().copied()).collect();
+    let (whole, ends) = crate::rope::going_with(&ed.doc, &things);
+    for id in whole.into_iter().chain(ends) {
+        if !carried.contains(&id) && !ents.iter().any(|e| e.0 == id) {
+            if let Some(e) = crate::rope::moved(&ed.doc, id, &|p| m.point(p)) {
+                ents.push((id, Some(e)));
+            }
+        }
+    }
     (solids, ents)
 }
 
@@ -2237,7 +2283,7 @@ fn remember_turn(world: &mut World, pivot: [f64; 3]) {
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
     let before = world.resource::<BrushSel>().ids.clone();
-    let ids: Vec<u64> = before.iter().copied().collect();
+    let ids = with_pairs(world, before.iter().copied());
     let v = commit_moves(world, label, vec![(ids, *m)], true)?;
     crate::repeat::moved_brushes(&before, &world.resource::<BrushSel>().ids, m);
     Ok(v)
@@ -2472,6 +2518,12 @@ fn cut_group(world: &World, id: u64) -> Vec<u64> {
     let ed = world.resource::<Editor>();
     let Some(o) = ed.doc.solid_owner(id) else { return vec![id] };
     let Some(e) = o.entity() else { return vec![id] };
+    // a leaf of a double door is taken with the other leaf: the pair is one thing
+    if let Some(p) = crate::mechpair::leaves(&ed.doc, e) {
+        let mut v: Vec<u64> = ed.doc.solids().filter(|(_, x)| x.entity().is_some_and(|x| p.contains(&x))).map(|(i, _)| i).collect();
+        v.sort_unstable();
+        return v;
+    }
     if !ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == "rh_cut")) {
         return vec![id];
     }
@@ -3229,6 +3281,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             // a brush changes entity by leaving its old place and coming back under a new id in the new one
             let mut solids = Vec::new();
             let mut moved = Vec::new();
+            let mut olds = HashSet::new();
+            let new_owner;
             {
                 let mut ed = world.resource_mut::<Editor>();
                 let owner = if r.op == "tie" {
@@ -3236,6 +3290,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 } else {
                     SolidOwner::World
                 };
+                new_owner = owner.entity();
                 for id in &ids {
                     let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
                     if brushedit::has_disp(&text) || (r.op == "to_world" && old == SolidOwner::World) {
@@ -3243,6 +3298,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     }
                     let nid = ed.doc.alloc_id();
                     let text = crate::reshape::with_new_ids(&text, nid, || ed.doc.alloc_id());
+                    olds.extend(old.entity());
                     solids.push((*id, None, old));
                     solids.push((nid, Some(text), owner.clone()));
                     moved.push(nid);
@@ -3253,6 +3309,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let label = if r.op == "tie" { format!("Блоки в {class}") } else { "Блоки в мир".to_string() };
             let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
+            crate::rope::rehang(world, &olds, new_owner);
+            crate::mechcount::tidy(world)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
             v["moved"] = json!(moved);
@@ -3467,6 +3525,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(with_release(info(world)?, parts))
         }
         "duplicate" => {
+            let whole = with_pairs(world, world.resource::<BrushSel>().ids.iter().copied());
+            world.resource_mut::<BrushSel>().ids.extend(whole);
             let d = match r.delta {
                 Some(d) => d,
                 None => {
@@ -3484,6 +3544,17 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 None => Rigid::translate(d),
             };
             let (mut solids, mut ents) = moved_states(world, &m);
+            {
+                let doc = &world.resource::<Editor>().doc;
+                let have: HashSet<u64> = ents.iter().map(|e| e.0).collect();
+                let partial: HashSet<u64> = crate::rope::ropes(doc).into_iter().filter(|r| !r.ids.iter().all(|i| have.contains(i))).flat_map(|r| r.ids).collect();
+                ents.retain(|e| !partial.contains(&e.0));
+            }
+            let counted = {
+                let ed = world.resource::<Editor>();
+                let ix = crate::mech::index(&ed.doc, 0);
+                solids.iter().filter_map(|s| s.2.entity()).chain(ents.iter().map(|e| e.0)).any(|id| !crate::mechcount::counts_for(&ix, id).is_empty())
+            };
             let picked: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
             let olds: Vec<u64> = solids.iter().map(|s| s.0).collect();
             let mut new_ids = Vec::new();
@@ -3543,7 +3614,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 for (src, e) in ents.iter_mut() {
                     let Some(x) = e.as_mut() else { continue };
                     let c = x.class().to_ascii_lowercase();
-                    if c == "func_useableladder" || c == "info_ladder_dismount" || x.get("targetname").is_none_or(|n| n.is_empty()) {
+                    if c == "func_useableladder" || c == "info_ladder_dismount" || crate::rope::is_node(x) || x.get("targetname").is_none_or(|n| n.is_empty()) {
                         continue;
                     }
                     let mut h = crate::doc::Head { kv: std::mem::take(&mut x.kv), conn: x.conn() };
@@ -3574,7 +3645,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         }
                     }
                     for (_, e) in ents.iter_mut() {
-                        let Some(x) = e.as_mut() else { continue };
+                        let Some(x) = e.as_mut().filter(|x| !crate::rope::is_node(x)) else { continue };
                         let conn = x.conn();
                         if !conn.is_empty() {
                             let now = crate::mech::retarget(&conn, &map, nl, sep);
@@ -3584,10 +3655,24 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                         crate::mech::retarget_keys(&mut x.kv, &map);
                     }
                 }
+                let mut things: HashMap<u64, crate::rope::Copied> = HashMap::new();
+                for (src, o) in &new_owner {
+                    if let SolidOwner::New { id, kv, .. } = o {
+                        let was = ed.doc.head(*src).and_then(|h| h.get("targetname").map(str::to_string));
+                        let name = kv.iter().find(|(k, _)| k.eq_ignore_ascii_case("targetname")).map(|(_, v)| v.clone());
+                        things.insert(*src, crate::rope::Copied { id: *id, was, name });
+                    }
+                }
                 for (id, e) in ents.iter_mut() {
+                    let src = *id;
                     *id = ed.doc.alloc_id();
                     *e = e.take().map(|x| editor::clone_for_copy(&x));
+                    if let Some(x) = e.as_ref().filter(|x| !crate::rope::is_node(x)) {
+                        let was = ed.doc.get(src).and_then(|o| o.get("targetname").map(str::to_string));
+                        things.insert(src, crate::rope::Copied { id: *id, was, name: x.get("targetname").map(str::to_string) });
+                    }
                 }
+                crate::rope::copied(&ed.doc, &mut ents, &things);
             }
             let solids: Vec<(u64, Option<String>, SolidOwner)> = solids.into_iter().zip(new_ids.iter()).map(|((_, t, o), id)| (*id, t, o)).collect();
             // an overlay copied along lies on the copied faces; one with none of its faces copied is not copied
@@ -3623,7 +3708,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             {
                 // the copy carries the copies of the things, not the originals it now stands on
                 let mut s = world.resource_mut::<BrushSel>();
-                s.carried = ents.iter().map(|(id, _)| *id).collect();
+                s.carried = ents.iter().filter(|(_, e)| !e.as_ref().is_some_and(crate::rope::is_node)).map(|(id, _)| *id).collect();
                 s.carried_solids = carried_new;
                 s.carried_key = Some((s.ids.iter().copied().collect(), s.take_along));
                 s.carried_rev = rev;
@@ -3634,7 +3719,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["copies"] = json!(sel_new.len());
             v["carried_copies"] = json!(ents.len());
             v["carried_block_copies"] = json!(new_ids.len() - sel_new.len());
-            if tilted {
+            if counted {
+                v["notice"] = json!(crate::mechcount::COPY_NOTE);
+            } else if tilted {
                 v["notice"] = json!(crate::mech::TILT_NOTICE);
             } else if aimed {
                 v["notice"] = json!("Копии связаны между собой, как оригиналы: скопированная кнопка открывает скопированную дверь, а не старую. У копий свои имена");
@@ -3710,6 +3797,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if !heads.is_empty() {
                 editor::join_heads(world, heads)?;
             }
+            crate::mechcount::tidy(world)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": blocks.saturating_sub(n)}))
         }
@@ -4283,6 +4371,12 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
 }
 
 /// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
+/// A block's size in metres: «2,44 × 0,15 × 1,83 м».
+fn size_m(size: [f64; 3]) -> String {
+    let m = |u: f64| format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",");
+    format!("{} × {} × {} м", m(size[0]), m(size[1]), m(size[2]))
+}
+
 fn plain_kind(class: &str) -> (&str, &'static str) {
     match class {
         "мир" => ("основа", "основа карты: делит её на комнаты и держит закрытой"),
@@ -4296,6 +4390,13 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_button" => ("кнопка", "игрок нажимает её в игре"),
         "func_movelinear" => ("подвижная часть", "едет по сигналу в игре"),
         "trigger_multiple" | "trigger_once" => ("зона", "невидима в игре, срабатывает, когда в неё входят"),
+        "trigger_hurt" => ("зона: урон", "невидима в игре, отнимает здоровье у того, кто в ней"),
+        "trigger_push" => ("зона: выталкивает", "невидима в игре, толкает вошедшего"),
+        "trigger_teleport" => ("зона: переносит", "невидима в игре, переносит вошедшего к точке прибытия"),
+        "func_rot_button" => ("рычаг", "игрок поворачивает его в игре"),
+        "func_wall_toggle" => ("отдельный кусок", "можно включать и выключать в игре"),
+        "func_rotating" => ("крутится", "вращается в игре"),
+        "поворачивается" => ("поворачивается", "поворачивается на угол в игре"),
         _ => (class, ""),
     }
 }
@@ -4372,13 +4473,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             } else if simple {
                 let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
                 let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();
-                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], kinds.join(", "))));
+                let r = ui.label(theme::dim(format!("{count} · {} · {}", size_m(size), kinds.join(", ")))).on_hover_text(format!("{:.0}×{:.0}×{:.0} ед. движка", size[0], size[1], size[2]));
                 theme::mark(ui.ctx(), "brush:kind", r.rect);
                 if !tip.is_empty() {
                     r.on_hover_text(tip.join("\n"));
                 }
             } else {
-                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], v.owners)));
+                let r = ui.label(theme::dim(format!("{count} · {} · {}", size_m(size), v.owners))).on_hover_text(format!("{:.0}×{:.0}×{:.0} ед. движка", size[0], size[1], size[2]));
                 theme::mark(ui.ctx(), "brush:kind", r.rect);
             }
         });

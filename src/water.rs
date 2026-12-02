@@ -777,7 +777,7 @@ pub fn metres(u: f64) -> String {
 pub(crate) fn in_metres(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
     let k = crate::tools::UNITS_PER_M as f64;
     d.custom_formatter(move |v, _| format!("{:.2}", v / k).replace('.', ","))
-        .custom_parser(move |s| s.trim().trim_end_matches('м').trim().replace(',', ".").parse::<f64>().ok().map(|m| m * k))
+        .custom_parser(move |s| crate::ui::prop::finite(&s.trim().trim_end_matches('м').trim().replace(',', ".")).map(|m| m * k))
         .suffix(" м")
 }
 

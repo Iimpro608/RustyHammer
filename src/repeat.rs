@@ -231,34 +231,32 @@ fn brushes_by(world: &mut World, n: u32, step: impl Fn(u32) -> Rigid, label: &st
 fn things_by(world: &mut World, ids: &[u64], steps: &[Transform], label: &str) -> Result<(serde_json::Value, Vec<u64>, Vec<u64>), String> {
     let mut names = crate::mech::Names::of(&world.resource::<crate::editor::Editor>().doc);
     let mut states = Vec::new();
-    let mut cur: Vec<crate::doc::Ent> = ids.iter().map(|id| crate::actions::get_ent(world, *id)).collect();
-    // each copy is named after the first one: «Ящик 3», «Ящик 4», not «Ящик 2 2»
+    let ids = crate::rope::copy_set(&world.resource::<crate::editor::Editor>().doc, ids);
+    let mut cur: Vec<(u64, crate::doc::Ent)> = ids.iter().map(|id| (*id, crate::actions::get_ent(world, *id))).collect();
+    // each copy is named after the first one: «Ящик 3», «Ящик 4», not «Ящик 2 2»; rope nodes are named by
+    // the rope from the copy before, whose links they carry
     let first: Vec<(Option<String>, Option<String>)> =
-        cur.iter().map(|e| (e.get("targetname").map(str::to_string), e.get(crate::mech::NAME_KEY).map(str::to_string))).collect();
-    let mut last: Vec<u64> = ids.to_vec();
+        cur.iter().map(|(_, e)| (e.get("targetname").map(str::to_string), e.get(crate::mech::NAME_KEY).map(str::to_string))).collect();
+    let mut last: Vec<u64> = ids.clone();
     let mut prev = Vec::new();
     for step in steps {
         prev = std::mem::take(&mut last);
-        let mut made = Vec::new();
-        for (e, (t, plain)) in cur.iter_mut().zip(&first) {
-            let mut c = crate::editor::clone_for_copy(e);
-            let tf = *step * crate::editor::ent_transform(&c);
-            crate::editor::set_transform(&mut c, &tf);
-            *e = c.clone();
-            if let Some(t) = t {
+        let made = crate::rope::copy_batch(world, &mut names, &cur, |k, c| {
+            let tf = *step * crate::editor::ent_transform(c);
+            crate::editor::set_transform(c, &tf);
+            if crate::rope::is_node(c) {
+                return;
+            }
+            if let Some(t) = &first[k].0 {
                 c.set("targetname", t.clone());
             }
-            if let Some(p) = plain {
+            if let Some(p) = &first[k].1 {
                 c.set(crate::mech::NAME_KEY, p.clone());
             }
-            made.push(c);
-        }
-        rename_copies(&world.resource::<crate::editor::Editor>().doc, &mut names, &mut made);
-        for c in made {
-            let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
-            last.push(nid);
-            states.push((nid, Some(c)));
-        }
+        });
+        cur = made.iter().filter_map(|(i, e)| e.clone().map(|e| (*i, e))).collect();
+        last.extend(made.iter().map(|s| s.0));
+        states.extend(made);
     }
     let mut r = crate::actions::edited(world, label, states)?;
     world.resource_mut::<crate::editor::Selection>().ids = last.iter().copied().collect();

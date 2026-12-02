@@ -744,6 +744,8 @@ pub struct Cut {
     /// Areas built noticeably larger than drawn: the area's index, what crosses its edge (a long wall, the
     /// ground, blocks), whether a block was cut at [`REACH`], whether ground went past it whole.
     pub grown: Vec<(usize, &'static str, bool, bool)>,
+    /// What the cut changed in «По счёту», for the build window.
+    pub notes: Vec<String>,
 }
 
 fn spawnish(class: &str) -> bool {
@@ -786,10 +788,16 @@ fn wired_to(h: &crate::doc::Head, named: &dyn Fn(&str) -> bool) -> Vec<String> {
 /// whole-map entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the parts.
 /// A brush or a ground patch crossing an area's edge is kept whole and the sky walls go around it, so
 /// nothing reaches out through the sky; only a slab of the map's own sealing shell across an edge is left out. Wiring outside the areas comes along into the nearest area: a
-/// thing outside is kept exactly when it is wired to something kept or something kept is wired to it.
+/// thing outside is kept exactly when it is wired to something kept or something kept is wired to it. A counter
+/// of «По счёту» is the one exception: it is kept exactly when what it opens is kept, and its count is cut to
+/// the presses kept (the build window says so in `notes`).
 pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) -> Result<Cut, String> {
     let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
     let mut fitted = false;
+    let presses_of = |d: &crate::doc::Doc, name: &str| {
+        d.heads().into_iter().filter(|(_, h)| crate::outputs::rows(&h.conn).iter().any(|r| r.input.eq_ignore_ascii_case("Add") && crate::outputs::names(&r.target, name))).count()
+    };
+    let counted: Vec<(u64, usize)> = d.points().filter(|(_, e)| crate::mechcount::backstage(e)).map(|(id, e)| (id, e.get("targetname").unwrap_or("").to_string())).collect::<Vec<_>>().into_iter().map(|(id, n)| (id, presses_of(&d, &n))).collect();
     let parts: Vec<[f64; 6]> = parts
         .iter()
         .map(|b| {
@@ -929,7 +937,7 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     }
     let inside = |a: [f64; 3], z: [f64; 3]| pull.iter().any(|b| hits(b, a, z));
     for (id, h) in &heads {
-        if !points.contains(id) || spawnish(h.class()) {
+        if !points.contains(id) || spawnish(h.class()) || counted.iter().any(|c| c.0 == *id) {
             continue;
         }
         let o = h.get("origin").map(|s| s.split_whitespace().filter_map(|x| x.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() >= 3);
@@ -950,7 +958,17 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
             if keep.contains(id) {
                 continue;
             }
-            let to_kept = links.iter().find(|(i, _)| i == id).is_some_and(|(_, l)| l.iter().any(|t| names.iter().any(|(i, n)| keep.contains(i) && crate::outputs::names(t, n))));
+            if counted.iter().any(|c| c.0 == *id) {
+                let opens = crate::outputs::rows(&h.conn).into_iter().filter(|r| r.event.eq_ignore_ascii_case("OnHitMax")).any(|r| names.iter().any(|(i, n)| i != id && keep.contains(i) && crate::outputs::names(&r.target, n)));
+                if opens {
+                    keep.insert(*id);
+                    by_link.push(*id);
+                    grew = true;
+                }
+                continue;
+            }
+            // what only presses a counter is the counter's to count, not wiring the piece needs
+            let to_kept = links.iter().find(|(i, _)| i == id).is_some_and(|(_, l)| l.iter().any(|t| names.iter().any(|(i, n)| keep.contains(i) && !counted.iter().any(|c| c.0 == *i) && crate::outputs::names(t, n))));
             let from_kept = name_of(*id).is_some_and(|n| links.iter().any(|(i, l)| keep.contains(i) && l.iter().any(|t| crate::outputs::names(t, n))));
             if !to_kept && !from_kept {
                 continue;
@@ -997,6 +1015,41 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
             d.put(id, Some(e))?;
         }
     }
+    // what a kept counter opens is in the piece but not all its presses: the piece is for trying the place, so
+    // the presses that are there are enough, and with none there it stands open from the start
+    let mut notes = Vec::new();
+    let sep = d.output_sep();
+    for (id, before) in counted.iter().copied().filter(|c| keep.contains(&c.0)) {
+        let Some(mut e) = d.get(id).cloned() else { continue };
+        let hits: Vec<crate::outputs::Output> = crate::outputs::rows(&e.conn()).into_iter().filter(|r| r.event.eq_ignore_ascii_case("OnHitMax")).collect();
+        let name = e.get("targetname").unwrap_or("").to_string();
+        let now = presses_of(&d, &name);
+        if now == before {
+            continue;
+        }
+        let what = hits.iter().find_map(|r| d.heads().into_iter().find(|(_, h)| h.get("targetname").is_some_and(|n| crate::outputs::names(&r.target, n))).map(|(_, h)| crate::mech::shown_name(&h)));
+        let what = what.unwrap_or_else(|| name.clone());
+        if now == 0 {
+            d.put(id, None)?;
+            kept_points -= 1;
+            let rows = at_start(&d, &hits, sep);
+            if !rows.is_empty() {
+                let mut a = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+                a.set("classname", "logic_auto");
+                a.set("origin", e.get("origin").unwrap_or("0 0 0"));
+                a.set("spawnflags", "1");
+                a.set_conn(&crate::outputs::splice("", &rows, nl_of(&d), sep));
+                let aid = d.alloc_id();
+                d.put(aid, Some(a))?;
+                kept_points += 1;
+            }
+            notes.push(format!("«По счёту» у «{what}»: в кусок не попала ни одна кнопка или рычаг — в пробной сборке действие выполнится само в начале игры."));
+        } else if e.get(crate::mechcount::MODE_KEY) == Some("all") || e.get("max").and_then(|m| m.trim().parse::<f64>().ok()) == Some(before as f64) {
+            e.set("max", &now.to_string());
+            d.put(id, Some(e))?;
+            notes.push(format!("«По счёту» у «{what}»: в кусок попали {now} из {before} кнопок и рычагов — в пробной сборке хватит попавших."));
+        }
+    }
     let nl = d.line_break();
     for (a, z) in union_shell(&room, SEAL) {
         let sid = d.alloc_id();
@@ -1012,7 +1065,39 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     d.put(id, Some(e))?;
     let left_out = left_out.iter().filter(|id| !keep.contains(id)).filter_map(|id| heads.iter().find(|(i, _)| i == id)).map(|(_, h)| h.get("targetname").filter(|n| !n.is_empty()).unwrap_or(h.class()).to_string()).collect();
     grown.sort_by_key(|g| g.0);
-    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted, grown })
+    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted, grown, notes })
+}
+
+/// The counter's actions done once at map start instead: a toggle becomes what it would do to a thing standing
+/// at rest (a door opens, a lamp lights, a wheel starts), and an action the map already does at start to the same
+/// thing is not done twice (two toggles would cancel).
+fn at_start(d: &crate::doc::Doc, hits: &[crate::outputs::Output], sep: char) -> Vec<crate::outputs::Output> {
+    let heads = d.heads();
+    let class_of = |target: &str| heads.iter().find(|(_, h)| h.get("targetname").is_some_and(|n| crate::outputs::names(target, n))).map(|(_, h)| h.class().to_ascii_lowercase());
+    let already: Vec<crate::outputs::Output> = heads
+        .iter()
+        .flat_map(|(_, h)| crate::outputs::rows(&h.conn))
+        .filter(|r| r.event.eq_ignore_ascii_case("OnMapSpawn") || r.event.eq_ignore_ascii_case("OnNewGame"))
+        .collect();
+    let mut out: Vec<crate::outputs::Output> = Vec::new();
+    for r in hits {
+        let input = match (r.input.to_ascii_lowercase().as_str(), class_of(&r.target).as_deref()) {
+            ("toggle", Some(c)) if c.starts_with("func_door") || c == "prop_door_rotating" || c == "func_movelinear" => "Open".to_string(),
+            ("toggle", Some(c)) if c.starts_with("light") => "TurnOn".to_string(),
+            ("toggle", Some("func_rotating")) => "Start".to_string(),
+            _ => r.input.clone(),
+        };
+        let same_thing = |o: &crate::outputs::Output| o.target.eq_ignore_ascii_case(&r.target);
+        if already.iter().any(|o| same_thing(o) && (o.input.eq_ignore_ascii_case(&input) || o.input.eq_ignore_ascii_case(&r.input))) || out.iter().any(|o| same_thing(o) && o.input.eq_ignore_ascii_case(&input)) {
+            continue;
+        }
+        out.push(crate::outputs::Output { event: "OnMapSpawn".into(), input, sep, ..r.clone() });
+    }
+    out
+}
+
+fn nl_of(d: &crate::doc::Doc) -> &'static str {
+    d.line_break()
 }
 
 /// Room left between the lowest ground or water and the floor of the map's shell.
@@ -1473,7 +1558,15 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         text = cut.text;
         let names = st.lock().unwrap().area_names.clone();
         let grown: Vec<Value> = cut.grown.iter().map(|(i, what, cut, past)| json!({"name": names.get(*i), "what": what, "cut": cut, "past": past})).collect();
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted, "grown": grown}));
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted, "grown": grown, "notes": cut.notes}));
+        let mut s = st.lock().unwrap();
+        for n in cut.notes {
+            s.lines.push(n.clone());
+            s.note = Some(match s.note.take() {
+                Some((old, warn)) => (format!("{old} {n}"), warn),
+                None => (n, false),
+            });
+        }
     }
     if cancelled() {
         return Ok(false);
@@ -1775,6 +1868,141 @@ pub fn cancel() {
 mod tests {
     use super::*;
     use crate::app::project::{Kind, Project};
+
+    #[test]
+    fn a_piece_keeps_a_counter_with_what_it_opens() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{at}\"\n{more}}}\n")
+        };
+        let counter = |id: u32, name: &str, target: &str| {
+            ent(id, "math_counter", name, "900 900 0", &format!("\t\"rh_count\" \"all\"\n\t\"max\" \"2\"\n\tconnections\n\t{{\n\t\t\"OnHitMax\" \"{target},TurnOn,,0,-1\"\n\t}}\n"))
+        };
+        let text = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}{}{}{}",
+            ent(2, "light", "inside", "0 0 0", ""),
+            ent(3, "light", "outside", "2000 0 0", ""),
+            counter(4, "c_in", "inside"),
+            counter(5, "c_out", "outside")
+        );
+        let out = cut_area(Path::new("t.vmf"), text, &[[-100.0, -100.0, -100.0, 100.0, 100.0, 100.0]], [0.0, 0.0, 0.0]).unwrap().text;
+        assert!(out.contains("\"c_in\""), "the counter of a lamp in the piece stays, though it stands outside");
+        assert!(!out.contains("\"c_out\"") && !out.contains("\"outside\""), "the counter of a lamp left out goes with it");
+    }
+
+    #[test]
+    fn a_piece_counts_the_presses_it_holds() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity
+{{
+	\"id\" \"{id}\"
+	\"classname\" \"{class}\"
+	\"targetname\" \"{name}\"
+	\"origin\" \"{at}\"
+{more}}}
+")
+        };
+        let press = |id: u32, at: &str| ent(id, "logic_relay", &format!("k{id}"), at, "	connections
+	{
+		\"OnTrigger\" \"c,Add,1,0,-1\"
+	}
+");
+        let counter = ent(9, "math_counter", "c", "0 0 0", "	\"rh_count\" \"all\"
+	\"max\" \"3\"
+	connections
+	{
+		\"OnHitMax\" \"gate,Open,,0,-1\"
+	}
+");
+        let head = "world
+{
+	\"id\" \"1\"
+	\"classname\" \"worldspawn\"
+}
+".to_string() + &ent(2, "light", "gate", "0 0 0", "") + &counter;
+        let bx = [-100.0, -100.0, -100.0, 100.0, 100.0, 100.0];
+        let two_in = head.clone() + &press(3, "10 0 0") + &press(4, "20 0 0") + &press(5, "900 0 0");
+        let Cut { text: out, notes, .. } = cut_area(Path::new("t.vmf"), two_in, &[bx], [0.0; 3]).unwrap();
+        assert!(out.contains("\"max\" \"2\""), "{out}");
+        assert!(notes.len() == 1 && notes[0].contains("2 из 3"), "{notes:?}");
+        let none_in = head + &press(3, "900 0 0");
+        let Cut { text: out, notes, .. } = cut_area(Path::new("t.vmf"), none_in, &[bx], [0.0; 3]).unwrap();
+        assert!(!out.contains("math_counter") && out.contains("logic_auto") && out.contains("OnMapSpawn"), "{out}");
+        assert_eq!(notes.len(), 1);
+    }
+
+    /// The counter of «По счёту» and the wiring rule as one: a counter goes with what it opens, wherever either
+    /// stands; what only presses it stays out and the count is cut; other wiring outside comes in.
+    #[test]
+    fn counters_and_wiring_in_one_cut() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity
+{{
+	\"id\" \"{id}\"
+	\"classname\" \"{class}\"
+	\"targetname\" \"{name}\"
+	\"origin\" \"{at}\"
+{more}}}
+")
+        };
+        let conn = |rows: &[&str]| format!("	connections
+	{{
+{}	}}
+", rows.iter().map(|r| format!("		{r}
+")).collect::<String>());
+        let counter = |id: u32, name: &str, at: &str, max: u32, target: &str| ent(id, "math_counter", name, at, &format!("	\"rh_count\" \"all\"
+	\"max\" \"{max}\"
+{}", conn(&[&format!("\"OnHitMax\" \"{target},Open,,0,-1\"")])));
+        let world = "world
+{
+	\"id\" \"1\"
+	\"classname\" \"worldspawn\"
+}
+".to_string();
+        let text = world
+            // a counter inside whose door is outside: both stay out
+            + &ent(2, "func_door", "far_door", "3000 0 0", "")
+            + &counter(3, "c_far", "10 0 0", 1, "far_door")
+            + &ent(4, "logic_relay", "p_far", "20 0 0", &conn(&["\"OnTrigger\" \"c_far,Add,1,0,-1\""]))
+            // a door inside counted by two presses outside: the counter comes, the presses stay out, nothing to
+            // count is left, so the door opens at start
+            + &ent(5, "func_door", "gate", "0 0 0", "")
+            + &counter(6, "c_gate", "3000 0 0", 2, "gate")
+            + &ent(7, "logic_relay", "p1", "3000 100 0", &conn(&["\"OnTrigger\" \"c_gate,Add,1,0,-1\""]))
+            + &ent(8, "logic_relay", "p2", "3000 200 0", &conn(&["\"OnTrigger\" \"c_gate,Add,1,0,-1\""]))
+            // a relay outside that opens the door inside: wiring, it comes in
+            + &ent(9, "logic_relay", "opener", "3000 300 0", &conn(&["\"OnTrigger\" \"gate,Open,,0,-1\""]));
+        let cut = cut_area(Path::new("t.vmf"), text, &[[-100.0, -100.0, -100.0, 100.0, 100.0, 100.0]], [0.0; 3]).unwrap();
+        let out = crate::doc::Doc::from_text(PathBuf::from("t.vmf"), cut.text.clone()).unwrap();
+        let has = |n: &str| out.points().any(|(_, e)| e.get("targetname") == Some(n));
+        assert!(!has("c_far"), "a counter goes when what it opens is left out, though it stands inside");
+        assert!(!has("p1") && !has("p2"), "what only presses a counter stays out");
+        assert!(!has("c_gate") && cut.text.contains("\"OnMapSpawn\" \"gate,Open,,0,-1\""), "no press in the piece: the door opens at start
+{}", cut.text);
+        assert!(has("opener"), "a relay wired to the door comes in");
+        let o = out.points().find(|(_, e)| e.get("targetname") == Some("opener")).and_then(|(_, e)| e.vec3("origin")).unwrap();
+        assert!(o.iter().all(|v| v.abs() <= 100.0), "and stands inside the area: {o:?}");
+        assert_eq!(cut.notes.len(), 1, "{:?}", cut.notes);
+    }
+
+    #[test]
+    fn a_piece_opens_at_start_once() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{at}\"\n{more}}}\n")
+        };
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n".to_string();
+        let counter = |input: &str| ent(9, "math_counter", "c", "0 0 0", &format!("\t\"rh_count\" \"all\"\n\t\"max\" \"1\"\n\tconnections\n\t{{\n\t\t\"OnHitMax\" \"gate,{input},,0,-1\"\n\t}}\n"));
+        let press = ent(3, "logic_relay", "k", "900 0 0", "\tconnections\n\t{\n\t\t\"OnTrigger\" \"c,Add,1,0,-1\"\n\t}\n");
+        let gate = ent(2, "func_door_rotating", "gate", "0 0 0", "");
+        let bx = [-100.0, -100.0, -100.0, 100.0, 100.0, 100.0];
+        let starts = |out: &str| out.matches("\"OnMapSpawn\" \"gate").count();
+        // a toggle at start is an opening: a door at rest only opens
+        let out = cut_area(Path::new("t.vmf"), world.clone() + &gate + &counter("Toggle") + &press, &[bx], [0.0; 3]).unwrap().text;
+        assert!(out.contains("\"OnMapSpawn\" \"gate,Open,,0,-1\"") && starts(&out) == 1, "{out}");
+        // the map opens the gate at start itself: not a second time
+        let auto = ent(7, "logic_auto", "", "0 0 0", "\tconnections\n\t{\n\t\t\"OnMapSpawn\" \"gate,Toggle,,0,-1\"\n\t}\n");
+        let out = cut_area(Path::new("t.vmf"), world + &gate + &auto + &counter("Toggle") + &press, &[bx], [0.0; 3]).unwrap().text;
+        assert_eq!(starts(&out), 1, "{out}");
+    }
 
     fn proj(output: &str) -> Located {
         let proj = Project { output: output.into(), ..Default::default() };

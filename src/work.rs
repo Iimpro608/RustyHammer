@@ -588,6 +588,8 @@ pub fn scan(world: &mut World) -> ActionResult {
     });
     let mut items = Vec::new();
     let mut spawns: Vec<(u64, [f32; 3])> = Vec::new();
+    // where a carrying zone puts the player: checked like a spawn
+    let mut arrivals: Vec<(u64, [f32; 3])> = Vec::new();
     {
         let ed = world.resource::<Editor>();
         let ents = world.resource::<Ents>();
@@ -599,6 +601,9 @@ pub fn scan(world: &mut World) -> ActionResult {
         for (id, e) in ed.doc.points() {
             if crate::things::is_spawn(e.class()) {
                 spawns.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
+            }
+            if e.class().eq_ignore_ascii_case("info_teleport_destination") {
+                arrivals.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
             }
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
@@ -696,6 +701,11 @@ pub fn scan(world: &mut World) -> ActionResult {
     for (id, o) in spawns {
         if let Some(t) = crate::things::spawn_trouble(world, o) {
             items.push(Problem { id, kind: Trouble::SpawnStuck, detail: t.text().into(), lift: None });
+        }
+    }
+    for (id, o) in arrivals {
+        if let Some(t) = crate::things::spawn_trouble(world, o) {
+            items.push(Problem { id, kind: Trouble::SpawnStuck, detail: format!("точка прибытия зоны: {}", t.text()), lift: None });
         }
     }
     {
@@ -1305,17 +1315,15 @@ pub fn stamp(world: &mut World, pos: [f32; 3], vary: Option<(f32, f32)>, seed: O
     }
     let base = Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5);
     let delta = Vec3::from_array(scene::to_bevy32(pos)) - base;
-    let mut states = Vec::new();
-    let mut new_ids = Vec::new();
-    for id in &ids {
-        let mut e = editor::clone_for_copy(&actions::get_ent(world, *id));
-        let mut tf = editor::ent_transform(&e);
+    let ids = crate::rope::copy_set(&world.resource::<Editor>().doc, &ids);
+    let src: Vec<(u64, Ent)> = ids.iter().map(|id| (*id, actions::get_ent(world, *id))).collect();
+    let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
+    let states = crate::rope::copy_batch(world, &mut names, &src, |_, e| {
+        let mut tf = editor::ent_transform(e);
         tf.translation += delta;
-        editor::set_transform(&mut e, &tf);
-        let nid = world.resource_mut::<Editor>().doc.alloc_id();
-        new_ids.push(nid);
-        states.push((nid, Some(e)));
-    }
+        editor::set_transform(e, &tf);
+    });
+    let new_ids: Vec<u64> = states.iter().map(|s| s.0).collect();
     actions::edited(world, "Копия сюда", states)?;
     let mut steps = 1;
     if let Some((yaw, spread)) = vary {

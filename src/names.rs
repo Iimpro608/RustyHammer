@@ -91,6 +91,22 @@ pub fn class_ru(class: &str) -> String {
         "func_areaportal" => "Портал видимости",
         "func_illusionary" => "Призрачный блок",
         "func_water_analog" => "Вода (блок)",
+        "func_button" => "Кнопка",
+        "func_rot_button" => "Рычаг",
+        "func_breakable" => "Разбиваемый блок",
+        "func_wall_toggle" => "Часть из блоков",
+        "func_rotating" => "Крутящаяся часть",
+        "func_movelinear" => "Подвижная часть",
+        "trigger_multiple" | "trigger_once" => "Зона",
+        "trigger_hurt" => "Зона: урон",
+        "trigger_push" => "Зона: выталкивает",
+        "trigger_teleport" => "Зона: переносит",
+        "info_teleport_destination" => "Точка прибытия",
+        "logic_branch" => "Состояние: видно или спрятано",
+        "logic_relay" => "Цепочка действий",
+        "logic_auto" => "Запуск при загрузке карты",
+        "point_template" => "Образец для починки",
+        "math_counter" => "Счёт нажатий",
         _ => {
             if let Some(r) = c.strip_prefix("trigger_") {
                 return format!("Триггер {r}");

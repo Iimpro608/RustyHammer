@@ -291,6 +291,17 @@ icon_table! {
     KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
+    // mechanisms
+    MechLever "mech_lever" 14 "Рычаг: включили — выключили";
+    MechSwap "mech_swap" 14 "Сменяемое: видно или спрятано по кнопке";
+    MechRestore "mech_restore" 14 "Ломается и восстанавливается";
+    MechZoneHurt "mech_zone_hurt" 14 "Зона наносит урон";
+    MechZonePush "mech_zone_push" 14 "Зона выталкивает";
+    MechZoneCarry "mech_zone_carry" 14 "Зона переносит в другое место";
+    MechDouble "mech_double" 14 "Двустворчатая дверь: створки открываются вместе";
+    MechCount "mech_count" 14 "По счёту: срабатывает после нескольких нажатий";
+    MechSpin "mech_spin" 14 "Крутится всё время или по сигналу";
+    MechTurn "mech_turn" 14 "Поворачивается на угол и останавливается";
 }
 
 impl Icon {

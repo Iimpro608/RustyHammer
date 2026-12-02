@@ -178,19 +178,19 @@ pub fn row(world: &mut World, ids: &Option<Vec<u64>>, step: [f32; 3], count: u32
         return Err(format!("в ряду от 1 до {MAX_ROW} копий"));
     }
     let ids = crate::actions::target_ids(world, ids)?;
+    let ids = crate::rope::copy_set(&world.resource::<crate::editor::Editor>().doc, &ids);
+    let src: Vec<(u64, crate::doc::Ent)> = ids.iter().map(|id| (*id, crate::actions::get_ent(world, *id))).collect();
+    let mut names = crate::mech::Names::of(&world.resource::<crate::editor::Editor>().doc);
     let mut states = Vec::new();
     let mut last = Vec::new();
     for k in 1..=count {
-        last.clear();
-        for id in &ids {
-            let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, *id));
+        let kf = k as f32;
+        let made = crate::rope::copy_batch(world, &mut names, &src, |_, e| {
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
-            let kf = k as f32;
             e.set("origin", crate::doc::fmt_vec3([o[0] + step[0] * kf, o[1] + step[1] * kf, o[2] + step[2] * kf]));
-            let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
-            last.push(nid);
-            states.push((nid, Some(e)));
-        }
+        });
+        last = made.iter().map(|s| s.0).collect();
+        states.extend(made);
     }
     let r = crate::actions::edited(world, "Ряд", states)?;
     world.resource_mut::<crate::editor::Selection>().ids = last.into_iter().collect();
@@ -204,25 +204,24 @@ pub fn copy_to(world: &mut World, items: &[crate::actions::TfItem]) -> crate::ac
     }
     let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
     crate::actions::target_ids(world, &Some(ids))?;
-    let mut states = Vec::new();
-    let mut made = Vec::new();
-    for it in items {
-        let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, it.id));
-        let mut tf = crate::editor::ent_transform(&e);
+    // each copy has a place of its own, so a rope hanging on them is not carried along: its ends stay
+    let src: Vec<(u64, crate::doc::Ent)> = items.iter().map(|it| (it.id, crate::actions::get_ent(world, it.id))).collect();
+    let mut names = crate::mech::Names::of(&world.resource::<crate::editor::Editor>().doc);
+    let states = crate::rope::copy_batch(world, &mut names, &src, |k, e| {
+        let it = &items[k];
+        let mut tf = crate::editor::ent_transform(e);
         if let Some(o) = it.origin {
             tf.translation = Vec3::from_array(crate::scene::to_bevy32(o));
         }
         if let Some(a) = it.angles {
             tf.rotation = crate::scene::angles_to_quat(a[0], a[1], a[2]);
         }
-        crate::editor::set_transform(&mut e, &tf);
+        crate::editor::set_transform(e, &tf);
         if let Some(a) = it.angles {
             e.set("angles", crate::doc::fmt_vec3(a));
         }
-        let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
-        made.push(nid);
-        states.push((nid, Some(e)));
-    }
+    });
+    let made: Vec<u64> = states.iter().map(|s| s.0).collect();
     let r = crate::actions::edited(world, "Копия", states)?;
     world.resource_mut::<crate::editor::Selection>().ids = made.into_iter().collect();
     Ok(r)

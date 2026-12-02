@@ -3653,7 +3653,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Cutout);
         }
-        let b = theme::chip(ui, set, Some(Icon::ToolClip), "Вырезать форму…", None, false)
+        let b = theme::chip(ui, set, Some(Icon::ShapeCut), "Вырезать форму…", None, false)
             .on_hover_text("Круг, прямоугольник, арка, многоугольник или своя форма по точкам — на любой грани блока. Потом: дыра насквозь или оставить от блока только эту форму.");
         theme::mark(ui.ctx(), "brush:shapecut", b.rect);
         if crate::ui::cutout::taken(&b) {

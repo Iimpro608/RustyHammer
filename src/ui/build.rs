@@ -458,7 +458,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
                 }
             });
             if s.has_found && s.view != Kind::Found {
-                let r = ui.button("Отвязать цоколь").on_hover_text("Цоколь станет отдельным фундаментом: стены на нём стоят, но двигать их можно без него");
+                let r = theme::chip(ui, set, Some(Icon::Unplinth), "Отвязать цоколь", None, false).on_hover_text("Цоколь станет отдельным фундаментом: стены на нём стоят, но двигать их можно без него");
                 theme::mark(ui.ctx(), "build:unplinth", r.rect);
                 if r.clicked() {
                     if let Some(x) = b.sel.as_mut() {

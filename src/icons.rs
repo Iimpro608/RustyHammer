@@ -229,6 +229,14 @@ icon_table! {
     BuildFound "build_found" 18 "Фундамент";
     LevelUp "build_level_up" 14 "Этаж выше";
     LevelDown "build_level_down" 14 "Этаж ниже";
+    Unplinth "act_unplinth" 14 "Отвязать цоколь от стены";
+    // cutting a block to a shape
+    ShapeCut "act_shape_cut" 18 "Вырезать форму: дыра насквозь или только форма";
+    ShapeCircle "shape_circle" 16 "Форма: круг";
+    ShapeRect "shape_rect" 16 "Форма: прямоугольник";
+    ShapeArch "shape_arch" 16 "Форма: арка";
+    ShapePolygon "shape_polygon" 16 "Форма: многоугольник";
+    ShapePoints "shape_points" 16 "Форма: по точкам";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";

@@ -46,10 +46,6 @@ impl Kind {
         }
     }
 
-    pub fn from_code(s: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|k| k.code() == s)
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Kind::Circle => "Круг",
@@ -425,9 +421,114 @@ pub fn split_poly(poly: &[V2]) -> Option<Split> {
     Some(Split { pts, cells, outer: idx, hole: Vec::new() })
 }
 
+/// Where the ray from `c` along `dir` leaves the convex outline `s`: the edge and the point.
+fn exit(s: &[V2], c: V2, dir: V2) -> Option<(usize, f64, V2)> {
+    let m = s.len();
+    let mut best: Option<(usize, f64, f64)> = None;
+    for i in 0..m {
+        let (p, q) = (s[i], s[(i + 1) % m]);
+        let e = sub2(q, p);
+        let den = cross2(dir, e);
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let w = sub2(p, c);
+        let t = cross2(w, e) / den;
+        let u = cross2(w, dir) / den;
+        if t > 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) && best.is_none_or(|b| t < b.1) {
+            best = Some((i, t, u.clamp(0.0, 1.0)));
+        }
+    }
+    best.map(|(i, t, u)| (i, u, [c[0] + dir[0] * t, c[1] + dir[1] * t]))
+}
+
+/// A convex hole in a convex outline, one cell per edge of the hole: from every corner of the hole a joint
+/// runs straight out (halfway between the normals of its two edges) to the outline, landing on a whole unit
+/// where the outline's edge allows it. No cell is a sliver, which vbsp would cut up into extra triangles
+/// (BSP lump 39), and every cell meets its neighbours corner to corner. None when the joints would cross or
+/// a cell would not stay strictly convex.
+pub fn split_radial(outer: &[V2], hole: &[V2]) -> Option<Split> {
+    let (no, nh) = (outer.len(), hole.len());
+    if nh < 3 || (0..nh).any(|i| turn(hole[i], hole[(i + 1) % nh], hole[(i + 2) % nh]) <= EPS) {
+        return None;
+    }
+    let unit = |v: V2| {
+        let l = v[0].hypot(v[1]);
+        [v[0] / l, v[1] / l]
+    };
+    // landings as (edge, place along it, point)
+    let mut lands: Vec<(usize, f64, V2)> = Vec::with_capacity(nh);
+    for k in 0..nh {
+        let (p, c, n) = (hole[(k + nh - 1) % nh], hole[k], hole[(k + 1) % nh]);
+        let (a, b) = (unit(sub2(c, p)), unit(sub2(n, c)));
+        // outward normals of a counter-clockwise outline point right
+        let dir = unit([a[1] + b[1], -a[0] - b[0]]);
+        let (e, _, q) = exit(outer, c, dir)?;
+        let (s0, s1) = (outer[e], outer[(e + 1) % no]);
+        let r = [q[0].round(), q[1].round()];
+        let len = sub2(s1, s0);
+        let on = cross2(len, sub2(r, s0)).abs() / len[0].hypot(len[1]) < 1e-9;
+        let q = if on { r } else { q };
+        let u = ((q[0] - s0[0]) * len[0] + (q[1] - s0[1]) * len[1]) / (len[0] * len[0] + len[1] * len[1]);
+        if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+            return None;
+        }
+        lands.push((e, u.clamp(0.0, 1.0), q));
+    }
+    // a landing on a corner is that corner; the ring of the outline gets the others in order
+    let pos = |e: usize, u: f64| if u >= 1.0 - 1e-9 { ((e + 1) % no) as f64 } else { e as f64 + u };
+    let mut ring: Vec<(f64, V2)> = outer.iter().enumerate().map(|(i, p)| (i as f64, *p)).collect();
+    for (e, u, q) in &lands {
+        let t = pos(*e, *u);
+        if !ring.iter().any(|(s, _)| (s - t).abs() < 1e-9) {
+            ring.push((t, *q));
+        }
+    }
+    ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut pts: Vec<V2> = ring.iter().map(|r| r.1).collect();
+    let nr = pts.len();
+    pts.extend_from_slice(hole);
+    let land_idx: Vec<usize> = lands.iter().map(|(e, u, _)| ring.iter().position(|(s, _)| (s - pos(*e, *u)).abs() < 1e-9).unwrap()).collect();
+    // the joints must go round the outline in the hole's order, each landing on its own point
+    for k in 0..nh {
+        let (a, b) = (land_idx[k], land_idx[(k + 1) % nh]);
+        if a == b {
+            return None;
+        }
+    }
+    let steps: usize = (0..nh).map(|k| (land_idx[(k + 1) % nh] + nr - land_idx[k]) % nr).sum();
+    if steps != nr {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(nh);
+    for k in 0..nh {
+        let (la, lb) = (land_idx[k], land_idx[(k + 1) % nh]);
+        let mut c = vec![nr + (k + 1) % nh, nr + k];
+        let mut i = la;
+        loop {
+            c.push(i);
+            if i == lb {
+                break;
+            }
+            i = (i + 1) % nr;
+        }
+        if !strictly_convex(&pts, &c) {
+            return None;
+        }
+        cells.push(c);
+    }
+    let s = Split { pts, cells, outer: (0..nr).collect(), hole: (nr..nr + nh).collect() };
+    let got: f64 = (0..s.cells.len()).map(|k| area(&s.cell(k))).sum();
+    ((got - (area(outer) - area(hole))).abs() < 1e-6 && s.t_junctions() == 0).then_some(s)
+}
+
 /// The region inside `outer` and outside `hole` (both counter-clockwise, the hole wholly inside) in strictly
-/// convex cells. Several bridges from the hole to the outline are tried; the fewest cells win.
+/// convex cells. A convex hole gets a joint straight out of every corner; any other is triangulated, several
+/// bridges from the hole to the outline tried, and the fewest cells win.
 pub fn split_ring(outer: &[V2], hole: &[V2]) -> Option<Split> {
+    if let Some(s) = split_radial(outer, hole) {
+        return Some(s);
+    }
     let mut pts = outer.to_vec();
     pts.extend_from_slice(hole);
     let no = outer.len();

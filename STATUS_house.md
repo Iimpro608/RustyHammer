@@ -82,6 +82,38 @@ Seam under the slope — experiment kept (the roof cut, `roof::cut`):
     vbsp mended that the roof without the dormer has not is on the lines of the dormer or the feet of its walls».
   h20 196/0, h3_open 17/0 on the new rule.
 
+«Убрать» of a room with a shared wall (46cad6f), new check h23_remove_shared 17/0. Two rooms side by side on a
+plinth (the second drawn against the first: one wall between them, one plinth under both, in the first room's
+group), a door in the shared wall, one roof. «Править» → «Вся комната» → «Убрать» on the first room: the
+second keeps four walls. The shared wall goes over to it as its outer wall (`room::kept_shared`) with the door
+still in it: the door was a way into that room, and filling it would quietly change a room nobody asked to
+change; it is an outside door now. Its floor and ceiling are untouched and the roof is fitted to it alone.
+What the check found: the plinth went over to the second room but kept its outline under the removed one, a
+bare slab 256 wide where the room had stood. Fixed by `plinth::fitted_after`, which cuts a kept plinth back to the
+walls still on it with the same ledge (−266…266 → −10…266). One Ctrl+Z restores all 13 parts; Ctrl+Y, save,
+reopen give the same 8; vbsp++ no leak, PROBLEMS 0. Unit test in `a_joined_plinth_carries_both_rooms`. Only for
+a plinth square to the axes; a turned one keeps its outline (not covered).
+
+Roof-opening icons redrawn per docs/ICON_RULE.md (drawn by Codex in three rounds, picked from 3+3+3 takes at
+16/20/26 px beside the old ones and the neighbours, then looked at in the real «Проём» card at scale 1.0):
+each has its own silhouette now. «Окно в крыше» is a tilted frame with four panes, filling the box. «Люк» is a
+slope with a gap, its lid standing up and an arrow out. «Слуховое окно» is a pointed gable with a window
+standing on the tilted slope. «Люк с лестницей» is a ceiling line with a ladder, nothing roof-like. The old
+ones were small inside the box, and the window and dormer both read as a square inside a square. `_sheet.png`
+is not rebuilt (no script makes it; it dates from the baseline).
+
+The checks that delete were rerun on the new build: h3_open 17/0, h3b 12/0, h6_edit 26/0, h6b 12/0, h16 50/0, h20 196/0,
+h21 26/0, h_follow 14/0, carry_house 56/0, undo_after_save 46/0, part_identity 23/0.
+
+h8_castle (34ff4e3): the wall rebuilt with a gate keeps its entity now (pairing by place), the check looked for a
+new entity. The check is fixed; the product is right.
+
+Final rerun on 46cad6f: h1 20/0, h2 24/0, h3_open 17/0, h3b 12/0, h4 20/0, h5 21/0, h6_edit 26/0, h6b 12/0,
+h6c 12/0, h7 8/0, h8_castle 27/0, h8_face 16/0, h8_house 20/0, h9 167/0, h10 16/0, h11 9/0, h12 22/0, h13 7/0,
+h14 50/0, h15 69/0, h16 50/0, h17 51/0, h18 17/0, h19 26/0, h20 196/0, h21 26/0, h22 24/0, h23 17/0,
+h_follow 14/0, h_plinth 12/0, carry_house 56/0, mirror_parts 49/0, undo_after_save 46/0, part_identity 23/0;
+cargo test 406/0. (h1…h22 ran on 0cb1709, before the plinth change; it touches only the delete op.)
+
 ## HANDOVER 2026-12-02, round 4 — undo after a save
 
 Found (real Ctrl+S / Ctrl+Z, sandbox copies, `repro_undo.py`): after a save Ctrl+Z of a wall move or a door

@@ -922,36 +922,171 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
 }
 
-/// For each part a plan adds, the entity of a part it removes that it takes over, if any: of the same kind,
-/// the one whose recipe shares the most with it (a neighbour redrawn for its joints keeps its own).
+/// For each part a plan adds, the entity of a part it removes that it takes over, if any.
 fn reused_entities(world: &World, p: &Plan) -> Vec<Option<u64>> {
     let cache = world.resource::<BuiltCache>();
     let gone: Vec<(u64, &Built)> = p.remove.iter().filter_map(|e| cache.parts.iter().find(|f| f.ent == *e).map(|f| (*e, &f.built))).collect();
     pair_entities(&gone, &p.add.iter().map(|(b, _)| b).collect::<Vec<_>>())
 }
 
+/// Plan and height box of a part from its recipe: lo x, lo y, lo z, hi x, hi y, hi z.
+fn part_box(b: &Built) -> [f64; 6] {
+    let mut bx = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+    let mut take = |q: V2, r: f64, z0: f64, z1: f64| {
+        bx = [bx[0].min(q[0] - r), bx[1].min(q[1] - r), bx[2].min(z0), bx[3].max(q[0] + r), bx[4].max(q[1] + r), bx[5].max(z1)];
+    };
+    match &b.part {
+        Part::Wall(w) => [w.a, w.b].iter().for_each(|q| take(*q, w.t / 2.0, w.bottom, w.top)),
+        Part::Slab(s) => s.poly.iter().for_each(|q| take(*q, 0.0, s.z0, s.z1)),
+        Part::Roof(r) => r.rect.iter().for_each(|q| take(*q, r.over, r.zb, r.zb + r.thick + 1.0)),
+        Part::Stair(s) => [s.a, s.b].iter().for_each(|q| take(*q, s.w / 2.0, s.bottom, s.z1)),
+        Part::Fence(f) => [f.a, f.b].iter().for_each(|q| take(*q, 2.0, f.bottom, f.base + f.h)),
+        Part::Ramp(r) => [r.a, r.b].iter().for_each(|q| take(*q, r.w / 2.0, r.bottom, r.z1)),
+    }
+    bx
+}
+
+/// How much two part boxes share, as a share of both together (0 apart, 1 the same). A side thinner than a
+/// unit counts as one, so flat boxes still overlap.
+fn box_overlap(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    let ext = |x: &[f64; 6], k: usize| (x[k + 3] - x[k]).max(1.0);
+    let mut inter = 1.0;
+    for k in 0..3 {
+        let lo = a[k].max(b[k]);
+        let hi = a[k + 3].min(b[k + 3]);
+        if hi < lo {
+            return 0.0;
+        }
+        inter *= (hi - lo).max(1.0).min(ext(a, k)).min(ext(b, k));
+    }
+    let vol = |x: &[f64; 6]| (0..3).map(|k| ext(x, k)).product::<f64>();
+    inter / (vol(a) + vol(b) - inter).max(1e-9)
+}
+
+/// Which removed part's entity each added part takes over. Only within one kind and one room or house; the
+/// pair whose boxes share the most goes first; a part split in two or two made one keeps the entity with
+/// the piece sharing the most. Parts that pair as well crosswise get entities of their own. The one part of
+/// its kind and room left on both sides is the same part moved off its old place. An entity keeps its name, outputs and editor data, so a wrong match would hand them to
+/// another part.
 fn pair_entities(gone: &[(u64, &Built)], add: &[&Built]) -> Vec<Option<u64>> {
-    let words = |b: &Built| parts::format(b).split(' ').map(str::to_string).collect::<HashSet<String>>();
-    let free: Vec<(u64, std::mem::Discriminant<Part>, HashSet<String>)> = gone.iter().map(|(e, b)| (*e, std::mem::discriminant(&b.part), words(b))).collect();
-    let want: Vec<(std::mem::Discriminant<Part>, HashSet<String>)> = add.iter().map(|b| (std::mem::discriminant(&b.part), words(b))).collect();
-    // best pairs first, so a part that is plainly the same one is never left without its entity
-    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
-    for (i, (k, w)) in want.iter().enumerate() {
-        for (j, f) in free.iter().enumerate() {
-            if f.1 == *k {
-                pairs.push((w.intersection(&f.2).count(), i, j));
+    let key = |b: &Built| (std::mem::discriminant(&b.part), b.group.clone());
+    let gb: Vec<[f64; 6]> = gone.iter().map(|(_, b)| part_box(b)).collect();
+    let ab: Vec<[f64; 6]> = add.iter().map(|b| part_box(b)).collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, b) in add.iter().enumerate() {
+        for (j, (_, o)) in gone.iter().enumerate() {
+            if key(b) == key(o) {
+                let v = box_overlap(&ab[i], &gb[j]);
+                if v > 0.0 {
+                    pairs.push((v, i, j));
+                }
             }
         }
     }
-    pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     let mut out = vec![None; add.len()];
-    let mut taken = vec![false; free.len()];
-    for (_, i, j) in pairs {
-        if out[i].is_none() && !taken[j] {
-            out[i] = Some(free[j].0);
-            taken[j] = true;
+    let mut taken = vec![false; gone.len()];
+    let mut unsure = vec![false; add.len()];
+    let close = |a: f64, b: f64| (a - b).abs() <= 0.02 * a.max(b);
+    for &(v, i, j) in &pairs {
+        if out[i].is_some() || taken[j] || unsure[i] {
+            continue;
+        }
+        // two new parts and two old ones that pair as well crosswise: no telling which is which
+        let at = |a: usize, b: usize| pairs.iter().find(|x| x.1 == a && x.2 == b).map_or(0.0, |x| x.0);
+        let swap = (0..add.len()).find(|&i2| i2 != i && out[i2].is_none() && close(at(i2, j), v) && (0..gone.len()).any(|j2| j2 != j && !taken[j2] && close(at(i, j2), v) && close(at(i2, j2), v)));
+        if let Some(i2) = swap {
+            unsure[i] = true;
+            unsure[i2] = true;
+            continue;
+        }
+        out[i] = Some(gone[j].0);
+        taken[j] = true;
+    }
+    for i in 0..add.len() {
+        if out[i].is_some() || unsure[i] {
+            continue;
+        }
+        let k = key(add[i]);
+        let free_add: Vec<usize> = (0..add.len()).filter(|&x| out[x].is_none() && key(add[x]) == k).collect();
+        let free_gone: Vec<usize> = (0..gone.len()).filter(|&y| !taken[y] && key(gone[y].1) == k).collect();
+        if let ([a], [g]) = (free_add.as_slice(), free_gone.as_slice()) {
+            if !unsure[*a] {
+                out[*a] = Some(gone[*g].0);
+                taken[*g] = true;
+            }
         }
     }
+    out
+}
+
+/// Keys of a part's entity the builder writes itself; the rest (a name, a visgroup's mark) are the user's.
+fn own_key(k: &str) -> bool {
+    ["id", "classname", parts::KEY].iter().any(|x| k.eq_ignore_ascii_case(x))
+}
+
+/// What the entities of removed parts that no added part takes over carried of the user's (keys, outputs),
+/// handed to the added part of the same kind sharing the most with each (two walls made one). Per added part.
+fn carried_heads(world: &World, p: &Plan, reuse: &[Option<u64>]) -> Vec<Option<crate::doc::Head>> {
+    let cache = world.resource::<BuiltCache>();
+    let ed = world.resource::<Editor>();
+    let mut out: Vec<Option<crate::doc::Head>> = vec![None; p.add.len()];
+    let ab: Vec<[f64; 6]> = p.add.iter().map(|(b, _)| part_box(b)).collect();
+    for e in &p.remove {
+        if reuse.contains(&Some(*e)) {
+            continue;
+        }
+        let (Some(f), Some(h)) = (cache.parts.iter().find(|f| f.ent == *e), ed.doc.head(*e)) else { continue };
+        if h.conn.trim().is_empty() && h.kv.iter().all(|(k, _)| own_key(k)) {
+            continue;
+        }
+        let gb = part_box(&f.built);
+        let best = (0..p.add.len())
+            .filter(|i| std::mem::discriminant(&p.add[*i].0.part) == std::mem::discriminant(&f.built.part))
+            .map(|i| (box_overlap(&ab[i], &gb), i))
+            .filter(|x| x.0 > 0.0)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, i)) = best {
+            let c = out[i].get_or_insert_with(crate::doc::Head::default);
+            for (k, v) in h.kv.iter().filter(|(k, _)| !own_key(k)) {
+                if c.get(k).is_none() {
+                    c.set(k, v.clone());
+                }
+            }
+            c.conn = merged_conn(&c.conn, &h.conn, ed.doc.line_break());
+        }
+    }
+    out
+}
+
+/// One connections block from two: the outputs of `extra` after those of `base`.
+fn merged_conn(base: &str, extra: &str, nl: &str) -> String {
+    if extra.trim().is_empty() {
+        return base.to_string();
+    }
+    let rows = |c: &str| -> Vec<String> {
+        let mut v = Vec::new();
+        let mut depth = 0i32;
+        for l in c.lines() {
+            let t = l.trim();
+            if depth >= 1 && t.starts_with('"') {
+                v.push(t.to_string());
+            }
+            depth += t.matches('{').count() as i32 - t.matches('}').count() as i32;
+        }
+        v
+    };
+    let mut all = rows(base);
+    for r in rows(extra) {
+        if !all.contains(&r) {
+            all.push(r);
+        }
+    }
+    let mut out = format!("\tconnections{nl}\t{{{nl}");
+    for r in all {
+        out.push_str(&format!("\t\t{r}{nl}"));
+    }
+    out.push_str(&format!("\t}}{nl}"));
     out
 }
 
@@ -980,23 +1115,45 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     // A part built anew keeps the entity of the part it replaces: the file
     // keeps its block, only the recipe and the brushes change, and undo after a save finds it again.
     let reuse = reused_entities(world, &p);
+    let carried = carried_heads(world, &p, &reuse);
     let mut ents = Vec::new();
     let mut heads = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         let nl = ed.doc.line_break();
-        for ((b, sides), old) in p.add.iter().zip(&reuse) {
+        for (((b, sides), old), extra) in p.add.iter().zip(&reuse).zip(&carried) {
             let recipe = parts::format(b);
             let eid = old.unwrap_or_else(|| ed.doc.alloc_id());
             ents.push(eid);
-            let owner = match old.and_then(|e| ed.doc.has_slot(e).then(|| ed.doc.head(e)).flatten()) {
-                Some(before) => {
+            let with = |h: &mut crate::doc::Head| {
+                h.set(parts::KEY, recipe.clone());
+                if let Some(x) = extra {
+                    for (k, v) in &x.kv {
+                        if h.get(k).is_none() {
+                            h.set(k, v.clone());
+                        }
+                    }
+                    h.conn = merged_conn(&h.conn, &x.conn, nl);
+                }
+            };
+            let owner = match old.and_then(|e| ed.doc.head(e).map(|h| (e, h))) {
+                // a part of the file keeps its block: only the recipe (and what a merged part brings) changes
+                Some((e, before)) if ed.doc.has_slot(e) => {
                     let mut after = before.clone();
-                    after.set(parts::KEY, recipe);
+                    with(&mut after);
                     heads.push((eid, before, after));
                     SolidOwner::Entity(eid)
                 }
-                None => SolidOwner::New { id: eid, kv: vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), recipe)], conn: String::new() },
+                // one not saved yet: written anew with all it had
+                Some((_, mut h)) => {
+                    with(&mut h);
+                    SolidOwner::New { id: eid, kv: h.kv.into_iter().filter(|(k, _)| k != "id").collect(), conn: h.conn }
+                }
+                None => {
+                    let mut h = crate::doc::Head { kv: vec![("classname".to_string(), "func_detail".to_string())], conn: String::new() };
+                    with(&mut h);
+                    SolidOwner::New { id: eid, kv: h.kv, conn: h.conn }
+                }
             };
             for s in sides {
                 let (sid, text) = geom::solid_text(s, nl, &mut || ed.doc.alloc_id());
@@ -4555,5 +4712,40 @@ mod tests {
         // a part of a kind nothing removed gets an entity of its own
         let ceiling = parts::parse("slab1 k=ceiling p=0,0;8,0;8,8 z=160,164 mt=A mb=B mr=C g=r1").unwrap();
         assert_eq!(pair_entities(&[(75, &n)], &[&ceiling]), vec![None]);
+    }
+
+    fn wall_in(a: &str, b: &str, g: &str) -> Built {
+        parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=A mi=B me=C g={g}")).unwrap()
+    }
+
+    #[test]
+    fn similar_parts_keep_their_own_entities() {
+        // the east and west walls of one room, both made longer by a move of the north one; listed the other
+        // way round, each still takes its own
+        let (e, w) = (wall("192,32", "192,384"), wall("-256,32", "-256,384"));
+        let (e2, w2) = (wall("192,32", "192,448"), wall("-256,32", "-256,448"));
+        assert_eq!(pair_entities(&[(10, &e), (11, &w)], &[&w2, &e2]), vec![Some(11), Some(10)]);
+        // the same walls of two houses next to each other, both drawn again in one step
+        let (a, b) = (wall_in("0,0", "0,256", "r1"), wall_in("400,0", "400,256", "r2"));
+        let (a2, b2) = (wall_in("0,0", "0,256", "r1"), wall_in("400,0", "400,256", "r2"));
+        assert_eq!(pair_entities(&[(20, &b), (21, &a)], &[&a2, &b2]), vec![Some(21), Some(20)]);
+        // a house's wall never takes the entity of the other house's wall, even one in the same place
+        assert_eq!(pair_entities(&[(30, &wall_in("0,0", "0,256", "r2"))], &[&a2]), vec![None]);
+        // a wall split in two: the longer piece keeps it
+        let whole = wall_in("0,0", "0,300", "r1");
+        let (p1, p2) = (wall_in("0,0", "0,100", "r1"), wall_in("0,100", "0,300", "r1"));
+        assert_eq!(pair_entities(&[(40, &whole)], &[&p1, &p2]), vec![None, Some(40)]);
+        // two the same in one place, crosswise as good: neither is guessed
+        let d = wall_in("0,0", "0,100", "r1");
+        assert_eq!(pair_entities(&[(50, &d), (51, &d)], &[&d, &d]), vec![None, None]);
+    }
+
+    #[test]
+    fn merged_outputs_keep_both() {
+        let a = "\tconnections\n\t{\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t}\n";
+        let b = "\tconnections\n\t{\n\t\t\"OnPressed\" \"door2,Open,,0,-1\"\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t}\n";
+        assert_eq!(merged_conn(a, b, "\n"), "\tconnections\n\t{\n\t\t\"OnPressed\" \"door1,Open,,0,-1\"\n\t\t\"OnPressed\" \"door2,Open,,0,-1\"\n\t}\n");
+        assert_eq!(merged_conn(a, "", "\n"), a);
+        assert!(merged_conn("", b, "\n").contains("door2"));
     }
 }

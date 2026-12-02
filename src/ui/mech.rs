@@ -38,6 +38,10 @@ pub struct MechUi {
     pub end_drag: Option<(u64, f64)>,
     /// Where the pointer pressed on the grip, until it moves.
     pub end_press: Option<Vec2>,
+    /// What the view shows of a set: its base name and side (none: all).
+    pub set_view: Option<(String, Option<u8>)>,
+    /// The name field of a set's card, apart from the card's own name field below it.
+    pub set_name: Option<(u64, String)>,
 }
 
 /// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
@@ -253,8 +257,122 @@ pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     if h.class().eq_ignore_ascii_case(crate::ladder::CLASS) {
         super::ladder::card(ui, u, actions, ed, id);
     }
-    start_off(ui, u, actions, ed, id, &h);
-    links(ui, u, actions, ed, id, &h);
+    // the pieces and the control of a set say what they do in its card
+    if !swap_block(ui, u, actions, ed, Some(&h)) {
+        start_off(ui, u, actions, ed, id, &h);
+        links(ui, u, actions, ed, id, &h);
+    }
+}
+
+/// «Сменяемое»: the card of a set when the selection is a piece of one, else «Сделать сменяемым» and
+/// «Добавить в …» for what can be a piece. Returns whether it drew a set's card.
+fn swap_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, h: Option<&Head>) -> bool {
+    let ix = index(&mut u.mech, ed);
+    let all = crate::mechset::sets(ix.heads.iter().map(|(i, h)| (*i, h)));
+    if let Some(base) = h.and_then(crate::mechset::set_of) {
+        if let Some(s) = all.get(&base) {
+            set_card(ui, u, actions, ed, s);
+            return true;
+        }
+    }
+    if h.is_some_and(|h| crate::mechset::Group::of(h.class()).is_none() || h.get(mech::MECH_KEY).is_some()) {
+        return false;
+    }
+    theme::rule(ui);
+    theme::section(ui, "Сменяемое");
+    ui.label(theme::faint("Выбранное можно показывать и прятать кнопкой или рычагом: например, целая стена вместо разрушенной."));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        if chip_icon(ui, u, Some(crate::icons::Icon::MechSwap), "set:make", "Сделать сменяемым", false, "В начале игры будет спрятано; показать — действием кнопки или рычага") {
+            actions.push(Action::Mech(MechReq::SetMake { set: None, name: None, side: 1, shown: Some(false), ents: None, brushes: None }));
+        }
+        for s in all.values() {
+            if chip(ui, u, &format!("set:add:{}", s.base), &format!("Добавить в «{}»", s.plain), false, "Появляется и прячется вместе с ним") {
+                actions.push(Action::Mech(MechReq::SetMake { set: Some(s.base.clone()), name: None, side: 1, shown: None, ents: None, brushes: None }));
+            }
+            if chip(ui, u, &format!("set:alt:{}", s.base), &format!("Прятать вместо «{}»", s.plain), false, "Видно, пока оно спрятано, и прячется, когда его показали: разрушенное вместо целого") {
+                actions.push(Action::Mech(MechReq::SetMake { set: Some(s.base.clone()), name: None, side: 0, shown: None, ents: None, brushes: None }));
+            }
+        }
+    });
+    false
+}
+
+fn set_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, s: &crate::mechset::Set) {
+    theme::rule(ui);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechSwap, theme::ACCENT, &u.icons);
+        theme::section(ui, &format!("Сменяемое: {}", s.plain));
+    });
+    if let Some(st) = s.state {
+        ui.horizontal(|ui| {
+            ui.label(super::kb("Имя"));
+            if u.mech.set_name.as_ref().is_none_or(|n| n.0 != st) {
+                u.mech.set_name = Some((st, s.plain.clone()));
+            }
+            let buf = &mut u.mech.set_name.as_mut().unwrap().1;
+            let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 8.0));
+            theme::mark(ui.ctx(), "mech:set:name", r.rect);
+            // only the plain name: the map names of the set and every row aimed at them stay
+            if r.lost_focus() && buf.trim() != s.plain && !buf.trim().is_empty() && !buf.contains(['"', '\n']) {
+                set(actions, st, &[(mech::NAME_KEY, buf.trim().to_string())]);
+            } else if !r.has_focus() && !r.lost_focus() && *buf != s.plain {
+                *buf = s.plain.clone();
+            }
+        });
+    }
+    let (a, b) = (s.count(1), s.count(0));
+    ui.label(theme::faint(if b > 0 {
+        format!("Частей: {a}; вместо них, пока спрятано: {b}.")
+    } else {
+        format!("Частей: {a}. «Прятать вместо…» на другой выбранной части — она будет видна, пока это спрятано.")
+    }));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("В начале игры"));
+        for (on, label) in [(true, "видно"), (false, "спрятано")] {
+            if chip(ui, u, &format!("set:start:{}", if on { "on" } else { "off" }), label, s.shown == on, "Каким его увидит игрок, когда карта загрузится") && s.shown != on {
+                actions.push(Action::Mech(MechReq::SetStart { set: s.base.clone(), shown: on }));
+            }
+        }
+    });
+    let now = u.mech.set_view.as_ref().filter(|v| v.0 == s.base).map(|v| v.1);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Показать в окне"));
+        for (side, label, tip) in [
+            (Some(1u8), "когда видно", "Только то, что видно после «Показать»: так удобно строить одно на месте другого"),
+            (Some(0), "когда спрятано", "Только то, что видно после «Спрятать»"),
+            (None, "всё", "Обе части сразу"),
+        ] {
+            let key = side.map_or("all".to_string(), |v| v.to_string());
+            if chip(ui, u, &format!("set:view:{key}"), label, now == Some(side) || (now.is_none() && side.is_none()), tip) {
+                u.mech.set_view = Some((s.base.clone(), side));
+                actions.push(Action::Mech(MechReq::SetView { set: s.base.clone(), side }));
+            }
+        }
+    });
+    let Some(st) = s.state else { return };
+    let ix = index(&mut u.mech, ed).clone_view(st);
+    let from_outside: Vec<_> = ix.incoming.iter().filter(|(f, _)| !s.ids_has(*f)).collect();
+    if from_outside.is_empty() {
+        ui.label(theme::faint("Кнопке или рычагу: «Добавить действие…» и щелчок по любой части — «Показать», «Спрятать» или «Переключить»."));
+        return;
+    }
+    theme::section(ui, "Что с ним делают");
+    for (from, row) in from_outside {
+        let (fclass, _, _) = ix.info_of(*from);
+        let act = crate::mechset::SET_ACTS
+            .iter()
+            .find(|a| mech::act_rows(a.1).first().is_some_and(|r| r.0.eq_ignore_ascii_case(&row.input) && r.1 == row.param))
+            .map_or_else(|| row.input.clone(), |a| a.0.to_string());
+        let text = format!("{} → {}", sentence(&ix.title_of(*from), &mech::moment_label(&fclass, &row.event)), act.to_lowercase());
+        let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Щелчок — выбрать, откуда это");
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Select { id: *from, focus: false }));
+        }
+    }
 }
 
 /// «В начале игры: горит / не горит» of a lamp or a fire, «звучит / тихо» of a sound: off at the start, it
@@ -316,6 +434,10 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
         return;
     }
     let head = brush_owner(ed, v);
+    if let Some((id, h)) = head.as_ref().filter(|(_, h)| crate::mechset::set_of(h).is_some()) {
+        swap_block(ui, u, actions, ed, Some(h));
+        return;
+    }
     theme::rule(ui);
     theme::section(ui, "Механизм");
     ui.label(theme::faint("Блоки станут одной вещью, которая в игре двигается или ломается."));
@@ -341,6 +463,7 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
         actions.tool_req = Some(crate::actions::ToolReq::Ladder);
     }
     if head.as_ref().is_none_or(|(_, h)| h.class().eq_ignore_ascii_case("func_detail")) {
+        swap_block(ui, u, actions, ed, None);
         clip_block(ui, u, actions, ed, v);
     }
     // a foreign brush entity with outputs of its own still shows them
@@ -839,7 +962,7 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
             let class = ed.doc.head(id).map(|h| h.class().to_string()).unwrap_or_default();
             ui.label(format!("{} → {who} → что сделать?", mech::moment_label(&class, &event)));
             // only what every chosen thing can do
-            let all: Vec<Vec<mech::Act>> = list.iter().map(|t| ed.doc.head(*t).map(|h| mech::acts(h.class())).unwrap_or_default()).collect();
+            let all: Vec<Vec<mech::Act>> = list.iter().map(|t| ed.doc.head(*t).map(|h| mech::acts_of(&h)).unwrap_or_default()).collect();
             let common: Vec<mech::Act> = all[0].iter().copied().filter(|a| all.iter().all(|l| l.iter().any(|b| b.1 == a.1))).collect();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -907,6 +1030,7 @@ impl View {
     fn title_of(&self, id: u64) -> String {
         match self.info.iter().find(|x| x.0 == id) {
             Some((_, (_, _, shown))) if !shown.is_empty() => shown.clone(),
+            Some((_, (class, _, _))) if class.eq_ignore_ascii_case("func_rot_button") => format!("Рычаг №{id}"),
             Some((_, (class, _, _))) => format!("{} №{id}", mech::kind_of(class).word()),
             None => format!("№{id}"),
         }

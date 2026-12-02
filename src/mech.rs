@@ -152,6 +152,14 @@ pub fn acts(class: &str) -> Vec<Act> {
     v
 }
 
+/// What can be done to this thing: a piece of «Сменяемое» answers for its whole set.
+pub fn acts_of(h: &Head) -> Vec<Act> {
+    if h.get(crate::mechset::SET_KEY).is_some_and(|s| !s.is_empty()) {
+        return crate::mechset::SET_ACTS.to_vec();
+    }
+    acts(h.class())
+}
+
 pub fn moment_label(class: &str, output: &str) -> String {
     moments(class).iter().find(|m| m.1.eq_ignore_ascii_case(output)).map(|m| m.0.to_string()).unwrap_or_else(|| output.to_string())
 }
@@ -183,6 +191,7 @@ pub fn act_label_row(class: &str, input: &str, param: &str) -> String {
     a.iter().find(|a| act_rows(a.1)[0].0.eq_ignore_ascii_case(input)).map(|a| a.0.to_string()).unwrap_or_else(|| input.to_string())
 }
 
+#[cfg(test)]
 pub fn act_label(class: &str, input: &str) -> String {
     act_label_row(class, input, "")
 }
@@ -933,6 +942,10 @@ impl Index {
             let row = rows[i].clone();
             let targets = self.reach(&row.target);
             let tclass = targets.first().and_then(|t| self.info.get(t)).map(|i| i.0.clone()).unwrap_or_default();
+            let tacts = match targets.first().and_then(|t| self.heads.get(t)) {
+                Some(th) => acts_of(th),
+                None => acts(&tclass),
+            };
             let shown: Vec<&str> = targets.iter().filter_map(|t| self.info.get(t)).map(|i| i.2.as_str()).collect();
             let target_name = match shown.first() {
                 Some(s) if !s.is_empty() && shown.len() == 1 => s.to_string(),
@@ -941,7 +954,7 @@ impl Index {
                 _ => row.target.clone(),
             };
             // the rows of one action stand together, aimed at the same target with the same delay
-            let whole = acts(&tclass).into_iter().find_map(|a| {
+            let whole = tacts.iter().copied().find_map(|a| {
                 let parts = act_rows(a.1);
                 let fits = parts.len() > 1
                     && i + parts.len() <= rows.len()
@@ -951,7 +964,11 @@ impl Index {
                     });
                 fits.then(|| (a.0.to_string(), parts.len()))
             });
-            let (act, count) = whole.unwrap_or_else(|| (act_label_row(&tclass, &row.input, &row.param), 1));
+            let single = tacts.iter().find(|a| {
+                let r = act_rows(a.1);
+                r.len() == 1 && r[0].0.eq_ignore_ascii_case(&row.input) && r[0].1 == row.param
+            });
+            let (act, count) = whole.unwrap_or_else(|| (single.map_or_else(|| act_label_row(&tclass, &row.input, &row.param), |a| a.0.to_string()), 1));
             out.push(Link { index: i, count, moment: moment_label(h.class(), &row.event), act, targets, target_name, row });
             i += count;
         }
@@ -1074,6 +1091,32 @@ pub enum MechReq {
         #[serde(default)]
         delay: Option<f32>,
     },
+    /// «Сменяемое»: the selected blocks and things (or `ents` / `brushes`) become a new set (`set` none) or
+    /// join one: the set itself (`side` 1) or what is shown instead of it (0). `shown`: seen at the start.
+    SetMake {
+        #[serde(default)]
+        set: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default = "one")]
+        side: u8,
+        #[serde(default)]
+        shown: Option<bool>,
+        #[serde(default)]
+        ents: Option<Vec<u64>>,
+        #[serde(default)]
+        brushes: Option<Vec<u64>>,
+    },
+    /// A set is seen at the start of the game or not.
+    SetStart { set: String, shown: bool },
+    /// The view shows a set seen (`side` 1), hidden (0) or all of it (none); the map does not change.
+    SetView {
+        set: String,
+        #[serde(default)]
+        side: Option<u8>,
+    },
+    /// The sets of the map.
+    Sets,
     /// A lamp, a fire or a sound is off at the start of the game (`off`), or on.
     StartOff {
         #[serde(rename = "ent")]
@@ -1142,6 +1185,10 @@ pub enum MechReq {
         #[serde(default)]
         focus: bool,
     },
+}
+
+fn one() -> u8 {
+    1
 }
 
 /// The brushes of an entity and their box (Source).
@@ -1340,9 +1387,17 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             let (heads, names) = {
                 let ed = world.resource::<Editor>();
                 let fh = ed.doc.head(from).ok_or(format!("нет вещи {from}"))?;
-                if !moments(fh.class()).iter().any(|m| m.1 == event) {
+                if !moments_of(&fh).iter().any(|m| m.1 == event) {
                     return Err(format!("{} так не умеет: «{event}»", kind_of(fh.class()).word()));
                 }
+                // a piece of a set stands for the set: the action goes to its state
+                let sets = crate::mechset::sets_of(&ed.doc);
+                for id in ids.iter_mut() {
+                    if let Some(s) = ed.doc.head(*id).and_then(|h| crate::mechset::set_of(&h)).and_then(|s| sets.get(&s)).and_then(|s| s.state) {
+                        *id = s;
+                    }
+                }
+                ids.dedup();
                 let mut heads: Vec<(u64, Head)> = vec![(from, fh)];
                 for id in &ids {
                     if *id != from {
@@ -1351,7 +1406,7 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
                 }
                 for id in &ids {
                     let h = &heads.iter().find(|x| x.0 == *id).unwrap().1;
-                    if !acts(h.class()).iter().any(|a| a.1 == input) {
+                    if !acts_of(h).iter().any(|a| a.1 == input) {
                         return Err(format!("{} так не умеет: «{input}»", word_of(h)));
                     }
                 }
@@ -1386,6 +1441,10 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             let ix = index(&world.resource::<Editor>().doc, 0);
             Ok(links_json(&ix, from))
         }
+        MechReq::SetMake { set, name, side, shown, ents, brushes } => crate::mechset::make(world, set, name, side.min(1), shown, ents, brushes),
+        MechReq::SetStart { set, shown } => crate::mechset::set_start(world, &set, shown),
+        MechReq::SetView { set, side } => crate::mechset::set_view(world, &set, side),
+        MechReq::Sets => Ok(json!(crate::mechset::sets_of(&world.resource::<Editor>().doc).values().map(crate::mechset::set_json).collect::<Vec<_>>())),
         MechReq::StartOff { id, off } => {
             let mut h = world.resource::<Editor>().doc.head(id).ok_or(format!("нет вещи {id}"))?;
             let f = flags(&h);

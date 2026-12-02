@@ -77,6 +77,7 @@ mod terrain;
 mod things;
 mod outputs;
 mod mech;
+mod mechset;
 mod ladder;
 mod sculpt;
 mod water;

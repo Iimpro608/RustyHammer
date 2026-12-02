@@ -124,10 +124,10 @@ pub fn slab(kind: &str, poly: Vec<V2>, base: f64, top: f64, upper: bool, mat: &s
     let s = if kind == "ceiling" {
         // under the wall tops and under a wall between two rooms, so no corner of the gables or of that wall
         // lands on its edge (see geom::RECESS)
-        Slab { kind: kind.into(), poly, z0: top - CEIL_T - 2.0 * geom::RECESS, z1: top - 2.0 * geom::RECESS, top: mat.into(), bottom: under.into(), rim: edge.into(), holes: vec![] }
+        Slab { kind: kind.into(), poly, z0: top - CEIL_T - 2.0 * geom::RECESS, z1: top - 2.0 * geom::RECESS, top: mat.into(), bottom: under.into(), rim: edge.into(), holes: vec![], ladders: vec![] }
     } else {
         let bottom = if upper { under.to_string() } else { geom::NODRAW.to_string() };
-        Slab { kind: kind.into(), poly, z0: if upper { base } else { base - FLOOR_DOWN }, z1: base + FLOOR_UP, top: mat.into(), bottom, rim: edge.into(), holes: vec![] }
+        Slab { kind: kind.into(), poly, z0: if upper { base } else { base - FLOOR_DOWN }, z1: base + FLOOR_UP, top: mat.into(), bottom, rim: edge.into(), holes: vec![], ladders: vec![] }
     };
     Built { part: Part::Slab(s), group: Some(group.into()) }
 }

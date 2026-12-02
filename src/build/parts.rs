@@ -33,6 +33,18 @@ pub struct Slab {
     pub rim: String,
     /// Convex counter-clockwise holes through it.
     pub holes: Vec<Vec<V2>>,
+    /// Ladders up through holes.
+    pub ladders: Vec<HatchLadder>,
+}
+
+/// A ladder from the floor below up through a hole, standing against one edge of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HatchLadder {
+    pub hole: usize,
+    /// The edge it leans on: from corner `edge` of the hole to the next.
+    pub edge: usize,
+    /// Where its foot stands.
+    pub z0: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +73,13 @@ fn v2(s: &str) -> Option<V2> {
 
 fn nums(s: &str) -> Option<Vec<f64>> {
     s.split(',').map(|x| x.trim().parse::<f64>().ok()).collect()
+}
+
+/// A share of a length: kept to a hundredth of a unit on a room of a thousand.
+fn frac(v: f64) -> String {
+    let s = format!("{v:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.into() }
 }
 
 fn clean(m: &str) -> String {
@@ -107,6 +126,10 @@ pub fn format(b: &Built) -> String {
             if !s.holes.is_empty() {
                 let h: Vec<String> = s.holes.iter().map(|h| h.iter().map(|p| format!("{},{}", fmt(p[0]), fmt(p[1]))).collect::<Vec<_>>().join(";")).collect();
                 t.push_str(&format!(" h={}", h.join("|")));
+            }
+            if !s.ladders.is_empty() {
+                let l: Vec<String> = s.ladders.iter().map(|l| format!("{},{},{}", l.hole, l.edge, fmt(l.z0))).collect();
+                t.push_str(&format!(" l={}", l.join("|")));
             }
             t
         }
@@ -180,6 +203,11 @@ pub fn format(b: &Built) -> String {
                 clean(&r.inn)
             ) + &if r.stop.is_empty() { String::new() } else { format!(" st={}", r.stop.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) }
                 + &if r.attic.is_empty() { String::new() } else { format!(" at={}", clean(&r.attic)) }
+                + &if r.holes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ho={}", r.holes.iter().map(|h| format!("{},{},{},{},{}", clean(&h.kind).replace(',', ""), frac(h.fx), frac(h.fy), fmt(h.w), fmt(h.l))).collect::<Vec<_>>().join("|"))
+                }
         }
     };
     if let Some(g) = &b.group {
@@ -236,7 +264,18 @@ pub fn parse(s: &str) -> Option<Built> {
                 Some(h) => h.split('|').map(|x| x.split(';').map(v2).collect::<Option<Vec<V2>>>()).collect::<Option<Vec<_>>>()?,
                 None => Vec::new(),
             };
-            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes })
+            let ladders = match get("l") {
+                Some(l) => l
+                    .split('|')
+                    .map(|x| {
+                        let f: Vec<&str> = x.split(',').collect();
+                        (f.len() == 3).then_some(())?;
+                        Some(HatchLadder { hole: f[0].parse().ok()?, edge: f[1].parse().ok()?, z0: f[2].parse().ok()? })
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+                None => Vec::new(),
+            };
+            Part::Slab(Slab { kind: get("k")?.into(), poly: poly?, z0: z[0], z1: z[1], top: get("mt")?.into(), bottom: get("mb")?.into(), rim: get("mr")?.into(), holes, ladders })
         }
         "stair1" => {
             let z = nums(get("z")?)?;
@@ -286,6 +325,20 @@ pub fn parse(s: &str) -> Option<Built> {
                 out: get("mo")?.into(),
                 inn: get("mi")?.into(),
                 attic: get("at").unwrap_or("").into(),
+                holes: match get("ho") {
+                    Some(v) => v
+                        .split('|')
+                        .map(|x| {
+                            let f: Vec<&str> = x.split(',').collect();
+                            if f.len() != 5 {
+                                return None;
+                            }
+                            let n = |i: usize| f[i].parse::<f64>().ok();
+                            Some(super::roof::RoofHole { kind: f[0].into(), fx: n(1)?, fy: n(2)?, w: n(3)?, l: n(4)? })
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    None => Vec::new(),
+                },
             })
         }
         _ => return None,
@@ -318,9 +371,9 @@ mod tests {
         let t = format(&b);
         assert!(t.len() < 1000);
         assert_eq!(parse(&t), Some(b));
-        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![] }), group: None };
+        let s = Built { part: Part::Slab(Slab { kind: "floor".into(), poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], z0: -8.0, z1: 0.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![], ladders: vec![] }), group: None };
         assert_eq!(parse(&format(&s)), Some(s));
-        let s = Built { part: Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], z0: 136.0, z1: 144.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![vec![[10.0, 10.0], [40.0, 10.0], [40.0, 30.0], [10.0, 30.0]], vec![[60.0, 60.0], [70.0, 60.0], [65.0, 70.0]]] }), group: Some("r1".into()) };
+        let s = Built { part: Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], z0: 136.0, z1: 144.0, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![vec![[10.0, 10.0], [40.0, 10.0], [40.0, 30.0], [10.0, 30.0]], vec![[60.0, 60.0], [70.0, 60.0], [65.0, 70.0]]], ladders: vec![HatchLadder { hole: 0, edge: 1, z0: 8.5 }] }), group: Some("r1".into()) };
         assert_eq!(parse(&format(&s)), Some(s));
         assert_eq!(parse("wall1 a=0,0"), None);
         let r = Built {
@@ -341,6 +394,7 @@ mod tests {
                 out: "O".into(),
                 inn: "I".into(),
                 attic: "shut".into(),
+                holes: vec![crate::build::roof::RoofHole { kind: "window".into(), fx: 0.25, fy: 0.5, w: 40.0, l: 48.0 }, crate::build::roof::RoofHole { kind: "dormer".into(), fx: 0.75, fy: 0.3125, w: 72.0, l: 56.0 }],
             }),
             group: Some("r2".into()),
         };

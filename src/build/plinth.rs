@@ -109,7 +109,7 @@ pub struct Plinth {
 }
 
 fn block(poly: Vec<V2>, z0: f64, z1: f64, top: &str, side: &str, group: Option<String>) -> Built {
-    Built { part: Part::Slab(Slab { kind: "found".into(), poly, z0, z1, top: top.into(), bottom: geom::NODRAW.into(), rim: side.into(), holes: vec![] }), group }
+    Built { part: Part::Slab(Slab { kind: "found".into(), poly, z0, z1, top: top.into(), bottom: geom::NODRAW.into(), rim: side.into(), holes: vec![], ladders: vec![] }), group }
 }
 
 fn plinths(parts: &[Found]) -> Vec<(u64, Slab, Option<String>)> {

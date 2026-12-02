@@ -67,6 +67,12 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut s = s.clone();
             s.poly = s.poly.iter().rev().map(|v| f(*v)).collect();
             s.holes = s.holes.iter().map(|h| h.iter().rev().map(|v| f(*v)).collect()).collect();
+            // a reversed hole numbers its edges the other way round
+            for l in s.ladders.iter_mut() {
+                let m = s.holes.get(l.hole).map_or(1, |h| h.len().max(1));
+                l.edge = (2 * m - 2 - l.edge % m) % m;
+                l.z0 = z(l.z0);
+            }
             (s.z0, s.z1) = (z(s.z0), z(s.z1));
             Part::Slab(s)
         }
@@ -90,7 +96,11 @@ pub fn mirrored(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             };
             r.stop = r.stop.iter().map(|i| edge(*i)).collect();
             r.stop.sort();
+            let at: Vec<[f64; 2]> = r.holes.iter().map(|h| f(r.hole_at(h))).collect();
             r.rect = rect;
+            for (i, p) in at.into_iter().enumerate() {
+                r.put_hole(i, p);
+            }
             r.zb = z(r.zb);
             Part::Roof(r)
         }
@@ -135,6 +145,9 @@ pub fn moved(p: &Part, f: &dyn Fn([f64; 2]) -> [f64; 2], dz: f64) -> Part {
             let mut s = s.clone();
             s.poly = s.poly.iter().map(|v| f(*v)).collect();
             s.holes = s.holes.iter().map(|h| h.iter().map(|v| f(*v)).collect()).collect();
+            for l in s.ladders.iter_mut() {
+                l.z0 = z(l.z0);
+            }
             (s.z0, s.z1) = (z(s.z0), z(s.z1));
             Part::Slab(s)
         }
@@ -444,7 +457,7 @@ mod tests {
     }
 
     fn roof(shape: &str, rect: Vec<V2>, side: usize, stop: Vec<usize>) -> Part {
-        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new() })
+        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![] })
     }
 
     fn op(kind: &str, at: f64, w: f64, z0: f64, h: f64, leaf: bool) -> Opening {
@@ -460,8 +473,8 @@ mod tests {
             wall([x1, y0], [x1, y1], vec![]),
             wall([x1, y1], [x0, y1], vec![op("arch", 128.0, 64.0, 0.0, 100.0, false)]),
             wall([x0, y1], [x0, y0], vec![]),
-            Part::Slab(Slab { kind: "floor".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: -8.0, z1: 0.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![] }),
-            Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 120.0, z1: 128.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![vec![[150.0, 40.0], [230.0, 40.0], [230.0, 90.0], [150.0, 90.0]]] }),
+            Part::Slab(Slab { kind: "floor".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: -8.0, z1: 0.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![], ladders: vec![] }),
+            Part::Slab(Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 120.0, z1: 128.0, top: "T".into(), bottom: "B".into(), rim: "R".into(), holes: vec![vec![[150.0, 40.0], [230.0, 40.0], [230.0, 90.0], [150.0, 90.0]]], ladders: vec![] }),
         ];
         let rect = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
         let l = vec![[0.0, 0.0], [512.0, 0.0], [512.0, 256.0], [256.0, 256.0], [256.0, 512.0], [0.0, 512.0]];

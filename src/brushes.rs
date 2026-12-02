@@ -24,6 +24,14 @@ use crate::scene::{self, Acc, BrushCtx, BrushSet, ChunkKey, SolidGeo, to_bevy32,
 #[derive(Component)]
 pub struct WorldChunk(pub ChunkKey);
 
+/// Faces of zones: on a map with many of them they are drawn only in «Игровое».
+#[derive(Component)]
+pub struct ZoneFaces;
+
+pub fn zone_faces(material: &str) -> bool {
+    crate::vfs::normalize(material) == crate::mech::TRIGGER_MATERIAL
+}
+
 /// A brush drawn on its own.
 #[derive(Component)]
 pub struct BrushLive;
@@ -146,6 +154,8 @@ pub struct Brushes {
     pub hidden: HashSet<u64>,
     /// Layer switches of the view: «Блоки мира» off, «Вода» off. What is not drawn is not picked.
     off: (bool, bool, bool),
+    /// Zones are left out of the view and of picking: many of them, and not «Игровое».
+    zones_quiet: bool,
     /// Structures moved this session, for the height check.
     moved: Vec<Vec<u64>>,
     pub stale: Vec<Stale>,
@@ -655,6 +665,7 @@ pub fn install(world: &mut World, set: BrushSet) {
         cols: std::sync::OnceLock::new(),
         hidden: HashSet::new(),
         off: (false, false, false),
+        zones_quiet: false,
         moved: Vec::new(),
         stale,
         rev: 1,
@@ -747,12 +758,12 @@ impl Brushes {
     }
 
     fn shown(&self, i: &Info) -> bool {
-        !(if i.geo.trigger || i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
+        !(if i.geo.trigger { self.off.2 || self.zones_quiet } else if i.geo.clip { self.off.2 } else if i.geo.water { self.off.1 } else { self.off.0 })
     }
 
     /// The nearest brush under a click: like [`Self::ray`], without the layers switched off.
     pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
-        let off: HashSet<u64> = if self.off == (false, false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        let off: HashSet<u64> = if self.off == (false, false, false) && !self.zones_quiet { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
         self.ray(o, d, &off, false)
     }
 
@@ -1011,7 +1022,10 @@ fn respawn(world: &mut World, id: u64) {
         let Some(m) = world.resource::<Lib>().mats.get(&mat).cloned() else { continue };
         let (mesh, aabb) = render::make_world_mesh(acc.into_mesh(disp));
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
-        world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root)));
+        let e = world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, WorldPart(layers::of_world(&mat)), ChildOf(root))).id();
+        if zone_faces(&mat) {
+            world.entity_mut(e).insert(ZoneFaces);
+        }
     }
     world.resource_mut::<Brushes>().live.insert(id, root);
 }
@@ -1413,6 +1427,10 @@ fn update(world: &mut World) {
     };
     if world.resource::<Brushes>().off != off {
         world.resource_mut::<Brushes>().off = off;
+    }
+    let quiet = world.resource::<ViewState>().zones_quiet();
+    if world.resource::<Brushes>().zones_quiet != quiet {
+        world.resource_mut::<Brushes>().zones_quiet = quiet;
     }
     if world.get_resource::<crate::work::BrushBoxes>().is_none_or(|b| b.1.is_empty()) && !world.resource::<Brushes>().info.is_empty() {
         refresh_boxes(world);
@@ -3484,6 +3502,12 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_button" => ("кнопка", "игрок нажимает её в игре"),
         "func_movelinear" => ("подвижная часть", "едет по сигналу в игре"),
         "trigger_multiple" | "trigger_once" => ("зона", "невидима в игре, срабатывает, когда в неё входят"),
+        "trigger_hurt" => ("зона: урон", "невидима в игре, отнимает здоровье у того, кто в ней"),
+        "trigger_push" => ("зона: выталкивает", "невидима в игре, толкает вошедшего"),
+        "trigger_teleport" => ("зона: переносит", "невидима в игре, переносит вошедшего к точке прибытия"),
+        "func_rot_button" => ("рычаг", "игрок поворачивает его в игре"),
+        "func_wall_toggle" => ("отдельный кусок", "можно включать и выключать в игре"),
+        "func_rotating" => ("крутится", "вращается в игре"),
         _ => (class, ""),
     }
 }

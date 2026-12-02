@@ -588,6 +588,8 @@ pub fn scan(world: &mut World) -> ActionResult {
     });
     let mut items = Vec::new();
     let mut spawns: Vec<(u64, [f32; 3])> = Vec::new();
+    // where a carrying zone puts the player: checked like a spawn
+    let mut arrivals: Vec<(u64, [f32; 3])> = Vec::new();
     {
         let ed = world.resource::<Editor>();
         let ents = world.resource::<Ents>();
@@ -599,6 +601,9 @@ pub fn scan(world: &mut World) -> ActionResult {
         for (id, e) in ed.doc.points() {
             if crate::things::is_spawn(e.class()) {
                 spawns.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
+            }
+            if e.class().eq_ignore_ascii_case("info_teleport_destination") {
+                arrivals.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
             }
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
             let b = scene::to_bevy32(o);
@@ -696,6 +701,11 @@ pub fn scan(world: &mut World) -> ActionResult {
     for (id, o) in spawns {
         if let Some(t) = crate::things::spawn_trouble(world, o) {
             items.push(Problem { id, kind: Trouble::SpawnStuck, detail: t.text().into(), lift: None });
+        }
+    }
+    for (id, o) in arrivals {
+        if let Some(t) = crate::things::spawn_trouble(world, o) {
+            items.push(Problem { id, kind: Trouble::SpawnStuck, detail: format!("точка прибытия зоны: {}", t.text()), lift: None });
         }
     }
     {

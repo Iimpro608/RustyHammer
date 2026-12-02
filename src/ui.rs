@@ -3299,6 +3299,7 @@ fn ui_system(
             actions.push(select_one(Some(id), false));
         }
         extra::beacons(&ctx, u, &finder, &ents, cam, gt, view_rect);
+        mech::zone_marks(&ctx, u, cam, gt, view_rect, view.zones_quiet());
         if settings.problem_marks {
             extra::problem_marks(&ctx, u, &problems, &ents, cam, gt, view_rect, settings.marker_range.max(3000.0), simple);
         }

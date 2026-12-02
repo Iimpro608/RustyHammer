@@ -821,7 +821,11 @@ fn poll_loader(world: &mut World) {
             let (mesh, aabb) = render::make_world_mesh(m);
             let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let layer = layers::of_world(&key.0);
-            world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
+            let zone = brushes::zone_faces(&key.0);
+            let e = world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key))).id();
+            if zone {
+                world.entity_mut(e).insert(brushes::ZoneFaces);
+            }
         }
     });
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
@@ -1191,7 +1195,7 @@ fn apply_visibility(
     ents: Res<Ents>,
     cam: Query<&Transform, (With<MainCam>, Without<EntRoot>)>,
     mut q: Query<(&EntRoot, &Transform, &mut Visibility), Without<WorldPart>>,
-    mut wq: Query<(&WorldPart, &mut Visibility), Without<EntRoot>>,
+    mut wq: Query<(&WorldPart, &mut Visibility, Option<&brushes::ZoneFaces>), Without<EntRoot>>,
 ) {
     *tick += 1;
     let fading = view.foliage_distance > 0.0;
@@ -1218,8 +1222,9 @@ fn apply_visibility(
             *vis = want;
         }
     }
-    for (wp, mut vis) in &mut wq {
-        let want = if view.layers_off.contains(&wp.0) { Visibility::Hidden } else { Visibility::Inherited };
+    let quiet = view.zones_quiet();
+    for (wp, mut vis, zone) in &mut wq {
+        let want = if view.layers_off.contains(&wp.0) || (quiet && zone.is_some()) { Visibility::Hidden } else { Visibility::Inherited };
         if *vis != want {
             *vis = want;
         }

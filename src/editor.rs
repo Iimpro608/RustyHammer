@@ -185,11 +185,20 @@ pub struct ViewState {
     pub angle_snap: f32,
     /// The work mode: what the strip offers and what a click picks; kept per map.
     pub mode: crate::modes::Mode,
+    /// The map has more zones than a view can show without clutter.
+    pub many_zones: bool,
+}
+
+impl ViewState {
+    /// Zones are left out of the view: many of them and not «Игровое», where the mechanisms are.
+    pub fn zones_quiet(&self) -> bool {
+        self.many_zones && self.mode != crate::modes::Mode::Game
+    }
 }
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default() }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default(), many_zones: false }
     }
 }
 

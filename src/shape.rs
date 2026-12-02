@@ -51,6 +51,7 @@ pub enum What {
     #[default]
     Water,
     Flat,
+    Fence,
 }
 
 impl What {
@@ -58,6 +59,7 @@ impl What {
         match self {
             What::Water => "water",
             What::Flat => "flat",
+            What::Fence => "fence",
         }
     }
 
@@ -66,6 +68,7 @@ impl What {
             (What::Water, false) => "Река",
             (What::Water, true) => "Озеро",
             (What::Flat, _) => "Ровная площадка",
+            (What::Fence, _) => "Ограда",
         }
     }
 }
@@ -101,8 +104,9 @@ pub struct ShapeDraw {
     pub edit: Points,
     sel_key: Option<(u64, u64)>,
     /// Ground under the shape before the thing was first made, per record: a rebuild puts it back first.
-    /// Kept for the session only; after reopening, a rebuild fills the old bed up to the old bank instead.
-    originals: HashMap<u64, HashMap<(u64, usize, usize), f64>>,
+    /// Kept for the session only; after reopening, a rebuild fills the old bed back up to the height the old level was
+    /// taken from.
+    originals: HashMap<u64, HashMap<(u64, usize, u32, usize), f64>>,
     pub warn: Vec<String>,
     pub last: Option<String>,
     pub report: serde_json::Value,
@@ -110,6 +114,7 @@ pub struct ShapeDraw {
     pub labels: Vec<([f32; 2], String)>,
     /// What the shape will make, for the preview: lines in Source units.
     ghost: Vec<Vec<V3>>,
+    drape: Vec<Vec<V3>>,
     ghost_key: Option<(Points, u64)>,
     clock: Option<std::time::Instant>,
 }
@@ -134,6 +139,7 @@ impl Default for ShapeDraw {
             report: serde_json::Value::Null,
             labels: Vec::new(),
             ghost: Vec::new(),
+            drape: Vec::new(),
             ghost_key: None,
             clock: None,
         }
@@ -509,6 +515,38 @@ pub fn parse(e: &Ent) -> Option<(Spec, Vec<u64>, f64, f64)> {
     Some((spec, ids, level, kv.get("margin").copied().unwrap_or(64.0)))
 }
 
+/// The map text for the compilers: the records are the editor's own and stay out of the game.
+pub fn strip_records(text: &str) -> String {
+    if !text.contains(KEY) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut block = String::new();
+    let mut inside = false;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if !inside && bare == "entity" {
+            inside = true;
+            block.clear();
+        }
+        if inside {
+            block.push_str(line);
+            if bare == "}" {
+                inside = false;
+                if !block.contains(&format!("\"{KEY}\"")) {
+                    out.push_str(&block);
+                }
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if inside {
+        out.push_str(&block);
+    }
+    out
+}
+
 /// The record whose thing includes brush `id` or which is `id` itself.
 pub fn record_of(ed: &Editor, id: u64) -> Option<(u64, Spec, Vec<u64>)> {
     if let Some(e) = ed.doc.get(id).filter(|e| e.get(KEY).is_some()) {
@@ -649,17 +687,18 @@ struct Ground {
     moved: usize,
     painted: usize,
     bottom: Option<f64>,
+    level: f64,
     margin: f64,
     note: Option<String>,
     /// Heights the ground had before this build moved it, by (brush, side, vertex): the record keeps the
     /// earliest of them, so a rebuild can put the ground back.
-    origin_z: HashMap<(u64, usize, usize), f64>,
+    origin_z: HashMap<(u64, usize, u32, usize), f64>,
 }
 
 /// Shapes (and for water paints) the ground for `spec` at `level`, first putting back what the record's last
 /// build changed (`restore`, or for a reopened map the old bed filled to the old bank), as part of undo step `id`.
 #[allow(clippy::too_many_arguments)]
-fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64, label: &str, restore: Option<(u64, Option<(Outline, f64, f64)>)>) -> Ground {
+fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>, near: f64, id: u64, label: &str, restore: Option<(u64, Option<(Outline, f64, f64)>)>) -> Ground {
     let water = spec.what == What::Water;
     crate::paint::build(world);
     let pairs = world.resource::<Palette>().pairs.clone();
@@ -668,11 +707,12 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
     let b = o.bbox();
     let known = restore.as_ref().and_then(|(rid, _)| world.resource::<ShapeDraw>().originals.get(rid).cloned());
     let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
-    let mut origin_z: HashMap<(u64, usize, usize), f64> = HashMap::new();
+    let mut origin_z: HashMap<(u64, usize, u32, usize), f64> = HashMap::new();
     let (mut moved, mut painted) = (0usize, 0usize);
     let mut note = None;
     let mut bottom: Option<f64> = None;
     let mut margin = 32.0;
+    let mut found_level = 0.0;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         // the ground the last build changed goes back first
@@ -681,7 +721,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
                 Some(map) => {
                     for (pi, p) in t.patches.iter_mut().enumerate() {
                         for k in 0..p.pos.len() {
-                            if let Some(z) = map.get(&(p.solid, p.side, k)) {
+                            if let Some(z) = map.get(&(p.solid, p.side, p.power, k)) {
                                 if (p.pos[k][2] - z).abs() > 1e-6 {
                                     before.entry(pi).or_insert_with(|| p.pos.clone());
                                     p.set_z(k, *z);
@@ -700,9 +740,9 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
                             }
                             for k in 0..p.pos.len() {
                                 let v = p.pos[k];
-                                if (v[2] - ol).abs() < BAND && v[2] < ol + LIFT && oo.signed(v[0], v[1]) > -om {
+                                if (v[2] - ol).abs() < BAND && v[2] < ol + SINK && oo.signed(v[0], v[1]) > -om {
                                     before.entry(pi).or_insert_with(|| p.pos.clone());
-                                    p.set_z(k, ol + LIFT);
+                                    p.set_z(k, ol + SINK);
                                     shaped.insert(pi);
                                 }
                             }
@@ -711,6 +751,14 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
                 }
             }
         }
+        let level = level.or_else(|| match spec.what {
+            What::Water => ground_level(&t, o, near),
+            What::Flat => mean_level(&t, o, near),
+            What::Fence => None,
+        })
+        .or(restore.as_ref().and_then(|r| r.1.as_ref().map(|x| x.1)))
+        .unwrap_or(near.round());
+        found_level = level;
         let sp = t.patches.iter().filter(|p| p.normal[2] >= 0.5 && p.hi[0] > b[0] && p.lo[0] < b[2] && p.hi[1] > b[1] && p.lo[1] < b[3]).map(spacing).fold(0.0, f64::max);
         margin = (2.0 * sp).clamp(32.0, 256.0);
         let levee = margin.max(64.0);
@@ -733,10 +781,11 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
                 }
                 let z = v[2];
                 let nz = if water {
+                    // the shore is the outline: the ground crosses the level at s = 0
                     if s >= 0.0 {
-                        z.min(level - 2.0 - (spec.depth - 2.0) * smooth(0.0, run.max(1.0), s))
+                        z.min(level - 1.0 - (spec.depth - 1.0) * smooth(0.0, run.max(1.0), s))
                     } else if s >= -margin {
-                        level - 2.0 + (LIFT + 2.0) * (-s / margin)
+                        level + LIFT * (-s / margin)
                     } else {
                         z + (level + LIFT - z).max(0.0) * smooth(-margin - levee, -margin, s)
                     }
@@ -792,7 +841,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
         for (pi, old) in &before {
             let p = &t.patches[*pi];
             for (k, v) in old.iter().enumerate() {
-                origin_z.insert((p.solid, p.side, k), v[2]);
+                origin_z.insert((p.solid, p.side, p.power, k), v[2]);
             }
         }
         let mut all = if shaped.is_empty() { BTreeSet::new() } else { t.close_seams(&shaped) };
@@ -809,7 +858,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: f64, id: u64
             crate::sculpt::follow_ground(world, &before, Some(id), label);
         }
     }
-    Ground { moved, painted, bottom, margin, note, origin_z }
+    Ground { moved, painted, bottom, margin, note, origin_z, level: found_level }
 }
 
 /// Makes `spec` as one undo step, or rebuilds the thing of record `rec` with it. Returns the record's id.
@@ -820,17 +869,33 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     if spec.pts.len() > MAX_POINTS {
         return Err(format!("не больше {MAX_POINTS} точек"));
     }
+    if spec.what == What::Fence {
+        let mut line: Vec<[f64; 2]> = spec.pts.iter().map(|p| [p[0], p[1]]).collect();
+        if spec.closed {
+            line.push(line[0]);
+        }
+        let ents = crate::build::fence_line(world, &line)?;
+        let mut d = world.resource_mut::<ShapeDraw>();
+        d.warn.clear();
+        d.report = json!({"what": "fence", "parts": ents, "made": ents.len()});
+        return ents.first().copied().ok_or_else(|| "ограда не построилась".to_string());
+    }
     let o = Outline::of(&spec).ok_or("мало точек: для линии нужно две, для контура — три")?;
     let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len() as f64;
-    let level = match spec.level {
-        Some(l) => l,
-        None => {
+    // a rebuild measures the ground once the old bed is back, inside shape_ground
+    let level = match (spec.level, rec) {
+        (Some(l), _) => Some(l),
+        (None, Some(_)) => None,
+        (None, None) => {
             let t = world.resource::<Terrain>();
-            match spec.what {
-                What::Water => ground_level(t, &o, near),
-                What::Flat => mean_level(t, &o, near),
-            }
-            .ok_or("под точками не нашлось земли")?
+            Some(
+                match spec.what {
+                    What::Water => ground_level(t, &o, near),
+                    What::Flat => mean_level(t, &o, near),
+                    What::Fence => None,
+                }
+                .ok_or("под точками не нашлось земли")?,
+            )
         }
     };
     let label = spec.what.label(spec.closed);
@@ -838,8 +903,12 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
     let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
     let id = crate::tools::seed_now();
-    let things = crossing(world, &o, if spec.what == What::Water { 64.0 } else { 0.0 }, level - spec.depth, level);
-    let g = shape_ground(world, &spec, &o, level, id, label, restore);
+    let g = shape_ground(world, &spec, &o, level, near, id, label, restore);
+    let level = g.level;
+    if spec.what == What::Flat && g.moved == 0 && rec.is_none() {
+        return Err("земля здесь уже ровная на этой высоте — менять нечего".into());
+    }
+    let things = crossing(world, &o, if spec.what == What::Water { g.margin } else { 0.0 }, level - spec.depth, level);
     let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
     if let Some(n) = g.note.clone() {
         warn.push(n);
@@ -1206,6 +1275,7 @@ fn ghost_plan(mut d: ResMut<ShapeDraw>, t: Option<Res<Terrain>>) {
     let Some(t) = t else { return };
     let src = if d.armed { d.pts.clone() } else if d.sel.is_some() { d.edit.clone() } else {
         d.ghost.clear();
+        d.drape.clear();
         d.ghost_key = None;
         return;
     };
@@ -1214,7 +1284,27 @@ fn ghost_plan(mut d: ResMut<ShapeDraw>, t: Option<Res<Terrain>>) {
         return;
     }
     d.ghost_key = Some(key);
+    // the clicked line laid on the ground, worked out here once: a height lookup walks every patch
+    let n = src.pts.len();
+    let segs = if src.closed && src.finished { n } else { n.saturating_sub(1) };
+    d.drape = (0..segs)
+        .map(|i| {
+            let (a, b) = (src.pts[i], src.pts[(i + 1) % n]);
+            let k = ((((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / 32.0).ceil() as usize).clamp(1, 256);
+            (0..=k)
+                .map(|j| {
+                    let f = j as f64 / k as f64;
+                    let (x, y, z) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f);
+                    [x, y, t.height_at(x, y, z).unwrap_or(z)]
+                })
+                .collect()
+        })
+        .collect();
     let mut spec = if d.armed { d.spec() } else { d.sel.as_ref().unwrap().1.clone() };
+    if spec.what == What::Fence {
+        d.ghost.clear();
+        return;
+    }
     spec.pts = src.pts.clone();
     spec.widths = src.widths.clone();
     // while drawing, the line shows as a band; an outline as one once it closes
@@ -1225,6 +1315,7 @@ fn ghost_plan(mut d: ResMut<ShapeDraw>, t: Option<Res<Terrain>>) {
         let level = spec.level.or_else(|| match spec.what {
             What::Water => ground_level(&t, &o, near),
             What::Flat => mean_level(&t, &o, near),
+            What::Fence => None,
         });
         if let Some(z) = level {
             for ring in o.edges(0.0) {
@@ -1251,25 +1342,15 @@ fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Q
         .collect();
 }
 
-fn draw(d: Res<ShapeDraw>, t: Option<Res<Terrain>>, mut g: Gizmos<ShapeLines>) {
+fn draw(d: Res<ShapeDraw>, mut g: Gizmos<ShapeLines>) {
     let pts = if d.armed { &d.pts } else if d.sel.is_some() { &d.edit } else { return };
-    let ground = |x: f64, y: f64, z: f64| t.as_ref().and_then(|t| t.height_at(x, y, z)).unwrap_or(z);
     let v = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy32([x as f32, y as f32, z as f32]));
     let col = if d.what == What::Water || d.sel.as_ref().is_some_and(|s| s.1.what == What::Water) { Color::srgb(0.45, 0.72, 0.95) } else { Color::srgb(1.0, 0.82, 0.35) };
     for line in &d.ghost {
         g.linestrip(line.iter().map(|p| v(p[0], p[1], p[2] + 2.0)), col);
     }
-    // the clicked line, laid on the ground
-    let n = pts.pts.len();
-    let segs = if pts.closed && pts.finished { n } else { n.saturating_sub(1) };
-    for i in 0..segs {
-        let (a, b) = (pts.pts[i], pts.pts[(i + 1) % n]);
-        let k = ((((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / 32.0).ceil() as usize).max(1);
-        g.linestrip((0..=k).map(|j| {
-            let f = j as f64 / k as f64;
-            let (x, y) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f);
-            v(x, y, ground(x, y, a[2] + (b[2] - a[2]) * f) + 4.0)
-        }), Color::WHITE.with_alpha(0.8));
+    for seg in &d.drape {
+        g.linestrip(seg.iter().map(|p| v(p[0], p[1], p[2] + 4.0)), Color::WHITE.with_alpha(0.8));
     }
     // to the cursor while drawing
     if let (true, false, Some(c), Some(l)) = (d.armed, pts.finished, d.cur, pts.pts.last()) {
@@ -1311,11 +1392,16 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(460.0);
             let water = d.what == What::Water;
-            ui.label(egui::RichText::new(if water { "Вода по точкам" } else { "Ровная площадка по точкам" }).strong());
-            ui.label(theme::dim(if water {
-                "Щёлкайте по земле вдоль будущей реки. Enter или двойной щелчок — река; щелчок по первой точке — замкнуть и сделать озеро. Русло выкопается само."
-            } else {
-                "Щёлкайте по земле углы площадки. Щелчок по первой точке или Enter — земля внутри станет ровной."
+            let fence = d.what == What::Fence;
+            ui.label(egui::RichText::new(match d.what {
+                What::Water => "Вода по точкам",
+                What::Flat => "Ровная площадка по точкам",
+                What::Fence => "Ограда по точкам",
+            }).strong());
+            ui.label(theme::dim(match d.what {
+                What::Water => "Щёлкайте по земле вдоль будущей реки. Enter или двойной щелчок — река; щелчок по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
+                What::Flat => "Щёлкайте по земле углы площадки. Щелчок по первой точке или Enter — земля внутри станет ровной.",
+                What::Fence => "Щёлкайте по земле, где пойдёт ограда; углы сойдутся сами. Enter или двойной щелчок — построить, щелчок по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
             }));
             ui.label(theme::faint("Точку можно тащить · щелчок по линии — новая точка · Backspace — убрать последнюю · Esc — отмена"));
             if water {
@@ -1349,7 +1435,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                     }
                 });
             }
-            ui.horizontal(|ui| {
+            if !fence { ui.horizontal(|ui| {
                 ui.label("Уровень");
                 let mut auto = d.level.is_none();
                 let c = ui.checkbox(&mut auto, if water { "по самой низкой точке" } else { "средний по земле" });
@@ -1360,13 +1446,13 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                 if let Some(l) = d.level.as_mut() {
                     ui.add(egui::DragValue::new(l).speed(2.0).suffix(" ед."));
                 }
-            });
+            }); }
             if let Some(e) = &d.last {
                 ui.label(egui::RichText::new(e).color(theme::WARN));
             }
             ui.horizontal(|ui| {
                 let n = d.pts.pts.len();
-                let ok = ui.add_enabled(n >= if water { 2 } else { 3 }, egui::Button::new("Готово (Enter)"));
+                let ok = ui.add_enabled(n >= if d.what == What::Flat { 3 } else { 2 }, egui::Button::new("Готово (Enter)"));
                 theme::mark(ui.ctx(), "shape:done", ok.rect);
                 if ok.clicked() {
                     actions.push(Action::Shape(ShapeReq { op: "enter".into(), ..Default::default() }));
@@ -1488,6 +1574,14 @@ mod tests {
             }
         }
         assert_eq!(t.matches("TOOLS/TOOLSNODRAW").count(), 5);
+    }
+
+    #[test]
+    fn records_stay_out_of_the_build() {
+        let t = "world\r\n{\r\n}\r\nentity\r\n{\r\n\t\"id\" \"5\"\r\n\t\"classname\" \"info_null\"\r\n\t\"rh_shape\" \"water\"\r\n}\r\nentity\r\n{\r\n\t\"classname\" \"light\"\r\n}\r\n";
+        let s = strip_records(t);
+        assert!(!s.contains("rh_shape") && s.contains("light") && s.starts_with("world\r\n{\r\n}\r\nentity"), "{s}");
+        assert_eq!(strip_records("world\n{\n}\n"), "world\n{\n}\n");
     }
 
     #[test]

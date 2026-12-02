@@ -1,7 +1,9 @@
 """Build areas on the hard cases: real draft builds, each without a leak, the BSP checked for what is in it.
 
 One area, and across its edge:
-- a long rotating gate whose hinge stands past the reach (the room takes the hinge in, the gate is built);
+- a long rotating gate whose hinge stands out within the reach (the room takes the hinge in, the gate is built)
+  and one whose hinge is far past it (not built, the window names it);
+- a window: its areaportal is off, the glass it names stays;
 - a trigger with one brush inside and one far out, its origin between them (set on the brush that stays);
 - a slanted wall far off whose box covers the area (not built) and one slanted right through it (built);
 - a nodraw func_brush on the edge (kept);
@@ -149,7 +151,10 @@ for lo, hi in (([H0, Y0, g], [500, Y0 + 16, g + TOP]), ([600, Y0, g], [H1, Y0 + 
     wbox(lo, hi)
 add = ''
 add += thing({'classname': 'func_areaportal', 'target': 'housedoor', 'StartOpen': '1', 'PortalVersion': '1'}, [box([500, Y0, g], [600, Y0 + 16, g + 128], 'TOOLS/TOOLSAREAPORTAL')])
-add += thing({'classname': 'func_door_rotating', 'targetname': 'gate', 'origin': '1890 -396 64', 'distance': '90', 'speed': '100', 'spawnflags': '0'}, [box([600, -404, g], [1900, -388, g + 128], 'DEV/DEV_MEASUREWALL01A')])
+add += thing({'classname': 'func_door_rotating', 'targetname': 'gate', 'origin': '1690 -396 64', 'distance': '90', 'speed': '100', 'spawnflags': '0'}, [box([600, -404, g], [1900, -388, g + 128], 'DEV/DEV_MEASUREWALL01A')])
+add += thing({'classname': 'func_door_rotating', 'targetname': 'fargate', 'origin': '4000 -300 64', 'distance': '90', 'speed': '100', 'spawnflags': '0'}, [box([100, -308, g], [300, -292, g + 128], 'DEV/DEV_MEASURECRATE01')])
+add += thing({'classname': 'func_brush', 'targetname': 'glass', 'Solidity': '0'}, [box([-100, -604, g], [0, -600, g + 128], 'DEV/DEV_MEASURECRATE02')])
+add += thing({'classname': 'func_areaportalwindow', 'target': 'glass', 'FadeStartDist': '128', 'FadeDist': '512', 'TranslucencyLimit': '0', 'PortalVersion': '1'}, [box([-100, -604, g], [0, -600, g + 128], 'TOOLS/TOOLSAREAPORTAL')])
 add += thing({'classname': 'trigger_multiple', 'targetname': 'trig', 'origin': '1532 -468 32', 'spawnflags': '1', 'wait': '1'}, [box([0, -500, g], [64, -436, g + 64], 'TOOLS/TOOLSTRIGGER'), box([3000, -500, g], [3064, -436, g + 64], 'TOOLS/TOOLSTRIGGER')])
 add += thing({'classname': 'func_brush', 'targetname': 'nb', 'Solidity': '2'}, [box([650, 500, g], [750, 520, g + 128], 'TOOLS/TOOLSNODRAW')])
 add += thing({'classname': 'func_detail'}, [slant(3300, 3332, -600, 3900, g, g + 128, 'DEV/DEV_MEASUREWALL01C')])
@@ -163,13 +168,16 @@ r = build('edge')
 if r:
     ents, names, verts, words, lump = r
     by = {x.get('classname'): x for x in ents}
-    e.check('func_areaportal' not in by, 'BSP: the portal of the cut house is off')
+    e.check('func_areaportal' not in by and 'func_areaportalwindow' not in by, 'BSP: the portals of the cut house and of the window are off')
+    e.check(any(x.get('targetname') == 'glass' and x.get('model', '').startswith('*') for x in ents) and 'DEV/DEV_MEASURECRATE02' in names, 'BSP: the glass the window names is built')
+    e.check(not any(x.get('targetname') == 'fargate' for x in ents) and 'DEV/DEV_MEASURECRATE01' not in names, 'BSP: the gate with its hinge far past the reach is not built')
+    e.check('fargate' in words and 'слишком далеко' in words, f'the build window names it ({words})')
     e.check('Разделение видимости' in words, f'the build window says so ({words})')
     gate = by.get('func_door_rotating') or {}
-    e.check(gate.get('origin', '').split()[:1] == ['1890'], f'BSP: the gate is built, its hinge where it was ({gate.get("origin")})')
+    e.check(gate.get('origin', '').split()[:1] == ['1690'], f'BSP: the gate is built, its hinge where it was ({gate.get("origin")})')
     mins = struct.unpack_from('<3f', lump(14), 0)
     maxs = struct.unpack_from('<3f', lump(14), 12)
-    e.check(maxs[0] >= 1890 + 16 - 0.5, f'BSP: the room takes the hinge in ({mins} .. {maxs})')
+    e.check(maxs[0] >= 1690 + 16 - 0.5, f'BSP: the room takes the hinge in ({mins} .. {maxs})')
     trig = by.get('trigger_multiple') or {}
     o = [float(v) for v in trig.get('origin', '1e9 0 0').split()]
     e.check(all(mins[k] < o[k] < maxs[k] for k in range(3)), f'BSP: the trigger stands inside the sky ({o})')
@@ -197,5 +205,30 @@ if r:
     crook = [v for v in verts if v[0] < -1700 and v[1] < -1700 and FZ - 40 < v[2] < FZ + 60]
     e.check(not crook, f'BSP: the crook of the L stays empty ({crook[:4]})')
     e.check('DEV/DEV_MEASUREGENERIC01B' in names, 'BSP: the floors are built where the areas are')
+
+# ---------------------------------------------------------------- two areas that overlap, over a wall and a func_brush
+path3 = fresh('cordedge3')
+wbox([-600, -600, 0], [600, 600, 16])
+wbox([-400, 100, 16], [400, 116, 200], 'DEV/DEV_MEASUREWALL01D')
+add = thing({'classname': 'func_brush', 'targetname': 'overbrush', 'Solidity': '2'}, [box([-50, -300, 16], [50, -200, 144], 'DEV/DEV_MEASURECRATE02')])
+reopen(path3, add)
+# the second area covers the right half of the first and goes on past it; the wall and the func_brush lie in both
+e.call(cmd='cordon', op='add', lo=[-500, -500, -64], hi=[200, 500, 512])
+e.call(cmd='cordon', op='add', lo=[-100, -400, -64], hi=[600, 400, 512])
+e.check(len((e.ui().get('cordon') or {}).get('list') or []) == 2, 'two areas')
+e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=8)
+until(lambda: not e.call(cmd='status').get('unsaved'), 30)
+r = build('overlap')
+if r:
+    ents, names, verts, words, lump = r
+    e.check('DEV/DEV_MEASUREWALL01D' in names, 'BSP: the wall across both areas is built')
+    fb = [x for x in ents if x.get('targetname') == 'overbrush']
+    e.check(len(fb) == 1 and fb[0].get('model', '').startswith('*'), f'BSP: the func_brush in both areas is built once ({len(fb)})')
+    wall = [v for v in verts if 99 <= v[1] <= 117 and 15 <= v[2] <= 201]
+    xs = sorted({round(v[0]) for v in wall})
+    e.check(bool(xs) and xs[0] <= -400 and xs[-1] >= 400, f'BSP: the wall is whole from one end to the other ({xs[:3]} .. {xs[-3:]})')
+    mins = struct.unpack_from('<3f', lump(14), 0)
+    maxs = struct.unpack_from('<3f', lump(14), 12)
+    e.check(mins[0] <= -500 and maxs[0] >= 600, f'BSP: the sky goes round both areas ({mins} .. {maxs})')
 
 sys.exit(1 if e.done() else 0)

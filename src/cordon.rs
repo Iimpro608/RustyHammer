@@ -159,10 +159,11 @@ fn parse_nodes(t: &str) -> Vec<Node> {
                 tk.push(Tk::Close(i));
                 i += 1;
             }
+            0xEF if b[i..].starts_with(&[0xEF, 0xBB, 0xBF]) => i += 3,
             c if c.is_ascii_whitespace() || c == 0 => i += 1,
             _ => {
                 let s = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], 0 | b'{' | b'}' | b'"') && !(b[i] == b'/' && b.get(i + 1) == Some(&b'/')) {
+                while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], 0 | b'{' | b'}' | b'"') && !(b[i] == b'/' && b.get(i + 1) == Some(&b'/')) && !b[i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
                     i += 1;
                 }
                 tk.push(Tk::Word(s..i));
@@ -1671,5 +1672,17 @@ mod tests {
     #[test]
     fn names_the_file_can_hold() {
         assert_eq!(clean_name("  двор \"у\" мельницы\n"), "двор у мельницы");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_a_name() {
+        let t = format!("\u{feff}{}", "cordons\n{\n\t\"active\" \"1\"\n\tcordon\n\t{\n\t\t\"name\" \"a\"\n\t\t\"active\" \"1\"\n\t\tbox\n\t\t{\n\t\t\t\"mins\" \"(0 0 0)\"\n\t\t\t\"maxs\" \"(64 64 64)\"\n\t\t}\n\t}\n}\n");
+        let c = parse(&t);
+        assert!(c.active && c.list.len() == 1, "{c:?}");
+        let mut n = c.clone();
+        n.list[0].name = "b".into();
+        let out = write(&t, &c, &n, "\n");
+        assert_eq!(out.matches("cordons").count(), 1, "{out}");
+        assert!(same(&parse(&out), &n));
     }
 }

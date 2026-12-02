@@ -433,9 +433,10 @@ fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
     let mut out = Vec::new();
     let mut i = 0;
     let line_of = |pos: usize| text[..pos].bytes().filter(|&c| c == b'\n').count() + 1;
+    const BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
     while i < b.len() {
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i..].starts_with(BOM)) {
+            i += if b[i..].starts_with(BOM) { 3 } else { 1 };
         }
         if i >= b.len() {
             break;
@@ -448,12 +449,21 @@ fn top_blocks(text: &str) -> Result<Vec<(String, Range<usize>)>, String> {
             continue;
         }
         let start = i;
-        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'{' {
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'{' && !b[i..].starts_with(b"//") {
             i += 1;
         }
         let name = text[start..i].to_string();
-        while i < b.len() && b[i].is_ascii_whitespace() {
-            i += 1;
+        // between the name and its brace: spaces, line ends and `//` comments
+        loop {
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !b[i..].starts_with(b"//") {
+                break;
+            }
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
         }
         if i >= b.len() || b[i] != b'{' {
             return Err(format!("line {}: '{{' expected after {name}", line_of(i.min(b.len()))));
@@ -2197,6 +2207,18 @@ mod tests {
         d.put(5, None).unwrap();
         assert!(!d.render().contains("\"id\" \"5\""));
         assert!(d.put(9, None).is_err());
+    }
+
+    #[test]
+    fn cordons_after_a_byte_order_mark_or_with_a_comment_are_found() {
+        let block = "cordons// areas\n{\n\t\"active\" \"1\"\n\tcordon\n\t{\n\t\t\"name\" \"a\"\n\t\t\"active\" \"1\"\n\t\tbox\n\t\t{\n\t\t\t\"mins\" \"(0 0 0)\"\n\t\t\t\"maxs\" \"(64 64 64)\"\n\t\t}\n\t}\n}\n";
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+        for text in [format!("\u{feff}{block}{world}"), format!("{world}{block}")] {
+            let d = Doc::from_text(PathBuf::from("m.vmf"), text.clone()).unwrap();
+            assert!(d.has_cordons_block(), "{text}");
+            assert_eq!(crate::cordon::parse(&d.cordons_text().unwrap()).list.len(), 1);
+            assert_eq!(d.render(), text, "written back as it was");
+        }
     }
 }
 

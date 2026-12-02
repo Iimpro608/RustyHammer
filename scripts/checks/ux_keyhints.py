@@ -473,6 +473,9 @@ e.check(bool(caps()), 'out of the field, the caps are back')
 
 # a block selected: [ and ] grow the building there, so the step strip shows no key but keeps its width
 selected()
+# under a step of 8 blocks keep a coarser one and the strip rightly names it, so both are judged at 16
+e.call(cmd='view', grid=16)
+e.settle(3)
 st0 = sizes('step:')
 e.call(cmd='select', ids=[], clear=True)
 e.call(cmd='brush', op='select', brush=7387)

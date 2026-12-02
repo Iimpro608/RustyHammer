@@ -1,5 +1,58 @@
 # Строить (branch `house`): status
 
+## HANDOVER 2026-12-03, round 6 — re-check findings on b681c37..589369c, two icons
+
+Each finding checked against the code; what was real is fixed, with a unit test and a check by input.
+1. Part identity (3098022). The real loss was in `follow.rs`: moving, mirroring or turning a house in
+   «Выбор» hands each part's brushes to a new entity, which got only the recipe, so names, outputs and the
+   user's keys were dropped on a plain move. Shown on the batch exe: after a 50 m move both walls lost their
+   names and lamps. Fixed: the new entity takes everything the old one had, with the recipe written anew
+   (`carried_kv`). Identity there comes from the part itself (one for one), so in a mirror, where the east
+   and west walls swap places, each keeps its own. In build-tool steps `Plan::from` carries the known
+   identity: neighbours redrawn for joints, and the plinth and shared wall a removal keeps. Pairing by place
+   is only the fallback. A tie (two new parts standing equally on a removed one) hands its name and outputs
+   to neither and says so in a note. part_identity section 5 (45/0): two named, wired, windowed walls; moved
+   2624 units by the arrow, mirrored from «Расставить», turned 90° from the card. Each wall keeps its name,
+   window and lamp every time, after save + Ctrl+Z too, in the file, and reopened.
+2. Undo checks the brush's owner (b5e388b). A step now records the owner a brush really has. Undo or redo
+   of a brush now under another entity fails as a whole («карта с тех пор изменилась»).
+   Unit `undo_leaves_a_brush_that_went_under_another_entity`. Not reachable by input without a file edited
+   outside, so unit only.
+3. Rollback restores `extras` (44e0234): `Back::Extra`, unit `a_failed_undo_takes_back_the_entity_it_wrote_again`.
+4. Icons in «Как в игре» (1f4caba). A picked thing shows through walls. Others are not drawn through walls
+   and are not clickable through them. The test point is where the icon is drawn (a spawn's box middle),
+   10 units short. New check markers_game 9/0: a lamp in sight is drawn and picked by a click; one behind a
+   wall is not drawn and a click on the wall does not pick it; picked from the list it shows; from inside
+   the room it is drawn and picked. «Ровный свет» is unchanged (faint).
+5. Roof openings (760d0ff). Unit `roof_openings_leave_no_hidden_or_doubled_face` covers a window and a
+   dormer by the ridge and by the eave, two windows side by side, a window and a dormer side by side, a hip
+   roof and an L. It checks that no nodraw face an opening leaves looks into the open (measured against the
+   same roof without openings), that no two visible faces of different brushes share a plane the same way
+   round, that the slope under a dormer is open into the attic through its whole thickness, and slope
+   coverage. All pass with no change to the product. New check h24_roof_cases 31/0 builds the same cases on
+   one map, saves, reopens and runs vbsp++: no leak, PROBLEMS 0, 354 t-junction edges mended. The L's
+   dormer had to go on the long wing: the 192-wide wing is too narrow, and the editor refuses it with
+   «Проём не помещается в скат». Not changed, noted: even without an opening, the four corner pieces on the
+   wall tops have a nodraw mitre facing a small pocket above the wall corner. It compiles without a leak; not
+   looked at in game.
+6. Plinth cut-back (b64b3e4). One box per room still standing on the plinth, joined where they touch:
+   - three rooms in a row, middle removed: two plinths, one under each room, each in its room's group (the
+     plinth's own room keeps its entity);
+   - a turned plinth is cut square to itself;
+   - only walls standing on the plinth's top count, so a room on the storey above neither keeps nor claims it;
+   - an L: removing the long room left the short wing open, because the wall it leans on is longer than
+     the wing. Now the stretch it leans on is kept as the wing's wall, with the openings in it
+     (`kept_shared`), and the plinth strip under it joins the wing's own plinth.
+   h23 is now 31/0 with those four cases, each removed by the card with one Ctrl+Z back, plus save,
+   reopen and compile. Units `a_plinth_cut_back_keeps_to_its_own_rooms` and
+   `a_short_wing_keeps_the_stretch_of_wall_it_leans_on`. The walls of the room above are written again
+   unchanged (same entities, new brush ids); h23 compares them by parts.
+7. Icons (36cb741), drawn by Codex, judged at 16 px first, then in the real card. «Люк» is a slope line
+   broken by a gap with a square lid flipped open, no arrow. «Люк с лестницей» is a ceiling line broken
+   round a ladder of three rungs running up through it.
+8. Delete in «Править» (1302f16): the build tool keeps the key while a part is picked, so the editor's own
+   Delete no longer adds «Удалить: сначала выберите вещь». Checked in part_identity section 2.
+
 ## HANDOVER 2026-12-02, round 5 — review of undo after a save, seam under the slope, h16, grey circles
 
 Review findings on d6fd000 / b681c37, each checked against the code and fixed:

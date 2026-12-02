@@ -290,8 +290,7 @@ pub struct Place {
     pub hole: Vec<V2>,
     /// Everything the opening takes on the slope, in plan.
     pub foot: Vec<V2>,
-    /// Where its walls stand on the slope, in plan: the slope is cut along these sides as along the hole's, so
-    /// the corners of the walls' feet are corners of the slope's pieces too. The hole itself for a window.
+    /// Where its walls stand on the slope, in plan; the slope is not cut there. The hole itself for a window.
     pub stand: Vec<V2>,
     /// The slope's top.
     pub top: ZPlane,
@@ -369,9 +368,10 @@ pub struct DormerMats<'a> {
 /// slopes running into the slope along the valleys, two cheeks, and a front with a window. The dormer's
 /// roof has the slope's pitch, so the valleys are straight and its slab is as thick as the slope's.
 ///
-/// Wherever two of its faces, or one and the slope, meet, a corner of one is a corner of the other: the slope
-/// is cut along the feet of the front and the cheeks (`Place::stand`), the front is split where the cheeks
-/// meet it, and each roof slab is split where the front's peak and the cheek's end touch its edges.
+/// Wherever two of its faces meet, a corner of one is a corner of the other: the front is split where the
+/// cheeks meet it, and each roof slab is split where the front's peak and the cheek's end touch its edges. Its
+/// walls stand on whole pieces of the slope (`Place::stand` is not cut, which keeps the baked light under the
+/// slope even); vbsp mends the corners that leaves on the slope's edges.
 pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: &DormerMats) -> Result<Vec<Vec<SideSpec>>, String> {
     let tan = pitch.to_radians().tan();
     let (hw, depth, cheek) = dormer_depth(h, tan);

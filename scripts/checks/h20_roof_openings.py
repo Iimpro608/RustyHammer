@@ -297,6 +297,29 @@ def lad_check(label, n=1):
     check(len(cs) == n and len(lads) == n and len(dis) == 2 * n and len(set(tags)) == len(tags) and not bad,
           f'{label}: {len(cs)} ceiling ladders, {len(lads)} climbing entities, {len(dis)} step-offs, keys unique {len(set(tags)) == len(tags)}, {bad}')
 
+def on_opening_lines(p, r):
+    """Whether plan point `p` lies on the line of a side of a placed opening of `r`, or on the foot of a dormer's
+    wall. The slope is cut only along its openings' sides, and a dormer's walls stand on whole pieces, so only
+    there may a corner stand on the middle of a neighbour's edge (a cut ending on the ridge or a hip, the
+    corners of the walls' feet); vbsp mends those."""
+    for h in r['holes']:
+        pl = h['placed']
+        if not pl:
+            continue
+        for ring, endless in ((pl['hole'], True), (pl.get('stand') or [], False)):
+            for i in range(len(ring)):
+                a, b = ring[i], ring[(i + 1) % len(ring)]
+                d = (b[0] - a[0], b[1] - a[1])
+                ll = math.hypot(*d)
+                if ll < 1e-6:
+                    continue
+                t = ((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / ll
+                off = abs((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]) / ll
+                if off < 0.1 and (endless or -0.1 < t < ll + 0.1):
+                    return True
+    return False
+
+
 def judge_roof(label, text, r, cut=True, base=BASE_TJ):
     """Assertions on the saved roof `r` (from info) and its brushes in `text`; `base`: the t-junction points of
     the same roof without openings."""
@@ -305,8 +328,8 @@ def judge_roof(label, text, r, cut=True, base=BASE_TJ):
     check(len(sol) == len(r['solids']), f'{label}: all {len(r["solids"])} roof brushes are in the file: {len(sol)}')
     bad = [s['id'] for s in sol if not F.valid(s)]
     check(not bad, f'{label}: every side of every roof brush makes a face: {bad}')
-    # corners of drawn faces on another's edge (t-junctions) that the roof without openings does not have:
-    # none among the slope's pieces, none where a dormer stands on its slope or where its own pieces meet
+    # corners of drawn faces on another's edge (t-junctions) that the roof without openings does not have: only
+    # on an opening's own lines and the feet of a dormer's walls; a dormer's own pieces meet corner to corner
     dormer_feet = [shrunk(h['placed']['foot'], -1.0) for h in r['holes'] if h['placed'] and h['kind'] == 'dormer']
     of_dormer = lambda so: all(any(in_poly(f, p) for f in dormer_feet) for fc in F.faces(so) for p in fc)
     tj = {}
@@ -321,11 +344,11 @@ def judge_roof(label, text, r, cut=True, base=BASE_TJ):
                             k = tuple(round(c, 1) for c in v)
                             if k not in base:
                                 tj.setdefault(k, set()).update({si, sj})
-    slope_tj = [k for k, ss in tj.items() if not any(of_dormer(sol[i]) for i in ss)]
-    dorm_tj = [k for k in tj if k not in slope_tj]
-    check(not slope_tj, f'{label}: slope pieces meet corner to corner, no new t-junction: {slope_tj[:6]}')
+    stray = [k for k in tj if not on_opening_lines(k, r)]
+    check(not stray, f'{label}: a corner on the middle of an edge only on the lines of an opening or the feet of dormer walls: {stray[:6]} ({len(tj)} there)')
+    inner = [k for k, ss in tj.items() if all(of_dormer(sol[i]) for i in ss) and not on_opening_lines(k, r)]
     if dormer_feet:
-        check(not dorm_tj, f'{label}: the dormer meets its slope and itself corner to corner: {len(dorm_tj)} t-junction points {dorm_tj[:8]} (the roof without openings has {len(base)})')
+        check(not inner, f'{label}: the pieces of the dormer meet each other corner to corner: {inner[:8]}')
     th = r['thick'] / math.cos(math.radians(r['pitch']))
     placed = [h for h in r['holes'] if h['placed']]
     for k, h in enumerate(placed):
@@ -863,8 +886,8 @@ try:
     lad_check('reopened')
     ed.stop()
 
-    # each ready dormer on a gable and on a hip roof: no corner of the dormer or of the slope round it lies
-    # on another's edge, and vbsp mends no more t-junctions than for the roof without it
+    # each ready dormer on a gable and on a hip roof: a corner on the middle of another's edge only where the
+    # slope is cut for it, and what vbsp mends beyond the roof without it only there
     shutil.copy2(f'{W}/maps/{tag}_0.vmf', EMAP)
     CUR[0] = EMAP
     ed = Ed(tag + 'e', {'WF_SCALE': '1.0'}, args=(EMAP,))
@@ -909,8 +932,9 @@ try:
             # vbsp's counter goes up by a few with the dormer though no face it writes keeps an extra corner;
             # what the game gets is the compiled faces
             print(f'info: {shape} dormer {k}: vbsp says {n} edges added for t-junctions, {base_n} without the dormer')
-            new = sorted(bsp_splits(f'{W}/vbsp/{tag}_e_{shape}_{k}.bsp') - base_split) if ok else ['no bsp']
-            check(not new, f'{shape} dormer {k}: no compiled face of the map has a corner mended by vbsp that the roof without the dormer has not: {new[:6]}')
+            new = sorted(bsp_splits(f'{W}/vbsp/{tag}_e_{shape}_{k}.bsp') - base_split) if ok else [((0, 0, 0), 'no bsp')]
+            stray = [x for x in new if not on_opening_lines(x[0], roof())]
+            check(not stray, f'{shape} dormer {k}: every corner vbsp mended that the roof without the dormer has not is on the lines of the dormer or the feet of its walls: {stray[:6]} ({len(new)} mended)')
             if k == 2:
                 ed.key('Escape')
                 lm = light_view(True)

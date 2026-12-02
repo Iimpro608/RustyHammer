@@ -35,19 +35,33 @@ pub enum Kind {
     Sound,
     Ladder,
     Breakable,
+    /// A model that can be shown and hidden (prop_dynamic).
+    Model,
+    /// Blocks that can be shown and hidden (func_brush, func_wall_toggle).
+    Blocks,
+    Fire,
+    /// A spinning part (func_rotating).
+    Spin,
+    /// Smoke, steam, sparks, a glow.
+    Effect,
     Other,
 }
 
 pub fn kind_of(class: &str) -> Kind {
     match class.to_ascii_lowercase().as_str() {
         "func_door" | "func_door_rotating" | "prop_door_rotating" => Kind::Door,
-        "func_button" => Kind::Button,
+        "func_button" | "func_rot_button" => Kind::Button,
         "func_movelinear" => Kind::Mover,
         "trigger_multiple" | "trigger_once" => Kind::Zone,
         "light" | "light_spot" => Kind::Light,
         "ambient_generic" => Kind::Sound,
         "func_useableladder" => Kind::Ladder,
         "func_breakable" => Kind::Breakable,
+        "prop_dynamic" | "prop_dynamic_override" | "prop_dynamic_ornament" => Kind::Model,
+        "func_brush" | "func_wall_toggle" => Kind::Blocks,
+        "env_fire" => Kind::Fire,
+        "func_rotating" => Kind::Spin,
+        "env_smokestack" | "env_steam" | "env_spark" | "env_sprite" => Kind::Effect,
         _ => Kind::Other,
     }
 }
@@ -63,6 +77,11 @@ impl Kind {
             Kind::Sound => "Звук",
             Kind::Ladder => "Лестница",
             Kind::Breakable => "Разбиваемый блок",
+            Kind::Model => "Модель",
+            Kind::Blocks => "Блоки",
+            Kind::Fire => "Огонь",
+            Kind::Spin => "Крутящаяся часть",
+            Kind::Effect => "Эффект",
             Kind::Other => "Вещь",
         }
     }
@@ -70,12 +89,14 @@ impl Kind {
 
 /// A moment of the source: label and output.
 pub type Moment = (&'static str, &'static str);
-/// An action on the target: label and input.
+/// An action on the target: label and what it sends, one row per part: «Enable+EnableCollision» is two rows,
+/// «Extinguish:1» an input with its parameter. See [`act_rows`].
 pub type Act = (&'static str, &'static str);
 
 pub fn moments(class: &str) -> &'static [Moment] {
     match class.to_ascii_lowercase().as_str() {
-        "func_button" => &[("Когда нажали", "OnPressed")],
+        // a switch reports where it went: OnIn when it reached «on», OnOut when it came back (Button base)
+        "func_button" | "func_rot_button" => &[("Когда нажали", "OnPressed"), ("Когда включили", "OnIn"), ("Когда выключили", "OnOut")],
         "trigger_multiple" => &[("Когда вошли", "OnStartTouch"), ("Когда вышли", "OnEndTouch")],
         // TriggerOnce has no OnEndTouch: the zone is gone after the first touch
         "trigger_once" => &[("Когда вошли", "OnStartTouch")],
@@ -87,15 +108,44 @@ pub fn moments(class: &str) -> &'static [Moment] {
     }
 }
 
+/// The moments offered for a new action of this thing: a switch has «включили / выключили», a plain button
+/// «нажали»; rows already written are read with [`moments`].
+pub fn moments_of(h: &Head) -> Vec<Moment> {
+    let all = moments(h.class());
+    if kind_of(h.class()) == Kind::Button {
+        let switch = flags(h) & SF_BUTTON_TOGGLE != 0;
+        return all.iter().copied().filter(|m| (m.1 == "OnPressed") != switch).collect();
+    }
+    all.to_vec()
+}
+
+/// A model is shown and hidden with its collision: Disable alone leaves an invisible wall (CDynamicProp only
+/// draws or stops drawing). A static model gets these too and becomes a prop_dynamic when a link takes it.
+const MODEL_ACTS: [Act; 2] = [("Показать", "Enable+EnableCollision"), ("Спрятать", "Disable+DisableCollision")];
+
 pub fn acts(class: &str) -> Vec<Act> {
+    let c = class.to_ascii_lowercase();
     let mut v: Vec<Act> = match kind_of(class) {
         Kind::Door => vec![("Открыть", "Open"), ("Закрыть", "Close"), ("Переключить", "Toggle"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
-        Kind::Light => vec![("Включить", "TurnOn"), ("Выключить", "TurnOff"), ("Переключить", "Toggle")],
+        Kind::Light => vec![("Зажечь", "TurnOn"), ("Потушить", "TurnOff"), ("Переключить", "Toggle")],
         Kind::Sound => vec![("Играть", "PlaySound"), ("Остановить", "StopSound")],
         Kind::Mover => vec![("Поехать", "Open"), ("Вернуться", "Close")],
         Kind::Button => vec![("Нажать", "Press"), ("Запереть", "Lock"), ("Отпереть", "Unlock")],
         Kind::Zone | Kind::Ladder => vec![("Включить", "Enable"), ("Выключить", "Disable")],
         Kind::Breakable => vec![("Разбить", "Break")],
+        Kind::Model => MODEL_ACTS.to_vec(),
+        // func_wall_toggle has only Toggle
+        Kind::Blocks if c == "func_wall_toggle" => vec![("Переключить", "Toggle")],
+        Kind::Blocks => vec![("Показать", "Enable"), ("Спрятать", "Disable"), ("Переключить", "Toggle")],
+        // the parameter is how many seconds the flames take to die down
+        Kind::Fire => vec![("Зажечь", "StartFire"), ("Потушить", "Extinguish:1")],
+        Kind::Spin => vec![("Запустить", "Start"), ("Остановить", "Stop"), ("Переключить", "Toggle")],
+        Kind::Effect => match c.as_str() {
+            "env_spark" => vec![("Запустить", "StartSpark"), ("Остановить", "StopSpark")],
+            "env_sprite" => vec![("Показать", "ShowSprite"), ("Спрятать", "HideSprite")],
+            _ => vec![("Запустить", "TurnOn"), ("Остановить", "TurnOff")],
+        },
+        Kind::Other if c == "prop_static" => MODEL_ACTS.to_vec(),
         Kind::Other => vec![],
     };
     v.push(("Убрать", "Kill"));
@@ -106,8 +156,35 @@ pub fn moment_label(class: &str, output: &str) -> String {
     moments(class).iter().find(|m| m.1.eq_ignore_ascii_case(output)).map(|m| m.0.to_string()).unwrap_or_else(|| output.to_string())
 }
 
+/// The rows an action writes: (input, parameter) for each part of its id.
+pub fn act_rows(id: &str) -> Vec<(&str, &str)> {
+    id.split('+').map(|p| p.split_once(':').unwrap_or((p, ""))).collect()
+}
+
+/// Inputs read in a row that no action offers on its own.
+const READ_ONLY: [(&str, &str); 2] = [("EnableCollision", "Сделать твёрдой"), ("DisableCollision", "Сделать проходимой")];
+
+/// A row's action in words: an action of one row with the same input and parameter, then with the input
+/// alone, then the words for parts of actions.
+pub fn act_label_row(class: &str, input: &str, param: &str) -> String {
+    let a = acts(class);
+    let one = |exact: bool| {
+        a.iter().find(|a| {
+            let r = act_rows(a.1);
+            r.len() == 1 && r[0].0.eq_ignore_ascii_case(input) && (!exact || r[0].1 == param)
+        })
+    };
+    if let Some(x) = one(true).or_else(|| one(false)) {
+        return x.0.to_string();
+    }
+    if let Some(x) = READ_ONLY.iter().find(|x| x.0.eq_ignore_ascii_case(input)) {
+        return x.1.to_string();
+    }
+    a.iter().find(|a| act_rows(a.1)[0].0.eq_ignore_ascii_case(input)).map(|a| a.0.to_string()).unwrap_or_else(|| input.to_string())
+}
+
 pub fn act_label(class: &str, input: &str) -> String {
-    acts(class).iter().find(|a| a.1.eq_ignore_ascii_case(input)).map(|a| a.0.to_string()).unwrap_or_else(|| input.to_string())
+    act_label_row(class, input, "")
 }
 
 /// The name shown for a thing: the person's own, else its name in the map.
@@ -206,7 +283,7 @@ impl Names {
     }
 
     /// «Дверь 3»: the next free plain name of a kind.
-    fn next_plain(&self, word: &str) -> String {
+    pub fn next_plain(&self, word: &str) -> String {
         (1..).map(|n| format!("{word} {n}")).find(|c| !self.shown.contains(c)).unwrap()
     }
 
@@ -253,6 +330,56 @@ fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
     t
 }
 
+/// The names rows to `ids` aim at, giving names where needed: a thing with a name keeps it, the unnamed ones
+/// share one new name so that one row reaches them all. `heads` holds the things' heads and gets the names.
+fn shared_names(doc: &Doc, ids: &[u64], heads: &mut [(u64, Head)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let unnamed: Vec<u64> = ids.iter().copied().filter(|id| heads.iter().find(|h| h.0 == *id).is_some_and(|h| h.1.get("targetname").is_none_or(|n| n.is_empty()))).collect();
+    if unnamed.len() == 1 {
+        let id = unnamed[0];
+        let h = &mut heads.iter_mut().find(|h| h.0 == id).unwrap().1;
+        ensure_name(doc, id, h);
+    } else if unnamed.len() > 1 {
+        let mut names = Names::of(doc);
+        let first = &heads.iter().find(|h| h.0 == unnamed[0]).unwrap().1;
+        let plain = names.next_plain(word_of(first));
+        let t = names.unique(&translit(&plain));
+        for (id, h) in heads.iter_mut() {
+            if unnamed.contains(id) {
+                h.set(NAME_KEY, plain.clone());
+                h.set("targetname", t.clone());
+            }
+        }
+    }
+    for id in ids {
+        let n = heads.iter().find(|h| h.0 == *id).and_then(|h| h.1.get("targetname")).unwrap_or("").to_string();
+        if !n.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&n)) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// light: 1 Initially dark. env_fire: 4 Start On. ambient_generic: 16 Start Silent.
+pub const SF_LIGHT_DARK: u32 = 1;
+pub const SF_FIRE_ON: u32 = 4;
+pub const SF_SOUND_SILENT: u32 = 16;
+
+/// Whether a lamp, a fire or a sound is off when the game starts; None for other things.
+pub fn starts_off(h: &Head) -> Option<bool> {
+    let f = flags(h);
+    match kind_of(h.class()) {
+        Kind::Light => Some(f & SF_LIGHT_DARK != 0),
+        Kind::Fire => Some(f & SF_FIRE_ON == 0),
+        Kind::Sound => Some(f & SF_SOUND_SILENT != 0),
+        _ => None,
+    }
+}
+
+/// VRAD gives each name carried by lamps a light style of its own, and there are 32 of them.
+pub const LIGHT_STYLES: usize = 32;
+
+
 /// Targets the engine resolves by itself, not by a name in the map.
 fn special_target(t: &str) -> bool {
     t.starts_with('!') || t.is_empty()
@@ -271,6 +398,7 @@ pub static MECHS: &[Mech] = &[
     Mech { key: "slide", class: "func_door", label: "Дверь, которая едет", what: "Отъезжает в сторону, вверх или вниз, когда игрок нажмёт E или по сигналу." },
     Mech { key: "swing", class: "func_door_rotating", label: "Дверь на петлях", what: "Поворачивается на петлях: дверь, ворота, люк." },
     Mech { key: "button", class: "func_button", label: "Кнопка", what: "Игрок нажимает E, глядя на неё; в «Что происходит» — что она делает." },
+    Mech { key: "lever", class: "func_rot_button", label: "Рычаг", what: "Игрок нажимает E — рычаг поворачивается: «включили»; ещё раз — назад: «выключили»." },
     Mech { key: "mover", class: "func_movelinear", label: "Подвижная часть", what: "Едет из одного места в другое по сигналу: платформа, ворота." },
     Mech { key: "lift", class: "func_door", label: "Лифт", what: "Площадка ездит вверх и вниз; у каждой остановки кнопка: нажал — лифт едет к другой остановке." },
     Mech { key: "bridge", class: "func_door_rotating", label: "Подъёмный мост", what: "Поднимается на петлях у одного края и опускается обратно, когда игрок нажмёт E или по сигналу." },
@@ -294,6 +422,8 @@ pub fn word_of(h: &Head) -> &'static str {
     match mech_kind(h) {
         "lift" => "Лифт",
         "bridge" => "Мост",
+        _ if h.class().eq_ignore_ascii_case("func_rot_button") => "Рычаг",
+        _ if h.class().eq_ignore_ascii_case("prop_static") => "Модель",
         _ => kind_of(h.class()).word(),
     }
 }
@@ -463,8 +593,10 @@ pub const SF_DOOR_LOCKED: u32 = 2048;
 pub const SF_ROT_REVERSE: u32 = 2;
 pub const SF_ROT_X: u32 = 64;
 pub const SF_ROT_Y: u32 = 128;
-/// func_button: 1 Don't move, 1024 Use Activates.
+/// func_button: 1 Don't move, 32 Toggle (stays in until used again), 1024 Use Activates. On func_rot_button
+/// 1 is «Not solid» instead, so a lever never carries it.
 pub const SF_BUTTON_STILL: u32 = 1;
+pub const SF_BUTTON_TOGGLE: u32 = 32;
 pub const SF_BUTTON_USE: u32 = 1024;
 /// TriggerOnce: 1 Clients, 64 Everything.
 pub const SF_TRIGGER_CLIENTS: u32 = 1;
@@ -550,6 +682,9 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
             set("sounds", "14".into());
             set("spawnflags", (SF_BUTTON_STILL | SF_BUTTON_USE).to_string());
         }
+        "lever" => {
+            set_lever(&mut kv, lo, hi, SF_BUTTON_TOGGLE);
+        }
         "lift" => {
             // a func_door, not func_movelinear or func_tracktrain: its Toggle input sends it to the other stop,
             // so one button at each stop is enough; neither of the others has an input that does that
@@ -590,6 +725,46 @@ pub fn new_keys(key: &str, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, String)> 
     kv
 }
 
+/// A lever turns about the bottom of its block, along its longer side, 45° by default.
+fn set_lever(kv: &mut Vec<(String, String)>, lo: [f64; 3], hi: [f64; 3], keep: u32) {
+    let (o, axis) = hinges(lo, hi)[2];
+    for (k, v) in [
+        ("origin", fmt3(o)),
+        ("distance", "45".to_string()),
+        ("speed", "90".to_string()),
+        ("wait", if keep & SF_BUTTON_TOGGLE != 0 { "-1" } else { "1" }.to_string()),
+        ("spawnflags", (keep & (SF_BUTTON_TOGGLE | SF_DOOR_LOCKED) | SF_BUTTON_USE | [0, SF_ROT_X, SF_ROT_Y][axis]).to_string()),
+    ] {
+        kv.retain(|x| x.0 != k);
+        kv.push((k.into(), v));
+    }
+}
+
+/// Keys that make a button a lever («рычаг») or a lever a button again, its switch and lock kept; None
+/// removes the key.
+pub fn look_keys(h: &Head, lever: bool, lo: [f64; 3], hi: [f64; 3]) -> Vec<(String, Option<String>)> {
+    let keep = flags(h) & (SF_BUTTON_TOGGLE | SF_DOOR_LOCKED);
+    if lever {
+        let mut kv = vec![("classname".to_string(), "func_rot_button".to_string())];
+        set_lever(&mut kv, lo, hi, keep);
+        let mut out: Vec<(String, Option<String>)> = vec![("movedir".into(), None), ("lip".into(), None)];
+        out.extend(kv.into_iter().map(|(k, v)| (k, Some(v))));
+        out
+    } else {
+        let s = |k: &str, v: String| (k.to_string(), Some(v));
+        vec![
+            s("classname", "func_button".into()),
+            ("origin".into(), None),
+            ("distance".into(), None),
+            s("movedir", "0 0 0".into()),
+            s("lip", "0".into()),
+            s("speed", "200".into()),
+            s("wait", if keep & SF_BUTTON_TOGGLE != 0 { "-1" } else { "1" }.into()),
+            s("spawnflags", (keep | SF_BUTTON_STILL | SF_BUTTON_USE).to_string()),
+        ]
+    }
+}
+
 /// `movedir` of a unit vector: pitch down positive, yaw from +X, whole degrees when it is that close.
 fn angles_of(d: [f64; 3]) -> [f64; 3] {
     let p = -d[2].clamp(-1.0, 1.0).asin().to_degrees();
@@ -620,7 +795,7 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) -> bool {
             h.set("movedir", fmt3(angles_of(m.dir(dir_of(a)))));
         }
     }
-    if class == "func_door_rotating" {
+    if class == "func_door_rotating" || class == "func_rot_button" {
         let f = flags(h);
         let axis = vec_of(h, TILT_KEY).unwrap_or(if f & SF_ROT_X != 0 { [1.0, 0.0, 0.0] } else if f & SF_ROT_Y != 0 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] });
         let a = m.dir(axis);
@@ -644,7 +819,7 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) -> bool {
 /// When only some blocks of a hinged door changed, its hinge stays on the same place of the new box: the end,
 /// bottom or top it was on.
 pub fn refit_hinge(h: &mut Head, old: ([f64; 3], [f64; 3]), new: ([f64; 3], [f64; 3])) {
-    if !h.class().eq_ignore_ascii_case("func_door_rotating") {
+    if !h.class().eq_ignore_ascii_case("func_door_rotating") && !h.class().eq_ignore_ascii_case("func_rot_button") {
         return;
     }
     let Some(o) = vec_of(h, "origin") else { return };
@@ -680,7 +855,7 @@ pub fn motion(h: &Head, lo: [f64; 3], hi: [f64; 3]) -> Option<Motion> {
             let s = num(h, "movedistance", 100.0);
             Some(Motion::Slide(d.map(|c| c * s)))
         }
-        "func_door_rotating" => {
+        "func_door_rotating" | "func_rot_button" => {
             let o = vec_of(h, "origin").unwrap_or([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
             let axis = if f & SF_ROT_X != 0 { 1 } else if f & SF_ROT_Y != 0 { 2 } else { 0 };
             let deg = num(h, "distance", 90.0) * if f & SF_ROT_REVERSE != 0 { -1.0 } else { 1.0 };
@@ -696,6 +871,8 @@ pub fn motion(h: &Head, lo: [f64; 3], hi: [f64; 3]) -> Option<Motion> {
 #[derive(Clone, Debug)]
 pub struct Link {
     pub index: usize,
+    /// Rows from `index` on that make this one action («Показать» of a model is Enable and EnableCollision).
+    pub count: usize,
     pub row: Output,
     pub moment: String,
     /// Entities the target name reaches.
@@ -729,6 +906,11 @@ pub fn index(doc: &Doc, rev: u64) -> Index {
 }
 
 impl Index {
+    /// Names carried by lamps in the map: each is one switchable light style.
+    pub fn lamp_names(&self) -> usize {
+        self.info.values().filter(|i| kind_of(&i.0) == Kind::Light && !i.1.is_empty()).map(|i| i.1.to_ascii_lowercase()).collect::<HashSet<_>>().len()
+    }
+
     pub fn reach(&self, target: &str) -> Vec<u64> {
         if let Some(p) = target.strip_suffix('*') {
             let p = p.to_ascii_lowercase();
@@ -744,19 +926,36 @@ impl Index {
 
     pub fn links(&self, id: u64) -> Vec<Link> {
         let Some(h) = self.heads.get(&id) else { return Vec::new() };
-        outputs::rows(&h.conn)
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let targets = self.reach(&row.target);
-                let tclass = targets.first().and_then(|t| self.info.get(t)).map(|i| i.0.clone()).unwrap_or_default();
-                let target_name = match targets.first().and_then(|t| self.info.get(t)) {
-                    Some((_, _, shown)) if !shown.is_empty() && targets.len() == 1 => shown.clone(),
-                    _ => row.target.clone(),
-                };
-                Link { index, moment: moment_label(h.class(), &row.event), act: act_label(&tclass, &row.input), targets, target_name, row }
-            })
-            .collect()
+        let rows = outputs::rows(&h.conn);
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let row = rows[i].clone();
+            let targets = self.reach(&row.target);
+            let tclass = targets.first().and_then(|t| self.info.get(t)).map(|i| i.0.clone()).unwrap_or_default();
+            let shown: Vec<&str> = targets.iter().filter_map(|t| self.info.get(t)).map(|i| i.2.as_str()).collect();
+            let target_name = match shown.first() {
+                Some(s) if !s.is_empty() && shown.len() == 1 => s.to_string(),
+                // a name several things share on purpose: «Огонь 2 (5)»
+                Some(s) if !s.is_empty() && shown.iter().all(|x| x == s) => format!("{s} ({})", shown.len()),
+                _ => row.target.clone(),
+            };
+            // the rows of one action stand together, aimed at the same target with the same delay
+            let whole = acts(&tclass).into_iter().find_map(|a| {
+                let parts = act_rows(a.1);
+                let fits = parts.len() > 1
+                    && i + parts.len() <= rows.len()
+                    && parts.iter().enumerate().all(|(k, (inp, par))| {
+                        let r = &rows[i + k];
+                        r.event == row.event && r.target == row.target && r.delay == row.delay && r.times == row.times && r.input.eq_ignore_ascii_case(inp) && r.param == *par
+                    });
+                fits.then(|| (a.0.to_string(), parts.len()))
+            });
+            let (act, count) = whole.unwrap_or_else(|| (act_label_row(&tclass, &row.input, &row.param), 1));
+            out.push(Link { index: i, count, moment: moment_label(h.class(), &row.event), act, targets, target_name, row });
+            i += count;
+        }
+        out
     }
 
     /// Rows of other things aimed at `id`: (source id, row).
@@ -868,9 +1067,18 @@ pub enum MechReq {
         from: u64,
         event: String,
         to: u64,
+        /// More things the same action is done to: unnamed ones share one new name, so it is one row.
+        #[serde(default)]
+        more: Vec<u64>,
         input: String,
         #[serde(default)]
         delay: Option<f32>,
+    },
+    /// A lamp, a fire or a sound is off at the start of the game (`off`), or on.
+    StartOff {
+        #[serde(rename = "ent")]
+        id: u64,
+        off: bool,
     },
     /// A ladder up the wall whose face passes through `a` with `normal`, from the floor at `a` to `top`.
     Ladder { a: [f64; 3], top: f64, normal: [f64; 3] },
@@ -1122,42 +1330,90 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             };
             Ok(json!({"point0": p.p0, "point1": p.p1, "normal": p.n, "down": p.down, "up": p.up, "warns": p.warns, "refuse": p.refuse}))
         }
-        MechReq::Link { from, event, to, input, delay } => {
-            let (mut fh, mut th, nl, sep) = {
-                let ed = world.resource::<Editor>();
-                (ed.doc.head(from).ok_or(format!("нет вещи {from}"))?, ed.doc.head(to).ok_or(format!("нет вещи {to}"))?, ed.doc.line_break(), ed.doc.output_sep())
-            };
-            if !moments(fh.class()).iter().any(|m| m.1 == event) {
-                return Err(format!("{} так не умеет: «{event}»", kind_of(fh.class()).word()));
+        MechReq::Link { from, event, to, more, input, delay } => {
+            let mut ids = vec![to];
+            for m in more {
+                if !ids.contains(&m) {
+                    ids.push(m);
+                }
             }
-            if !acts(th.class()).iter().any(|a| a.1 == input) {
-                return Err(format!("{} так не умеет: «{input}»", kind_of(th.class()).word()));
-            }
-            let name = {
+            let (heads, names) = {
                 let ed = world.resource::<Editor>();
-                if from == to { ensure_name(&ed.doc, to, &mut fh) } else { ensure_name(&ed.doc, to, &mut th) }
+                let fh = ed.doc.head(from).ok_or(format!("нет вещи {from}"))?;
+                if !moments(fh.class()).iter().any(|m| m.1 == event) {
+                    return Err(format!("{} так не умеет: «{event}»", kind_of(fh.class()).word()));
+                }
+                let mut heads: Vec<(u64, Head)> = vec![(from, fh)];
+                for id in &ids {
+                    if *id != from {
+                        heads.push((*id, ed.doc.head(*id).ok_or(format!("нет вещи {id}"))?));
+                    }
+                }
+                for id in &ids {
+                    let h = &heads.iter().find(|x| x.0 == *id).unwrap().1;
+                    if !acts(h.class()).iter().any(|a| a.1 == input) {
+                        return Err(format!("{} так не умеет: «{input}»", word_of(h)));
+                    }
+                }
+                let names = shared_names(&ed.doc, &ids, &mut heads);
+                (heads, names)
             };
+            let mut heads = heads;
+            for (id, h) in heads.iter_mut() {
+                // a static model cannot be shown, hidden or taken away in the game: it becomes a dynamic one
+                if ids.contains(id) && h.class().eq_ignore_ascii_case("prop_static") {
+                    h.set("classname", "prop_dynamic");
+                }
+            }
+            let (nl, sep) = {
+                let d = &world.resource::<Editor>().doc;
+                (d.line_break(), d.output_sep())
+            };
+            let fh = &mut heads[0].1;
             let mut rows = outputs::rows(&fh.conn);
-            let mut o = Output::new(&event, &name, &input);
-            if let Some(d) = delay.filter(|d| *d > 0.0) {
-                o.delay = fmt_num(d);
+            for name in &names {
+                for (inp, par) in act_rows(&input) {
+                    let mut o = Output::new(&event, name, inp);
+                    o.param = par.to_string();
+                    if let Some(d) = delay.filter(|d| *d > 0.0) {
+                        o.delay = fmt_num(d);
+                    }
+                    rows.push(o);
+                }
             }
-            rows.push(o);
             fh.conn = outputs::splice(&fh.conn, &rows, nl, sep);
-            let mut heads = vec![(from, fh)];
-            if from != to {
-                heads.push((to, th));
-            }
             outputs::apply_heads(world, "Связь", heads, None)?;
             let ix = index(&world.resource::<Editor>().doc, 0);
             Ok(links_json(&ix, from))
+        }
+        MechReq::StartOff { id, off } => {
+            let mut h = world.resource::<Editor>().doc.head(id).ok_or(format!("нет вещи {id}"))?;
+            let f = flags(&h);
+            let nf = match kind_of(h.class()) {
+                Kind::Light => if off { f | SF_LIGHT_DARK } else { f & !SF_LIGHT_DARK },
+                Kind::Fire => if off { f & !SF_FIRE_ON } else { f | SF_FIRE_ON },
+                Kind::Sound => if off { f | SF_SOUND_SILENT } else { f & !SF_SOUND_SILENT },
+                _ => return Err("это не свет, не огонь и не звук".into()),
+            };
+            h.set("spawnflags", nf.to_string());
+            // off at the start, it can only come on by a link: it needs a name, and a lamp's name is what VRAD
+            // makes a switchable style of
+            if off {
+                ensure_name(&world.resource::<Editor>().doc, id, &mut h);
+            }
+            outputs::apply_heads(world, "В начале", vec![(id, h)], None)?;
+            Ok(json!({"id": id, "off": off, "spawnflags": nf}))
         }
         MechReq::Unlink { from, index: k } => {
             let mut h = world.resource::<Editor>().doc.head(from).ok_or(format!("нет вещи {from}"))?;
             if k >= outputs::rows(&h.conn).len() {
                 return Err(format!("нет связи {k}"));
             }
-            h.conn = outputs::without_row(&h.conn, k);
+            // the rows of one action go together
+            let n = index(&world.resource::<Editor>().doc, 0).links(from).iter().find(|l| l.index == k).map_or(1, |l| l.count);
+            for _ in 0..n {
+                h.conn = outputs::without_row(&h.conn, k);
+            }
             outputs::apply_heads(world, "Связь убрана", vec![(from, h)], None)?;
             let ix = index(&world.resource::<Editor>().doc, 0);
             Ok(links_json(&ix, from))
@@ -1859,10 +2115,21 @@ mod tests {
 
     #[test]
     fn plain_words_follow_the_fgd() {
-        assert_eq!(moments("func_button"), &[("Когда нажали", "OnPressed")]);
+        assert_eq!(moments("func_button")[0], ("Когда нажали", "OnPressed"));
+        assert_eq!(moments("func_rot_button")[1], ("Когда включили", "OnIn"));
+        let mut b = Head { kv: new_keys("button", [0.0; 3], [8.0; 3]), conn: String::new() };
+        assert_eq!(moments_of(&b), vec![("Когда нажали", "OnPressed")]);
+        b.set("spawnflags", (SF_BUTTON_TOGGLE | SF_BUTTON_USE).to_string());
+        assert_eq!(moments_of(&b), vec![("Когда включили", "OnIn"), ("Когда выключили", "OnOut")]);
         assert!(moments("trigger_once").iter().all(|m| m.1 != "OnEndTouch"));
         assert!(acts("prop_door_rotating").contains(&("Открыть", "Open")));
-        assert!(acts("light").contains(&("Включить", "TurnOn")));
+        assert!(acts("light").contains(&("Зажечь", "TurnOn")));
+        assert_eq!(act_rows("Enable+EnableCollision"), vec![("Enable", ""), ("EnableCollision", "")]);
+        assert_eq!(act_rows("Extinguish:1"), vec![("Extinguish", "1")]);
+        assert_eq!(act_label_row("env_fire", "Extinguish", "5"), "Потушить");
+        assert_eq!(act_label("prop_dynamic", "DisableCollision"), "Сделать проходимой");
+        assert_eq!(act_label("func_wall_toggle", "Toggle"), "Переключить");
+        assert!(acts("prop_static").contains(&("Показать", "Enable+EnableCollision")));
         assert!(acts("ambient_generic").contains(&("Остановить", "StopSound")));
         assert!(acts("func_movelinear").contains(&("Поехать", "Open")));
         assert_eq!(acts("info_target"), vec![("Убрать", "Kill")]);
@@ -2149,7 +2416,7 @@ entity
         assert_eq!(b[0].1.target, "gone");
         assert_eq!(ix.incoming(2).len(), 1);
         let l = ix.links(3);
-        assert_eq!((l[0].target_name.as_str(), l[0].act.as_str()), ("lamp", "Включить"));
+        assert_eq!((l[0].target_name.as_str(), l[0].act.as_str()), ("lamp", "Зажечь"));
         // a class name reaches every entity of that class
         assert_eq!(l[3].targets, vec![2]);
     }

@@ -6,11 +6,21 @@ corner counted, the block changed), not on a count of frames.
   follows the pointer, a click on the first corner closes it: the L stands as closed convex pieces whose
   volumes add up to the L's area times the card's height, from the ground up, one step of undo; a click on
   one piece picks them all; Ctrl+Z takes the whole L away, Ctrl+Y brings it back.
-- The L stays one thing: dragged, all pieces move together in one step; Ctrl+D copies it as one thing,
-  Del takes the copy away whole; «Отрезать по линии» across one piece cuts that piece only and the parts
-  stay with the L; «Отверстие» through one piece the same. Each is one step of undo.
-- Saved and opened again the pieces are there; a draft build goes through the compilers with no leak and
-  no broken block. Frames are kept for looking at.
+- On the card it is one block: «Блок по контуру» with its size, height and material, no «Слить в один» or
+  «Вычесть», no piece drawn red; «Высота» typed in metres makes every piece that tall in one step.
+- «Править углы»: a corner dragged moves, a click on a side and a drag put a new corner, Delete takes it
+  away, a drag that would cross the sides shows red with the reason and is refused; each change one step;
+  the painted front keeps its paint through the rebuild; Esc ends the editing.
+- A second block: the button held on its first corner and Alt with the mouse up sets its height with the
+  line and the words by the pointer; Esc puts the height back and makes nothing; done again, the block
+  stands that tall.
+- The L stays one thing: dragged by the arrow or turned on the card, all pieces move together in one step
+  and its corners go along; Ctrl+D copies it as one thing with its own corners, Del takes the copy away
+  whole; «Отрезать по линии» across one piece cuts that piece only, the parts stay with the L and the card
+  says its corners are no longer edited; «Отверстие» through one piece the same.
+- Saved and opened again the pieces are there, the second block still has its corners and takes a new
+  height; a draft build goes through the compilers with no leak and no broken block. Frames are kept for
+  looking at.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python free_outline.py
 """
@@ -119,6 +129,44 @@ def proper(name, texts):
         check(f is None, f'{name}: every piece is a closed convex block: {f}')
 
 
+def card(e):
+    return e.call(cmd='ui').get('brush_card') or {}
+
+
+def card_outline(e):
+    return card(e).get('outline') or {}
+
+
+def edit_ui(e):
+    return oui(e).get('edit') or {}
+
+
+def type_into(e, mark, value):
+    e.click(mark, frames=2)
+    send(e, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': str(value)}, {'key': 'Enter'})
+
+
+def area(poly):
+    return abs(sum(poly[i][0] * poly[(i + 1) % len(poly)][1] - poly[(i + 1) % len(poly)][0] * poly[i][1] for i in range(len(poly)))) / 2
+
+
+def pts2(ps):
+    return [[float(p[0]), float(p[1])] for p in ps]
+
+
+def tops(texts):
+    return sorted({round(G.bounds(t)[0][2]) for t in texts}), sorted({round(G.bounds(t)[1][2]) for t in texts})
+
+
+def front_mats(texts, y):
+    """Materials of the sides facing -y that lie at `y`."""
+    return [s['material'] for t in texts for s in G.sides(t) if s['n'][1] < -0.99 and abs(s['w'] + y) < 0.5]
+
+
+M = 52.4934
+PAINT = 'DEV/DEV_MEASUREGENERIC01B'
+
+
 L = [(-256, -256, 0), (128, -256, 0), (128, -128, 0), (-128, -128, 0), (-128, 128, 0), (-256, 128, 0)]
 AREA = 384 * 128 + 128 * 256
 
@@ -189,6 +237,156 @@ try:
     until(lambda: all(text(e, i) for i in parts))
     check(all(text(e, i) for i in parts), 'Ctrl+Y brings it back')
 
+    # 1b. on the card it is one block
+    whole(e, (-200, 0, height), known, 'the card')
+    until(lambda: card(e).get('title') == 'Блок по контуру')
+    bc = card(e)
+    check(bc.get('title') == 'Блок по контуру', f'the card calls it one block: {bc.get("title")}')
+    check(card_outline(e).get('editable') is True and card_outline(e).get('points') == pts2(L), f'the card knows its corners: {card_outline(e)}')
+    check(all(e.rect(k) is None for k in ('brush:merge', 'brush:subtract', 'brush:cutter_swap', 'brush:cutter_note')), 'no «Слить в один», «Вычесть» or red piece on it')
+    check(e.call(cmd='brush', op='info').get('cutter') is None, 'no piece is drawn red to be cut out')
+    check(all(e.rect(k) for k in ('brush:outline_edit', 'brush:height', 'brush:turn', 'brush:above', 'brush:place_x', 'brush:place_y')), 'it offers «Править углы», height, turn and place')
+    print(e.shot('1b_card'))
+    n0 = undo_n(e)
+    type_into(e, 'brush:height', 3)
+    H3 = round(3 * M)
+    until(lambda: undo_n(e) == n0 + 1)
+    texts = [text(e, i) for i in picked(e)]
+    check(tops(texts) == ([0], [H3]) and abs(sum(G.volume(t) for t in texts) - AREA * H3) < 1.0, f'«Высота» 3 m: every piece from 0 to {H3}: {tops(texts)}')
+    check(undo_n(e) == n0 + 1 and card_outline(e).get('z') == [0.0, float(H3)], f'one step, and the card knows it: {card_outline(e).get("z")}')
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    whole(e, (-200, 0, height), known, 'after the undo')
+    texts = [text(e, i) for i in picked(e)]
+    check(tops(texts) == ([0], [round(height)]) and card_outline(e).get('z') == [0.0, float(height)], f'Ctrl+Z: the old height on every piece: {tops(texts)}')
+
+    # 1c. the corners edited after closing; the front painted first, to see it kept through the rebuild
+    for i in picked(e):
+        for k, s in enumerate(G.sides(text(e, i))):
+            if s['n'][1] < -0.99 and abs(s['w'] - 256) < 0.5:
+                e.call(cmd='face', op='select', brush=i, side=k, add=True)
+    e.call(cmd='face', op='material', material=PAINT)
+    e.call(cmd='face', op='clear')
+    check(set(front_mats([text(e, i) for i in picked(e)], -256)) == {PAINT}, 'the front of the L painted')
+    e.click('brush:outline_edit', frames=2)
+    until(lambda: len(edit_ui(e).get('points') or []) == 6)
+    ui = e.call(cmd='ui')
+    check(edit_ui(e).get('points') == pts2(L) and (ui.get('keys_now') or {}).get('state') == 'outline_edit', f'«Править углы» brings the corners back: {edit_ui(e)} {(ui.get("keys_now") or {}).get("state")}')
+    print(e.shot('1c_handles'))
+    n0 = undo_n(e)
+    hover(e, (128, -128, height), lambda: edit_ui(e).get('hover') == 2)
+    check(edit_ui(e).get('hover') == 2, f'the pointer takes the corner: {edit_ui(e).get("hover")}')
+    b = px(e, (192, -128, height))[0]
+    send(e, {'press': 'left'}, {'drag': {'to': b, 'frames': 12}}, {'wait': 3})
+    until(lambda: [192.0, -128.0] in (edit_ui(e).get('points') or []))
+    print(e.shot('1c_drag'))
+    send(e, {'release': 'left'})
+    until(lambda: undo_n(e) == n0 + 1)
+    P2 = [(-256, -256), (128, -256), (192, -128), (-128, -128), (-128, 128), (-256, 128)]
+    until(lambda: edit_ui(e).get('points') == pts2(P2))
+    texts = [text(e, i) for i in picked(e)]
+    proper('corner moved', texts)
+    check(edit_ui(e).get('points') == pts2(P2) and abs(sum(G.volume(t) for t in texts) - area(P2) * height) < 1.0, f'a corner dragged: the block follows, {sum(G.volume(t) for t in texts):.0f} vs {area(P2) * height:.0f}')
+    check(undo_n(e) == n0 + 1, 'one step')
+    fm = front_mats(texts, -256)
+    check(fm and set(fm) == {PAINT}, f'the painted front keeps its paint: {fm}')
+    slant = [s['material'] for t in texts for s in G.sides(t) if s['n'][0] > 0.5 and s['n'][1] < -0.2]
+    check(slant and PAINT not in slant, f'the new slanted side is in the block material: {slant}')
+    # a click on the front side puts a corner there; dragged out it changes the block
+    n0 = undo_n(e)
+    hover(e, (-64, -256, height), lambda: edit_ui(e).get('side') == 0)
+    check(edit_ui(e).get('side') == 0, f'the pointer is on the front side: {edit_ui(e)}')
+    send(e, {'click': 'left'})
+    until(lambda: len(edit_ui(e).get('points') or []) == 7)
+    check(len(edit_ui(e).get('points') or []) == 7 and undo_n(e) == n0, f'a click on a side: a new corner, nothing changed yet: {edit_ui(e).get("points")}')
+    hover(e, (-64, -256, height), lambda: edit_ui(e).get('hover') == 1)
+    b = px(e, (-64, -320, height))[0]
+    send(e, {'press': 'left'}, {'drag': {'to': b, 'frames': 12}}, {'wait': 3}, {'release': 'left'})
+    until(lambda: undo_n(e) == n0 + 1)
+    P3 = P2[:1] + [(-64, -320)] + P2[1:]
+    until(lambda: edit_ui(e).get('points') == pts2(P3))
+    texts = [text(e, i) for i in picked(e)]
+    proper('corner added', texts)
+    check(edit_ui(e).get('points') == pts2(P3) and abs(sum(G.volume(t) for t in texts) - area(P3) * height) < 1.0, f'dragged out it is a corner of the block: {edit_ui(e).get("points")}')
+    print(e.shot('1c_added'))
+    # Delete on that corner takes it away, not the block
+    n0 = undo_n(e)
+    hover(e, (-64, -320, height), lambda: edit_ui(e).get('hover') == 1)
+    keys(e, 'Delete')
+    until(lambda: undo_n(e) == n0 + 1)
+    until(lambda: edit_ui(e).get('points') == pts2(P2))
+    texts = [text(e, i) for i in picked(e)]
+    check(edit_ui(e).get('points') == pts2(P2) and texts and all(texts) and abs(sum(G.volume(t) for t in texts) - area(P2) * height) < 1.0, f'Delete takes the corner away, the block stays: {edit_ui(e).get("points")}')
+    # a drag that would cross the sides: red with the reason, and refused
+    n0 = undo_n(e)
+    hover(e, (-128, 128, height), lambda: edit_ui(e).get('hover') == 4)
+    b = px(e, (64, -320, height))[0]
+    send(e, {'press': 'left'}, {'drag': {'to': b, 'frames': 12}}, {'wait': 3})
+    until(lambda: oui(e).get('why'))
+    check(bool(oui(e).get('why')), f'crossing the sides shows why: {oui(e).get("why")}')
+    print(e.shot('1c_red'))
+    send(e, {'release': 'left'})
+    until(lambda: (oui(e).get('last') or '').startswith('Так нельзя'))
+    check(undo_n(e) == n0 and edit_ui(e).get('points') == pts2(P2) and (oui(e).get('last') or '').startswith('Так нельзя'), f'and is refused: {oui(e).get("last")}')
+    keys(e, 'Escape')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Select')
+    check(e.call(cmd='ui').get('tool') == 'Select' and len(picked(e)) >= 2, 'Esc ends the editing, the block stays picked')
+    keys(e, 'z', ctrl=True)
+    until(lambda: card_outline(e).get('points') == pts2(P3))
+    check(card_outline(e).get('points') == pts2(P3), f'Ctrl+Z brings the taken corner back: {card_outline(e).get("points")}')
+    keys(e, 'y', ctrl=True)
+    until(lambda: card_outline(e).get('points') == pts2(P2))
+    parts = picked(e)
+    known = list(parts)
+    AREA = area(P2)
+    vol = AREA * height
+
+    # 1d. a second block, its height set with Alt while the button is held on the first corner
+    T = [(224, 96, 0), (384, 96, 0), (384, 256, 0), (304, 176, 0), (224, 256, 0)]
+    e.call(cmd='tool', name='block')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Block')
+    if not oui(e):
+        e.click('block:shape:outline', frames=2)
+        until(lambda: e.call(cmd='ui').get('outline') is not None)
+    h0 = oui(e).get('height')
+    u1 = undo_n(e)
+    for p in T:
+        corner(e, p)
+    q = hover(e, T[0], lambda: oui(e).get('closing') is True)
+    send(e, {'press': 'left'})
+    until(lambda: oui(e).get('armed') is True)
+    send(e, {'key_down': 'Alt'}, {'wait': 3}, {'drag': {'to': [q[0], q[1] - 90], 'frames': 16}}, {'wait': 3})
+    until(lambda: (e.call(cmd='ui').get('lift') or {}).get('holding') and oui(e).get('height') != h0)
+    lift = e.call(cmd='ui').get('lift') or {}
+    hgt = oui(e).get('height')
+    line = lift.get('line') or [[0, 0, 0], [0, 0, 0]]
+    check(lift.get('holding') and hgt > h0 and abs((line[1][2] - line[0][2]) - hgt) < 0.6, f'Alt and the mouse up: taller, the line from bottom to top: {hgt} {line}')
+    check(e.rect('lift:hint') is not None, 'the height is said by the pointer')
+    print(e.shot('1d_alt'))
+    keys(e, 'Escape')
+    until(lambda: not (e.call(cmd='ui').get('lift') or {}).get('holding') and not oui(e).get('armed'))
+    check(oui(e).get('height') == h0 and corners(e) == len(T) and undo_n(e) == u1, f'Esc: the height back, the corners kept, nothing made: {oui(e).get("height")}')
+    send(e, {'release': 'left'}, {'wait': 2}, {'key_up': 'Alt'})
+    check(undo_n(e) == u1 and corners(e) == len(T), 'letting go after Esc makes nothing')
+    q = hover(e, T[0], lambda: oui(e).get('closing') is True)
+    send(e, {'press': 'left'})
+    until(lambda: oui(e).get('armed') is True)
+    send(e, {'key_down': 'Alt'}, {'wait': 3}, {'drag': {'to': [q[0], q[1] - 90], 'frames': 16}}, {'wait': 3})
+    until(lambda: oui(e).get('height') != h0)
+    hgt = oui(e).get('height')
+    send(e, {'release': 'left'})
+    until(lambda: undo_n(e) == u1 + 1)
+    send(e, {'key_up': 'Alt'})
+    tparts = picked(e)
+    ttexts = [text(e, i) for i in tparts]
+    proper('second block', ttexts)
+    check(tops(ttexts) == ([0], [round(hgt)]) and abs(sum(G.volume(t) for t in ttexts) - area(T) * hgt) < 1.0, f'let go: the block stands {hgt} tall: {tops(ttexts)}')
+    check(undo_n(e) == u1 + 1, 'one step')
+    print(e.shot('1d_made'))
+    TP = pts2(T)
+    keys(e, 'Escape')
+
+
     # 2. moved by a drag: every piece goes along, by the same step
     whole(e, (-200, 0, height), known, 'before the drag')
     before = {i: G.bounds(text(e, i)) for i in parts}
@@ -216,6 +414,19 @@ try:
     keys(e, 'z', ctrl=True)
     until(lambda: all(text(e, i) and G.bounds(text(e, i)) == before[i] for i in parts))
     check(all(text(e, i) and G.bounds(text(e, i)) == before[i] for i in parts), 'Ctrl+Z puts every piece back')
+    whole(e, (-200, 0, height), known, 'after the move')
+    check(card_outline(e).get('points') == pts2(P2), f'and its corners: {card_outline(e).get("points")}')
+    u1 = undo_n(e)
+    type_into(e, 'brush:turn', 90)
+    until(lambda: undo_n(e) == u1 + 1)
+    turned = card_outline(e)
+    tt = [text(e, i) for i in picked(e)]
+    check(turned.get('editable') is True and abs(area(turned.get('points') or [[0, 0]]) - AREA) < 1 and abs(sum(G.volume(t) for t in tt) - vol) < 1.0, f'turned 90° on the card: the corners go along, still one block: {turned}')
+    print(e.shot('2_turned'))
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == u1)
+    whole(e, (-200, 0, height), known, 'turned back')
+    check(card_outline(e).get('points') == pts2(P2), 'Ctrl+Z turns it back')
 
     # 3. Ctrl+D: the copy is one thing too; Del takes it away whole
     whole(e, (-200, 0, height), known, 'before the copy')
@@ -226,6 +437,9 @@ try:
     check(len(copy) == len(parts) and set(copy).isdisjoint(parts), f'Ctrl+D copies all the pieces: {copy}')
     check(len({owner(e, i) for i in copy}) == 1 and {owner(e, i) for i in copy}.isdisjoint({owner(e, i) for i in parts}), 'the copy has an owner of its own, one for all its pieces')
     check(abs(sum(G.volume(text(e, i)) for i in copy) - vol) < 1.0, 'the copy is the same block')
+    co = card_outline(e)
+    off = [round(G.bounds(text(e, copy[0]))[0][k] - G.bounds(text(e, parts[0]))[0][k]) for k in range(2)]
+    check(co.get('editable') is True and co.get('points') == [[p[0] + off[0], p[1] + off[1]] for p in pts2(P2)], f'the copy has its own corners where it stands: {co.get("points")} (moved by {off})')
     u1 = undo_n(e)
     keys(e, 'Delete')
     until(lambda: all(text(e, i) is None for i in copy))
@@ -254,6 +468,8 @@ try:
     check(undo_n(e) == u1 + 1, 'the cut is one step of undo')
     known = after
     whole(e, (-200, 0, height), known, 'after the cut')
+    check(e.rect('brush:outline_plain') is not None and e.rect('brush:outline_edit') is None and card_outline(e).get('editable') is False, f'the card says its corners are no longer edited: {card_outline(e)}')
+    print(e.shot('4_plain'))
 
     # 5. «Отверстие» right through one piece, from the front
     e.call(cmd='camera', pos=[-60, -900, 160], ang=[4, 90])
@@ -297,6 +513,13 @@ try:
     e.wait_loaded()
     check(all(text(e, i) and abs(G.volume(text(e, i)) - v) < 0.05 for i, v in vols.items()), 'opened again: the same pieces')
     whole(e, (-200, 0, height), known, 'opened again')
+    whole(e, (300, 130, hgt), tparts, 'the second block opened again')
+    check(card_outline(e).get('editable') is True and card_outline(e).get('points') == TP, f'the second block keeps its corners through the file: {card_outline(e)}')
+    n0 = undo_n(e)
+    type_into(e, 'brush:height', 2)
+    until(lambda: undo_n(e) == n0 + 1)
+    tt = [text(e, i) for i in picked(e)]
+    check(tops(tt) == ([0], [round(2 * M)]), f'and takes a new height: {tops(tt)}')
     G.draft_build(e, F, check)
 finally:
     e.stop()

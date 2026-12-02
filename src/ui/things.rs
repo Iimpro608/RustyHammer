@@ -30,6 +30,9 @@ pub struct ThingUi {
     pub spawn: Option<(u64, (u64, u64, bool), Option<SpawnTrouble>)>,
     /// Whether a model has a collision shape (a .phy beside it).
     pub phy: HashMap<String, bool>,
+    /// «Набросать»: how many copies and over how wide a circle, metres.
+    pub scatter_n: u32,
+    pub scatter_m: f32,
     /// The picker of sounds is open on the card of this thing.
     pub picking: Option<u64>,
     /// Where the next click puts the thing, and its angles.
@@ -63,6 +66,8 @@ impl Default for ThingUi {
             loops: HashMap::new(),
             spawn: None,
             phy: HashMap::new(),
+            scatter_n: 10,
+            scatter_m: 2.0,
             picking: None,
             ghost: None,
             refuse: None,
@@ -1125,6 +1130,28 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
     if now == 1 {
         physics_options(ui, actions, e);
     }
+    if phy == Some(true) {
+        drop_block(ui, u, actions);
+    }
+}
+
+/// «Набросать» for a model with a collision shape; «Уронить» is on the card's row of actions.
+fn drop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    theme::section(ui, "Падение по физике");
+    ui.horizontal_wrapped(|ui| {
+        let r = theme::chip_key(ui, &u.icons, Some(Icon::PhysScatter), "Набросать", None, false, None).on_hover_text("Копии этой вещи падают россыпью в круге вокруг неё");
+        theme::mark(ui.ctx(), "card:scatter", r.rect);
+        let n = ui.add(egui::DragValue::new(&mut u.thing.scatter_n).range(1..=crate::drop::MAX_COPIES).suffix(" шт."));
+        theme::mark(ui.ctx(), "card:scatter:n", n.rect);
+        ui.label("в круге");
+        let m = ui.add(egui::DragValue::new(&mut u.thing.scatter_m).range(0.0..=60.0).speed(0.1).max_decimals(1).suffix(" м"));
+        theme::mark(ui.ctx(), "card:scatter:m", m.rect);
+        if r.clicked() {
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+            actions.push(Action::Drop(crate::drop::DropReq::Scatter { ids: None, count: u.thing.scatter_n, radius: u.thing.scatter_m * UNITS_PER_M, seed }));
+        }
+    });
+    ui.label(egui::RichText::new("Ложится почти как в игре: игра считает физику немного иначе, и в начале игры вещь может чуть сдвинуться.").size(11.5).color(TEXT_DIM));
 }
 
 /// What a pushable model does at the start and how heavy it is: the spawnflags a beginner asks about.

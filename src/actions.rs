@@ -723,6 +723,8 @@ pub enum Action {
     Game(crate::gameobj::GameReq),
     /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
     Prefab(crate::prefab::PrefabReq),
+    /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
+    Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
@@ -845,7 +847,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "game", "prefab", "leak", "ready", "cubemaps", "send_pack", "decal", "collab",
+        "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -1656,6 +1658,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Mech(r) => crate::mech::action(world, r),
         Action::Game(r) => crate::gameobj::action(world, r),
         Action::Prefab(r) => crate::prefab::action(world, r),
+        Action::Drop(r) => crate::drop::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::Leak(r) => crate::leak::op(world, r),
         Action::Ready(r) => crate::ready::op(world, r),

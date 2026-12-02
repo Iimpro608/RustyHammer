@@ -226,6 +226,9 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
         if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, None) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
+        }
         if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)", Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
@@ -259,12 +262,15 @@ fn chip_cmd(text: &str) -> Option<Cmd> {
     })
 }
 
+const DROP_TIP: &str = "Упасть по физике: вещи ложатся на пол, блоки и друг на друга. Esc во время падения — вернуть как было";
+
 fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx) {
     if u.simple {
         simple_toolbar(ui, u, actions, c);
         return;
     }
     let set = &u.icons;
+    let props = c.sel.ids.iter().all(|id| c.ed.and_then(|ed| ed.doc.get(*id)).is_some_and(|e| scene::prop_model(e).is_some()));
     let n = c.sel.ids.len();
     let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id));
     let mut more = u.card.more;
@@ -287,6 +293,9 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         }
         if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", true, false) {
             actions.push(Action::Ground { ids: None });
+        }
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, true, false) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
         }
         if b(ui, Icon::Align, "По склону", "Встать по наклону земли, поворот вокруг вертикали сохраняется", true, false) {
             actions.push(Action::Align { ids: None });

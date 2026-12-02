@@ -15,6 +15,9 @@ const SLACK: f32 = 2.0;
 struct Text {
     clip: egui::Rect,
     rect: egui::Rect,
+    /// Each painted line apart: a wrapped label's bounding box also covers the free end of its last line,
+    /// where the next label of a wrapped row goes on.
+    rows: Vec<egui::Rect>,
     text: String,
     /// Paint order among texts and covers.
     at: usize,
@@ -89,7 +92,9 @@ fn walk(s: &egui::Shape, clip: egui::Rect, want: bool, out: &mut Painted) {
             }
             if !text.trim().is_empty() {
                 out.n += 1;
-                out.texts.push(Text { clip, rect: t.visual_bounding_rect(), text, at: out.n });
+                // a label that goes on mid-row is laid out from the row's start with a leading space
+                let rows = t.galley.rows.iter().filter(|r| !r.glyphs.is_empty()).map(|r| r.rect_without_leading_space().translate(t.pos.to_vec2())).collect();
+                out.texts.push(Text { clip, rect: t.visual_bounding_rect(), rows, text, at: out.n });
             }
         }
         egui::Shape::Rect(r) if r.fill.a() >= 230 && r.rect.width() > 40.0 && r.rect.height() > 20.0 => {
@@ -129,11 +134,18 @@ fn audit_with(texts: &[Text], covers: &[(usize, egui::Rect)]) -> Value {
             if a.clip != b.clip {
                 continue;
             }
-            let x = a.rect.intersect(b.rect);
+            if a.text == b.text {
+                continue;
+            }
             // a box painted between the two hides the first: a menu over a window is not text over text
             let (lo, hi) = (a.at.min(b.at), a.at.max(b.at));
-            let hidden = covers.iter().any(|(k, r)| *k > lo && *k < hi && r.contains_rect(x));
-            if x.width() > SLACK && x.height() > SLACK && a.text != b.text && !hidden {
+            let crosses = a.rows.iter().any(|ra| {
+                b.rows.iter().any(|rb| {
+                    let x = ra.intersect(*rb);
+                    x.width() > SLACK && x.height() > SLACK && !covers.iter().any(|(k, r)| *k > lo && *k < hi && r.contains_rect(x))
+                })
+            });
+            if crosses {
                 overlap.push(json!({"a": a.text, "b": b.text, "a_rect": r4(a.rect), "b_rect": r4(b.rect)}));
             }
         }
@@ -150,8 +162,23 @@ mod tests {
     use super::*;
 
     fn t(clip: [f32; 4], rect: [f32; 4], text: &str) -> Text {
-        let r = |v: [f32; 4]| egui::Rect::from_min_max(egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3]));
-        Text { clip: r(clip), rect: r(rect), text: text.into(), at: 0 }
+        Text { clip: r(clip), rect: r(rect), rows: vec![r(rect)], text: text.into(), at: 0 }
+    }
+
+    fn r(v: [f32; 4]) -> egui::Rect {
+        egui::Rect::from_min_max(egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3]))
+    }
+
+    #[test]
+    fn a_label_going_on_after_a_wrapped_one_is_not_over_it() {
+        let b = [0.0, 0.0, 400.0, 200.0];
+        // «Откуда модели… стандартные / игры 99» wraps; «· пакеты проекта не собраны» goes on after «игры 99»
+        let first = Text { clip: r(b), rect: r([0.0, 0.0, 326.0, 31.0]), rows: vec![r([0.0, 0.0, 326.0, 15.0]), r([0.0, 16.0, 46.0, 31.0])], text: "Откуда модели".into(), at: 0 };
+        let next = Text { clip: r(b), rect: r([49.0, 16.0, 219.0, 31.0]), rows: vec![r([49.0, 16.0, 219.0, 31.0])], text: "· пакеты".into(), at: 1 };
+        assert!(audit(&[first.clone(), next])["overlap"].as_array().unwrap().is_empty());
+        // on the wrapped line itself it is still over it
+        let over = Text { clip: r(b), rect: r([30.0, 16.0, 200.0, 31.0]), rows: vec![r([30.0, 16.0, 200.0, 31.0])], text: "· пакеты".into(), at: 1 };
+        assert_eq!(audit(&[first, over])["overlap"].as_array().unwrap().len(), 1);
     }
 
     #[test]

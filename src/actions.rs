@@ -1213,6 +1213,9 @@ fn status(world: &mut World) -> Value {
         "busy": actions.busy(),
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
+        "port_only_input": crate::input::port_only(),
+        "restored_from_minimised": crate::input::restored(),
+        "pointer": world.resource::<crate::input::Pointer>().pos.map(|p| [p.x, p.y]),
     });
     {
         let s = world.resource::<crate::app::Session>();

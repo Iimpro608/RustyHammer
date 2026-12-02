@@ -140,15 +140,29 @@ def wait_light(timeout=180):
     time.sleep(1.0)
 
 
+MODES = ('Ровный свет', 'Как в игре (быстро)', 'Как в игре (запечённый)')
+
+
 def mode(k):
-    q = rect('light:mode')
-    if q is None:
-        # in the flat view, the way a map opens, the bar lives only in the open «Свет» row; in the game
-        # light it stays alone
-        click('group:light', frames=10)
+    for _ in range(3):
         q = rect('light:mode')
-    w = (q[2] - q[0]) / 3
-    click_at(q[0] + w * (k + 0.5), (q[1] + q[3]) / 2)
+        if q is None:
+            # in the flat view, the way a map opens, the bar lives only in the open «Свет» row; in the game
+            # light it stays alone; flying over the view closes that row
+            click('group:light', frames=10)
+            t0 = time.time()
+            while rect('light:mode') is None and time.time() - t0 < 5:
+                time.sleep(0.2)
+            q = rect('light:mode')
+        if q is not None:
+            w = (q[2] - q[0]) / 3
+            click_at(q[0] + w * (k + 0.5), (q[1] + q[3]) / 2)
+        t0 = time.time()
+        while light().get('mode') != MODES[k] and time.time() - t0 < 5:
+            time.sleep(0.2)
+        if light().get('mode') == MODES[k]:
+            return
+    raise RuntimeError(f'the light bar did not switch to «{MODES[k]}»: {light().get("mode")}')
 
 
 def quality(k):

@@ -136,6 +136,10 @@ def ground(x, y):
 
 
 # ---------------------------------------------------------------- a model, a block and a light to click on
+# on one clear patch of the map: the start camera is wherever the last check in this sandbox left it, and in
+# other places rocks of the map or its blocks stand under the aims
+e.call(cmd='camera', pos=[-13350, -480, 135], ang=[20, 90])
+e.settle(10)
 cam = e.call(cmd='status').get('camera') or {}
 c0 = cam.get('pos') or [0, 0, 0]
 X, Y = c0[0], c0[1] + 700
@@ -221,7 +225,8 @@ for simple in (False, True):
             e.check(not any(k.startswith('group:') and not k.startswith('group:row') for k in rects), f'{lay}, «{code}»: no group tiles of other modes')
         counts[code] = len(want)
         if code == 'opt':
-            e.check(u.get('tab') == 'opt' and e.mark('opt:heavy') is not None and e.mark('opt:limits') is not None, f'{lay}: «Оптимизация» opens its panel with «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
+            e.check(u.get('tab') == 'opt' and e.mark('opt:answer') is not None and e.mark('opt:do:view.heavy') is not None and e.mark('opt:do:view.limits') is not None,
+                    f'{lay}: «Оптимизация» opens its panel with the answer, «Что тяжёлое» and «Лимиты» ({u.get("tab")})')
         if not simple:
             ents, br = pick(pm)
             e.check((M in ents) == ('model' in WHAT[code]) and (not br or 'block' in WHAT[code]), f'«{code}»: a click on the model {"selects it" if "model" in WHAT[code] else "selects nothing"} ({sorted(ents)}, blocks {br})')

@@ -1602,8 +1602,9 @@ fn refresh_view(world: &mut World) {
     if s.ids.len() <= 400 {
         let ed = world.resource::<Editor>();
         // a side standing across the grid's axes: built pieces may have corners off whole units and still be
-        // square, and a built part's mitred corners and hips are meant to stand across
-        let built = |id: &u64| ed.doc.solid_owner(*id).and_then(|o| ed.doc.owner_kv(o)).is_some_and(|kv| kv.iter().any(|(k, _)| k == crate::build::parts::KEY));
+        // square, a built part's mitred corners and hips are meant to stand across, and so are the joints of a
+        // block cut to a shape
+        let built = |id: &u64| ed.doc.solid_owner(*id).and_then(|o| ed.doc.owner_kv(o)).is_some_and(|kv| kv.iter().any(|(k, _)| k == crate::build::parts::KEY || k == "rh_cut"));
         v.off_turn = s.ids.iter().filter(|id| !built(id)).filter_map(|id| ed.doc.solid(*id)).filter(|t| !brushedit::has_disp(t)).filter_map(|t| brushedit::parse(t)).filter(|solid| {
             crate::brush::solid_faces(solid).0.iter().any(|f| {
                 let (x, y) = (f.normal[0].abs(), f.normal[1].abs());

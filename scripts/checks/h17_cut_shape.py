@@ -281,6 +281,7 @@ try:
     ed.click('shape:do:keep', frames=10)
     check(wait(lambda: len(sel()['ids']) > 1), 'kept')
     after_cut('keep a notched outline', picked)
+    check(sel().get('off_turn') == 0, f'the card does not call the cut pieces turned off the right angle: {sel().get("off_turn")}')
     ed.key('Escape')
     cam([x0 + 128, y0 - 200, 300], [45, 90])
     ed.shot('d_top')

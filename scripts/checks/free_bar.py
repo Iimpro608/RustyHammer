@@ -4,6 +4,8 @@ from above at an angle, from straight in front, and close. For each the bar is s
 selection's box on screen and of every handle, and the topmost grip (the top face's, or the
 front's when the top is seen edge on) pressed and dragged while the bar is shown moves its face in one step
 (Ctrl+Z puts it back).
+The bar is only where its actions make sense: with the pipe picked it goes in «Оптимизация» (Alt+7) and comes
+back in «Всё» (Alt+1), and it is gone while a cordon or new water is being drawn.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python free_bar.py
 """
@@ -100,6 +102,40 @@ try:
     e.call(cmd='brush', op='round', shape='pipe', lo=[-128, -128, 0], hi=[128, 128, 128])
     for cam in CAMS:
         case(e, 'pipe', (0, -123, 64), cam)
+
+    # where the bar does not belong
+    PIPE = (0, -123, 64)
+    e.call(cmd='camera', **CAMS['above'])
+    mode = lambda: e.call(cmd='ui').get('work_mode')
+    gone = lambda: not F.until(lambda: e.rect('bar:area') is not None, 1.0, 0.05)
+
+    def shown(what):
+        ids = pick(e, PIPE)
+        until(lambda: e.rect('bar:area') is not None)
+        check(ids and e.rect('bar:area') is not None, f'{what}: the pipe picked, its bar shown')
+        return ids
+    shown('«Всё»')
+    send(e, {'key_down': 'Alt'}, {'key': '7'}, {'key_up': 'Alt'})
+    until(lambda: mode() == 'opt')
+    check(mode() == 'opt' and picked(e) and gone(), f'«Оптимизация»: the pipe still picked, no bar over it: mode {mode()}, picked {len(picked(e))}, bar {e.rect("bar:area")}')
+    print(e.shot('opt_no_bar'))
+    send(e, {'key_down': 'Alt'}, {'key': '1'}, {'key_up': 'Alt'})
+    until(lambda: mode() == 'all')
+    shown('back in «Всё»')
+    e.call(cmd='run', name='opt.cordon')
+    until(lambda: (e.call(cmd='ui').get('cordon') or {}).get('edit'))
+    check((e.call(cmd='ui').get('cordon') or {}).get('edit') and picked(e) and gone(), f'drawing a cordon: no bar over the picked pipe: bar {e.rect("bar:area")}')
+    print(e.shot('cordon_no_bar'))
+    keys(e, 'Escape')
+    until(lambda: not (e.call(cmd='ui').get('cordon') or {}).get('edit'))
+    shown('after the cordon')
+    e.call(cmd='water', op='draw', on=True)
+    until(lambda: (e.call(cmd='water', op='info') or {}).get('drawing'))
+    check((e.call(cmd='water', op='info') or {}).get('drawing') and picked(e) and gone(), f'drawing new water: no bar over the picked pipe: bar {e.rect("bar:area")}')
+    print(e.shot('water_no_bar'))
+    e.call(cmd='water', op='draw', on=False)
+    until(lambda: not (e.call(cmd='water', op='info') or {}).get('drawing'))
+    shown('after the water')
 finally:
     e.stop()
 F.finish()

@@ -88,12 +88,35 @@ pub struct Baked {
     by_mat: HashMap<String, Vec<usize>>,
     /// Displacement vertex positions (rounded) → (displacement, u, v); a point on the edge between two
     /// displacements is a vertex of both.
-    disp_at: HashMap<[i32; 3], Vec<(u32, u16, u16)>>,
+    disp_at: HashMap<[i32; 3], DispAt>,
     /// Per displacement: its lightmapped face and the vertex count per side.
     disps: Vec<(usize, usize)>,
     pub static_props: HashSet<(String, [i32; 3])>,
     pub light_origins: HashSet<[i32; 3]>,
     pub luxels: usize,
+}
+
+/// (displacement, u, v) of one vertex position. Most belong to a single displacement, so that one is kept
+/// inline; only the vertices on a border between displacements get a list.
+enum DispAt {
+    One((u32, u16, u16)),
+    Many(Vec<(u32, u16, u16)>),
+}
+
+impl DispAt {
+    fn push(&mut self, d: (u32, u16, u16)) {
+        match self {
+            DispAt::One(a) => *self = DispAt::Many(vec![*a, d]),
+            DispAt::Many(v) => v.push(d),
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, u16, u16)] {
+        match self {
+            DispAt::One(a) => std::slice::from_ref(a),
+            DispAt::Many(v) => v,
+        }
+    }
 }
 
 fn key3(p: Vec3) -> [i32; 3] {
@@ -204,7 +227,7 @@ impl Baked {
             faces.push(lf);
         }
         // displacements: vertex positions as the engine builds them, corner 0 at the start position
-        let mut disp_at = HashMap::new();
+        let mut disp_at: HashMap<[i32; 3], DispAt> = HashMap::new();
         let mut disps = Vec::new();
         for (di, dinfo) in bsp.disps.iter().enumerate() {
             let fi = set.faces.iter().position(|f| f.disp as i32 == di as i32);
@@ -232,7 +255,8 @@ impl Baked {
                     let flat = c[0].lerp(c[1], fv).lerp(c[3].lerp(c[2], fv), fu);
                     let Some(dv) = bsp.disp_verts.get(dinfo.vert_start as usize + v * n + u) else { continue };
                     let p = flat + sv(dv.vec) * dv.dist;
-                    disp_at.entry(key3(p)).or_insert_with(Vec::new).push((di as u32, u as u16, v as u16));
+                    let d = (di as u32, u as u16, v as u16);
+                    disp_at.entry(key3(p)).and_modify(|a| a.push(d)).or_insert(DispAt::One(d));
                 }
             }
             disps.push((lf, n));
@@ -249,13 +273,13 @@ impl Baked {
     fn disp_lookup(&self, p: Vec3) -> &[(u32, u16, u16)] {
         let k = key3(p);
         if let Some(v) = self.disp_at.get(&k) {
-            return v;
+            return v.as_slice();
         }
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(v) = self.disp_at.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                        return v;
+                        return v.as_slice();
                     }
                 }
             }

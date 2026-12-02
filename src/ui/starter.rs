@@ -121,7 +121,7 @@ pub fn system(
     let mut pick: Option<&'static str> = None;
     let mut close = false;
     let mut learn = false;
-    egui::Area::new(egui::Id::new("starter_tiles"))
+    let shown = egui::Area::new(egui::Id::new("starter_tiles"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(view.center().x, view.bottom() - 20.0))
@@ -173,6 +173,7 @@ pub fn system(
                 });
             });
         });
+    theme::mark(&ctx, "starter:panel", shown.response.rect);
     if close {
         st.closed.insert(path);
     }

@@ -262,6 +262,26 @@ editor at a time through ownport.
 
 Next step: after the merge with `shape`, take `points::Points` for the corner input. Arches smoothing.
 
+### After review of c7eac4d (02.12)
+- A refused pipe or dome no longer shows its old reason after a good one: `round.refused` is cleared when
+  a drag starts and when the shape is made. free_pipe 1b: refused, wall back to 16, a good pipe made 0.8 s
+  later by real input, `refused` stays empty.
+- Baked view: a displacement vertex keeps its single displacement inline (`DispAt::One`), a list only on a
+  border between tiles. 256 tiles of power 3 (16 641 vertices, 3 645 shared), draft BSP: load 9.0 → 6.9 ms
+  median, memory per loaded view 20.05 → 19.13 MB, the cut of all 32 768 ground triangles unchanged
+  (7.4–9.8 ms, noise).
+- Pipes saved before c7eac4d with corners snapped to the world: the feature was in no published build, so
+  no such maps exist; nothing to convert.
+- On a new map «Клавиши сейчас» stood over «С чего начать». The keys panel now stands on top of the starter
+  tiles when they reach its corner (1280×800 and 1600×900 checked by shots). text_fit missed it because it
+  compares text rows inside one box only; it now checks the panels over the view pair by pair (keys, starter
+  `starter:panel`, light switch, lesson cards, toast) on the start screen and with the toast up.
+- The bar over a selection is hidden in «Оптимизация» and while a cordon, new water or new ground is being
+  drawn (drawing tools already hid it). free_bar: pipe picked → Alt+7 no bar, Alt+1 bar back, cordon and
+  water drawing no bar, bar back after each.
+- Proof: cargo test 410 / 0 (2 ignored), free_pipe 75 / 0, free_dome 53 / 0, free_bar 48 / 0, text_fit 1600×900
+  7 / 0 and 1280×800 7 / 0.
+
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
 

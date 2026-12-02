@@ -3601,6 +3601,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }).collect()
             };
             let copied_blocks = solids.len();
+            {
+                let doc = &world.resource::<Editor>().doc;
+                crate::objhist::copied(olds.iter().zip(&solids).map(|(o, (n, _, _))| (crate::objhist::Key::S(*n), crate::objhist::thing_name(doc, crate::objhist::Key::S(*o)))).collect::<Vec<_>>());
+            }
             let (solids, ents, _, _) = crate::build::follow::follow(world, Some(&m), solids, ents);
             editor::apply_mixed(world, "Копия блоков", ents.clone(), solids)?;
             // the copy of the selection is selected; the copies of the blocks carried along are carried by it

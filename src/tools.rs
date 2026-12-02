@@ -464,6 +464,8 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
 #[derive(Resource, Default)]
 pub struct Clip {
     pub ents: Vec<Ent>,
+    /// What each was copied from, as the history names it.
+    pub from: Vec<String>,
     /// Bottom centre of what was copied, Source.
     pub anchor: [f32; 3],
 }
@@ -484,13 +486,14 @@ pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
     let anchor = to_source(Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5));
     let list: Vec<Ent> = ids.iter().map(|id| editor::clone_for_copy(&actions::get_ent(world, *id))).collect();
     let n = list.len();
-    world.insert_resource(Clip { ents: list, anchor });
+    let from = ids.iter().map(|id| crate::objhist::thing_name(&world.resource::<Editor>().doc, crate::objhist::Key::E(*id))).collect();
+    world.insert_resource(Clip { ents: list, from, anchor });
     crate::content::clip::mark_copy();
     Ok(json!({"copied": n, "anchor": anchor}))
 }
 
 pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
-    let clip = world.get_resource::<Clip>().filter(|c| !c.ents.is_empty()).map(|c| (c.ents.clone(), c.anchor)).ok_or("the clipboard is empty")?;
+    let clip = world.get_resource::<Clip>().filter(|c| !c.ents.is_empty()).map(|c| (c.ents.clone(), c.anchor, c.from.clone())).ok_or("the clipboard is empty")?;
     let d = [at[0] - clip.1[0], at[1] - clip.1[1], at[2] - clip.1[2]];
     let mut states = Vec::new();
     let mut ids = Vec::new();
@@ -502,6 +505,7 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
         ids.push(id);
         states.push((id, Some(e)));
     }
+    crate::objhist::copied(ids.iter().zip(&clip.2).map(|(n, f)| (crate::objhist::Key::E(*n), f.clone())).collect::<Vec<_>>());
     let r = actions::edited(world, "Вставка", states)?;
     world.resource_mut::<Selection>().ids = ids.iter().copied().collect();
     Ok(r)

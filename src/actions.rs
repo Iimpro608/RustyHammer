@@ -2124,6 +2124,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 new_ids.push(nid);
                 states.push((nid, Some(e)));
             }
+            {
+                let doc = &world.resource::<Editor>().doc;
+                crate::objhist::copied(ids.iter().zip(&new_ids).map(|(o, n)| (crate::objhist::Key::E(*n), crate::objhist::thing_name(doc, crate::objhist::Key::E(*o)))).collect::<Vec<_>>());
+            }
             let r = edited(world, "Копия", states)?;
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             crate::repeat::copied_things(ids.clone(), new_ids);

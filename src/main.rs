@@ -647,7 +647,7 @@ fn main() {
 /// The things' histories go to disk before the editor stops.
 fn objhist_on_exit(world: &mut World) {
     if world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty()) {
-        objhist::flush_now(world);
+        objhist::shutdown(world);
     }
 }
 

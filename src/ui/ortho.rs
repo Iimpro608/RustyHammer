@@ -105,11 +105,14 @@ pub struct View {
     /// Things drawn last frame, for the `ui` report.
     pub drawn: usize,
     pub dots: usize,
+    /// What the pointer was over last frame: a thing, or a block; for the `ui` report.
+    pub hover: Option<u64>,
+    pub hover_block: Option<u64>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { on: false, center: (0.0, 0.0), scale: 0.06, follow: true, depth: 1500.0, at: 0.0, drag: None, arrange: false, drawn: 0, dots: 0 }
+        Self { on: false, center: (0.0, 0.0), scale: 0.06, follow: true, depth: 1500.0, at: 0.0, drag: None, arrange: false, drawn: 0, dots: 0, hover: None, hover_block: None }
     }
 }
 
@@ -530,10 +533,23 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         };
         u.extra.ortho.v[ai].drag = Some(d);
     }
+    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     if let (Some(Drag::Boxed { start }), Some(p)) = (&u.extra.ortho.v[ai].drag, resp.interact_pointer_pos()) {
         let r = Rect::from_two_pos(*start, p);
-        painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(226, 176, 92, 26));
-        painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+        if a == Axis::Top {
+            // the top view's frame is counted and applied by the world, as the 3D view's is
+            let v = &u.extra.ortho.v[ai];
+            let (w0, w1) = (to_world(v, rect, *start), to_world(v, rect, p));
+            u.frame.top_req = Some((bevy::math::Vec2::new(w0.0, w0.1), bevy::math::Vec2::new(w1.0, w1.1), super::frame::Op::of(shift, ctrl)));
+            if u.frame.over == Some(super::frame::Over::Top) {
+                super::frame::paint(&painter, r, &u.frame);
+            } else {
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+            }
+        } else {
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(226, 176, 92, 26));
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+        }
     }
     if resp.drag_stopped() {
         let end = resp.interact_pointer_pos().or(hover);
@@ -561,6 +577,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                     let req = crate::brushes::BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some(n.map(|x| x as f64)), dist: Some((d * out) as f64), ..Default::default() };
                     cx.actions.push(Action::Brush(req));
                 }
+            }
+            (Some(Drag::Boxed { start }), Some(p)) if a == Axis::Top => {
+                let (w0, w1) = (to_world(v, rect, *start), to_world(v, rect, p));
+                u.frame.top_req = None;
+                u.frame.top_done = Some((bevy::math::Vec2::new(w0.0, w0.1), bevy::math::Vec2::new(w1.0, w1.1), super::frame::Op::of(shift, ctrl)));
             }
             (Some(Drag::Boxed { start }), Some(p)) => {
                 let r = Rect::from_two_pos(*start, p);
@@ -652,6 +673,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     let v = &mut u.extra.ortho.v[ai];
     v.drawn = drawn;
     v.dots = dots;
+    v.hover = hovered_id;
+    v.hover_block = brush_under;
 }
 
 /// Drawn and pickable in 2D exactly as in 3D: not hidden, its layer on, the only-mine filter; selected things always.

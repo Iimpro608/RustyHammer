@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ent {
     /// Keyvalues in file order, `id` included.
     pub kv: Vec<(String, String)>,
@@ -57,7 +57,7 @@ impl Ent {
 }
 
 /// An entity's own part: keyvalues (with `id` for one of the file) and its connections block as written.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Head {
     pub kv: Vec<(String, String)>,
     pub conn: String,
@@ -189,6 +189,11 @@ fn solid_spans(block: &str) -> Vec<Range<usize>> {
 }
 
 /// The number of an `"id"` line, however key and value are spaced.
+/// Every `"id"` in a block's text: a brush's own and its sides'.
+pub fn text_ids(text: &str) -> Vec<u64> {
+    text.lines().filter_map(line_id).collect()
+}
+
 fn line_id(line: &str) -> Option<u64> {
     match crate::brushedit::kv_parts(line) {
         Some((_, "id", v, _)) => v.trim().parse().ok(),
@@ -216,6 +221,7 @@ fn connections_block(subs: &str) -> String {
     }
     out
 }
+
 
 /// The `id` of a solid block: its first id line (the sides' ids come after it).
 pub fn solid_id(text: &str) -> Option<u64> {
@@ -263,6 +269,85 @@ pub struct Doc {
     pub opened: u64,
     /// Size and time of `path` on disk when it was read or last written here; None when not known.
     pub disk: Option<Stamp>,
+    /// In shared editing new ids come from a range the server gave this editor, so two editors never
+    /// make the same id: next free one and the end of the range.
+    lease: Option<(u64, u64)>,
+    /// A range already given for when this one runs out.
+    lease_next: Option<(u64, u64)>,
+    /// In shared editing: the state each touched thing had before its first change since the last take,
+    /// so the changes go out as (before, after) whatever path made them.
+    net: Option<BTreeMap<NetKey, NetState>>,
+    /// Texts kept beside the map rather than in it (the groups file), by name; shared like the map.
+    asides: BTreeMap<String, String>,
+    /// The `cordons` block and old top-level `cordon` blocks as read.
+    cordon_ranges: Vec<Range<usize>>,
+    /// The cordons as edited here, the whole block; None while untouched, so the file's own text is kept.
+    cordon_set: Option<Option<String>>,
+    cordon_rev: u64,
+}
+
+/// One thing of the document as shared editing names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "k", content = "v", rename_all = "snake_case")]
+pub enum NetKey {
+    /// A point entity, or a brush entity of the file (its keyvalues and outputs).
+    Ent(u64),
+    Solid(u64),
+    /// A keyvalue of the world block, by its lower-case name.
+    World(String),
+    /// Keyvalues and outputs of a brush entity made in the editor.
+    Head(u64),
+    /// A text kept beside the map (see `Doc::aside`).
+    Aside(String),
+}
+
+impl NetKey {
+    /// The thing a person can hold: entities and brushes by id; world keys are nobody's.
+    pub fn held_id(&self) -> Option<u64> {
+        match self {
+            NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) => Some(*id),
+            NetKey::World(_) | NetKey::Aside(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "k", content = "v", rename_all = "snake_case")]
+pub enum NetState {
+    Ent(Option<Ent>),
+    /// Text (none: no such brush) and the owner a new one is made with.
+    Solid(Option<String>, SolidOwner),
+    World(Option<String>),
+    Head(Option<Head>),
+    Aside(Option<String>),
+}
+
+impl NetState {
+    /// Same state for the purpose of checking a change: a brush's owner counts only for one being made.
+    pub fn same(&self, o: &NetState) -> bool {
+        match (self, o) {
+            (NetState::Solid(a, _), NetState::Solid(b, _)) => a == b,
+            _ => self == o,
+        }
+    }
+
+    pub fn exists(&self) -> bool {
+        match self {
+            NetState::Ent(e) => e.is_some(),
+            NetState::Solid(t, _) => t.is_some(),
+            NetState::World(v) => v.is_some(),
+            NetState::Head(h) => h.is_some(),
+            NetState::Aside(t) => t.is_some(),
+        }
+    }
+
+    /// Whether the state fits the key it is sent for.
+    pub fn fits(&self, key: &NetKey) -> bool {
+        matches!(
+            (key, self),
+            (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_)) | (NetKey::Aside(_), NetState::Aside(_))
+        )
+    }
 }
 
 /// Size and modification time of a file.
@@ -465,7 +550,11 @@ impl Doc {
         let mut solids = BTreeMap::new();
         let mut world_close = None;
         let mut world_head = None;
+        let mut cordon_ranges = Vec::new();
         for (name, r) in blocks {
+            if name.eq_ignore_ascii_case("cordons") || name.eq_ignore_ascii_case("cordon") {
+                cordon_ranges.push(r.clone());
+            }
             if r.start > pos {
                 segs.push(Seg::Raw(pos..r.start));
             }
@@ -513,7 +602,34 @@ impl Doc {
             segs.push(Seg::Raw(pos..text.len()));
         }
         let epoch = EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Doc { path, text, segs, slots, order, next_id: max_id + 1, nl, solids, world_close, world_head, world_set: BTreeMap::new(), ch_ents: BTreeSet::new(), ch_solids: BTreeSet::new(), disk: None, epoch, opened: epoch, heads_rev: next_heads(), solids_rev: next_heads(), links_rev: next_heads() })
+        Ok(Doc {
+            path,
+            text,
+            segs,
+            slots,
+            order,
+            next_id: max_id + 1,
+            nl,
+            solids,
+            world_close,
+            world_head,
+            world_set: BTreeMap::new(),
+            ch_ents: BTreeSet::new(),
+            ch_solids: BTreeSet::new(),
+            disk: None,
+            epoch,
+            opened: epoch,
+            heads_rev: next_heads(),
+            solids_rev: next_heads(),
+            links_rev: next_heads(),
+            lease: None,
+            lease_next: None,
+            asides: BTreeMap::new(),
+            net: None,
+            cordon_ranges,
+            cordon_set: None,
+            cordon_rev: 0,
+        })
     }
 
     /// The file as it was read or last saved.
@@ -562,6 +678,7 @@ impl Doc {
         if [key, value.as_deref().unwrap_or("")].iter().any(|s| s.contains(['"', '\n', '\r'])) {
             return Err(format!("«{key}»: кавычки и переносы строк в ключах и значениях VMF не допускаются"));
         }
+        self.net_note(NetKey::World(key.to_ascii_lowercase()));
         let file = self.world_key_file(key);
         let name = self.world_set.keys().find(|k| k.eq_ignore_ascii_case(key)).cloned().unwrap_or_else(|| key.to_string());
         match value {
@@ -602,23 +719,257 @@ impl Doc {
     }
 
     pub fn alloc_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.peek_id();
+        self.reserve_to(id);
         id
     }
 
     /// The id `alloc_id` would give next, for work planned on a shared borrow; [`Self::reserve_to`] then
     /// takes the ids it used.
     pub fn peek_id(&self) -> u64 {
-        self.next_id
+        match (self.lease, self.lease_next) {
+            (Some((n, end)), _) if n < end => n,
+            (_, Some((n, _))) => n,
+            // out of range with none to follow: ids past the range may be another editor's, so shared
+            // editing asks for the next range long before this
+            (Some((n, _)), None) => n,
+            (None, _) => self.next_id,
+        }
     }
 
     pub fn reserve_to(&mut self, last: u64) {
         self.next_id = self.next_id.max(last + 1);
+        self.lease_take(last);
+    }
+
+    /// Notes that `id` is used: within this editor's range the next free id moves past it.
+    fn lease_take(&mut self, id: u64) {
+        if let Some((n, end)) = self.lease.as_mut() {
+            if id >= *n && id < *end {
+                *n = id + 1;
+            }
+        }
+        if let Some((a, end)) = self.lease_next {
+            if id >= a && id < end {
+                self.lease = Some((id + 1, end));
+                self.lease_next = None;
+            }
+        }
+        if self.lease.is_some_and(|(n, end)| n >= end) {
+            if let Some(next) = self.lease_next.take() {
+                self.lease = Some(next);
+            }
+        }
+    }
+
+    /// Shared editing: new ids come from `[start, end)` from now on; a range given while one is in use
+    /// waits until that one runs out.
+    pub fn give_lease(&mut self, start: u64, end: u64) {
+        match self.lease {
+            Some((n, e)) if n < e => self.lease_next = Some((start, end)),
+            _ => self.lease = Some((start, end)),
+        }
+    }
+
+    /// Ids left in the ranges given; none outside shared editing.
+    pub fn lease_left(&self) -> Option<u64> {
+        let a = self.lease.map(|(n, e)| e.saturating_sub(n))?;
+        Some(a + self.lease_next.map(|(n, e)| e.saturating_sub(n)).unwrap_or(0))
+    }
+
+    pub fn has_lease_next(&self) -> bool {
+        self.lease_next.is_some()
+    }
+
+    /// Above every id in the map or made since: where the server starts giving ranges.
+    pub fn id_floor(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Starts or stops keeping before-states for shared editing.
+    pub fn track_net(&mut self, on: bool) {
+        self.net = if on { Some(self.net.take().unwrap_or_default()) } else { None };
+    }
+
+    /// Whether `key` changed here since the last take.
+    pub fn net_touched(&self, key: &NetKey) -> bool {
+        self.net.as_ref().is_some_and(|m| m.contains_key(key))
+    }
+
+    /// What changed since the last take: key, before, after; things changed and changed back are left out.
+    pub fn take_net(&mut self) -> Vec<(NetKey, NetState, NetState)> {
+        let Some(m) = self.net.as_mut() else { return Vec::new() };
+        let m = std::mem::take(m);
+        m.into_iter()
+            .filter_map(|(k, before)| {
+                let after = self.net_state(&k);
+                (!before.same(&after)).then_some((k, before, after))
+            })
+            .collect()
+    }
+
+    fn net_note(&mut self, key: NetKey) {
+        if self.net.as_ref().is_some_and(|m| !m.contains_key(&key)) {
+            let st = self.net_state(&key);
+            if let Some(m) = self.net.as_mut() {
+                m.insert(key, st);
+            }
+        }
+    }
+
+    /// The state of one thing as shared editing sends it.
+    pub fn net_state(&self, key: &NetKey) -> NetState {
+        match key {
+            NetKey::Ent(id) => NetState::Ent(self.get(*id).cloned()),
+            NetKey::Solid(id) => NetState::Solid(self.solid(*id).map(str::to_string), self.solid_owner(*id).cloned().unwrap_or(SolidOwner::World)),
+            NetKey::World(k) => NetState::World(self.world_key(k)),
+            NetKey::Head(id) => NetState::Head(if self.get(*id).is_some() { None } else { self.head(*id) }),
+            NetKey::Aside(k) => NetState::Aside(self.asides.get(k).cloned()),
+        }
+    }
+
+    /// Puts one thing into `state` without noting it as a change of this editor. Returns the brushes whose
+    /// drawing it touched (a brush itself, or the brushes of a brush entity whose keys changed).
+    pub fn apply_net(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
+        let saved = self.net.take();
+        let r = self.apply_net_inner(key, state);
+        self.net = saved;
+        r
+    }
+
+    /// [`Self::apply_net`] noted as a change of this editor, as if it were made here.
+    pub fn apply_noted(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
+        self.apply_net_inner(key, state)
+    }
+
+    /// How many things changed here since the last take.
+    pub fn net_touched_any(&self) -> usize {
+        self.net.as_ref().map_or(0, |m| m.len())
+    }
+
+    fn apply_net_inner(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
+        match (key, state) {
+            (NetKey::Ent(id), NetState::Ent(e)) => {
+                if self.get(*id).is_some() && e.is_none() && !self.is_point(*id) {
+                    return Err(format!("{id}: a brush entity goes away with its brushes"));
+                }
+                if e.is_some() && self.solids.contains_key(id) {
+                    return Err(format!("id {id} is a brush"));
+                }
+                self.put(*id, e.clone())?;
+                Ok(self.solids.iter().filter(|(_, s)| s.owner == SolidOwner::Entity(*id)).map(|(k, _)| *k).collect())
+            }
+            (NetKey::Solid(id), NetState::Solid(t, owner)) => {
+                if let Some(t) = t {
+                    if solid_id(t) != Some(*id) {
+                        return Err(format!("brush {id}: its text carries another id"));
+                    }
+                }
+                if self.solids.contains_key(id) {
+                    self.put_solid(*id, t.clone())?;
+                } else if let Some(t) = t {
+                    self.add_solid(*id, t.clone(), owner.clone())?;
+                }
+                Ok(vec![*id])
+            }
+            (NetKey::World(k), NetState::World(v)) => self.set_world_key(k, v.clone()).map(|_| Vec::new()),
+            (NetKey::Head(id), NetState::Head(Some(h))) => self.set_head(*id, h),
+            (NetKey::Head(_), NetState::Head(None)) => Ok(Vec::new()),
+            (NetKey::Aside(k), NetState::Aside(t)) => {
+                self.set_aside(k, t.clone());
+                Ok(Vec::new())
+            }
+            _ => Err(format!("{key:?}: a state of another kind")),
+        }
+    }
+
+    /// A fingerprint of what the map holds, the same for two documents with the same things in them however
+    /// each came to be (read from a file, or made by changes): entities by id with their keyvalues and child
+    /// blocks, brushes by id with their text and entity, world keyvalues. It walks the whole map: for checks
+    /// and saves, not for every frame.
+    pub fn digest(&self) -> String {
+        let mut h = crate::collab::sha::Sha256::new();
+        let field = |h: &mut crate::collab::sha::Sha256, s: &str| {
+            h.update(s.replace("\r\n", "\n").as_bytes());
+            h.update(b"\0");
+        };
+        // a brush entity made here and the same one read back from the file are kept differently: both are
+        // counted by their keyvalues and outputs, their brushes with the brushes
+        let mut brush_ents: BTreeSet<u64> = BTreeSet::new();
+        for (id, s) in &self.slots {
+            let Some(e) = &s.cur else { continue };
+            if !s.point {
+                if !self.emptied(*id) {
+                    brush_ents.insert(*id);
+                }
+                continue;
+            }
+            field(&mut h, &format!("E{id}"));
+            for (k, v) in &e.kv {
+                field(&mut h, k);
+                field(&mut h, v);
+            }
+            field(&mut h, &e.subs);
+        }
+        let mut news: BTreeSet<u64> = BTreeSet::new();
+        for (id, s) in &self.solids {
+            let Some(t) = &s.cur else { continue };
+            field(&mut h, &format!("S{id}:{}", s.owner.entity().unwrap_or(0)));
+            field(&mut h, t);
+            if let SolidOwner::New { id: e, .. } = &s.owner {
+                news.insert(*e);
+            }
+        }
+        brush_ents.extend(news);
+        for id in brush_ents {
+            let Some(hd) = self.head(id) else { continue };
+            field(&mut h, &format!("B{id}"));
+            for (k, v) in hd.kv.iter().filter(|(k, _)| k != "id") {
+                field(&mut h, k);
+                field(&mut h, v);
+            }
+            let conn: Vec<&str> = hd.conn.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            field(&mut h, &conn.join("
+"));
+        }
+        let mut keys: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(r) = self.world_head.clone() {
+            for (k, _) in self.text[r].lines().filter_map(kv_line) {
+                if let Some(v) = self.world_key(&k) {
+                    keys.insert(k.to_ascii_lowercase(), v);
+                }
+            }
+        }
+        for (k, v) in &self.world_set {
+            keys.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        for (k, v) in keys {
+            field(&mut h, &format!("W{k}"));
+            field(&mut h, &v);
+        }
+        h.hex()
+    }
+
+    /// A text kept beside the map, such as the groups file.
+    pub fn aside(&self, name: &str) -> Option<&str> {
+        self.asides.get(name).map(String::as_str)
+    }
+
+    /// Sets a text kept beside the map. It is not part of the map's file and does not make it unsaved.
+    pub fn set_aside(&mut self, name: &str, text: Option<String>) {
+        if self.asides.get(name) == text.as_ref() {
+            return;
+        }
+        self.net_note(NetKey::Aside(name.to_string()));
+        match text {
+            Some(t) => self.asides.insert(name.to_string(), t),
+            None => self.asides.remove(name),
+        };
     }
 
     /// Sets the state of a point entity: `None` removes it, an unknown id adds it.
     pub fn put(&mut self, id: u64, ent: Option<Ent>) -> Result<(), String> {
+        self.net_note(NetKey::Ent(id));
         let before = self.link_sig(id);
         let r = self.put_inner(id, ent);
         self.heads_rev = next_heads();
@@ -670,6 +1021,7 @@ impl Doc {
                 self.slots.insert(id, Slot { orig: None, cur: Some(e), point: true });
                 self.order.push(id);
                 self.next_id = self.next_id.max(id + 1);
+                self.lease_take(id);
                 Ok(())
             }
         }
@@ -717,6 +1069,7 @@ impl Doc {
             return Ok(self.solids.iter().filter(|(_, s)| s.owner == SolidOwner::Entity(id)).map(|(k, _)| *k).collect());
         }
         let kv: Vec<(String, String)> = h.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        self.net_note(NetKey::Head(id));
         self.heads_rev = next_heads();
         self.links_rev = next_heads();
         let mut touched = Vec::new();
@@ -831,7 +1184,11 @@ impl Doc {
 
     /// Sets the text of a brush (its `id` stays the slot's); `None` removes it.
     pub fn put_solid(&mut self, id: u64, text: Option<String>) -> Result<(), String> {
-        let s = self.solids.get_mut(&id).ok_or_else(|| format!("brush {id} is not in the map"))?;
+        if !self.solids.contains_key(&id) {
+            return Err(format!("brush {id} is not in the map"));
+        }
+        self.net_note(NetKey::Solid(id));
+        let s = self.solids.get_mut(&id).unwrap();
         if s.owner != SolidOwner::World {
             self.heads_rev = next_heads();
             // removing or restoring a brush can take its entity away or bring it back
@@ -855,8 +1212,10 @@ impl Doc {
         if self.solids.contains_key(&id) || self.slots.contains_key(&id) {
             return Err(format!("id {id} is taken"));
         }
+        self.net_note(NetKey::Solid(id));
         if let SolidOwner::New { id: e, .. } = &owner {
             self.next_id = self.next_id.max(e + 1);
+            self.lease_take(*e);
         }
         if owner != SolidOwner::World {
             self.heads_rev = next_heads();
@@ -864,6 +1223,7 @@ impl Doc {
         }
         self.solids_rev = next_heads();
         self.next_id = self.next_id.max(id + 1);
+        self.lease_take(id);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         self.ch_solids.insert(id);
         Ok(())
@@ -906,7 +1266,27 @@ impl Doc {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.ch_ents.is_empty() || !self.ch_solids.is_empty() || !self.world_set.is_empty()
+        !self.ch_ents.is_empty() || !self.ch_solids.is_empty() || !self.world_set.is_empty() || self.cordon_set.is_some()
+    }
+
+    /// The cordon blocks' text: as edited here, else as the file has them.
+    pub fn cordons_text(&self) -> Option<String> {
+        match &self.cordon_set {
+            Some(t) => t.clone(),
+            None if self.cordon_ranges.is_empty() => None,
+            None => Some(self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect()),
+        }
+    }
+
+    /// Replaces the cordon blocks with `text` (the whole `cordons` block), or takes them out with None.
+    pub fn set_cordons(&mut self, text: Option<String>) {
+        self.cordon_set = Some(text);
+        self.cordon_rev += 1;
+    }
+
+    /// Changes with every cordon edit.
+    pub fn cordons_rev(&self) -> u64 {
+        self.cordon_rev
     }
 
     pub fn changed_solid_count(&self) -> usize {
@@ -1140,16 +1520,28 @@ impl Doc {
         let last_entity = self.segs.iter().rposition(|s| matches!(s, Seg::Entity { .. }));
         let sp = self.splices();
         let mut out = String::with_capacity(self.text.len() + 4096);
-        let added: Vec<&Ent> = self
+        // by id: in shared editing new things reach each editor in its own order, and all of them must write
+        // the same file; alone, ids grow with every new thing, so this is the order they were made in
+        let mut added: Vec<(u64, &Ent)> = self
             .order
             .iter()
             .filter_map(|id| {
                 let s = &self.slots[id];
-                if s.orig.is_none() { s.cur.as_ref() } else { None }
+                if s.orig.is_none() { s.cur.as_ref().map(|e| (*id, e)) } else { None }
             })
             .collect();
+        added.sort_by_key(|(id, _)| *id);
+        let added: Vec<&Ent> = added.into_iter().map(|(_, e)| e).collect();
         for (i, seg) in self.segs.iter().enumerate() {
             match seg {
+                Seg::Raw(r) if self.cordon_set.is_some() && self.cordon_ranges.contains(r) => {
+                    // the edited block goes where the first one was; the old ones go
+                    if self.cordon_ranges.first() == Some(r) {
+                        if let Some(Some(t)) = &self.cordon_set {
+                            out.push_str(t);
+                        }
+                    }
+                }
                 Seg::Raw(r) => self.copy_spliced(&mut out, r.clone(), &sp),
                 Seg::Entity { range, id } => {
                     let s = &self.slots[id];
@@ -1185,6 +1577,11 @@ impl Doc {
             }
             out.push_str(&self.new_brush_entities());
         }
+        if self.cordon_ranges.is_empty() {
+            if let Some(Some(t)) = &self.cordon_set {
+                out.push_str(t);
+            }
+        }
         out
     }
 
@@ -1193,6 +1590,10 @@ impl Doc {
         let mut fresh = Doc::from_text(self.path.clone(), text)?;
         fresh.disk = self.disk;
         fresh.opened = self.opened;
+        fresh.lease = self.lease;
+        fresh.lease_next = self.lease_next;
+        fresh.asides = std::mem::take(&mut self.asides);
+        fresh.net = self.net.take();
         *self = fresh;
         Ok(())
     }
@@ -1511,6 +1912,8 @@ mod tests {
         let back = Doc::from_text("x.vmf".into(), out).unwrap();
         assert_eq!(back.head(nid).unwrap(), h);
         assert_eq!(back.solid_owner(a), Some(&SolidOwner::Entity(nid)));
+        // made here or read back from the file, it is the same map
+        assert_eq!(back.digest(), d.digest());
         assert!(d.heads().iter().any(|(id, x)| *id == nid && x.get("targetname") == Some("gate")));
         assert!(d.set_head(999, &h).is_err());
         let mut bad = h.clone();

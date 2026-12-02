@@ -146,6 +146,9 @@ fn busy(world: &World) -> Option<&'static str> {
     if world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.busy()) {
         return Some("light");
     }
+    if world.get_resource::<crate::lit::Lit>().is_some_and(|l| l.adapting()) {
+        return Some("exposure");
+    }
     if world.get_resource::<crate::minimap::Minimap>().is_some_and(|m| m.busy || m.queued) {
         return Some("minimap");
     }

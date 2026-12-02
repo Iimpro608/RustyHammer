@@ -50,6 +50,10 @@ impl Editor {
 
     /// Something is not yet durable: unwritten changes, or written but not recorded.
     pub fn needs_save(&self) -> bool {
+        // a shared map is saved by its server; this copy is only what this editor sees of it
+        if crate::collab::client::shared() {
+            return false;
+        }
         self.doc.is_dirty() || self.unrecorded.is_some() || !self.forget.is_empty()
     }
 }
@@ -801,6 +805,8 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
     });
+    // in shared editing a step goes back only over the things as it left them
+    let blocked = blocked.or_else(|| crate::collab::client::undo_refusal(world, &g, redo));
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();
         h.failed = Some(why);
@@ -937,7 +943,7 @@ pub fn ground_origin(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Vec3
     let p = world.resource::<Ents>().pick.get(&id)?.clone();
     let g = crate::ground::under(world, id, skip)?;
     let origin = p.world_from_local.transform_point3(Vec3::ZERO);
-    Some(origin + Vec3::Y * (g.y - p.lo.y))
+    Some(origin + Vec3::Y * (g.y + crate::ground::lift_of(world, id) - p.lo.y))
 }
 
 pub fn snap_value(v: f32, step: f32) -> f32 {

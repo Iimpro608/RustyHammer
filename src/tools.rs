@@ -170,7 +170,7 @@ pub fn scatter(world: &mut World, a: ScatterArgs) -> ActionResult {
             let turn = angles_to_quat(0.0, yaw, 0.0);
             let rot = if a.tilt { Quat::from_rotation_arc(Vec3::Y, n) * turn } else { turn };
             let up = rot * Vec3::Y;
-            let origin = p + up * (-info.min.y * s);
+            let origin = p + up * (info.rest_lift - info.min.y * s);
             let ang = quat_to_angles(rot);
             let mut e = editor::new_prop(cls, m, to_source(origin), [r2(ang[0]), r2(ang[1]), r2(ang[2])], 0);
             if (s - 1.0).abs() > 1e-3 {
@@ -276,7 +276,7 @@ pub fn align_to_ground(world: &mut World, ids: &[u64]) -> ActionResult {
         let a = e.vec3("angles").unwrap_or([0.0; 3]);
         let rot = Quat::from_rotation_arc(Vec3::Y, n) * angles_to_quat(0.0, a[1], 0.0);
         let up = rot * Vec3::Y;
-        let origin = ground + up * (-p.local_min.y * tf.scale.x);
+        let origin = ground + up * (crate::ground::lift_of(world, *id) - p.local_min.y * tf.scale.x);
         let mut e2 = e.clone();
         let ang = quat_to_angles(rot);
         e2.set("origin", fmt_vec3(to_source(origin)));
@@ -371,14 +371,18 @@ impl Groups {
         out
     }
 
-    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
-        let Some(f) = &self.file else { return Ok(()) };
+    pub fn text(&self, doc: &crate::doc::Doc) -> String {
         let groups: Vec<Value> = self
             .list
             .values()
             .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
             .collect();
-        crate::settings::write_atomic(f, &serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default())
+        serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default()
+    }
+
+    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
+        let Some(f) = &self.file else { return Ok(()) };
+        crate::settings::write_atomic(f, &self.text(doc))
     }
 }
 
@@ -448,6 +452,9 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
         return Err(format!("группы не записаны: {e}"));
     }
     let n = g.list.len();
+    // kept with the document too: shared editing sends it like any other change
+    let text = g.text(&world.resource::<Editor>().doc);
+    world.resource_mut::<Editor>().doc.set_aside(crate::collab::server::GROUPS, Some(text));
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))
 }
@@ -478,6 +485,7 @@ pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
     let list: Vec<Ent> = ids.iter().map(|id| editor::clone_for_copy(&actions::get_ent(world, *id))).collect();
     let n = list.len();
     world.insert_resource(Clip { ents: list, anchor });
+    crate::content::clip::mark_copy();
     Ok(json!({"copied": n, "anchor": anchor}))
 }
 

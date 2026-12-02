@@ -670,6 +670,7 @@ pub enum Action {
     House(crate::build::HouseReq),
     /// «Что тяжёлое»: what makes the map heavy (op heavy|wait; measure, view, top, open, refresh, heat).
     Opt(crate::opt::OptReq),
+    Cordon(crate::cordon::CordonReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -734,6 +735,8 @@ pub enum Action {
     /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
     /// stroke), reattach (overlay), info, materials (query).
     Decal(crate::decal::DecalReq),
+    /// Shared editing: join (addr, code, name), leave, status, save, digest, save_copy (path), drop.
+    Collab(crate::collab::client::CollabReq),
     Quit,
 }
 
@@ -838,7 +841,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -848,6 +851,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
+                | Action::Collab(_)
         )
     }
 }
@@ -900,6 +904,8 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Вырезать форму»: an outline on any face of a block, cut through it or kept.
+    ShapeCut,
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
     Decal,
@@ -1022,6 +1028,10 @@ struct ShotJob {
 
 #[derive(Component)]
 pub struct ShotCam;
+
+/// A shot in the editor's even light, whatever light the view has.
+#[derive(Component)]
+pub struct EvenShot;
 
 pub fn camera_json(tf: &Transform, ctl: &CamCtl) -> Value {
     let p = tf.translation;
@@ -1290,7 +1300,7 @@ fn status(world: &mut World) -> Value {
         v["light_check"] = c.json();
     }
     if let Some(l) = world.get_resource::<crate::lit::Lit>() {
-        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
+        v["light"] = json!({"mode": l.mode.label(), "overlay": l.overlay, "quality": l.quality, "status": crate::lit::status(l), "error": l.error, "exposure": l.exposure, "brighter": l.brighter, "lift": l.lift(), "farz": l.farz, "busy": l.busy(), "bsp": l.bake.as_ref().map(|b| b.path.display().to_string()), "moons": moons, "shadow_lights": shadow_lights, "shadow_cap": l.shadow_cap, "glows": glows});
     }
     if let Some(r) = world.get_resource::<crate::Restore>() {
         v["restore_offer"] = json!({"file": r.file.display().to_string(), "age_min": r.age_min, "same_map": r.same, "changes": r.count(), "brushes": r.solids.len(), "world": r.world.len()});
@@ -1456,6 +1466,16 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
 }
 
+/// Actions that put another map in the editor's place.
+fn replaces_map(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::Open { .. } | Action::NewMap(_) => true,
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
     if let Some(mut r) = brush_route(world, &action) {
@@ -1467,6 +1487,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
+        finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        return None;
+    }
+    if let Some(what) = crate::collab::client::unshared_action(&action) {
+        let text = crate::collab::client::not_shared_text(what);
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
+        return None;
     }
     let hiding = crate::hidden::before(world, &action);
     if let Some(r) = crate::hidden::undo_redo(world, &action) {
@@ -1481,6 +1511,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),
         Action::Opt(req) => crate::opt::op(world, req),
+        Action::Cordon(req) => crate::cordon::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
@@ -1531,8 +1562,6 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let mut img = Image::new_target_texture(size.0, size.1, TextureFormat::Bgra8UnormSrgb, None);
             img.texture_descriptor.usage |= TextureUsages::COPY_SRC;
             let image = world.resource_mut::<Assets<Image>>().add(img);
-            // the game-light views shade by their own lights: even light only replaces the flat view's night
-            let even = even && world.get_resource::<crate::lit::Lit>().is_none_or(|l| l.mode == crate::lit::Mode::Flat);
             let (fog, sky) = if even { (None, None) } else { crate::env::copy_view_env(world, cam) };
             let clear = if even { ClearColorConfig::Custom(world.resource::<crate::env::EnvState>().day_clear) } else { ClearColorConfig::default() };
             let cam = world
@@ -1549,7 +1578,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 ))
                 .id();
             if even {
-                world.entity_mut(cam).insert(AmbientLight::default());
+                // alpha −3: wf.wgsl draws the editor's even light and leaves out a moon this view may still see (the
+                // game view's shadowed moon stands on layer 0 too); lit.rs keeps its game flag off this camera
+                world.entity_mut(cam).insert((AmbientLight { color: Color::linear_rgba(0.0, 0.0, 0.0, -3.0), brightness: 1.0, ..default() }, EvenShot));
             }
             if let Some(f) = fog {
                 world.entity_mut(cam).insert(f);
@@ -1643,6 +1674,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
+        // a shared map is written by its server
+        Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
+        Action::Collab(r) => crate::collab::client::request(world, r),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
@@ -2535,6 +2569,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "shapecut" | "shape" => Some(ToolReq::ShapeCut),
                 "ladder" => Some(ToolReq::Ladder),
                 "decal" => Some(ToolReq::Decal),
                 _ => None,

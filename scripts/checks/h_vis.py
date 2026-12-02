@@ -2,7 +2,6 @@
 click cuts the wall behind it; a click on a built wall covered by an ordinary brush cuts nothing.
 usage: h_vis.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 MAP = f'{W}/maps/h_vis.vmf'

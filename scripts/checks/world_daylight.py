@@ -1,8 +1,8 @@
 """«Править при свете / Как в игре» on a dark map, driven by real input on a sandbox copy of Widows Field.
 
-The map opens dark with a one-time note; «Править при свете» lights it evenly, the choice survives a restart
-and never touches the map; «Как в игре» brings the night back; from «Как в игре (быстро)» the switch goes
-back to the flat view. usage: world_daylight.py [scale]"""
+The map opens with its night in the flat view and offers the game light once; «Править при свете» lights it
+evenly, the choice survives a restart and never touches the map; «Как в игре» shows it in the game light; from
+«Как в игре (быстро)» the switch goes back to the flat view. usage: world_daylight.py [scale]"""
 import json, os, sys, time
 import numpy as np
 from PIL import Image
@@ -42,6 +42,11 @@ def night(ed):
 def frame(ed, name):
     ed.call(cmd='camera', **CAM)
     ed.settle(20)
+    # the game light lays its roof cover and buffer in the background: compare finished pictures
+    t0 = time.time()
+    while (ed.call(cmd='status').get('light') or {}).get('busy') and time.time() - t0 < 60:
+        time.sleep(0.3)
+    ed.settle(20)
     a = np.asarray(Image.open(ed.shot(name)).convert('RGB')).astype(float)
     h, w, _ = a.shape
     # the 3D view under the bars, left of the right panel
@@ -68,14 +73,14 @@ try:
     ed.wait_loaded()
     ed.settle(20)
     check(ed.rect('daylight:switch') is not None, 'the switch is in the corner of the 3D view')
-    check(night(ed), 'the map opens as in the game (night on)')
-    check(ed.rect('daylight:hint_ok') is not None, 'a dark map shows the note about even light once')
+    check(night(ed) and (ed.call(cmd='status').get('light') or {}).get('mode') == 'Ровный свет', 'the map opens with its night, in the flat view')
+    check(ed.rect('daylight:offer_yes') is not None, 'a map with its own weather offers the game light once')
     dark = frame(ed, 'dark')
     side(ed, 0)
     check(until(lambda: not night(ed)), '«Править при свете» turns the night off')
     lit_ = frame(ed, 'even')
     check(lit_ > dark * 1.4, f'the view gets lighter: {dark:.1f} -> {lit_:.1f}')
-    check(ed.rect('daylight:hint_ok') is None, 'the note goes away once the switch is used')
+    check(ed.rect('daylight:offer_yes') is None, 'the offer is not shown in even light')
     check(until(lambda: saved_settings().get('daylight') is True), f'the choice is kept in the settings: {saved_settings().get("daylight")}')
     st = ed.call(cmd='status')
     check(not st.get('unsaved') and st.get('undo', 0) == 0, f'the map is not touched: unsaved {st.get("unsaved")}, undo {st.get("undo")}')
@@ -88,13 +93,13 @@ try:
     ed.wait_loaded()
     ed.settle(20)
     check(not night(ed), 'after a restart the map opens in even light, as chosen')
-    check(ed.rect('daylight:hint_ok') is None, 'the note is not shown again')
+    check(ed.rect('daylight:offer_yes') is None and ed.rect('daylight:hint_ok') is None, 'no note in even light')
     again = frame(ed, 'even_restart')
     check(abs(again - lit_) < 3, f'the same even picture after the restart: {lit_:.1f} / {again:.1f}')
     side(ed, 1)
-    check(until(lambda: night(ed)), '«Как в игре» brings the night back')
-    back = frame(ed, 'dark_again')
-    check(abs(back - dark) < 3, f'the same dark picture as on the first open: {dark:.1f} / {back:.1f}')
+    check(until(lambda: night(ed) and (ed.call(cmd='status').get('light') or {}).get('mode') == 'Как в игре (быстро)'), '«Как в игре» shows the map in the game light')
+    back = frame(ed, 'game')
+    check(back < lit_ / 1.4, f'the night is back, darker than even light: {back:.1f} against {lit_:.1f}')
     check(until(lambda: saved_settings().get('daylight') is False), 'the settings say «Как в игре» again')
     # from the fast game light the switch brings the flat even view
     ed.key('4')

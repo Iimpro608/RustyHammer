@@ -50,6 +50,8 @@ const ITEMS: &[Item] = &[
     it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и Ctrl+K", "простой полный режим"),
     it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
+    it("general", "collab_name", "Имя в общей правке", "Так вас видят остальные в «Править вместе»", "вместе общая правка имя сеть"),
+    it("general", "collab_addr", "Адрес общей правки", "Куда «Править вместе» подключалось в прошлый раз", "вместе общая правка адрес сервер сеть"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -73,6 +75,7 @@ const ITEMS: &[Item] = &[
     it("work", "take_along", "Постройка с вещами", "Сдвинутая или скопированная постройка берёт с собой бочки, лампы, мебель", "дом здание перенос"),
     it("work", "surface_snap", "Класть на поверхность", "Сдвинутая вещь сама опускается или поднимается на то, что под ней", "земля прилипать"),
     it("work", "block_turn", "Шаг поворота блоков", "Ctrl при повороте — без шага", "угол градусы стены"),
+    it("work", "big_stay_closed", "Большой каталог возвращается", "Вещь из большого каталога поставлена — каталог открывается снова", "каталог большой вернуть закрыть"),
     it("work", "place_vary", "Разброс при расстановке", "Каждая новая вещь — с небольшим случайным поворотом и размером", "случайно поставить"),
     it("work", "vary_yaw", "Поворот до", "", "разброс случайно угол"),
     it("work", "vary_scale", "Размер ±", "", "разброс случайно размер"),
@@ -80,8 +83,11 @@ const ITEMS: &[Item] = &[
     it("hints", "key_caps", "Клавиши на кнопках", "Маленькая надпись на кнопке — клавиша, которая делает то же самое", "подписи горячие"),
     it("hints", "legend", "Легенда значков", "Окошко: что значит каждый значок на карте", "значки объяснение"),
     it("hints", "lesson_offers", "Предлагать уроки", "Когда инструмент взят впервые — предложить короткий урок о нём", "обучение урок"),
+    it("hints", "keys_panel", "«Клавиши сейчас»", "Окошко слева внизу: какие клавиши работают в эту минуту. Свёрнутое — одна строка", "клавиши горячие панель сейчас"),
+    it("hints", "game_view_hint_seen", "Совет про игровой свет", "Один раз предложить показать карту как в игре, когда у неё своя погода", "свет погода как в игре совет"),
     it("keys", "hotkeys", "Набор клавиш", "«Как в Hammer» — клавиши старого редактора Valve", "горячие клавиши hammer"),
     it("game", "navgen_exe", "Программа NavGen", "Строит карту ходьбы для ботов. Пусто — её обычное место", "навигация боты nav путь"),
+    it("game", "library_dir", "Папка наборов", "Где лежат «Наборы»; меняется в окне «Наборы»", "наборы паки библиотека папка"),
 ];
 
 const LIST_W: f32 = 200.0;
@@ -247,6 +253,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
                 s.block_turn = steps[k];
             }
         }
+        "big_stay_closed" => {
+            let mut on = !s.big_stay_closed;
+            if prop::switch(ui, &mark, &mut on, "").changed() {
+                s.big_stay_closed = !on;
+            }
+        }
         "place_vary" => {
             prop::switch(ui, &mark, &mut s.place_vary, "");
         }
@@ -281,6 +293,26 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
             if let Some(k) = prop::choice(ui, "settings_hotkeys", &cells, Some(if s.hotkeys == "hammer" { 1 } else { 0 })) {
                 s.hotkeys = if k == 1 { "hammer" } else { "default" }.into();
             }
+        }
+        "keys_panel" => {
+            prop::switch(ui, &mark, &mut s.keys_panel, "");
+        }
+        "game_view_hint_seen" => {
+            // on means the hint is still to come
+            let mut on = !s.game_view_hint_seen;
+            if prop::switch(ui, &mark, &mut on, "").changed() {
+                s.game_view_hint_seen = !on;
+            }
+        }
+        "library_dir" => {
+            let shown = if s.library_dir.trim().is_empty() { "Документы\\RustyHammer\\packs".to_string() } else { s.library_dir.clone() };
+            let r = ui.add(egui::Label::new(shown).truncate());
+            theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "collab_name" | "collab_addr" => {
+            let v = if field == "collab_name" { &mut s.collab_name } else { &mut s.collab_addr };
+            let r = ui.add(egui::TextEdit::singleline(v).desired_width(ui.available_width()));
+            theme::mark(ui.ctx(), mark, r.rect);
         }
         "navgen_exe" => {
             let r = ui.add(egui::TextEdit::singleline(&mut s.navgen_exe).hint_text("обычное место").desired_width(ui.available_width()));

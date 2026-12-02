@@ -8,6 +8,7 @@ pub mod follow;
 pub mod house;
 pub mod leaf;
 pub mod plinth;
+pub mod heal;
 pub mod parts;
 pub mod roof;
 pub mod site;
@@ -181,6 +182,14 @@ pub struct BuildUi {
     fill_at: Option<V2>,
     /// The footprint last aimed at stands on a slope: it and the fall of the ground under it.
     pub steep: Option<(Vec<V2>, f64)>,
+    /// Walls of an older version found when the map was opened: what the offer to rebuild them says.
+    pub heal_offer: Option<String>,
+    /// The map the older walls were last looked for in, so the offer comes once per opening.
+    pub heal_seen: Option<u64>,
+    /// «Выровнять все» was pressed on the offer.
+    pub heal_now: bool,
+    /// «Не сейчас»: the offer stays in «Проблемы» only.
+    pub heal_later: bool,
     /// «Выровнять площадку» was pressed on the card.
     pub level_site: bool,
     /// The opening card: which ready opening, and its size.
@@ -345,6 +354,10 @@ impl Default for BuildUi {
             handles: Vec::new(),
             fill_ok: None,
             steep: None,
+            heal_offer: None,
+            heal_seen: None,
+            heal_now: false,
+            heal_later: false,
             level_site: false,
             fill_at: None,
             op_kind: 0,
@@ -552,7 +565,7 @@ struct GhostGizmos;
 
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(GhostGizmos, GizmoConfig { depth_bias: -0.5, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
-    app.init_resource::<BuildUi>().init_resource::<BuiltCache>().init_resource::<GhostLines>().add_systems(Update, (draw_lines, tidy));
+    app.init_resource::<BuildUi>().init_resource::<BuiltCache>().init_resource::<GhostLines>().add_systems(Update, (draw_lines, tidy, look_for_old_walls));
 }
 
 /// Another tool took over: the ghost and the chain go.
@@ -663,6 +676,35 @@ pub fn refresh(world: &mut World) {
     let mut c = world.resource_mut::<BuiltCache>();
     c.parts = parts;
     c.rev = rev;
+}
+
+/// Once per opened map, whatever tool is on: walls an older version wrote, offered to be rebuilt flush.
+fn look_for_old_walls(world: &mut World) {
+    if !world.contains_resource::<crate::brushes::Brushes>() {
+        return;
+    }
+    if std::mem::take(&mut world.resource_mut::<BuildUi>().heal_now) {
+        refresh(world);
+        let (old, _) = heal::stale(world);
+        let done = heal::heal_plan(world, &old).and_then(|p| commit(world, "Выровнять старые стены", p).map(|_| ()));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.heal_offer = None;
+        if let Err(e) = done {
+            u.error = Some(e);
+        }
+        return;
+    }
+    // per load of the document, not per path: the same file reopened after a change is looked at again
+    let opened = world.resource::<Editor>().doc.opened;
+    if world.resource::<BuildUi>().heal_seen == Some(opened) {
+        return;
+    }
+    refresh(world);
+    let (old, hand) = heal::stale(world);
+    let mut u = world.resource_mut::<BuildUi>();
+    u.heal_offer = heal::offer_text(old.len(), hand.len());
+    u.heal_seen = Some(opened);
+    u.heal_later = false;
 }
 
 /// A stair whose top end comes within reach of a door: the door's threshold height and the top end
@@ -870,12 +912,15 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
     let leaves = leaf_changes(world, &p);
     editor::apply_mixed(world, label, leaves, solids)?;
     refresh(world);
+    // the slope note was for a place still to be built on; once something stands there it would level under it
+    world.resource_mut::<BuildUi>().steep = None;
     Ok(ents)
 }
 
 /// Expected t-junction indices (BSP lump 39) a part adds on Widows Field, measured with h_cost.py. The
-/// parts keep their corners off the edges of neighbouring faces (geom::RECESS), so what is left comes
-/// from roofs and from walls meeting in a straight line.
+/// pieces of a wall, battlements and openings included, meet corner to corner and are kept from merging in
+/// vbsp (geom::stagger), and slabs keep their corners off the walls' edges (geom::RECESS), so what is left
+/// comes from roofs, from walls meeting in a straight line and from floors on a wall's foot.
 pub fn seam_cost(p: &Part) -> usize {
     match p {
         Part::Wall(w) => SEAM_WALL + SEAM_OPENING * w.openings.len() + if w.bottom < w.base - 0.5 { SEAM_GROUND } else { 0 },
@@ -1213,12 +1258,12 @@ fn part_json(f: &Found) -> Value {
 fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
-            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
+            "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch, "leaf": o.leaf, "flip": o.flip})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
         Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill,
+        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill, "stop": r.stop,
             "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
@@ -1445,12 +1490,62 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     (Some(g), true) => c.parts.iter().filter(|x| x.built.group.as_ref() == Some(g)).map(|x| x.ent).collect(),
                     _ => vec![e],
                 };
-                let label = if gone.len() > 1 { "Убрать комнату" } else { "Убрать постройку" };
-                (plan(&c.parts, &gone, vec![])?, label)
+                let room_gone = gone.len() > 1;
+                let mut gone = plinth::deleted(&c.parts, &gone);
+                let mut add = Vec::new();
+                for (e, b) in plinth::kept_alone(&c.parts, &gone) {
+                    gone.push(e);
+                    add.push(b);
+                }
+                let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
+                (plan(&c.parts, &gone, add)?, label)
             };
             let n = p.neighbours;
             commit(world, label, p)?;
             Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "stale" => {
+            let (old, hand, why) = heal::stale_why(world);
+            Ok(json!({"old": old, "hand": hand, "why": why, "offer": heal::offer_text(old.len(), hand.len())}))
+        }
+        "heal" => {
+            let (old, hand) = heal::stale(world);
+            let p = heal::heal_plan(world, &old)?;
+            commit(world, "Выровнять старые стены", p)?;
+            world.resource_mut::<BuildUi>().heal_offer = None;
+            Ok(json!({"healed": old.len(), "hand": hand.len()}))
+        }
+        "unplinth" => {
+            // the plinth under a wall or a room becomes a foundation of its own: a group with nothing else in it
+            let e = r.ent.ok_or("ent")?;
+            let room = r.room.unwrap_or(false);
+            let p = {
+                let parts = &world.resource::<BuiltCache>().parts;
+                let f = parts.iter().find(|f| f.ent == e).ok_or_else(|| format!("{e}: not a built part"))?;
+                let ents = match (&f.built.group, room) {
+                    (Some(g), true) => plinth::of_group(parts, g),
+                    _ => plinth::of_wall(parts, e).into_iter().collect(),
+                };
+                if ents.is_empty() {
+                    return Err("у этой постройки нет цоколя".into());
+                }
+                let mut n = room::next_group(parts)[1..].parse::<u64>().unwrap_or(1);
+                let add: Vec<Built> = ents
+                    .iter()
+                    .filter_map(|x| parts.iter().find(|f| f.ent == *x))
+                    .map(|f| {
+                        let g = format!("r{n}");
+                        n += 1;
+                        Built { part: f.built.part.clone(), group: Some(g) }
+                    })
+                    .collect();
+                plan(parts, &ents, add)?
+            };
+            let ents = commit(world, "Отвязать цоколь", p)?;
+            if world.resource::<BuildUi>().sel.as_ref().is_some_and(|s| s.ent == e) {
+                let _ = edit::select(world, e, room);
+            }
+            Ok(json!({"ents": ents}))
         }
         "adopt" => {
             let sid = r.ent.ok_or("ent")?;
@@ -1501,6 +1596,19 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     Err(err)
                 }
             }
+        }
+        "rebuild_preview" => {
+            // the brushes the next build edit would write for every part, from the recipes as they stand, as
+            // three plane points per side; nothing is changed
+            let parts = world.resource::<BuiltCache>().parts.clone();
+            let ents: Vec<u64> = parts.iter().map(|f| f.ent).collect();
+            let p = plan(&parts, &ents, parts.iter().map(|f| f.built.clone()).collect())?;
+            let out: Vec<Value> = parts
+                .iter()
+                .zip(&p.add)
+                .map(|(f, (_, brushes))| json!({"ent": f.ent, "brushes": brushes.iter().map(|b| b.iter().map(|s| s.pts).collect::<Vec<_>>()).collect::<Vec<_>>()}))
+                .collect();
+            Ok(json!({"parts": out}))
         }
         "screen" => {
             // window positions (logical pixels) of Source points, for the checks to aim the mouse
@@ -1752,7 +1860,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let kind = r.kind.clone().unwrap_or_else(|| site::FENCES[u.fence_kind.min(site::FENCES.len() - 1)].0.to_string());
             let bottom = if level_at_point(world, a).is_some() { base } else { bottom_for(world, a, b, 8.0, base, base + h, u.sink) };
             let ground = if level_at_point(world, a).is_some() { Vec::new() } else { fence_ground(world, a, b) };
-            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground };
+            let f = site::Fence { kind, a, b, bottom, base, h, mat: u.mats.edge.clone(), gates: vec![], ground, turn: false };
             plan(parts, &[], vec![Built { part: Part::Fence(f), group: None }])
         }
         "slab" => {
@@ -1803,7 +1911,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
         "move_wall" => {
             let e = r.ent.ok_or("ent")?;
             let by = r.by.ok_or("by")?;
-            let (remove, mut add) = room::move_wall(parts, e, by)?;
+            let (mut remove, mut add) = room::move_wall(parts, e, by)?;
             let sink = r.sink.unwrap_or(u.sink);
             for x in &mut add {
                 if let Part::Wall(w) = &mut x.part {
@@ -1811,6 +1919,11 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                         w.bottom = bottom_for(world, w.a, w.b, w.t, w.base, w.top, sink);
                     }
                 }
+            }
+            let low = |poly: &[V2]| plinth::ground_span(world, poly).map(|(lo, _)| (lo - sink).floor());
+            for (pe, b) in plinth::refit(parts, &remove, &add, &low) {
+                remove.push(pe);
+                add.push(b);
             }
             plan(parts, &remove, add)
         }
@@ -1841,7 +1954,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 "opening" => {
                     let id = r.kind.clone().unwrap_or_else(|| "door".into());
                     let p = OPENINGS.iter().find(|p| p.0 == id).copied().unwrap_or(OPENINGS[0]);
-                    let mut o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5), leaf: false };
+                    let mut o = geom::Opening { kind: id, at: r.u.ok_or("u")?, w: r.w.unwrap_or(p.2), z0: r.z0.unwrap_or(p.4), h: r.h.unwrap_or(p.3), arch: r.arch.unwrap_or(p.5), leaf: false, flip: false };
                     // a leaf brings its own size: the opening is cut to the model
                     if r.leaf.unwrap_or(u.op_leaf) {
                         if let Some(m) = leaf::model_for(&o.kind) {
@@ -1874,12 +1987,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let (lp, ws) = loops.first().ok_or("вокруг точки нет замкнутых стен")?;
             let mut rect = room::simplify(lp);
             let mut ws: Vec<usize> = ws.clone();
-            let roofed = |poly: &[V2], z: f64| {
-                parts.iter().any(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
+            let roof_over = |poly: &[V2], z: f64| {
+                parts.iter().find(|f| matches!(&f.built.part, Part::Roof(o) if (o.zb - z).abs() < 1.0 && (room::inside(poly, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(poly)))))
             };
+            let roofed = |poly: &[V2], z: f64| roof_over(poly, z).is_some();
+            // the next room's roof, when it grows over this room too
+            let mut grown: Option<&Found> = None;
             if rect.len() == 4 {
-                // two rooms of the same height making an L get one roof over both
+                // two rooms of the same height making an L or a T get one roof over both; one already on
+                // the other room is carried over both when it is a plain roof over just that room
                 let top = |ws: &[usize]| ws.iter().map(|i| walls[*i].top).fold(f64::MAX, f64::min);
+                let same = |a: &[V2], b: &[V2]| a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| len2(sub2(*p, *q)) < 0.5));
                 let z0 = top(&ws);
                 let reach = ws.iter().map(|i| walls[*i].t).fold(8.0, f64::max);
                 'find: for i in 0..4 {
@@ -1890,11 +2008,16 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                         let q = add2(add2(a, mul2(d, t)), mul2(out, reach));
                         let Some((lp2, ws2)) = room::loops_at(&walls, q).into_iter().next() else { continue };
                         let r2 = room::simplify(&lp2);
-                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) || roofed(&r2, z0) {
+                        if r2.len() != 4 || (top(&ws2) - z0).abs() >= 1.0 || roofed(&rect, z0) {
                             continue;
                         }
-                        if let Some(l) = room::l_union(&rect, &r2) {
+                        let old = roof_over(&r2, z0);
+                        if old.is_some_and(|f| !matches!(&f.built.part, Part::Roof(o) if o.stop.is_empty() && matches!(o.shape.as_str(), "gable" | "flat") && same(&o.rect, &r2))) {
+                            continue;
+                        }
+                        if let Some(l) = room::joined(&rect, &r2).filter(|l| roof::fits(l)) {
                             rect = l;
+                            grown = old;
                             for k in ws2 {
                                 if !ws.contains(&k) {
                                     ws.push(k);
@@ -1905,7 +2028,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     }
                 }
             }
-            if rect.len() != 4 && rect.len() != 6 {
+            if !roof::fits(&rect) {
                 return Err(roof::NOT_RECT.into());
             }
             let n = rect.len();
@@ -1920,7 +2043,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             let side = match r.idx {
                 Some(s) => s,
                 // an L with equal wings: which one runs through
-                None if n == 6 => u.roof_turn,
+                None if n != 4 => u.roof_turn,
                 None if shape == "shed" => {
                     // the low eave on the side nearest the cursor
                     (0..4).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % 4]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % 4]).0)).unwrap_or(0) + u.roof_turn
@@ -1930,7 +2053,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                     long + u.roof_turn
                 }
             } % 4;
-            if roofed(&rect, zb) {
+            if parts.iter().any(|f| grown.is_none_or(|g| g.ent != f.ent) && matches!(&f.built.part, Part::Roof(o) if (o.zb - zb).abs() < 1.0 && (room::inside(&rect, room::inner_point(&o.rect)) || room::inside(&o.rect, room::inner_point(&rect))))) {
                 return Err("здесь уже есть крыша".into());
             }
             let all = walls_of(parts);
@@ -1973,7 +2096,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 }
             }
             stop.sort();
-            let roof = roof::Roof {
+            let mut roof = roof::Roof {
                 shape,
                 rect,
                 side,
@@ -1990,8 +2113,17 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 out: wl[0].mats.out.clone(),
                 inn: wl[0].mats.inn.clone(),
             };
-            let gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
-            let mut add = vec![Built { part: Part::Roof(roof), group: Some(group) }];
+            let mut gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
+            let mut group = Some(group);
+            if let Some(g) = grown {
+                // the house keeps the look of the roof it had
+                if let Part::Roof(o) = &g.built.part {
+                    roof = roof::Roof { rect: roof.rect, side: roof.side, zb: roof.zb, wt: roof.wt, stop: Vec::new(), ..o.clone() };
+                }
+                gone.push(g.ent);
+                group = g.built.group.clone().or(group);
+            }
+            let mut add = vec![Built { part: Part::Roof(roof), group }];
             add.extend(nb.into_iter().map(|(_, b)| b));
             plan(parts, &gone, add)
         }
@@ -2467,7 +2599,7 @@ fn put_arch(w: &mut Wall, pier: f64) -> Result<(), String> {
     if h < 24.0 {
         return Err("арке нужна высота хотя бы 40 единиц".into());
     }
-    w.openings = vec![geom::Opening { kind: "arch".into(), at: l / 2.0, w: span, z0: 0.0, h, arch: true, leaf: false }];
+    w.openings = vec![geom::Opening { kind: "arch".into(), at: l / 2.0, w: span, z0: 0.0, h, arch: true, leaf: false, flip: false }];
     Ok(())
 }
 
@@ -2920,7 +3052,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
         u.hint = if ok {
             "щелчок — крыша на эту комнату · R — повернуть конёк · Esc — выйти".into()
         } else {
-            "наведите на комнату из стен: прямоугольную или две буквой Г · Esc — выйти".into()
+            "наведите на комнату из стен: прямоугольную или две буквой Г или Т · Esc — выйти".into()
         };
     }
     if f.left_down {

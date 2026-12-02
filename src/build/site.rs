@@ -69,6 +69,8 @@ pub struct Fence {
     /// Ground along the fence at stations spread evenly from a to b; empty on a floor or a flat run,
     /// where the fence stands at `base` with its posts down to `bottom`.
     pub ground: Vec<f64>,
+    /// Stakes slant the other way round: what a mirror makes of a fence with an odd number of stakes.
+    pub turn: bool,
 }
 
 /// A gate: a gap in a fence between two posts.
@@ -106,7 +108,7 @@ impl Fence {
     }
 
     /// Where the posts (or stakes) stand: (number among all stakes, u0, u1) along the fence.
-    fn post_spans(&self) -> Vec<(usize, f64, f64)> {
+    pub(crate) fn post_spans(&self) -> Vec<(usize, f64, f64)> {
         let l = len2(sub2(self.b, self.a));
         let mut out = Vec::new();
         match self.kind.as_str() {
@@ -337,7 +339,7 @@ pub fn fence_brushes(f: &Fence) -> Result<Vec<Vec<SideSpec>>, String> {
             for (i, u0, u1) in f.post_spans() {
                 let (lo, top) = f.post_z(u0, u1);
                 // a slant across the stake, the high side alternating, reads as a sharpened point
-                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let sign = if (i % 2 == 0) != f.turn { 1.0 } else { -1.0 };
                 let slope = 8.0 / (u1 - u0);
                 let mid = add2(f.a, mul2(d, (u0 + u1) / 2.0));
                 let g = mul2(d, slope * sign);
@@ -388,7 +390,7 @@ mod tests {
     #[test]
     fn fences_make_valid_brushes() {
         for (k, _) in FENCES {
-            let f = Fence { kind: k.into(), a: [0.0, 0.0], b: [100.0, 60.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![], ground: vec![] };
+            let f = Fence { kind: k.into(), a: [0.0, 0.0], b: [100.0, 60.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![], ground: vec![], turn: false };
             let b = fence_brushes(&f).unwrap();
             assert!(b.len() >= 3);
             valid(&b);
@@ -410,7 +412,7 @@ mod tests {
         // 256 long, ground rising 0 → 96 with a bend, stations every 32
         let ground: Vec<f64> = (0..=8).map(|i| if i < 4 { i as f64 * 8.0 } else { 32.0 + (i - 4) as f64 * 16.0 }).collect();
         for (k, _) in FENCES {
-            let f = Fence { kind: k.into(), a: [0.0, 0.0], b: [256.0, 0.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(140.0, GATE_W)], ground: ground.clone() };
+            let f = Fence { kind: k.into(), a: [0.0, 0.0], b: [256.0, 0.0], bottom: -16.0, base: 0.0, h: 48.0, mat: "M".into(), gates: vec![(140.0, GATE_W)], ground: ground.clone(), turn: false };
             let b = fence_brushes(&f).unwrap();
             valid(&b);
             for (u, lo, hi) in f.posts() {

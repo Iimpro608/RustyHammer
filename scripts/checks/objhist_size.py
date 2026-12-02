@@ -3,6 +3,8 @@
 new: a map from «Новая карта», 300 blocks, 2000 edits spread over them (moves, turns, a face's material, a free
      turn), saved and opened again: entries, bytes per entry in memory and on disk, main-thread time per step.
 wf:  a sandbox copy of Widows Field, 300 edits on 150 of its own blocks and 150 props, saved, opened again.
+steps: 5000 undo steps on one map: the time spent matching the undo stacks per step, early and late, to show
+     it does not grow with the length of the history.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python objhist_size.py new
     TER_EXE=<exe> TER_SB=<sandbox> TER_PORT=<port> python objhist_size.py wf
@@ -62,7 +64,33 @@ def reopen(e, path, wait):
     print(f'  saved and opened again in {time.time() - t0:.1f} s: things {st["things"]}, entries {st["entries"]}, file {st["file_bytes"]} B, note {st["note"]}')
 
 
-if MODE == 'new':
+def matching(st):
+    s = st['stats']
+    return s['sync_total_us'] - s['total_us'], s['syncs']
+
+
+if MODE == 'steps':
+    import fixlib as F
+    exe = F.setup()
+    e = F.Ed(exe, 'objhist_steps')
+    try:
+        e.new_map('steps', size='small')
+        b = e.call(cmd='brush', op='box', lo=[0, 0, 0], hi=[96, 96, 96])['created']
+        e.call(cmd='brush', op='select', brush=b)
+        marks = {}
+        last = matching(e.call(cmd='objhist', op='stats'))
+        for i in range(1, 5001):
+            e.call(cmd='brush', op='move', delta=[8 if i % 2 else -8, 0, 0])
+            if i in (100, 1000, 2500, 5000):
+                st = e.call(cmd='objhist', op='stats')
+                now = matching(st)
+                undo = e.status()['undo']
+                marks[i] = ((now[0] - last[0]) / max(1, now[1] - last[1]), st['stats']['sync_max_us'], undo)
+                last = now
+                print(f'  after {i} steps (undo holds {undo}): matching the stacks {marks[i][0]:.1f} us a step since the last mark, longest sync so far {marks[i][1]} us')
+    finally:
+        e.stop()
+elif MODE == 'new':
     import fixlib as F
     exe = F.setup()
     e = F.Ed(exe, 'objhist_size')
@@ -83,6 +111,7 @@ else:
     os.makedirs(T.W + '/edit', exist_ok=True)
     for f in ('rp_widowsfield_a1.vmf', '.snapshot.vmf', '.snapshot.json'):
         shutil.copy2(f'{PRI}/{f}', f'{T.W}/edit/{f}')
+    shutil.rmtree(T.W + '/lad/RustyHammer/histories', ignore_errors=True)
     for f in (T.W + '/edit/.rp_widowsfield_a1.rhhist', T.W + '/owner_edits.json'):
         if os.path.exists(f):
             os.remove(f)

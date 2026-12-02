@@ -26,7 +26,7 @@ use crate::actions::ActionResult;
 use crate::doc::{Doc, Head, SolidOwner};
 use crate::editor::{Editor, Group, History};
 
-const VERSION: u64 = 1;
+const VERSION: u64 = 2;
 /// Entries kept per thing; past this the oldest go, the first one staying as a line without a way back.
 pub const PER_THING: usize = 40;
 /// Entries kept over the whole map; past this the oldest of all go.
@@ -146,6 +146,9 @@ pub struct Entry {
     pub b: Back,
     /// Hash of the state after.
     pub h: u64,
+    /// What it was copied from, in words: set on a thing made as a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f: Option<String>,
     /// The undo step it came from in this session; 0 when read from the file.
     #[serde(skip)]
     pub step: u64,
@@ -196,6 +199,32 @@ pub fn state(doc: &Doc, key: Key) -> Option<String> {
     match key {
         Key::S(id) => doc.solid(id).map(str::to_string),
         Key::E(id) => doc.head(id).map(|h| head_text(&h)),
+    }
+}
+
+// ------------------------------------------------------------------------------------------ copies
+
+static COPIES: Mutex<Vec<(Key, String)>> = Mutex::new(Vec::new());
+
+/// Things just made as copies, each with what it was copied from in words; the step that made them takes
+/// it into their first entry. Called by the tools that copy, right before their step.
+pub fn copied(pairs: impl IntoIterator<Item = (Key, String)>) {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner()).extend(pairs);
+}
+
+/// A thing as the history names its original: «дуб_01», «Ворота», блока 512.
+pub fn thing_name(doc: &Doc, key: Key) -> String {
+    match key {
+        Key::S(id) => format!("блока {id}"),
+        Key::E(id) => {
+            let Some(h) = doc.head(id) else { return format!("вещи {id}") };
+            let get = |k: &str| h.kv.iter().find(|(a, v)| a == k && !v.trim().is_empty()).map(|x| x.1.clone());
+            let name = get("rh_name").or_else(|| get("targetname")).or_else(|| get("model").map(|m| m.rsplit(['/', '\\']).next().unwrap_or(&m).trim_end_matches(".mdl").to_string())).or_else(|| get("classname"));
+            match name {
+                Some(n) => format!("«{n}»"),
+                None => format!("вещи {id}"),
+            }
+        }
     }
 }
 
@@ -361,6 +390,19 @@ fn fp(g: &Group) -> Fp {
     )
 }
 
+/// How many steps at the bottom of `stack` are the ones seen last time, and how many seen ones were trimmed
+/// off below them.
+fn unchanged(stack: &[Group], seen: &[(Fp, u64)]) -> (usize, usize) {
+    let Some(first) = stack.first() else { return (0, 0) };
+    let f0 = fp(first);
+    let Some(off) = seen.iter().take(256).position(|s| s.0 == f0) else { return (0, 0) };
+    let mut k = stack.len().min(seen.len() - off);
+    while k > 0 && fp(&stack[k - 1]) != seen[off + k - 1].0 {
+        k -= 1;
+    }
+    (k, off)
+}
+
 /// Where the top step's "after" values live. A stroke or a joined head replaces them in place without changing
 /// any length; a fresh value is a fresh allocation, so the addresses tell.
 fn payload(g: &Group) -> u64 {
@@ -391,6 +433,11 @@ pub struct Stats {
     pub flushes: u64,
     pub written: u64,
     pub compacted: u64,
+    /// Main-thread time spent matching the undo stacks, microseconds: the last, the longest, the sum.
+    pub sync_last_us: u64,
+    pub sync_max_us: u64,
+    pub sync_total_us: u64,
+    pub syncs: u64,
 }
 
 #[derive(Resource, Default)]
@@ -409,6 +456,20 @@ pub struct ObjHist {
     out: Vec<String>,
     last_flush: Option<Instant>,
     file: Option<PathBuf>,
+    /// The map the history is for, and its `Doc::opened` when bound: the same map under a new path is a
+    /// «Сохранить как».
+    map: PathBuf,
+    opened: u64,
+    /// The history's own id: its file name in the store.
+    id: String,
+    /// The index already says which map this id is.
+    bound: bool,
+    /// The next flush writes the whole history anew.
+    rewrite: bool,
+    broken_said: bool,
+    /// The last head of each house part with a history: a part written again comes back under a new number,
+    /// and is told from the others by its kind, its room and its place.
+    part_heads: HashMap<u64, String>,
     since_compact: usize,
     /// The file starts with its header line: the first append to a new file writes it.
     headed: bool,
@@ -485,23 +546,40 @@ impl ObjHist {
         self.steps.insert(k, st);
     }
 
-    /// Reads the undo stacks against what was seen last time: new steps, steps undone and redone.
+    /// Reads the undo stacks against what was seen last time: new steps, steps undone and redone. Only the
+    /// stacks' changed tops are looked at: what lies below them is as it was (a step below the top never
+    /// changes; trimming takes whole steps off the bottom).
     fn sync(&mut self, h: &History, doc: &Doc) {
-        let cu: Vec<Fp> = h.undo.iter().map(fp).collect();
-        let cr: Vec<Fp> = h.redo.iter().map(fp).collect();
+        let top_sig = h.undo.last().map_or(0, payload);
+        let (mut ku, off_u) = unchanged(&h.undo, &self.seen_u);
+        let (kr, off_r) = unchanged(&h.redo, &self.seen_r);
+        // the top step changed in place (a stroke, a joined head): it is in the part looked at
+        if ku == h.undo.len() && ku > 0 && top_sig != self.top_sig {
+            ku -= 1;
+        }
+        // steps trimmed off the bottom keep their entries; only their bookkeeping goes
+        for (_, k) in self.seen_u.drain(..off_u) {
+            self.steps.remove(&k);
+        }
+        for (_, k) in self.seen_r.drain(..off_r) {
+            self.steps.remove(&k);
+        }
+        let old_u: Vec<(Fp, u64)> = self.seen_u.split_off(ku);
+        let old_r: Vec<(Fp, u64)> = self.seen_r.split_off(kr);
+        let cu: Vec<Fp> = h.undo[ku..].iter().map(fp).collect();
+        let cr: Vec<Fp> = h.redo[kr..].iter().map(fp).collect();
         let present: HashSet<Fp> = cu.iter().chain(&cr).copied().collect();
-        let mut known: HashMap<Fp, u64> = self.seen_u.iter().chain(&self.seen_r).copied().collect();
-        let in_u: HashSet<u64> = self.seen_u.iter().map(|s| s.1).collect();
-        let in_r: HashSet<u64> = self.seen_r.iter().map(|s| s.1).collect();
+        let mut known: HashMap<Fp, u64> = old_u.iter().chain(&old_r).copied().collect();
+        let in_u: HashSet<u64> = old_u.iter().map(|s| s.1).collect();
+        let in_r: HashSet<u64> = old_r.iter().map(|s| s.1).collect();
         // the top step grew (a stroke, a step joined afterwards): it is read again whole
-        let grown = self.seen_u.last().filter(|(f, _)| !present.contains(f)).map(|s| s.1).filter(|k| {
+        let grown = old_u.last().filter(|(f, _)| !present.contains(f)).map(|s| s.1).filter(|k| {
             let label = self.steps.get(k).map(|s| s.label.as_str());
             h.undo.last().is_some_and(|g| Some(g.label.as_str()) == label && !known.contains_key(&fp(g)))
         });
         // the top step changed in place: read again whole, like a grown one
-        let top_sig = h.undo.last().map_or(0, payload);
         let grown = grown.or_else(|| {
-            let (f, k) = *self.seen_u.last()?;
+            let (f, k) = *old_u.last()?;
             (cu.last() == Some(&f) && top_sig != self.top_sig).then(|| {
                 known.remove(&f);
                 self.undo_step(k);
@@ -510,15 +588,15 @@ impl ObjHist {
         });
         self.top_sig = top_sig;
         // steps gone from the top of the stack without passing to redo: undone, and the redo cleared
-        let last_kept = self.seen_u.iter().rposition(|(f, _)| present.contains(f));
-        let vanished: Vec<u64> = self.seen_u.iter().enumerate().filter(|(i, (f, _))| !present.contains(f) && last_kept.is_none_or(|l| *i > l)).map(|(_, s)| s.1).collect();
+        let last_kept = old_u.iter().rposition(|(f, _)| present.contains(f));
+        let vanished: Vec<u64> = old_u.iter().enumerate().filter(|(i, (f, _))| !present.contains(f) && last_kept.is_none_or(|l| *i > l)).map(|(_, s)| s.1).collect();
         for k in vanished.iter().rev() {
             self.undo_step(*k);
             if Some(*k) != grown {
                 self.steps.remove(k);
             }
         }
-        for (f, k) in &self.seen_r.clone() {
+        for (f, k) in &old_r {
             if !present.contains(f) {
                 self.steps.remove(k);
             }
@@ -528,8 +606,7 @@ impl ObjHist {
                 self.undo_step(*k);
             }
         }
-        let mut new_u = Vec::with_capacity(cu.len());
-        for (g, f) in h.undo.iter().zip(&cu) {
+        for (g, f) in h.undo[ku..].iter().zip(&cu) {
             let k = match known.get(f) {
                 Some(k) => {
                     if in_r.contains(k) {
@@ -557,23 +634,31 @@ impl ObjHist {
                     k
                 }
             };
-            new_u.push((*f, k));
+            self.seen_u.push((*f, k));
         }
-        // a step trimmed off the bottom keeps its entries; only its bookkeeping goes
-        let keep: HashSet<u64> = new_u.iter().map(|s| s.1).chain(cr.iter().filter_map(|f| known.get(f).copied())).collect();
-        self.steps.retain(|k, _| keep.contains(k));
-        self.seen_r = cr.iter().filter_map(|f| known.get(f).map(|k| (*f, *k))).collect();
-        self.seen_u = new_u;
+        for f in &cr {
+            if let Some(k) = known.get(f) {
+                self.seen_r.push((*f, *k));
+            }
+        }
+        // a step looked at last time and now in neither stack
+        let now: HashSet<u64> = self.seen_u[ku..].iter().chain(&self.seen_r[kr..]).map(|s| s.1).collect();
+        for (_, k) in old_u.iter().chain(&old_r) {
+            if !now.contains(k) && Some(*k) != grown {
+                self.steps.remove(k);
+            }
+        }
         self.rev += 1;
     }
 
     fn entry(&self, step: u64, label: &str, k: Kind, b: Back, after: &str) -> Entry {
-        Entry { t: crate::app::time::unix(SystemTime::now()), w: label.to_string(), k, b, h: hash(after), step }
+        Entry { t: crate::app::time::unix(SystemTime::now()), w: label.to_string(), k, b, h: hash(after), f: None, step }
     }
 
     /// The entries one undo step gives each thing it touched.
     fn record(&mut self, k: u64, g: &Group, doc: &Doc) {
         let mut st = Step { label: g.label.clone(), ..Default::default() };
+        let copies: HashMap<Key, String> = std::mem::take(&mut *COPIES.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
         // net change of each brush and entity over the step: first before, last after
         let mut solids: Vec<(u64, Option<&str>, Option<&str>, &SolidOwner)> = Vec::new();
         let mut at: HashMap<u64, usize> = HashMap::new();
@@ -588,13 +673,29 @@ impl ObjHist {
         }
         let mut ents: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
         let mut eat: HashMap<u64, usize> = HashMap::new();
-        let text = |e: &Option<crate::doc::Ent>| e.as_ref().map(|e| head_text(&Head { kv: e.kv.clone(), conn: e.conn() }));
+        // the entity as the map keeps it: the map writes the id in (first for a new one), a step's own copy may
+        // not have it
+        let text = |id: u64, e: &Option<crate::doc::Ent>, new: bool| {
+            e.as_ref().map(|e| {
+                let mut kv = e.kv.clone();
+                if new {
+                    kv.retain(|(k, _)| !k.eq_ignore_ascii_case("id"));
+                    kv.insert(0, ("id".to_string(), id.to_string()));
+                } else {
+                    match kv.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("id")) {
+                        Some(x) => x.1 = id.to_string(),
+                        None => kv.push(("id".to_string(), id.to_string())),
+                    }
+                }
+                head_text(&Head { kv, conn: e.conn() })
+            })
+        };
         for c in &g.changes {
             match eat.get(&c.id) {
-                Some(&i) => ents[i].2 = text(&c.after),
+                Some(&i) => ents[i].2 = text(c.id, &c.after, ents[i].1.is_none()),
                 None => {
                     eat.insert(c.id, ents.len());
-                    ents.push((c.id, text(&c.before), text(&c.after)));
+                    ents.push((c.id, text(c.id, &c.before, false), text(c.id, &c.after, c.before.is_none())));
                 }
             }
         }
@@ -622,7 +723,8 @@ impl ObjHist {
             let Some(e) = owner.entity() else { return !recipe_step };
             let own = *recipe_owner.entry(e).or_insert_with(|| match owner {
                 SolidOwner::New { kv, .. } => kv.iter().any(|(k, _)| k.starts_with("rh_")),
-                _ => doc.get(e).is_some_and(|x| x.kv.iter().any(|(k, _)| k.starts_with("rh_"))),
+                // a part gone in this step is no longer in the map: known by its history
+                _ => doc.get(e).is_some_and(|x| x.kv.iter().any(|(k, _)| k.starts_with("rh_"))) || self.part_heads.contains_key(&e),
             });
             !(own || recipe_step)
         });
@@ -660,9 +762,11 @@ impl ObjHist {
                         let mut list: Vec<Entry> = self.things.get(&pk).map(|l| l.iter().filter(|e| e.step != k).cloned().collect()).unwrap_or_default();
                         let sibs = std::iter::once(pk).chain(pieces.iter().copied().filter(|x| *x != key)).collect();
                         list.push(self.entry(k, &g.label, Kind::Split(sibs), encode(a, solids[p].1.unwrap()), a));
+                        thin(&mut list);
                         self.put_whole(key, list);
                     } else {
-                        let e = self.entry(k, &g.label, Kind::Made, Back::None, a);
+                        let mut e = self.entry(k, &g.label, Kind::Made, Back::None, a);
+                        e.f = copies.get(&key).cloned();
                         self.put_whole(key, vec![e]);
                     }
                     st.made.push(key);
@@ -696,7 +800,8 @@ impl ObjHist {
             owners.retain(|o| *o != id);
             match (before, after) {
                 (None, Some(a)) => {
-                    let e = self.entry(k, &g.label, Kind::Made, Back::None, &a);
+                    let mut e = self.entry(k, &g.label, Kind::Made, Back::None, &a);
+                    e.f = copies.get(&key).cloned();
                     self.put_whole(key, vec![e]);
                     st.made.push(key);
                 }
@@ -716,11 +821,27 @@ impl ObjHist {
             }
         }
         // a built part (house, road, river) is its entity: its brushes are rebuilt with new numbers each time
+        let again: HashMap<u64, u64> = self.pair_parts(g, doc, &owners);
         for e in owners {
             let key = Key::E(e);
+            if let (Some(old), Some(h)) = (again.get(&e), doc.head(e)) {
+                // the same part written again: its history goes on under the new number
+                let t = head_text(&h);
+                let was = self.part_heads.get(old).cloned().unwrap_or_default();
+                let mut list: Vec<Entry> = self.things.get(&Key::E(*old)).map(|l| l.iter().filter(|x| x.step != k).cloned().collect()).unwrap_or_default();
+                list.push(self.entry(k, &g.label, Kind::Change, encode(&t, &was), &t));
+                thin(&mut list);
+                self.put_whole(key, list);
+                self.part_heads.insert(e, t);
+                st.made.push(key);
+                continue;
+            }
             match doc.head(e) {
                 Some(h) => {
                     let t = head_text(&h);
+                    if h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY) {
+                        self.part_heads.insert(e, t.clone());
+                    }
                     let same = self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(&t));
                     let b = if same { Back::Lines(Vec::new()) } else { Back::None };
                     let e = self.entry(k, &g.label, Kind::Change, b, &t);
@@ -747,6 +868,56 @@ impl ObjHist {
         self.cap_total();
     }
 
+    /// House parts gone in this step paired with parts made in it, new to old, as the house branch pairs them
+    /// to keep their numbers: the same kind of part in the same room, the one overlapping the most. A part
+    /// moved further than its own thickness overlaps nothing: then the nearest one.
+    fn pair_parts(&self, g: &Group, doc: &Doc, owners: &[u64]) -> HashMap<u64, u64> {
+        let part = |t: &str| {
+            head_of(t).and_then(|h| h.kv.into_iter().find(|(k, _)| k == crate::build::parts::KEY)).and_then(|(_, v)| crate::build::parts::parse(&v)).map(|b| (std::mem::discriminant(&b.part), b.group))
+        };
+        let gone: Vec<u64> = owners.iter().copied().filter(|e| doc.head(*e).is_none() && self.things.contains_key(&Key::E(*e)) && self.part_heads.contains_key(e)).collect();
+        if gone.is_empty() {
+            return HashMap::new();
+        }
+        let made: Vec<u64> = owners.iter().copied().filter(|e| !self.things.contains_key(&Key::E(*e)) && doc.head(*e).is_some_and(|h| h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY))).collect();
+        let bbox = |e: u64, before: bool| {
+            let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+            for c in g.solids.iter().filter(|c| c.owner.entity() == Some(e)) {
+                let Some(t) = (if before { c.before.as_deref() } else { c.after.as_deref() }) else { continue };
+                for p in crate::reshape::corners(t) {
+                    for i in 0..3 {
+                        b[i] = b[i].min(p[i]);
+                        b[i + 3] = b[i + 3].max(p[i]);
+                    }
+                }
+            }
+            b
+        };
+        let overlap = |a: &[f64; 6], b: &[f64; 6]| (0..3).map(|i| (a[i + 3].min(b[i + 3]) - a[i].max(b[i])).max(0.0)).product::<f64>();
+        let mut pairs: Vec<(f64, u64, u64)> = Vec::new();
+        for n in &made {
+            let Some(kn) = doc.head(*n).map(|h| head_text(&h)).as_deref().and_then(part) else { continue };
+            let bn = bbox(*n, false);
+            for o in &gone {
+                if self.part_heads.get(o).and_then(|t| part(t)) == Some(kn.clone()) {
+                    let bo = bbox(*o, true);
+                    let v = overlap(&bn, &bo);
+                    let gap = (0..3).map(|i| ((bn[i] + bn[i + 3]) - (bo[i] + bo[i + 3])).powi(2) / 4.0).sum::<f64>().sqrt();
+                    pairs.push((if v > 0.0 { v } else { -gap }, *n, *o));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut out = HashMap::new();
+        let mut taken = HashSet::new();
+        for (_, n, o) in pairs {
+            if !out.contains_key(&n) && taken.insert(o) {
+                out.insert(n, o);
+            }
+        }
+        out
+    }
+
     /// A thing whose state now is the end of an entry list the open map had not got (work recovered after a
     /// crash) takes that list back.
     fn reattach(&mut self, doc: &Doc, st: &Step) {
@@ -760,6 +931,7 @@ impl ObjHist {
                 let tail = self.tails.remove(key).unwrap();
                 let mut list: Vec<Entry> = self.things.get(key).map(|l| l.iter().filter(|e| e.step == 0).cloned().collect()).unwrap_or_default();
                 list.extend(tail);
+                thin(&mut list);
                 self.put_whole(*key, list);
             }
         }
@@ -791,6 +963,31 @@ impl ObjHist {
         }
     }
 
+    /// The other pieces of every cut after entry `at`. Going back past a cut puts the whole block back under
+    /// this piece's number, so the other pieces go in the same step; that is done only while each is as the
+    /// cut left it, else the blocks would overlap or the result would not be the block that was cut.
+    pub fn cut_siblings(&self, doc: &Doc, key: Key, at: usize) -> Result<Vec<Key>, String> {
+        let Some(list) = self.things.get(&key) else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for e in list.iter().skip(at + 1) {
+            let Kind::Split(sibs) = &e.k else { continue };
+            for s in sibs {
+                if out.contains(s) {
+                    continue;
+                }
+                let Some(now) = state(doc, *s) else {
+                    return Err("Другой части разреза уже нет на карте — вид до разреза не вернуть.".into());
+                };
+                let as_cut = self.things.get(s).and_then(|l| l.last()).is_some_and(|x| matches!(&x.k, Kind::Split(ks) if ks.contains(&key)) && x.h == hash(&now));
+                if !as_cut {
+                    return Err("Другую часть разреза уже меняли — вид до разреза не вернуть: блоки легли бы друг на друга.".into());
+                }
+                out.push(*s);
+            }
+        }
+        Ok(out)
+    }
+
     /// States after each entry, newest first, as far back as the hashes hold: `None` past a break.
     pub fn states(&self, doc: &Doc, key: Key) -> Vec<Option<String>> {
         let Some(list) = self.things.get(&key) else { return Vec::new() };
@@ -812,57 +1009,169 @@ impl ObjHist {
 
 // ------------------------------------------------------------------------------------------ file
 
-pub fn file_for(map: &Path) -> PathBuf {
-    let stem = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    map.with_file_name(format!(".{stem}.rhhist"))
+/// Histories live in the editor's own data folder, one file per map, never beside the map: a map's folder may
+/// be read-only or a game's, and a history next to the map would go wherever the map is sent. `index.json`
+/// there says which file is which map's.
+fn store_dir() -> PathBuf {
+    crate::app::data::dir().join("histories")
+}
+
+/// The feature off (`WF_OBJHIST=0`): nothing read, recorded or written.
+fn off() -> bool {
+    std::env::var_os("WF_OBJHIST").is_some_and(|v| v == "0")
+}
+
+// What a history file may hold. A damaged or crafted file is cut off at these instead of filling the memory
+// or holding up the opening; a real one stays far below (40 entries a thing, 30 000 a map).
+const MAX_FILE: u64 = 32 << 20;
+const MAX_TEXT: u64 = 64 << 20;
+const MAX_LINE: usize = 8 << 20;
+const MAX_LABEL: usize = 512;
+const MAX_BACK: usize = 2 << 20;
+const MAX_KEYS: usize = 4096;
+const MAX_INDEX: u64 = 4 << 20;
+
+fn norm(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// One map's history file: its own random id, where the map was last seen.
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+struct Bound {
+    id: String,
+    path: String,
+    name: String,
+    #[serde(default)]
+    seen: u64,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Index {
+    #[serde(default)]
+    maps: Vec<Bound>,
+}
+
+fn read_index(dir: &Path) -> Index {
+    let p = dir.join("index.json");
+    if std::fs::metadata(&p).map_or(true, |m| m.len() > MAX_INDEX) {
+        return Index::default();
+    }
+    let mut ix: Index = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // an id names a file in this folder: anything but the ids this editor makes is dropped
+    ix.maps.retain(|b| good_id(&b.id));
+    ix
+}
+
+fn good_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn new_id() -> String {
+    let seed = format!("{:?} {} {:?}", SystemTime::now(), std::process::id(), Instant::now());
+    format!("{:016x}", crate::crashcopy::fnv64(seed.as_bytes()))
 }
 
 enum Job {
     Append(PathBuf, String),
-    Compact(PathBuf, Vec<(Key, Vec<Entry>)>),
-    Replace(PathBuf, String),
+    /// The whole history written anew: file, its id, the map's name, the things.
+    Compact(PathBuf, String, String, Vec<(Key, Vec<Entry>)>),
+    /// This id is now the history of the map at this path; any other id that had the path loses it.
+    Bind(PathBuf, Bound),
     Sync(mpsc::Sender<()>),
+    /// Everything before it is written; the thread says so and ends.
+    Quit(mpsc::Sender<()>),
 }
 
-fn writer() -> &'static Mutex<mpsc::Sender<Job>> {
-    static TX: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    TX.get_or_init(|| {
+struct Writer {
+    tx: mpsc::Sender<Job>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+static WRITER: OnceLock<Mutex<Writer>> = OnceLock::new();
+/// Set once writing has failed for good: why, in words for the status line.
+static BROKEN: OnceLock<String> = OnceLock::new();
+
+fn reason(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::PermissionDenied | K::ReadOnlyFilesystem => "папка только для чтения",
+        K::StorageFull | K::QuotaExceeded => "на диске нет места",
+        _ => "файл не открывается на запись",
+    }
+}
+
+fn write_whole(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, p)
+}
+
+fn bind(dir: &Path, b: Bound) -> std::io::Result<()> {
+    let mut idx = read_index(dir);
+    for m in idx.maps.iter_mut().filter(|m| m.path == b.path && m.id != b.id) {
+        m.path.clear();
+    }
+    idx.maps.retain(|m| m.id != b.id && dir.join(format!("{}.rhhist", m.id)).exists());
+    idx.maps.push(b);
+    write_whole(&dir.join("index.json"), &serde_json::to_vec(&idx).unwrap_or_default())
+}
+
+fn run_writer(rx: mpsc::Receiver<Job>) {
+    let mut fails = 0u32;
+    let mut done = |r: std::io::Result<()>, p: &Path| match r {
+        Ok(()) => fails = 0,
+        Err(e) => {
+            fails += 1;
+            if fails == 1 {
+                crate::wlog!("история вещей: не записана в {}: {e}", p.display());
+            }
+            // a read-only folder or a full disk will not mend by itself: stop trying, say it once
+            let lasting = matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem | std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded);
+            if (lasting || fails >= 3) && BROKEN.set(reason(&e).to_string()).is_ok() {
+                crate::wlog!("история вещей больше не записывается: {}", reason(&e));
+            }
+        }
+    };
+    for job in rx {
+        let skip = BROKEN.get().is_some();
+        match job {
+            Job::Append(p, text) if !skip => {
+                let r = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::OpenOptions::new().create(true).append(true).open(&p)).and_then(|mut f| f.write_all(&gz(&text)));
+                done(r, &p);
+            }
+            Job::Compact(p, id, name, things) if !skip => {
+                let text = compact_text(&id, &name, things);
+                done(write_whole(&p, &gz(&text)), &p);
+            }
+            Job::Bind(dir, b) if !skip => done(bind(&dir, b), &dir),
+            Job::Sync(tx) => {
+                let _ = tx.send(());
+            }
+            Job::Quit(tx) => {
+                let _ = tx.send(());
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send(job: Job) {
+    let w = WRITER.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("objhist".into())
-            .spawn(move || {
-                for job in rx {
-                    match job {
-                        Job::Append(p, text) => {
-                            let r = std::fs::OpenOptions::new().create(true).append(true).open(&p).and_then(|mut f| f.write_all(&gz(&text)));
-                            if let Err(e) = r {
-                                crate::wlog!("история вещей: не записана в {}: {e}", p.display());
-                            }
-                        }
-                        Job::Compact(p, things) => {
-                            let text = compact_text(&p, things);
-                            let tmp = p.with_extension("rhhist.tmp");
-                            let r = std::fs::write(&tmp, gz(&text)).and_then(|_| std::fs::rename(&tmp, &p));
-                            if let Err(e) = r {
-                                crate::wlog!("история вещей: не записана в {}: {e}", p.display());
-                            }
-                        }
-                        Job::Replace(p, text) => {
-                            let tmp = p.with_extension("rhhist.tmp");
-                            let r = std::fs::write(&tmp, gz(&text)).and_then(|_| std::fs::rename(&tmp, &p));
-                            if let Err(e) = r {
-                                crate::wlog!("история вещей: не записана в {}: {e}", p.display());
-                            }
-                        }
-                        Job::Sync(done) => {
-                            let _ = done.send(());
-                        }
-                    }
-                }
-            })
-            .expect("objhist thread");
-        Mutex::new(tx)
-    })
+        let handle = std::thread::Builder::new().name("objhist".into()).spawn(move || run_writer(rx)).ok();
+        Mutex::new(Writer { tx, handle })
+    });
+    if let Ok(w) = w.lock() {
+        let _ = w.tx.send(job);
+    }
 }
 
 fn gz(text: &str) -> Vec<u8> {
@@ -871,19 +1180,13 @@ fn gz(text: &str) -> Vec<u8> {
     e.finish().unwrap_or_default()
 }
 
-fn send(job: Job) {
-    if let Ok(tx) = writer().lock() {
-        let _ = tx.send(job);
-    }
+fn header(id: &str, name: &str) -> String {
+    json!({"rh_hist": VERSION, "id": id, "map": name}).to_string()
 }
 
-fn header(map: &Path) -> String {
-    json!({"rh_hist": VERSION, "map": map.file_name().map(|n| n.to_string_lossy().to_string())}).to_string()
-}
-
-fn compact_text(map: &Path, mut things: Vec<(Key, Vec<Entry>)>) -> String {
+fn compact_text(id: &str, name: &str, mut things: Vec<(Key, Vec<Entry>)>) -> String {
     things.sort_by_key(|t| t.0);
-    let mut s = header(map);
+    let mut s = header(id, name);
     s.push('\n');
     for (k, l) in things {
         s.push_str(&json!({"s": k, "l": l}).to_string());
@@ -895,21 +1198,28 @@ fn compact_text(map: &Path, mut things: Vec<(Key, Vec<Entry>)>) -> String {
 impl ObjHist {
     /// Hands what is pending to the writer; `now` also waits until it is on disk.
     pub fn flush(&mut self, now: bool) {
-        let Some(file) = self.file.clone() else {
+        let Some(file) = self.file.clone().filter(|_| BROKEN.get().is_none()) else {
             self.out.clear();
+            self.rewrite = false;
             return;
         };
-        if !self.out.is_empty() {
-            if self.since_compact > COMPACT_AFTER {
+        if !self.out.is_empty() || self.rewrite {
+            if !self.bound {
+                self.bound = true;
+                let b = Bound { id: self.id.clone(), path: norm(&self.map), name: name_of(&self.map), seen: crate::app::time::unix(SystemTime::now()) };
+                send(Job::Bind(store_dir(), b));
+            }
+            if self.rewrite || self.since_compact > COMPACT_AFTER {
                 self.out.clear();
                 // written out on the writer's thread: on a big history the text takes a few milliseconds
                 let things: Vec<(Key, Vec<Entry>)> = self.things.iter().map(|(k, l)| (*k, l.clone())).collect();
                 self.stats.compacted += 1;
-                send(Job::Compact(file, things));
+                send(Job::Compact(file, self.id.clone(), name_of(&self.map), things));
                 self.headed = true;
+                self.rewrite = false;
                 self.since_compact = 0;
             } else {
-                let mut text = if self.headed { String::new() } else { header(&file) + "\n" };
+                let mut text = if self.headed { String::new() } else { header(&self.id, &name_of(&self.map)) + "\n" };
                 self.headed = true;
                 text.push_str(&self.out.join("\n"));
                 text.push('\n');
@@ -926,118 +1236,241 @@ impl ObjHist {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
     }
+
+    /// «Сохранить как»: the old file keeps the history as it was until now, the new map gets a copy of its own.
+    fn saved_as(&mut self, path: PathBuf, opened: u64) {
+        self.flush(false);
+        self.id = new_id();
+        self.file = Some(store_dir().join(format!("{}.rhhist", self.id)));
+        self.map = path;
+        self.opened = opened;
+        self.headed = false;
+        self.bound = false;
+        self.rewrite = true;
+        self.flush(false);
+    }
 }
 
-/// The lines of a file as far as it reads; a cut-off end loses only what was cut.
-fn read_lines(p: &Path) -> Result<Option<Vec<String>>, String> {
-    let bytes = match std::fs::read(p) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+/// Every line of a history file, handed over one at a time; stops at the first limit passed. A cut-off end
+/// loses only what was cut.
+fn read_lines(p: &Path, mut each: impl FnMut(&str) -> bool) -> Result<bool, String> {
+    use std::io::BufRead;
+    let size = match std::fs::metadata(p) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     };
-    let mut text = Vec::new();
-    let r = flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_end(&mut text);
-    let text = String::from_utf8_lossy(&text).to_string();
-    let mut ls: Vec<String> = text.lines().map(str::to_string).collect();
-    if r.is_err() && !text.ends_with('\n') {
-        ls.pop();
+    if size > MAX_FILE {
+        return Err("файл слишком большой".into());
     }
-    if ls.is_empty() {
-        return Err(if r.is_err() { "файл повреждён".into() } else { "файл пуст".into() });
+    let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let mut r = std::io::BufReader::new(flate2::read::MultiGzDecoder::new(std::io::BufReader::new(f)).take(MAX_TEXT + 1));
+    let (mut total, mut any) = (0u64, false);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let got = (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf);
+        let n = match got {
+            Ok(n) => n,
+            // a cut-off gzip member: what came before it stands
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_TEXT || (n > MAX_LINE && buf.last() != Some(&b'\n')) {
+            return Err("файл повреждён".into());
+        }
+        if buf.last() != Some(&b'\n') {
+            // the last line without its end: cut off while it was written
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        any = true;
+        if !each(line.trim_end()) {
+            break;
+        }
     }
-    Ok(Some(ls))
+    if !any {
+        return Err(if size == 0 { "файл пуст".into() } else { "файл повреждён".into() });
+    }
+    Ok(true)
+}
+
+/// A history file read into things: what it holds, and what to say about it when something was wrong.
+fn read_file(p: &Path) -> (HashMap<Key, Vec<Entry>>, Option<String>) {
+    let mut things = HashMap::new();
+    let mut head: Option<Result<(), String>> = None;
+    let mut bad = 0usize;
+    let r = read_lines(p, |l| match &head {
+        None => {
+            let v: Option<Value> = serde_json::from_str(l).ok();
+            head = Some(match v.as_ref().and_then(|v| v.get("rh_hist")).and_then(Value::as_u64) {
+                Some(VERSION) => Ok(()),
+                Some(v) => Err(format!("История вещей записана другой версией редактора ({v}) — начата заново.")),
+                None => Err("История вещей не прочитана (файл повреждён) — начата заново.".into()),
+            });
+            matches!(head, Some(Ok(())))
+        }
+        Some(_) => {
+            if !replay(&mut things, l) {
+                bad += 1;
+            }
+            true
+        }
+    });
+    let said = match (r, head) {
+        (Ok(false), _) => None,
+        (Err(e), _) => Some(format!("История вещей не прочитана ({e}) — начата заново.")),
+        (Ok(true), Some(Err(s))) => Some(s),
+        (Ok(true), _) if bad > 0 => Some(format!("История вещей прочитана не вся: {bad} строк не разобрано.")),
+        _ => None,
+    };
+    if said.as_deref().is_some_and(|s| s.contains("начата заново")) {
+        things.clear();
+    }
+    (things, said)
+}
+
+/// What of a read history still matches the map: (kept things, tails waiting for recovered work, how many
+/// things matched, how many were read).
+fn matched(doc: &Doc, mut things: HashMap<Key, Vec<Entry>>) -> (HashMap<Key, Vec<Entry>>, HashMap<Key, Vec<Entry>>, usize, usize) {
+    // a thing that ended gone (deleted, a house part written again under another number) is not on any map
+    let total = things.values().filter(|l| l.last().is_some_and(|e| e.k != Kind::Gone)).count();
+    let mut tails = HashMap::new();
+    let keys: Vec<Key> = things.keys().copied().collect();
+    for key in keys {
+        let list = things.get_mut(&key).unwrap();
+        let cur = state(doc, key).map(|t| hash(&t));
+        match cur.and_then(|c| list.iter().rposition(|e| e.h == c && e.k != Kind::Gone)) {
+            Some(i) => {
+                if i + 1 < list.len() {
+                    let tail = list.split_off(i + 1);
+                    if tail.iter().all(|e| e.k != Kind::Gone) {
+                        tails.insert(key, tail);
+                    }
+                }
+            }
+            None => {
+                things.remove(&key);
+            }
+        }
+    }
+    let n = things.len();
+    (things, tails, n, total)
 }
 
 /// Reads the history of the map just opened and keeps what still matches the map.
 pub fn load(world: &mut World) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
-    let path = ed.doc.path.clone();
-    let shared = crate::collab::client::shared();
-    {
-        let mut h = world.resource_mut::<ObjHist>();
-        h.flush(false);
-    }
-    let mut fresh = ObjHist { stats: world.resource::<ObjHist>().stats.clone(), ..Default::default() };
-    if shared {
+    let (path, opened) = (ed.doc.path.clone(), ed.doc.opened);
+    world.resource_mut::<ObjHist>().flush(false);
+    let mut fresh = ObjHist { stats: world.resource::<ObjHist>().stats.clone(), map: path.clone(), opened, ..Default::default() };
+    if crate::collab::client::shared() || off() {
+        fresh.file = None;
         world.insert_resource(fresh);
         return;
     }
-    fresh.file = Some(file_for(&path));
-    let file = file_for(&path);
+    let dir = store_dir();
+    let index = read_index(&dir);
+    let (me, name) = (norm(&path), name_of(&path));
+    // the history kept for this path; else one of a map of this name that is no longer where it was (moved)
+    let mut picks: Vec<&Bound> = index.maps.iter().filter(|b| !me.is_empty() && b.path == me).collect();
+    let moved = picks.is_empty();
+    if moved && !me.is_empty() {
+        picks = index.maps.iter().filter(|b| b.name == name && !b.path.is_empty() && !Path::new(&b.path).exists()).collect();
+        picks.sort_by_key(|b| std::cmp::Reverse(b.seen));
+        picks.truncate(8);
+    }
     let mut said = None;
-    match read_lines(&file) {
-        Ok(None) => {}
-        Err(e) => said = Some(format!("История вещей не прочитана ({e}) — начата заново.")),
-        Ok(Some(ls)) => {
-            let head: Option<Value> = serde_json::from_str(&ls[0]).ok();
-            match head.as_ref().and_then(|v| v.get("rh_hist")).and_then(Value::as_u64) {
-                Some(VERSION) => {
-                    let mut bad = 0usize;
-                    for l in &ls[1..] {
-                        if !replay(&mut fresh.things, l) {
-                            bad += 1;
-                        }
-                    }
-                    if bad > 0 {
-                        said = Some(format!("История вещей прочитана не вся: {bad} строк не разобрано."));
-                    }
+    let mut chosen = None;
+    {
+        let ed = world.resource::<Editor>();
+        for b in picks {
+            let file = dir.join(format!("{}.rhhist", b.id));
+            let (things, note) = read_file(&file);
+            if !moved {
+                said = note;
+            }
+            let (things, tails, m, n) = matched(&ed.doc, things);
+            // a different map put where this one was: few of its things are the ones the history knows
+            if m * 2 < n || (moved && m == 0) {
+                if n > 0 {
+                    crate::wlog!("история вещей: {} — другая карта ({m} из {n} вещей совпали), её история не взята", path.display());
                 }
-                Some(v) => said = Some(format!("История вещей записана другой версией редактора ({v}) — начата заново.")),
-                None => said = Some("История вещей не прочитана (файл повреждён) — начата заново.".into()),
+                continue;
             }
+            if n > m {
+                crate::wlog!("история вещей: {} вещей нет на карте или они изменены вне редактора — их история снята", n - m);
+            }
+            chosen = Some((b.id.clone(), things, tails));
+            break;
         }
-    }
-    // only what still matches the map stays; entries past what the map holds wait for a recovered copy
-    let ed = world.resource::<Editor>();
-    let keys: Vec<Key> = fresh.things.keys().copied().collect();
-    let mut dropped = 0usize;
-    for key in keys {
-        let list = fresh.things.get_mut(&key).unwrap();
-        let cur = state(&ed.doc, key).map(|t| hash(&t));
-        let at = cur.and_then(|c| list.iter().rposition(|e| e.h == c && e.k != Kind::Gone));
-        match at {
-            Some(i) => {
-                if i + 1 < list.len() {
-                    let tail = list.split_off(i + 1);
-                    if tail.iter().all(|e| e.k != Kind::Gone) {
-                        fresh.tails.insert(key, tail);
-                    }
-                }
-            }
-            None => {
-                fresh.things.remove(&key);
-                dropped += 1;
-            }
-        }
-    }
-    if dropped > 0 {
-        crate::wlog!("история вещей: {dropped} вещей нет на карте или они изменены вне редактора — их история снята");
     }
     if let Some(s) = &said {
         crate::wlog!("{s}");
         world.resource_mut::<crate::actions::Actions>().last_ui = Some(s.clone());
     }
     fresh.note = said;
-    let text = compact_text(&path, fresh.things.iter().map(|(k, l)| (*k, l.clone())).collect());
-    fresh.stats.written += text.len() as u64;
-    if !fresh.things.is_empty() || file.exists() {
-        send(Job::Replace(file, text));
-        fresh.headed = true;
+    match chosen {
+        Some((id, things, tails)) => {
+            let ed = world.resource::<Editor>();
+            for k in things.keys() {
+                if let Key::E(e) = k {
+                    if let Some(h) = ed.doc.head(*e).filter(|h| h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY)) {
+                        fresh.part_heads.insert(*e, head_text(&h));
+                    }
+                }
+            }
+            fresh.id = id;
+            fresh.things = things;
+            fresh.tails = tails;
+            // rewritten compact at once, and the index told where the map is now
+            fresh.rewrite = true;
+        }
+        None => fresh.id = new_id(),
+    }
+    fresh.file = (!me.is_empty()).then(|| dir.join(format!("{}.rhhist", fresh.id)));
+    if fresh.rewrite {
+        fresh.flush(false);
     }
     let h = world.resource::<History>();
     let ed = world.resource::<Editor>();
     fresh.seen_u = h.undo.iter().map(|g| (fp(g), 0)).collect();
     fresh.seen_r = h.redo.iter().map(|g| (fp(g), 0)).collect();
+    fresh.top_sig = h.undo.last().map_or(0, payload);
     fresh.trig = (ed.revision, h.undo.len(), h.redo.len(), ed.doc.opened);
     world.insert_resource(fresh);
+}
+
+/// An entry within the sizes a real one has.
+fn sane(e: &Entry) -> bool {
+    let back = match &e.b {
+        Back::None | Back::Move(_) => 0,
+        Back::Mat(a, b) => a.len() + b.len(),
+        Back::Lines(l) => l.iter().map(|x| x.1.len() + 4).sum(),
+        Back::Span(_, _, m) => m.iter().map(String::len).sum(),
+    };
+    let keys = match &e.k {
+        Kind::Split(k) | Kind::Joined(k) => k.len(),
+        _ => 0,
+    };
+    e.w.len() <= MAX_LABEL && back <= MAX_BACK && keys <= MAX_KEYS && e.f.as_ref().is_none_or(|f| f.len() <= MAX_LABEL)
 }
 
 fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
     let Ok(v) = serde_json::from_str::<Value>(line) else { return false };
     let key = |f: &str| v.get(f).and_then(Value::as_str).and_then(Key::parse);
+    let room = |things: &HashMap<Key, Vec<Entry>>, k: &Key| things.contains_key(k) || things.len() < TOTAL;
     if let Some(k) = key("a") {
         let Ok(e) = serde_json::from_value::<Entry>(v["e"].clone()) else { return false };
-        things.entry(k).or_default().push(e);
+        if !sane(&e) || !room(things, &k) {
+            return false;
+        }
+        let l = things.entry(k).or_default();
+        l.push(e);
+        thin(l);
     } else if let Some(k) = key("p") {
         if let Some(l) = things.get_mut(&k) {
             l.pop();
@@ -1049,7 +1482,11 @@ fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
     } else if let Some(k) = key("d") {
         things.remove(&k);
     } else if let Some(k) = key("s") {
-        let Ok(l) = serde_json::from_value::<Vec<Entry>>(v["l"].clone()) else { return false };
+        let Ok(mut l) = serde_json::from_value::<Vec<Entry>>(v["l"].clone()) else { return false };
+        if l.len() > PER_THING * 4 || !l.iter().all(sane) || !room(things, &k) {
+            return false;
+        }
+        thin(&mut l);
         things.insert(k, l);
     } else {
         return false;
@@ -1061,19 +1498,42 @@ fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
 
 /// Reads new undo steps into the histories; once a frame, only when the history moved.
 pub fn observe(world: &mut World) {
+    if off() {
+        return;
+    }
     let Some(ed) = world.get_resource::<Editor>() else { return };
     let Some(h) = world.get_resource::<History>() else { return };
     let trig = (ed.revision, h.undo.len(), h.redo.len(), ed.doc.opened);
+    let (path, opened) = (ed.doc.path.clone(), ed.doc.opened);
+    {
+        let mut oh = world.resource_mut::<ObjHist>();
+        // the same map written under another name: the history goes on in a copy of its own
+        if oh.opened == opened && oh.map != path && !crate::collab::client::shared() {
+            oh.saved_as(path, opened);
+        }
+        if let (Some(why), false) = (BROKEN.get(), oh.broken_said) {
+            oh.broken_said = true;
+            let s = format!("История вещей не записывается: {why}. Карта работает и сохраняется как обычно.");
+            oh.note = Some(s.clone());
+            world.resource_mut::<crate::actions::Actions>().last_ui = Some(s);
+        }
+    }
     let due = {
         let oh = world.resource::<ObjHist>();
-        !oh.out.is_empty() && oh.last_flush.is_none_or(|t| t.elapsed() >= FLUSH_EVERY)
+        (!oh.out.is_empty() || oh.rewrite) && oh.last_flush.is_none_or(|t| t.elapsed() >= FLUSH_EVERY)
     };
     if world.resource::<ObjHist>().trig != trig && !crate::collab::client::shared() {
         world.resource_scope(|world, mut oh: Mut<ObjHist>| {
             oh.trig = trig;
             let h = world.resource::<History>();
             let ed = world.resource::<Editor>();
+            let t0 = Instant::now();
             oh.sync(h, &ed.doc);
+            let us = t0.elapsed().as_micros() as u64;
+            oh.stats.sync_last_us = us;
+            oh.stats.sync_max_us = oh.stats.sync_max_us.max(us);
+            oh.stats.syncs += 1;
+            oh.stats.sync_total_us += us;
         });
     }
     if due {
@@ -1081,10 +1541,21 @@ pub fn observe(world: &mut World) {
     }
 }
 
-/// Before the editor stops: what is pending goes to disk.
-pub fn flush_now(world: &mut World) {
+/// Before the editor stops: what is pending goes to disk, and the writer is waited for, a few seconds at most.
+pub fn shutdown(world: &mut World) {
     if let Some(mut h) = world.get_resource_mut::<ObjHist>() {
-        h.flush(true);
+        h.flush(false);
+    }
+    let Some(w) = WRITER.get() else { return };
+    let (tx, rx) = mpsc::channel();
+    send(Job::Quit(tx));
+    match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(()) => {
+            if let Some(h) = w.lock().ok().and_then(|mut w| w.handle.take()) {
+                let _ = h.join();
+            }
+        }
+        Err(_) => crate::wlog!("история вещей: запись не закончилась за 3 с — последние записи могли не попасть на диск"),
     }
 }
 
@@ -1132,7 +1603,11 @@ pub fn said(e: &Entry) -> String {
         }
     };
     match (&e.k, &e.b) {
-        (Kind::Made, _) => format!("создан: {}", lower_first(w)),
+        (Kind::Made, _) => match &e.f {
+            Some(f) if w.starts_with("Вставк") => format!("вставлен, скопирован с {f}"),
+            Some(f) => format!("скопирован с {f}"),
+            None => format!("создан: {}", lower_first(w)),
+        },
         (Kind::Gone, _) => "удалён".into(),
         (Kind::Joined(from), _) => format!("собран из {} частей", from.len()),
         (Kind::Split(sibs), _) => format!("{base} — частей: {}", sibs.len() + 1),
@@ -1161,13 +1636,71 @@ pub fn when(e: &Entry) -> String {
     crate::app::time::when(crate::app::time::from_unix(e.t))
 }
 
-/// Built parts rebuild their brushes from a recipe: putting back only the recipe would leave the brushes
-/// of the newer one, so they go back by undo for now.
+const RECIPES: [&str; 4] = [crate::shape::KEY, crate::polyblock::KEY, crate::roundblock::KEY, crate::build::parts::KEY];
+
+/// A thing made from a recipe kept on its entity: a road, river or lake, an outline block, a pipe or dome, a
+/// part of a house. Its history is its recipe's; going back is putting the recipe back and building it again.
+pub fn is_recipe(doc: &Doc, id: u64) -> bool {
+    doc.head(id).is_some_and(|h| h.kv.iter().any(|(k, v)| RECIPES.contains(&k.as_str()) && v != crate::polyblock::PLAIN))
+}
+
 pub fn restorable(doc: &Doc, key: Key) -> bool {
     match key {
         Key::S(_) => true,
-        Key::E(id) => doc.is_point(id) && !doc.get(id).is_some_and(|e| e.kv.iter().any(|(k, _)| k.starts_with("rh_"))),
+        Key::E(id) => is_recipe(doc, id) || (doc.is_point(id) && !doc.get(id).is_some_and(|e| e.kv.iter().any(|(k, _)| k.starts_with("rh_")))),
     }
+}
+
+/// The recipe of `text` put back on entity `id` and built again, as one undo step named `label`; nothing but
+/// this thing changes (the walls a house part meets are written again to meet it, as any edit of it does).
+fn restore_recipe(world: &mut World, id: u64, text: &str, label: &str) -> ActionResult {
+    let old = head_of(text).ok_or("история вещи повреждена")?;
+    let get = |k: &str| old.kv.iter().find(|(a, _)| a == k).map(|x| x.1.clone());
+    if get(crate::shape::KEY).is_some() {
+        let (spec, ..) = crate::shape::parse(&crate::doc::Ent { kv: old.kv.clone(), subs: String::new() }).ok_or("Запись дороги в истории не читается.")?;
+        crate::shape::make(world, spec, Some(id))?;
+        if let Some(g) = world.resource_mut::<History>().undo.last_mut() {
+            g.label = label.to_string();
+        }
+    } else if let Some(v) = get(crate::build::parts::KEY) {
+        let built = crate::build::parts::parse(&v).ok_or("Запись части дома в истории не читается.")?;
+        let plan = crate::build::plan(&world.resource::<crate::build::BuiltCache>().parts, &[id], vec![built])?;
+        crate::build::commit(world, label, plan)?;
+    } else {
+        let outline = get(crate::polyblock::KEY).and_then(|v| crate::polyblock::parse(&v));
+        let round = get(crate::roundblock::KEY).and_then(|v| crate::roundblock::parse(&v));
+        if outline.is_none() && round.is_none() {
+            return Err("Запись блока в истории не читается.".into());
+        }
+        let solids = {
+            let mut ed = world.resource_mut::<Editor>();
+            let olds: Vec<(u64, String, SolidOwner)> = ed.doc.solids().filter(|(_, o)| o.entity() == Some(id)).map(|(s, o)| (s, o.clone())).collect::<Vec<_>>().into_iter().filter_map(|(s, o)| ed.doc.solid(s).map(|t| (s, t.to_string(), o))).collect();
+            let owner = olds.first().map(|o| o.2.clone()).ok_or("У блока не осталось частей.")?;
+            let texts: Vec<&str> = olds.iter().map(|o| o.1.as_str()).collect();
+            let mat = crate::polyblock::main_material(&texts).unwrap_or_else(|| crate::brushes::BOX_MATERIAL.to_string());
+            let made: Vec<String> = match (&outline, &round) {
+                (Some(r), _) => r.solids(&mat, || ed.doc.alloc_id())?.iter().map(|t| crate::polyblock::repaint(t, &texts)).collect(),
+                (_, Some(r)) => r.solids(&mat, || ed.doc.alloc_id())?.iter().map(|t| crate::roundblock::repaint(t, &texts)).collect(),
+                _ => unreachable!(),
+            };
+            // the old pieces' numbers go to the new ones as far as they reach, as editing the block does
+            let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
+            for (k, t) in made.into_iter().enumerate() {
+                let sid = olds.get(k).map_or_else(|| ed.doc.alloc_id(), |o| o.0);
+                let t = crate::reshape::with_new_ids(&t, sid, || ed.doc.alloc_id());
+                solids.push((sid, Some(t), owner.clone()));
+            }
+            for (oid, _, _) in olds.iter().skip(solids.len()) {
+                solids.push((*oid, None, owner.clone()));
+            }
+            solids
+        };
+        crate::editor::apply_mixed(world, label, Vec::new(), solids)?;
+        let before = world.resource::<Editor>().doc.head(id).ok_or("Этой вещи уже нет на карте.")?;
+        crate::editor::join_heads(world, vec![(id, before, old)])?;
+    }
+    world.resource_mut::<crate::actions::Actions>().last_ui = Some(crate::cmds::fill(&format!("{label}. {{key:edit.undo}} — назад.")));
+    Ok(json!({"restored": Key::E(id), "label": label}))
 }
 
 // ------------------------------------------------------------------------------------------ port and actions
@@ -1242,7 +1775,7 @@ pub fn op(world: &mut World, r: HistReq) -> ActionResult {
                 .enumerate()
                 .map(|(i, e)| {
                     let bytes = serde_json::to_string(e).map(|s| s.len()).unwrap_or(0);
-                    json!({"at": i, "t": e.t, "when": when(e), "said": said(e), "label": e.w, "kind": serde_json::to_value(&e.k).ok(), "back": serde_json::to_value(&e.b).ok(), "can": states.get(i).is_some_and(|s| s.is_some()), "bytes": bytes})
+                    json!({"at": i, "t": e.t, "when": when(e), "said": said(e), "label": e.w, "kind": serde_json::to_value(&e.k).ok(), "back": serde_json::to_value(&e.b).ok(), "can": states.get(i).is_some_and(|s| s.is_some()), "why": h.cut_siblings(&ed.doc, key, i).err(), "from": e.f, "bytes": bytes})
                 })
                 .collect();
             Ok(json!({"key": key, "entries": rows, "restorable": restorable(&ed.doc, key)}))
@@ -1257,7 +1790,7 @@ pub fn op(world: &mut World, r: HistReq) -> ActionResult {
             let file = h.file.clone();
             let size = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len());
             let raw: usize = h.things.values().flat_map(|l| l.iter()).map(|e| serde_json::to_string(e).map(|s| s.len()).unwrap_or(0)).sum();
-            Ok(json!({"things": h.things.len(), "entries": n, "raw_bytes": raw, "file": file.map(|f| f.display().to_string()), "file_bytes": size, "stats": h.stats, "note": h.note, "tails": h.tails.len()}))
+            Ok(json!({"things": h.things.len(), "entries": n, "raw_bytes": raw, "file": file.map(|f| f.display().to_string()), "file_bytes": size, "stats": h.stats, "note": h.note, "tails": h.tails.len(), "id": h.id, "ghost_model": world.get_resource::<GhostModel>().is_some_and(|g| g.root.is_some())}))
         }
         o => Err(format!("objhist: op {o}?")),
     }
@@ -1265,14 +1798,11 @@ pub fn op(world: &mut World, r: HistReq) -> ActionResult {
 
 /// «Вернуть к этому виду»: this one thing as it was after entry `at`, as one ordinary undo step.
 pub fn restore(world: &mut World, key: Key, at: usize) -> ActionResult {
-    let (text, label) = {
+    let (text, label, sibs) = {
         let h = world.resource::<ObjHist>();
         let ed = world.resource::<Editor>();
         if state(&ed.doc, key).is_none() {
             return Err("Этой вещи уже нет на карте.".into());
-        }
-        if !restorable(&ed.doc, key) {
-            return Err(crate::cmds::fill("Части дома и дороги пока возвращаются только отменой ({key:edit.undo})."));
         }
         let list = h.things.get(&key).ok_or("У этой вещи нет истории.")?;
         let e = list.get(at).ok_or("Такой записи нет.")?;
@@ -1283,18 +1813,31 @@ pub fn restore(world: &mut World, key: Key, at: usize) -> ActionResult {
         if at + 1 == list.len() {
             return Err("Вещь и так такая.".into());
         }
-        (text, format!("Вернуть к виду от {}", when(e)))
+        let sibs = h.cut_siblings(&ed.doc, key, at)?;
+        let label = if sibs.is_empty() { format!("Вернуть к виду от {}", when(e)) } else { format!("Вернуть к виду от {} — части снова одна", when(e)) };
+        (text, label, sibs)
     };
+    if let Key::E(id) = key {
+        if is_recipe(&world.resource::<Editor>().doc, id) {
+            return restore_recipe(world, id, &text, &label);
+        }
+    }
     match key {
         Key::S(id) => {
-            let (text, owner) = {
+            let (text, owner, gone) = {
                 let mut ed = world.resource_mut::<Editor>();
                 let owner = ed.doc.solid_owner(id).cloned().ok_or("Этого блока уже нет на карте.")?;
                 // a piece of a cut goes back to the shape it had before the cut under its own number
                 let text = if crate::doc::solid_id(&text) == Some(id) { text } else { renumbered(&text, id, || ed.doc.alloc_id()) };
-                (text, owner)
+                let gone: Vec<(u64, Option<String>, SolidOwner)> = sibs.iter().filter_map(|k| match k {
+                    Key::S(s) => ed.doc.solid_owner(*s).cloned().map(|o| (*s, None, o)),
+                    Key::E(_) => None,
+                }).collect();
+                (text, owner, gone)
             };
-            crate::editor::apply_mixed(world, &label, Vec::new(), vec![(id, Some(text), owner)])?;
+            let mut solids = vec![(id, Some(text), owner)];
+            solids.extend(gone);
+            crate::editor::apply_mixed(world, &label, Vec::new(), solids)?;
         }
         Key::E(id) => {
             let head = head_of(&text).ok_or("история вещи повреждена")?;
@@ -1337,6 +1880,8 @@ pub struct Row {
     pub said: String,
     /// The state after it can be rebuilt.
     pub can: bool,
+    /// Why it cannot be put back although it can be shown.
+    pub why: Option<String>,
 }
 
 /// The picked thing's history as the card shows it, read once per change.
@@ -1369,7 +1914,16 @@ pub fn to_card(world: &mut World) {
             let ed = world.resource::<Editor>();
             let states = h.states(&ed.doc, key);
             let list = h.things.get(&key).map(Vec::as_slice).unwrap_or(&[]);
-            let rows = list.iter().enumerate().rev().map(|(i, e)| Row { at: i, when: when(e), said: said(e), can: states.get(i).is_some_and(Option::is_some) }).collect();
+            let rows = list
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, e)| {
+                    let can = states.get(i).is_some_and(Option::is_some);
+                    let why = if can && i + 1 < list.len() { h.cut_siblings(&ed.doc, key, i).err() } else { None };
+                    Row { at: i, when: when(e), said: said(e), can, why }
+                })
+                .collect();
             (rows, states, restorable(&ed.doc, key))
         }
         None => (Vec::new(), Vec::new(), false),
@@ -1418,7 +1972,7 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
                             if s.clicked() {
                                 h.pinned = if on { None } else { Some(r.at) };
                             }
-                            if h.restorable {
+                            if h.restorable && r.why.is_none() {
                                 let b = theme::chip(ui, set, Some(crate::icons::Icon::HistBack), "Вернуть к этому виду", None, false).on_hover_text(crate::cmds::fill("Только эта вещь станет такой, как после этой записи; остальное на карте не тронется. {key:edit.undo} — назад."));
                                 theme::mark(ui.ctx(), format!("hist:back:{}", r.at), b.rect);
                                 if b.clicked() {
@@ -1426,6 +1980,9 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
                                 }
                             }
                         });
+                        if let Some(w) = r.why.as_ref().filter(|_| h.restorable) {
+                            ui.label(theme::faint(w));
+                        }
                     } else if Some(r.at) != newest {
                         ui.label(theme::faint("этот вид уже не восстановить"));
                     }
@@ -1437,9 +1994,6 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
                 h.hover = Some(r.at);
             }
         }
-        if !h.restorable {
-            ui.label(theme::faint("Части дома и дороги пока возвращаются только отменой."));
-        }
     });
     // the whole line opens the section, not only the arrow
     if head.inner {
@@ -1450,8 +2004,61 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
     theme::mark(ui.ctx(), "hist:header", toggle.rect.union(head.response.rect));
 }
 
-/// The thing as it was after the hovered or pinned entry, drawn as lines in the view.
-pub fn draw_ghost(mut g: Gizmos, u: Option<Res<crate::ui::UiState>>, ents: Option<Res<crate::editor::Ents>>) {
+/// A prop as it was after the hovered or pinned entry: its own model, see-through, where it stood.
+#[derive(Resource, Default)]
+pub struct GhostModel {
+    want: Option<(u64, u64)>,
+    root: Option<Entity>,
+    mat: Option<Handle<StandardMaterial>>,
+}
+
+pub fn ghost_model(world: &mut World) {
+    let want = world.get_resource::<crate::ui::UiState>().and_then(|u| {
+        let at = u.hist.hover.or(u.hist.pinned)?;
+        let (Some(Key::E(id)), Some(Some(text))) = (u.hist.key, u.hist.states.get(at)) else { return None };
+        Some((id, text.clone()))
+    });
+    let sig = want.as_ref().map(|(id, t)| (*id, hash(t)));
+    let mut gm = world.remove_resource::<GhostModel>().unwrap_or_default();
+    if gm.want != sig {
+        gm.want = sig;
+        if let Some(r) = gm.root.take() {
+            if let Ok(e) = world.get_entity_mut(r) {
+                e.despawn();
+            }
+        }
+        if let Some((id, text)) = want {
+            let meshes: Vec<Handle<Mesh>> = world
+                .get_resource::<crate::editor::Ents>()
+                .and_then(|e| e.roots.get(&id).copied())
+                .and_then(|root| world.get::<Children>(root).map(|c| c.iter().filter_map(|c| world.get::<Mesh3d>(c).map(|m| m.0.clone())).collect()))
+                .unwrap_or_default();
+            if let (false, Some(h)) = (meshes.is_empty(), head_of(&text)) {
+                let mat = gm.mat.get_or_insert_with(|| {
+                    world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+                        base_color: Color::srgba(1.0, 0.75, 0.25, 0.35),
+                        alpha_mode: AlphaMode::Blend,
+                        unlit: true,
+                        double_sided: true,
+                        cull_mode: None,
+                        ..default()
+                    })
+                }).clone();
+                let tf = crate::editor::ent_transform(&crate::doc::Ent { kv: h.kv, subs: String::new() });
+                let root = world.spawn((tf, Visibility::default())).id();
+                for m in meshes {
+                    world.spawn((Mesh3d(m), MeshMaterial3d(mat.clone()), bevy::light::NotShadowCaster, ChildOf(root)));
+                }
+                gm.root = Some(root);
+            }
+        }
+    }
+    world.insert_resource(gm);
+}
+
+/// The thing as it was after the hovered or pinned entry, drawn as lines in the view; a prop whose model is
+/// drawn see-through gets no box.
+pub fn draw_ghost(mut g: Gizmos, u: Option<Res<crate::ui::UiState>>, ents: Option<Res<crate::editor::Ents>>, model: Option<Res<GhostModel>>) {
     let Some(u) = u else { return };
     let Some(at) = u.hist.hover.or(u.hist.pinned) else { return };
     let (Some(key), Some(Some(text))) = (u.hist.key, u.hist.states.get(at)) else { return };
@@ -1465,6 +2072,9 @@ pub fn draw_ghost(mut g: Gizmos, u: Option<Res<crate::ui::UiState>>, ents: Optio
             }
         }
         Key::E(id) => {
+            if model.as_ref().is_some_and(|m| m.root.is_some()) {
+                return;
+            }
             let Some(h) = head_of(text) else { return };
             let tf = crate::editor::ent_transform(&crate::doc::Ent { kv: h.kv, subs: String::new() });
             let (lo, hi) = ents.as_ref().and_then(|e| e.pick.get(&id)).map(|p| (p.local_min, p.local_max)).unwrap_or((Vec3::splat(-8.0), Vec3::splat(8.0)));
@@ -1536,7 +2146,7 @@ mod tests {
     #[test]
     fn a_log_replays_and_a_broken_line_is_counted() {
         let mut t = HashMap::new();
-        let e = Entry { t: 1, w: "Сдвинуть блоки".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, step: 0 };
+        let e = Entry { t: 1, w: "Сдвинуть блоки".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
         assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e}).to_string()));
         assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e}).to_string()));
         assert!(replay(&mut t, &json!({"p": Key::S(3)}).to_string()));
@@ -1544,19 +2154,119 @@ mod tests {
         assert_eq!(t[&Key::S(3)].len(), 1);
     }
 
+    fn lines_of(p: &Path) -> Result<Vec<String>, String> {
+        let mut v = Vec::new();
+        read_lines(p, |l| {
+            v.push(l.to_string());
+            true
+        })?;
+        Ok(v)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("objhist_test_{}_{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn a_cut_off_file_reads_up_to_the_cut() {
-        let dir = std::env::temp_dir().join(format!("objhist_test_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(".m.rhhist");
-        let mut bytes = gz("{\"rh_hist\":1}\n{\"d\":\"s1\"}\n");
-        bytes.extend(gz("{\"d\":\"s2\"}\n"));
+        let dir = scratch("cut");
+        let p = dir.join("m.rhhist");
+        let mut bytes = gz("{\"rh_hist\":2}
+{\"d\":\"s1\"}
+");
+        bytes.extend(gz("{\"d\":\"s2\"}
+"));
         let n = bytes.len();
         std::fs::write(&p, &bytes[..n - 6]).unwrap();
-        let ls = read_lines(&p).unwrap().unwrap();
+        let ls = lines_of(&p).unwrap();
         assert!(ls.len() >= 2 && ls[0].contains("rh_hist"));
         std::fs::write(&p, b"not gzip at all").unwrap();
-        assert!(read_lines(&p).is_err());
+        assert!(lines_of(&p).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_index_id_names_only_a_file_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("rh_ix_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = r#"{"maps":[{"id":"..\\..\\x","path":"a","name":"a","seen":1},{"id":"C:/w","path":"b","name":"b","seen":1},{"id":"0123456789abcdef","path":"c","name":"c","seen":1}]}"#;
+        std::fs::write(dir.join("index.json"), bad).unwrap();
+        let ix = read_index(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ix.maps.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), vec!["0123456789abcdef"]);
+    }
+
+    /// 200 MB of zeros packed into a few hundred KB: read is refused at the limits, quickly, without taking
+    /// the memory the text would.
+    #[test]
+    fn a_packed_bomb_is_refused_quickly() {
+        let dir = scratch("bomb");
+        let p = dir.join("b.rhhist");
+        let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&p).unwrap(), flate2::Compression::best());
+        e.write_all(b"{\"rh_hist\":2}
+").unwrap();
+        let zeros = vec![b'0'; 1 << 20];
+        for _ in 0..200 {
+            e.write_all(&zeros).unwrap();
+        }
+        e.finish().unwrap();
+        assert!(std::fs::metadata(&p).unwrap().len() < MAX_FILE);
+        let t = Instant::now();
+        let (things, said) = read_file(&p);
+        assert!(things.is_empty());
+        assert!(said.is_some_and(|s| s.contains("повреждён")), "a bomb is said to be a broken file");
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // many short lines past the text limit: refused as well
+        let mut e = flate2::write::GzEncoder::new(std::fs::File::create(&p).unwrap(), flate2::Compression::best());
+        e.write_all(b"{\"rh_hist\":2}
+").unwrap();
+        let line = format!("{}
+", json!({"d": "s1"}));
+        let block = line.repeat(1 << 16);
+        let mut n = 0u64;
+        while n < MAX_TEXT + (1 << 20) {
+            e.write_all(block.as_bytes()).unwrap();
+            n += block.len() as u64;
+        }
+        e.finish().unwrap();
+        let (_, said) = read_file(&p);
+        assert!(said.is_some(), "past the text limit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_keeps_to_the_caps_and_sizes() {
+        let mut t = HashMap::new();
+        let e = |w: &str| Entry { t: 1, w: w.into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
+        for _ in 0..PER_THING * 3 {
+            assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e("Сдвинуть")}).to_string()));
+        }
+        assert_eq!(t[&Key::S(3)].len(), PER_THING);
+        assert!(!replay(&mut t, &json!({"a": Key::S(4), "e": e(&"я".repeat(MAX_LABEL))}).to_string()));
+        let big = Entry { b: Back::Span(0, 0, vec!["x".repeat(MAX_BACK + 1)]), ..e("Изменить") };
+        assert!(!replay(&mut t, &json!({"s": Key::S(5), "l": [big]}).to_string()));
+        for i in 0..TOTAL as u64 + 10 {
+            replay(&mut t, &json!({"a": Key::E(1000 + i), "e": e("x")}).to_string());
+        }
+        assert!(t.len() <= TOTAL);
+    }
+
+    #[test]
+    fn a_split_piece_keeps_to_the_cap() {
+        let mut l: Vec<Entry> = (0..PER_THING + 5).map(|i| Entry { t: i as u64, w: "x".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 1, f: None, step: 0 }).collect();
+        assert!(thin(&mut l));
+        assert_eq!(l.len(), PER_THING);
+        assert_eq!(l[0].t, 0);
+        assert_eq!(l[0].b, Back::None);
+    }
+
+    #[test]
+    fn a_copy_says_where_from() {
+        let e = Entry { t: 1, w: "Копия".into(), k: Kind::Made, b: Back::None, h: 1, f: Some("«дуб»".into()), step: 0 };
+        assert_eq!(said(&e), "скопирован с «дуб»");
+        let e = Entry { w: "Вставка".into(), ..e };
+        assert_eq!(said(&e), "вставлен, скопирован с «дуб»");
     }
 }

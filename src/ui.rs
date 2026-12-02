@@ -253,6 +253,8 @@ pub struct UiState {
     pub round: RoundUi,
     /// What the brush card showed this frame, for the `ui` command.
     pub brush_card: Option<serde_json::Value>,
+    /// The picked thing's own history, for the card.
+    pub hist: crate::objhist::CardHist,
     /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
     block_seen: bool,
     /// The block was started on a brush: its far corner is found on the start's level, through whatever
@@ -405,6 +407,7 @@ impl UiState {
             round: RoundUi::default(),
             block_seen: false,
             brush_card: None,
+            hist: Default::default(),
             block_level: false,
             block_box: None,
             block_stuck: [false; 4],
@@ -460,6 +463,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
+        .add_systems(Update, (crate::objhist::to_card.after(crate::objhist::observe), crate::objhist::draw_ghost))
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))

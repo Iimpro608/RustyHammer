@@ -91,6 +91,7 @@ mod sculpt;
 mod water;
 mod points;
 mod shape;
+mod objhist;
 mod road;
 mod disp_stale;
 mod disp_make;
@@ -606,6 +607,7 @@ fn main() {
         .init_resource::<Ents>()
         .init_resource::<Selection>()
         .init_resource::<History>()
+        .init_resource::<objhist::ObjHist>()
         .init_resource::<ViewState>()
         .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
@@ -617,6 +619,8 @@ fn main() {
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
+        .add_systems(Update, objhist::observe.after(actions::run_actions).before(editor::trim_history))
+        .add_systems(Last, objhist_on_exit)
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
@@ -637,6 +641,13 @@ fn main() {
         crash_autosave();
     } else {
         crashcopy::end_session();
+    }
+}
+
+/// The things' histories go to disk before the editor stops.
+fn objhist_on_exit(world: &mut World) {
+    if world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty()) {
+        objhist::flush_now(world);
     }
 }
 
@@ -880,6 +891,7 @@ fn poll_loader(world: &mut World) {
         g.timings.push((format!("сборка на главном потоке {:.2} с", t.elapsed().as_secs_f32()), t0.elapsed().as_secs_f32()));
     }
     info_span!("load_groups").in_scope(|| tools::load_groups(world));
+    info_span!("load_objhist").in_scope(|| objhist::load(world));
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();

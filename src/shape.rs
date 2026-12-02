@@ -1448,10 +1448,11 @@ pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
     Some(RoadCard { points: s.pts.len(), length, width, mat: s.mat, edge: s.edge })
 }
 
-/// Every brush of the thing made by points that brush `id` belongs to (a click on a road takes all of it).
+/// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
+/// it, and only it, even where its water touches another body.
 pub fn body(ed: &Editor, id: u64) -> Option<Vec<u64>> {
     let (_, s, ids) = record_of(ed, id)?;
-    (s.what == What::Road).then_some(ids).filter(|v| v.len() > 1)
+    matches!(s.what, What::Road | What::Water).then_some(ids).filter(|v| !v.is_empty())
 }
 
 // ---------------------------------------------------------------------------------------------------------------

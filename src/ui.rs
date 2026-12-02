@@ -2476,7 +2476,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>),
+    (lit, tview, ggrid, shape_draw): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Option<Res<crate::shape::ShapeDraw>>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -3348,8 +3348,11 @@ fn ui_system(
         if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
-        extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
-        extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        // a thing drawn by points is edited by its points and its card; the bars would sit on those points
+        if !shape_draw.as_ref().is_some_and(|d| d.sel.is_some()) {
+            extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+            extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        }
         extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

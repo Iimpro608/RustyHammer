@@ -6,8 +6,11 @@
   2. a click on the road takes all of it; its card switches the edge to «обочина»: one undo step, the shoulder's
      gravel appears;
   3. on a block platform a two-point road lies 3 units over the block top;
-  4. saved, reopened: the road shows its five points again; a point dragged to the other flank rebuilds it as
-     one undo step, the road is under the new place and gone from the old;
+  4. saved, reopened: the road shows its five points again, no bar of block tools over them; a point dragged
+     rebuilds it as one undo step, the road is under the new place and gone from the old; saved, reopened, a
+     second point dragged, saved, reopened: both moves kept, and between saves everything the moved road does
+     not reach (the platform road, its block, far ground, other records) is byte for byte the same; a copy
+     written right after the last reopen equals the file;
   5. a draft compile (vbsp++) of the saved map: no leak, no bad brush, no editor keys, the asphalt is in the bsp.
 Shots from above and from low beside the road. usage: shape_road.py   env TER_EXE, SHAPE_PORT"""
 import math, os, re, shutil, struct, subprocess, sys, time, zlib
@@ -84,16 +87,20 @@ def probe(e, pts):
     return out
 
 
-def lies(e, clicked, name, kerb_edge=16):
-    """The road over its ground along the middle line, and the ground level across it."""
+def lies(e, clicked, name, kerb_edge=16, band=(1.0, 5.0)):
+    """The road over its ground along the middle line, and the ground level across it. `band`: how far the top
+    may stand over the ground; on a steep flank the ground's grid and the road's flat pieces part more, and
+    what must hold there is that no ground comes through the top (the edges go 16 under, so no gap shows)."""
     c = curve(clicked)
     inner = c[6:-6]
     r = probe(e, inner)
     gap = [p['top'] - p['ground'] for p in r if p['top'] is not None and p['ground'] is not None]
     missing = sum(1 for p in r if p['top'] is None)
-    bad = [g for g in gap if not 1.0 <= g <= 5.0]
+    bad = [g for g in gap if not band[0] <= g <= band[1]]
+    if bad:
+        print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not band[0] <= p['top'] - p['ground'] <= band[1]])
     print(f'   {name}: {len(gap)} samples, top over ground {min(gap):.2f}..{max(gap):.2f}, missing {missing}')
-    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: road top 1–5 units over the ground all along ({len(bad)} off, {missing} with no road)')
+    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: road top {band[0]}–{band[1]} units over the ground all along ({len(bad)} off, {missing} with no road)')
     # level across: ground at both edges (and under the kerbs) the same
     left, right, idx = [], [], list(range(6, len(c) - 6, 4))
     for i in idx:
@@ -106,6 +113,60 @@ def lies(e, clicked, name, kerb_edge=16):
     print('   worst tilt', [(round(t, 2), c[i]) for t, i in worst])
     check(len(tilt) == len(idx) and max(tilt) <= 4.0, f'{name}: ground level across the road (worst {max(tilt):.2f} units over {len(tilt)} sections)')
     return c, r
+
+
+def chunks(text):
+    """The file cut at each top-level block and each solid of the world: a change shows as a chunk that differs."""
+    return re.split(r'(?m)^(?=(?:entity|world|versioninfo|visgroups|viewsettings|cameras|cordons?)\r?$|\tsolid\r?$)', text)
+
+
+def ids_of(rec):
+    v = ''.join(re.findall(r'"rh_ids(?:_\d+)?" "([^"]*)"', rec))
+    return [x for x in v.split(';') if x]
+
+
+def platform_parts(text):
+    """The platform road's record (two points), the entity holding its pieces and the block it lies on."""
+    out = []
+    ch = chunks(text)
+    for x in ch:
+        m = re.search(r'"rh_pts" "([^"]*)"', x)
+        if '"rh_shape" "road' in x and m and m.group(1).count(';') == 2:
+            out.append(x)
+            ids = set(ids_of(x))
+            out += [y for y in ch if y.startswith('	solid') and (re.search(r'"id" "(\d+)"', y) or [0, 0])[1] in ids]
+    out += [x for x in ch if 'CONCRETE/CONCRETEFLOOR001A' in x]
+    return out
+
+
+def bbox(x):
+    xs, ys = [], []
+    for a, b, _ in re.findall(r'\((-?[\d.e+-]+) (-?[\d.e+-]+) (-?[\d.e+-]+)\)', x):
+        xs.append(float(a))
+        ys.append(float(b))
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def stable(old, new, keep, name, reach):
+    """Everything of `old` the moved road does not reach is in `new` byte for byte: the platform road (`keep`),
+    ground away from the road's old and new line (`reach`), the other records and the header."""
+    nc = set(chunks(new))
+    lost = [x for x in chunks(old) if x not in nc]
+    kept_bad = [x[:120] for x in keep if x not in nc]
+    check(not kept_bad, f'{name}: the platform road, its pieces and block are byte for byte as before ({len(kept_bad)} changed)')
+    far = []
+    for x in lost:
+        if x.startswith(('versioninfo', 'viewsettings', 'cameras')):
+            continue
+        if x.startswith('entity') and '"rh_shape" "road' in x:
+            continue
+        # the entity of the moved road's pieces: every solid inside lies along the road
+        b = bbox(x)
+        near = b is not None and any(b[0] - 600 <= p[0] <= b[2] + 600 and b[1] - 600 <= p[1] <= b[3] + 600 for p in reach)
+        if not near:
+            far.append(x[:160])
+    print(f'   {name}: {len(lost)} of {len(chunks(old))} chunks changed, {len(far)} away from the road')
+    check(not far, f'{name}: nothing away from the moved road changed ({far[:3]})')
 
 
 maps = W + '/maps'
@@ -238,6 +299,7 @@ try:
     check(i['sel'] is not None and i['sel']['what'] == 'road' and sel_n == len(i['sel']['ids']), f'a click takes the whole road ({sel_n} of {i["sel"] and len(i["sel"]["ids"])})')
     u = e.ui().get('rects') or {}
     check(all(k in u for k in ('road:width', 'road:mat:1', 'road:edge:2', 'road:points', 'road:delete')), f'road card shown ({sorted(k for k in u if k.startswith("road:"))})')
+    check(not any(k.startswith('bar:') for k in u), f'selected road: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
     e.shot('road_card')
     n0 = steps(e)
     e.click('road:edge:2', frames=8)
@@ -272,40 +334,76 @@ try:
     low('platform_low', (1450, -1550), yaw=40, back=700, h=ptop - g0 + 60)
     e.call(cmd='select', clear=True)
 
-    # 4: save, reopen, move a point
+    # 4: save, reopen, move a point; again; the rest of the file stays as it was
     save(e)
-    text = open(vmf, encoding='utf-8').read()
+    text = open(vmf, encoding='utf-8', newline='').read()
     check(text.count('"rh_shape" "road') == 2, f'saved: two road records ({text.count(chr(34) + "rh_shape" + chr(34) + " " + chr(34) + "road")})')
     check(ASPHALT in text and GRAVEL in text, 'saved: the road materials are in the file')
-    e.call(cmd='open', path=vmf, force=True)
-    e.wait_loaded()
-    e.settle(30)
-    s = top((0, 0))
-    p = c[len(c) // 3]
-    e.inp({'move': s(p)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
-    e.settle(8)
-    i = info(e)
-    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and i['sel']['edge'] == 2, f'reopened: the road shows its five points ({i["sel"] and len(i["sel"]["pts"])})')
-    if i['sel']:
-        p2 = i['sel']['pts'][2]
-        n0 = steps(e)
-        to = (p2[0], p2[1] - 760)
-        # the handle where the editor draws it (the hill puts it off the ground mapping a little)
-        q = (i.get('pts_px') or [None] * 5)[2] or s(p2)
-        print('   handle', q, 'mapped', s(p2), 'tool', e.ui().get('tool'), 'info', {k: v for k, v in i.items() if k not in ('sel', 'report', 'pts_px')})
-        e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s(to), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
-        check(wait_steps(e, n0) == 1, 'reopened: a dragged point rebuilds the road as one undo step')
+    keep = platform_parts(text)
+    check(len(keep) >= 3, f'saved: platform road record, its pieces and its block found ({len(keep)} chunks)')
+    moves = []
+    line = R
+    for n, k in enumerate((2, 3)):
+        e.call(cmd='open', path=vmf, force=True)
+        e.wait_loaded()
+        e.settle(30)
+        s = top((0, 0))
+        e.inp({'move': s(c[len(c) // 3])}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
         e.settle(8)
         i = info(e)
-        q = i['sel'] and i['sel']['pts'][2]
-        check(bool(q) and abs(q[1] - to[1]) < 70, f'reopened: the record keeps the moved point ({q})')
+        check(i['sel'] is not None and len(i['sel']['pts']) == 5 and i['sel']['edge'] == 2, f'reopened {n + 1}: the road shows its five points ({i["sel"] and len(i["sel"]["pts"])})')
+        u = e.ui().get('rects') or {}
+        check(not any(x.startswith('bar:') for x in u), f'reopened {n + 1}: no bar of block tools over the points ({sorted(x for x in u if x.startswith("bar:"))})')
+        if not i['sel']:
+            break
+        for (j, to) in moves:
+            q = i['sel']['pts'][j]
+            check(abs(q[0] - to[0]) < 40 and abs(q[1] - to[1]) < 40, f'reopened {n + 1}: the earlier move of point {j} is kept ({q[:2]}, wanted {to})')
+        pk = i['sel']['pts'][k]
+        to = (pk[0], pk[1] - 760) if k == 2 else (pk[0] + 200, pk[1] - 500)
+        q = (i.get('pts_px') or [None] * 5)[k] or s(pk)
+        n0 = steps(e)
+        e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s(to), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        check(wait_steps(e, n0) == 1, f'reopened {n + 1}: a dragged point rebuilds the road as one undo step')
+        e.settle(8)
+        i = info(e)
+        q = i['sel'] and i['sel']['pts'][k]
+        check(bool(q) and abs(q[0] - to[0]) < 40 and abs(q[1] - to[1]) < 40, f'reopened {n + 1}: the record keeps the moved point ({q}, wanted {to})')
+        if not q:
+            break
+        moves.append((k, to))
         R2 = [tuple(x[:2]) for x in i['sel']['pts']]
-        lies(e, R2, 'moved road', kerb_edge=48)
-        was = probe(e, [(0, 380)])[0]
-        check(was['top'] is None, f'moved road: gone from where the point was ({was})')
-        e.shot('road_moved_top')
-        low('road_moved_low', (0, R2[2][1]), yaw=90, back=1100, h=180)
+        # the moved line runs down the steep flank of the hill
+        cm, _ = lies(e, R2, f'moved road {n + 1}', kerb_edge=48, band=(0.25, 6.0))
+        was = probe(e, [pk[:2]])[0]
+        check(was['top'] is None, f'moved road {n + 1}: gone from where the point was ({was})')
+        e.shot(f'road_moved{n + 1}_top')
+        low(f'road_moved{n + 1}_low', R2[k], yaw=-90, back=900, h=200)
+        a0, a1 = R2[k - 1], R2[k]
+        low(f'road_moved{n + 1}_along', a0, yaw=math.degrees(math.atan2(a1[1] - a0[1], a1[0] - a0[0])), back=500, h=200)
         save(e)
+        new = open(vmf, encoding='utf-8', newline='').read()
+        stable(text, new, keep, f'save {n + 2}', reach=cm + curve(line))
+        line = R2
+        text = new
+    # the last file opened again and written to a copy at once: the writer adds nothing and loses nothing
+    e.call(cmd='open', path=vmf, force=True)
+    e.wait_loaded()
+    e.settle(20)
+    copy = W + '/road_copy.vmf'
+    if os.path.exists(copy):
+        os.remove(copy)
+    e.call(cmd='save', path=copy)
+    t0 = time.time()
+    while time.time() - t0 < 60 and not os.path.exists(copy):
+        time.sleep(0.3)
+    e.settle(6)
+    same = os.path.exists(copy) and open(copy, 'rb').read() == open(vmf, 'rb').read()
+    if not same and os.path.exists(copy):
+        old = set(chunks(text))
+        diff = [x for x in chunks(open(copy, encoding='utf-8', newline='').read()) if x not in old]
+        print('   copy differs in', len(diff), 'chunks, first:', [x[:160] for x in diff[:3]])
+    check(same, 'reopened 3: a copy written at once is byte for byte the saved file')
 finally:
     e.stop()
 

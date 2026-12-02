@@ -1814,13 +1814,29 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 };
                 let room_gone = gone.len() > 1;
                 let mut gone = plinth::deleted(&c.parts, &gone);
+                // `gone` already holds the shared wall: it is written again in the room it still closes
+                let shared = room::kept_shared(&c.parts, &gone);
+                let kept: Vec<u64> = shared.iter().map(|x| x.0).collect();
+                let walls_gone = gone.clone();
                 let mut add = Vec::new();
-                for (e, b) in plinth::kept_alone(&c.parts, &gone) {
-                    gone.push(e);
+                let mut moved: Vec<u64> = Vec::new();
+                for (e, mut b) in plinth::kept_alone(&c.parts, &gone) {
+                    if let (Some(p), Part::Slab(s)) = (plinth::fitted_after(&c.parts, e, &walls_gone, &kept), &mut b.part) {
+                        s.poly = p;
+                    }
+                    moved.push(e);
                     add.push(b);
                 }
-                // `gone` already holds the shared wall: it is written again in the room it still closes
-                add.extend(room::kept_shared(&c.parts, &gone).into_iter().map(|x| x.1));
+                // a plinth that stays in its own room but carried the removed walls too comes back to the rest
+                let alone = moved.clone();
+                for f in c.parts.iter().filter(|f| !walls_gone.contains(&f.ent) && !alone.contains(&f.ent)) {
+                    if let (Some(p), Part::Slab(s)) = (plinth::fitted_after(&c.parts, f.ent, &walls_gone, &kept), &f.built.part) {
+                        moved.push(f.ent);
+                        add.push(Built { part: Part::Slab(parts::Slab { poly: p, ..s.clone() }), group: f.built.group.clone() });
+                    }
+                }
+                gone.extend(moved);
+                add.extend(shared.into_iter().map(|x| x.1));
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
                 (plan(&c.parts, &gone, add)?, label)
             };

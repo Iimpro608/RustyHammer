@@ -16,14 +16,20 @@ pub struct Ent {
 
 impl Ent {
     pub fn get(&self, k: &str) -> Option<&str> {
-        self.kv.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+        // the engine keeps the last of keys written twice
+        self.kv.iter().rev().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
     }
 
     pub fn set(&mut self, k: &str, v: impl Into<String>) {
         let v = v.into();
-        match self.kv.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
-            Some(slot) => slot.1 = v,
-            None => self.kv.push((k.to_string(), v)),
+        // every copy of a key written twice, so none is left saying otherwise
+        let mut hit = false;
+        for slot in self.kv.iter_mut().filter(|(a, _)| a.eq_ignore_ascii_case(k)) {
+            slot.1 = v.clone();
+            hit = true;
+        }
+        if !hit {
+            self.kv.push((k.to_string(), v));
         }
     }
 
@@ -65,14 +71,20 @@ pub struct Head {
 
 impl Head {
     pub fn get(&self, k: &str) -> Option<&str> {
-        self.kv.iter().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+        // the engine keeps the last of keys written twice
+        self.kv.iter().rev().find(|(a, _)| a.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
     }
 
     pub fn set(&mut self, k: &str, v: impl Into<String>) {
         let v = v.into();
-        match self.kv.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(k)) {
-            Some(slot) => slot.1 = v,
-            None => self.kv.push((k.to_string(), v)),
+        // every copy of a key written twice, so none is left saying otherwise
+        let mut hit = false;
+        for slot in self.kv.iter_mut().filter(|(a, _)| a.eq_ignore_ascii_case(k)) {
+            slot.1 = v.clone();
+            hit = true;
+        }
+        if !hit {
+            self.kv.push((k.to_string(), v));
         }
     }
 
@@ -2185,5 +2197,22 @@ mod tests {
         d.put(5, None).unwrap();
         assert!(!d.render().contains("\"id\" \"5\""));
         assert!(d.put(9, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod twice_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_written_twice_is_read_and_set_as_the_engine_does() {
+        let mut e = Ent { kv: vec![("classname".into(), "light".into()), ("_light".into(), "1 1 1 1".into()), ("_Light".into(), "9 9 9 9".into())], subs: String::new() };
+        assert_eq!(e.get("_light"), Some("9 9 9 9"));
+        e.set("_light", "5 5 5 5");
+        assert!(e.kv.iter().filter(|(k, _)| k.eq_ignore_ascii_case("_light")).all(|(_, v)| v == "5 5 5 5"));
+        assert_eq!(e.kv.len(), 3);
+        let mut h = Head { kv: e.kv.clone(), conn: String::new() };
+        h.set("_LIGHT", "7 7 7 7");
+        assert_eq!(h.kv.iter().filter(|(_, v)| v == "7 7 7 7").count(), 2);
     }
 }

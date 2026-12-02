@@ -115,7 +115,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());
-            let first = super::mech::brush_first(ui, u, actions, ed, b);
+            let first = super::things::brush_first(ui, u, actions, ed, b) || super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_other(ui, u, actions, ed, b);
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
             // a road is ground to drive on: doors and invisible walls make no sense for it
             if !first && b.road.is_none() {
@@ -242,8 +242,14 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
         if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, None) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
+        }
         if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate})"), Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
+        }
+        if b(ui, Icon::PrefabSave, "Сохранить как заготовку", "Такую же вещь потом ставят из каталога («Мои заготовки») в любом месте и на другой карте", None) {
+            u.prefab.ask = Some(String::new());
         }
         if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
             replace = true;
@@ -272,12 +278,15 @@ fn chip_cmd(text: &str) -> Option<Cmd> {
     })
 }
 
+const DROP_TIP: &str = "Упасть по физике: вещи ложатся на пол, блоки и друг на друга. Esc во время падения — вернуть как было";
+
 fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx) {
     if u.simple {
         simple_toolbar(ui, u, actions, c);
         return;
     }
     let set = &u.icons;
+    let props = c.sel.ids.iter().all(|id| c.ed.and_then(|ed| ed.doc.get(*id)).is_some_and(|e| scene::prop_model(e).is_some()));
     let n = c.sel.ids.len();
     let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id));
     let mut more = u.card.more;
@@ -301,11 +310,17 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), true, false) {
             actions.push(Action::Ground { ids: None });
         }
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, true, false) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
+        }
         if b(ui, Icon::Align, "По склону", "Встать по наклону земли, поворот вокруг вертикали сохраняется", true, false) {
             actions.push(Action::Align { ids: None });
         }
         if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate}); Shift при перетаскивании — тоже копия"), true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
+        }
+        if b(ui, Icon::PrefabSave, "Сохранить как заготовку", "Такую же вещь потом ставят из каталога («Мои заготовки») в любом месте и на другой карте", true, false) {
+            u.prefab.ask = Some(String::new());
         }
         if b(ui, Icon::Hide, "Скрыть", &super::hidden_ui::hide_tip(), true, false) {
             actions.push(Action::Hide { ids: None });
@@ -537,10 +552,18 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
             theme::rule(ui);
             super::things::card_block(ui, u, actions, id, e);
         }
-        _ if model.is_none() && !u.simple => {
+        _ if model.is_none() => {
             theme::rule(ui);
-            theme::section(ui, "Ключи");
-            kv_table(ui, u, actions, e, false);
+            let hand = super::things::game_block(ui, u, actions, ed, id);
+            let made = ed.doc.head(id).is_some_and(|h| super::things::fgd_more(ui, u, actions, id, &h, hand));
+            if !u.simple {
+                if made || hand {
+                    egui::CollapsingHeader::new("Все параметры").id_salt(("all_kv", id)).default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, false));
+                } else {
+                    theme::section(ui, "Ключи");
+                    kv_table(ui, u, actions, e, false);
+                }
+            }
         }
         _ => {}
     }

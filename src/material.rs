@@ -120,9 +120,52 @@ fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
                 }
             }
         }
-        return Some((sh, params));
+        return Some((sh, for_this_hardware(params)));
     }
-    Some((shader, root.children().to_vec()))
+    Some((shader, for_this_hardware(root.children().to_vec())))
+}
+
+/// The DirectX level the editor draws as: today's cards run the dx9 path with shader model 2.0b and up.
+const DX_LEVEL: u32 = 95;
+
+/// Whether a block like `">=dx90_20b"` or `"<dx90"` applies at [`DX_LEVEL`]; None when the key is no such test.
+fn dx_test(key: &str) -> Option<bool> {
+    let k = key.trim().to_ascii_lowercase();
+    let (op, rest) = ["<=", ">=", "<", ">"].iter().find_map(|o| k.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("==", k.as_str()));
+    let digits = rest.strip_prefix("dx")?;
+    let (num, b20) = match digits.strip_suffix("_20b") {
+        Some(n) => (n, true),
+        None => (digits, false),
+    };
+    let level: u32 = num.parse().ok()?;
+    // dx90_20b sits between dx90 and dx95
+    let level = if b20 { level + 2 } else { level };
+    Some(match op {
+        "<=" => DX_LEVEL <= level,
+        ">=" => DX_LEVEL >= level,
+        "<" => DX_LEVEL < level,
+        ">" => DX_LEVEL > level,
+        _ => DX_LEVEL == level,
+    })
+}
+
+/// Parameters as the game reads them on this hardware: what a fitting DirectX block sets wins over the
+/// plain ones, blocks for other levels are dropped.
+fn for_this_hardware(params: Vec<Node>) -> Vec<Node> {
+    let mut plain = Vec::new();
+    let mut over = Vec::new();
+    for n in params {
+        match (dx_test(&n.key), &n.value) {
+            (Some(true), kv::Value::Block(b)) => over.extend(b.iter().cloned()),
+            (Some(_), kv::Value::Block(_)) => {}
+            _ => plain.push(n),
+        }
+    }
+    for n in over {
+        plain.retain(|p| !p.key.eq_ignore_ascii_case(&n.key));
+        plain.push(n);
+    }
+    plain
 }
 
 pub fn vmt_path(name: &str) -> String {
@@ -201,4 +244,20 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
     }
     d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directx_level_block_gives_the_base_texture() {
+        let text = "\"VertexLitGeneric\"\n{\n\t\"$bumpmap\" \"a_normal\"\n\t\">=dx90_20b\"\n\t{\n\t\t\"$baseTexture\" \"Models/a_noalpha\"\n\t}\n\t\"<dx90_20b\"\n\t{\n\t\t\"$baseTexture\" \"Models/a_sheet\"\n\t}\n\t\"dx80\"\n\t{\n\t\t\"$bumpmap\" \"\"\n\t}\n}\n";
+        let root = kv::parse(text).into_iter().find(|n| matches!(n.value, kv::Value::Block(_))).unwrap();
+        let p = for_this_hardware(root.children().to_vec());
+        let get = |k: &str| p.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(str::to_string);
+        assert_eq!(get("$basetexture").as_deref(), Some("Models/a_noalpha"));
+        assert_eq!(get("$bumpmap").as_deref(), Some("a_normal"));
+        assert_eq!((dx_test(">=dx90"), dx_test("<dx90"), dx_test("dx95"), dx_test("$color")), (Some(true), Some(false), Some(true), None));
+    }
 }

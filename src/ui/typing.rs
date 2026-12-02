@@ -141,6 +141,10 @@ pub fn active() -> bool {
 /// The typed text written now for its own thing, the field closed. Nothing is written when the text was not
 /// changed, is not a number, or the thing is gone.
 pub fn flush(world: &mut World) {
+    // while things fall the map takes no edits (drop.rs): the text waits and is written once they are down
+    if world.get_resource::<crate::drop::Dropping>().is_some_and(|d| d.active()) {
+        return;
+    }
     let Some(f) = FIELD.lock().unwrap().take() else { return };
     // a field still typed into gives up the keys; one already left must not take them from where they went
     if !f.done {

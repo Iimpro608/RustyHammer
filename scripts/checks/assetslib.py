@@ -1,7 +1,7 @@
 """Sandbox runs for the «Ресурсы проекта» checks: a renamed exe copy on a free port of 27980–27999, every data path
 under scratchpad/sbassets, a small test map with its own project, driven through the control port and real input
 events, stopped by its own PID."""
-import glob, json, os, shutil, socket, struct, subprocess, sys, time, zlib
+import glob, json, os, re, shutil, socket, struct, subprocess, sys, time, zlib
 
 import ownport
 
@@ -10,7 +10,7 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
-W = SB + '/sbassets'
+W = os.environ.get('RH_ASSETS_SB') or SB + '/sbassets'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 FILES = W + '/files'
@@ -281,10 +281,11 @@ class Ed:
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames, button)
 
     def scrolled_to(self, name, r):
-        """The «Оптимизация» panel is one scroll: a tool's button can lie below its fold, where the mark still is
-        but a click lands on nothing. Wheels the panel until the button is inside it and has stopped."""
+        """The «Оптимизация» panel and the «Игровые объекты» list are scrolls: a button can lie below the fold,
+        where the mark still is but a click lands on nothing. Wheels the panel until the button is inside it and
+        has stopped."""
         for _ in range(60):
-            box = self.rect('opt:tools')
+            box = self.rect('thing:panel' if name.startswith('thing:') else 'opt:tools')
             if box is None or not box[0] <= (r[0] + r[2]) / 2 <= box[2]:
                 return r
             if r[1] >= box[1] and r[3] <= box[3]:
@@ -501,3 +502,96 @@ def bsp_static_props(path):
             cnt = struct.unpack_from('<i', sp, 0)[0]
             return [sp[4 + i * 128:4 + i * 128 + 128].split(b'\0')[0].decode('latin1').lower() for i in range(cnt)]
     return []
+
+
+# ------------------------------------------------------------------ prefab and placing helpers
+
+def ents_of(text):
+    out = []
+    for m in re.finditer(r'^entity\r?\n\{\r?\n(.*?)^\}\r?\n', text, re.S | re.M):
+        body = m.group(0)
+        keys = {}
+        depth = 0
+        for line in body.splitlines()[2:]:
+            s = line.strip()
+            if s == '{':
+                depth += 1
+            elif s == '}':
+                depth -= 1
+            elif depth == 0:
+                kv = re.match(r'^"([^"]*)" "([^"]*)"$', s)
+                if kv:
+                    keys.setdefault(kv.group(1), kv.group(2))
+        pts = [tuple(float(v) for v in p.split()) for p in re.findall(r'\(([-\d.e ]+)\)', ''.join(re.findall(r'"plane" "([^"]+)"', body)))]
+        bb = None
+        if pts:
+            bb = ([min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)])
+        cm = re.search(r'connections\r?\n\t\{\r?\n(.*?)\t\}', body, re.S)
+        conn = re.findall(r'"([^"]+)" "([^"]+)"', cm.group(1)) if cm else []
+        mats = re.findall(r'"material" "([^"]+)"', body)
+        sid = [int(x) for x in re.findall(r'solid\r?\n\t\{\r?\n\t\t"id" "(\d+)"', body)]
+        out.append({'class': keys.get('classname', ''), 'keys': keys, 'box': bb, 'conn': conn, 'body': body, 'mats': mats, 'solids': sid})
+    return out
+
+
+def of(E, c):
+    return [e for e in E if e['class'] == c]
+
+
+def mid(bb):
+    return [(bb[0][k] + bb[1][k]) / 2 for k in range(3)]
+
+
+def size(bb):
+    return [bb[1][k] - bb[0][k] for k in range(3)]
+
+
+def wait(pred, what, timeout=30):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if pred():
+            return True
+        time.sleep(0.2)
+    check(False, f'timed out: {what}')
+    return False
+
+
+def floor_map(ed):
+    """Window point of a floor point, from where the «Броня» ghost lands under two pointer positions."""
+    ed.click('seg:Вещи', frames=4)
+    ed.click('seg:Каталог', frames=6)
+    ed.click('cat:game', frames=6)
+    ed.click('thing:kind:armor', frames=4)
+    v = ed.view()
+    cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
+
+    def ghost_at(x, y):
+        ed.inp({'move': [x, y]}, frames=4)
+        return (ed.call(cmd='ui').get('thing') or {}).get('ghost')
+    # two pointer spots where the ghost lies on the floor itself, not on the light or a block
+    good = []
+    for dx, dy in ((-60, -60), (100, 50), (-120, 60), (140, -80), (40, 120), (-160, -120), (200, 100)):
+        g = ghost_at(cx + dx, cy + dy)
+        if g and abs(g[2]) < 1:
+            good.append((cx + dx, cy + dy, g))
+    good.sort(key=lambda s: s[0])
+    check(len(good) >= 2, f'the ghost lies on the floor where it is measured: {len(good)}')
+    (x0, y0, g0), (x1, y1, g1) = good[0], good[-1]
+    kx, ky = (g1[0] - g0[0]) / (x1 - x0), (g1[1] - g0[1]) / (y1 - y0)
+    ed.key('Escape', frames=3)
+    ed.key('Escape', frames=3)
+    return lambda x, y: [x0 + (x - g0[0]) / kx, y0 + (y - g0[1]) / ky]
+
+
+def hold_and_put(ed, screen, slug, x, y, turns):
+    ed.click('seg:Вещи', frames=4)
+    ed.click('seg:Каталог', frames=6)
+    ed.click('cat:prefabs', frames=6)
+    ed.click(f'prefab:item:{slug}', frames=4)
+    ed.inp({'move': screen(x, y)}, frames=6)
+    for _ in range(turns):
+        ed.key('r', frames=3)
+    rep = ed.call(cmd='ui').get('prefab') or {}
+    ed.inp({'click': 'left'}, frames=10)
+    return rep
+

@@ -524,6 +524,7 @@ pub fn close_map(world: &mut World) {
             em.despawn();
         }
     }
+    crate::drop::map_replaced(world);
     world.remove_resource::<Editor>();
     world.remove_resource::<crate::brushes::Brushes>();
     world.remove_resource::<crate::Restore>();

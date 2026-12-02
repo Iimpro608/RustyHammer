@@ -491,7 +491,7 @@ fn start_off(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edi
 }
 
 /// The one entity the selected blocks belong to, with its head.
-fn brush_owner(ed: &Editor, v: &crate::brushes::BrushView) -> Option<(u64, Head)> {
+pub(crate) fn brush_owner(ed: &Editor, v: &crate::brushes::BrushView) -> Option<(u64, Head)> {
     if v.ids.is_empty() || v.water.is_some() {
         return None;
     }

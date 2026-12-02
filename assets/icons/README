@@ -98,6 +98,22 @@ ent_env_steam               26  Пар
 ent_env_spark               26  Искры
 ent_env_cubemap             26  Точка отражений
 ent_generic                 26  Прочая сущность
+ent_weapon                  26  Оружие на земле
+ent_ammo                    26  Патроны
+ent_health                  26  Аптечка
+ent_armor                   26  Броня
+ent_charger                 26  Зарядник на стене
+ent_npc                     26  Житель или существо
+ent_teleport                26  Телепорт и его выход
+ent_hurt                    26  Опасная зона
+ent_push                    26  Толкающая зона
+ent_text                    26  Надпись в воздухе
+ent_hint                    26  Подсказка в зоне
+ent_more                    26  Другие игровые объекты (для опытных)
+act_prefab_save             18  Запомнить выбранное как заготовку
+cat_prefabs                 18  Мои заготовки в каталоге
+act_phys_drop               18  Уронить: вещи падают и ложатся, как в игре
+act_phys_scatter            18  Набросать кучу вещей, которые падают и ложатся
 kind_tree                   14  Деревья
 kind_stump                  14  Пни, брёвна, коряги
 kind_plant                  14  Кусты, трава, цветы

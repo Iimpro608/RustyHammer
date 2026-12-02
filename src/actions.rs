@@ -740,6 +740,12 @@ pub enum Action {
     Io(crate::outputs::IoReq),
     /// «Механизмы»: make (kind, ids), zone (lo, hi, once), link, unlink, rename, hinge, links, broken, owner, preview, select.
     Mech(crate::mech::MechReq),
+    /// «Игровые объекты»: zone (kind or class, lo, hi, yaw, text), fgd (class or query).
+    Game(crate::gameobj::GameReq),
+    /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
+    Prefab(crate::prefab::PrefabReq),
+    /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
+    Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
@@ -865,7 +871,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
+        "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
     ];
 
     /// Undo, saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
@@ -1507,7 +1513,7 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
 }
 
 /// Actions that put another map in the editor's place.
-fn replaces_map(a: &Action) -> bool {
+pub(crate) fn replaces_map(a: &Action) -> bool {
     use crate::app::{AppReq, DialogKind};
     match a {
         Action::Open { .. } | Action::NewMap(_) => true,
@@ -1540,6 +1546,11 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
         finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        return None;
+    }
+    if let Some(text) = crate::drop::refuses(world, &action) {
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
         return None;
     }
     if let Some(what) = crate::collab::client::unshared_action(&action) {
@@ -1698,6 +1709,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Visgroups(r) => crate::visgroups::action(world, r),
         Action::Io(r) => crate::outputs::action(world, r),
         Action::Mech(r) => crate::mech::action(world, r),
+        Action::Game(r) => crate::gameobj::action(world, r),
+        Action::Prefab(r) => crate::prefab::action(world, r),
+        Action::Drop(r) => crate::drop::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::Leak(r) => crate::leak::op(world, r),
         Action::Ready(r) => crate::ready::op(world, r),
@@ -3285,7 +3299,9 @@ pub fn run_actions(world: &mut World) {
     crate::ui::typing::flush_done(world);
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
-        if world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
+        if let Some(a) = world.resource::<Actions>().queue.front().map(|p| p.action.clone()).filter(|a| a.leaves_fields()) {
+            // closing the map ends a fall first, so the typed text is still written for it
+            let _ = crate::drop::refuses(world, &a);
             crate::ui::typing::flush(world);
         }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };

@@ -1,0 +1,187 @@
+//! Game objects that are zones: an invisible box the game feels (hurt, push, teleport with its exit, a hint
+//! with its text), or any brush class of the game's descriptions. One undo step each, named parts with names
+//! of their own, links between them already made.
+
+use bevy::prelude::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::ActionResult;
+use crate::doc::{Ent, SolidOwner, fmt_vec3};
+use crate::editor::{self, Editor};
+use crate::mech::{NAME_KEY, Names, TRIGGER_MATERIAL};
+use crate::outputs::{self, Output};
+use crate::things;
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GameReq {
+    /// A zone of `kind` (hurt, push, teleport, hint) or of any brush `class` between two Source corners;
+    /// `yaw` points a push and the exit of a teleport.
+    Zone {
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        class: Option<String>,
+        lo: [f64; 3],
+        hi: [f64; 3],
+        #[serde(default)]
+        yaw: Option<f32>,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// The game's descriptions of a class (keys, choices, flags) or, with `query`, the classes found.
+    Fgd {
+        #[serde(default)]
+        class: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+    },
+}
+
+pub fn action(world: &mut World, r: GameReq) -> ActionResult {
+    match r {
+        GameReq::Zone { kind, class, lo, hi, yaw, text } => zone(world, kind.as_deref(), class.as_deref(), lo, hi, yaw.unwrap_or(0.0), text),
+        GameReq::Fgd { class, query } => {
+            let f = crate::fgd::current().ok_or("описания игровых объектов не прочитаны: нет папки игры")?;
+            if let Some(c) = class {
+                let c = f.class(&c).ok_or_else(|| format!("нет класса {c}"))?;
+                return Ok(json!({
+                    "class": c.name, "solid": c.solid, "line": c.line(),
+                    "keys": c.keys.iter().map(|k| json!({"name": k.name, "kind": k.kind, "label": k.label, "default": k.default, "choices": k.choices})).collect::<Vec<_>>(),
+                    "flags": c.flags.iter().map(|x| json!({"bit": x.bit, "label": x.label, "on": x.on})).collect::<Vec<_>>(),
+                }));
+            }
+            let q = query.unwrap_or_default();
+            let found: Vec<Value> = search(&f, &q).into_iter().take(60).map(|c| json!({"class": c.name, "solid": c.solid, "line": c.line()})).collect();
+            Ok(json!({"files": f.files.len(), "classes": f.list().len(), "found": found}))
+        }
+    }
+}
+
+/// Classes whose name or description has every word of `q`, the ones with it in the name first.
+pub fn search<'a>(f: &'a crate::fgd::Fgd, q: &str) -> Vec<&'a crate::fgd::Class> {
+    let words: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let mut v: Vec<(u8, &crate::fgd::Class)> = f
+        .list()
+        .into_iter()
+        .filter_map(|c| {
+            let name = c.name.to_lowercase();
+            let desc = c.desc.to_lowercase();
+            if !words.iter().all(|w| name.contains(w.as_str()) || desc.contains(w.as_str())) {
+                return None;
+            }
+            let rank = if words.iter().all(|w| name.contains(w.as_str())) { if words.first().is_some_and(|w| name.starts_with(w.as_str())) { 0 } else { 1 } } else { 2 };
+            Some((rank, c))
+        })
+        .collect();
+    v.sort_by(|a, b| (a.0, &a.1.name).cmp(&(b.0, &b.1.name)));
+    v.into_iter().map(|(_, c)| c).collect()
+}
+
+/// Keys a new entity of `class` starts with: the defaults the game's descriptions give, as Hammer writes them.
+pub fn fgd_defaults(class: &str) -> Vec<(String, String)> {
+    let Some(f) = crate::fgd::current() else { return Vec::new() };
+    let Some(c) = f.class(class) else { return Vec::new() };
+    let mut kv: Vec<(String, String)> = c
+        .keys
+        .iter()
+        .filter(|k| !k.default.is_empty() && !matches!(k.name.to_ascii_lowercase().as_str(), "origin" | "angles" | "targetname" | "classname"))
+        .map(|k| (k.name.clone(), k.default.clone()))
+        .collect();
+    let flags: u32 = c.flags.iter().filter(|x| x.on).map(|x| x.bit).sum();
+    if !c.flags.is_empty() {
+        kv.push(("spawnflags".into(), flags.to_string()));
+    }
+    kv
+}
+
+fn zone(world: &mut World, kind: Option<&str>, class: Option<&str>, a: [f64; 3], b: [f64; 3], yaw: f32, text: Option<String>) -> ActionResult {
+    if (0..3).any(|k| (a[k] - b[k]).abs() < 8.0) {
+        return Err("Зона: каждая сторона хотя бы 8 единиц".into());
+    }
+    let lo = [0, 1, 2].map(|k| a[k].min(b[k]));
+    let hi = [0, 1, 2].map(|k| a[k].max(b[k]));
+    let k = kind.and_then(things::kind);
+    let (cls, label, mut kv): (String, String, Vec<(String, String)>) = match (k, class) {
+        (Some(k), _) => (k.class.to_string(), k.label.to_string(), k.keys.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()),
+        (None, Some(c)) => {
+            let solid = crate::fgd::current().and_then(|f| f.class(c).map(|x| x.solid));
+            if solid == Some(false) {
+                return Err(format!("{c} — не зона, а точка: её ставят щелчком"));
+            }
+            (c.to_string(), crate::names::class_ru(c), fgd_defaults(c))
+        }
+        (None, None) => return Err("give kind or class".into()),
+    };
+    if !crate::brushes::ensure_material(world, TRIGGER_MATERIAL) {
+        return Err(format!("нет материала {TRIGGER_MATERIAL}"));
+    }
+    let key = k.map(|k| k.key).unwrap_or("");
+    let bottom = [((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, lo[2] as f32];
+    let mut points: Vec<(u64, Option<Ent>)> = Vec::new();
+    let (sid, solid_text, owner, eid, parts) = {
+        let mut ed = world.resource_mut::<Editor>();
+        let (nl, sep) = (ed.doc.line_break(), ed.doc.output_sep());
+        let mut names = Names::of(&ed.doc);
+        let mut conn = String::new();
+        let mut parts = json!({});
+        let solid_text = crate::brushedit::box_solid(lo, hi, TRIGGER_MATERIAL, || ed.doc.alloc_id());
+        let sid = crate::brushedit::key_id(&solid_text).ok_or("zone: no id")?;
+        let eid = ed.doc.alloc_id();
+        match key {
+            "push" => kv.push(("pushdir".into(), fmt_vec3([0.0, round(yaw), 0.0]))),
+            "teleport" => {
+                let (plain, _) = names.fresh(things::zone_word(key));
+                let exit_plain = format!("{plain}: выход");
+                let exit_name = names.unique(&crate::mech::translit(&exit_plain));
+                let o = things::teleport_exit(bottom, yaw);
+                let mut e = Ent { kv: vec![("classname".into(), "info_teleport_destination".into()), ("angles".into(), fmt_vec3([0.0, round(yaw), 0.0]))], subs: String::new() };
+                e.set("targetname", exit_name.clone());
+                e.set(NAME_KEY, exit_plain);
+                e.set("origin", fmt_vec3(o));
+                let pid = ed.doc.alloc_id();
+                points.push((pid, Some(e)));
+                kv.push(("target".into(), exit_name));
+                kv.push((NAME_KEY.into(), plain));
+                parts["exit"] = json!(pid);
+            }
+            "hint" => {
+                let (plain, _) = names.fresh(things::zone_word(key));
+                let text_plain = format!("{plain}: текст");
+                let text_name = names.unique(&crate::mech::translit(&text_plain));
+                let mut e = Ent { kv: vec![("classname".into(), "game_text".into())], subs: String::new() };
+                for (k, v) in things::hint_text_keys(text.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or("Подсказка")) {
+                    e.set(&k, v);
+                }
+                e.set("targetname", text_name.clone());
+                e.set(NAME_KEY, text_plain);
+                // it stands in the zone so it is found and moved with it
+                e.set("origin", fmt_vec3([bottom[0], bottom[1], bottom[2] + (hi[2] - lo[2]) as f32 * 0.5]));
+                let pid = ed.doc.alloc_id();
+                points.push((pid, Some(e)));
+                conn = outputs::block(&[Output { sep, ..Output::new("OnStartTouch", &text_name, "Display") }], nl);
+                kv.push((NAME_KEY.into(), plain));
+                parts["text"] = json!(pid);
+            }
+            _ => {}
+        }
+        let mut full = vec![("classname".to_string(), cls.clone())];
+        full.extend(kv);
+        (sid, solid_text, SolidOwner::New { id: eid, kv: full, conn }, eid, parts)
+    };
+    editor::apply_mixed(world, &label, points, vec![(sid, Some(solid_text), owner)])?;
+    crate::brushes::select(world, vec![sid], false, Some(sid), None);
+    let mut v = json!({"id": eid, "brush": sid, "class": cls});
+    if let Some(o) = parts.as_object() {
+        for (k, x) in o {
+            v[k] = x.clone();
+        }
+    }
+    Ok(v)
+}
+
+fn round(v: f32) -> f32 {
+    let r = v.rem_euclid(360.0).round();
+    if r >= 360.0 { 0.0 } else { r }
+}

@@ -75,9 +75,27 @@ Branch `free` from `integration` bfe6c34. Build: own target `freetarget` in the 
   command). free_outline now also moves the L by the arrow, copies it (Ctrl+D) and deletes the copy (Del),
   cuts one piece by «Отрезать по линии» and drills «Отверстие» through one piece: the block stays one
   thing, each step one undo, save → reopen keeps it; it waits on the editor's state, not frame counts.
-- Seen, not fixed: the card of a picked outline block reads «Постройка · 2 блока» and offers «Слить в
-  один» / «Вычесть» (one piece drawn red as the one to subtract) — as for separate blocks. For a beginner
-  the L is one block; the card should say so and hide «Вычесть» there.
+- Outline block as one block (538c50b).
+  - Recipe: the owner keeps `rh_outline` = `outline1 p=x,y;… z=z0,z1` (`polyblock::{format, parse}`), the
+    way built parts keep `rh_part`. Move, turn, mirror and copy carry it (`mech::carry_keys` →
+    `polyblock::carry`; a tilt makes it `plain`). Every hand edit (cut by line, hole, bevel, shape cut,
+    stretch, vertex…) goes through `apply_hand_edit` and sets it to `plain`. `polyblock::fits` (volume =
+    area·height, corners on the two levels and inside the outline) guards any other path, so a recipe that no
+    longer matches the pieces is never offered.
+  - Card: «Блок по контуру», «{w} × {d} м, высота {h} м · material»; no «Слить в один», no «Вычесть», no red
+    piece. «Размер и место» adds «Высота» (all pieces rebuilt together, one undo step) and «Повернуть»
+    (whole block about its middle); lift and place X / Y as before. A cut or drilled one says it is now an
+    ordinary build (right after the cut: «Ctrl+Z вернёт его») and offers no corner editing.
+  - «Править углы» (chip, icon `act_block_outline`, variant a of three on the card at 1.0: the L block with
+    corner dots; b's dashed dragged corner and c's base lines blur at chip size): handles on the top corners,
+    drag a corner (grid, Ctrl free), click a side adds a corner, Backspace / Delete removes the one under the
+    mouse (not below 3), Esc or «Готово» leaves. The ghost is green, red with the reason; a refused edit snaps
+    back with «Так нельзя: …». Brush op `outline_edit` (from, dist): one undo step together with the recipe
+    (`join_heads`), old piece ids reused, faces keep their paint where a face of the same direction remains
+    (`polyblock::repaint`). Key panel state «Правка углов».
+  - Height while drawing: press on the first corner, hold Alt and move the mouse — the same `ui/lift.rs`
+    height as a new box (line, metres, Ctrl without step); release closes at that height; Esc cancels the
+    height and keeps the corners (`Lift::cancel`).
 
 ### Block of any outline — plan (task 4, HAMMERPP_GAP #3)
 - Where: «Блок» gets the form «По точкам» beside Блок / Клин / … on its card; no new tile.
@@ -119,9 +137,26 @@ editor at a time through ownport.
   free_outline 64 ok / 0 fail, free_cut 48 / 0, free_hole 70 / 0. Other checks not rerun this round.
   Frames looked at: the L under the move arrow, the round hole through one piece of the L.
 
-Next step: a review read of the outline block and the mode change; then the outline block's next pieces
-(drag a corner after closing, height by Alt-drag as the plain block, outlines on a wall or roof face) —
-after the merge with `shape`, take `points::Points` for the corner input. Arches smoothing.
+### Proof of the outline round (02.12, same exe path, rebuilt)
+- Unit tests 400 passed / 0 failed (2 ignored); after merging batch 6750dc6 (f31c8af, no conflicts)
+  401 / 0.
+- free_outline 111 ok / 0 fail: card (title, points, no merge / subtract / cutter, height 3 m one step, every
+  top at 157); corners (paint front, drag a corner: area, one step, paint kept, the new slanted side not
+  painted; click on a side, drag the new corner, Delete it; a crossing drag red with the reason and refused;
+  Esc; Ctrl+Z / Ctrl+Y); Alt height on the first corner (line height = card height, Esc restores, release
+  makes the block that high); move keeps the outline, turn 90 keeps it editable and the area, the copy's
+  outline is shifted by the copy offset, a cut makes it plain, save → reopen keeps an editable outline and
+  its height edit works.
+- On the final build, all at 1.0: free_cut 48 / 0, free_hole 70 / 0, free_bevel 31 / 0, free_size 22 / 0,
+  free_repeat 20 / 0, free_paint 17 / 0, free_mirror 9 / 0, free_smooth 12 / 0, ux_lesson_blocks 20 / 0,
+  s6c15 19 / 0 (it typed heights in units; now metres, like s6c17 / s6c18), s6c17 29 / 0, s6c18 49 / 0.
+  Logs `<scratchpad>/final_<check>.log`, shots `<scratchpad>/final_sb_<check>/shots`. On the build after
+  the batch merge: free_outline 111 / 0, ux_lesson_blocks 20 / 0, free_cut 48 / 0.
+- Frames looked at: card with «Править углы» (three icons), corner drag ghost, red crossing ghost with the
+  reason, Alt height line with metres, plain-build note after the cut, the hut and the house from low.
+
+Next step: outlines on a wall or roof face, curved sides; after the merge with `shape`, take
+`points::Points` for the corner input. Arches smoothing.
 
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
@@ -138,7 +173,7 @@ triangles), so the drag started nowhere and nothing was drawn; any block shape, 
 nothing (no fallback to the brush command).
 
 Proven on 02.12: free_smooth.py on this branch draws the cylinder by a hand drag (one undo step) and smooths its
-upright sides. Not run: s6c15.
+upright sides. s6c15 / s6c17 / s6c18 ran later the same day, see the outline round's proof.
 
 ## Next
 Arches smoothing.

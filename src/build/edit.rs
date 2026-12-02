@@ -787,10 +787,9 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
             }
             if let Some(a) = &s.attic {
                 r.attic = a.clone();
-                // open to the roof, the gables close the ends of the room
-                if r.attic == "open" {
-                    r.fill = true;
-                }
+            }
+            if super::attic::needs_gables(&r.attic) {
+                r.fill = true;
             }
             if room {
                 r.zb += dz;

@@ -7,7 +7,7 @@
 //! (vbsp drops it) with the ids of the brushes it made: selecting the water shows its points again, and moving
 //! one rebuilds the body as one undo step.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -115,7 +115,8 @@ pub struct ShapeDraw {
     /// The selected thing made by points: its info_null, its spec and its brushes; `edit` are its points.
     pub sel: Option<(u64, Spec, Vec<u64>)>,
     pub edit: Points,
-    sel_key: Option<(u64, u64)>,
+    /// (first selected id, document revision, how many selected) the selection was last read at.
+    sel_key: Option<(u64, u64, usize)>,
     /// Ground under the shape before the thing was first made, per record: a rebuild puts it back first.
     /// Kept for the session only; after reopening, a rebuild fills the old bed back up to the height the old level was
     /// taken from.
@@ -954,6 +955,16 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                         }
                     }
                 }
+                // the road lies on the ground as levelled: between its vertices the ground is a straight line,
+                // not the goal curve, and on a steep flank or over a strip an earlier road left level the two part
+                // by a few units. Costs pieces: the profile has a bend at every row of vertices.
+                for i in 0..n {
+                    if soft[i] {
+                        if let Some(z) = t.height_at(s[i][0], s[i][1], goal[i]) {
+                            profile[i] = Some(z);
+                        }
+                    }
+                }
             }
         }
         for (pi, p) in t.patches.iter_mut().enumerate().filter(|_| !road) {
@@ -1451,8 +1462,22 @@ pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
 /// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
 /// it, and only it, even where its water touches another body.
 pub fn body(ed: &Editor, id: u64) -> Option<Vec<u64>> {
-    let (_, s, ids) = record_of(ed, id)?;
+    let (_, s, mut ids) = record_of(ed, id)?;
+    ids.retain(|i| ed.doc.solid(*i).is_some());
     matches!(s.what, What::Road | What::Water).then_some(ids).filter(|v| !v.is_empty())
+}
+
+/// The by-points things that own any of `ids`: each record's id and its pieces still in the map. Deleting one piece
+/// of a road or a river takes the whole thing with it: a part left alone has no points to rebuild from.
+pub fn owners(ed: &Editor, ids: &BTreeSet<u64>) -> Vec<(u64, Vec<u64>)> {
+    ed.doc
+        .points()
+        .filter(|(_, e)| e.get(KEY).is_some())
+        .filter_map(|(rid, e)| {
+            let own: Vec<u64> = get_long(e, IDS_KEY).split(';').filter_map(|x| x.parse().ok()).collect();
+            own.iter().any(|i| ids.contains(i)).then(|| (rid, own.into_iter().filter(|i| ed.doc.solid(*i).is_some()).collect()))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1805,21 +1830,27 @@ pub fn keys(world: &mut World, enter: bool, back: bool, esc: bool) -> bool {
 fn selected(world: &mut World) {
     let (Some(ed), Some(bs), Some(sel)) = (world.get_resource::<Editor>(), world.get_resource::<BrushSel>(), world.get_resource::<editor::Selection>()) else { return };
     let first = bs.ids.iter().next().copied().or_else(|| sel.ids.iter().next().copied());
-    let key = first.map(|f| (f, ed.revision));
+    let n = bs.ids.len() + sel.ids.len();
+    let key = first.map(|f| (f, ed.revision, n));
     {
         let d = world.resource::<ShapeDraw>();
         if d.sel_key == key && key.is_some() {
             return;
         }
         // the same thing still selected and it is not a by-points body: an edit (a sculpt dab) cannot make it one
-        if d.sel.is_none() && d.sel_key.map(|k| k.0) == first {
+        if d.sel.is_none() && d.sel_key.map(|k| (k.0, k.2)) == first.map(|f| (f, n)) {
             return;
         }
     }
     if world.resource::<ShapeDraw>().edit.drag.is_some() {
         return;
     }
-    let found = first.and_then(|f| record_of(ed, f));
+    // only a selection of one such thing alone edits by points; mixed with other blocks or things it is an
+    // ordinary selection and keeps the ordinary tools
+    let found = first.and_then(|f| record_of(ed, f)).filter(|(rid, _, ids)| {
+        let own: HashSet<u64> = ids.iter().copied().collect();
+        bs.ids.iter().all(|i| own.contains(i)) && sel.ids.iter().all(|i| i == rid)
+    });
     let mut d = world.resource_mut::<ShapeDraw>();
     d.sel_key = key;
     d.edit = match &found {

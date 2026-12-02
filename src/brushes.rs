@@ -1628,10 +1628,12 @@ fn refresh_view(world: &mut World) {
         v.hi = hi;
         v.height = b.height(&s.ids);
         v.water = crate::water::view(b, &s.ids);
+        // a thing drawn by points shows its card only when it is selected alone
+        let alone = s.ids.iter().next().and_then(|id| crate::shape::body(world.resource::<Editor>(), *id)).is_some_and(|own| s.ids.iter().all(|i| own.contains(i)));
         if let Some(w) = v.water.as_mut() {
-            w.shape = s.ids.iter().next().and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
+            w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
         }
-        v.road = s.ids.iter().next().filter(|_| v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
+        v.road = s.ids.iter().next().filter(|_| alone && v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -3086,17 +3088,25 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(v)
         }
         "delete" => {
-            let ids = world.resource::<BrushSel>().ids.clone();
-            if ids.is_empty() {
+            if world.resource::<BrushSel>().ids.is_empty() {
                 return Err("no brushes selected".into());
             }
+            // a piece of a road or a river goes with the whole of it and its record
+            let owners = crate::shape::owners(world.resource::<Editor>(), &world.resource::<BrushSel>().ids);
+            if !owners.is_empty() {
+                let mut s = world.resource_mut::<BrushSel>();
+                for (_, own) in &owners {
+                    s.ids.extend(own.iter().copied());
+                }
+            }
+            let ids = world.resource::<BrushSel>().ids.clone();
             // from the interface, nothing beyond the selected blocks goes before the person is told how much
             if r.on.is_none() && r.ask == Some(true) {
                 let all = delete_plan(world, true);
                 let only = delete_plan(world, false);
                 let ed = world.resource::<Editor>();
                 // only what is removed counts: a built wall written again round a deleted part stays
-                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none()).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !ids.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
+                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none() && !owners.iter().any(|o| o.0 == e.0)).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !ids.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
                 let (a, o) = (extra(&all), extra(&only));
                 if a > 0 || o > 0 {
                     world.resource_mut::<BrushSel>().ask_delete = Some((ids.len(), a, o));
@@ -3107,9 +3117,14 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             world.resource_mut::<BrushSel>().ask_delete = None;
-            let (solids, ents) = delete_plan(world, r.on != Some(false));
+            let (solids, mut ents) = delete_plan(world, r.on != Some(false));
             let n = ids.len();
             let blocks = solids.len();
+            for (rid, _) in &owners {
+                if !ents.iter().any(|e| e.0 == *rid) {
+                    ents.push((*rid, None));
+                }
+            }
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": blocks.saturating_sub(n)}))

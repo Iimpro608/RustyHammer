@@ -87,20 +87,42 @@ def probe(e, pts):
     return out
 
 
-def lies(e, clicked, name, kerb_edge=16, band=(1.0, 5.0)):
-    """The road over its ground along the middle line, and the ground level across it. `band`: how far the top
-    may stand over the ground; on a steep flank the ground's grid and the road's flat pieces part more, and
-    what must hold there is that no ground comes through the top (the edges go 16 under, so no gap shows)."""
+def lies(e, clicked, name, kerb_edge=16):
+    """The road over its ground: along the middle line its top within 1.25..4.75 units over the ground (it is laid
+    3 over); across it, near both sides of the surface and on the edge pieces, the ground never comes up to the
+    top, and the top stands no more than 7 over it: the middle's 4.75 and half the cross tilt the ground may keep
+    (a kerb, 16 wide, stands 6 higher still)."""
     c = curve(clicked)
     inner = c[6:-6]
     r = probe(e, inner)
     gap = [p['top'] - p['ground'] for p in r if p['top'] is not None and p['ground'] is not None]
     missing = sum(1 for p in r if p['top'] is None)
-    bad = [g for g in gap if not band[0] <= g <= band[1]]
+    bad = [g for g in gap if not 1.25 <= g <= 4.75]
     if bad:
-        print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not band[0] <= p['top'] - p['ground'] <= band[1]])
+        print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not 1.25 <= p['top'] - p['ground'] <= 4.75])
     print(f'   {name}: {len(gap)} samples, top over ground {min(gap):.2f}..{max(gap):.2f}, missing {missing}')
-    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: road top {band[0]}–{band[1]} units over the ground all along ({len(bad)} off, {missing} with no road)')
+    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: along the middle the top 1.25–4.75 units over the ground ({len(bad)} off, {missing} with no road)')
+    # the first and last stretch left out: there this script's own curve and the editor's part by a few units
+    sec = list(range(14, len(c) - 14, 2))
+    worst = {}
+    # on the inside of a tight bend the outer edge piece is pinched: fewer hits at the very edge
+    kerb = 6.0 if kerb_edge == 16 else 0.0
+    # the surface probed 20 inside its edge: this script's curve may sit some units off the editor's; a kerb on the
+    # inside of a bend is pinched in that far, so with kerbs the surface probe may stand on one
+    lim = {HALF - 8: 7.0 + kerb, HALF - kerb_edge - 20: 7.0 + kerb}
+    lim.update({-k: v for k, v in list(lim.items())})
+    for off in lim:
+        pts = []
+        for i in sec:
+            nx, ny = across(c, i)
+            pts.append((c[i][0] + nx * off, c[i][1] + ny * off))
+        got = [(q, p['top'] - p['ground']) for q, p in zip(pts, probe(e, pts)) if p['top'] is not None and p['ground'] is not None]
+        g = [x[1] for x in got]
+        worst[off] = (round(min(g), 2), round(max(g), 2), len(g)) if g else (None, None, 0)
+        if g and (min(g) <= 0.0 or max(g) > lim[off]):
+            print(f'   {name}: offset {off} worst at', [(round(q[0]), round(q[1]), round(v, 2)) for q, v in got if v <= 0.0 or v > lim[off]][:6])
+    print(f'   {name}: across (offset: min, max gap, samples)', worst)
+    check(all(w[2] >= (0.7 if abs(k) == HALF - 8 else 0.9) * len(sec) and w[0] > 0.0 and w[1] <= lim[k] for k, w in worst.items()), f'{name}: across the road the ground stays under the top, the top no more than 7 over it ({worst})')
     # level across: ground at both edges (and under the kerbs) the same
     left, right, idx = [], [], list(range(6, len(c) - 6, 4))
     for i in idx:
@@ -182,8 +204,7 @@ e = Ed(tag, extra_env={'WF_MAPS_DIR': maps}, args=('--start',))
 try:
     e.settle(5)
     e.call(cmd='new_map', name='дороги', size='small', ground='grass', time='day', dir=maps, force=True)
-    e.wait_loaded()
-    e.settle(20)
+    e.opened()
     t0 = time.time()
     while time.time() - t0 < 6:
         if e.ui().get('tour') is not None:
@@ -334,6 +355,66 @@ try:
     low('platform_low', (1450, -1550), yaw=40, back=700, h=ptop - g0 + 60)
     e.call(cmd='select', clear=True)
 
+    # 3b: the road with a block beside it is an ordinary selection with the ordinary bars; one piece of the road
+    # deleted takes the whole road and its record as one undo step, and undo / redo bring it back and take it again
+    def pick(q, shift=False):
+        steps_ = [{'move': s(q)}, {'sleep': 120}]
+        steps_ += [{'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}] if shift else [{'click': 'left'}]
+        e.inp(*steps_, {'sleep': 300}, frames=6)
+        e.settle(6)
+        return info(e), e.call(cmd='brush', op='info').get('selected') or 0, e.ui().get('rects') or {}
+
+    def undo_to(n, key):
+        e.inp({'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
+        t0 = time.time()
+        while time.time() - t0 < 20 and steps(e) != n:
+            time.sleep(0.2)
+        return steps(e)
+
+    s = top((0, 0))
+    p = c[len(c) // 3]
+    BLK = (1050, -1200)
+    i, n_sel, u = pick(p)
+    whole = len((i['sel'] or {}).get('ids') or [])
+    check(whole > 20 and n_sel == whole, f'a click takes the road ({n_sel} of {whole})')
+    i, n_sel, u = pick(BLK, shift=True)
+    check(i['sel'] is None and not i['edit'] and not i['labels'] and n_sel == whole + 1, f'road and a block: an ordinary selection, no points to drag ({n_sel} blocks, points {len(i["edit"])})')
+    check('bar:cut' in u, f'road and a block: the block bar is there ({sorted(k for k in u if k.startswith("bar:"))})')
+    check(not any(k.startswith('road:') for k in u), f'road and a block: no road card for the two ({sorted(k for k in u if k.startswith("road:"))})')
+    e.shot('road_mixed')
+    # a plain click on the road again: the same first piece, the selection smaller
+    i, n_sel, u = pick(p)
+    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and n_sel == whole and not any(k.startswith('bar:') for k in u), f'the road clicked again: alone, it edits by its points ({n_sel}, bars {sorted(k for k in u if k.startswith("bar:"))})')
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    i, n_sel, u = pick(p, shift=True)
+    check(n_sel == 1, f'Shift and a click: one piece of the road ({n_sel})')
+    total = lambda: e.call(cmd='brush', op='info').get('brushes')
+    T = total()
+    n0 = steps(e)
+    e.key('Delete', frames=8)
+    t0 = time.time()
+    while time.time() - t0 < 20 and steps(e) < n0 + 1:
+        time.sleep(0.2)
+    u = e.ui().get('rects') or {}
+    if any('ask' in k for k in u):
+        print('   asked:', sorted(k for k in u if 'ask' in k), e.shot('road_delete_ask'))
+    check(steps(e) == n0 + 1, f'one piece deleted: one undo step ({steps(e) - n0})')
+    i, n_sel, u = pick(p)
+    check(i['sel'] is None and total() == T - whole, f'one piece deleted: the whole road went with it ({T - total()} of {whole} pieces gone, a click there takes no road)')
+    e.shot('road_piece_deleted')
+    check(undo_to(n0, 'z') == n0, 'undo: one step back')
+    i, n_sel, u = pick(p)
+    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and n_sel == whole and total() == T, f'undo: the whole road is back with its points ({n_sel} of {whole}, {total()} of {T} blocks)')
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    check(undo_to(n0 + 1, 'y') == n0 + 1, 'redo: one step forward')
+    i, n_sel, u = pick(p)
+    check(i['sel'] is None and total() == T - whole, f'redo: the road is gone again ({T - total()} pieces gone)')
+    check(undo_to(n0, 'z') == n0, 'undo again: the road back for the rest')
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+
     # 4: save, reopen, move a point; again; the rest of the file stays as it was
     save(e)
     text = open(vmf, encoding='utf-8', newline='').read()
@@ -345,8 +426,7 @@ try:
     line = R
     for n, k in enumerate((2, 3)):
         e.call(cmd='open', path=vmf, force=True)
-        e.wait_loaded()
-        e.settle(30)
+        e.opened()
         s = top((0, 0))
         e.inp({'move': s(c[len(c) // 3])}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
         e.settle(8)
@@ -373,8 +453,7 @@ try:
             break
         moves.append((k, to))
         R2 = [tuple(x[:2]) for x in i['sel']['pts']]
-        # the moved line runs down the steep flank of the hill
-        cm, _ = lies(e, R2, f'moved road {n + 1}', kerb_edge=48, band=(0.25, 6.0))
+        cm, _ = lies(e, R2, f'moved road {n + 1}', kerb_edge=48)
         was = probe(e, [pk[:2]])[0]
         check(was['top'] is None, f'moved road {n + 1}: gone from where the point was ({was})')
         e.shot(f'road_moved{n + 1}_top')
@@ -388,8 +467,7 @@ try:
         text = new
     # the last file opened again and written to a copy at once: the writer adds nothing and loses nothing
     e.call(cmd='open', path=vmf, force=True)
-    e.wait_loaded()
-    e.settle(20)
+    e.opened()
     copy = W + '/road_copy.vmf'
     if os.path.exists(copy):
         os.remove(copy)

@@ -141,8 +141,13 @@ pub fn frame(world: &mut World, which: Which, hit: Option<(Vec3, Vec3)>, over_ui
         let v = world.resource::<ViewState>();
         (v.snap && !ctrl).then(|| v.block_grid().max(1.0))
     };
+    let pressed = world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left);
     let mut lift = std::mem::take(&mut world.resource_mut::<UiState>().lift);
     lift.line = None;
+    // a block started with Alt already down starts under the cursor, not where Alt went down
+    if pressed && lift.hold.is_some_and(|h| h.block.is_none()) {
+        lift.hold = None;
+    }
     let mut height = None;
     if let Some(h) = lift.hold.as_mut() {
         if !alt {

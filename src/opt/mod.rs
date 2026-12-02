@@ -1188,6 +1188,21 @@ fn pct_ru(p: f64) -> String {
     if p < 0.1 { "меньше 0,1 %".into() } else { format!("{p:.1} %").replace('.', ",") }
 }
 
+/// The panel's first line from a build's report: (heavy, the answer). Heavy from half the engine limit on.
+pub fn plain_of(rep: &Report) -> (bool, String) {
+    let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
+    let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let pct = v / m.limit() * 100.0;
+    if pct < 50.0 {
+        return (false, format!("Карта лёгкая: швы {:.0} %, грани {:.0} % предела движка", rep.tj_lump as f64 / 655.36, rep.faces as f64 / 655.36));
+    }
+    let top = rep.pieces.iter().max_by(|a, b| m.of(a).total_cmp(&m.of(b)));
+    match top {
+        Some(p) => (true, format!("Тяжело вот здесь: «{}» — {} занято на {pct:.0} %", title(p), m.title().to_lowercase())),
+        None => (true, format!("Тяжело: {} занято на {pct:.0} % предела движка", m.title().to_lowercase())),
+    }
+}
+
 pub fn verdict_text(rep: &Report) -> String {
     let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
     let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();

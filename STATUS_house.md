@@ -637,7 +637,7 @@ Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U a
   - a hand edit read as old;
   - the neighbours of a hand-changed wall;
   - the cost of building every wall on each opening.
-- Not covered: a texture whose side does not divide 4096 (for example 768) would show a step between pieces, since neighbouring pieces' texture shifts differ by 4096 texels. All the stock wall materials are powers of two.
+- Not covered: a texture whose side does not divide 4096 (for example 768) would show a step between pieces, since neighbouring pieces' texture shifts differ by 4096 texels. The sizes of the stock wall materials were not checked.
 
 ## The plinth: second reader's findings (HOUSE_PLINTH)
 

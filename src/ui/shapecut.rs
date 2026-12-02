@@ -546,6 +546,12 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
 
 /// The preview worked out again after the outcome changed on the card.
 pub fn refresh(world: &mut World) {
+    // the block went away under the outline (deleted, undone): nothing left to cut
+    let gone = world.resource::<UiState>().shape.face.as_ref().map(|f| f.brush).is_some_and(|b| world.resource::<Editor>().doc.solid(b).is_none());
+    if gone {
+        world.resource_mut::<UiState>().shape.reset();
+        return;
+    }
     if !std::mem::take(&mut world.resource_mut::<UiState>().shape_refresh) {
         return;
     }

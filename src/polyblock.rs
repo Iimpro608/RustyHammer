@@ -56,9 +56,11 @@ pub fn clean(pts: &[V2]) -> Result<Vec<V2>, &'static str> {
         for i in 0..p.len() {
             let n = p.len();
             let (a, b, c) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
-            let (u, v) = (sub2(b, a), sub2(c, b));
-            let (lu, lv) = (u[0].hypot(u[1]), v[0].hypot(v[1]));
-            if cross2(u, v).abs() < 1e-6 * (1.0 + lu * lv) {
+            let (u, v, w) = (sub2(b, a), sub2(c, b), sub2(c, a));
+            // how far the corner stands off the line through its neighbours
+            let lw = w[0].hypot(w[1]);
+            let off = if lw < 1e-9 { 0.0 } else { cross2(u, v).abs() / lw };
+            if off < ON {
                 // straight on through the corner: it is not a corner; back along the side: the outline folds
                 if u[0] * v[0] + u[1] * v[1] < 0.0 {
                     return Err("Контур идёт назад по своей же стороне — поставьте угол в другом месте");
@@ -271,7 +273,7 @@ pub fn parse(s: &str) -> Option<Recipe> {
     let (mut pts, mut z, mut frame) = (None, None, None);
     for tok in it {
         let (k, v) = tok.split_once('=')?;
-        let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok()).collect::<Option<Vec<f64>>>();
+        let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<Vec<f64>>>();
         match k {
             "p" => pts = v.split(';').map(|q| nums(q).filter(|n| n.len() == 2).map(|n| [n[0], n[1]])).collect::<Option<Vec<V2>>>(),
             "z" => z = nums(v).filter(|n| n.len() == 2),
@@ -286,7 +288,12 @@ pub fn parse(s: &str) -> Option<Recipe> {
         }
     }
     let (pts, z) = (pts?, z?);
-    (pts.len() >= 3 && z[1] > z[0]).then(|| Recipe { pts, z0: z[0], z1: z[1], frame })
+    if frame.is_some_and(|f| [f.u, f.v, f.n].iter().any(|a| (dot3(*a, *a) - 1.0).abs() > 1e-3)) {
+        return None;
+    }
+    // a file edited by hand may hold corners on a straight side: they are none
+    let pts = clean(&pts).ok()?;
+    (z[1] > z[0]).then(|| Recipe { pts, z0: z[0], z1: z[1], frame })
 }
 
 /// The recipe in a brush entity's keyvalues, if it still has one.
@@ -298,33 +305,40 @@ pub fn recipe_of(kv: &[(String, String)]) -> Option<Recipe> {
 /// pieces through rounded corners.
 const FIT: f64 = 1.0;
 
-/// Whether the pieces `texts` still are the block the recipe makes: the same volume, every corner on its
-/// bottom or top and inside the outline. A piece moved, stretched or cut by a tool that did not keep the
-/// recipe in step makes it false.
+/// Whether the pieces `texts` still are the block the recipe makes, piece for piece. A piece moved,
+/// stretched, split, doubled or taken away by a tool that did not keep the recipe in step makes it false.
 pub fn fits(r: &Recipe, texts: &[&str]) -> bool {
-    let Ok(p) = clean(&r.pts) else { return false };
-    let want = area(&p) * (r.z1 - r.z0);
-    let got: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
-    if texts.is_empty() || (got - want).abs() > 1.0 + want * 0.005 {
-        return false;
-    }
-    let on_rim = |c: V2| (0..p.len()).any(|i| dist_to_seg(c, p[i], p[(i + 1) % p.len()]) < FIT);
-    let f = r.frame();
-    texts.iter().flat_map(|t| crate::reshape::corners(t)).all(|c| {
-        let c = f.local(c);
-        ((c[2] - r.z0).abs() < FIT || (c[2] - r.z1).abs() < FIT) && (on_rim([c[0], c[1]]) || inside(&p, [c[0], c[1]]))
+    let mut id = 0;
+    r.solids("X", || {
+        id += 1;
+        id
     })
+    .is_ok_and(|made| same_pieces(&made, texts, FIT))
 }
 
-fn inside(poly: &[V2], p: V2) -> bool {
-    let mut inside = false;
-    for i in 0..poly.len() {
-        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
-            inside = !inside;
-        }
+/// Whether `texts` are the pieces `made`, one for one: as many, and each matched by its own piece of
+/// about the same volume whose corners lie within `fit` of its corners, both ways.
+pub(crate) fn same_pieces(made: &[String], texts: &[&str], fit: f64) -> bool {
+    if made.is_empty() || made.len() != texts.len() {
+        return false;
     }
-    inside
+    let look = |t: &str| {
+        let cs = crate::reshape::corners(t);
+        let mid = cs.iter().fold([0.0; 3], |m, c| [m[0] + c[0], m[1] + c[1], m[2] + c[2]]).map(|x| x / cs.len().max(1) as f64);
+        (cs, mid, crate::reshape::volume(t).unwrap_or(0.0))
+    };
+    let near = |a: &V3, b: &V3| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>() < fit * fit;
+    let covers = |a: &[V3], b: &[V3]| a.iter().all(|p| b.iter().any(|q| near(p, q)));
+    let got: Vec<_> = texts.iter().map(|t| look(t)).collect();
+    let mut used = vec![false; got.len()];
+    made.iter().all(|m| {
+        let (cs, mid, vol) = look(m);
+        let hit = (0..got.len()).find(|&i| {
+            let (gc, gm, gv) = &got[i];
+            !used[i] && near(&mid, gm) && (gv - vol).abs() <= 1.0 + vol * 0.005 && covers(&cs, gc) && covers(gc, &cs)
+        });
+        hit.inspect(|&i| used[i] = true).is_some()
+    })
 }
 
 /// The recipe after the block moved rigidly by `m`. On the ground a level turn or an upside-down flip keeps
@@ -598,6 +612,57 @@ mod tests {
             }
         }
         assert_eq!(main_material(&[&old]).as_deref(), Some("OLD/STONE"));
+    }
+
+    /// A block split in two, or with a hole through it, is not the one its outline makes any more, though the
+    /// volume is nearly the same and every corner still lies on its bottom or top inside the outline.
+    #[test]
+    fn a_split_or_holed_block_does_not_fit() {
+        let sq = Recipe { pts: vec![[0.0, 0.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]], z0: 0.0, z1: 64.0, frame: None };
+        let halves: Vec<String> = [[[0.0, 0.0], [128.0, 0.0], [128.0, 256.0], [0.0, 256.0]], [[128.0, 0.0], [256.0, 0.0], [256.0, 256.0], [128.0, 256.0]]]
+            .iter()
+            .flat_map(|q| solids(q, 0.0, 64.0, "X", ids()).unwrap())
+            .collect();
+        assert!(!fits(&sq, &halves.iter().map(String::as_str).collect::<Vec<_>>()), "two halves of a cut are not the block");
+        let slab = Recipe { pts: vec![[0.0, 0.0], [1024.0, 0.0], [1024.0, 1024.0], [0.0, 1024.0]], z0: 0.0, z1: 64.0, frame: None };
+        // a 64 × 64 hole in the middle: four blocks round it
+        let ring = [
+            [[0.0, 0.0], [1024.0, 0.0], [1024.0, 480.0], [0.0, 480.0]],
+            [[0.0, 544.0], [1024.0, 544.0], [1024.0, 1024.0], [0.0, 1024.0]],
+            [[0.0, 480.0], [480.0, 480.0], [480.0, 544.0], [0.0, 544.0]],
+            [[544.0, 480.0], [1024.0, 480.0], [1024.0, 544.0], [544.0, 544.0]],
+        ];
+        let holed: Vec<String> = ring.iter().flat_map(|q| solids(q, 0.0, 64.0, "X", ids()).unwrap()).collect();
+        assert!(!fits(&slab, &holed.iter().map(String::as_str).collect::<Vec<_>>()), "a slab with a hole is not the slab");
+        // a piece of the L moved inside the outline
+        let l = Recipe { pts: vec![[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [128.0, 128.0], [128.0, 256.0], [0.0, 256.0]], z0: 0.0, z1: 64.0, frame: None };
+        let s = l.solids("X", ids()).unwrap();
+        assert!(fits(&l, &s.iter().map(String::as_str).collect::<Vec<_>>()));
+    }
+
+    /// A corner on a straight side, as a file edited by hand may keep, is no corner: a turn by any angle
+    /// and the rounding after it keep the block one piece; a corner bent off its side by less than a
+    /// hundredth of a unit is no corner either.
+    #[test]
+    fn a_corner_on_a_side_stays_no_corner_after_a_turn() {
+        let r = parse("outline1 p=0,0;100,0;256,0;256,256;0,256 z=0,64").unwrap();
+        assert_eq!(r.pts.len(), 4, "read back without the corner on the side: {:?}", r.pts);
+        let raw = Recipe { pts: vec![[0.0, 0.0], [100.0, 0.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]], z0: 0.0, z1: 64.0, frame: None };
+        for deg in 1..90 {
+            let m = crate::brushedit::Rigid::rot_z(deg as f64, [0.0, 0.0, 0.0]);
+            let s = moved(&raw, &m).unwrap().solids("X", ids()).unwrap();
+            assert_eq!(s.len(), 1, "{deg}°");
+            assert_eq!(crate::brushedit::side_kvs(&s[0]).len(), 6, "{deg}°: no second plane next to a side");
+        }
+        assert_eq!(clean(&[[0.0, 0.0], [128.0, 0.004], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]]).unwrap().len(), 4);
+        assert_eq!(clean(&[[0.0, 0.0], [128.0, 2.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]]).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_damaged_recipe_is_no_recipe() {
+        for s in ["outline1 p=0,0;NaN,0;0,64 z=0,64", "outline1 p=0,0;64,0;0,64 z=0,inf", "outline1 p=0,0;64,0;0,64 z=0,64 f=0,0,0;1,0,0;0,1,0;0,0,NaN"] {
+            assert_eq!(parse(s), None, "{s}");
+        }
     }
 
     #[test]

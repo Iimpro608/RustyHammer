@@ -4,6 +4,7 @@
   the ground shows the dome's ghost and makes it on release: a solid dome of four rings, as high as half
   its width, closed convex pieces, its volume near the half ball's, the joints between rings hidden face to
   face, the curved faces smoothed; one step of undo; a click on one piece picks the whole dome.
+- A dome 16 wide with 8 rings is refused by the pointer with the rings that would fit; nothing is made.
 - Its card is one «Купол»: «Толщина стенки» typed makes it hollow (12 × 4 curved tiles), «Колец» and
   «Высота» rebuild it, each one step; 24 sides and 8 rings make it heavy and the card says so by the
   editor's limits; Ctrl+Z goes back step by step.
@@ -76,6 +77,22 @@ try:
     check(all(e.rect(k) for k in ('brush:wall', 'brush:round_rings', 'brush:round_sides:16', 'brush:height')) and e.rect('brush:round_arc:180') is None and e.rect('brush:round_heavy') is None,
           'the card offers its numbers, not heavy')
     print(e.shot('1_card'))
+
+    # 1b. a dome too low for its rings: the reason by the pointer says how many fit, nothing is made
+    e.call(cmd='tool', name='block')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Block')
+    type_into(e, 'block:rings', 8)
+    until(lambda: (block(e).get('round') or {}).get('rings') == 8)
+    u1 = undo_n(e)
+    drag(e, (400, -8, 0), (416, 8, 0))
+    why = (block(e).get('round') or {}).get('why') or ''
+    check('колец' in why and 'не больше' in why and e.rect('lift:hint') is not None, f'a dome 16 wide with 8 rings: refused, and the reason names the rings that fit: {why!r}')
+    print(e.shot('1b_too_low'))
+    release(e)
+    F.until(lambda: undo_n(e) != u1, 1.0, 0.05)
+    check(undo_n(e) == u1, 'and nothing is made')
+    type_into(e, 'block:rings', 4)
+    until(lambda: (block(e).get('round') or {}).get('rings') == 4)
     TOP = (0, -60, 180)
     parts = whole(e, TOP, 'made', 4)
 

@@ -4,6 +4,10 @@
 //! Backspace takes the last corner back, the right button or Esc starts over. The corners are snapped to the
 //! block grid; the geometry is `polyblock`, which takes any list of corners.
 //!
+//! The first corner put on a wall or a slope (a block face not facing up) puts the outline in that face's
+//! plane: the next corners are where the pointer meets the plane, on the grid in it, and the block grows out
+//! of the face by the card's number, its thickness there.
+//!
 //! «Править углы» on the card of an outline block brings its corners back as handles: drag one, click a side
 //! for a new corner, Backspace or Delete takes away the corner under the pointer; every change is one step.
 
@@ -17,6 +21,7 @@ use crate::actions::{Action, Actions};
 use crate::brush::V3;
 use crate::build::geom::V2;
 use crate::editor::{Editor, ViewState};
+use crate::polyblock::Frame;
 use crate::scene::{to_bevy, to_source};
 
 /// How near the first corner (screen points) a click closes the outline.
@@ -26,6 +31,8 @@ const GRAB_PX: f32 = 10.0;
 
 /// The corners of a standing outline block being edited.
 pub struct Edit {
+    /// The plane the outline is drawn in.
+    pub frame: Frame,
     /// The block's outline as its recipe last said, and its bottom and top.
     base: Vec<V2>,
     pub z0: f64,
@@ -57,6 +64,10 @@ pub struct OutlineUi {
     pub enter: bool,
     pub back: bool,
     pub edit: Option<Edit>,
+    /// The face the corners are put on, once the first went on a wall or a slope; None on the ground.
+    pub plane: Option<Frame>,
+    /// The wall face under the pointer before the first corner: there the outline would be drawn.
+    pub face: Option<Frame>,
     /// The outline last checked and what was wrong with it: the check runs again only when the corners or
     /// the snapped pointer change, not every frame.
     checked: Option<(Vec<V2>, Option<String>)>,
@@ -90,30 +101,57 @@ impl OutlineUi {
     }
 }
 
-fn flat(p: &[V3]) -> Vec<V2> {
-    p.iter().map(|q| [q[0], q[1]]).collect()
-}
-
-fn base_z(p: &[V3]) -> f64 {
-    p.iter().map(|q| q[2]).fold(f64::INFINITY, f64::min)
+/// The corners in their plane and the level the block starts from: on the ground world x, y from the
+/// lowest corner, on a wall the plane's own coordinates from the wall.
+fn level(plane: Option<Frame>, p: &[V3]) -> (Frame, Vec<V2>, f64) {
+    match plane {
+        Some(f) => (f, p.iter().map(|q| { let l = f.local(*q); [l[0], l[1]] }).collect(), 0.0),
+        None => (Frame::FLOOR, p.iter().map(|q| [q[0], q[1]]).collect(), p.iter().map(|q| q[2]).fold(f64::INFINITY, f64::min)),
+    }
 }
 
 fn finish(world: &mut World) {
-    let (pts, height, material) = {
+    let (pts, height, material, plane) = {
         let u = world.resource::<UiState>();
-        (u.outline.pts.clone(), u.block_height as f64, u.block_material.clone())
+        (u.outline.pts.clone(), u.block_height as f64, u.block_material.clone(), u.outline.plane)
     };
     world.resource_mut::<UiState>().outline.armed = false;
     if pts.len() < 3 {
         world.resource_mut::<UiState>().outline.last = Some("Нужно хотя бы три угла".into());
         return;
     }
-    if let Err(e) = crate::polyblock::pieces(&flat(&pts)) {
+    if let Err(e) = crate::polyblock::pieces(&level(plane, &pts).1) {
         world.resource_mut::<UiState>().outline.last = Some(e.into());
         return;
     }
-    world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "outline".into(), from: Some(pts), dist: Some(height), material: Some(material), ..Default::default() }));
+    world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "outline".into(), from: Some(pts), dist: Some(height), material: Some(material), normal: plane.map(|f| f.n), ..Default::default() }));
     world.resource_mut::<UiState>().outline.reset();
+}
+
+/// The plane of the block face under the pointer, exactly as the block has it, when that face does not
+/// face up (a wall, a slope, an underside).
+fn face_under(world: &World, ray: Ray3d, hit: (Vec3, Vec3)) -> Option<Frame> {
+    // a top within about 18° of level is ground for the outline: the block stands up on it
+    if hit.1.y > 0.95 {
+        return None;
+    }
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let (o, d) = (to_source(ray.origin), to_source(*ray.direction));
+    let (id, t) = b.ray(o.map(f64::from), d.map(f64::from), &std::collections::HashSet::new(), false)?;
+    // the pointer met that block and not something before it
+    if ((t as f32) - ray.origin.distance(hit.0)).abs() > 2.0 {
+        return None;
+    }
+    let text = world.resource::<Editor>().doc.solid(id)?;
+    let p = to_source(hit.0).map(f64::from);
+    let hn = to_source(hit.1).map(f64::from);
+    let off = |pl: &(V3, f64)| (pl.0[0] * p[0] + pl.0[1] * p[1] + pl.0[2] * p[2] - pl.1).abs();
+    let (n, dist) = crate::brushedit::side_kvs(text)
+        .iter()
+        .filter_map(|kv| crate::polyblock::side_plane(kv))
+        .filter(|(n, _)| n[0] * hn[0] + n[1] * hn[1] + n[2] * hn[2] > 0.98)
+        .min_by(|a, b| off(a).total_cmp(&off(b)))?;
+    (n[2] < 0.999).then(|| Frame::on_face(n, dist))
 }
 
 fn screen_of(world: &mut World, p: V3) -> Option<Vec2> {
@@ -150,7 +188,7 @@ pub fn escape(u: &mut UiState) -> bool {
 pub fn start_edit(u: &mut UiState) {
     let prev_shape = u.block_shape;
     u.outline.reset();
-    u.outline.edit = Some(Edit { base: Vec::new(), z0: 0.0, z1: 0.0, pts: Vec::new(), drag: None, hover: None, side: None, prev_shape, sent: None });
+    u.outline.edit = Some(Edit { frame: Frame::FLOOR, base: Vec::new(), z0: 0.0, z1: 0.0, pts: Vec::new(), drag: None, hover: None, side: None, prev_shape, sent: None });
     u.block_shape = "outline";
     u.tool = Tool::Block;
 }
@@ -163,7 +201,7 @@ pub fn leave(u: &mut UiState) {
     u.tool = Tool::Select;
 }
 
-pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Vec3>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
+pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, hit: Option<(Vec3, Vec3)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
     if world.resource::<UiState>().outline.edit.is_some() {
         edit_viewport(world, ray, over_ui, buttons, ctrl);
         return;
@@ -176,6 +214,9 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
     if std::mem::take(&mut world.resource_mut::<UiState>().outline.back) {
         let mut u = world.resource_mut::<UiState>();
         u.outline.pts.pop();
+        if u.outline.pts.is_empty() {
+            u.outline.plane = None;
+        }
         u.outline.last = None;
     }
     if std::mem::take(&mut world.resource_mut::<UiState>().outline.enter) {
@@ -184,10 +225,20 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
     }
     let step = step(world, ctrl);
     let armed = world.resource::<UiState>().outline.armed;
-    let here = ground.filter(|_| !over_ui).map(|g| {
-        let p = to_source(g);
-        [((p[0] as f64) / step).round() * step, ((p[1] as f64) / step).round() * step, (p[2] as f64).round()]
-    });
+    // the plane of the corners: the one taken at the first corner, or the wall under the pointer before it
+    let face = match (world.resource::<UiState>().outline.pts.is_empty(), ray, hit) {
+        (true, Some(r), Some(h)) if !over_ui => face_under(world, r.1, h),
+        _ => None,
+    };
+    let plane = world.resource::<UiState>().outline.plane.or(face);
+    let here = match plane {
+        Some(f) => ray.filter(|_| !over_ui).and_then(|r| on_plane(r.1, &f, 0.0, step)).map(|l| f.at(l, 0.0)),
+        None => hit.filter(|_| !over_ui).map(|(g, _)| {
+            let p = to_source(g);
+            [((p[0] as f64) / step).round() * step, ((p[1] as f64) / step).round() * step, (p[2] as f64).round()]
+        }),
+    };
+    world.resource_mut::<UiState>().outline.face = face;
     let first = world.resource::<UiState>().outline.pts.first().copied();
     // while the button is held on the first corner the mouse sets the height, the outline is closed
     let closing = armed
@@ -201,15 +252,15 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
             u.outline.pointer = here;
         }
         u.outline.closing = closing;
-        let shown = flat(&u.outline.shown());
+        let shown = level(plane, &u.outline.shown()).1;
         u.outline.check(shown);
         // the line from the bottom to the top while Alt sets the height, from the middle of the outline
         if u.lift.holding() && u.outline.pts.len() >= 3 {
-            let pts = &u.outline.pts;
-            let n = pts.len() as f64;
-            let c = [pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n, base_z(pts)];
+            let (f, l, z0) = level(plane, &u.outline.pts);
+            let n = l.len() as f64;
+            let c = [l.iter().map(|p| p[0]).sum::<f64>() / n, l.iter().map(|p| p[1]).sum::<f64>() / n];
             let h = u.block_height as f64;
-            u.lift.line = Some((v3(c), v3([c[0], c[1], c[2] + h])));
+            u.lift.line = Some((v3(f.at(c, z0)), v3(f.at(c, z0 + h))));
         }
     }
     if armed {
@@ -226,7 +277,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
         return;
     }
     let Some(q) = here else {
-        world.resource_mut::<UiState>().outline.last = Some("Щёлкните по земле или по верху блока".into());
+        world.resource_mut::<UiState>().outline.last = Some("Щёлкните по земле, по верху блока или по стене".into());
         return;
     };
     let mut u = world.resource_mut::<UiState>();
@@ -234,28 +285,33 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
         u.outline.last = Some(format!("Углов уже {} — больше нельзя. Замкните контур: щелчок по первому углу или Enter", crate::polyblock::MAX_CORNERS));
         return;
     }
-    if u.outline.pts.last().is_some_and(|l| (l[0] - q[0]).hypot(l[1] - q[1]) < 0.5) {
+    if u.outline.pts.last().is_some_and(|l| ((l[0] - q[0]).powi(2) + (l[1] - q[1]).powi(2) + (l[2] - q[2]).powi(2)).sqrt() < 0.5) {
         return;
+    }
+    if u.outline.pts.is_empty() {
+        u.outline.plane = face;
     }
     u.outline.pts.push(q);
     u.outline.last = None;
 }
 
-/// Where the pointer's ray meets the level `z`, snapped.
-fn on_level(ray: Ray3d, z: f64, step: f64) -> Option<V2> {
-    let y = to_bevy([0.0, 0.0, z])[1];
-    let d = ray.direction.y;
-    if d.abs() < 1e-4 {
+/// Where the pointer's ray meets the plane of `f` lifted `z` off it, in the plane's coordinates, snapped.
+fn on_plane(ray: Ray3d, f: &Frame, z: f64, step: f64) -> Option<V2> {
+    let (o, d) = (to_source(ray.origin).map(f64::from), to_source(*ray.direction).map(f64::from));
+    let at = f.at([0.0, 0.0], z);
+    let den = f.n[0] * d[0] + f.n[1] * d[1] + f.n[2] * d[2];
+    if den.abs() < 1e-4 {
         return None;
     }
-    let t = (y - ray.origin.y) / d;
-    if t <= 0.0 {
+    let t = (f.n[0] * (at[0] - o[0]) + f.n[1] * (at[1] - o[1]) + f.n[2] * (at[2] - o[2])) / den;
+    if t <= 0.0 || t > 60000.0 {
         return None;
     }
-    let p = to_source(ray.origin + *ray.direction * t);
-    Some([((p[0] as f64) / step).round() * step, ((p[1] as f64) / step).round() * step])
+    let l = f.local([o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t]);
+    Some([(l[0] / step).round() * step, (l[1] / step).round() * step])
 }
 
+/// The corners go to the recipe in its own plane's coordinates.
 fn send(world: &mut World, pts: &[V2], z0: f64) {
     let id = world.resource::<crate::brushes::BrushSel>().ids.iter().next().copied();
     let from: Vec<V3> = pts.iter().map(|p| [p[0], p[1], z0]).collect();
@@ -301,12 +357,13 @@ fn edit_viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, b
         let mut u = world.resource_mut::<UiState>();
         let Some(e) = u.outline.edit.as_mut() else { return };
         // the recipe changed (the edit landed, an undo, a typed height): show what it says now
-        if e.base != view.pts || e.z0 != view.z0 || e.z1 != view.z1 {
+        let frame = view.frame.unwrap_or(Frame::FLOOR);
+        if e.base != view.pts || e.z0 != view.z0 || e.z1 != view.z1 || e.frame != frame {
             if e.drag.is_none() {
                 e.pts = view.pts.clone();
             }
             e.base = view.pts.clone();
-            (e.z0, e.z1) = (view.z0, view.z1);
+            (e.z0, e.z1, e.frame) = (view.z0, view.z1, frame);
             e.sent = None;
         } else if e.sent.is_some_and(|t| t.elapsed().as_secs_f32() > 1.0) {
             // refused on the way: back to what the block is
@@ -314,15 +371,15 @@ fn edit_viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, b
             e.sent = None;
         }
     }
-    let (pts, z1, drag) = {
-        let e = world.resource::<UiState>().outline.edit.as_ref().map(|e| (e.pts.clone(), e.z1, e.drag));
+    let (pts, z1, drag, frame) = {
+        let e = world.resource::<UiState>().outline.edit.as_ref().map(|e| (e.pts.clone(), e.z1, e.drag, e.frame));
         let Some(x) = e else { return };
         x
     };
-    let at = ray.and_then(|r| on_level(r.1, z1, step));
+    let at = ray.and_then(|r| on_plane(r.1, &frame, z1, step));
     let screen = ray.map(|r| r.0);
-    // the handles stand on the top corners
-    let spots: Vec<Option<Vec2>> = pts.iter().map(|p| screen_of(world, [p[0], p[1], z1])).collect();
+    // the handles stand on the top corners, on a wall on the face away from it
+    let spots: Vec<Option<Vec2>> = pts.iter().map(|p| screen_of(world, frame.at(*p, z1))).collect();
     let near = |a: Option<Vec2>, s: Vec2| a.map_or(f32::MAX, |a| a.distance(s) / zoom);
     let hover = screen.filter(|_| !over_ui).and_then(|s| (0..pts.len()).map(|i| (i, near(spots[i], s))).filter(|x| x.1 <= GRAB_PX).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0));
     let side = match (screen.filter(|_| !over_ui && hover.is_none()), at) {
@@ -438,23 +495,26 @@ pub fn draw(mut g: Gizmos, mut u: ResMut<UiState>) {
     let ok = Color::srgb(0.45, 0.95, 0.55);
     let bad = Color::srgb(1.0, 0.45, 0.35);
     let yellow = Color::srgb(1.0, 0.9, 0.3);
-    let lift = |p: V3| [p[0], p[1], p[2] + 0.5];
     if let Some(e) = &s.edit {
         let col = if s.why.is_none() { ok } else { bad };
-        for (a, b) in crate::polyblock::ghost(&e.pts, e.z0, e.z1 - e.z0) {
+        let f = &e.frame;
+        for (a, b) in crate::polyblock::ghost_in(f, &e.pts, e.z0, e.z1) {
             g.line(v3(a), v3(b), col.with_alpha(0.85));
         }
         for (k, p) in e.pts.iter().enumerate() {
             let hot = e.hover == Some(k);
-            g.sphere(Isometry3d::from_translation(v3([p[0], p[1], e.z1 + 0.5])), if hot { 6.0 } else { 3.5 }, if hot { Color::WHITE } else { yellow });
+            g.sphere(Isometry3d::from_translation(v3(f.at(*p, e.z1 + 0.5))), if hot { 6.0 } else { 3.5 }, if hot { Color::WHITE } else { yellow });
         }
         if let Some((k, q)) = e.side {
             let (a, b) = (e.pts[k], e.pts[(k + 1) % e.pts.len()]);
-            g.line(v3([a[0], a[1], e.z1 + 0.5]), v3([b[0], b[1], e.z1 + 0.5]), Color::WHITE);
-            g.sphere(Isometry3d::from_translation(v3([q[0], q[1], e.z1 + 0.5])), 3.0, Color::WHITE.with_alpha(0.7));
+            g.line(v3(f.at(a, e.z1 + 0.5)), v3(f.at(b, e.z1 + 0.5)), Color::WHITE);
+            g.sphere(Isometry3d::from_translation(v3(f.at(q, e.z1 + 0.5))), 3.0, Color::WHITE.with_alpha(0.7));
         }
         return;
     }
+    // the corners stand a little off their face, so the lines are not hidden in it
+    let n = s.plane.or(s.face).unwrap_or(Frame::FLOOR).n;
+    let lift = |p: V3| [p[0] + n[0] * 0.5, p[1] + n[1] * 0.5, p[2] + n[2] * 0.5];
     for (k, p) in s.pts.iter().enumerate() {
         let r = if k == 0 && s.closing { 4.0 } else { 2.0 };
         g.sphere(Isometry3d::from_translation(v3(lift(*p))), r, yellow);
@@ -468,8 +528,8 @@ pub fn draw(mut g: Gizmos, mut u: ResMut<UiState>) {
     let shown = s.shown();
     if shown.len() >= 3 {
         let col = if s.why.is_none() { ok } else { bad };
-        let z = base_z(&shown);
-        for (a, b) in crate::polyblock::ghost(&flat(&shown), z, u.block_height as f64) {
+        let (f, l, z) = level(s.plane, &shown);
+        for (a, b) in crate::polyblock::ghost_in(&f, &l, z, z + u.block_height as f64) {
             g.line(v3(a), v3(b), col.with_alpha(0.8));
         }
     }
@@ -484,7 +544,8 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     if actions.ui_report.is_object() {
         actions.ui_report["outline"] = serde_json::json!({
             "points": s.pts, "pointer": s.pointer, "closing": s.closing, "armed": s.armed, "why": s.why, "last": s.last, "height": u.block_height,
-            "edit": s.edit.as_ref().map(|e| serde_json::json!({"points": e.pts, "z": [e.z0, e.z1], "drag": e.drag.map(|d| d.0), "hover": e.hover, "side": e.side.map(|x| x.0)})),
+            "normal": s.plane.map(|f| f.n), "face": s.face.map(|f| f.n),
+            "edit": s.edit.as_ref().map(|e| serde_json::json!({"points": e.pts, "z": [e.z0, e.z1], "drag": e.drag.map(|d| d.0), "hover": e.hover, "side": e.side.map(|x| x.0), "normal": e.frame.n})),
         });
     }
     // the height in words is said by `lift` while Alt sets it
@@ -497,16 +558,19 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         match (e.drag, e.hover, e.side) {
             (Some(_), _, _) => "Отпустите — угол встанет здесь".to_string(),
             (None, Some(_), _) => "Тяните угол · Backspace или Delete — убрать его".to_string(),
-            (None, None, Some(_)) => "Щелчок — новый угол на этой стороне".to_string(),
+            (None, None, Some(_)) => "Зажмите кнопку на стороне и тяните — появится новый угол".to_string(),
             _ => "Правка углов: тяните угол; потяните сторону — появится новый угол · Esc — готово".to_string(),
         }
     } else {
+        let wall = s.plane.or(s.face).is_some();
+        let size = if wall { "толщина" } else { "высота" };
         match (s.pts.len(), s.closing, s.armed) {
-            (0, _, _) => "Щёлкните по земле — первый угол".to_string(),
+            (0, _, _) if wall => "Щёлкните по стене — первый угол: блок выйдет из стены".to_string(),
+            (0, _, _) => "Щёлкните по земле или по стене — первый угол".to_string(),
             (1 | 2, _, _) => "Щёлкните следующий угол\nBackspace — убрать последний, правая кнопка — заново".to_string(),
-            (_, _, true) => "Отпустите — поставить блок\nс Alt ведите мышь вверх-вниз — высота · Esc — отмена".to_string(),
-            (_, true, false) => "Щелчок — замкнуть и поставить блок\nзажмите кнопку и Alt — задать высоту мышью".to_string(),
-            (n, false, false) => format!("Углов: {n}. Следующий угол — щелчок\nЩелчок по первому углу или Enter — поставить блок"),
+            (_, _, true) => format!("Отпустите кнопку — блок встанет\nс Alt ведите мышь вверх-вниз — {size} · Esc — отмена"),
+            (_, true, false) => format!("Щёлкните здесь — контур замкнётся и блок встанет\nзажмите кнопку и Alt — задать {} мышью", if wall { "толщину" } else { "высоту" }),
+            (n, false, false) => format!("Углов: {n}. Щёлкните следующий угол\nщелчок по первому углу или Enter — блок встанет"),
         }
     };
     let (text, warn) = match s.why.as_ref().or(s.last.as_ref()) {

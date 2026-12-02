@@ -131,6 +131,158 @@ pub fn ghost(pts: &[V2], z: f64, height: f64) -> Vec<(V3, V3)> {
     out
 }
 
+/// The brush entity of an outline block keeps its outline in this keyvalue, as a built part keeps its recipe
+/// in `rh_part`: `outline1 p=x,y;x,y;... z=bottom,top`. A block that was cut or reshaped by hand has
+/// [`PLAIN`] there: it is an ordinary group of blocks now, whose corners are no longer edited.
+pub const KEY: &str = "rh_outline";
+pub const PLAIN: &str = "plain";
+/// Said when the corners of a block can no longer be edited.
+pub const NOT_OUTLINE: &str = "Углы этого блока больше не правятся: его резали или меняли по-другому — теперь это обычная постройка";
+
+/// The material most sides of `texts` have, tool textures aside.
+pub fn main_material(texts: &[&str]) -> Option<String> {
+    let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for kv in texts.iter().flat_map(|t| crate::brushedit::side_kvs(t)) {
+        if let Some((_, m)) = kv.iter().find(|(k, _)| k == "material").filter(|(_, m)| !m.to_ascii_uppercase().starts_with("TOOLS/")) {
+            *n.entry(m.clone()).or_default() += 1;
+        }
+    }
+    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recipe {
+    pub pts: Vec<V2>,
+    pub z0: f64,
+    pub z1: f64,
+}
+
+fn num(v: f64) -> String {
+    crate::build::geom::fmt(v)
+}
+
+/// Whole units stay whole after a motion that has them only up to float noise.
+fn tidy(v: f64) -> f64 {
+    let r = (v * 1000.0).round() / 1000.0;
+    if (r - r.round()).abs() < 1e-3 { r.round() + 0.0 } else { r }
+}
+
+pub fn format(r: &Recipe) -> String {
+    let p: Vec<String> = r.pts.iter().map(|q| format!("{},{}", num(q[0]), num(q[1]))).collect();
+    format!("outline1 p={} z={},{}", p.join(";"), num(r.z0), num(r.z1))
+}
+
+pub fn parse(s: &str) -> Option<Recipe> {
+    let mut it = s.split_whitespace();
+    if it.next()? != "outline1" {
+        return None;
+    }
+    let (mut pts, mut z) = (None, None);
+    for tok in it {
+        let (k, v) = tok.split_once('=')?;
+        let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok()).collect::<Option<Vec<f64>>>();
+        match k {
+            "p" => pts = v.split(';').map(|q| nums(q).filter(|n| n.len() == 2).map(|n| [n[0], n[1]])).collect::<Option<Vec<V2>>>(),
+            "z" => z = nums(v).filter(|n| n.len() == 2),
+            _ => {}
+        }
+    }
+    let (pts, z) = (pts?, z?);
+    (pts.len() >= 3 && z[1] > z[0]).then(|| Recipe { pts, z0: z[0], z1: z[1] })
+}
+
+/// The recipe in a brush entity's keyvalues, if it still has one.
+pub fn recipe_of(kv: &[(String, String)]) -> Option<Recipe> {
+    kv.iter().find(|(k, _)| k == KEY).and_then(|(_, v)| parse(v))
+}
+
+/// How far (units) a corner may stand off the recipe and still be its corner: a free turn writes the
+/// pieces through rounded corners.
+const FIT: f64 = 1.0;
+
+/// Whether the pieces `texts` still are the block the recipe makes: the same volume, every corner on its
+/// bottom or top and inside the outline. A piece moved, stretched or cut by a tool that did not keep the
+/// recipe in step makes it false.
+pub fn fits(r: &Recipe, texts: &[&str]) -> bool {
+    let Ok(p) = clean(&r.pts) else { return false };
+    let want = area(&p) * (r.z1 - r.z0);
+    let got: f64 = texts.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
+    if texts.is_empty() || (got - want).abs() > 1.0 + want * 0.005 {
+        return false;
+    }
+    let on_rim = |c: V2| (0..p.len()).any(|i| dist_to_seg(c, p[i], p[(i + 1) % p.len()]) < FIT);
+    texts.iter().flat_map(|t| crate::reshape::corners(t)).all(|c| {
+        ((c[2] - r.z0).abs() < FIT || (c[2] - r.z1).abs() < FIT) && (on_rim([c[0], c[1]]) || inside(&p, [c[0], c[1]]))
+    })
+}
+
+fn inside(poly: &[V2], p: V2) -> bool {
+    let mut inside = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// The recipe after the block moved rigidly by `m`. A tilt leaves no outline on a level: then None.
+pub fn moved(r: &Recipe, m: &crate::brushedit::Rigid) -> Option<Recipe> {
+    let q = &m.r;
+    let tilt = q[0][2].abs() + q[1][2].abs() + q[2][0].abs() + q[2][1].abs() + (q[2][2] - 1.0).abs();
+    if tilt > 1e-6 {
+        return None;
+    }
+    let pts = r.pts.iter().map(|p| {
+        let w = m.point([p[0], p[1], 0.0]);
+        [tidy(w[0]), tidy(w[1])]
+    }).collect();
+    Some(Recipe { pts, z0: tidy(r.z0 + m.t[2]), z1: tidy(r.z1 + m.t[2]) })
+}
+
+/// A brush entity's keys after all its blocks moved by `m`: the outline goes along; a tilt makes it plain.
+pub fn carry(h: &mut crate::doc::Head, m: &crate::brushedit::Rigid) {
+    let Some(r) = h.get(KEY).and_then(parse) else { return };
+    h.set(KEY, moved(&r, m).map_or_else(|| PLAIN.to_string(), |n| format(&n)));
+}
+
+fn side_plane(kv: &[(String, String)]) -> Option<(V3, f64)> {
+    let p = crate::brushedit::plane_points(&kv.iter().find(|(k, _)| k == "plane")?.1);
+    if p.len() < 3 {
+        return None;
+    }
+    let (a, b) = ([p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]], [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]]);
+    // outward: (p2 - p0) x (p1 - p0)
+    let n = [b[1] * a[2] - b[2] * a[1], b[2] * a[0] - b[0] * a[2], b[0] * a[1] - b[1] * a[0]];
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if l < 1e-9 {
+        return None;
+    }
+    let n = [n[0] / l, n[1] / l, n[2] / l];
+    Some((n, n[0] * p[0][0] + n[1] * p[0][1] + n[2] * p[0][2]))
+}
+
+/// Keys a side takes over from the old side in its place.
+const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscale", "smoothing_groups"];
+
+/// `new`, a piece of the rebuilt block, dressed like the old pieces: a side on the plane of an old side
+/// takes its material and texture; one that moved along its normal (the top of a taller block, a side
+/// pushed out) takes those of the old side facing the same way that was nearest. A side facing a new way
+/// keeps the material it was made with.
+pub fn repaint(new: &str, old: &[&str]) -> String {
+    let olds: Vec<((V3, f64), Vec<(String, String)>)> = old.iter().flat_map(|t| crate::brushedit::side_kvs(t)).filter_map(|kv| side_plane(&kv).map(|p| (p, kv))).collect();
+    let mut out = new.to_string();
+    for (i, kv) in crate::brushedit::side_kvs(new).iter().enumerate() {
+        let Some((n, d)) = side_plane(kv) else { continue };
+        let same_way = olds.iter().filter(|((m, _), _)| n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > 0.9999);
+        let Some((_, like)) = same_way.min_by(|a, b| (a.0.1 - d).abs().total_cmp(&(b.0.1 - d).abs())) else { continue };
+        let set: Vec<(&str, String)> = LOOK.iter().filter_map(|k| like.iter().find(|(kk, _)| kk == k).map(|(_, v)| (*k, v.clone()))).collect();
+        out = crate::brushedit::set_side(&out, i, &set);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +378,57 @@ mod tests {
         // a corner in the middle of a straight side is just dropped
         assert_eq!(clean(&[[0.0, 0.0], [50.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]).unwrap().len(), 4);
         assert!(clean(&vec![[0.0, 0.0]; MAX_CORNERS + 1]).is_err());
+    }
+
+    /// The outline kept with the block reads back, fits the pieces it made and stops fitting once a piece
+    /// changes; a turn and a move carry it along, a tilt does not.
+    #[test]
+    fn the_recipe_follows_the_block() {
+        let l = vec![[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [128.0, 128.0], [128.0, 256.0], [0.0, 256.0]];
+        let r = Recipe { pts: l.clone(), z0: 16.0, z1: 144.0 };
+        assert_eq!(parse(&format(&r)), Some(r.clone()));
+        assert_eq!(parse(PLAIN), None);
+        let s = solids(&l, 16.0, 128.0, "X", ids()).unwrap();
+        let texts: Vec<&str> = s.iter().map(String::as_str).collect();
+        assert!(fits(&r, &texts));
+        assert!(!fits(&Recipe { z1: 160.0, ..r.clone() }, &texts));
+        assert!(!fits(&r, &texts[..1]));
+        let m = crate::brushedit::Rigid::rot_z(90.0, [0.0, 0.0, 0.0]);
+        let turned: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+        let tr: Vec<&str> = turned.iter().map(String::as_str).collect();
+        let rm = moved(&r, &m).unwrap();
+        assert!(fits(&rm, &tr) && !fits(&r, &tr), "{rm:?}");
+        assert_eq!(rm.pts[1], [0.0, 256.0]);
+        let up = moved(&r, &crate::brushedit::Rigid::translate([8.0, 0.0, 32.0])).unwrap();
+        assert_eq!((up.pts[0], up.z0, up.z1), ([8.0, 0.0], 48.0, 176.0));
+        let mut tilt = crate::brushedit::Rigid::translate([0.0; 3]);
+        tilt.r = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+        assert!(moved(&r, &tilt).is_none());
+    }
+
+    /// A rebuilt block keeps the look of its old sides: the same plane takes the old side's material and
+    /// texture, a side pushed out takes the one facing its way.
+    #[test]
+    fn a_rebuilt_block_keeps_its_paint() {
+        let sq = [[0.0, 0.0], [128.0, 0.0], [128.0, 128.0], [0.0, 128.0]];
+        let old = solids(&sq, 0.0, 64.0, "OLD/STONE", ids()).unwrap().remove(0);
+        // paint the side facing +x
+        let k = crate::brushedit::side_kvs(&old).iter().position(|kv| side_plane(kv).is_some_and(|(n, _)| n[0] > 0.99)).unwrap();
+        let old = crate::brushedit::set_side(&old, k, &[("material", "NEW/BRICK".to_string()), ("uaxis", "[0 1 0 7] 0.5".to_string())]);
+        let wider = solids(&[[0.0, 0.0], [192.0, 0.0], [192.0, 128.0], [0.0, 128.0]], 0.0, 96.0, "FRESH/X", ids()).unwrap().remove(0);
+        let got = repaint(&wider, &[&old]);
+        let look: Vec<(V3, String, String)> = crate::brushedit::side_kvs(&got).iter().map(|kv| {
+            let g = |k: &str| kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.clone()).unwrap();
+            (side_plane(kv).unwrap().0, g("material"), g("uaxis"))
+        }).collect();
+        for (n, m, u) in &look {
+            if n[0] > 0.99 {
+                assert_eq!((m.as_str(), u.as_str()), ("NEW/BRICK", "[0 1 0 7] 0.5"));
+            } else {
+                assert_eq!(m, "OLD/STONE", "{n:?}");
+            }
+        }
+        assert_eq!(main_material(&[&old]).as_deref(), Some("OLD/STONE"));
     }
 
     #[test]

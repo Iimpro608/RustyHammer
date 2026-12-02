@@ -928,6 +928,8 @@ pub enum ToolReq {
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
     Decal,
+    /// «Править углы»: the corners of the selected outline block as handles.
+    OutlineEdit,
 }
 
 #[derive(Resource)]

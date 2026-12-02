@@ -539,6 +539,10 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             }
             ToolReq::Ladder => Tool::Ladder,
             ToolReq::Decal => Tool::Decal,
+            ToolReq::OutlineEdit => {
+                blockpts::start_edit(&mut ui);
+                Tool::Block
+            }
         };
     }
 }
@@ -887,8 +891,7 @@ fn hotkeys(
             }
         } else if ui.tool == Tool::ShapeCut && ui.shape.busy() {
             ui.shape.reset();
-        } else if ui.tool == Tool::Block && ui.outline.busy() {
-            ui.outline.reset();
+        } else if ui.tool == Tool::Block && ui.block_shape == "outline" && blockpts::escape(&mut ui) {
         } else if ui.tool == Tool::Clip && ui.cutl.busy() {
             ui.cutl.reset();
         } else if ui.tool == Tool::Bevel && (ui.bevel.busy() || ui.bevel.edge.is_some()) {
@@ -1005,6 +1008,10 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::Block && u.outline.busy() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
+    // a corner of a standing outline block is taken away with Delete as well, not the block
+    if u.tool == Tool::Block && u.outline.edit.is_some() {
+        v.push(KeyCode::Delete);
+    }
     // a cut line drawn: Enter cuts and keeps both halves
     if u.tool == Tool::Clip && u.cutl.stage() == 2 {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter]);
@@ -1030,7 +1037,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Clip => u.cutl.enter = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Block => u.outline.enter = true,
-        KeyCode::Backspace if u.tool == Tool::Block => u.outline.back = true,
+        KeyCode::Backspace | KeyCode::Delete if u.tool == Tool::Block => u.outline.back = true,
         _ => {}
     }
 }
@@ -1694,6 +1701,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Block => {
             world.resource_mut::<UiState>().ghost_origin = None;
+            if world.resource::<UiState>().outline.edit.is_some() {
+                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                return;
+            }
             let first = !std::mem::replace(&mut world.resource_mut::<UiState>().block_seen, true);
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
@@ -1703,7 +1714,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 return;
             }
             if world.resource::<UiState>().block_shape == "outline" {
-                blockpts::viewport(world, ray.map(|r| r.0), hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
                 return;
             }
             if press {
@@ -3799,6 +3810,16 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 
 /// «Блок»: what the new block is, its shape and height, and the material of all its sides.
 fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: Option<&std::sync::Arc<crate::vfs::Vfs>>) {
+    if u.outline.edit.is_some() {
+        prop::title(ui, "Правка углов блока");
+        prop::note(ui, "Тяните угол — он встанет по сетке, с Ctrl — без сетки. Щелчок по стороне — новый угол. Backspace или Delete — убрать угол под мышью. Каждая правка — один шаг, Ctrl+Z её вернёт. Красный контур — так нельзя, причина у мыши.");
+        let b = ui.button("Готово").on_hover_text("Закончить правку углов (Esc)");
+        theme::mark(ui.ctx(), "outline:done", b.rect);
+        if b.clicked() {
+            blockpts::leave(u);
+        }
+        return;
+    }
     prop::title(ui, if u.mech.zone { "Новая зона" } else if u.mech.clip { "Новая невидимая стена" } else { "Новый блок" });
     let r = prop::check(ui, "Зона", "Невидимый объём: срабатывает, когда в него входят", "block:zone", &mut u.mech.zone, "невидимая, срабатывает");
     if r.changed() && u.mech.zone {

@@ -399,6 +399,15 @@ fn page_extra(ui: &mut egui::Ui, sec: &str, s: &mut Settings, lessons: &mut bool
 /// Returns true when the user asked to close it.
 pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool {
     let mut open = true;
+    // the window closes in several ways (cross, Esc, the button); a reopened one starts without the
+    // unfinished scale drag and without the «Сбросить всё?» question
+    let shown = egui::Id::new("settings_shown_pass");
+    let pass = ctx.cumulative_pass_nr();
+    if ctx.data(|d| d.get_temp::<u64>(shown)).is_none_or(|p| pass > p + 1) {
+        u.zoom_edit = None;
+        ctx.data_mut(|d| d.remove::<bool>(egui::Id::new("settings_reset_ask")));
+    }
+    ctx.data_mut(|d| d.insert_temp(shown, pass));
     let set = &u.icons;
     let mut lessons = false;
     let mut zoom = u.zoom_edit.unwrap_or(s.ui_scale);

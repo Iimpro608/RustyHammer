@@ -136,6 +136,10 @@ def ground(x, y):
 
 
 # ---------------------------------------------------------------- a model, a block and a light to click on
+# on one clear patch of the map: the start camera is wherever the last check in this sandbox left it, and in
+# other places rocks of the map or its blocks stand under the aims
+e.call(cmd='camera', pos=[-13350, -480, 135], ang=[20, 90])
+e.settle(10)
 cam = e.call(cmd='status').get('camera') or {}
 c0 = cam.get('pos') or [0, 0, 0]
 X, Y = c0[0], c0[1] + 700

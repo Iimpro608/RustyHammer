@@ -8,6 +8,7 @@ pub mod follow;
 pub mod house;
 pub mod leaf;
 pub mod plinth;
+pub mod attic;
 pub mod heal;
 pub mod parts;
 pub mod roof;
@@ -214,6 +215,8 @@ pub struct BuildUi {
     pub over: f64,
     pub gables: bool,
     pub roof_turn: usize,
+    /// What goes under the roof, index into attic::ATTICS.
+    pub attic: usize,
     pub mr: String,
     pub mu: String,
     /// Stairs: rise to the next floor and width. Fence: kind (index into site::FENCES) and height.
@@ -376,6 +379,7 @@ impl Default for BuildUi {
             over: 16.0,
             gables: true,
             roof_turn: 0,
+            attic: 0,
             mr: "WOOD/SHINGLES004".into(),
             mu: "WOOD/MILBEAMS002".into(),
             rise: 144.0,
@@ -1258,11 +1262,11 @@ fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch, "leaf": o.leaf, "flip": o.flip})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
-        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "mats": [s.top, s.bottom], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill, "stop": r.stop,
+        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill, "stop": r.stop, "attic": r.attic,
             "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
@@ -1319,7 +1323,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "op_leaf": u.op_leaf,
                 "seams": u.seams, "seams_line": crate::ui::build::card_seams(u).map(|l| l.0),
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
-                "fill": u.fill_ok, "steep": u.steep.as_ref().map(|s| json!({"poly": s.0, "drop": s.1})), "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling,
+                "fill": u.fill_ok, "steep": u.steep.as_ref().map(|s| json!({"poly": s.0, "drop": s.1})), "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling, "attic": u.attic,
                 "sel": u.sel.as_ref().map(|s| json!({"ent": s.ent, "room": s.room, "view": s.view.code(), "label": s.label})),
                 "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
@@ -2111,7 +2115,11 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 edge: u.mats.edge.clone(),
                 out: wl[0].mats.out.clone(),
                 inn: wl[0].mats.inn.clone(),
+                attic: attic::ATTICS[u.attic.min(attic::ATTICS.len() - 1)].0.to_string(),
             };
+            if roof.attic == "open" {
+                roof.fill = true;
+            }
             let mut gone: Vec<u64> = nb.iter().map(|(e, _)| *e).collect();
             let mut group = Some(group);
             if let Some(g) = grown {
@@ -2122,8 +2130,16 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 gone.push(g.ent);
                 group = g.built.group.clone().or(group);
             }
+            // an attic keeps the room as it was built, with or without its ceiling
+            let (cg, ca) = if roof.attic.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                attic::ceiling_change(parts, &walls, &roof, group.as_deref().unwrap_or_default(), (&u.fm, &u.mats.edge, &u.cm))?
+            };
+            gone.extend(cg);
             let mut add = vec![Built { part: Part::Roof(roof), group }];
             add.extend(nb.into_iter().map(|(_, b)| b));
+            add.extend(ca);
             plan(parts, &gone, add)
         }
         "tower" => {
@@ -3019,7 +3035,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     let side_key = at.map(|p| (p[0] / 64.0).round() as i64 * 1000 + (p[1] / 64.0).round() as i64);
     let key = {
         let u = world.resource::<BuildUi>();
-        format!("roof|{room_key:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", u.roof_shape, u.pitch, u.over, u.gables, u.roof_turn, u.mr, u.mu, u.mats, if u.roof_shape == 2 { side_key.unwrap_or(0) } else { 0 }, world.resource::<BuiltCache>().rev)
+        format!("roof|{room_key:?}|{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}", u.roof_shape, u.pitch, u.over, u.gables, u.roof_turn * 8 + u.attic, u.mr, u.mu, u.mats, if u.roof_shape == 2 { side_key.unwrap_or(0) } else { 0 }, world.resource::<BuiltCache>().rev)
     };
     let mut ok = world.resource::<BuildUi>().fill_ok.is_some();
     if key != world.resource::<BuildUi>().ghost_key {

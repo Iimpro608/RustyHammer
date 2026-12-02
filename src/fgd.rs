@@ -77,7 +77,7 @@ impl Fgd {
         let mut seen = HashSet::new();
         let mut read_from = Vec::new();
         for f in files {
-            load_file(f, &mut raw, &mut seen, &mut read_from);
+            load_file(f, &mut raw, &mut seen, &mut read_from, 0, &mut 0);
         }
         let mut f = Fgd::from_classes(raw);
         f.files = read_from;
@@ -105,20 +105,56 @@ impl Fgd {
     }
 }
 
-fn load_file(path: &Path, raw: &mut Vec<Class>, seen: &mut HashSet<PathBuf>, read_from: &mut Vec<PathBuf>) {
-    let key = path.to_path_buf();
-    if !seen.insert(key) {
+/// Includes deeper than this, or more text than [`MAX_BYTES`] in all, are not read.
+const MAX_DEPTH: usize = 16;
+const MAX_BYTES: usize = 32 << 20;
+
+/// `a/b/../c` as `a/c`, so one file reached by two spellings is read once.
+fn normal(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// UTF-8 when the bytes are that; else the old Windows code page the stock files use (their ©).
+fn decode(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+    ];
+    bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[(b - 0x80) as usize] } else { b as char }).collect()
+}
+
+fn load_file(path: &Path, raw: &mut Vec<Class>, seen: &mut HashSet<PathBuf>, read_from: &mut Vec<PathBuf>, depth: usize, total: &mut usize) {
+    if depth > MAX_DEPTH || !seen.insert(normal(path)) {
         return;
     }
     let Ok(bytes) = std::fs::read(path) else { return };
-    // the files carry a © in the old Windows code page
-    let text: String = bytes.iter().map(|&b| if b < 128 { b as char } else { '?' }).collect();
+    *total += bytes.len();
+    if *total > MAX_BYTES {
+        crate::wlog!("описания игровых объектов: больше {} МБ, {} не прочитан", MAX_BYTES >> 20, path.display());
+        return;
+    }
+    let text = decode(&bytes);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut includes = Vec::new();
     let mut own = Vec::new();
     parse_into(&text, &mut own, &mut |inc| includes.push(dir.join(inc)));
     for inc in includes {
-        load_file(&inc, raw, seen, read_from);
+        load_file(&inc, raw, seen, read_from, depth + 1, total);
     }
     raw.extend(own);
     read_from.push(path.to_path_buf());
@@ -444,12 +480,12 @@ pub fn files_of(game: &Path) -> Vec<PathBuf> {
 pub fn of_game(game: Option<&Path>) -> Option<Arc<Fgd>> {
     let game = game?;
     let m = LOADED.get_or_init(|| Mutex::new(None));
-    let mut g = m.lock().unwrap();
-    if let Some((p, f)) = g.as_ref() {
+    if let Some((p, f)) = m.lock().unwrap().as_ref() {
         if p == game {
             return Some(f.clone());
         }
     }
+    // read without the lock: the cards ask for what is loaded while this runs
     let files = files_of(game);
     if files.is_empty() {
         return None;
@@ -457,7 +493,7 @@ pub fn of_game(game: Option<&Path>) -> Option<Arc<Fgd>> {
     let t = std::time::Instant::now();
     let f = Arc::new(Fgd::read(&files));
     crate::wlog!("описания игровых объектов: {} классов из {} файлов за {} мс", f.classes.len(), f.files.len(), t.elapsed().as_millis());
-    *g = Some((game.to_path_buf(), f.clone()));
+    *m.lock().unwrap() = Some((game.to_path_buf(), f.clone()));
     Some(f)
 }
 
@@ -470,6 +506,21 @@ pub fn current() -> Option<Arc<Fgd>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn includes_of_itself_and_old_code_page() {
+        let d = std::env::temp_dir().join(format!("rh_fgd_{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let a = d.join("a.fgd");
+        let mut bytes = b"@include \"sub/../a.fgd\"\n@include \"./a.fgd\"\n@PointClass = thing_a : \"Thing \xa9 \" []\n".to_vec();
+        bytes.extend_from_slice(b"\n");
+        std::fs::write(&a, &bytes).unwrap();
+        let f = Fgd::read(&[a.clone()]);
+        assert!(f.class("thing_a").is_some());
+        assert_eq!(f.class("thing_a").unwrap().desc.trim(), "Thing ©");
+        std::fs::write(d.join("u.fgd"), "@PointClass = thing_u : \"Ящик\" []\n").unwrap();
+        assert_eq!(Fgd::read(&[d.join("u.fgd")]).class("thing_u").unwrap().desc, "Ящик");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     const SAMPLE: &str = r#"
 // comment
 @BaseClass = Targetname

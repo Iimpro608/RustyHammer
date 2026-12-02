@@ -20,6 +20,10 @@ pub struct PrefabUi {
     renaming: Option<(String, String)>,
     /// The prefab a second «Удалить» click deletes.
     deleting: Option<String>,
+    /// The prefab the name window writes over, when it was opened again after «Добавить в выделение».
+    replace: Option<String>,
+    /// Wires the piece would lose, asked about before it is saved.
+    outside: Option<crate::prefab::Outside>,
 }
 
 fn size_text(i: &Item) -> String {
@@ -54,7 +58,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, can
     };
     theme::section(ui, "Мои заготовки");
     if list.is_empty() {
-        ui.add(egui::Label::new(theme::dim("Здесь будут ваши заготовки. Выберите на карте вещи или блоки и нажмите в карточке «Заготовка» — они запомнятся и встанут на любой карте.")).wrap());
+        ui.add(egui::Label::new(theme::dim("Здесь будут ваши заготовки. Выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку» — они запомнятся и встанут на любой карте.")).wrap());
     } else {
         ui.add(egui::Label::new(theme::faint("Щёлкните заготовку, потом место на земле или стене — встанет копия. R поворачивает её.")).wrap());
     }
@@ -135,7 +139,7 @@ fn item_actions(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, i: &I
         let r = ui.add_enabled(can_save, egui::Button::new("Заменить выбранным").small()).on_hover_text("Запомнить под этим именем то, что выбрано на карте сейчас").on_disabled_hover_text("Сначала выберите на карте вещи или блоки");
         theme::mark(ui.ctx(), "prefab:replace", r.rect);
         if r.clicked() {
-            actions.push(Action::Prefab(PrefabReq::Save { name: i.name.clone(), replace: Some(i.slug.clone()) }));
+            actions.push(Action::Prefab(PrefabReq::Save { name: i.name.clone(), replace: Some(i.slug.clone()), keep_outside: false }));
         }
         let sure = u.prefab.deleting.as_deref() == Some(i.slug.as_str());
         let r = ui.small_button(if sure { "Точно удалить?" } else { "Удалить" });
@@ -161,7 +165,42 @@ fn item_actions(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, i: &I
 
 /// «Запомнить как заготовку»: the name, then the files are written.
 pub fn dialog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
-    if crate::prefab::asked() && u.prefab.ask.is_none() {
+    if let Some(o) = crate::prefab::OUTSIDE.lock().unwrap().take() {
+        u.prefab.outside = Some(o);
+    }
+    if let Some(o) = u.prefab.outside.take() {
+        let mut keep = true;
+        egui::Window::new("Связи с тем, чего нет в заготовке").id(egui::Id::new("prefab_outside")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.set_width(380.0);
+            for l in &o.links {
+                ui.add(egui::Label::new(egui::RichText::new(crate::prefab::link_text(l)).color(TEXT)).wrap());
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let r = ui.button("Добавить в выделение");
+                theme::mark(ui.ctx(), "prefab:outside:add", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Prefab(PrefabReq::Include { names: o.links.iter().map(|l| l.target.clone()).collect() }));
+                    u.prefab.ask = Some(o.name.clone());
+                    u.prefab.replace = o.replace.clone();
+                    keep = false;
+                }
+                let r = ui.button("Сохранить без них");
+                theme::mark(ui.ctx(), "prefab:outside:keep", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Prefab(PrefabReq::Save { name: o.name.clone(), replace: o.replace.clone(), keep_outside: true }));
+                    keep = false;
+                }
+                if ui.button("Отмена").clicked() {
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            u.prefab.outside = Some(o);
+        }
+        return;
+    }    if crate::prefab::asked() && u.prefab.ask.is_none() {
         u.prefab.ask = Some(String::new());
     }
     let Some(mut name) = u.prefab.ask.take() else { return };
@@ -182,7 +221,7 @@ pub fn dialog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
             let ok = ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить"));
             theme::mark(ui.ctx(), "prefab:save", ok.rect);
             if ok.clicked() || (enter && !name.trim().is_empty()) {
-                actions.push(Action::Prefab(PrefabReq::Save { name: name.trim().to_string(), replace: None }));
+                actions.push(Action::Prefab(PrefabReq::Save { name: name.trim().to_string(), replace: u.prefab.replace.take(), keep_outside: false }));
                 close = true;
             }
             if ui.button("Отмена").clicked() {

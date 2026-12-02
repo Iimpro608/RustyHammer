@@ -793,7 +793,7 @@ impl Index {
 }
 
 /// Keys that hold another thing's name; a rename follows them.
-const NAME_REFS: [&str; 4] = ["parentname", "target", "slavename", "chainstodoor"];
+pub const NAME_REFS: [&str; 4] = ["parentname", "target", "slavename", "chainstodoor"];
 
 /// Heads after `id` is called `plain`: its own name and every row and key that named it.
 /// The new heads, and a word for the person when links were left as they were.

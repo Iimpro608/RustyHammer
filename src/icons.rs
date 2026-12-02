@@ -244,6 +244,7 @@ icon_table! {
     Up "ui_up" 14 "Выше в списке";
     Down "ui_down" 14 "Ниже в списке";
     Locked "ui_locked" 14 "Нельзя выбрать или изменить";
+    KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
     KindWater "kind_water" 14 "Вода";

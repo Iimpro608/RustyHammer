@@ -94,6 +94,8 @@ pub struct Settings {
     pub ground_grid: bool,
     /// Folder of «Наборы» picked by the owner; empty — Documents/RustyHammer/packs.
     pub library_dir: String,
+    /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
+    pub keys_panel: bool,
 }
 
 impl Default for Settings {
@@ -143,6 +145,7 @@ impl Default for Settings {
             game_view_hint_seen: false,
             ground_grid: false,
             library_dir: String::new(),
+            keys_panel: true,
         }
     }
 }

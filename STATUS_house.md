@@ -622,3 +622,67 @@ Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U a
   - unit tests in `shapecut.rs`;
   - `scripts/checks/h17_cut_shape.py` (circle, rectangle, L by points, «Оставить только это»; save → open; compile, lump 39 per case): FAILS 0.
 - **Not yet:** «Отрезать по линии».
+## Walls of an older version (2026-12-02)
+
+- An existing map's walls do not heal by themselves: a wall is written again from its recipe only when it is touched (an opening, a move, a height, any card edit), together with the walls it meets.
+- When a map is opened the editor now looks for built walls with openings or battlements whose blocks are not what the recipe writes now (`src/build/heal.rs`).
+  - It counts them as an older version when the saved blocks fill what the recipe's pieces fill. The test samples points over the wall; points within 2 units of a recipe face are skipped, and 1 in 100 may differ. The blocks must also stay inside the wall's box, keep its volume to the opening recesses, and use no material the recipe does not.
+  - Anything else counts as changed by hand. Older walls that meet such a wall are left alone too, because rebuilding a wall also rebuilds the walls it meets.
+- It offers once per opening: «На карте N стен со швами от старой версии — выровнять все? M изменены вручную — не тронуты.»
+  - «Выровнять все» rebuilds them as one undo step.
+  - «Не сейчас» leaves the same button at the top of «Проблемы» (Alt+P).
+  - House ops `stale` (with `why` per wall) and `heal`.
+- Check `scripts/checks/h18_heal.py`: the older build (`basetarget`, before the flush work) builds three walls; one block of the third is moved in the file. This build must offer the two, rebuild them flush, keep the third, undo in one step, and offer nothing after reopening.
+- Codex read (HOUSE_HEAL): three findings, all fixed:
+  - a hand edit read as old;
+  - the neighbours of a hand-changed wall;
+  - the cost of building every wall on each opening.
+- Not covered: a texture whose side does not divide 4096 (for example 768) would show a step between pieces, since neighbouring pieces' texture shifts differ by 4096 texels. All the stock wall materials are powers of two.
+
+## The plinth: second reader's findings (HOUSE_PLINTH)
+
+- Fixed (7c2c1d9): deleting the room whose group a shared plinth carried left the plinth alone in that group, so it stopped following the room still on it. The «Править» delete now hands it to that room's group.
+- Open: the same through a brush-tool delete of that room.
+- Open: a room or tower turned off the axes in the brush tool keeps its plinth in place when a wall is moved by a Room arrow (`refit` handles rectangles on the axes only).
+### Next: what is under a roof (design, not started)
+
+What a newcomer wants under a roof is one of three things; the roof's card offers them as one plain choice, «Под крышей: чердак / закрыто / открыто до крыши», changeable after the roof is built.
+
+- **Recipe.** `roof::Roof` gets `attic: Attic` with three values: `Walk`, `Shut`, `Open`. It is saved in `rh_part` like the other fields. Old maps read as `Walk` when the room has a ceiling under the roof, otherwise `Open`.
+- **Changing it rebuilds three parts of the same room in one plan, so it is one undo step:**
+  - the ceiling slab under the roof (kind "ceiling" of the group at `zb`);
+  - the gable infill (`fill`);
+  - the roof's inner faces (`under`).
+- **Чердак** (an attic one can walk in), as today:
+  - The ceiling is the attic floor (top drawn, wood).
+  - Gables are drawn inside and out.
+  - Under-faces are drawn.
+  - «Люк» is an opening kind in a ceiling slab: `Slab.holes` already exist, cut flush with `cutout`. A ladder or stair from the hatch is a later step.
+  - A dormer is a later step: a small gable roof on a wall opening in the slope.
+- **Закрыто** (nobody goes in; it should cost nothing):
+  - The ceiling's top, the gables' inner sides and the roof's under-faces become nodraw.
+  - The attic volume must not stand as an empty leaf the game draws and lights.
+  - Options to measure with a draft compile on the test map and on a copy of Widows Field:
+    - (a) nodraw inside only. Cheapest in brushes, but the empty air is still a vis leaf behind world brushes.
+    - (b) fill the attic with one or a few convex blocks of nodraw under the slopes (a prism per roof part, func_detail). This removes the leaf from vis and lighting. It costs some blocks, and the slopes' corners must meet the fill's corners to stay seam-free.
+    - (c) like (b) but world (not detail) so it seals vis. Then the roof blocks touching it must not leave t-junctions on the outer faces.
+  - Choose by measured faces, leaves, lump 39 and lightmap size, and by vrad time.
+- **Открыто до крыши** (no attic):
+  - The ceiling slab is dropped.
+  - The gable walls continue up to the slopes (`fill` on, inner faces drawn with the room's wall material).
+  - Under-faces are drawn with the ceiling material.
+  - The walls' tops under the eaves stay as they are.
+  - Openings in gables stay possible.
+- **Seams.** All three keep the flush rules of the wall pieces: corners meet corners on seen faces, and neighbouring pieces get staggered texture shifts. Run `flushlib` (t-junctions, merging) on every variant of gable, hip and single-pitch roofs.
+- **Cut into a roof slope** (hatch, skylight, damage hole): the cut-to-shape tool (`src/shapecut.rs`) works on a face's plane. Roof blocks are slanted convex prisms, so the tool must:
+  - take a slanted face;
+  - cut through along the face normal;
+  - keep the pieces flush with the slope's neighbours.
+  - A built roof keeps its recipe through the cut: a hole list on the roof, like `Wall.openings`, read back the way `cutout` reads holes from pieces.
+- **Checks.** A new h-check by real input:
+  - each choice on gable, hip and single-pitch roofs;
+  - switching back and forth with one-step undo;
+  - save → open;
+  - a draft compile with 0 new lump-39 indices;
+  - for «Закрыто», no visible attic leaf (leaf count and faces before/after);
+  - frames from inside the room and the attic.

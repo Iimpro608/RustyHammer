@@ -1,5 +1,48 @@
 # Строить (branch `house`): status
 
+## HANDOVER 2026-12-02, round 4 — undo after a save
+
+Found (real Ctrl+S / Ctrl+Z, sandbox copies, `repro_undo.py`): after a save Ctrl+Z of a wall move or a door
+was refused with «блок N: его объект-владелец M уже убран из файла» on all three builds — house, batch and
+the published 20261202-030010-bfe6c34. Room, plain block and thing went back. Cause: a house rebuild gave
+every part a new func_detail entity; the save re-reads the file (`Doc::rebase`), the emptied old entity is
+not in it, and undo would not put brushes into an entity the file no longer has. Any step that empties a
+brush entity (deleting a part or a func_detail block, the brush tool moving parts) hit the same wall.
+
+What changed in the save path, for review:
+- `Doc::rebase` (doc.rs): the fresh document keeps `next_id` = max(its own, the old one). Before, ids of
+  entities the save dropped (the highest ones, often) were handed out again after the save, so an undo step
+  bringing one back could clash with something new.
+- `SolidChange` (editor.rs) gets `head`: the keyvalues and outputs of the brush's entity as they were before
+  the step, taken in `apply_mixed_stroke` (the one place steps are made). `SolidChange::owner_now`: when
+  undo or redo puts a brush back and its entity is no longer in the file, the brush goes in as
+  `SolidOwner::New { id: <the old entity id>, kv, conn }` from that head, so the entity comes back with its
+  own id, class, keys and outputs. Only a brush whose entity is gone and whose step has no head (none
+  today) is still refused, now with «Этот шаг уже не отменить: часть, к которой он относится, убрана из
+  файла при сохранении».
+- `build::commit` (build/mod.rs): a part built anew keeps the entity of the part it replaces
+  (`pair_entities`: same kind, the removed part whose recipe shares the most words, best pairs first). Its
+  brushes go in under `SolidOwner::Entity(e)`, the new recipe goes in by a head change (`rh_part` only, other
+  keys kept) joined to the same undo step. So editing a wall, a door, a roof window and so on keeps the
+  block in place in the file and the saved diff small, and undo after a save needs no recreating.
+- Not changed: the writer itself. A brought-back entity is written like any new brush entity, at the end of
+  the entities. The brush tool's path (`follow.rs`: moving, mirroring, rotating parts) still gives parts new
+  entities; it now undoes across a save through the recreation above.
+
+What differs byte-wise: Ctrl+Y followed by a save gives the file as first saved, byte for byte, every step.
+Ctrl+Z after a save gives the same blocks with the same text, but an entity the save had dropped (a removed
+wall, all parts after «Расставить» › mirror) stands at the end of the entity list instead of its old place;
+no text inside any block differs. `undo_after_save.py` compares both ways and names those steps.
+
+Proven how: `undo_after_save.py` 46/0 — room drawn by the mouse, wall moved, door, roof by a click, window in
+the roof by a click, ladder hatch by a click, plinth taken off, a wall removed, plain block, thing, whole house
+mirrored by «Расставить», each saved; Ctrl+Z ×11 saving after each, Ctrl+Y ×11 saving after each; reopened:
+same parts, every id once, no part entity without brushes; a sculpt stroke on a new map the same way.
+`repro_undo.py` on the fixed build: all five cases go back. Unit tests: `emptied_entity_back_after_save_with_its_id`,
+`rebuilt_parts_keep_their_entities`; all 400 pass. Round-trip set from an own rig (sbhrt, copies of
+sbmerge/py and the terrain sandbox): rt 18/0, brush_rt 20/0, review1 4/0, carry 14/0 (Python chain; they do
+not start the editor). h20 session e takes the dormer back with Ctrl+Z after the save again.
+
 ## HANDOVER 2026-12-02, round 3 — dormer corners, opening tiles, «Убрать» with a shared wall
 
 Done:

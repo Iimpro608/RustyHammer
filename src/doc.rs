@@ -1592,6 +1592,8 @@ impl Doc {
         fresh.opened = self.opened;
         fresh.lease = self.lease;
         fresh.lease_next = self.lease_next;
+        // ids of things the save dropped stay taken: an undo step may bring them back
+        fresh.next_id = fresh.next_id.max(self.next_id);
         fresh.asides = std::mem::take(&mut self.asides);
         fresh.net = self.net.take();
         *self = fresh;
@@ -1805,6 +1807,30 @@ mod tests {
         assert!(out[e9..cams].contains("\"id\" \"11\""), "{out}");
         let w = out.find("world").unwrap();
         assert!(out[w..out.find("entity").unwrap()].contains("\"id\" \"2\""));
+    }
+
+    #[test]
+    fn emptied_entity_back_after_save_with_its_id() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let hi = d.alloc_id();
+        let head = d.head(9).unwrap();
+        let t10 = d.solid(10).unwrap().to_string();
+        d.put_solid(10, None).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(!d.has_slot(9) && d.solid_owner(10).is_none());
+        // the save dropped the entity, its id and the ones handed out before stay taken
+        assert!(d.alloc_id() > hi);
+        let kv = head.kv.iter().filter(|(k, _)| k != "id").cloned().collect();
+        d.add_solid(10, t10, SolidOwner::New { id: 9, kv, conn: head.conn.clone() }).unwrap();
+        let out = d.render();
+        assert_eq!(out.matches("\"id\" \"9\"").count(), 1, "{out}");
+        let at = out.find("\"id\" \"9\"").unwrap();
+        let ent = &out[at..out.find("cameras").unwrap()];
+        assert!(ent.contains("\"classname\" \"func_detail\"") && ent.contains("\"id\" \"10\""), "{out}");
+        let mut again = Doc::from_text("x.vmf".into(), out).unwrap();
+        assert!(again.has_slot(9) && matches!(again.solid_owner(10), Some(SolidOwner::Entity(9))));
+        assert!(again.alloc_id() > 10);
     }
 
     #[test]

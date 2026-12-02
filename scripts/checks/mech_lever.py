@@ -42,7 +42,8 @@ try:
     check(ed.rect('mech:switch:on') and ed.rect('mech:look:lever') and ed.rect('mech:num:distance') and ed.rect('mech:preview'),
           'its card: look, switch, angle, show the motion')
     j = R.links(lever)
-    check([m[0] for m in j['moments']][:3] == ['Когда нажали', 'Когда включили', 'Когда выключили'], f'moments read: {j["moments"]}')
+    # the moments the card offers: a switch has no plain «Когда нажали»
+    check([m[0] for m in j['moments']] == ['Когда включили', 'Когда выключили'], f'moments read: {j["moments"]}')
     check(ed.rect('mech:moment:0') and ed.rect('mech:moment:1'), 'two moments offered: включили / выключили')
     print(ed.shot('1_lever_card'))
 

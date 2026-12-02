@@ -1655,6 +1655,8 @@ fn refresh_view(world: &mut World) {
         }
         let o = match &i.owner {
             SolidOwner::World => "мир".to_string(),
+            // a part that turns by an angle is a rotating door to the engine, not to the one who made it
+            o if ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, v)| k == crate::mech::MECH_KEY && v == "turn")) => "поворачивается".to_string(),
             o => ed.doc.owner_kv(o).and_then(|kv| kv.iter().find(|(k, _)| k == "classname").map(|(_, c)| c.clone())).unwrap_or_else(|| "сущность".into()),
         };
         *owners.entry(o).or_default() += 1;
@@ -1843,7 +1845,8 @@ fn carried(world: &World, since: u64) -> Carried {
     let skip: HashSet<u64> = s.ids.iter().copied().collect();
     let faces: HashSet<u64> = s.ids.iter().filter_map(|id| ed.doc.solid(*id)).flat_map(crate::carry::side_ids).collect();
     for (id, e) in ed.doc.points() {
-        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) {
+        // a counter is not seen in the view: one going along would be a thing nobody can find
+        if id < since || GLOBAL_CLASSES.contains(&e.class()) || hidden.contains(&id) || crate::mechcount::backstage(e) {
             continue;
         }
         if crate::carry::is_overlay(e) && crate::carry::overlay_sides(e).iter().any(|f| faces.contains(f)) {
@@ -2284,6 +2287,12 @@ fn cut_group(world: &World, id: u64) -> Vec<u64> {
     let ed = world.resource::<Editor>();
     let Some(o) = ed.doc.solid_owner(id) else { return vec![id] };
     let Some(e) = o.entity() else { return vec![id] };
+    // a leaf of a double door is taken with the other leaf: the pair is one thing
+    if let Some(p) = crate::mechpair::leaves(&ed.doc, e) {
+        let mut v: Vec<u64> = ed.doc.solids().filter(|(_, x)| x.entity().is_some_and(|x| p.contains(&x))).map(|(i, _)| i).collect();
+        v.sort_unstable();
+        return v;
+    }
     if !ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == "rh_cut")) {
         return vec![id];
     }
@@ -3607,6 +3616,7 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_rot_button" => ("рычаг", "игрок поворачивает его в игре"),
         "func_wall_toggle" => ("отдельный кусок", "можно включать и выключать в игре"),
         "func_rotating" => ("крутится", "вращается в игре"),
+        "поворачивается" => ("поворачивается", "поворачивается на угол в игре"),
         _ => (class, ""),
     }
 }

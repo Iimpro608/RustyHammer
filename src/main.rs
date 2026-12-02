@@ -80,8 +80,11 @@ mod terrain;
 mod things;
 mod outputs;
 mod mech;
+mod mechcount;
 mod mechfix;
+mod mechpair;
 mod mechset;
+mod mechspin;
 mod mechzone;
 mod ladder;
 mod sculpt;
@@ -1233,8 +1236,8 @@ fn apply_visibility(
             continue;
         }
         let layer = ents.layer.get(&root.id).copied().unwrap_or(Layer::Other);
-        let show = sel.ids.contains(&root.id)
-            || (!view.layers_off.contains(&layer)
+        let show = !ents.backstage.contains(&root.id) && sel.ids.contains(&root.id)
+            || (!ents.backstage.contains(&root.id) && !view.layers_off.contains(&layer)
                 && (!view.only_mine || ents.mine.contains(&root.id))
                 && !(fading && layer.is_foliage() && tf.translation.distance_squared(c.translation) > d2));
         if !show {

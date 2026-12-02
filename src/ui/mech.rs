@@ -45,6 +45,11 @@ pub struct MechUi {
     pub set_view: Option<(String, Option<u8>)>,
     /// The name field of a set's card, apart from the card's own name field below it.
     pub set_name: Option<(u64, String)>,
+    /// Choosing what is pressed for «По счёту»: the thing that does the action, «все» or N presses of one,
+    /// what is picked so far.
+    pub count_pick: Option<(u64, bool, Vec<u64>)>,
+    /// A number of «По счёту» being dragged: the thing, which number, its value.
+    count_drag: Option<(u64, &'static str, f32)>,
 }
 
 /// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
@@ -253,6 +258,7 @@ fn title(ix: &Index, id: u64) -> String {
 /// Under the card of a point entity: the door's settings and its links.
 pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64) {
     let Some(h) = ed.doc.head(id) else { return };
+    let counted = matches!(mech::kind_of(h.class()), Kind::Light | Kind::Sound | Kind::Fire | Kind::Model | Kind::Effect | Kind::Door);
     if h.class().eq_ignore_ascii_case("prop_door_rotating") {
         theme::rule(ui);
         door(ui, u, actions, id, &h);
@@ -263,6 +269,9 @@ pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     // the pieces and the control of a set say what they do in its card
     if !swap_block(ui, u, actions, ed, Some(&h)) {
         start_off(ui, u, actions, ed, id, &h);
+        if counted {
+            count_block(ui, u, actions, ed, id, &h);
+        }
         links(ui, u, actions, ed, id, &h);
     }
 }
@@ -416,15 +425,27 @@ fn brush_owner(ed: &Editor, v: &crate::brushes::BrushView) -> Option<(u64, Head)
 /// Over the card of selected blocks that are a mechanism or a zone: its settings and links come first, they
 /// are what the blocks are for. Returns whether it drew them.
 pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) -> bool {
+    if let Some(p) = pair_sel(u, ed, v) {
+        let Some(h) = ed.doc.head(p[0]) else { return false };
+        pair_card(ui, u, actions, ed, p);
+        count_block(ui, u, actions, ed, p[0], &h);
+        links(ui, u, actions, ed, p[0], &h);
+        theme::rule(ui);
+        return true;
+    }
     let Some((id, h)) = brush_owner(ed, v) else { return false };
     let kind = mech::kind_of(h.class());
-    if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone | Kind::Breakable) {
+    if !matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Zone | Kind::Breakable | Kind::Spin) {
         return false;
     }
     match kind {
         Kind::Zone => zone(ui, u, actions, ed, id, &h),
         Kind::Breakable => breakable(ui, u, actions, id, &h, v),
+        Kind::Spin => spin_card(ui, u, actions, id, &h),
         _ => brush_mech(ui, u, actions, id, &h, v),
+    }
+    if matches!(kind, Kind::Door | Kind::Mover | Kind::Spin | Kind::Breakable) {
+        count_block(ui, u, actions, ed, id, &h);
     }
     links(ui, u, actions, ed, id, &h);
     theme::rule(ui);
@@ -453,6 +474,9 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
             };
             let icon = match m.key {
                 "lever" => Some(crate::icons::Icon::MechLever),
+                "double" => Some(crate::icons::Icon::MechDouble),
+                "spin" => Some(crate::icons::Icon::MechSpin),
+                "turn" => Some(crate::icons::Icon::MechTurn),
                 _ => None,
             };
             if chip_icon(ui, u, icon, &format!("make:{}", m.key), &label, false, m.what) {
@@ -618,6 +642,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
     match mech::mech_kind(h) {
         "lift" => return lift(ui, u, actions, id, h, v),
         "bridge" => return bridge(ui, u, actions, id, h, v),
+        _ if crate::mechspin::is_turn(h, Some((v.lo, v.hi))) => return turn_card(ui, u, actions, id, h),
         _ => {}
     }
     let class = h.class().to_ascii_lowercase();
@@ -672,6 +697,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
             });
             if class == "func_door" {
                 common(ui, u, actions, id, h, "wait", true);
+                make_double(ui, u, actions, id);
             } else {
                 ui.label(theme::faint("Едет по действию «Поехать» и возвращается по «Вернуться»: добавьте их кнопке или зоне."));
             }
@@ -707,6 +733,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
                 set(actions, id, &[("spawnflags", with_flag(h, mech::SF_ROT_REVERSE, r2))]);
             }
             common(ui, u, actions, id, h, "wait", true);
+            make_double(ui, u, actions, id);
         }
         _ => {
             let lever = class == "func_rot_button";
@@ -1011,11 +1038,19 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
             add_row(ui, u, actions, ed, id, moments);
         }
     }
+    // a counter's rows are read in «По счёту»
+    let counters: Vec<u64> = ix.incoming.iter().map(|x| x.0).filter(|f| ix.info_of(*f).0.eq_ignore_ascii_case(crate::mechcount::CLASS)).collect();
+    ix.incoming.retain(|(f, _)| !counters.contains(f));
     if !ix.incoming.is_empty() {
         theme::section(ui, "Что с ней делают");
+        let own_acts = mech::acts_of(h);
         for (from, row) in &ix.incoming {
             let (fclass, _, _) = ix.info_of(*from);
-            let text = format!("{} → {}", sentence(&ix.title_of(*from), &mech::moment_label(&fclass, &row.event)), mech::act_label_row(h.class(), &row.input, &row.param).to_lowercase());
+            let act = own_acts
+                .iter()
+                .find(|a| mech::act_rows(a.1).first().is_some_and(|r| r.0.eq_ignore_ascii_case(&row.input) && r.1 == row.param))
+                .map_or_else(|| mech::act_label_row(h.class(), &row.input, &row.param), |a| a.0.to_string());
+            let text = format!("{} → {}", sentence(&ix.title_of(*from), &mech::moment_label(&fclass, &row.event)), act.to_lowercase());
             let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Щелчок — выбрать, откуда это");
             if r.clicked() {
                 actions.push(Action::Mech(MechReq::Select { id: *from, focus: false }));
@@ -1155,6 +1190,12 @@ impl Index {
 
 /// While a target is being chosen, clicks in the view choose it; returns true when the click was taken.
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, esc: bool) -> bool {
+    if let Some(taken) = count_pick(world, ray, over_ui, pressed, esc) {
+        return taken;
+    }
+    if pressed && !over_ui && axis_ring(world, ray) {
+        return true;
+    }
     if let Some(taken) = end_grip(world, ray, over_ui, pressed, esc) {
         return taken;
     }
@@ -1192,6 +1233,60 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pr
             u.mech.pick = None;
             u.mech.hover = None;
         }
+    }
+    true
+}
+
+/// While the presses of «По счёту» are chosen, a click on a button, a lever or a zone takes it (again: lets it
+/// go); one of N presses ends the choice at once.
+fn count_pick(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pressed: bool, esc: bool) -> Option<bool> {
+    let (tid, all, _) = world.resource::<UiState>().mech.count_pick.clone()?;
+    if esc {
+        let mut u = world.resource_mut::<UiState>();
+        u.mech.count_pick = None;
+        u.mech.hover = None;
+        return Some(true);
+    }
+    let target = match ray {
+        Some((p, r)) if !over_ui => target_at(world, p, r),
+        _ => None,
+    }
+    .filter(|t| *t != tid && world.resource::<Editor>().doc.head(*t).is_some_and(|h| crate::mechcount::can_feed(&h)));
+    world.resource_mut::<UiState>().mech.hover = target;
+    if !pressed || over_ui {
+        return Some(false);
+    }
+    let Some(t) = target else { return Some(true) };
+    if all {
+        let mut u = world.resource_mut::<UiState>();
+        if let Some(c) = u.mech.count_pick.as_mut() {
+            if let Some(i) = c.2.iter().position(|x| *x == t) {
+                c.2.remove(i);
+            } else {
+                c.2.push(t);
+            }
+        }
+    } else {
+        let mut u = world.resource_mut::<UiState>();
+        u.mech.count_pick = None;
+        u.mech.hover = None;
+        world.resource_mut::<Actions>().push(Action::Mech(MechReq::Count { id: tid, sources: vec![t], all: false, n: None, act: None, reset: None, remove: false }));
+    }
+    Some(true)
+}
+
+/// A press on one of the axis rings of the selected spinning or turning part turns it about that axis.
+fn axis_ring(world: &mut World, ray: Option<(Vec2, Ray3d)>) -> bool {
+    let shown = matches!(world.resource::<UiState>().tool, super::Tool::Select | super::Tool::Move | super::Tool::Rotate) && world.resource::<UiState>().mech.pick.is_none();
+    let Some((id, c, r, now)) = world.get_resource::<mech::Lines>().and_then(|l| l.rings).filter(|_| shown) else { return false };
+    let Some((_, ray)) = ray else { return false };
+    let src = |v: Vec3| {
+        let s = crate::scene::to_source(v);
+        [s[0] as f64, s[1] as f64, s[2] as f64]
+    };
+    let Some(a) = crate::mechspin::ring_at(c, r, src(ray.origin), src(*ray.direction)) else { return false };
+    if a != now {
+        world.resource_mut::<Actions>().push(Action::Mech(MechReq::Axis { id, axis: crate::mechspin::axis_key(a).into() }));
     }
     true
 }
@@ -1254,4 +1349,400 @@ pub fn zone_marks(ctx: &egui::Context, u: &UiState, cam: &Camera, gt: &GlobalTra
         p.circle_stroke(q, 12.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(140)));
         crate::icons::paint(&p, egui::Rect::from_center_size(q, egui::vec2(16.0, 16.0)), icon, egui::Color32::WHITE, &u.icons);
     }
+}
+
+// ------------------------------------------------------------------------------------------ pair, spin, count
+
+/// Keys of several things as one undo step: for each thing its own list; None takes a key away.
+fn set_each(actions: &mut Actions, sets: Vec<(u64, Vec<(&str, Option<String>)>)>) {
+    let sets = sets
+        .into_iter()
+        .map(|(id, kv)| (id, kv.into_iter().map(|(k, v)| (k.to_string(), v.map_or(serde_json::Value::Null, serde_json::Value::String))).collect::<serde_json::Map<_, _>>()))
+        .collect();
+    actions.push(Action::Mech(MechReq::Keys { sets }));
+}
+
+/// Both leaves of a double door are selected, or one of them: the pair, the lower id first.
+fn pair_sel(u: &mut UiState, ed: &Editor, v: &crate::brushes::BrushView) -> Option<[u64; 2]> {
+    if v.ids.is_empty() || v.water.is_some() {
+        return None;
+    }
+    let owners: HashSet<Option<u64>> = v.ids.iter().map(|s| ed.doc.solid_owner(*s).and_then(|o| o.entity())).collect();
+    if let Some(p) = crate::mechpair::owners_pair(&ed.doc, &owners) {
+        return Some(p);
+    }
+    let one = (owners.len() == 1).then(|| owners.into_iter().next().flatten()).flatten()?;
+    let o = crate::mechpair::pair_of(index(&mut u.mech, ed), one)?;
+    Some([one.min(o), one.max(o)])
+}
+
+/// «Сделать двустворчатой» under a single door's settings.
+fn make_double(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64) {
+    if chip_icon(ui, u, Some(crate::icons::Icon::MechDouble), "pair:make", "Сделать двустворчатой", false, "Дверь разрежется пополам: две створки откроются вместе, в разные стороны") {
+        actions.push(Action::Mech(MechReq::Pair { id }));
+    }
+}
+
+/// A number shared by both leaves: dragged, it is written to both when the drag ends.
+#[allow(clippy::too_many_arguments)]
+fn pair_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, p: [u64; 2], key: &'static str, cur: f64, range: std::ops::RangeInclusive<f32>, suffix: &str, tip: &str) {
+    let mut v = match m.drag {
+        Some((i, k, v)) if i == p[0] && k == key => v,
+        _ => cur as f32,
+    };
+    let r = ui.add(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1).suffix(suffix)).on_hover_text(tip);
+    theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
+    if r.dragged() {
+        m.drag = Some((p[0], key, v));
+    }
+    if committed(&r) {
+        m.drag = None;
+        if (v as f64 - cur).abs() > 1e-4 {
+            set_each(actions, p.iter().map(|i| (*i, vec![(key, Some(fmt_num(v)))])).collect());
+        }
+    }
+}
+
+/// «Двустворчатая дверь»: how the leaves open, how far and how fast, the lock and the auto close — for both.
+fn pair_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, p: [u64; 2]) {
+    let (Some(ha), Some(hb)) = (ed.doc.head(p[0]), ed.doc.head(p[1])) else { return };
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechDouble, theme::ACCENT, &u.icons);
+        theme::section(ui, "Двустворчатая дверь");
+    });
+    let swing = crate::mechpair::swings(&ha);
+    ui.label(theme::faint(if swing {
+        "Две створки открываются вместе, в разные стороны. Красные линии в окне — петли у краёв проёма."
+    } else {
+        "Две створки разъезжаются в стороны и съезжаются вместе."
+    }));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Створки"));
+        for (on, label, tip) in [(true, "на петлях", "Поворачиваются на петлях у краёв проёма"), (false, "разъезжаются", "Отъезжают в стороны, в стены")] {
+            if chip(ui, u, &format!("pair:kind:{}", if on { "swing" } else { "slide" }), label, swing == on, tip) && swing != on {
+                actions.push(Action::Mech(MechReq::PairKind { id: p[0], swing: on }));
+            }
+        }
+    });
+    egui::Grid::new("pair_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        if swing {
+            ui.label(super::kb("Угол"));
+            pair_number(ui, &mut u.mech, actions, p, "distance", mech::num(&ha, "distance", 90.0), 10.0..=180.0, "°", "На сколько градусов открывается каждая створка");
+            ui.end_row();
+            ui.label(super::kb("Скорость"));
+            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 10.0..=1000.0, "", "Градусов в секунду; 100 — обычная дверь");
+        } else {
+            ui.label(super::kb("Скорость"));
+            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 1.0..=2000.0, " ед./с", "Единиц в секунду");
+        }
+        ui.end_row();
+    });
+    if swing {
+        let rev = mech::flags(&ha) & mech::SF_ROT_REVERSE != 0;
+        let mut r2 = rev;
+        let r = ui.checkbox(&mut r2, "В другую сторону").on_hover_text("Обе створки откроются на другую сторону проёма");
+        theme::mark(ui.ctx(), "mech:reverse", r.rect);
+        if r2 != rev {
+            // each leaf turns the other way: they stay mirrored
+            set_each(actions, [(p[0], &ha), (p[1], &hb)].into_iter().map(|(i, h)| (i, vec![("spawnflags", Some((mech::flags(h) ^ mech::SF_ROT_REVERSE).to_string()))])).collect());
+        }
+    }
+    let locked = mech::flags(&ha) & mech::SF_DOOR_LOCKED != 0;
+    let mut l = locked;
+    let r = ui.checkbox(&mut l, "Заперта").on_hover_text("Не открывается, пока её не отопрут действием «Отпереть»");
+    theme::mark(ui.ctx(), "mech:locked", r.rect);
+    if l != locked {
+        set_each(actions, [(p[0], &ha), (p[1], &hb)].into_iter().map(|(i, h)| (i, vec![("spawnflags", Some(with_flag(h, mech::SF_DOOR_LOCKED, l)))])).collect());
+    }
+    let wait = mech::num(&ha, "wait", -1.0);
+    ui.horizontal(|ui| {
+        let mut auto = wait >= 0.0;
+        let r = ui.checkbox(&mut auto, "Закрывается сама через");
+        theme::mark(ui.ctx(), "mech:autoclose", r.rect);
+        if auto != (wait >= 0.0) {
+            set_each(
+                actions,
+                [(p[0], &ha), (p[1], &hb)].into_iter().map(|(i, h)| (i, vec![("wait", Some(if auto { "3" } else { "-1" }.to_string())), ("spawnflags", Some(with_flag(h, mech::SF_DOOR_TOGGLE, !auto)))])).collect(),
+            );
+        }
+        if wait >= 0.0 {
+            pair_number(ui, &mut u.mech, actions, p, "wait", wait, 0.0..=600.0, " с", "Сколько секунд стоит открытой");
+        }
+    });
+    ui.label(theme::faint("Игрок нажимает E, глядя на любую створку, — открываются обе. Кнопке или зоне хватит одного действия «Открыть»."));
+    preview_button(ui, actions, p[0]);
+}
+
+/// A speed in turns per minute; the key holds degrees per second.
+fn rpm_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, h: &Head) {
+    let key = crate::mechspin::speed_key(h);
+    let cur = crate::mechspin::rpm(h);
+    let mut v = match m.drag {
+        Some((i, k, v)) if i == id && k == "rpm" => v,
+        _ => cur as f32,
+    };
+    let r = ui.add(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1).suffix(" об/мин")).on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
+    theme::mark(ui.ctx(), "mech:num:rpm", r.rect);
+    if r.dragged() {
+        m.drag = Some((id, "rpm", v));
+    }
+    if committed(&r) {
+        m.drag = None;
+        if (v as f64 - cur).abs() > 1e-3 {
+            set(actions, id, &[(key, fmt_num((v as f64 * crate::mechspin::DEG_PER_RPM) as f32))]);
+        }
+    }
+}
+
+/// «Ось»: the chips say what the rings in the view say.
+fn axis_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    let now = crate::mechspin::axis(h);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Ось"));
+        for (a, label, tip) in [(0, "синяя, вверх", "Крутится, как карусель"), (1, "красная", "Вокруг красной оси, как колесо"), (2, "зелёная", "Вокруг зелёной оси, как колесо")] {
+            if chip(ui, u, &format!("axis:{}", crate::mechspin::axis_key(a)), label, now == a, tip) && now != a {
+                actions.push(Action::Mech(MechReq::Axis { id, axis: crate::mechspin::axis_key(a).into() }));
+            }
+        }
+    });
+    ui.label(theme::faint("Яркое кольцо в окне — ось, вокруг которой она крутится. Щёлкните по другому кольцу на вещи в окне, чтобы поменять ось."));
+}
+
+/// «Крутится»: axis, speed, whether it spins from the start, which way.
+fn spin_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechSpin, theme::ACCENT, &u.icons);
+        theme::section(ui, "Крутится");
+    });
+    axis_row(ui, u, actions, id, h);
+    egui::Grid::new("spin_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Скорость"));
+        rpm_number(ui, &mut u.mech, actions, id, h);
+        ui.end_row();
+    });
+    let f = mech::flags(h);
+    let on = f & crate::mechspin::SF_SPIN_ON != 0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("В начале игры"));
+        for (o, label, tip) in [(true, "крутится", "Крутится, как только карта загрузилась"), (false, "стоит", "Закрутится только действием кнопки, рычага или зоны")] {
+            if chip(ui, u, &format!("spin:start:{}", if o { "on" } else { "off" }), label, on == o, tip) && on != o {
+                set(actions, id, &[("spawnflags", with_flag(h, crate::mechspin::SF_SPIN_ON, o))]);
+            }
+        }
+    });
+    let rev = f & crate::mechspin::SF_SPIN_REVERSE != 0;
+    let mut r2 = rev;
+    let r = ui.checkbox(&mut r2, "В другую сторону");
+    theme::mark(ui.ctx(), "mech:reverse", r.rect);
+    if r2 != rev {
+        set(actions, id, &[("spawnflags", with_flag(h, crate::mechspin::SF_SPIN_REVERSE, r2))]);
+    }
+    ui.label(theme::faint("Кнопке, рычагу или зоне: «Добавить действие…», щелчок по ней в окне — «Запустить», «Остановить» или «Переключить»."));
+    preview_button(ui, actions, id);
+}
+
+/// «Поворачивается»: about its middle by an angle and back, by E or by a signal.
+fn turn_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head) {
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechTurn, theme::ACCENT, &u.icons);
+        theme::section(ui, "Поворачивается");
+    });
+    ui.label(theme::faint("Поворачивается вокруг своей середины на угол и останавливается; в следующий раз — обратно."));
+    axis_row(ui, u, actions, id, h);
+    egui::Grid::new("turn_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
+        ui.label(super::kb("Угол"));
+        number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 1.0..=360.0, "°", "На сколько градусов поворачивается");
+        ui.end_row();
+        ui.label(super::kb("Скорость"));
+        rpm_number(ui, &mut u.mech, actions, id, h);
+        ui.end_row();
+    });
+    let f = mech::flags(h);
+    let rev = f & mech::SF_ROT_REVERSE != 0;
+    let mut r2 = rev;
+    let r = ui.checkbox(&mut r2, "В другую сторону");
+    theme::mark(ui.ctx(), "mech:reverse", r.rect);
+    if r2 != rev {
+        set(actions, id, &[("spawnflags", with_flag(h, mech::SF_ROT_REVERSE, r2))]);
+    }
+    let by_hand = f & mech::SF_DOOR_USE != 0;
+    let mut b2 = by_hand;
+    let r = ui.checkbox(&mut b2, "Игрок поворачивает сам, нажав E").on_hover_text("Иначе — только действием кнопки, рычага или зоны");
+    theme::mark(ui.ctx(), "mech:turn:use", r.rect);
+    if b2 != by_hand {
+        set(actions, id, &[("spawnflags", with_flag(h, mech::SF_DOOR_USE, b2))]);
+    }
+    common(ui, u, actions, id, h, "wait", true);
+    preview_button(ui, actions, id);
+}
+
+/// «По счёту» on the card of the thing it opens: «Открыть, когда нажаты все: …» or «… после N нажатий»,
+/// the action, the reset; set up by choosing the presses in the view.
+fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
+    let acts: Vec<mech::Act> = mech::acts_of(h).into_iter().filter(|a| a.1 != "Kill").collect();
+    if acts.is_empty() || h.class().eq_ignore_ascii_case(crate::mechcount::CLASS) {
+        return;
+    }
+    let pick = u.mech.count_pick.clone().filter(|c| c.0 == id);
+    let ix = index(&mut u.mech, ed);
+    let count = crate::mechcount::counts_for(ix, id).into_iter().next();
+    let titles: Vec<(u64, String)> = count.as_ref().map(|c| c.sources.iter().map(|s| (s.0, title(ix, s.0))).collect()).unwrap_or_default();
+    let switches = count.as_ref().is_some_and(|c| c.sources.iter().any(|s| ix.heads.get(&s.0).is_some_and(crate::mechcount::is_switch)));
+    let picking = pick.map(|c| (c.1, c.2.iter().map(|t| title(ix, *t)).collect::<Vec<_>>(), c.2));
+    theme::rule(ui);
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechCount, theme::ACCENT, &u.icons);
+        theme::section(ui, "По счёту");
+    });
+    if let Some((all, names, list)) = picking {
+        let r = ui.label(
+            egui::RichText::new(if all {
+                "Щёлкните в окне по каждой кнопке, рычагу или зоне, которые надо нажать. Щёлкните по выбранной ещё раз, чтобы убрать её."
+            } else {
+                "Щёлкните в окне по кнопке, рычагу или зоне, которую надо нажимать."
+            })
+            .color(theme::ACCENT),
+        );
+        theme::mark(ui.ctx(), "mech:count:hint", r.rect);
+        if !names.is_empty() {
+            ui.label(theme::faint(format!("Выбрано: {}", names.join(", "))));
+        }
+        ui.horizontal(|ui| {
+            if all && !list.is_empty() {
+                let r = ui.button("Готово");
+                named(ui, "mech:count:done", &r);
+                if r.clicked() {
+                    actions.push(Action::Mech(MechReq::Count { id, sources: list.clone(), all: true, n: None, act: None, reset: None, remove: false }));
+                    u.mech.count_pick = None;
+                    u.mech.hover = None;
+                }
+            }
+            let r = ui.button("Отмена");
+            named(ui, "mech:count:cancel", &r);
+            if r.clicked() {
+                u.mech.count_pick = None;
+                u.mech.hover = None;
+            }
+        });
+        return;
+    }
+    let Some(c) = count else {
+        ui.label(theme::faint("Сработает, когда нажмут несколько вещей или одну — несколько раз. Например: три рычага открывают ворота."));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            if chip(ui, u, "count:all", "Когда нажаты все…", false, "Выберите в окне кнопки, рычаги или зоны: сработает, когда нажаты все") {
+                u.mech.count_pick = Some((id, true, Vec::new()));
+                u.mech.pick = None;
+            }
+            if chip(ui, u, "count:times", "После нескольких нажатий…", false, "Выберите в окне кнопку: сработает, когда её нажмут столько раз") {
+                u.mech.count_pick = Some((id, false, Vec::new()));
+                u.mech.pick = None;
+            }
+        });
+        return;
+    };
+    let act = acts.iter().find(|a| a.1 == c.act).map_or_else(|| c.act.clone(), |a| a.0.to_string());
+    let who = titles.iter().map(|t| t.1.clone()).collect::<Vec<_>>().join(", ");
+    let text = if c.all {
+        format!("{act}, когда нажаты все: {who}")
+    } else {
+        format!("{act} после {}: {who}", crate::names::count(c.max as usize, "нажатия", "нажатий", "нажатий"))
+    };
+    let r = ui.label(egui::RichText::new(text).color(theme::TEXT));
+    theme::mark(ui.ctx(), "mech:count:text", r.rect);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for (sid, t) in &titles {
+            let r = ui.add(egui::Label::new(egui::RichText::new(t).color(theme::ACCENT)).sense(egui::Sense::click())).on_hover_text("Нажмите, чтобы выбрать её");
+            if r.clicked() {
+                actions.push(Action::Mech(MechReq::Select { id: *sid, focus: false }));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("Что сделать"));
+        for (label, input) in &acts {
+            if chip(ui, u, &format!("count:act:{input}"), label, *input == c.act, "Что случится, когда счёт набран") && *input != c.act {
+                actions.push(Action::Mech(MechReq::Count { id, sources: c.sources.iter().map(|s| s.0).collect(), all: c.all, n: None, act: Some(input.to_string()), reset: None, remove: false }));
+            }
+        }
+    });
+    let srcs: Vec<u64> = c.sources.iter().map(|s| s.0).collect();
+    if !c.all {
+        ui.horizontal(|ui| {
+            ui.label(super::kb("Сколько нажатий"));
+            let mut v = match u.mech.count_drag {
+                Some((i, "n", v)) if i == id => v,
+                _ => c.max as f32,
+            };
+            let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=100.0).speed(0.2).max_decimals(0));
+            theme::mark(ui.ctx(), "mech:count:n", r.rect);
+            if r.dragged() {
+                u.mech.count_drag = Some((id, "n", v));
+            }
+            if committed(&r) {
+                u.mech.count_drag = None;
+                if v.round() as u32 != c.max {
+                    actions.push(Action::Mech(MechReq::Count { id, sources: srcs.clone(), all: false, n: Some(v.round() as u32), act: None, reset: None, remove: false }));
+                }
+            }
+        });
+    }
+    if !switches {
+        ui.horizontal(|ui| {
+            let mut on = c.reset.is_some();
+            let r = ui.checkbox(&mut on, "Сбрасывать через").on_hover_text("Если за это время после первого нажатия не набрали счёт, он начнётся заново");
+            theme::mark(ui.ctx(), "mech:count:reset", r.rect);
+            if on != c.reset.is_some() {
+                actions.push(Action::Mech(MechReq::Count { id, sources: srcs.clone(), all: c.all, n: None, act: None, reset: Some(if on { 10.0 } else { 0.0 }), remove: false }));
+            }
+            if let Some(t) = c.reset {
+                let mut v = match u.mech.count_drag {
+                    Some((i, "reset", v)) if i == id => v,
+                    _ => t,
+                };
+                let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1).suffix(" с"));
+                theme::mark(ui.ctx(), "mech:count:secs", r.rect);
+                if r.dragged() {
+                    u.mech.count_drag = Some((id, "reset", v));
+                }
+                if committed(&r) {
+                    u.mech.count_drag = None;
+                    if (v - t).abs() > 0.01 {
+                        actions.push(Action::Mech(MechReq::Count { id, sources: srcs.clone(), all: c.all, n: None, act: None, reset: Some(v), remove: false }));
+                    }
+                }
+            }
+        });
+    }
+    if c.all && !switches {
+        ui.label(theme::faint(if c.reset.is_some() {
+            "Каждую кнопку засчитывают один раз: нажатая, она не нажимается, пока счёт не начнётся заново."
+        } else {
+            "Каждую кнопку засчитывают один раз: нажатая, она больше не нажимается."
+        }));
+    } else if switches {
+        ui.label(theme::faint("Рычаг засчитан, пока он включён: выключили — счёт уменьшился."));
+    }
+    ui.horizontal(|ui| {
+        let r = ui.button("Изменить, что нажимать…");
+        named(ui, "mech:count:edit", &r);
+        if r.clicked() {
+            u.mech.count_pick = Some((id, c.all, srcs.clone()));
+            u.mech.pick = None;
+        }
+        let r = ui.button("Убрать счёт");
+        named(ui, "mech:count:remove", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Count { id, sources: Vec::new(), all: c.all, n: None, act: None, reset: None, remove: true }));
+        }
+    });
 }

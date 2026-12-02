@@ -106,6 +106,7 @@ pub fn class_ru(class: &str) -> String {
         "logic_relay" => "Цепочка действий",
         "logic_auto" => "Запуск при загрузке карты",
         "point_template" => "Образец для починки",
+        "math_counter" => "Счёт нажатий",
         _ => {
             if let Some(r) = c.strip_prefix("trigger_") {
                 return format!("Триггер {r}");

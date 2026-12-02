@@ -2622,7 +2622,10 @@ fn ui_system(
             let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
             const B: f32 = 28.0;
             let gap = 2.0;
-            let learn_w = ui.painter().layout_no_wrap("Обучение".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
+            let learn_w = ui.painter().layout_no_wrap("Обучение".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x
+                + 2.0 * ui.spacing().button_padding.x
+                + gap
+                + if u.icons.tex.contains_key(Icon::Lessons.id()) { 16.0 + ui.spacing().icon_spacing } else { 0.0 };
             let help_w = 2.0 * (B + gap) + learn_w;
             let row_w = 7.0 * (B + gap) + 6.0;
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
@@ -2686,7 +2689,11 @@ fn ui_system(
                 if g.clicked() {
                     c = Some(Cmd::Settings);
                 }
-                let l = ui.button("Обучение").on_hover_text("Короткие уроки: осмотреться, поставить вещь, построить дом, земля, свет… Каждый — на своей учебной карте");
+                let l = match u.icons.tex.get(Icon::Lessons.id()) {
+                    Some(t) => ui.add(egui::Button::image_and_text(egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::TEXT), "Обучение")),
+                    None => ui.button("Обучение"),
+                };
+                let l = l.on_hover_text("Короткие уроки: осмотреться, поставить вещь, построить дом, земля, свет… Каждый — на своей учебной карте");
                 theme::mark(ui.ctx(), "top:lessons", l.rect);
                 if l.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));

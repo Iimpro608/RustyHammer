@@ -512,6 +512,10 @@ base()
 def settings_row():
     e.call(cmd='ui', settings=True)
     e.settle(6)
+    # the switch lives on the «Подсказки и обучение» page
+    s = rect('settings:section:hints')
+    if s:
+        e.click(centre(s), frames=6)
     # a mark is reported scrolled out of sight too: wheel until the row is inside the scrolled part
     def seen():
         r, win = rect('settings:key_caps'), rect('settings:scroll')

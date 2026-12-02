@@ -43,8 +43,11 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     let resp = resp.on_hover_text(format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len()));
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for m in MODES {
-            let (r, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+        for m in MODES.iter() {
+            // the row is as tall as its wrapped line on what the mode is for
+            let w = ui.available_width();
+            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
+            let (r, row) = ui.allocate_exact_size(egui::vec2(w, (21.0 + about.size().y + 5.0).max(40.0)), egui::Sense::click());
             let here = m.mode == cur;
             if here {
                 ui.painter().rect_filled(r, theme::RADIUS, theme::ACCENT_BG);
@@ -57,7 +60,6 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
             let key = keycap::mode(m.mode);
             ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, &key, egui::FontId::proportional(11.5), theme::TEXT_DIM);
             keycap::note_menu(ui.ctx(), format!("workmode:{}", m.code), &key);
-            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, r.width() - 44.0);
             ui.painter().galley(egui::pos2(r.left() + 36.0, r.top() + 21.0), about, theme::TEXT_FAINT);
             theme::mark(ui.ctx(), format!("workmode:{}", m.code), r);
             if row.clicked() {

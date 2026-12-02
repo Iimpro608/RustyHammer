@@ -75,6 +75,7 @@ const ITEMS: &[Item] = &[
     it("work", "take_along", "Постройка с вещами", "Сдвинутая или скопированная постройка берёт с собой бочки, лампы, мебель", "дом здание перенос"),
     it("work", "surface_snap", "Класть на поверхность", "Сдвинутая вещь сама опускается или поднимается на то, что под ней", "земля прилипать"),
     it("work", "block_turn", "Шаг поворота блоков", "Ctrl при повороте — без шага", "угол градусы стены"),
+    it("work", "big_stay_closed", "Большой каталог возвращается", "Вещь из большого каталога поставлена — каталог открывается снова", "каталог большой вернуть закрыть"),
     it("work", "place_vary", "Разброс при расстановке", "Каждая новая вещь — с небольшим случайным поворотом и размером", "случайно поставить"),
     it("work", "vary_yaw", "Поворот до", "", "разброс случайно угол"),
     it("work", "vary_scale", "Размер ±", "", "разброс случайно размер"),
@@ -250,6 +251,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32) {
             let cells: Vec<Cell> = steps.iter().map(|a| Cell::new(format!("{}°", crate::names::num(*a as f64, 0)), format!("settings:turn:{a}"))).collect();
             if let Some(k) = prop::choice(ui, "settings_turn", &cells, steps.iter().position(|a| *a == s.block_turn)) {
                 s.block_turn = steps[k];
+            }
+        }
+        "big_stay_closed" => {
+            let mut on = !s.big_stay_closed;
+            if prop::switch(ui, &mark, &mut on, "").changed() {
+                s.big_stay_closed = !on;
             }
         }
         "place_vary" => {

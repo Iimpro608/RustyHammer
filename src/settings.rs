@@ -104,6 +104,8 @@ pub struct Settings {
     pub library_dir: String,
     /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
     pub keys_panel: bool,
+    /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
+    pub big_stay_closed: bool,
 }
 
 impl Default for Settings {
@@ -158,6 +160,7 @@ impl Default for Settings {
             ground_grid: false,
             library_dir: String::new(),
             keys_panel: true,
+            big_stay_closed: false,
         }
     }
 }

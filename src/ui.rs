@@ -11,6 +11,7 @@ mod heightmap;
 mod foreign;
 mod frame;
 mod keypanel;
+mod textaudit;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -422,6 +423,7 @@ impl UiState {
 }
 
 pub fn add(app: &mut App) {
+    textaudit::add(app);
     app.add_plugins(EguiPlugin::default())
         .insert_resource(UiState::new())
         .init_resource::<Finder>()
@@ -822,6 +824,10 @@ fn hotkeys(
             ui.help = false;
         } else if ui.browser.big {
             ui.browser.big = false;
+            ui.browser.big_back = false;
+        } else if ui.browser.big_back && matches!(ui.tool, Tool::Place(_)) {
+            // placing a model from the large catalogue given up: it comes back
+            ui.tool = Tool::Select;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -1479,6 +1485,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
         return;
     }
+    let pointer = ray.map(|r| r.0).filter(|_| !over_ui);
+    let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
+    if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
+        return;
+    }
     world.resource_mut::<UiState>().overlay.hover = hover;
     let _ = (ctrl, typing);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
@@ -1564,6 +1575,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     });
                     if vary {
                         world.resource_scope(|world, mut u: Mut<UiState>| extra::reroll(&mut u, world.resource::<Settings>()));
+                    }
+                    // one thing placed from the large catalogue: it comes back for the next
+                    if place_model.is_some() {
+                        let mut u = world.resource_mut::<UiState>();
+                        if std::mem::take(&mut u.browser.big_back) {
+                            u.browser.big = true;
+                        }
                     }
                     let a = match &place_model {
                         Some(m) => Action::Place {
@@ -1849,6 +1867,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (Some(p0), Some((p1, _))) if p0.distance(p1) >= 5.0 => frame::live(world, frame::Over::View, p0, p1, frame::Op::of(shift, ctrl)),
                     _ => {}
                 }
+            }
+            if world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Escape) && world.resource::<UiState>().frame.over == Some(frame::Over::View) {
+                // Esc lets the frame go; the release then selects nothing
+                world.resource_mut::<UiState>().press = None;
             }
             if world.resource::<UiState>().press.is_none() && world.resource::<UiState>().frame.over == Some(frame::Over::View) {
                 frame::end(world);
@@ -2380,7 +2402,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>),
+    (lit, tview, ggrid, cordon_ui): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -2871,15 +2893,7 @@ fn ui_system(
                 ui.colored_label(theme::ERROR, format!("Карта не загрузилась: {}", crate::log::ru(e)));
                 return;
             }
-            if let Some(j) = actions.job_label() {
-                ui.spinner();
-                ui.label(theme::dim(j));
-            } else if explain.note.is_none() {
-                let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
-                ui.label(egui::RichText::new(name).size(12.5));
-                let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
-                ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
-            }
+            // the right side first: the hint takes what is left and is cut short there, not under it
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
                 if !simple {
@@ -2900,6 +2914,17 @@ fn ui_system(
                     ui.label(egui::RichText::new(m).color(theme::ACCENT).size(12.5));
                 }
                 explain::status(ui, &u.icons, &explain, &mut actions);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(j) = actions.job_label() {
+                        ui.spinner();
+                        ui.add(egui::Label::new(theme::dim(j)).truncate());
+                    } else if explain.note.is_none() {
+                        let (name, hint) = if u.tool == Tool::Vertex && u.grips.slope { ("Скат", "тяните верхнее ребро или угол вверх или вниз; Alt — по земле") } else { u.tool.hint() };
+                        ui.label(egui::RichText::new(name).size(12.5));
+                        let smart = u.hd.drag_hint.clone().or_else(|| extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode));
+                        ui.add(egui::Label::new(theme::faint(smart.unwrap_or_else(|| hint.to_string()))).truncate());
+                    }
+                });
             });
         });
     });
@@ -3138,7 +3163,11 @@ fn ui_system(
                 card::CardCtx { ed: ed.as_deref(), sel: &sel, view: &view, lib: lib.as_deref(), groups: &groups, clip: &clip, cat: catalog.as_deref_mut(), tex: &tex, sounds: &mut sounds, brush: brush_view },
             ),
             Tab::World => crate::world_ui::panel(ui, &mut world_ui, ed.as_deref(), lib.as_deref(), &mut actions, &sel, &mut sounds, listen.as_deref()),
-            Tab::Opt => optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision))),
+            Tab::Opt => {
+                let rev = ed.as_deref().map_or((0, 0), |e| (e.doc.epoch, e.revision));
+                let u = &mut *u;
+                optpanel::panel(ui, &settings, ready, &mut u.extra.cmds, &mut actions, rev, &u.icons, &cordon_ui)
+            }
         }
     });
 
@@ -3185,6 +3214,14 @@ fn ui_system(
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
 
+    // placing given up (Esc, another tool): the large catalogue it was taken from comes back
+    if u.browser.big_back && !matches!(u.tool, Tool::Place(_)) {
+        u.browser.big_back = false;
+        u.browser.big = true;
+        // the panel follows the tool to the card; the large catalogue lives over the catalogue
+        u.tab = Tab::Browser;
+        u.browser.source = browser::Source::Catalog;
+    }
     // the large catalogue covers the view while the catalogue is the panel in front
     if u.browser.big && !(ready && u.tab == Tab::Browser && u.browser.source == browser::Source::Catalog && !matches!(u.tool, Tool::Build | Tool::Faces)) {
         u.browser.big = false;
@@ -3194,7 +3231,7 @@ fn ui_system(
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !u.esc_done && u.extra.palette.is_none() && u.extra.ctx.is_none() {
             u.browser.big = false;
         } else {
-            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect);
+            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect, &mut settings);
         }
     }
     let big = u.browser.big;
@@ -3241,6 +3278,7 @@ fn ui_system(
         }
         u.lift.follow_map(loaded.at);
         lift::overlay(&ctx, u, view_rect, settings.hints);
+        crate::cordon::overlay(&ctx, &cordon_ui, view_rect, zoom);
         keypanel::paint(&ctx, u, &mut settings, view_rect);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
@@ -3699,6 +3737,7 @@ fn ui_system(
         actions.ui_report["menu_keys"] = serde_json::Value::Object(pairs(&u.extra.menu_keys));
         actions.ui_report["frame"] = u.frame.json();
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
+        actions.ui_report["texts"] = textaudit::report();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
@@ -3711,6 +3750,8 @@ fn ui_system(
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
+        actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);
+        actions.ui_report["cordon"] = crate::cordon::json(&cordon_ui);
         // the numbers the «Свойства» card shows for the thing it is open on
         actions.ui_report["card_num"] = serde_json::json!({"id": u.num.id, "origin": u.num.origin, "angles": u.num.angles});
         actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});

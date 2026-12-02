@@ -1,9 +1,17 @@
 """Shared steps of the lesson checks: pick a lesson on the start screen, aim at world points from a camera set
 once through the port, do each step by input and require it to count itself."""
-import math, time
+import math, os, shutil, time
 from uxlib import Ed, centre
 
 FOV = math.radians(62)
+
+
+def install_lesson(exe, lid):
+    """A lesson the editor no longer ships (its map is what some checks stand on), from `checks/lessons` into the
+    `lessons` folder next to a sandbox's exe, where the editor reads extra lessons."""
+    d = os.path.join(os.path.dirname(exe), 'lessons')
+    os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lessons', f'{lid}.json'), d)
 
 
 class Lesson:
@@ -38,7 +46,8 @@ class Lesson:
         # a tile of the picker or a row of a scrolling card may lie below the fold: scroll it into sight
         area = 'lesson:list' if name.startswith('lesson:pick:') else 'build:view' if name.startswith(('build:', 'prop:')) else None
         if r and area:
-            r = self.e.reach(name, area=area)
+            # the new-map checks drive the editor through nmlib, whose Ed scrolls by scroll_to
+            r = self.e.reach(name, area=area) if hasattr(self.e, 'reach') else self.e.scroll_to(r, name, area=area)
         if not r:
             self.e.check(False, f'«{name}» on screen')
             return False

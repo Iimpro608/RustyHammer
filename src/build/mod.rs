@@ -1449,9 +1449,14 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                     _ => vec![e],
                 };
                 let room_gone = gone.len() > 1;
-                let gone = plinth::deleted(&c.parts, &gone);
+                let mut gone = plinth::deleted(&c.parts, &gone);
+                let mut add = Vec::new();
+                for (e, b) in plinth::kept_alone(&c.parts, &gone) {
+                    gone.push(e);
+                    add.push(b);
+                }
                 let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
-                (plan(&c.parts, &gone, vec![])?, label)
+                (plan(&c.parts, &gone, add)?, label)
             };
             let n = p.neighbours;
             commit(world, label, p)?;

@@ -713,7 +713,7 @@ struct ThroughWalls;
 
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(ThroughWalls, GizmoConfig { depth_bias: -1.0, ..default() });
-    app.init_resource::<BrushSel>().init_resource::<BrushView>().add_systems(Update, (update, draw));
+    app.init_resource::<BrushSel>().init_resource::<BrushView>().add_systems(Update, (whole_roads, update, draw).chain());
 }
 
 // ------------------------------------------------------------------------------------------ set-up
@@ -2381,6 +2381,19 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         v["released"] = json!(released);
     }
     Ok(v)
+}
+
+/// A selection made any other way than `select` (an undo or redo, a paste, a tool that sets it directly) takes a
+/// road or river whole too: a part of one has no points of its own to be changed by.
+fn whole_roads(mut sel: ResMut<BrushSel>, ed: Option<Res<Editor>>) {
+    let Some(ed) = ed else { return };
+    if !sel.is_changed() || sel.ids.is_empty() {
+        return;
+    }
+    let more: Vec<u64> = crate::shape::wholes(&ed, &sel.ids).into_iter().flat_map(|(_, own)| own).filter(|i| !sel.ids.contains(i)).collect();
+    if !more.is_empty() {
+        sel.ids.extend(more);
+    }
 }
 
 pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u64>, reach: Option<usize>) {

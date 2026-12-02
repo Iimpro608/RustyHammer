@@ -233,16 +233,22 @@ pub fn slider<N: Numeric>(ui: &mut Ui, mark: &str, v: &mut N, range: RangeInclus
     r
 }
 
-/// One cell of a choice: its words, its mark for the control port, what it does.
+/// One cell of a choice: its words, its mark for the control port, what it does, a picture before the words.
 pub struct Cell {
     pub text: String,
     pub mark: String,
     pub tip: Option<String>,
+    pub icon: Option<Icon>,
 }
 
 impl Cell {
     pub fn new(text: impl Into<String>, mark: impl Into<String>) -> Self {
-        Cell { text: text.into(), mark: mark.into(), tip: None }
+        Cell { text: text.into(), mark: mark.into(), tip: None, icon: None }
+    }
+
+    pub fn icon(mut self, icon: Icon) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     pub fn tip(mut self, tip: impl Into<String>) -> Self {
@@ -271,12 +277,21 @@ fn taken(r: &Response) -> bool {
 /// A choice of a few values as an even row of equal cells: two rows when one does not fit, then a column
 /// for up to four, a dropdown for more. `current` is the cell that is on, if any; returns the one taken.
 pub fn choice(ui: &mut Ui, id: &str, cells: &[Cell], current: Option<usize>) -> Option<usize> {
+    choice_in(ui, None, id, cells, current)
+}
+
+/// A choice whose cells show their icons before the words, at the size of any other choice.
+pub fn icon_choice(ui: &mut Ui, set: &IconSet, id: &str, cells: &[Cell], current: Option<usize>) -> Option<usize> {
+    choice_in(ui, Some(set), id, cells, current)
+}
+
+fn choice_in(ui: &mut Ui, set: Option<&IconSet>, id: &str, cells: &[Cell], current: Option<usize>) -> Option<usize> {
     let room = ui.available_width();
-    let need = cell_need(ui, cells);
+    let need = cell_need(ui, cells, set.is_some());
     let mut out = None;
     match grid_cols(room, need, cells.len()) {
-        Some(cols) => out = lay_cells(ui, id, cells, cols, &|i| current == Some(i)),
-        None if cells.len() <= 4 => out = lay_cells(ui, id, cells, 1, &|i| current == Some(i)),
+        Some(cols) => out = lay_cells(ui, set, id, cells, cols, &|i| current == Some(i)),
+        None if cells.len() <= 4 => out = lay_cells(ui, set, id, cells, 1, &|i| current == Some(i)),
         None => {
             let text = current.and_then(|i| cells.get(i)).map(|c| c.text.clone()).unwrap_or_else(|| "—".into());
             let r = egui::ComboBox::from_id_salt(("prop_choice", id)).width(room - 8.0).selected_text(text).show_ui(ui, |ui| {
@@ -298,14 +313,19 @@ pub fn choice(ui: &mut Ui, id: &str, cells: &[Cell], current: Option<usize>) -> 
     out
 }
 
-/// The width a cell needs for the longest of these names.
-fn cell_need(ui: &Ui, cells: &[Cell]) -> f32 {
+/// Icon in a cell and the gap after it.
+const CELL_ICON: f32 = 16.0;
+const CELL_ICON_GAP: f32 = 6.0;
+
+/// The width a cell needs for the longest of these names, with its icon when `icons`.
+fn cell_need(ui: &Ui, cells: &[Cell], icons: bool) -> f32 {
     let font = FontId::proportional(CELL_SIZE);
-    cells.iter().map(|c| ui.painter().layout_no_wrap(c.text.clone(), font.clone(), theme::TEXT).size().x).fold(0.0, f32::max) + CELL_PAD * 2.0
+    let extra = |c: &Cell| if icons && c.icon.is_some() { CELL_ICON + CELL_ICON_GAP } else { 0.0 };
+    cells.iter().map(|c| ui.painter().layout_no_wrap(c.text.clone(), font.clone(), theme::TEXT).size().x + extra(c)).fold(0.0, f32::max) + CELL_PAD * 2.0
 }
 
 /// Cells of one width across the whole width, `cols` to a row.
-fn lay_cells(ui: &mut Ui, id: &str, cells: &[Cell], cols: usize, on: &dyn Fn(usize) -> bool) -> Option<usize> {
+fn lay_cells(ui: &mut Ui, set: Option<&IconSet>, id: &str, cells: &[Cell], cols: usize, on: &dyn Fn(usize) -> bool) -> Option<usize> {
     let room = ui.available_width();
     let enabled = ui.is_enabled();
     let mut out = None;
@@ -321,7 +341,7 @@ fn lay_cells(ui: &mut Ui, id: &str, cells: &[Cell], cols: usize, on: &dyn Fn(usi
             let left = strip.left() + k as f32 * (w + GAP);
             let rect = Rect::from_min_size(egui::pos2(left, strip.top()), vec2(w, CELL_H));
             let resp = ui.interact(rect, ui.id().with((id, i)), if enabled { Sense::click() } else { Sense::hover() });
-            paint_cell(ui, rect, &c.text, on(i), resp.hovered() && enabled, enabled);
+            paint_cell(ui, rect, &c.text, c.icon.zip(set), on(i), resp.hovered() && enabled, enabled);
             theme::mark(ui.ctx(), c.mark.clone(), rect);
             theme::mark(ui.ctx(), format!("prop:cell:{id}:{i}"), rect);
             let resp = match &c.tip {
@@ -362,11 +382,11 @@ pub fn rows(n: usize, cols: usize) -> Vec<usize> {
 /// The kinds of a tool as an even grid of equal cells across the whole width; many rows when there are many.
 /// `on` tells the cells that are on; returns the one taken.
 pub fn grid(ui: &mut Ui, id: &str, cells: &[Cell], on: &dyn Fn(usize) -> bool) -> Option<usize> {
-    let cols = kind_cols(ui.available_width(), cell_need(ui, cells), cells.len());
-    lay_cells(ui, id, cells, cols, on)
+    let cols = kind_cols(ui.available_width(), cell_need(ui, cells, false), cells.len());
+    lay_cells(ui, None, id, cells, cols, on)
 }
 
-fn paint_cell(ui: &Ui, r: Rect, text: &str, on: bool, hover: bool, enabled: bool) {
+fn paint_cell(ui: &Ui, r: Rect, text: &str, icon: Option<(Icon, &IconSet)>, on: bool, hover: bool, enabled: bool) {
     let p = ui.painter();
     let bg = if on { theme::ACCENT_BG } else if hover { theme::SURFACE_HI } else { theme::BG };
     let edge = if on { theme::ACCENT.gamma_multiply(0.8) } else { theme::LINE };
@@ -378,7 +398,23 @@ fn paint_cell(ui: &Ui, r: Rect, text: &str, on: bool, hover: bool, enabled: bool
     } else {
         Color32::from_gray(195)
     };
-    p.text(r.center(), egui::Align2::CENTER_CENTER, text, FontId::proportional(CELL_SIZE), fg);
+    let font = FontId::proportional(CELL_SIZE);
+    let Some((icon, set)) = icon else {
+        p.text(r.center(), egui::Align2::CENTER_CENTER, text, font, fg);
+        return;
+    };
+    // icon and words as one group in the middle; a name too long for the cell keeps the icon at the left
+    let tw = p.layout_no_wrap(text.to_string(), font.clone(), fg).size().x;
+    let left = (r.center().x - (CELL_ICON + CELL_ICON_GAP + tw) / 2.0).max(r.left() + CELL_PAD);
+    let ink = if !enabled {
+        theme::TEXT_FAINT
+    } else if on {
+        theme::ACCENT
+    } else {
+        Color32::from_gray(190)
+    };
+    icons::paint(p, Rect::from_min_size(egui::pos2(left, r.center().y - CELL_ICON / 2.0), vec2(CELL_ICON, CELL_ICON)), icon, ink, set);
+    p.text(egui::pos2(left + CELL_ICON + CELL_ICON_GAP, r.center().y), egui::Align2::LEFT_CENTER, text, font, fg);
 }
 
 /// Ready values for a number as a choice under its field, each marked `<mark>:<value>`; a named value says

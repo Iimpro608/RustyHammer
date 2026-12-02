@@ -1,5 +1,42 @@
 # Строить (branch `house`): status
 
+## HANDOVER 2026-12-02, round 3 — dormer corners, opening tiles, «Убрать» with a shared wall
+
+Done:
+- Dormer: the slope is cut along the dormer's feet too (`Place::stand`: cheeks and sill), the front is
+  split where the cheeks meet it, the dormer roof slabs where the front's peak and the cheek's end touch
+  them, a wedge carries the slab top on past the valley. Unit test `a_dormer_meets_the_slope_corner_to_corner`:
+  all three presets on gable and hip, 0 t-junction points, no overlap.
+- «Проём» card: roof and ceiling kinds are full tiles with icon + label, as tall as «Дверь» and the
+  column's width (`prop::icon_choice`). New icons act_roof_window / act_roof_hatch / act_dormer
+  (two rounds of variants, shot at 16 px in the card; picked: window in a roof plane, lid raised, gable
+  with a small dormer).
+- Hints for roof openings, ladder hatch and Alt height name the mouse action as a full sentence with its
+  verb (no «щелчок» alone), ready for the mouse tokens.
+- Ctrl+click on a house takes all of it again: the first-pick cap (120) counts a built part as one thing
+  (brushes.rs). A roof cut round a dormer has 100+ pieces and stepped the reach down to 256 (70 of 126).
+
+Proven how: unit 398/0; h20 196/0 (new session e: each preset on gable and hip, saved, 0 t-junction points,
+cheeks/crack/through checks, vbsp clean, the compiled BSP has no face corner mended by vbsp that the roof
+without the dormer lacks; game-light shots h20e_11_*); h21 26/0 (new section 3: two rooms sharing a wall,
+«Править» › «Вся комната» › «Убрать»: the neighbour keeps the wall and is closed, one undo step, Ctrl+Z/Ctrl+Y,
+save → reopen with four walls in one room); h22 24/0 (new: the card at 1280×800 and 1600×900); text_fit
+1280×800 and 1600×900 0 cut / 0 overlap; h3_open 17/0, h4_roof 20/0, h19_attic 26/0, carry_house 56/0,
+mirror_parts 49/0.
+
+Open:
+- vbsp's own counter «edges added by tjunctions» is still 4–7 higher with a dormer (gable 54 → 58/61/58,
+  hip 50 → 54/57/54) even with every dormer brush taken out of the file, yet no written face carries an
+  extra mended corner (checked in the BSP faces). Where vbsp counts them is not found.
+- Shading seam on the slope underside: not texture axes or the 4096 shifts (A/B with all shifts taken back
+  into one period looks the same), planes, lightmap scale and smoothing are equal. What the attic frame
+  shows at the hole's sides is the dormer's own ceiling in another plane. In game light the attic is dark
+  (moon only), so the seam was not seen there; a baked-light look is still to do.
+- Found, not fixed (core undo, editor.rs): after a save Ctrl+Z of a house edit is refused («блок N: его
+  объект-владелец M уже убран из файла») — every rebuild gives the part a new func_detail entity and a
+  save drops the old slot. h20 session e removes the dormer with Delete for that reason.
+- Not run: Codex review of this round; scale 1.5 (by decision).
+
 ## HANDOVER 2026-12-02 — roof openings, ladder hatch, dormer, Alt wall height, turned plinth
 
 Commits on `house` after 1934289: 72c2f50 (Alt height, Esc, keys panel), 456a54a (h20 + fixes),

@@ -2346,7 +2346,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if r.structure {
                 let mut reach = r.reach.unwrap_or(REACH_DEFAULT).min(REACH.len() - 1);
                 let mut ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
-                while r.reach.is_none() && ids.len() > FIRST_PICK_MAX && reach > 1 {
+                // a built part (a roof cut round its openings, a room's floor) is one thing however many pieces it has
+                let things = |world: &World, ids: &[u64]| {
+                    let ed = world.resource::<Editor>();
+                    ids.iter()
+                        .map(|b| match ed.doc.solid_owner(*b) {
+                            Some(o) if ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == crate::build::parts::KEY)) => o.entity().map_or((false, *b), |e| (true, e)),
+                            _ => (false, *b),
+                        })
+                        .collect::<HashSet<_>>()
+                        .len()
+                };
+                while r.reach.is_none() && things(world, &ids) > FIRST_PICK_MAX && reach > 1 {
                     reach -= 1;
                     ids = world.resource_mut::<Brushes>().structure(id, REACH[reach], &HashSet::new());
                 }

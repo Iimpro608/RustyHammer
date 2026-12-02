@@ -3,8 +3,9 @@ leaks, invalid or bad brushes, any line naming an rh_ key, warnings and model lo
 keys (rh_part, rh_leaf) are looked for separately in the compile input, built the way the real build
 front end builds it (buildmodes.compile_text when present), and in the BSP's entity lump.
 Also counts brushes and sides per built part (the engine-limits cost). Exits 1 on any problem.
+With HV_TJUNC set it also prints «tjunc edges N»: how many edges vbsp added to mend t-junctions.
 usage: h_vbsp.py <saved vmf>"""
-import re, shutil, struct, subprocess, sys
+import os, re, shutil, struct, subprocess, sys
 from pathlib import Path
 
 sys.path.insert(0, r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools')
@@ -63,6 +64,12 @@ for pat in ['LEAK', 'leaked', r'Brush \d+: ', 'invalid', 'Bad ', 'mixed face', '
         if re.search(pat, line):
             print('  !', line.strip())
             bad += 1
+if r.returncode == 0 and os.environ.get('HV_TJUNC'):
+    # vbsp prints how many edges it added to mend t-junctions only when verbose; that log is too chatty for
+    # the scan above, so it is a second compile
+    rv = subprocess.run([str(H.TOOLS / 'vbsp++.exe'), '-v', '-threads', '6', '-game', str(H.HAMMER_GAME), str(out)], creationflags=0x4000, capture_output=True, text=True, errors='replace')
+    (SB / (out.stem + '.vbsp_v.txt')).write_text(rv.stdout + rv.stderr, encoding='utf-8')
+    print('tjunc edges', sum(int(n) for n in re.findall(r'(\d+) edges added by tjunctions', rv.stdout)))
 bsp = out.with_suffix('.bsp')
 if bsp.exists():
     ents = entity_lump(bsp)

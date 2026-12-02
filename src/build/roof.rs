@@ -426,14 +426,15 @@ fn cut(r: &Roof, slopes: &[Slope]) -> Cut {
         let clash = p.as_ref().is_some_and(|p| places.iter().flatten().any(|o| geom::overlap_area(&o.foot, &p.foot) > 0.5));
         places.push(p.filter(|_| !clash));
     }
-    // Every side of every opening is carried as a straight cut across the whole roof, through every slope it
-    // meets. A corner it makes on a ridge, hip or valley is then made on both slopes there, and where two cuts
-    // cross every piece round the crossing has the corner: nothing ends on the middle of a neighbour's edge.
+    // Every side of every opening, and of the feet of a dormer's walls, is carried as a straight cut across the
+    // whole roof, through every slope it meets. A corner it makes on a ridge, hip or valley is then made on both
+    // slopes there, and where two cuts cross every piece round the crossing has the corner: nothing ends on the
+    // middle of a neighbour's edge.
     let mut lines: Vec<(V2, V2)> = Vec::new();
-    for p in places.iter().flatten() {
-        let k = p.hole.len();
+    for ring in places.iter().flatten().flat_map(|p| [&p.hole, &p.stand]) {
+        let k = ring.len();
         for i in 0..k {
-            let (a, b) = (p.hole[i], p.hole[(i + 1) % k]);
+            let (a, b) = (ring[i], ring[(i + 1) % k]);
             let e = unit2(sub2(b, a));
             let n = [e[1], -e[0]];
             let same = lines.iter().any(|(q, m)| geom::cross2(*m, n).abs() < 1e-9 && dot2(sub2(a, *q), *m).abs() < 1e-6);
@@ -1081,6 +1082,88 @@ mod tests {
         let z = p.top.at(front) + 56.0 + 36.0 * tan + 2.0;
         assert!(b.iter().any(|s| inside_brush(s, [front[0] + p.v[0] * 2.0, front[1] + p.v[1] * 2.0, z], 1e-6)), "dormer ridge at its front");
         check_slopes(&r, "dormer");
+    }
+
+    /// Corners of drawn faces lying inside an edge of another drawn face: vbsp would patch each of them.
+    fn t_junctions(b: &[Vec<SideSpec>]) -> Vec<([f64; 3], String, String, [f64; 3], [f64; 3], usize, usize)> {
+        let mut seen: Vec<(usize, String, Vec<[f64; 3]>)> = Vec::new();
+        for (i, s) in b.iter().enumerate() {
+            let (_, t) = geom::solid_text(s, "\n", &mut {
+                let mut n = 0;
+                move || {
+                    n += 1;
+                    n
+                }
+            });
+            let solid = crate::brushedit::parse(&t).expect("parses");
+            let (faces, _) = crate::brush::solid_faces(&solid);
+            for f in faces {
+                let m = &s[f.side_index].mat;
+                if m != geom::NODRAW && !m.starts_with("TOOLS/") && f.verts.len() >= 3 {
+                    seen.push((i, m.clone(), f.verts.clone()));
+                }
+            }
+        }
+        let d3 = |p: [f64; 3], a: [f64; 3], b: [f64; 3]| {
+            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let ll = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+            let t = ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / ll.max(1e-12)).clamp(0.0, 1.0);
+            let q = [a[0] + ab[0] * t - p[0], a[1] + ab[1] * t - p[1], a[2] + ab[2] * t - p[2]];
+            ((q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt(), t * ll.sqrt(), (1.0 - t) * ll.sqrt())
+        };
+        let mut found = Vec::new();
+        for (fi, (bi, mf, f)) in seen.iter().enumerate() {
+            for e in 0..f.len() {
+                let (a, c) = (f[e], f[(e + 1) % f.len()]);
+                for (gi, (bj, mg, g)) in seen.iter().enumerate() {
+                    if gi == fi {
+                        continue;
+                    }
+                    for v in g {
+                        let (d, s0, s1) = d3(*v, a, c);
+                        if d < 0.01 && s0 > 0.01 && s1 > 0.01 {
+                            found.push((*v, mf.clone(), mg.clone(), a, c, *bi, *bj));
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_dormer_meets_the_slope_corner_to_corner() {
+        let mut all = Vec::new();
+        for shape in ["gable", "hip"] {
+            for (_, w, l) in roofhole::DORMERS {
+                let mut r = holed(shape, &[("dormer", 0.5, 0.75, w, l)]);
+                r.rect = vec![[0.0, 0.0], [512.0, 0.0], [512.0, 384.0], [0.0, 384.0]];
+                assert!(layout(&r)[0].is_some(), "{shape} {w}");
+                let b = roof_brushes(&r).unwrap();
+                parse_all(&b);
+                let base = t_junctions(&roof_brushes(&Roof { holes: vec![], ..r.clone() }).unwrap()).len();
+                // nothing of the dormer goes into the slope or into another of its brushes
+                let p = layout(&r)[0].clone().unwrap();
+                let (lo, hi) = p.foot.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+                let z0 = p.top.at(p.c) - 40.0;
+                for i in 0..60 {
+                    for j in 0..60 {
+                        for k in 0..60 {
+                            let q = [lo[0] - 20.0 + (hi[0] - lo[0] + 40.0) * (i as f64 + 0.37) / 60.0, lo[1] - 20.0 + (hi[1] - lo[1] + 40.0) * (j as f64 + 0.61) / 60.0, z0 + 160.0 * (k as f64 + 0.43) / 60.0];
+                            let n = b.iter().filter(|s| inside_brush(s, q, -1e-3)).count();
+                            assert!(n <= 1, "{shape} {w}: {q:?} inside {n} brushes");
+                        }
+                    }
+                }
+                let tj = t_junctions(&b);
+                if tj.len() > base {
+                    let lines: Vec<String> = tj.iter().map(|(v, mf, mg, a, c, bi, bj)| format!("  {:.1?} {mg}#{bj} on {mf}#{bi} edge {:.1?}-{:.1?}", v, a, c)).collect();
+                    all.push(format!("{shape} {w}x{l}: {} over {base}:\n{}", tj.len(), lines.join("\n")));
+                }
+            }
+        }
+        assert!(all.is_empty(), "{}", all.join("\n"));
     }
 
     #[test]

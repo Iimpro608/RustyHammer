@@ -12,7 +12,7 @@ use bevy::prelude::*;
 
 use super::parts::{Built, Part, Slab};
 use super::{geom, ground, room, Found};
-use super::geom::{add2, left, mul2, sub2, unit2, V2, Wall};
+use super::geom::{add2, dot2, left, mul2, sub2, unit2, V2, Wall};
 
 /// How far the block stands out past the walls' faces.
 pub const LEDGE: f64 = 4.0;
@@ -343,7 +343,14 @@ pub fn refit(parts: &[Found], remove: &[u64], add: &[Built], low: &dyn Fn(&[V2])
             let others: Vec<(u64, Slab, Option<String>)> = plinths(parts).into_iter().filter(|x| x.0 != f.ent).collect();
             strip(&others, new[0].a, new[0].b, new[0].t).0
         } else {
-            let (Some(p), Some(bo), Some(bn)) = (Rect::of(&s.poly), walls_box(&old), walls_box(&new)) else { continue };
+            // a room turned off the axes has its plinth square to its own walls: work in its axes
+            let ex = if Rect::of(&s.poly).is_some() || s.poly.len() < 2 { [1.0, 0.0] } else { unit2(sub2(s.poly[1], s.poly[0])) };
+            let ey = left(ex);
+            let to = |p: V2| [dot2(p, ex), dot2(p, ey)];
+            let back = |q: V2| add2(mul2(ex, q[0]), mul2(ey, q[1]));
+            let local = |ws: &[Wall]| ws.iter().map(|w| Wall { a: to(w.a), b: to(w.b), ..w.clone() }).collect::<Vec<_>>();
+            let lp: Vec<V2> = s.poly.iter().map(|p| to(*p)).collect();
+            let (Some(p), Some(bo), Some(bn)) = (Rect::of(&lp), walls_box(&local(&old)), walls_box(&local(&new))) else { continue };
             let mut q = p;
             let near = |a: f64, b: f64| (a - b).abs() < 0.5;
             if near(p.x0, bo.x0) {
@@ -361,7 +368,12 @@ pub fn refit(parts: &[Found], remove: &[u64], add: &[Built], low: &dyn Fn(&[V2])
             if q == p || q.x1 - q.x0 < 16.0 || q.y1 - q.y0 < 16.0 {
                 continue;
             }
-            q.poly()
+            if ex == [1.0, 0.0] {
+                q.poly()
+            } else {
+                // a corner that stays keeps its point as saved, not one turned there and back
+                q.poly().into_iter().map(|c| lp.iter().zip(&s.poly).find(|(l, _)| (l[0] - c[0]).abs() < 1e-6 && (l[1] - c[1]).abs() < 1e-6).map_or_else(|| back(c), |(_, w)| *w)).collect()
+            }
         };
         let mut n = s.clone();
         n.z0 = low(&poly).map_or(s.z0, |z| z.min(s.z1 - 4.0));
@@ -533,5 +545,36 @@ mod tests {
         let (remove, add) = room::move_wall(&parts, 1, -32.0).unwrap();
         // wall 1 runs (0,0) to (256,0): its left normal is +y, so -32 moves it south and the block with it
         assert_eq!(bbox(&refit(&parts, &remove, &add, &|_: &[V2]| None)[0].1).0.y0, -40.0);
+    }
+
+    #[test]
+    fn a_turned_rooms_plinth_follows_its_wall() {
+        // the room above turned by 30° about the origin, as the brush tool leaves it
+        let (c, s) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let turn = |p: V2| [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+        let parts: Vec<Found> = room_parts(16.0)
+            .into_iter()
+            .map(|mut f| {
+                match &mut f.built.part {
+                    Part::Wall(w) => (w.a, w.b) = (turn(w.a), turn(w.b)),
+                    Part::Slab(sl) => sl.poly = sl.poly.iter().map(|p| turn(*p)).collect(),
+                    _ => {}
+                }
+                f
+            })
+            .collect();
+        let Part::Slab(before) = &parts[4].built.part else { panic!() };
+        let (remove, add) = room::move_wall(&parts, 2, -32.0).unwrap();
+        let r = refit(&parts, &remove, &add, &|_: &[V2]| None);
+        assert_eq!(r.len(), 1, "the plinth side under the moved wall follows");
+        let Part::Slab(after) = &r[0].1.part else { panic!() };
+        // back in the room's own axes it is the plinth above with its east side 32 further out
+        let un = |p: &V2| [p[0] * c + p[1] * s, -p[0] * s + p[1] * c];
+        let x1 = after.poly.iter().map(|p| un(p)[0]).fold(f64::MIN, f64::max);
+        let y1 = after.poly.iter().map(|p| un(p)[1]).fold(f64::MIN, f64::max);
+        let x0 = after.poly.iter().map(|p| un(p)[0]).fold(f64::MAX, f64::min);
+        assert!((x1 - 296.0).abs() < 1e-6 && (y1 - 200.0).abs() < 1e-6 && (x0 + 8.0).abs() < 1e-6, "{:?}", after.poly);
+        // the corners on the side that stayed are the saved points themselves
+        assert_eq!(after.poly.iter().filter(|p| before.poly.contains(p)).count(), 2);
     }
 }

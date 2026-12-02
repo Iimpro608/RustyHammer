@@ -278,8 +278,11 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
     let mut copied_groups: HashMap<String, String> = HashMap::new();
     let mut out: Vec<SolidCh> = Vec::new();
     let mut done: HashSet<usize> = HashSet::new();
+    let parts_now: Vec<super::Found> = cache.parts.clone();
+    let mut gone_parts: Vec<u64> = Vec::new();
     let mut plans: Vec<(u64, Vec<usize>)> = groups.into_iter().collect();
     plans.sort_by_key(|p| p.0);
+    let planned: HashSet<u64> = plans.iter().map(|p| p.0).collect();
     for (eid, idx) in plans {
         done.extend(idx.iter().copied());
         if let Some((built, all)) = by_ent.get(&eid) {
@@ -289,6 +292,7 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
             let gone = whole && idx.iter().all(|i| solids[*i].1.is_none());
             let tags = leaf_tags(&built.part);
             if gone {
+                gone_parts.push(eid);
                 out.extend(idx.iter().map(|i| solids[*i].clone()));
                 for (id, t, _) in &leaves {
                     if tags.contains(t) {
@@ -381,6 +385,26 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
                     });
                 }
             }
+        }
+    }
+    // a plinth under two rooms whose group went with the deleted one goes over to the room still on it, or
+    // alone in that group it would stop following the room
+    for (pe, nb) in super::plinth::kept_alone(&parts_now, &gone_parts) {
+        if planned.contains(&pe) {
+            continue;
+        }
+        let Some((_, all)) = by_ent.get(&pe) else { continue };
+        let owner = SolidOwner::New { id: world.resource_mut::<Editor>().doc.alloc_id(), kv: recipe_kv(&nb), conn: String::new() };
+        for s in all {
+            let old_owner = world.resource::<Editor>().doc.solid_owner(*s).cloned().unwrap_or(SolidOwner::Entity(pe));
+            let Some(t) = world.resource::<Editor>().doc.solid(*s).map(|t| t.to_string()) else { continue };
+            out.push((*s, None, old_owner));
+            let (fresh, first) = {
+                let mut ed = world.resource_mut::<Editor>();
+                brushedit::renumber(&t, || ed.doc.alloc_id())
+            };
+            remap.insert(*s, first);
+            out.push((first, Some(fresh), owner.clone()));
         }
     }
     out.extend(solids.into_iter().enumerate().filter(|(i, _)| !done.contains(i)).map(|(_, s)| s));

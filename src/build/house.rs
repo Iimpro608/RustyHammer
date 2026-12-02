@@ -57,6 +57,7 @@ fn wall_at(parts: &[Found], p: V2) -> Option<(u64, f64, f64)> {
 /// built, and gives one plan for all of it.
 fn staged(world: &mut World, steps: &mut dyn FnMut(&mut World, &mut dyn FnMut(&mut World, HouseReq) -> Result<(), String>) -> Result<(), String>) -> Result<Plan, String> {
     let saved = world.resource::<BuiltCache>().parts.clone();
+    world.resource_mut::<BuiltCache>().parts.retain(|f| !super::adopt::is_plain(f.ent));
     let mut gone: Vec<u64> = Vec::new();
     let mut next = FAKE;
     let res = {

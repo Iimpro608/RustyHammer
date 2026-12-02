@@ -247,7 +247,7 @@ fn whole_dir(n: V3) -> V3 {
     if swap { [b, a, 0.0] } else { [a, b, 0.0] }
 }
 
-const SKEW: &str = "Стена стоит под таким углом, что проём в ней вышел бы косым — поверните стену на ровный угол (например, кратный 5°) или сделайте её тоньше";
+const SKEW: &str = "Блок стоит под таким углом, что проём в нём вышел бы косым — поверните блок на ровный угол (например, кратный 5°) или сделайте его тоньше";
 
 impl Frame {
     pub fn new(n: V3, front: f64, back: f64) -> Frame {
@@ -332,7 +332,7 @@ impl Frame {
     }
 }
 
-const ANGLED: &str = "На косой стене проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон";
+const ANGLED: &str = "В косом блоке проём такой формы ровно не вырезать — сделайте его побольше или выберите меньше сторон";
 
 fn faces(text: &str) -> Option<(Vec<brush::Face>, Vec<Option<brush::Plane>>)> {
     let s = brushedit::parse(text)?;
@@ -1060,7 +1060,7 @@ fn temp_ids() -> impl FnMut() -> u64 {
 /// outward normal is `n`), cut through every piece of that wall it reaches. The pieces it misses stay.
 pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape: Shape, sides: u32) -> Result<Plan, String> {
     let text = ed.doc.solid(id).ok_or("Этого блока больше нет")?;
-    let f = frame_of(text, n).ok_or("Проём режется через отвесную грань блока — наведите на стену сбоку")?;
+    let f = frame_of(text, n).ok_or("Проём режется через отвесную грань блока — наведите на блок сбоку")?;
     if f.shift() >= 0.5 {
         return Err(SKEW.into());
     }
@@ -1074,14 +1074,14 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
     // the hole must lie on the wall, not past its edge or over another hole
     let covered: f64 = secs.iter().filter(|s| s.len() >= 3).map(|s| geom::overlap_area(s, &hole)).sum();
     if covered < area2(&hole) - 0.5 {
-        return Err("Проём вышел бы за край стены или задел бы другой проём".into());
+        return Err("Проём вышел бы за край блока или задел бы другой проём".into());
     }
     let outline = hull2(secs.iter().flatten().copied().collect());
     fits(&outline, bbox2(&outline).0[1], &hole)?;
     // a wall with holes already is cut again from its whole, so the joints of all of them fit together
     if let Some(w) = wall_of(b, ed, id).filter(|w| dot(w.frame.n, f.n).abs() > 0.9999 && w.frame.t == f.t) {
         if w.holes.iter().any(|g| apart(&hole, g) < 2.0) {
-            return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного стены".into());
+            return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного сплошного".into());
         }
         let mut holes = w.holes.clone();
         holes.push(hole);
@@ -1101,7 +1101,7 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
         }
     }
     if plan.remove.is_empty() {
-        return Err("Проём не задевает стену".into());
+        return Err("Проём не задевает блок".into());
     }
     Ok(plan)
 }
@@ -1109,7 +1109,7 @@ pub fn plan_add(b: &Brushes, ed: &Editor, id: u64, n: V3, lo: V3, hi: V3, shape:
 /// Hole `k` of the wall `id` belongs to moved, resized or filled in: the wall is cut again from its whole
 /// with every hole, and each piece's faces take the look of the old faces on the same plane at the same spot.
 pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Result<Plan, String> {
-    let w = wall_of(b, ed, id).ok_or("У этой стены нет проёмов, которые можно править")?;
+    let w = wall_of(b, ed, id).ok_or("У этого блока нет проёмов, которые можно править")?;
     if w.frame.shift() >= 0.5 {
         return Err(SKEW.into());
     }
@@ -1147,7 +1147,7 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
         fits(&w.outline, w.bottom, h)?;
         for (j, g) in holes.iter().enumerate() {
             if j != k && apart(h, g) < 2.0 {
-                return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного стены".into());
+                return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного сплошного".into());
             }
         }
     }
@@ -1299,7 +1299,7 @@ fn fits(outline: &[V2], bottom: f64, h: &[V2]) -> Result<(), String> {
     let (lo, hi) = bbox2(h);
     let (_, ohi) = bbox2(outline);
     let low = lo[1] - bottom;
-    let fail = || Err("Проём вышел бы за край стены — оставьте вокруг хоть немного стены".to_string());
+    let fail = || Err("Проём вышел бы за край блока — оставьте вокруг него хоть немного сплошного".to_string());
     if low < -EPS || (low > EPS && low < MARGIN - EPS) || hi[1] > ohi[1] - MARGIN + EPS {
         return fail();
     }
@@ -1383,7 +1383,7 @@ const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscal
 /// any other (a reveal, a joint) keeps the look the cut gave it. Err when old faces with different looks
 /// lie under one new face: one would be painted over the other.
 fn dress(text: &str, olds: &[OldFace], f: &Frame) -> Result<String, String> {
-    let (fs, _) = faces(text).ok_or("Проём не вышел: кусок стены не сложился")?;
+    let (fs, _) = faces(text).ok_or("Проём не вышел: кусок блока не сложился")?;
     let mut sides = brushedit::side_kvs(text);
     for x in &fs {
         let d = dot(x.normal, x.verts[0]);
@@ -1403,7 +1403,7 @@ fn dress(text: &str, olds: &[OldFace], f: &Frame) -> Result<String, String> {
             let key = |o: &OldFace| LOOK.iter().take(3).map(|k| o.kv.iter().find(|(kk, _)| kk == k).map(|(_, v)| same_period(&v.to_ascii_uppercase())).unwrap_or_default()).collect::<Vec<_>>();
             let looks: HashSet<Vec<String>> = over.iter().map(|o| key(o)).collect();
             if looks.len() > 1 && dot(x.normal, f.n).abs() > 0.999 {
-                return Err("С одной стороны у стены разная отделка — проём закрасил бы одну другой. Проём не тронут".into());
+                return Err("С одной стороны у блока разная отделка — проём закрасил бы одну другой. Проём не тронут".into());
             }
             let mid = |p: &[V3]| p.iter().fold([0.0; 3], |a, v| [a[0] + v[0] / p.len() as f64, a[1] + v[1] / p.len() as f64, a[2] + v[2] / p.len() as f64]);
             let here = mid(&x.verts);

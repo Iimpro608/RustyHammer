@@ -1783,7 +1783,7 @@ fn refresh_view(world: &mut World) {
         v.own = world.resource::<Editor>().doc.solid(id).filter(|t| !brushedit::has_disp(t)).and_then(crate::reshape::own_frame).map(|(yaw, size, _)| (yaw, size));
     }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
-        v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
+        v.built = c.parts.iter().filter(|f| !crate::build::adopt::is_plain(f.ent) && f.solids.iter().any(|id| s.ids.contains(id))).count();
     }
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
@@ -4462,8 +4462,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
         let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
-            .on_hover_text(crate::cmds::fill("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму, зажмите {mouse:left} на стене и тяните — так задаются место и размер.
-Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть»."));
+            .on_hover_text(crate::cmds::fill("Дыра насквозь через стену или любой блок: прямоугольник, арка, круг или овал. Выберите форму, зажмите {mouse:left} на грани и тяните — так задаются место и размер.
+Своей формой: поставьте блок там, где нужна дыра, выберите его вместе с тем, что резать, и нажмите «Вычесть»."));
         theme::mark(ui.ctx(), "brush:cut", b.rect);
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Cutout);
@@ -4483,14 +4483,14 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         let m = |u: f64| format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",");
         for (k, c) in v.cuts.iter().enumerate() {
             let (mv, fill, size) = if c.boxed { ("hole_move", "hole_fill", "hole_size") } else { ("cut_move", "cut_fill", "cut_size") };
-            let r = ui.label(egui::RichText::new(format!("{} · {} × {} м", c.name, m(c.w), m(c.h))).color(theme::TEXT)).on_hover_text(format!("{:.0} × {:.0} ед., низ на {:.0} ед. выше низа стены", c.w, c.h, c.z0));
+            let r = ui.label(egui::RichText::new(format!("{} · {} × {} м", c.name, m(c.w), m(c.h))).color(theme::TEXT)).on_hover_text(format!("{:.0} × {:.0} ед., низ на {:.0} ед. выше низа блока", c.w, c.h, c.z0));
             theme::mark(ui.ctx(), format!("hole:{k}"), r.rect);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
                 let along = |s: f64| [c.along[0] * s, c.along[1] * s, 0.0];
                 for (code, text, tip, t, d) in [
-                    ("left", "◀", "Сдвинуть вдоль стены", along(-STEP), [-STEP, 0.0, 0.0]),
-                    ("right", "▶", "Сдвинуть вдоль стены", along(STEP), [STEP, 0.0, 0.0]),
+                    ("left", "◀", "Сдвинуть вдоль", along(-STEP), [-STEP, 0.0, 0.0]),
+                    ("right", "▶", "Сдвинуть вдоль", along(STEP), [STEP, 0.0, 0.0]),
                     ("down", "ниже", "Опустить", [0.0, 0.0, -STEP], [0.0, -STEP, 0.0]),
                     ("up", "выше", "Поднять", [0.0, 0.0, STEP], [0.0, STEP, 0.0]),
                 ] {
@@ -4501,7 +4501,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
                         actions.push(Action::Brush(req));
                     }
                 }
-                let b = ui.small_button("Заделать").on_hover_text("Проём закроется, стена станет целой");
+                let b = ui.small_button("Заделать").on_hover_text("Проём закроется, блок станет целым");
                 theme::mark(ui.ctx(), format!("hole:{k}:fill"), b.rect);
                 if b.clicked() {
                     actions.push(Action::Brush(BrushReq { op: fill.into(), side: Some(k), ..Default::default() }));

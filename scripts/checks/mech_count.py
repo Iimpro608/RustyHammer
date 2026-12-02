@@ -8,11 +8,11 @@ takes all of it away, redo brings it back. A lamp is lit «После неско
 same counts. A counter made elsewhere (no editor keys) reads the same. «Убрать счёт» takes the counter and its
 rows away in one step. A draft build passes and the BSP holds the counters and their rows.
 Usage: mech_count.py [scale]."""
-import os, sys, time
+import os, re, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from nmlib import check  # noqa: E402
-from mechlib import Run, vmf_ents, by_class, names_ok  # noqa: E402
+from mechlib import Run, vmf_ents, by_class, names_ok, blocks  # noqa: E402
 
 scale = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 R = Run('sbmech_count', scale)
@@ -111,6 +111,36 @@ try:
     print(ed.shot('2_lamp_times'))
     ed.key('Escape')
 
+    # 2b. a lever deleted: «все» counts the two left; one undo brings the lever and the three back
+    gc_id = next((c['id'] for c in counters() if R.head(c['id']).get('rh_count') == 'all'), None)
+    R.cam([200, -420, g + 90], [6, 90])
+    R.click3((328, -80, g + 20))
+    ed.key('Delete', frames=10)
+    gone = not ed.try_call(cmd='io', op='get', ent=levers[2])[0]
+    check(gone and gc_id and R.head(gc_id).get('max') == '2', f'a lever deleted: the gate counts two: {gone} {gc_id and R.head(gc_id).get("max")}')
+    R.ctrl('z')
+    check(ed.try_call(cmd='io', op='get', ent=levers[2])[0] and R.head(gc_id).get('max') == '3' and len(rows(levers[2])) == 2, 'one undo: the lever and three again')
+    ed.key('Escape')
+
+    # 2c. the gate deleted: its counter goes with it and the levers lose their rows; one undo brings all back
+    R.click3((48, 0, g + 50))
+    ed.key('Delete', frames=10)
+    left = counters()
+    check(len(left) == 1 and gc_id not in [c['id'] for c in left] and all(rows(l) == [] for l in levers), f'the gate deleted: its counter too, the lever rows go: {left}')
+    R.ctrl('z')
+    check(len(counters()) == 2 and all(len(rows(l)) == 2 for l in levers) and ed.try_call(cmd='io', op='get', ent=gate)[0], 'one undo: the gate, its counter and the rows again')
+    ed.key('Escape')
+
+    # 2d. a copy of the gate has no count of its own: the levers stay with the original
+    R.click3((48, 0, g + 50))
+    R.ctrl('d')
+    cp = R.owner(R.picked()[0]).get('id') if R.picked() else None
+    check(cp and cp != gate and len(counters()) == 2 and all(len(rows(l)) == 2 for l in levers), f'a copy, still two counters, the levers as they were: {cp}')
+    check(ed.rect('mech:count:all') is not None and ed.rect('mech:count:text') is None, 'the copy card: no count, it can get its own')
+    print(ed.shot('2d_copy'))
+    R.ctrl('z')
+    ed.key('Escape')
+
     # 3. save: the recipe
     R.save()
     R.kept_as_written()
@@ -149,7 +179,53 @@ try:
     check(len(counters()) == 2 and all(len(rows(l)) == 2 for l in levers), 'undo: back')
     ed.key('Escape')
 
-    # 7. the BSP
+    # 7. a row another editor put on a counter of ours stays as written when the count changes
+    def block_of(t, eid):
+        return next((x for n, x in blocks(t) if n == 'entity' and re.match(r'\s*entity\s*\{\s*"id" "' + str(eid) + '"', x)), None)
+
+    def with_alarm(blk):
+        sep = '\x1b' if '\x1b' in blk else ','
+        row = f'"OnHitMax" "alarm{sep}PlaySound{sep}{sep}0{sep}-1"'
+        return re.sub(r'(connections\s*\{(\r?\n))', lambda m: m.group(1) + '\t\t' + row + m.group(2), blk, count=1), row
+
+    lamp_c = next((e for e in mc if e['kv'].get('rh_count') == 'times'), None)
+    blk = block_of(text, lamp_c['kv']['id']) if lamp_c else None
+    check(blk is not None and 'connections' in blk, 'the lamp counter in the file')
+    if blk:
+        blk2, alarm = with_alarm(blk)
+        open(R.path, 'w', encoding='utf-8').write(text.replace(blk, blk2))
+        R.reopen()
+        R.cam([430, -260, g + 80], [8, 90])
+        R.click3((430, 40, g + 100))
+        check(ed.rect('mech:count:n') is not None, 'the lamp card: the number of presses')
+        R.cclick('mech:count:n', frames=4)
+        ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '7'}, {'key': 'Enter'}, frames=8)
+        ed.key('Escape')
+        R.save()
+        blk3 = block_of(open(R.path, encoding='utf-8').read(), lamp_c['kv']['id']) or ''
+        a, b = blk2.splitlines(), blk3.splitlines()
+        diff = [(x, y) for x, y in zip(a, b) if x != y]
+        check(alarm in blk3, f'the alarm row is still there: {blk3}')
+        check(len(a) == len(b) and len(diff) == 1 and diff[0][1].strip() == '"max" "7"', f'only «max» changed in the counter: {diff}')
+
+    # 8. a counter of another editor that does more than count is shown as it is, to look at
+    gblk = block_of(text, gc[0]['kv']['id']) if gc else None
+    if gblk:
+        g2 = '\n'.join(l for l in gblk.split('\n') if not l.strip().startswith('"rh_count"') and not l.strip().startswith('"rh_name"'))
+        g2, _ = with_alarm(g2)
+        open(R.path, 'w', encoding='utf-8').write(text.replace(gblk, g2))
+        R.reopen()
+        check(any(c['id'] == int(gc[0]['kv']['id']) for c in counters()), 'the foreign counter is in the map')
+        R.cam([200, -420, g + 90], [6, 90])
+        # the counter stands in the gate's middle and is not hidden now: a click beside it
+        R.click3((16, 0, g + 80))
+        check(ed.rect('mech:count:foreign') is not None and ed.rect('mech:count:edit') is None and ed.rect('mech:count:all') is None, 'the gate card: the counter only to look at')
+        print(ed.shot('8_foreign_alarm'))
+        R.cclick('mech:count:select', frames=8)
+        print(ed.shot('8_counter_selected'))
+        ed.key('Escape')
+
+    # 9. the BSP
     bents = R.draft()
     if bents:
         log = R.build_log.lower()

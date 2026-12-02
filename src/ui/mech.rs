@@ -189,6 +189,21 @@ fn committed(r: &egui::Response) -> bool {
     r.drag_stopped() || (r.changed() && !r.dragged())
 }
 
+/// A dragged or typed number is held in `slot` until the drag ends or the typing is taken (Enter, a click
+/// away); Escape drops it. True when it is taken. Writing every keystroke would round the value under the
+/// text being typed («2» of «2,5» comes back as 2,00).
+fn held(ui: &egui::Ui, r: &egui::Response, slot: &mut Option<(u64, &'static str, f32)>, id: u64, key: &'static str, v: f32) -> bool {
+    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *slot = None;
+        return false;
+    }
+    let was = slot.is_some_and(|s| s.0 == id && s.1 == key);
+    if r.dragged() || (r.has_focus() && r.changed()) {
+        *slot = Some((id, key, v));
+    }
+    ((r.drag_stopped() || r.lost_focus()) && (was || r.changed())) || (r.changed() && !r.dragged() && !r.has_focus())
+}
+
 /// A number of a thing, written when the drag ends or the typed value is taken.
 #[allow(clippy::too_many_arguments)]
 fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key: &'static str, cur: f64, range: std::ops::RangeInclusive<f32>, suffix: &str, tip: &str) {
@@ -198,17 +213,39 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
     };
     // a value from the file outside the range is shown clamped, not written back clamped
     let outside = !range.contains(&(cur as f32));
-    let r = ui.add(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1).suffix(suffix)).on_hover_text(tip);
+    let r = ui.horizontal(|ui| {
+        let r = ui.add(unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix)).on_hover_text(tip);
+        quiet_units(ui, v, suffix);
+        r
+    }).inner;
     theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
-    if r.dragged() {
-        m.drag = Some((id, key, v));
-    }
+    let taken = held(ui, &r, &mut m.drag, id, key, v);
     let touched = r.drag_stopped() || r.lost_focus();
-    if committed(&r) && (!outside || touched) {
+    if taken && (!outside || touched) {
         m.drag = None;
         if (v as f64 - cur).abs() > 1e-4 {
             set(actions, id, &[(key, fmt_num(v))]);
         }
+    }
+}
+
+/// A length in engine units, shown and typed in metres as the property cards do.
+const LEN: &str = " ед.";
+/// A speed in engine units a second, shown in metres a second.
+const SPEED: &str = " ед./с";
+
+fn unit_value<'a>(dv: egui::DragValue<'a>, suffix: &str) -> egui::DragValue<'a> {
+    match suffix {
+        LEN => dv.custom_formatter(|n, _| super::prop::metres(n)).custom_parser(super::prop::parse_len),
+        SPEED => dv.custom_formatter(|n, _| format!("{}/с", super::prop::metres(n))).custom_parser(|t| super::prop::parse_len(t.trim().trim_end_matches("/с"))),
+        s => dv.suffix(s.to_string()),
+    }
+}
+
+/// The engine units beside a length or speed in metres, faint.
+fn quiet_units(ui: &mut egui::Ui, v: f32, suffix: &str) {
+    if suffix == LEN || suffix == SPEED {
+        ui.label(theme::faint(format!("{}{suffix}", crate::names::num(v as f64, 0))));
     }
 }
 
@@ -520,7 +557,7 @@ fn door(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
         number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 10.0..=180.0, "°", "На сколько градусов открывается");
         ui.end_row();
         ui.label(super::kb("Скорость"));
-        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 10.0..=1000.0, "", "Градусов в секунду; 100 — обычная дверь");
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 10.0..=1000.0, "°/с", "Градусов в секунду; 100 — обычная дверь");
         ui.end_row();
     });
     common(ui, u, actions, id, h, "returndelay", false);
@@ -594,18 +631,20 @@ fn lift(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
             Some((i, "lip", x)) if i == id => x,
             _ => mech::lift_travel(h, v.lo, v.hi) as f32,
         };
-        let r = ui.add(egui::DragValue::new(&mut up).range(8.0..=8192.0).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text("Сколько проедет вверх от нижней остановки");
+        let r = ui.horizontal(|ui| {
+            let r = ui.add(unit_value(egui::DragValue::new(&mut up).range(8.0..=8192.0).speed(1.0), LEN)).on_hover_text("Сколько проедет вверх от нижней остановки");
+            quiet_units(ui, up, LEN);
+            r
+        }).inner;
         theme::mark(ui.ctx(), "mech:num:travel", r.rect);
-        if r.dragged() {
-            u.mech.drag = Some((id, "lip", up));
-        }
-        if committed(&r) {
+        let taken = held(ui, &r, &mut u.mech.drag, id, "lip", up);
+        if taken {
             u.mech.drag = None;
             set(actions, id, &[("lip", fmt_num((span - up as f64) as f32))]);
         }
         ui.end_row();
         ui.label(super::kb("Скорость"));
-        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 80.0), 8.0..=1000.0, " ед./с", "Единиц в секунду");
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 80.0), 8.0..=1000.0, SPEED, "Сколько проезжает за секунду");
         ui.end_row();
     });
     preview_button(ui, actions, id);
@@ -632,7 +671,7 @@ fn bridge(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h:
         number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 5.0..=180.0, "°", "На сколько градусов поднимается");
         ui.end_row();
         ui.label(super::kb("Скорость"));
-        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 40.0), 5.0..=500.0, "", "Градусов в секунду");
+        number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 40.0), 5.0..=500.0, "°/с", "Градусов в секунду");
         ui.end_row();
     });
     preview_button(ui, actions, id);
@@ -678,21 +717,23 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
                         Some((i, "lip", x)) if i == id => x,
                         _ => (span - lip) as f32,
                     };
-                    let r = ui.add(egui::DragValue::new(&mut dist).range(1.0..=(span.max(2.0) as f32 * 2.0)).speed(1.0).max_decimals(0).suffix(" ед.")).on_hover_text("Сколько проедет");
+                    let r = ui.horizontal(|ui| {
+                        let r = ui.add(unit_value(egui::DragValue::new(&mut dist).range(1.0..=(span.max(2.0) as f32 * 2.0)).speed(1.0), LEN)).on_hover_text("Сколько проедет");
+                        quiet_units(ui, dist, LEN);
+                        r
+                    }).inner;
                     theme::mark(ui.ctx(), "mech:num:distance", r.rect);
-                    if r.dragged() {
-                        u.mech.drag = Some((id, "lip", dist));
-                    }
-                    if committed(&r) {
+                    let taken = held(ui, &r, &mut u.mech.drag, id, "lip", dist);
+                    if taken {
                         u.mech.drag = None;
                         set(actions, id, &[("lip", fmt_num((span - dist as f64) as f32))]);
                     }
                 } else {
-                    number(ui, &mut u.mech, actions, id, "movedistance", mech::num(h, "movedistance", 100.0), 1.0..=8192.0, " ед.", "Сколько проедет");
+                    number(ui, &mut u.mech, actions, id, "movedistance", mech::num(h, "movedistance", 100.0), 1.0..=8192.0, LEN, "Сколько проедет");
                 }
                 ui.end_row();
                 ui.label(super::kb("Скорость"));
-                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=2000.0, " ед./с", "Единиц в секунду");
+                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=2000.0, SPEED, "Сколько проезжает за секунду");
                 ui.end_row();
             });
             if class == "func_door" {
@@ -722,7 +763,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
                 number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 90.0), 1.0..=360.0, "°", "На сколько градусов поворачивается");
                 ui.end_row();
                 ui.label(super::kb("Скорость"));
-                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=1000.0, "", "Градусов в секунду");
+                number(ui, &mut u.mech, actions, id, "speed", mech::num(h, "speed", 100.0), 1.0..=1000.0, "°/с", "Градусов в секунду");
                 ui.end_row();
             });
             let rev = f & mech::SF_ROT_REVERSE != 0;
@@ -908,7 +949,7 @@ fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, 
             ui.horizontal(|ui| {
                 ui.label(super::kb("Сила"));
                 let v = mech::num(h, "speed", 400.0);
-                number(ui, &mut u.mech, actions, id, "speed", v, 10.0..=4000.0, "", "Скорость, которую получает игрок; 400 — высокий прыжок");
+                number(ui, &mut u.mech, actions, id, "speed", v, 10.0..=4000.0, SPEED, "Скорость, которую получает игрок; 7,6 м/с — высокий прыжок");
             });
             let dir = h.get("pushdir").unwrap_or("0 0 0").to_string();
             ui.horizontal_wrapped(|ui| {
@@ -1390,12 +1431,14 @@ fn pair_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, p: [u64
         Some((i, k, v)) if i == p[0] && k == key => v,
         _ => cur as f32,
     };
-    let r = ui.add(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1).suffix(suffix)).on_hover_text(tip);
+    let r = ui.horizontal(|ui| {
+        let r = ui.add(unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix)).on_hover_text(tip);
+        quiet_units(ui, v, suffix);
+        r
+    }).inner;
     theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
-    if r.dragged() {
-        m.drag = Some((p[0], key, v));
-    }
-    if committed(&r) {
+    let taken = held(ui, &r, &mut m.drag, p[0], key, v);
+    if taken {
         m.drag = None;
         if (v as f64 - cur).abs() > 1e-4 {
             set_each(actions, p.iter().map(|i| (*i, vec![(key, Some(fmt_num(v)))])).collect());
@@ -1432,10 +1475,10 @@ fn pair_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edi
             pair_number(ui, &mut u.mech, actions, p, "distance", mech::num(&ha, "distance", 90.0), 10.0..=180.0, "°", "На сколько градусов открывается каждая створка");
             ui.end_row();
             ui.label(super::kb("Скорость"));
-            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 10.0..=1000.0, "", "Градусов в секунду; 100 — обычная дверь");
+            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 10.0..=1000.0, "°/с", "Градусов в секунду; 100 — обычная дверь");
         } else {
             ui.label(super::kb("Скорость"));
-            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 1.0..=2000.0, " ед./с", "Единиц в секунду");
+            pair_number(ui, &mut u.mech, actions, p, "speed", mech::num(&ha, "speed", 100.0), 1.0..=2000.0, SPEED, "Сколько проезжает за секунду");
         }
         ui.end_row();
     });
@@ -1485,10 +1528,8 @@ fn rpm_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64,
     };
     let r = ui.add(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1).suffix(" об/мин")).on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
     theme::mark(ui.ctx(), "mech:num:rpm", r.rect);
-    if r.dragged() {
-        m.drag = Some((id, "rpm", v));
-    }
-    if committed(&r) {
+    let taken = held(ui, &r, &mut m.drag, id, "rpm", v);
+    if taken {
         m.drag = None;
         if (v as f64 - cur).abs() > 1e-3 {
             set(actions, id, &[(key, fmt_num((v as f64 * crate::mechspin::DEG_PER_RPM) as f32))]);
@@ -1541,6 +1582,13 @@ fn spin_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
     theme::mark(ui.ctx(), "mech:reverse", r.rect);
     if r2 != rev {
         set(actions, id, &[("spawnflags", with_flag(h, crate::mechspin::SF_SPIN_REVERSE, r2))]);
+    }
+    let through = f & crate::mechspin::SF_SPIN_NOT_SOLID != 0;
+    let mut t2 = through;
+    let r = ui.checkbox(&mut t2, "Сквозь неё можно пройти").on_hover_text("Для вентилятора или лопастей. Колесо, мост, площадка — твёрдые: на них встают, о них упираются");
+    theme::mark(ui.ctx(), "mech:spin:through", r.rect);
+    if t2 != through {
+        set(actions, id, &[("spawnflags", with_flag(h, crate::mechspin::SF_SPIN_NOT_SOLID, t2))]);
     }
     ui.label(theme::faint("Кнопке, рычагу или зоне: «Добавить действие…», щелчок по ней в окне — «Запустить», «Остановить» или «Переключить»."));
     preview_button(ui, actions, id);
@@ -1666,6 +1714,16 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
             }
         }
     });
+    if !c.editable {
+        let r = ui.label(theme::faint(crate::mechcount::FOREIGN_NOTE));
+        theme::mark(ui.ctx(), "mech:count:foreign", r.rect);
+        let r = ui.button("Выбрать счётчик");
+        named(ui, "mech:count:select", &r);
+        if r.clicked() {
+            actions.push(Action::Mech(MechReq::Select { id: c.id, focus: true }));
+        }
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         ui.label(super::kb("Что сделать"));
@@ -1685,10 +1743,8 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
             };
             let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=100.0).speed(0.2).max_decimals(0));
             theme::mark(ui.ctx(), "mech:count:n", r.rect);
-            if r.dragged() {
-                u.mech.count_drag = Some((id, "n", v));
-            }
-            if committed(&r) {
+            let taken = held(ui, &r, &mut u.mech.count_drag, id, "n", v);
+            if taken {
                 u.mech.count_drag = None;
                 if v.round() as u32 != c.max {
                     actions.push(Action::Mech(MechReq::Count { id, sources: srcs.clone(), all: false, n: Some(v.round() as u32), act: None, reset: None, remove: false }));
@@ -1711,10 +1767,8 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
                 };
                 let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1).suffix(" с"));
                 theme::mark(ui.ctx(), "mech:count:secs", r.rect);
-                if r.dragged() {
-                    u.mech.count_drag = Some((id, "reset", v));
-                }
-                if committed(&r) {
+                let taken = held(ui, &r, &mut u.mech.count_drag, id, "reset", v);
+                if taken {
                     u.mech.count_drag = None;
                     if (v - t).abs() > 0.01 {
                         actions.push(Action::Mech(MechReq::Count { id, sources: srcs.clone(), all: c.all, n: None, act: None, reset: Some(v), remove: false }));

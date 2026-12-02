@@ -89,6 +89,12 @@ try:
         check(ka.get('classname') == 'func_door' and kb.get('classname') == 'func_door' and {ka.get('movedir'), kb.get('movedir')} == {'0 180 0', '0 0 0'} and 'origin' not in ka,
               f'«разъезжаются»: both slide apart: {ka} {kb}')
         print(ed.shot('3_slide'))
+        # speed shown and typed in metres a second, the engine units beside
+        R.cclick('mech:num:speed', frames=4)
+        ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '2,5'}, {'key': 'Enter'}, frames=8)
+        sp = [R.head(x).get('speed') for x in owners]
+        check(sp == ['131', '131'] or sp == ['131.2', '131.2'] or all(s and abs(float(s) - 2.5 * 52.4934) < 1 for s in sp), f'2,5 m/s typed: both leaves {sp}')
+        print(ed.shot('3_speed_metres'))
         R.cclick('mech:pair:kind:swing', frames=10)
         ka, kb = R.head(owners[0]), R.head(owners[1])
         check(ka.get('classname') == 'func_door_rotating' and kb.get('classname') == 'func_door_rotating' and (flags(ka) ^ flags(kb)) & 2 == 2, f'«на петлях» again: {ka} {kb}')

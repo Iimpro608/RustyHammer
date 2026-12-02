@@ -651,6 +651,41 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
     Ok(())
 }
 
+/// Point entities changed as part of the last undo step: what goes with an edit the person made.
+pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result<(), String> {
+    let mut changes = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for (id, after) in states {
+            let before = ed.doc.get(id).cloned();
+            if before == after {
+                continue;
+            }
+            ed.doc.put(id, after.clone())?;
+            changes.push(Change { id, before, after });
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        ed.revision += 1;
+        for c in &changes {
+            ed.retouch(c.id, &c.before);
+        }
+    }
+    for c in &changes {
+        sync(world, c.id);
+        if c.after.is_none() {
+            world.resource_mut::<Selection>().ids.remove(&c.id);
+        }
+    }
+    let mut h = world.resource_mut::<History>();
+    match h.undo.last_mut() {
+        Some(g) => g.changes.extend(changes),
+        None => h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new() }),
+    }
+    Ok(())
+}
+
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
     apply_mixed_stroke(world, label, ents, solids, None)

@@ -2836,6 +2836,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let label = if r.op == "tie" { format!("Блоки в {class}") } else { "Блоки в мир".to_string() };
             let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
+            crate::mechcount::tidy(world)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
             v["moved"] = json!(moved);
@@ -3042,6 +3043,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             };
             let m = Rigid::translate(d);
             let (mut solids, mut ents) = moved_states(world, &m);
+            let counted = {
+                let ed = world.resource::<Editor>();
+                let ix = crate::mech::index(&ed.doc, 0);
+                solids.iter().filter_map(|s| s.2.entity()).chain(ents.iter().map(|e| e.0)).any(|id| !crate::mechcount::counts_for(&ix, id).is_empty())
+            };
             let picked: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
             let olds: Vec<u64> = solids.iter().map(|s| s.0).collect();
             let mut new_ids = Vec::new();
@@ -3189,7 +3195,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["copies"] = json!(sel_new.len());
             v["carried_copies"] = json!(ents.len());
             v["carried_block_copies"] = json!(new_ids.len() - sel_new.len());
-            if tilted {
+            if counted {
+                v["notice"] = json!(crate::mechcount::COPY_NOTE);
+            } else if tilted {
                 v["notice"] = json!(crate::mech::TILT_NOTICE);
             } else if aimed {
                 v["notice"] = json!("Копии связаны между собой, как оригиналы: скопированная кнопка открывает скопированную дверь, а не старую. У копий свои имена");
@@ -3226,6 +3234,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let n = ids.len();
             let blocks = solids.len();
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
+            crate::mechcount::tidy(world)?;
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": blocks.saturating_sub(n)}))
         }
@@ -3597,6 +3606,12 @@ use crate::ui::theme;
 use bevy_egui::egui;
 
 /// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
+/// A block's size in metres: «2,44 × 0,15 × 1,83 м».
+fn size_m(size: [f64; 3]) -> String {
+    let m = |u: f64| format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",");
+    format!("{} × {} × {} м", m(size[0]), m(size[1]), m(size[2]))
+}
+
 fn plain_kind(class: &str) -> (&str, &'static str) {
     match class {
         "мир" => ("основа", "основа карты: делит её на комнаты и держит закрытой"),
@@ -3650,13 +3665,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             if simple {
                 let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
                 let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();
-                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], kinds.join(", "))));
+                let r = ui.label(theme::dim(format!("{count} · {} · {}", size_m(size), kinds.join(", ")))).on_hover_text(format!("{:.0}×{:.0}×{:.0} ед. движка", size[0], size[1], size[2]));
                 theme::mark(ui.ctx(), "brush:kind", r.rect);
                 if !tip.is_empty() {
                     r.on_hover_text(tip.join("\n"));
                 }
             } else {
-                let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], v.owners)));
+                let r = ui.label(theme::dim(format!("{count} · {} · {}", size_m(size), v.owners))).on_hover_text(format!("{:.0}×{:.0}×{:.0} ед. движка", size[0], size[1], size[2]));
                 theme::mark(ui.ctx(), "brush:kind", r.rect);
             }
         });

@@ -1,6 +1,9 @@
 """A long river on a sandbox copy of Widows Field: 40 points, about 6000 units. Times the first build, then a
 point dragged on the selected river by real input: frame rate while dragging (perf) and the rebuild on release
-(the record's report `ms`, and wall time to the undo step). usage: shape_perf.py   env TER_EXE, SHAPE_PORT"""
+(the record's report `ms`, and wall time to the undo step). With `road`, a road along the same line instead: its
+pieces per 100 m bare and with kerbs, then the same drag; with `gentle` the line bends as a country road does
+(turns some 30 m across) instead of every 20 m.
+usage: shape_perf.py [fixed] [road] [gentle]   env TER_EXE, SHAPE_PORT"""
 import math
 import os, shutil, sys, time
 
@@ -21,6 +24,8 @@ os.makedirs(SHOTS, exist_ok=True)
 
 C = (-1216.0, 5504.0)
 N, LEN = 40, 6000.0
+WHAT = 'road' if 'road' in sys.argv[1:] else 'water'
+METRE = 52.49
 
 
 def info(e):
@@ -33,22 +38,30 @@ def steps(e):
 
 e = Ed('shape_perf')
 try:
-    e.wait_loaded()
-    e.settle(30)
+    e.opened()
     if e.ui().get('tour') is not None:
         e.key('Escape', frames=6)
-    xy = [[C[0] - LEN / 2 + LEN * i / (N - 1), C[1] + 500 * math.sin(i * 0.45)] for i in range(N)]
+    amp, turn = (600, 0.15) if 'gentle' in sys.argv[1:] else (500, 0.45)
+    xy = [[C[0] - LEN / 2 + LEN * i / (N - 1), C[1] + amp * math.sin(i * turn)] for i in range(N)]
     g = e.call(cmd='shape', op='probe', at=xy)['at']
     pts = [[x, y, r['ground']] for (x, y), r in zip(xy, g) if r['ground'] is not None]
     print('points on ground', len(pts), 'of', N)
     t0 = time.time()
     n0 = steps(e)
-    r = e.call(cmd='shape', op='make', what='water', pts=pts, closed=False)
+    r = e.call(cmd='shape', op='make', what=WHAT, pts=pts, closed=False)
     wall = time.time() - t0
     i = info(e)
     rep = i.get('report') or {}
     print('  parts', rep.get('ms_parts'))
     print(f'first build: wall {wall * 1000:.0f} ms, report {rep.get("ms")} ms, pieces {rep.get("made")}, moved {rep.get("moved")}, level {rep.get("level")}, steps +{steps(e) - n0}')
+    if WHAT == 'road':
+        per = lambda r: r.get('made', 0) * 100 / max(1e-9, (r.get('length') or 0) / METRE)
+        print(f'road: {(rep.get("length") or 0) / METRE:.0f} m, {rep.get("made")} pieces, {rep.get("stations")} sections: {per(rep):.0f} per 100 m')
+        for edge in (1, 2):
+            e.call(cmd='shape', op='set', edge=edge)
+            rep = info(e).get('report') or {}
+            print(f'road, edge {edge}: {rep.get("made")} pieces, {per(rep):.0f} per 100 m, {rep.get("ms")} ms')
+        i = info(e)
     # the level fixed where it came out (as the card's level field does): a rebuild at the same level
     # keeps every piece
     if 'fixed' in sys.argv[1:]:
@@ -65,7 +78,7 @@ try:
     K = N // 2 - 3  # a point off the middle of the view, clear of the selection bar
     e.call(cmd='camera', pos=[mid[0], mid[1], mid[2] + 3500], ang=[89.9, 90])
     e.settle(15)
-    e.call(cmd='shape', op='arm', what='water')
+    e.call(cmd='shape', op='arm', what=WHAT)
     e.settle(4)
     # off the middle: the selection bar sits there
     cx, cy = 480, 640
@@ -77,7 +90,7 @@ try:
             if i.get('cur') is not None:
                 return i['cur']
             if not i.get('armed'):
-                e.call(cmd='shape', op='arm', what='water')
+                e.call(cmd='shape', op='arm', what=WHAT)
             e.settle(6)
         e.shot('perf_nocursor')
         raise RuntimeError(f'no ground under the cursor (armed {i.get("armed")}, over ui {e.call(cmd="status").get("over_ui")})')

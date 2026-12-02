@@ -785,6 +785,8 @@ struct Ground {
     /// ground is terrain.
     profile: Vec<Option<f64>>,
     soft: Vec<bool>,
+    /// A road on terrain: the cross-sections the ground was levelled to.
+    stations: Vec<crate::road::Station>,
 }
 
 /// A terrain vertex: (brush, side, power, index).
@@ -807,11 +809,27 @@ pub struct Orig {
 /// A road levels the terrain across its width along its middle line; `blocks` is the top of the blocks under
 /// each sample of that line (the road lies on them where they stand over the terrain).
 #[allow(clippy::too_many_arguments)]
+/// The segment of the sampled line `s` nearest (x, y) and how far along it.
+fn along(s: &[V3], x: f64, y: f64) -> (usize, f64) {
+    let mut best = (f64::MAX, 0, 0.0);
+    for i in 0..s.len().saturating_sub(1) {
+        let (a, b) = (s[i], s[i + 1]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let f = (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+        let d = (a[0] + dx * f - x).powi(2) + (a[1] + dy * f - y).powi(2);
+        if d < best.0 {
+            best = (d, i, f);
+        }
+    }
+    (best.1, best.2)
+}
+
 fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>, near: f64, id: u64, label: &str, restore: Option<(u64, Option<(Outline, f64, f64)>)>, blocks: &[Option<f64>]) -> Ground {
     let water = spec.what == What::Water;
     let road = spec.what == What::Road;
     let mut profile: Vec<Option<f64>> = Vec::new();
     let mut soft: Vec<bool> = Vec::new();
+    let mut stations: Vec<crate::road::Station> = Vec::new();
     // a road paints nothing, and the first palette of a session reads every blend material
     if !road {
         crate::paint::build(world);
@@ -910,7 +928,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         let blend = (2.0 * sp).max(64.0);
         let reach = if water { margin + levee } else { blend };
         if road {
-            if let Outline::Strip { s, .. } = o {
+            if let Outline::Strip { s, half, knot } = o {
                 let n = s.len();
                 let width = spec.widths.iter().sum::<f64>() / spec.widths.len().max(1) as f64;
                 let terr: Vec<Option<f64>> = s.iter().map(|p| t.height_at(p[0], p[1], p[2])).collect();
@@ -922,7 +940,19 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                 }).collect();
                 let raw: Vec<Option<f64>> = (0..n).map(|i| if soft[i] { terr[i] } else { blocks.get(i).copied().flatten() }).collect();
                 let filled = fill_gaps(&raw).unwrap_or_else(|| vec![near; n]);
-                let goal = crate::trail::even(&filled, width);
+                let even = crate::trail::even(&filled, width);
+                // the smoothed ground cut into the road's straight pieces, and the pieces laid: the ground is then
+                // levelled to them, so it lies flush under every piece however long, and tilted where a piece on
+                // a slope in a bend tilts
+                let fine: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], if soft[i] { even[i] } else { filled[i] }]).collect();
+                let edge_w = crate::road::edge_width(spec.edge);
+                let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
+                let cuts = crate::road::keep(&fine, &road_half, knot, &soft);
+                let goal = crate::road::profile_of(&fine, &cuts);
+                let laid: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], goal[i]]).collect();
+                stations = crate::road::stations_at(&laid, &road_half, &soft, &cuts);
+                let pieces = crate::road::tris(&stations, spec.mat, spec.edge);
+                let under = crate::road::Under::new(&pieces);
                 profile = (0..n).map(|i| raw[i].map(|b| if soft[i] { goal[i] } else { b })).collect();
                 // flat across the road and one ground square beyond it, so no square that reaches under the
                 // road leans; then eased into the slope
@@ -940,28 +970,20 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                         if sg < -r {
                             continue;
                         }
-                        let (_, i) = crate::trail::nearest(s, v[0], v[1]);
+                        let (i, f) = along(s, v[0], v[1]);
+                        let j = (i + 1).min(n - 1);
+                        let gz = under.z(v[0], v[1], flat + 1.0).unwrap_or(goal[i] + (goal[j] - goal[i]) * f);
                         // a cliff top or a cave floor far over or under the road is another layer
-                        if !soft[i] || (v[2] - goal[i]).abs() > 1024.0 {
+                        if !soft[i] || !soft[j] || (v[2] - gz).abs() > 1024.0 {
                             continue;
                         }
                         let w = if sg >= -flat { 1.0 } else { smooth(-r, -flat, sg) };
-                        let nz = v[2] + (goal[i] - v[2]) * w;
+                        let nz = v[2] + (gz - v[2]) * w;
                         if (nz - v[2]).abs() > 1e-6 {
                             before.entry(pi).or_insert_with(|| old.clone());
                             p.set_z(k, nz);
                             moved += 1;
                             shaped.insert(pi);
-                        }
-                    }
-                }
-                // the road lies on the ground as levelled: between its vertices the ground is a straight line,
-                // not the goal curve, and on a steep flank or over a strip an earlier road left level the two part
-                // by a few units. Costs pieces: the profile has a bend at every row of vertices.
-                for i in 0..n {
-                    if soft[i] {
-                        if let Some(z) = t.height_at(s[i][0], s[i][1], goal[i]) {
-                            profile[i] = Some(z);
                         }
                     }
                 }
@@ -1081,7 +1103,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         }
         times.push(("follow", clock.elapsed().as_millis() as u64));
     }
-    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times, profile, soft }
+    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times, profile, soft, stations }
 }
 
 /// Whether a patch showing `mat`/`alpha` was painted by hand after a build: the build painted it (`wrote`)
@@ -1349,7 +1371,8 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
     let edge_w = crate::road::edge_width(spec.edge);
     let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
     let soft = if g.soft.len() == fine.len() { g.soft.clone() } else { vec![false; fine.len()] };
-    let st = crate::road::stations(&fine, &road_half, knot, &soft);
+    // on terrain the ground was levelled to these very pieces
+    let st = if g.stations.is_empty() { crate::road::stations(&fine, &road_half, knot, &soft) } else { g.stations.clone() };
     let tris = crate::road::tris(&st, spec.mat, spec.edge);
     if tris.is_empty() {
         return Err("из этих точек дорога не складывается".into());
@@ -1380,14 +1403,14 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
             SolidOwner::New { id: eid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
         });
         for t in &tris {
-            let probe = crate::road::tri_text(0, &[0; 5], t, nl);
+            let probe = crate::road::tri_text(0, &vec![0; t.p.len() + 2], t, nl);
             if let Some(sid) = reuse.get_mut(&crate::road::shape_of(&probe)).and_then(|v| v.pop()) {
                 kept.insert(sid);
                 made.push(sid);
                 continue;
             }
             let sid = ed.doc.alloc_id();
-            let side_ids = [ed.doc.alloc_id(), ed.doc.alloc_id(), ed.doc.alloc_id(), ed.doc.alloc_id(), ed.doc.alloc_id()];
+            let side_ids: Vec<u64> = (0..t.p.len() + 2).map(|_| ed.doc.alloc_id()).collect();
             solids.push((sid, Some(crate::road::tri_text(sid, &side_ids, t, nl)), owner.clone()));
             made.push(sid);
         }
@@ -1446,17 +1469,20 @@ pub struct RoadCard {
     pub width: f64,
     pub mat: usize,
     pub edge: usize,
+    /// Its brushes in the map.
+    pub pieces: usize,
 }
 
 pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
-    let (_, s, _) = record_of(ed, id)?;
+    let (_, s, ids) = record_of(ed, id)?;
     if s.what != What::Road {
         return None;
     }
     let c = points::curve(&s.pts, &s.widths, false, 32.0);
     let length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
-    Some(RoadCard { points: s.pts.len(), length, width, mat: s.mat, edge: s.edge })
+    let pieces = ids.iter().filter(|i| ed.doc.solid(**i).is_some()).count();
+    Some(RoadCard { points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, pieces })
 }
 
 /// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
@@ -2131,6 +2157,9 @@ fn edge_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usiz
 }
 
 /// The card of a selected road: its width, surface and edges, each a rebuild; its points; delete.
+/// A road that takes a hundredth of the map's brush limit or more says so in its card.
+const HEAVY_SHARE: usize = 100;
+
 pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &RoadCard) {
     let set = |actions: &mut crate::actions::Actions, q: ShapeReq| actions.push(Action::Shape(ShapeReq { op: "set".into(), ..q }));
     ui.label(egui::RichText::new("Дорога").strong().size(16.0));
@@ -2140,6 +2169,16 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
         crate::water::metres(r.length),
         crate::water::metres(r.width)
     )));
+    // the same table «Лимиты движка» counts every brush against
+    let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(65_536) as usize;
+    if r.pieces * HEAVY_SHARE >= limit {
+        let l = ui.label(egui::RichText::new(format!(
+            "Дорога длинная и по неровной земле — она занимает {} из {} блоков карты. Ровнее земля и плавнее изгибы — меньше блоков.",
+            r.pieces,
+            crate::limits::fmt_n(limit as f64)
+        )).color(theme::WARN));
+        theme::mark(ui.ctx(), "road:heavy", l.rect);
+    }
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.label("Ширина");

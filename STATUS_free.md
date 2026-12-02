@@ -42,5 +42,20 @@ Branch `free` from `integration` bfe6c34. Build: own target `freetarget` in the 
 
 `WF_FIX_EXE=<rusty-hammer.exe> WF_FIX_SB=<sandbox> python scripts/checks/<check>.py` (fixlib.py).
 
+## The cylinder that a drag did not draw
+Not a cylinder problem. A press whose ray hits the ground exactly on an edge between two triangles of the
+ground found no ground (the triangle test in `pick.rs` had no tolerance, the ray slipped between both
+triangles), so the drag started nowhere and nothing was drawn; any block shape, the published build
+20261202-030010-bfe6c34 too. free_smooth's points at y -64 land exactly on such an edge; (-400,-200) and
+(-700,-64) drew fine. Fixed with a small edge tolerance in `pick.rs` and `terrain.rs`; unit test
+`pick::tests::ray_on_a_shared_edge_hits` fails without it. free_smooth.py now fails when the hand drag draws
+nothing (no fallback to the brush command).
+
+Not yet run with the editor (editors were stopped for the integrator's run). To do next:
+- `free_smooth.py` on this build: expect «the drag drew one block» ok and the cylinder's upright sides smoothed.
+- A pass by hand: new small map, camera pos [0,-1400,1000] ang [38,90], «Блок», «Цилиндр»,
+  drags (-400,-64)->(-272,64), (-400,-64)->(-272,-8), (600,-64)->(728,64) on the ground: each adds one undo step.
+- s6c15.
+
 ## Next
-Arches smoothing; the block tool's cylinder drawn by hand in free_smooth.py.
+Arches smoothing.

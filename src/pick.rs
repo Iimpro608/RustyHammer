@@ -276,13 +276,15 @@ fn tri_hit(o: Vec3, d: Vec3, t: &[Vec3; 3]) -> Option<f32> {
     }
     let inv = 1.0 / det;
     let s = o - t[0];
+    // a ray right on an edge shared by two triangles must not slip between them
+    const EDGE: f32 = 1e-5;
     let u = s.dot(p) * inv;
-    if !(0.0..=1.0).contains(&u) {
+    if !(-EDGE..=1.0 + EDGE).contains(&u) {
         return None;
     }
     let q = s.cross(e1);
     let v = d.dot(q) * inv;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -EDGE || u + v > 1.0 + EDGE {
         return None;
     }
     Some(e2.dot(q) * inv)
@@ -319,6 +321,20 @@ pub fn transform_aabb(m: &Mat4, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ray_on_a_shared_edge_hits() {
+        // the diagonal of a ground cell, met by slanted rays the way a camera looks at it
+        let (a, b, c, d) = (Vec3::new(-512.0, 0.0, -512.0), Vec3::new(0.0, 0.0, -512.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(-512.0, 0.0, 0.0));
+        let cell = [[a, b, c], [a, c, d]];
+        let o = Vec3::new(0.0, 1000.0, 1400.0);
+        for i in 0..200 {
+            let k = i as f32 / 200.0;
+            let p = a.lerp(c, 0.05 + 0.9 * k);
+            let dir = (p - o).normalize();
+            assert!(cell.iter().any(|t| tri_hit(o, dir, t).is_some()), "missed at {p}");
+        }
+    }
 
     #[test]
     fn parallel_ray_on_the_box_edge() {

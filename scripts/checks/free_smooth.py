@@ -66,13 +66,12 @@ try:
     e.settle(6)
     drag(e, (-400, -64, 0), (-272, 64, 0), frames=20)
     print(e.shot('cylinder'))
+    # the press lands exactly on an edge between two ground triangles (y -64): the ground
+    # under the pointer must still be found there
+    check(e.status()['undo'] == n0 + 1, f'the drag drew one block: undo {n0} -> {e.status()["undo"]}')
     got = e.try_call(cmd='brush', op='select', at=[-336, 0, 4])
     cyl = ((got[1] or {}).get('ids') or [None])[0] if got[0] else None
-    if cyl is None:
-        # the drawing by hand is the block tool's own check; here the cylinder only has to exist
-        print('NOTE the drag drew nothing; the cylinder is made by the brush command')
-        cyl = e.call(cmd='brush', op='box', lo=[-400, -64, 0], hi=[-272, 64, 128], shape='cylinder', sides=12)['created']
-    check(cyl is not None, f'a cylinder: {cyl}')
+    check(cyl is not None, f'a cylinder drawn by hand: {cyl}')
     s = sides(solid_text(e, cyl)) if cyl else []
     up = [g for n, g in s if abs(n[2]) < 0.01]
     caps = [g for n, g in s if abs(n[2]) > 0.99]

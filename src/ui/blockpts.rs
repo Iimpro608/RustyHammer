@@ -226,12 +226,12 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, ground: Option<Ve
         return;
     }
     let Some(q) = here else {
-        world.resource_mut::<UiState>().outline.last = Some("Щёлкните по земле или по верху блока".into());
+        world.resource_mut::<UiState>().outline.last = Some("Поставьте угол: {mouse:left} по земле или по верху блока".into());
         return;
     };
     let mut u = world.resource_mut::<UiState>();
     if u.outline.pts.len() >= crate::polyblock::MAX_CORNERS {
-        u.outline.last = Some(format!("Углов уже {} — больше нельзя. Замкните контур: щелчок по первому углу или Enter", crate::polyblock::MAX_CORNERS));
+        u.outline.last = Some(format!("Углов уже {} — больше нельзя. Замкните контур: {{mouse:left}} по первому углу или Enter", crate::polyblock::MAX_CORNERS));
         return;
     }
     if u.outline.pts.last().is_some_and(|l| (l[0] - q[0]).hypot(l[1] - q[1]) < 0.5) {
@@ -496,17 +496,17 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     let base = if let Some(e) = &s.edit {
         match (e.drag, e.hover, e.side) {
             (Some(_), _, _) => "Отпустите — угол встанет здесь".to_string(),
-            (None, Some(_), _) => "Тяните угол · Backspace или Delete — убрать его".to_string(),
-            (None, None, Some(_)) => "Щелчок — новый угол на этой стороне".to_string(),
-            _ => "Правка углов: тяните угол; потяните сторону — появится новый угол · Esc — готово".to_string(),
+            (None, Some(_), _) => "{mouse:drag} за угол — сдвинуть · Backspace или Delete — убрать его".to_string(),
+            (None, None, Some(_)) => "{mouse:left} — новый угол на этой стороне".to_string(),
+            _ => "Правка углов: {mouse:drag} за угол — сдвинуть, за сторону — новый угол · Esc — готово".to_string(),
         }
     } else {
         match (s.pts.len(), s.closing, s.armed) {
-            (0, _, _) => "Щёлкните по земле — первый угол".to_string(),
-            (1 | 2, _, _) => "Щёлкните следующий угол\nBackspace — убрать последний, правая кнопка — заново".to_string(),
+            (0, _, _) => "{mouse:left} по земле — первый угол".to_string(),
+            (1 | 2, _, _) => "{mouse:left} — следующий угол\nBackspace — убрать последний, {mouse:right} — заново".to_string(),
             (_, _, true) => "Отпустите — поставить блок\nс Alt ведите мышь вверх-вниз — высота · Esc — отмена".to_string(),
-            (_, true, false) => "Щелчок — замкнуть и поставить блок\nзажмите кнопку и Alt — задать высоту мышью".to_string(),
-            (n, false, false) => format!("Углов: {n}. Следующий угол — щелчок\nЩелчок по первому углу или Enter — поставить блок"),
+            (_, true, false) => "{mouse:left} — замкнуть и поставить блок\nAlt + {mouse:drag} вверх-вниз — задать высоту".to_string(),
+            (n, false, false) => format!("Углов: {n}. {{mouse:left}} — следующий угол\n{{mouse:left}} по первому углу или Enter — поставить блок"),
         }
     };
     let (text, warn) = match s.why.as_ref().or(s.last.as_ref()) {
@@ -516,7 +516,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     let zoom = u.zoom.max(0.1);
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("blockpts_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
+    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);

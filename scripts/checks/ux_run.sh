@@ -27,7 +27,8 @@ for sc in ${UX_SCALES:-1.0 1.5}; do
     cp "$SB/owner_edits.orig.json" "$SB/owner_edits.json"
     # sets, recent models and favourites a check makes would show up as extra catalogue rows in the next one
     [ -f "$SB/prefs.orig.json" ] && cp "$SB/prefs.orig.json" "$SB/prefs.json"
-    cp "$SB/${UX_SET:-set_full.json}" "$SB/settings_run.json"
+    # UX_KEEP_SET=1: the settings the last check left stay, for a check that restarts the editor on them
+    [ -n "$UX_KEEP_SET" ] && [ -f "$SB/settings_run.json" ] || cp "$SB/${UX_SET:-set_full.json}" "$SB/settings_run.json"
     WF_SCALE=$sc LOCALAPPDATA=$SB/lad WF_EDIT_BASE=$SB/base WF_AUTOSAVE_DIR=$SB/autosave WF_EDIT_DIR=$SB/edit \
       WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json WF_MAPS_DIR=$SB/maps \
       $PY "$C/ownport.py" start --err "$SB/$tag.log" --out "$SB/$tag.out" --tag "ux $tag" -- "$EXE" --control $PORT --hidden $UX_ARGS | tee "$SB/$tag.pid"

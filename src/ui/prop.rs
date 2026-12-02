@@ -93,12 +93,22 @@ fn heading(ui: &mut Ui, text: &str, gap: bool) {
 
 /// A plain sentence under the rows: what a click does, a limit, a way back.
 pub fn note(ui: &mut Ui, text: impl Into<String>) -> Response {
+    note_plain(ui, crate::cmds::fill(&Into::<String>::into(text)))
+}
+
+/// A note that carries names (models, textures, files): taken as written, no `{key:}`/`{mouse:}` looked for.
+pub fn note_plain(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add_space(2.0);
     ui.add(egui::Label::new(theme::faint(text)).wrap())
 }
 
 /// A warning in the same place as a note.
 pub fn warn(ui: &mut Ui, text: impl Into<String>) -> Response {
+    warn_plain(ui, crate::cmds::fill(&Into::<String>::into(text)))
+}
+
+/// A warning that carries names, taken as written.
+pub fn warn_plain(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add_space(2.0);
     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(theme::WARN)).wrap())
 }
@@ -114,7 +124,7 @@ fn name(ui: &mut Ui, label: &str, tip: &str, w: f32) {
     theme::mark(ui.ctx(), format!("prop:label:{label}"), Rect::from_min_size(at, g.size()));
     ui.painter().galley(at, g, theme::TEXT_DIM);
     if !tip.is_empty() {
-        resp.on_hover_text(tip);
+        resp.on_hover_text(crate::cmds::fill(tip));
     }
 }
 
@@ -246,7 +256,7 @@ impl Cell {
     }
 
     pub fn tip(mut self, tip: impl Into<String>) -> Self {
-        self.tip = Some(tip.into());
+        self.tip = Some(crate::cmds::fill(&Into::<String>::into(tip)));
         self
     }
 }

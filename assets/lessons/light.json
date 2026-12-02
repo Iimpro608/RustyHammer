@@ -16,13 +16,13 @@
       "done": { "row": "tool.light" }
     },
     {
-      "say": "Выберите справа «Факел» и щёлкните по земле у стены.",
+      "say": "Выберите справа «Факел» и нажмите {mouse:left} по земле у стены.",
       "point": ["lamp:kind:torch", "view"],
       "done": { "class": "light", "n": 1 },
       "show": [{ "cmd": "place", "class": "light", "pos": [0, 96, 64], "color": [255, 170, 90], "brightness": 220 }]
     },
     {
-      "say": "Откройте вкладку «Мир» справа вверху и щёлкните «Сумерки».",
+      "say": "Откройте вкладку «Мир» справа вверху и нажмите «Сумерки».",
       "point": ["world:preset:dusk", "tab:world"],
       "done": { "weather": "dusk" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "dusk" }]

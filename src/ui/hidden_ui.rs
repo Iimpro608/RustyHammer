@@ -19,7 +19,9 @@ use crate::names;
 use crate::settings::Settings;
 
 /// The one tooltip of every «Скрыть» button: what it does and where hidden things are found.
-pub const HIDE_TIP: &str = "Скрыть в редакторе (H) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» (Alt+H); Ctrl+Z тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.";
+pub fn hide_tip() -> String {
+    crate::cmds::fill("Скрыть в редакторе ({key:sel.hide}) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» ({key:view.show_all}); {key:edit.undo} тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.")
+}
 
 const PLATE_SECS: f32 = 6.0;
 
@@ -130,7 +132,7 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                     u.extra.hidden_list = false;
                 }
                 if n_ents > 0 || brush_hidden > 0 {
-                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text("Показывать скрытое бледным контуром. Контур щелчком не выбирается — вернуть можно из списка");
+                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text(crate::cmds::fill("Показывать скрытое бледным контуром. Контур нажатием {mouse:left} не выбрать — вернуть можно из списка"));
                     theme::mark(ui.ctx(), "hidden:ghost", r.rect);
                     if r.clicked() {
                         u.extra.ghost_hidden = !u.extra.ghost_hidden;

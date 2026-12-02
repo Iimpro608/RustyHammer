@@ -2377,7 +2377,7 @@ pub(crate) fn commit_moves(world: &mut World, label: &str, moves: Vec<(Vec<u64>,
         let sel = world.resource::<BrushSel>().ids.clone();
         world.resource_mut::<BrushSel>().released = Some((sel, released));
         // only a part taken whole keeps its recipe through a move, a turn or a mirror
-        v["notice"] = json!(format!("Постройка стала простыми блоками ({released}): взята не целиком. Чтобы она осталась постройкой, выберите её всю двойным щелчком. Ctrl+Z вернёт её"));
+        v["notice"] = json!(crate::cmds::fill(&format!("Постройка стала простыми блоками ({released}): взята не целиком. Чтобы она осталась постройкой, выберите её всю: {{mouse:double}} по ней. {} вернёт её", crate::cmds::kt(crate::cmds::Cmd::Undo))));
         v["released"] = json!(released);
     }
     Ok(v)
@@ -2969,7 +2969,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "merge" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.len() < 2 {
-                return Err("Слить: выберите два блока или больше (Shift+щелчок)".into());
+                return Err(crate::cmds::fill("Слить: выберите два блока или больше (Shift + {mouse:left})"));
             }
             let (texts, owners) = {
                 let ed = world.resource::<Editor>();
@@ -4147,7 +4147,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:off_turn", r.rect);
     }
     if v.released > 0 {
-        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. Ctrl+Z вернёт её.", v.released)).color(theme::WARN));
+        let r = ui.label(egui::RichText::new(format!("Постройка стала простыми блоками ({}): «Строить» её больше не правит. {} вернёт её.", v.released, crate::cmds::kt(crate::cmds::Cmd::Undo))).color(theme::WARN));
         theme::mark(ui.ctx(), "brush:released", r.rect);
     } else if v.built > 0 {
         let r = ui.label(theme::faint("Это постройка «Строить». Верх, лицо и свободный конец стены двигаются вместе с её размерами; вершины, разрез, полость и всё прочее сделают её простыми блоками."));
@@ -4155,19 +4155,19 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text("Инструмент «Грани» (G): материал всем выбранным блокам или по одной грани");
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Материал и текстура…", None, false).on_hover_text(crate::cmds::fill("Инструмент «Грани» ({key:tool.faces}): материал всем выбранным блокам или по одной грани"));
         theme::mark(ui.ctx(), "brush:faces", b.rect);
         if b.clicked() {
             actions.tool_req = Some(crate::actions::ToolReq::Faces);
         }
         let b = theme::chip(ui, set, Some(Icon::ToolClip), "Отрезать по линии", None, false)
-            .on_hover_text("Два щелчка по любой грани блока — линия; блок режется по ней прямо вглубь или с наклоном. Потом оставьте обе части или щёлкните ненужную");
+            .on_hover_text(crate::cmds::fill("Поставьте линию: {mouse:left} дважды по любой грани блока; блок режется по ней прямо вглубь или с наклоном. Потом оставьте обе части или нажмите {mouse:left} по ненужной"));
         theme::mark(ui.ctx(), "brush:clip", b.rect);
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Clip);
         }
         let b = theme::chip(ui, set, Some(Icon::Hole), "Отверстие…", None, false)
-            .on_hover_text("Круглое, квадратное или арка — насквозь или на глубину. Щелчок в середине на грани, тяните — размер");
+            .on_hover_text(crate::cmds::fill("Круглое, квадратное или арка — насквозь или на глубину. Зажмите {mouse:left} в середине на грани и тяните — размер"));
         theme::mark(ui.ctx(), "brush:hole", b.rect);
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Hole);
@@ -4179,8 +4179,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
         let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
-            .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.
-Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть».");
+            .on_hover_text(crate::cmds::fill("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму, зажмите {mouse:left} на стене и тяните — так задаются место и размер.
+Своей формой: поставьте блок там, где нужна дыра, выберите его вместе со стеной и нажмите «Вычесть»."));
         theme::mark(ui.ctx(), "brush:cut", b.rect);
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Cutout);
@@ -4273,7 +4273,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(6.0);
     theme::section(ui, "Охват");
     ui.horizontal(|ui| {
-        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от щелчка", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| if simple { "отдельные блоки" } else { "отдельные блоки" }.into());
+        let reach = v.reach.map(|r| if REACH[r].is_finite() { format!("до {:.0} ед. от места выбора", REACH[r]) } else { "вся связка".into() }).unwrap_or_else(|| if simple { "отдельные блоки" } else { "отдельные блоки" }.into());
         if ui.button("−").on_hover_text("Меньше ( [ )").clicked() {
             actions.push(req("shrink"));
         }
@@ -4283,8 +4283,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         ui.label(theme::dim(reach));
     });
     ui.horizontal(|ui| {
-        let txt = if v.split_next { "Щёлкните блок, где отделить…" } else { "Отделить отсюда" };
-        if ui.selectable_label(v.split_next, txt).on_hover_text("Следующий щелчок по блоку постройки отрезает его и всё, что держится только через него").clicked() {
+        let txt = if v.split_next { crate::cmds::fill("Нажмите {mouse:left} по блоку, где отделить…") } else { "Отделить отсюда".to_string() };
+        if ui.selectable_label(v.split_next, txt).on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по блоку постройки отрезает его и всё, что держится только через него")).clicked() {
             actions.push(Action::Brush(BrushReq { op: "split_mode".into(), on: Some(!v.split_next), ..Default::default() }));
         }
     });
@@ -4321,13 +4321,13 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             }
             r.clicked()
         };
-        if b(ui, Icon::Copy, "Копия рядом (Ctrl+D)", crate::cmds::Cmd::Duplicate, "brush:duplicate") {
+        if b(ui, Icon::Copy, &crate::cmds::fill("Копия рядом ({key:sel.duplicate})"), crate::cmds::Cmd::Duplicate, "brush:duplicate") {
             actions.push(req("duplicate"));
         }
         if b(ui, Icon::Ground, "Поставить на землю по нижней грани", crate::cmds::Cmd::Ground, "brush:ground") {
             actions.push(req("ground"));
         }
-        if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
+        if b(ui, Icon::Hide, &crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
         }
         if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {
@@ -4344,7 +4344,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(6.0);
     theme::section(ui, "Форма");
     if v.count == 1 {
-        let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
+        let b = ui.button("Скат").on_hover_text(crate::cmds::fill("Верхние рёбра и углы: зажмите {mouse:left} на одном из них и тяните вверх или вниз — верх станет скатом"));
         theme::mark(ui.ctx(), "brush:slope", b.rect);
         if b.clicked() {
             actions.tool_req = Some(crate::actions::ToolReq::Slope);
@@ -4439,7 +4439,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.data_mut(|d| d.insert_temp(id, name));
     names_list(ui, actions, v);
     ui.add_space(8.0);
-    ui.label(theme::faint(if simple { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." }));
+    ui.label(theme::faint(crate::cmds::fill(if simple { "{mouse:double} или Ctrl + {mouse:left} — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "{mouse:double} или Ctrl + {mouse:left} — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." })));
     report
 }
 

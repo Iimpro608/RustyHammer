@@ -768,7 +768,7 @@ fn finished(world: &mut World) {
                         s.last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» готова", card.title)] });
                         drop(s);
                         let same_map = world.get_resource::<Editor>().map(|e| e.doc.epoch) == epoch;
-                        let what = if same_map { after_made(world, &card, &m) } else { "она в «Мои текстуры»" };
+                        let what = if same_map { after_made(world, &card, &m) } else { "она в «Мои текстуры»".to_string() };
                         world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» готова — {what}", card.title));
                     }
                     Err(e) => {
@@ -1111,24 +1111,24 @@ fn used_packs(packs: &[library::Pack], u: &Usage, named: &BTreeSet<String>, old:
 }
 
 /// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
-fn after_made(world: &mut World, card: &Card, material: &str) -> &'static str {
+fn after_made(world: &mut World, card: &Card, material: &str) -> String {
     match card.usage {
-        Use::Ground => "она в «Красить» у земли",
+        Use::Ground => "она в «Красить» у земли".into(),
         Use::Sticker => {
             if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
                 u.decal.material = material.to_string();
                 u.tool = crate::ui::Tool::Decal;
             }
-            "щёлкните по стене, куда её положить"
+            crate::cmds::fill("нажмите {mouse:left} по стене, куда её положить")
         }
         Use::Wall => {
             let faces = world.get_resource::<crate::faces::FaceSel>().is_some_and(|f| !f.faces.is_empty());
             let blocks = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|b| !b.ids.is_empty());
             if faces || blocks {
                 world.resource_mut::<Actions>().push(crate::actions::Action::Face(crate::faces::FaceReq { op: "material".into(), material: Some(material.to_string()), ..Default::default() }));
-                "положена на выбранное (отменить — Ctrl+Z)"
+                crate::cmds::fill("положена на выбранное (отменить — {key:edit.undo})")
             } else {
-                "выберите грань и возьмите её в «Сменить…»"
+                "выберите грань и возьмите её в «Сменить…»".into()
             }
         }
     }
@@ -1739,7 +1739,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
                     u.decal.shelf = true;
                     u.tool = crate::ui::Tool::Decal;
                 }
-                world.resource_mut::<Actions>().last_ui = Some("Окно-картинка: щёлкните по стене, куда поставить окно; потяните, не отпуская, — размер".into());
+                world.resource_mut::<Actions>().last_ui = Some(crate::cmds::fill("Окно-картинка: нажмите {mouse:left} по стене, куда поставить окно; не отпуская, потяните — так задаётся размер"));
             }
             Ok(json!({"windows": made.iter().map(|(m, t, lit)| json!({"material": m, "title": t, "lit": lit})).collect::<Vec<_>>()}))
         }

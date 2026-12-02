@@ -167,6 +167,6 @@ fn cordon(ui: &mut egui::Ui, ready: bool, actions: &mut crate::actions::Actions,
         }
     });
     if c.edit {
-        ui.add(egui::Label::new(theme::faint("Тяните по земле — новая рамка; квадратные ручки — размер, круглая — переставить; Esc — хватит.")).wrap());
+        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("{mouse:drag} по земле — новая рамка; квадратные ручки — размер, круглая — переставить; Esc — хватит."))).wrap());
     }
 }

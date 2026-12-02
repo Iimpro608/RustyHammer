@@ -117,7 +117,7 @@ pub fn ru(e: &str) -> String {
         ("select a brush first", "сначала выберите блок"),
         ("no brushes selected", "блоки не выбраны"),
         ("no brush there", "в этой точке нет блока"),
-        ("no faces selected", "грани не выбраны — щёлкните по грани"),
+        ("no faces selected", "грани не выбраны — нажмите {mouse:left} по грани"),
         ("no face there", "в этой точке нет грани"),
         ("nothing to copy", "нечего копировать — сначала выберите вещь"),
         ("nothing to focus on", "не на что смотреть — сначала выберите вещь"),
@@ -155,7 +155,7 @@ pub fn ru(e: &str) -> String {
         ("scale must be", "размер — от 0,01 до 100"),
     ];
     if let Some((_, ru)) = PLAIN.iter().find(|(en, _)| l.contains(en)) {
-        return (*ru).to_string();
+        return crate::cmds::fill(ru);
     }
     e.to_string()
 }

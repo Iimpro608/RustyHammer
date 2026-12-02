@@ -298,12 +298,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
                     theme::mark(ui.ctx(), format!("res:item:{k}"), rect);
                     theme::mark(ui.ctx(), format!("res:{}", e.rel), rect);
                     let what = match e.kind {
-                        Kind::Model => "Щелчок — поставить на карту",
-                        Kind::Material | Kind::Texture => "Щелчок — покрасить выбранные грани или блоки",
-                        Kind::Sound => "Щелчок — поставить звук на карту",
+                        Kind::Model => "Нажмите — поставить на карту",
+                        Kind::Material | Kind::Texture => "Нажмите — покрасить выбранные грани или блоки",
+                        Kind::Sound => "Нажмите — поставить звук на карту",
                     };
                     let size = content::mb(e.bytes);
-                    let resp = resp.on_hover_text(format!("{}\n{} · {size}{}\n{what} · ПКМ — ещё", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default()));
+                    let resp = resp.on_hover_text(format!("{}\n{} · {size}{}\n{what} · {}", e.rel, e.kind.ru(), used.map(|v| format!(" · на карте: {}", v.len())).unwrap_or_default(), crate::cmds::fill("{mouse:right} — ещё")));
                     if resp.clicked() {
                         match e.kind {
                             Kind::Model => place = Some(e.rel.clone()),
@@ -364,7 +364,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: Opt
     if let Some(m) = paint {
         if sel.ids.is_empty() && u.tool != Tool::Faces {
             u.tool = Tool::Faces;
-            actions.last_ui = Some("Выберите грань (или блок) и щёлкните материал ещё раз — или возьмите его в «Сменить…»".into());
+            actions.last_ui = Some("Выберите грань (или блок) и нажмите на материал ещё раз — или возьмите его в «Сменить…»".into());
         } else {
             push(actions, json!({"cmd": "face", "op": "material", "material": m}));
         }
@@ -429,7 +429,7 @@ pub fn workshop_block(ui: &mut egui::Ui, actions: &mut Actions, at: &str) {
                 push(actions, json!({"cmd": "focus"}));
             }
             if w.packed {
-                let b = mark_btn(ui, "Не вкладывать", &format!("{at}:ws_unpack")).on_hover_text("Модели останутся в аддонах; игрокам без них они будут ошибкой. Отменить — Ctrl+Z");
+                let b = mark_btn(ui, "Не вкладывать", &format!("{at}:ws_unpack")).on_hover_text(crate::cmds::fill("Модели останутся в аддонах; игрокам без них они будут ошибкой. Отменить — {key:edit.undo}"));
                 if b.clicked() {
                     push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": false}));
                 }
@@ -437,7 +437,7 @@ pub fn workshop_block(ui: &mut egui::Ui, actions: &mut Actions, at: &str) {
                 if mark_btn(ui, "Отмена", &format!("{at}:ws_no")).clicked() {
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
-                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text("Отменить — Ctrl+Z").clicked() {
+                if mark_btn(ui, "Да, вложить", &format!("{at}:ws_yes")).on_hover_text(crate::cmds::fill("Отменить — {key:edit.undo}")).clicked() {
                     push(actions, json!({"cmd": "assets", "op": "pack_workshop", "on": true}));
                     ui.ctx().data_mut(|d| d.remove::<bool>(ask));
                 }
@@ -526,14 +526,14 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             ui.label("Для чего");
             ui.horizontal_wrapped(|ui| {
                 for (u, code, label, tip) in [
-                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: щёлкните грань и выберите текстуру"),
+                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
                     (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
                     (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
                 ] {
                     let on = edit.usage == u;
                     let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
                     theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
-                    if b.on_hover_text(tip).clicked() {
+                    if b.on_hover_text(crate::cmds::fill(tip)).clicked() {
                         edit.usage = u;
                         if u == Use::Ground && edit.surface == "rock" {
                             edit.surface = "dirt".into();

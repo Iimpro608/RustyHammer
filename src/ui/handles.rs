@@ -1174,7 +1174,7 @@ pub fn paint(ctx: &egui::Context, h: &mut Handles, zoom: f32, view: egui::Rect) 
                 ui.horizontal(|ui| {
                     let r = ui.label(egui::RichText::new(format!("над землёй: {}", crate::names::num(a as f64, 0))).size(12.5).color(theme::TEXT));
                     theme::mark(ui.ctx(), "lift:tag", r.rect);
-                    let b = ui.small_button("на землю").on_hover_text("Опустить на то, что под ней (End)");
+                    let b = ui.small_button("на землю").on_hover_text(crate::cmds::fill("Опустить на то, что под ней ({key:sel.ground})"));
                     theme::mark(ui.ctx(), "lift:ground", b.rect);
                     down = b.clicked();
                 });

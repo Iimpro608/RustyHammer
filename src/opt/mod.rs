@@ -622,7 +622,7 @@ fn drive(world: &mut World) {
         let note = match r {
             Ok(n) => {
                 crate::wlog!("рельеф: проще {n} участков");
-                format!("Сделано: {} рельефа проще. Отменить — Ctrl+Z. Новые цифры будут после сборки.", crate::names::count(n, "участок", "участка", "участков"))
+                format!("Сделано: {} рельефа проще. Отменить — {}. Новые цифры будут после сборки.", crate::names::count(n, "участок", "участка", "участков"), crate::cmds::kt(crate::cmds::Cmd::Undo))
             }
             Err(e) => format!("Не сделано: {e}"),
         };
@@ -659,7 +659,7 @@ fn run_props(world: &mut World) {
         st.pnote = Some(match r {
             Ok(n) => {
                 crate::wlog!("модели: {} — {n}", k.title());
-                format!("Сделано: «{}» — {}. Отменить — Ctrl+Z.", k.title(), crate::names::count(n, "копия", "копии", "копий"))
+                format!("Сделано: «{}» — {}. Отменить — {}.", k.title(), crate::names::count(n, "копия", "копии", "копий"), crate::cmds::kt(crate::cmds::Cmd::Undo))
             }
             Err(e) => format!("Не сделано: {e}"),
         });
@@ -697,8 +697,9 @@ fn run_lod(world: &mut World) {
                 let m = l.made.as_ref().and_then(|r| r.as_ref().ok()).map(|m| m.model.clone()).unwrap_or_default();
                 crate::wlog!("LOD: {n} копий → {m}");
                 world.resource_mut::<OptState>().pnote = Some(format!(
-                    "Сделано: {} теперь с LOD ({m}). Отменить — Ctrl+Z; файл модели останется в «Ресурсах» среди неиспользуемых.",
-                    crate::names::count(n, "копия", "копии", "копий")
+                    "Сделано: {} теперь с LOD ({m}). Отменить — {}; файл модели останется в «Ресурсах» среди неиспользуемых.",
+                    crate::names::count(n, "копия", "копии", "копий"),
+                    crate::cmds::kt(crate::cmds::Cmd::Undo)
                 ));
                 keep = false;
             }
@@ -731,8 +732,9 @@ fn run_fix(world: &mut World) {
                 let mut st = world.resource_mut::<OptState>();
                 st.done.push(f.piece);
                 st.note = Some(format!(
-                    "Сделано: {} теперь отдельная модель. Отменить — Ctrl+Z. Новые цифры будут после сборки.",
-                    crate::names::count(n, "блок", "блока", "блоков")
+                    "Сделано: {} теперь отдельная модель. Отменить — {}. Новые цифры будут после сборки.",
+                    crate::names::count(n, "блок", "блока", "блоков"),
+                    crate::cmds::kt(crate::cmds::Cmd::Undo)
                 ));
                 keep = false;
             }
@@ -929,7 +931,8 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
         let more = if lost.len() > 4 { format!(" и ещё {}", lost.len() - 4) } else { String::new() };
         let r = ui.label(
             egui::RichText::new(format!(
-                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Проверьте, что файлы этих моделей лежат в «Ресурсах» проекта, и соберите карту ещё раз. Не помогло — верните прежние модели (Ctrl+Z)."
+                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Проверьте, что файлы этих моделей лежат в «Ресурсах» проекта, и соберите карту ещё раз. Не помогло — верните прежние модели ({}).",
+                crate::cmds::kt(crate::cmds::Cmd::Undo)
             ))
             .size(13.0)
             .color(theme::WARN),
@@ -970,7 +973,7 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
                         theme::mark(ui.ctx(), format!("opt:prop:{}:apply", kind.code()), b.rect);
-                        if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                        if b.on_hover_text(crate::cmds::fill("Одним шагом; отменить — {key:edit.undo}")).clicked() {
                             apply = Some(*kind);
                         }
                         let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
@@ -1124,7 +1127,7 @@ fn lod_panel(ui: &mut egui::Ui, l: &lod::Lod, tex: &mut std::collections::HashMa
             }
             let b = ui.add_enabled(made && !busy, egui::Button::new(egui::RichText::new("Поставить на карту").size(13.5)).min_size(egui::vec2(150.0, 32.0)));
             theme::mark(ui.ctx(), "opt:lod:apply", b.rect);
-            if b.on_hover_text("Положить модель в «Ресурсы» и перевести на неё все копии одним шагом; Ctrl+Z вернёт как было").clicked() {
+            if b.on_hover_text(crate::cmds::fill("Положить модель в «Ресурсы» и перевести на неё все копии одним шагом; {key:edit.undo} вернёт как было")).clicked() {
                 *cmd = Some(Some(FixCmd::Apply));
             }
             let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
@@ -1285,7 +1288,7 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let b = ui.add(egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
                 theme::mark(ui.ctx(), "opt:disp:apply", b.rect);
-                if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                if b.on_hover_text(crate::cmds::fill("Одним шагом; отменить — {key:edit.undo}")).clicked() {
                     st.disp_cmd = true;
                 }
             });
@@ -1350,7 +1353,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
             }
             let b = ui.add_enabled(ready.is_ok() && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
             theme::mark(ui.ctx(), "opt:fix:apply", b.rect);
-            if b.on_hover_text("Одним шагом; Ctrl+Z вернёт как было").clicked() {
+            if b.on_hover_text(crate::cmds::fill("Одним шагом; {key:edit.undo} вернёт как было")).clicked() {
                 *cmd = Some(Some(FixCmd::Apply));
             }
             let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));

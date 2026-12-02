@@ -284,7 +284,7 @@ pub fn op(world: &mut World, count: Option<u32>, ring: bool, pick: Option<bool>,
     if ring {
         let (c, n) = {
             let s = state();
-            (s.ring.flatten().ok_or("Сначала щёлкните середину круга на карте")?, s.round)
+            (s.ring.flatten().ok_or_else(|| crate::cmds::fill("Сначала задайте середину круга: {mouse:left} по карте"))?, s.round)
         };
         let (m, tf) = ring_step(c, 360.0 / n as f64);
         let r = if has_brushes {
@@ -478,14 +478,14 @@ pub fn card_ui(ui: &mut bevy_egui::egui::Ui, set: &crate::icons::IconSet, action
     }
     match s.ring {
         None => {
-            let b = theme::chip(ui, set, Some(crate::icons::Icon::RepeatRing), "Копии по кругу…", None, false).on_hover_text("Копии вокруг точки, которую вы щёлкнете на карте: колонны вокруг площади, фонари вокруг фонтана");
+            let b = theme::chip(ui, set, Some(crate::icons::Icon::RepeatRing), "Копии по кругу…", None, false).on_hover_text(crate::cmds::fill("Копии вокруг точки, на которую нажмёте {mouse:left} на карте: колонны вокруг площади, фонари вокруг фонтана"));
             theme::mark(ui.ctx(), "repeat:ring", b.rect);
             if b.clicked() {
                 actions.push(crate::actions::Action::Repeat { count: None, ring: false, pick: Some(true), centre: None, info: false });
             }
         }
         Some(None) => {
-            let r = ui.label(egui::RichText::new("Щёлкните на карте середину круга · Esc — отмена").color(theme::ACCENT));
+            let r = ui.label(egui::RichText::new(crate::cmds::fill("{mouse:left} по карте — середина круга · Esc — отмена")).color(theme::ACCENT));
             theme::mark(ui.ctx(), "repeat:ring_wait", r.rect);
         }
         Some(Some(_)) => {

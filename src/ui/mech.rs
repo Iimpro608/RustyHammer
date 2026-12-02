@@ -1220,7 +1220,16 @@ fn target_at(world: &World, p: Vec2, r: Ray3d) -> Option<u64> {
 /// A mark over every zone that does something on its own: its kind's icon on a tinted disc.
 pub fn zone_marks(ctx: &egui::Context, u: &UiState, cam: &Camera, gt: &GlobalTransform, view_rect: egui::Rect, quiet: bool) {
     use crate::mechzone::ZoneKind as Z;
-    if quiet || u.mech.helpers_off || u.mech.zones.is_empty() {
+    if u.mech.helpers_off || u.mech.zones.is_empty() {
+        return;
+    }
+    if quiet {
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "zone_marks".into()));
+        let g = p.layout_no_wrap(format!("Зон на карте: {} — видны в режиме «Игровое»", u.mech.zones.len()), egui::FontId::proportional(12.5), theme::TEXT_DIM);
+        let r = egui::Rect::from_min_size(egui::pos2(view_rect.left() + 12.0, view_rect.bottom() - 70.0), g.size() + egui::vec2(12.0, 8.0));
+        theme::over_view_box(&p, r, 4.0);
+        p.galley(r.min + egui::vec2(6.0, 4.0), g, theme::TEXT_DIM);
+        theme::mark(ctx, "mech:zones:quiet", r);
         return;
     }
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "zone_marks".into())).with_clip_rect(view_rect);

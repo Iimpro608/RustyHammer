@@ -221,6 +221,9 @@ pub struct ShapeReq {
     /// probe: points (x, y) whose ground, water and inside-ness are wanted.
     #[serde(default)]
     pub at: Option<Vec<[f64; 2]>>,
+    /// set: the record the change was made for; refused when another body is selected by then.
+    #[serde(default)]
+    pub rec: Option<u64>,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -623,6 +626,8 @@ pub fn strip_records(text: &str) -> String {
 /// A body of water made by points, as the water card shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CardInfo {
+    /// The body's record in the map.
+    pub rec: u64,
     pub closed: bool,
     pub points: usize,
     /// Along the line for a river, round the shore for a lake.
@@ -646,7 +651,7 @@ pub fn card_info(ed: &Editor, id: u64) -> Option<CardInfo> {
         length += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
     }
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
-    Some(CardInfo { closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level })
+    Some(CardInfo { rec: rid, closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level })
 }
 
 /// The record whose thing includes brush `id` or which is `id` itself.
@@ -1484,6 +1489,8 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
 /// The road whose piece is `id`: what its card shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoadCard {
+    /// The road's record in the map.
+    pub rec: u64,
     pub points: usize,
     pub length: f64,
     pub width: f64,
@@ -1494,7 +1501,7 @@ pub struct RoadCard {
 }
 
 pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
-    let (_, s, ids) = record_of(ed, id)?;
+    let (rec, s, ids) = record_of(ed, id)?;
     if s.what != What::Road {
         return None;
     }
@@ -1502,7 +1509,7 @@ pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
     let length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
     let pieces = ids.iter().filter(|i| ed.doc.solid(**i).is_some()).count();
-    Some(RoadCard { points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, pieces })
+    Some(RoadCard { rec, points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, pieces })
 }
 
 /// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
@@ -1604,6 +1611,9 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
                 let (r, s, _) = d.sel.clone().ok_or("ничего не выбрано")?;
                 (r, s)
             };
+            if r.rec.is_some_and(|x| x != rec) {
+                return Err("выбрана другая дорога или вода".into());
+            }
             if let Some(w) = r.width {
                 let range = if s.what == What::Road { crate::road::WIDTH } else { WIDTH };
                 let w = w.clamp(*range.start(), *range.end());
@@ -2238,9 +2248,12 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
     ui.horizontal(|ui| {
         ui.label("Ширина");
         let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("road_width").with("typed"))).unwrap_or(r.width);
-        let resp = ui.add(crate::water::in_metres(egui::DragValue::new(&mut v).range(crate::road::WIDTH).speed(4.0))).on_hover_text("Ширина дороги по всей длине");
+        let rec = r.rec;
+        let dv = crate::water::in_metres(egui::DragValue::new(&mut v).range(crate::road::WIDTH).speed(4.0));
+        let t = crate::water::typed_metres(ui, crate::ui::typing::Owner::Ent(rec), "road_width", dv, r.width, move |w| Some(Action::Shape(ShapeReq { op: "set".into(), rec: Some(rec), width: Some(w), ..Default::default() })));
+        let resp = t.resp.on_hover_text("Ширина дороги по всей длине");
         theme::mark(ui.ctx(), "road:width", resp.rect);
-        if crate::water::settled(ui, "road_width", &resp, &mut v) {
+        if !t.typing && crate::water::settled(ui, "road_width", &resp, &mut v) {
             set(actions, ShapeReq { width: Some(v), ..Default::default() });
         }
     });

@@ -51,6 +51,8 @@ pub struct WaterReq {
 /// What the card shows about a selection made only of water.
 #[derive(Clone, Debug, Default)]
 pub struct WaterView {
+    /// A selected piece: the owner of a number typed on the card.
+    pub first: Option<u64>,
     pub count: usize,
     pub level: f64,
     pub bottom: f64,
@@ -271,7 +273,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
             "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
         ));
     }
-    Some(WaterView { count: ids.len(), level, bottom, size, warnings, open_at, shape: None })
+    Some(WaterView { first: ids.first().copied(), count: ids.len(), level, bottom, size, warnings, open_at, shape: None })
 }
 
 /// Lowest ground along the edge of a rectangle (every 32 units), probing from `from` down.
@@ -446,6 +448,7 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
         "level" => {
             let level = r.level.ok_or("level")?;
             let ids = selected(world);
+            still_selected(&ids, &r)?;
             let (solids, top) = {
                 let b = world.resource::<Brushes>();
                 if ids.is_empty() || !ids.iter().all(|id| is_water(b, *id)) {
@@ -478,6 +481,7 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
                 return Err(format!("вода не меньше {MIN_SIDE} ед. в ширину и длину"));
             }
             let ids = selected(world);
+            still_selected(&ids, &r)?;
             let solid = {
                 let b = world.resource::<Brushes>();
                 let [id] = ids[..] else { return Err("размер меняется у воды из одного куска".into()) };
@@ -734,38 +738,36 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
     });
 }
 
-/// A number field's new value is taken while dragging, and when typing ends (each keystroke would re-lay the field
-/// under the cursor).
-fn commit<T: Clone + Default + Send + Sync + 'static>(ui: &egui::Ui, name: &str, rs: &[&egui::Response], v: &mut T) -> bool {
-    let key = egui::Id::new(name).with("typed");
-    if rs.iter().any(|r| r.changed() && (r.dragged() || r.drag_stopped())) {
-        return true;
+/// A level or size asked for given water (a number typed on its card, written late) is made only while that
+/// water is still selected.
+fn still_selected(ids: &[u64], r: &WaterReq) -> Result<(), String> {
+    match r.brush {
+        Some(b) if !ids.contains(&b) => Err("выбрана другая вода".into()),
+        _ => Ok(()),
     }
-    if rs.iter().any(|r| r.changed() && r.has_focus()) {
-        ui.ctx().data_mut(|d| d.insert_temp(key, v.clone()));
-        return false;
-    }
-    if rs.iter().any(|r| r.lost_focus()) {
-        let typed = ui.ctx().data_mut(|d| d.remove_temp::<T>(key));
-        if rs.iter().any(|r| r.changed()) {
-            return true;
-        }
-        if let Some(t) = typed {
-            *v = t;
-            return true;
-        }
-    }
-    false
 }
 
-/// One undo step for a number dragged or typed: an id kept while the field is dragged or being edited.
+/// A dragged number is taken at every step of the drag; a typed one goes through `typed_metres`.
+fn dragged(rs: &[&egui::Response]) -> bool {
+    rs.iter().any(|r| r.changed() && (r.dragged() || r.drag_stopped()))
+}
+
+/// One undo step for a number dragged: an id kept while the field is dragged.
 fn edit_stroke(ui: &egui::Ui, name: &str, rs: &[&egui::Response]) -> Option<u64> {
     let key = egui::Id::new(name);
-    if rs.iter().any(|r| r.drag_started() || r.gained_focus()) {
+    if rs.iter().any(|r| r.drag_started()) {
         ui.ctx().data_mut(|d| d.insert_temp(key, crate::tools::seed_now()));
     }
-    let live = rs.iter().any(|r| r.dragged() || r.drag_stopped() || r.has_focus() || r.lost_focus());
+    let live = rs.iter().any(|r| r.dragged() || r.drag_stopped());
     if live { ui.ctx().data(|d| d.get_temp::<u64>(key)) } else { None }
+}
+
+/// A length of a water or road card in metres, its drag value `dv`: typed into the editor's own text (see
+/// `ui::typing`) and written by `write` (game units in) whatever comes next. The caller handles the drag.
+pub(crate) fn typed_metres(ui: &mut egui::Ui, owner: crate::ui::typing::Owner, key: &str, dv: egui::DragValue<'_>, cur: f64, write: impl FnOnce(f64) -> Option<Action> + Send + 'static) -> crate::ui::typing::Typed {
+    use crate::ui::typing;
+    let k = crate::tools::UNITS_PER_M as f64;
+    typing::num(ui, owner, egui::Id::new(("metres", key)), dv, move || typing::comma(cur / k, 2, " м"), typing::parse_comma(" м"), move |m| write(m * k))
 }
 
 /// Game units as metres, «2,1 м».
@@ -781,14 +783,14 @@ pub(crate) fn in_metres(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
         .suffix(" м")
 }
 
-/// A number that rebuilds the body: kept while dragged or typed, sent once on release or Enter.
+/// A dragged number that rebuilds the body: kept while dragged, sent once on release.
 pub(crate) fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64) -> bool {
     let key = egui::Id::new(name).with("typed");
-    if r.changed() && (r.dragged() || r.has_focus()) {
+    if r.changed() && r.dragged() {
         ui.ctx().data_mut(|d| d.insert_temp(key, *v));
         return false;
     }
-    if r.drag_stopped() || r.lost_focus() {
+    if r.drag_stopped() {
         if let Some(t) = ui.ctx().data_mut(|d| d.remove_temp::<f64>(key)) {
             *v = t;
             return true;
@@ -800,22 +802,29 @@ pub(crate) fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64
 /// The card's part for water made by points: its own width, depth, bank and level, each a rebuild.
 fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView, s: &crate::shape::CardInfo) {
     let set = |actions: &mut crate::actions::Actions, r: crate::shape::ShapeReq| actions.push(Action::Shape(crate::shape::ShapeReq { op: "set".into(), ..r }));
+    let rec = s.rec;
+    let owner = crate::ui::typing::Owner::Ent(rec);
+    let typed = move |q: crate::shape::ShapeReq| Some(Action::Shape(crate::shape::ShapeReq { op: "set".into(), rec: Some(rec), ..q }));
     egui::Grid::new("shape_card").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         if !s.closed {
             ui.label("Ширина");
             let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_width").with("typed"))).unwrap_or(s.width);
-            let r = ui.add(in_metres(egui::DragValue::new(&mut v).range(crate::shape::WIDTH).speed(4.0))).on_hover_text("Ширина реки по всей длине; у точки — тащите её край, когда рисуете");
+            let dv = in_metres(egui::DragValue::new(&mut v).range(crate::shape::WIDTH).speed(4.0));
+            let t = typed_metres(ui, owner, "shape_width", dv, s.width, move |x| typed(crate::shape::ShapeReq { width: Some(x), ..Default::default() }));
+            let r = t.resp.on_hover_text("Ширина реки по всей длине; у точки — тащите её край, когда рисуете");
             theme::mark(ui.ctx(), "shape:width", r.rect);
-            if settled(ui, "shape_width", &r, &mut v) {
+            if !t.typing && settled(ui, "shape_width", &r, &mut v) {
                 set(actions, crate::shape::ShapeReq { width: Some(v), ..Default::default() });
             }
             ui.end_row();
         }
         ui.label("Глубина");
         let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_depth").with("typed"))).unwrap_or(s.depth);
-        let r = ui.add(in_metres(egui::DragValue::new(&mut v).range(crate::shape::DEPTH).speed(2.0))).on_hover_text("Как глубоко выкопано русло под водой");
+        let dv = in_metres(egui::DragValue::new(&mut v).range(crate::shape::DEPTH).speed(2.0));
+        let t = typed_metres(ui, owner, "shape_depth", dv, s.depth, move |x| typed(crate::shape::ShapeReq { depth: Some(x), ..Default::default() }));
+        let r = t.resp.on_hover_text("Как глубоко выкопано русло под водой");
         theme::mark(ui.ctx(), "shape:depth", r.rect);
-        if settled(ui, "shape_depth", &r, &mut v) {
+        if !t.typing && settled(ui, "shape_depth", &r, &mut v) {
             set(actions, crate::shape::ShapeReq { depth: Some(v), ..Default::default() });
         }
         ui.end_row();
@@ -833,9 +842,11 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
         ui.label("Уровень воды");
         ui.horizontal(|ui| {
             let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_level").with("typed"))).unwrap_or(w.level);
-            let r = ui.add(in_metres(egui::DragValue::new(&mut v).speed(1.0))).on_hover_text("Высота глади; русло и берег пересоберутся под неё");
+            let dv = in_metres(egui::DragValue::new(&mut v).speed(1.0));
+            let t = typed_metres(ui, owner, "shape_level", dv, w.level, move |x| typed(crate::shape::ShapeReq { level: Some(x), ..Default::default() }));
+            let r = t.resp.on_hover_text("Высота глади; русло и берег пересоберутся под неё");
             theme::mark(ui.ctx(), "shape:level", r.rect);
-            if settled(ui, "shape_level", &r, &mut v) {
+            if !t.typing && settled(ui, "shape_level", &r, &mut v) {
                 set(actions, crate::shape::ShapeReq { level: Some(v), ..Default::default() });
             }
             for (txt, d, mark) in [("ниже", -16.0, "shape:down"), ("выше", 16.0, "shape:up")] {
@@ -904,10 +915,16 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.horizontal(|ui| {
         // while typing, the field keeps the typed value: reset to the map's it would drop the edit text
         let mut level = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("water_level").with("typed"))).unwrap_or(w.level);
-        let r = ui.add(in_metres(egui::DragValue::new(&mut level).speed(1.0))).on_hover_text("Тяните мышью или впишите высоту. Дно остаётся на месте.");
+        let (first, was) = (w.first, w.level);
+        let dv = in_metres(egui::DragValue::new(&mut level).speed(1.0));
+        let t = match first {
+            Some(b) => typed_metres(ui, crate::ui::typing::Owner::Brush(b), "water_level", dv, was, move |x| Some(Action::Water(WaterReq { op: "level".into(), brush: Some(b), level: Some(x), ..Default::default() }))),
+            None => crate::ui::typing::Typed { resp: ui.add(dv), typing: false },
+        };
+        let r = t.resp.on_hover_text("Тяните мышью или впишите высоту. Дно остаётся на месте.");
         theme::mark(ui.ctx(), "water:level", r.rect);
         let stroke = edit_stroke(ui, "water_level_stroke", &[&r]);
-        if commit(ui, "water_level", &[&r], &mut level) {
+        if !t.typing && dragged(&[&r]) {
             push(actions, WaterReq { op: "level".into(), level: Some(level), stroke, ..Default::default() });
         }
         for (txt, d, mark) in [("ниже", -16.0, "water:down"), ("выше", 16.0, "water:up")] {
@@ -922,15 +939,26 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::section(ui, "Размер");
         ui.horizontal(|ui| {
             let [mut a, mut b] = ui.ctx().data(|d| d.get_temp::<[f64; 2]>(egui::Id::new("water_size").with("typed"))).unwrap_or([sx, sy]);
-            let ra = ui.add(in_metres(egui::DragValue::new(&mut a).range(MIN_SIDE..=32768.0).speed(4.0)));
+            let first = w.first;
+            let side = |ui: &mut egui::Ui, k: usize, v: &mut f64| {
+                let dv = in_metres(egui::DragValue::new(v).range(MIN_SIDE..=32768.0).speed(4.0));
+                match first {
+                    Some(id) => typed_metres(ui, crate::ui::typing::Owner::Brush(id), ["water_size_x", "water_size_y"][k], dv, [sx, sy][k], move |x| {
+                        let mut ab = [sx, sy];
+                        ab[k] = x.max(MIN_SIDE);
+                        Some(Action::Water(WaterReq { op: "size".into(), brush: Some(id), size: Some(ab), ..Default::default() }))
+                    }),
+                    None => crate::ui::typing::Typed { resp: ui.add(dv), typing: false },
+                }
+            };
+            let ta = side(ui, 0, &mut a);
             ui.label("×");
-            let rb = ui.add(in_metres(egui::DragValue::new(&mut b).range(MIN_SIDE..=32768.0).speed(4.0)));
-            theme::mark(ui.ctx(), "water:size_x", ra.rect);
-            theme::mark(ui.ctx(), "water:size_y", rb.rect);
-            let stroke = edit_stroke(ui, "water_size_stroke", &[&ra, &rb]);
-            let mut ab = [a, b];
-            if commit(ui, "water_size", &[&ra, &rb], &mut ab) {
-                push(actions, WaterReq { op: "size".into(), size: Some(ab), stroke, ..Default::default() });
+            let tb = side(ui, 1, &mut b);
+            theme::mark(ui.ctx(), "water:size_x", ta.resp.rect);
+            theme::mark(ui.ctx(), "water:size_y", tb.resp.rect);
+            let stroke = edit_stroke(ui, "water_size_stroke", &[&ta.resp, &tb.resp]);
+            if !ta.typing && !tb.typing && dragged(&[&ta.resp, &tb.resp]) {
+                push(actions, WaterReq { op: "size".into(), size: Some([a, b]), stroke, ..Default::default() });
             }
         });
     } else {

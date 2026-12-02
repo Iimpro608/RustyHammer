@@ -239,6 +239,22 @@ pub fn field<N: Numeric>(ui: &mut Ui, mark: &str, v: &mut N, range: RangeInclusi
     .inner
 }
 
+/// `field` for a number of the map (`owner`'s): dragged, or typed into the editor's own text (see `typing`) and
+/// written by `write` whatever comes next. The caller writes a drag.
+#[allow(clippy::too_many_arguments)]
+pub fn typed_field(ui: &mut Ui, mark: &str, owner: super::typing::Owner, v: &mut f64, range: RangeInclusive<f64>, speed: f64, decimals: usize, suffix: &'static str, write: impl FnOnce(f64) -> Option<crate::actions::Action> + Send + 'static) -> super::typing::Typed {
+    let shown = *v;
+    let (lo, hi) = (*range.start(), *range.end());
+    let dv = egui::DragValue::new(v).range(range).speed(speed).max_decimals(decimals).suffix(suffix);
+    let t = ui
+        .allocate_ui(egui::vec2(FIELD_W, CELL_H), |ui| {
+            super::typing::num(ui, owner, egui::Id::new(("typed_field", mark)), dv, move || super::typing::comma(shown, decimals, suffix), super::typing::parse_comma(suffix), move |x| write(x.clamp(lo, hi)))
+        })
+        .inner;
+    theme::mark(ui.ctx(), mark.to_string(), t.resp.rect);
+    t
+}
+
 /// A slider that fills the value column, its number box at the end.
 pub fn slider<N: Numeric>(ui: &mut Ui, mark: &str, v: &mut N, range: RangeInclusive<N>, step: f64, suffix: &str) -> Response {
     let room = ui.available_width();

@@ -844,10 +844,10 @@ impl Action {
         "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab",
     ];
 
-    /// Saving, building, opening another map or selecting another thing: a number typed into a card and not yet
-    /// taken with Enter is taken first, for the thing it was typed for.
+    /// Saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
+    /// yet taken with Enter is written first, for the thing it was typed for.
     pub fn leaves_fields(&self) -> bool {
-        matches!(self, Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit)
+        matches!(self, Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
     }
 
     fn needs_scene(&self) -> bool {
@@ -922,9 +922,6 @@ pub struct Actions {
     tx: mpsc::Sender<Pending>,
     rx: Mutex<mpsc::Receiver<Pending>>,
     queue: VecDeque<Pending>,
-    /// Actions that leave what a field is typed into (save, build, open, select), held until the field has
-    /// written what was typed for its own thing; then they run after that write, in their order.
-    held: Option<VecDeque<Pending>>,
     job: Option<Job>,
     /// A window shot taken while a map loads, so the loading screen itself can be checked.
     side: Option<Job>,
@@ -975,7 +972,7 @@ impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
         Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(),
-            held: None, job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+            job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1486,6 +1483,16 @@ fn replaces_map(a: &Action) -> bool {
         Action::Open { .. } | Action::NewMap(_) => true,
         Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
         _ => false,
+    }
+}
+
+/// An action run at once, outside the queue: a typed number written before what comes next sees the map.
+pub fn run_now(world: &mut World, action: Action) {
+    if let Some(job) = execute(world, Pending { action, reply: None }) {
+        let mut a = world.resource_mut::<Actions>();
+        if a.job.is_none() {
+            a.job = Some(job);
+        }
     }
 }
 
@@ -3247,27 +3254,12 @@ pub fn run_actions(world: &mut World) {
             return;
         }
     }
-    // what was typed into a field goes in before the action that leaves it
-    // the start screen has no cards: nothing to wait for there
-    let written = world.get_resource::<crate::app::Session>().is_some_and(|s| s.start) || world.get_resource::<crate::ui::UiState>().is_none_or(|u| u.fields_written());
-    if written {
-        if let Some(held) = world.resource_mut::<Actions>().held.take() {
-            world.resource_mut::<Actions>().queue.extend(held);
-        }
-    }
+    // a number typed and taken (Enter, the field left) is written before anything queued after it
+    crate::ui::typing::flush_done(world);
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
-        if world.resource::<Actions>().held.is_some() {
-            return;
-        }
-        if !written && world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
-            let mut a = world.resource_mut::<Actions>();
-            let rest = std::mem::take(&mut a.queue);
-            a.held = Some(rest);
-            if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
-                u.drop_focus();
-            }
-            return;
+        if world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
+            crate::ui::typing::flush(world);
         }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
         let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();

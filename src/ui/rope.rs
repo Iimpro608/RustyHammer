@@ -440,15 +440,17 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
             Some((i, v)) if i == id => v,
             _ => r.width as f32,
         };
-        let resp = ui.add(egui::DragValue::new(&mut w).range(0.5..=64.0).speed(0.1).custom_formatter(|n, _| super::prop::metres(n)).custom_parser(super::prop::parse_len)).on_hover_text("Толщина верёвки; потяните мышью или введите число в метрах");
+        let cur = r.width;
+        let dv = egui::DragValue::new(&mut w).range(0.5..=64.0).speed(0.1).custom_formatter(|n, _| super::prop::metres(n)).custom_parser(super::prop::parse_len);
+        let t = super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("rope:typed", id)), dv, || super::prop::metres(cur), super::prop::parse_len, move |x| {
+            Some(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(x.clamp(0.5, 64.0)), kind: None, wind: None }))
+        });
+        let resp = t.resp.on_hover_text("Толщина верёвки; потяните мышью или введите число в метрах");
         theme::mark(ui.ctx(), "rope:width", resp.rect);
-        if resp.dragged() || (resp.has_focus() && resp.changed()) {
+        // typing is taken by the field itself; here only a drag
+        if !t.typing && resp.dragged() {
             u.rope.width_edit = Some((id, w));
-        }
-        let cancel = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if cancel {
-            u.rope.width_edit = None;
-        } else if resp.drag_stopped() || resp.lost_focus() || (resp.changed() && !resp.dragged() && !resp.has_focus()) {
+        } else if !t.typing && (resp.drag_stopped() || (resp.changed() && !resp.dragged() && !resp.has_focus())) {
             u.rope.width_edit = None;
             if (w as f64 - r.width).abs() > 0.01 {
                 actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(w as f64), kind: None, wind: None }));

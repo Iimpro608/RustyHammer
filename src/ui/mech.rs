@@ -180,6 +180,41 @@ fn index<'a>(m: &'a mut MechUi, ed: &Editor) -> &'a Index {
     m.ix.as_ref().unwrap()
 }
 
+/// The action that writes `pairs` to `id`.
+fn io_set(id: u64, pairs: &[(&str, String)]) -> Action {
+    let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone()))).collect();
+    Action::Io(IoReq::Set { id, kv })
+}
+
+/// What a number field of the cards shows, as the drag value does.
+fn shown(v: f64, suffix: &str) -> String {
+    match suffix {
+        LEN => super::prop::metres(v),
+        SPEED => format!("{}/с", super::prop::metres(v)),
+        s => super::typing::comma(v, 1, s),
+    }
+}
+
+/// How a typed number of that unit is read.
+fn reader(suffix: &str) -> Box<dyn Fn(&str) -> Option<f64> + Send> {
+    match suffix {
+        LEN => Box::new(super::prop::parse_len),
+        SPEED => Box::new(|t: &str| super::prop::parse_len(t.trim().trim_end_matches("/с"))),
+        s => {
+            let s = s.trim().to_string();
+            Box::new(move |t: &str| {
+                let t = t.trim();
+                let t = if s.is_empty() { t } else { t.trim_end_matches(s.as_str()) };
+                super::prop::finite(&t.trim().replace(',', "."))
+            })
+        }
+    }
+}
+
+fn typed_id(id: u64, key: &str) -> egui::Id {
+    egui::Id::new(("mech:typed", id, key.to_string()))
+}
+
 fn set(actions: &mut Actions, id: u64, pairs: &[(&str, String)]) {
     let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone()))).collect();
     actions.push(Action::Io(IoReq::Set { id, kv }));
@@ -213,12 +248,20 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
     };
     // a value from the file outside the range is shown clamped, not written back clamped
     let outside = !range.contains(&(cur as f32));
-    let r = ui.horizontal(|ui| {
-        let r = ui.add(unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix)).on_hover_text(tip);
-        quiet_units(ui, v, suffix);
-        r
+    let (lo, hi) = (*range.start() as f64, *range.end() as f64);
+    let t = ui.horizontal(|ui| {
+        let dv = unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix);
+        let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, key), dv, || shown(cur, suffix), reader(suffix), move |x| Some(io_set(id, &[(key, fmt_num(x.clamp(lo, hi) as f32))])));
+        if !t.typing {
+            quiet_units(ui, v, suffix);
+        }
+        t
     }).inner;
+    let r = t.resp.on_hover_text(tip);
     theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
+    if t.typing {
+        return;
+    }
     let taken = held(ui, &r, &mut m.drag, id, key, v);
     let touched = r.drag_stopped() || r.lost_focus();
     if taken && (!outside || touched) {
@@ -642,13 +685,18 @@ fn lift(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
             Some((i, "lip", x)) if i == id => x,
             _ => mech::lift_travel(h, v.lo, v.hi) as f32,
         };
-        let r = ui.horizontal(|ui| {
-            let r = ui.add(unit_value(egui::DragValue::new(&mut up).range(8.0..=8192.0).speed(1.0), LEN)).on_hover_text("Сколько проедет вверх от нижней остановки");
-            quiet_units(ui, up, LEN);
-            r
+        let cur_up = up as f64;
+        let t = ui.horizontal(|ui| {
+            let dv = unit_value(egui::DragValue::new(&mut up).range(8.0..=8192.0).speed(1.0), LEN);
+            let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "travel"), dv, || shown(cur_up, LEN), reader(LEN), move |x| Some(io_set(id, &[("lip", fmt_num((span - x.clamp(8.0, 8192.0)) as f32))])));
+            if !t.typing {
+                quiet_units(ui, up, LEN);
+            }
+            t
         }).inner;
+        let r = t.resp.on_hover_text("Сколько проедет вверх от нижней остановки");
         theme::mark(ui.ctx(), "mech:num:travel", r.rect);
-        let taken = held(ui, &r, &mut u.mech.drag, id, "lip", up);
+        let taken = !t.typing && held(ui, &r, &mut u.mech.drag, id, "lip", up);
         if taken {
             u.mech.drag = None;
             set(actions, id, &[("lip", fmt_num((span - up as f64) as f32))]);
@@ -728,13 +776,19 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
                         Some((i, "lip", x)) if i == id => x,
                         _ => (span - lip) as f32,
                     };
-                    let r = ui.horizontal(|ui| {
-                        let r = ui.add(unit_value(egui::DragValue::new(&mut dist).range(1.0..=(span.max(2.0) as f32 * 2.0)).speed(1.0), LEN)).on_hover_text("Сколько проедет");
-                        quiet_units(ui, dist, LEN);
-                        r
+                    let cur_d = dist as f64;
+                    let top = span.max(2.0) * 2.0;
+                    let t = ui.horizontal(|ui| {
+                        let dv = unit_value(egui::DragValue::new(&mut dist).range(1.0..=(span.max(2.0) as f32 * 2.0)).speed(1.0), LEN);
+                        let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "distance"), dv, || shown(cur_d, LEN), reader(LEN), move |x| Some(io_set(id, &[("lip", fmt_num((span - x.clamp(1.0, top)) as f32))])));
+                        if !t.typing {
+                            quiet_units(ui, dist, LEN);
+                        }
+                        t
                     }).inner;
+                    let r = t.resp.on_hover_text("Сколько проедет");
                     theme::mark(ui.ctx(), "mech:num:distance", r.rect);
-                    let taken = held(ui, &r, &mut u.mech.drag, id, "lip", dist);
+                    let taken = !t.typing && held(ui, &r, &mut u.mech.drag, id, "lip", dist);
                     if taken {
                         u.mech.drag = None;
                         set(actions, id, &[("lip", fmt_num((span - dist as f64) as f32))]);
@@ -905,9 +959,11 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         }
         if let crate::mechfix::Restore::After(s) = back {
             let mut v = s;
-            let r = ui.add(comma(egui::DragValue::new(&mut v).range(1.0..=3600.0).speed(1.0), " с"));
+            let dv = comma(egui::DragValue::new(&mut v).range(1.0..=3600.0).speed(1.0), " с");
+            let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "fix_secs"), dv, || shown(s as f64, " с"), reader(" с"), move |x| Some(Action::Mech(MechReq::Restore { id, mode: "after".into(), secs: Some(x.clamp(1.0, 3600.0) as f32) })));
+            let r = t.resp;
             theme::mark(ui.ctx(), "mech:fix:secs", r.rect);
-            if committed(&r) && (v - s).abs() > 0.01 {
+            if !t.typing && committed(&r) && (v - s).abs() > 0.01 {
                 actions.push(Action::Mech(MechReq::Restore { id, mode: "after".into(), secs: Some(v) }));
             }
         }
@@ -1442,12 +1498,25 @@ fn pair_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, p: [u64
         Some((i, k, v)) if i == p[0] && k == key => v,
         _ => cur as f32,
     };
-    let r = ui.horizontal(|ui| {
-        let r = ui.add(unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix)).on_hover_text(tip);
-        quiet_units(ui, v, suffix);
-        r
+    let (lo, hi) = (*range.start() as f64, *range.end() as f64);
+    let t = ui.horizontal(|ui| {
+        let dv = unit_value(egui::DragValue::new(&mut v).range(range).speed(1.0).max_decimals(1), suffix);
+        let write = move |x: f64| {
+            let x = fmt_num(x.clamp(lo, hi) as f32);
+            let sets = p.iter().map(|i| (*i, [(key.to_string(), serde_json::Value::String(x.clone()))].into_iter().collect::<serde_json::Map<_, _>>())).collect();
+            Some(Action::Mech(MechReq::Keys { sets }))
+        };
+        let t = super::typing::num(ui, super::typing::Owner::Ent(p[0]), typed_id(p[0], key), dv, || shown(cur, suffix), reader(suffix), write);
+        if !t.typing {
+            quiet_units(ui, v, suffix);
+        }
+        t
     }).inner;
+    let r = t.resp.on_hover_text(tip);
     theme::mark(ui.ctx(), format!("mech:num:{key}"), r.rect);
+    if t.typing {
+        return;
+    }
     let taken = held(ui, &r, &mut m.drag, p[0], key, v);
     if taken {
         m.drag = None;
@@ -1537,8 +1606,15 @@ fn rpm_number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64,
         Some((i, k, v)) if i == id && k == "rpm" => v,
         _ => cur as f32,
     };
-    let r = ui.add(comma(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1), " об/мин")).on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
+    let dv = comma(egui::DragValue::new(&mut v).range(0.5..=600.0).speed(0.2).max_decimals(1), " об/мин");
+    let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "rpm"), dv, || shown(cur, " об/мин"), reader(" об/мин"), move |x| {
+        Some(io_set(id, &[(key, fmt_num((x.clamp(0.5, 600.0) * crate::mechspin::DEG_PER_RPM) as f32))]))
+    });
+    let r = t.resp.on_hover_text("Оборотов в минуту: 10 — колесо мельницы, 300 — вентилятор");
     theme::mark(ui.ctx(), "mech:num:rpm", r.rect);
+    if t.typing {
+        return;
+    }
     let taken = held(ui, &r, &mut m.drag, id, "rpm", v);
     if taken {
         m.drag = None;
@@ -1752,9 +1828,14 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
                 Some((i, "n", v)) if i == id => v,
                 _ => c.max as f32,
             };
-            let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=100.0).speed(0.2).max_decimals(0));
+            let dv = egui::DragValue::new(&mut v).range(1.0..=100.0).speed(0.2).max_decimals(0);
+            let s2 = srcs.clone();
+            let t = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "count_n"), dv, || c.max.to_string(), reader(""), move |x| {
+                Some(Action::Mech(MechReq::Count { id, sources: s2, all: false, n: Some(x.round().clamp(1.0, 100.0) as u32), act: None, reset: None, remove: false }))
+            });
+            let r = t.resp;
             theme::mark(ui.ctx(), "mech:count:n", r.rect);
-            let taken = held(ui, &r, &mut u.mech.count_drag, id, "n", v);
+            let taken = !t.typing && held(ui, &r, &mut u.mech.count_drag, id, "n", v);
             if taken {
                 u.mech.count_drag = None;
                 if v.round() as u32 != c.max {
@@ -1776,9 +1857,15 @@ fn count_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &E
                     Some((i, "reset", v)) if i == id => v,
                     _ => t,
                 };
-                let r = ui.add(comma(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1), " с"));
+                let dv = comma(egui::DragValue::new(&mut v).range(1.0..=600.0).speed(0.2).max_decimals(1), " с");
+                let (s2, all) = (srcs.clone(), c.all);
+                let secs = t;
+                let tf = super::typing::num(ui, super::typing::Owner::Ent(id), typed_id(id, "count_reset"), dv, || shown(secs as f64, " с"), reader(" с"), move |x| {
+                    Some(Action::Mech(MechReq::Count { id, sources: s2, all, n: None, act: None, reset: Some(x.clamp(1.0, 600.0) as f32), remove: false }))
+                });
+                let r = tf.resp;
                 theme::mark(ui.ctx(), "mech:count:secs", r.rect);
-                let taken = held(ui, &r, &mut u.mech.count_drag, id, "reset", v);
+                let taken = !tf.typing && held(ui, &r, &mut u.mech.count_drag, id, "reset", v);
                 if taken {
                     u.mech.count_drag = None;
                     if (v - t).abs() > 0.01 {

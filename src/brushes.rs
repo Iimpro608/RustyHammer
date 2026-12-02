@@ -2837,6 +2837,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             // a brush changes entity by leaving its old place and coming back under a new id in the new one
             let mut solids = Vec::new();
             let mut moved = Vec::new();
+            let mut olds = HashSet::new();
+            let new_owner;
             {
                 let mut ed = world.resource_mut::<Editor>();
                 let owner = if r.op == "tie" {
@@ -2844,6 +2846,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 } else {
                     SolidOwner::World
                 };
+                new_owner = owner.entity();
                 for id in &ids {
                     let (Some(text), Some(old)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
                     if brushedit::has_disp(&text) || (r.op == "to_world" && old == SolidOwner::World) {
@@ -2851,6 +2854,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     }
                     let nid = ed.doc.alloc_id();
                     let text = crate::reshape::with_new_ids(&text, nid, || ed.doc.alloc_id());
+                    olds.extend(old.entity());
                     solids.push((*id, None, old));
                     solids.push((nid, Some(text), owner.clone()));
                     moved.push(nid);
@@ -2861,6 +2865,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let label = if r.op == "tie" { format!("Блоки в {class}") } else { "Блоки в мир".to_string() };
             let (moved, parts) = apply_hand_edit(world, &label, solids, &moved)?;
+            crate::rope::rehang(world, &olds, new_owner);
             crate::mechcount::tidy(world)?;
             select(world, moved.clone(), false, None, None);
             let mut v = info(world)?;
@@ -3921,16 +3926,27 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
                 let hid = egui::Id::new(("brush_height", *id));
                 let cur = v.hi[2] - v.lo[2];
                 let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
-                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани");
-                theme::mark(ui.ctx(), "brush:height", r.rect);
-                if r.drag_stopped() || r.lost_focus() {
-                    ui.data_mut(|d| d.remove::<f64>(hid));
-                    if (h - cur).abs() >= 0.5 {
-                        // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
-                        let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(*id), dist: Some(h.round()), ..Default::default() } };
-                        actions.push(Action::Brush(req));
+                let (bid, flat) = (*id, v.flat_top);
+                // the action for a height, for this block whatever is picked when it is written; a level top
+                // moves as a face (a built wall keeps its recipe), any other shape stretches
+                let height_req = move |h: f64| -> Option<Action> {
+                    let h = h.clamp(1.0, 16384.0).round();
+                    if (h - cur).abs() < 0.5 {
+                        return None;
                     }
-                } else if r.changed() || r.dragged() || r.has_focus() {
+                    let req = if flat { BrushReq { op: "face_toward".into(), brush: Some(bid), normal: Some([0.0, 0.0, 1.0]), dist: Some(h - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(bid), dist: Some(h), ..Default::default() } };
+                    Some(Action::Brush(req))
+                };
+                let dv = egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.");
+                let t = crate::ui::typing::num(ui, crate::ui::typing::Owner::Brush(bid), hid, dv, || format!("{} ед.", cur.round()), |s: &str| crate::ui::prop::finite(s.trim().trim_end_matches("ед.").trim().replace(',', ".").as_str()), height_req);
+                let r = t.resp.on_hover_text("Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани");
+                theme::mark(ui.ctx(), "brush:height", r.rect);
+                if !t.typing && r.drag_stopped() {
+                    ui.data_mut(|d| d.remove::<f64>(hid));
+                    if let Some(a) = height_req(h) {
+                        actions.push(a);
+                    }
+                } else if !t.typing && r.dragged() {
                     ui.data_mut(|d| d.insert_temp(hid, h));
                 }
             }

@@ -170,7 +170,8 @@ def pick_house():
     ed.key('Escape', frames=4)
     cam([-40, -620, F + 380], [32, 90])
     q = px((-128, -40, F + 70))
-    ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'wait': 3}, {'click': 'left'}, frames=10)
+    # the gap by the clock: three frames on an editor drawing a few frames a second are past a double click
+    ed.inp({'move': q}, {'wait': 2}, {'click': 'left'}, {'sleep': 120}, {'click': 'left'}, frames=10)
     PICKS[0] += 1
     if len(binfo()['ids']) < 4:
         # a busy machine can stretch the two clicks past a double click: Ctrl+click takes the house too

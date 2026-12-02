@@ -947,7 +947,13 @@ pub fn system(
             "asking": s.confirm.is_some(),
             "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
             "rects": theme::marks_json(&rects),
+            "typing": u.typing,
+            "egui_focused": ctx.input(|i| i.focused),
+            "caret": ctx.text_edit_focused(),
         });
+        if crate::input::port_only() {
+            crate::ui::check_strip(&ctx);
+        }
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());

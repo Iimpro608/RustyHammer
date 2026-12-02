@@ -247,9 +247,23 @@ def gpu_modules(pid):
     return mods, bad
 
 
+def handle_centre(ed, timeout=5):
+    """The centre handle once it stays put: a selection from outside the view flies the camera to it, and the
+    handle drawn before the flight ends is not where the press lands."""
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        c = (ed.call(cmd='ui').get('handles') or {}).get('centre')
+        if c and last and max(abs(c[0] - last[0]), abs(c[1] - last[1])) < 0.5:
+            return c
+        last = c
+        time.sleep(0.25)
+    return last
+
+
 def drag_handle(ed, dx, dy):
     """Pulls the selection's centre handle by real mouse input."""
-    c = until('handles', lambda: (ed.call(cmd='ui').get('handles') or {}).get('centre'), 5)
+    c = handle_centre(ed)
     ed.inp({'move': c}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [c[0] + dx, c[1] + dy], 'frames': 10}}, {'wait': 3}, {'release': 'left'}, frames=6)
 
 
@@ -380,11 +394,13 @@ try:
 
     # ---------------------------------------------------------------- a client dies mid-edit and comes back
     A.call(cmd='select', ids=[102])
+    # from the camera of the lamp steps 102 sits up under the «Свет» bar of the mode a selected light opens
+    A.call(cmd='camera', pos=[384, 60, 220], ang=[30, 90])
     A.settle(3)
     o102 = A.origin(102)
     drag_handle(A, -60, 0)
     done = A.origin(102)
-    c = until('handles', lambda: (A.call(cmd='ui').get('handles') or {}).get('centre'), 5)
+    c = handle_centre(A)
     A.inp({'move': c}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [c[0], c[1] + 50], 'frames': 10}}, {'wait': 3}, frames=3)
     mid = A.origin(102)
     time.sleep(0.4)

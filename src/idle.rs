@@ -100,7 +100,7 @@ fn keep_awake(world: &mut World) {
         None if world.resource::<Awake>().0.elapsed() < AFTERGLOW => count("afterglow"),
         None => {
             let asked = world.resource_scope(|world, mut a: Mut<Awake>| a.1.read(world.resource::<Messages<RequestRedraw>>()).count());
-            let focused = world.query::<&Window>().iter(world).any(|w| w.focused);
+            let focused = world.query::<&Window>().iter(world).any(crate::input::in_front);
             if asked > 0 {
                 count("egui asked");
             } else {

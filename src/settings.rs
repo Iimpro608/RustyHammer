@@ -390,7 +390,7 @@ pub fn auto_preset(
 /// Sleeps out the rest of the frame when a limit is set: in front the FPS limit, behind other windows
 /// or minimised the background one.
 pub fn limit(set: Res<Settings>, win: Query<&Window, With<PrimaryWindow>>, mut last: Local<Option<Instant>>) {
-    let focused = win.single().map(|w| w.focused).unwrap_or(true);
+    let focused = win.single().map(crate::input::in_front).unwrap_or(true);
     // the first-start pick measures the machine, not the limit
     let picking = PICKING.load(std::sync::atomic::Ordering::Relaxed);
     let fps = if picking { 0 } else if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit };

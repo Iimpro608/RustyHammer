@@ -123,8 +123,8 @@ impl Tool {
             Tool::Rotate => ("Повернуть", "тяните кольца; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "щелчок по земле, колесо — поворот, выше — потом стрелкой вверх, Esc — хватит"),
             Tool::Light => ("Свет", "щелчок ставит источник, выше или ниже — потом стрелкой, Esc — хватит"),
-            Tool::Thing => ("Игровые", "щелчок по месту ставит выбранную вещь, Esc — хватит"),
-            Tool::Prefab(_) => ("Заготовка", "щелчок по земле или грани ставит копию, R — повернуть, Esc — хватит"),
+            Tool::Thing => ("Игровые", "щелчок по земле ставит выбранный объект, R — повернуть, Esc — закончить"),
+            Tool::Prefab(_) => ("Заготовка", "щелчок по земле или стене ставит копию, R — повернуть, Esc — закончить"),
             Tool::Scatter => ("Рассыпать", "ведите по земле; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "ведите по земле; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "ведите по земле; Shift — стереть, Alt+щелчок — взять модель, колесо — размер"),
@@ -713,7 +713,7 @@ pub(crate) fn cam_control(
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if (matches!(ui.tool, Tool::Place(_) | Tool::Prefab(_)) || (ui.tool == Tool::Thing && ui.thing.kind == "spawn")) && !looking {
+        if matches!(ui.tool, Tool::Place(_) | Tool::Prefab(_) | Tool::Thing) && !looking {
             let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {

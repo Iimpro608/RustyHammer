@@ -3808,15 +3808,15 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if b(ui, Icon::Hide, crate::ui::hidden_tip(), crate::cmds::Cmd::Hide, "brush:hide") {
             actions.push(req("hide"));
         }
-        let (r, _) = theme::icon_button_key(ui, set, Icon::PrefabSave, "Запомнить как заготовку: поставить такую же в любом месте и на другой карте", false, true, 28.0, None);
-        theme::mark(ui.ctx(), "brush:prefab", r.rect);
-        if r.clicked() {
-            crate::prefab::ASK.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
         if b(ui, Icon::Delete, "Удалить", crate::cmds::Cmd::Delete, "brush:delete") {
             actions.push(Action::Brush(BrushReq { op: "delete".into(), ask: Some(true), ..Default::default() }));
         }
     });
+    let r = theme::chip(ui, set, Some(Icon::PrefabSave), "Сохранить как заготовку", None, false).on_hover_text("Такие же блоки потом ставятся из каталога («Мои заготовки») в любом месте и на другой карте");
+    theme::mark(ui.ctx(), "brush:prefab", r.rect);
+    if r.clicked() {
+        crate::prefab::ASK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(h) = v.height {
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
     }
@@ -3932,11 +3932,12 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut name).hint_text("Хижина у дороги").desired_width(170.0));
         theme::mark(ui.ctx(), "brush:name", r.rect);
-        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Имя ищет те же блоки и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
+        if ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Запомнить")).on_hover_text("Только имя: по нему эти блоки потом выбираются в списке ниже, и после пересборки карты").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !name.trim().is_empty()) {
             actions.push(Action::Brush(BrushReq { op: "name".into(), name: Some(name.clone()), ..Default::default() }));
         }
     });
     ui.data_mut(|d| d.insert_temp(id, name));
+    ui.label(theme::faint("Имя — чтобы потом найти и выбрать эти блоки. Чтобы ставить такие же в другом месте — «Сохранить как заготовку» выше."));
     names_list(ui, actions, v);
     ui.add_space(8.0);
     ui.label(theme::faint(if simple { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "Двойной щелчок или Ctrl+щелчок — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." }));

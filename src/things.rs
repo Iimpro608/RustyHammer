@@ -877,3 +877,67 @@ mod tests {
         assert_eq!(wav_loops(b"ID3\x03mp3"), None);
     }
 }
+
+/// The model the game draws for a game object that has one (weapons, ammo, kits, chargers, people); the
+/// editor shows it in place of a marker. A person's own `model` key wins.
+pub fn world_model(e: &crate::doc::Ent) -> Option<String> {
+    let c = e.class().to_ascii_lowercase();
+    if c.starts_with("npc_") {
+        if let Some(m) = e.get("model").filter(|m| m.to_ascii_lowercase().ends_with(".mdl")) {
+            return Some(m.replace('\\', "/").to_ascii_lowercase());
+        }
+    }
+    let m = match c.as_str() {
+        "weapon_smg1" => "models/weapons/w_smg1.mdl",
+        "weapon_shotgun" => "models/weapons/w_shotgun.mdl",
+        "weapon_pistol" => "models/weapons/w_pistol.mdl",
+        "weapon_357" => "models/weapons/w_357.mdl",
+        "weapon_ar2" => "models/weapons/w_irifle.mdl",
+        "weapon_crossbow" => "models/weapons/w_crossbow.mdl",
+        "weapon_rpg" => "models/weapons/w_rocket_launcher.mdl",
+        "weapon_frag" => "models/weapons/w_grenade.mdl",
+        "weapon_crowbar" => "models/weapons/w_crowbar.mdl",
+        "weapon_stunstick" => "models/weapons/w_stunbaton.mdl",
+        "weapon_physcannon" => "models/weapons/w_physics.mdl",
+        "weapon_slam" => "models/weapons/w_slam.mdl",
+        "weapon_bugbait" => "models/weapons/w_bugbait.mdl",
+        "item_ammo_pistol" | "item_ammo_pistol_large" => "models/items/boxsrounds.mdl",
+        "item_ammo_smg1" | "item_ammo_smg1_large" => "models/items/boxmrounds.mdl",
+        "item_ammo_ar2" | "item_ammo_ar2_large" => "models/items/combine_rifle_cartridge01.mdl",
+        "item_ammo_357" | "item_ammo_357_large" => "models/items/357ammo.mdl",
+        "item_box_buckshot" => "models/items/boxbuckshot.mdl",
+        "item_ammo_crossbow" => "models/items/crossbowrounds.mdl",
+        "item_rpg_round" => "models/weapons/w_missile_closed.mdl",
+        "item_ammo_smg1_grenade" => "models/items/ar2_grenade.mdl",
+        "item_ammo_ar2_altfire" => "models/items/combine_rifle_ammo01.mdl",
+        "item_healthkit" => "models/items/healthkit.mdl",
+        "item_healthvial" => "models/healthvial.mdl",
+        "item_battery" => "models/items/battery.mdl",
+        "item_healthcharger" => "models/props_combine/health_charger001.mdl",
+        "item_suitcharger" => "models/props_combine/suit_charger001.mdl",
+        "npc_citizen" => "models/humans/group01/male_07.mdl",
+        "npc_zombie" => "models/zombie/classic.mdl",
+        "npc_fastzombie" => "models/zombie/fast.mdl",
+        "npc_poisonzombie" => "models/zombie/poison.mdl",
+        "npc_zombine" => "models/zombie/zombie_soldier.mdl",
+        "npc_headcrab" => "models/headcrabclassic.mdl",
+        "npc_combine_s" => "models/combine_soldier.mdl",
+        "npc_metropolice" => "models/police.mdl",
+        "npc_antlion" => "models/antlion.mdl",
+        "npc_antlionguard" => "models/antlion_guard.mdl",
+        "npc_barney" => "models/barney.mdl",
+        "npc_alyx" => "models/alyx.mdl",
+        "npc_kleiner" => "models/kleiner.mdl",
+        "npc_eli" => "models/eli.mdl",
+        "npc_monk" => "models/monk.mdl",
+        "npc_vortigaunt" => "models/vortigaunt.mdl",
+        "npc_dog" => "models/dog.mdl",
+        "npc_crow" => "models/crow.mdl",
+        "npc_pigeon" => "models/pigeon.mdl",
+        "npc_manhack" => "models/manhack.mdl",
+        "npc_rollermine" => "models/roller.mdl",
+        "npc_turret_floor" => "models/combine_turrets/floor_turret.mdl",
+        _ => return None,
+    };
+    Some(m.to_string())
+}

@@ -511,7 +511,7 @@ pub fn panel(
                 u.tool = Tool::Thing;
             }
             let n = crate::prefab::items().len();
-            let r = theme::chip(ui, set, Some(Icon::Prefabs), "Мои заготовки", (n > 0).then_some(n), matches!(u.tool, Tool::Prefab(_))).on_hover_text("То, что вы запомнили сами: выберите на карте вещи или блоки и нажмите в карточке «Заготовка»");
+            let r = theme::chip(ui, set, Some(Icon::Prefabs), "Мои заготовки", (n > 0).then_some(n), matches!(u.tool, Tool::Prefab(_))).on_hover_text("То, что вы запомнили сами: выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку»");
             theme::mark(ui.ctx(), "cat:prefabs", r.rect);
             if r.clicked() {
                 u.tool = Tool::Prefab(String::new());

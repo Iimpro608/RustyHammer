@@ -317,7 +317,7 @@ fn marker_color(e: &Ent) -> [u8; 3] {
 }
 
 pub fn kind_of(e: &Ent) -> Kind {
-    match prop_model(e) {
+    match prop_model(e).or_else(|| crate::things::world_model(e)) {
         Some(path) => Kind::Model { path, skin: e.get("skin").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as usize },
         None => Kind::Marker(marker_color(e)),
     }

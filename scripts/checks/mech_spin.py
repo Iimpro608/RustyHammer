@@ -191,14 +191,17 @@ try:
     R.cam([-260, -260, g + 200], [25, 45])
     R.click3((4, 32, g + 72))
     print(ed.shot('10_typed_saved'))
-    # typed, then a click on another thing: that click takes the number for the wheel; the next one picks the other
+    # typed, then a click on another thing: the number goes to the wheel, the same click picks the other part
     R.cclick('mech:num:rpm', frames=4)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '5'}, frames=4)
+    n = len(ed.call(cmd='history')['undo'])
     R.click3((232, 32, g + 8))
+    R.wait(lambda: not ed.ui().get('typing'), 5)
     check(R.head(wheel).get('maxspeed') == '30', f'a click away: the wheel took 5 turns a minute: {R.head(wheel).get("maxspeed")}')
-    check(not ed.ui().get('typing') and ed.rect('mech:num:rpm'), 'that click ends the typing, the wheel card stays')
-    R.click3((232, 32, g + 8))
+    check(len(ed.call(cmd='history')['undo']) == n + 1, 'one undo step')
     other = R.head(R.owner(R.picked()[0]).get('id')) if R.picked() else {}
     check(other.get('classname') == 'func_door_rotating' and other.get('distance') == '45', f'the other part is picked and keeps its own numbers: {other.get("classname")} {other.get("distance")}')
+    R.ctrl('z')
+    check(R.head(wheel).get('maxspeed') == '15', f'one undo: the wheel back to 2,5 turns a minute: {R.head(wheel).get("maxspeed")}')
 finally:
     R.done()

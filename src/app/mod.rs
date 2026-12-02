@@ -719,6 +719,7 @@ fn window_title(s: Res<Session>, ed: Option<Res<Editor>>, mut win: Query<&mut Wi
         }
         _ => NAME.to_string(),
     };
+    let t = if crate::input::port_only() { format!("{t} — {}", crate::input::MARK) } else { t };
     if w.title != t {
         w.title = t;
     }

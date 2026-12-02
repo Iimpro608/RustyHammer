@@ -370,19 +370,22 @@ def clear_stale(env, since=None):
     return gone
 
 
-# the editor takes input only from its port: its window is an ordinary one on a desktop someone works at
+# the editor takes input only from its port: its window is an ordinary one on a desktop someone works at.
+# Only the child's own environment gets it, never this process's or the shell's.
 PORT_ONLY = {'WF_CHECK_INPUT_ONLY': '1'}
 
 
-def _env_of(popen, clear=True):
+def _env_of(popen, clear=True, watch=True):
     """Runs popen() with the port-only input flag added to its env; unless not clear, stale copies are cleared
-    just before the real start."""
+    just before the real start. With watch, the editor ends itself once this process is gone."""
     import subprocess
     real = subprocess.Popen
 
     def spy(*a, **kw):
         env = dict(kw.get('env') or os.environ)
         env.update({k: v for k, v in PORT_ONLY.items() if k not in env})
+        if watch:
+            env.setdefault('WF_CHECK_PARENT', str(os.getpid()))
         kw['env'] = env
         if clear:
             clear_stale(env)
@@ -395,12 +398,13 @@ def _env_of(popen, clear=True):
         subprocess.Popen = real
 
 
-def start(popen, tag='', keep_autosave=False):
+def start(popen, tag='', keep_autosave=False, watch=True):
     """popen() -> Popen of an editor, started only once a GPU slot is ours; the slot follows that process.
-    Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first."""
+    Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first. With watch,
+    the editor ends itself when this process does."""
     slot = take(tag)
     try:
-        proc = _env_of(popen, clear=not keep_autosave)
+        proc = _env_of(popen, clear=not keep_autosave, watch=watch)
     except BaseException:
         slot.release()
         raise
@@ -498,7 +502,7 @@ def _cli(argv):
     opts = [x for x in opts if x != '--keep-autosave']
     o = dict(zip(opts[::2], opts[1::2]))
     proc = start(lambda: subprocess.Popen(cmd, stdout=open(o['--out'], 'w'), stderr=open(o['--err'], 'w'),
-                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]), keep)  # below normal, own group
+                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]), keep, watch=False)  # below normal, own group; this process ends at once
     print(proc.pid, flush=True)
 
 

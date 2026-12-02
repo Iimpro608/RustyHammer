@@ -1,19 +1,16 @@
-//! «Что можно ускорить на этой карте»: one short list at the top of the panel with what each tool below would
-//! find, counted in the background a moment after the map last changed. A row leads to its tool. Nothing is
-//! shown when there is nothing to do.
+//! What each «Оптимизация» tool would find, counted in the background a moment after the map last changed:
+//! the counts on the panel's «Что сделать» rows, a row leads to its tool.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
-use bevy_egui::egui;
 use serde_json::{Value, json};
 
 use crate::actions::{Action, Actions};
 use crate::brushedit;
 use crate::editor::Editor;
-use crate::ui::theme;
 
 use super::hidden::Look;
 
@@ -285,36 +282,4 @@ fn rows(c: &Counts) -> Vec<(&'static str, String)> {
         out.push(("still", format!("Неподвижные модели, поставленные подвижными: {}", c.still)));
     }
     out
-}
-
-pub fn panel(ui: &mut egui::Ui, actions: &mut Actions) {
-    let (counts, busy) = with(|s| (s.counts, s.busy));
-    let Some(c) = counts else {
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(theme::dim("Смотрю, что можно ускорить…"));
-            });
-        }
-        return;
-    };
-    let list = rows(&c);
-    if list.is_empty() {
-        return;
-    }
-    let fr = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new("Что можно ускорить на этой карте").strong());
-        for (key, line) in list {
-            let b = ui.add(egui::Button::new(line).frame(false)).on_hover_text("Перейти к этому разделу и найти");
-            theme::mark(ui.ctx(), format!("opt:summary:{key}"), b.rect);
-            if b.clicked() {
-                go(actions, key);
-            }
-        }
-        if busy {
-            ui.label(theme::faint("пересчитываю…"));
-        }
-    });
-    theme::mark(ui.ctx(), "opt:summary", fr.response.rect);
 }

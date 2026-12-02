@@ -5,8 +5,10 @@ mod actions;
 mod app;
 mod arrange;
 mod assets;
+mod drop;
 mod fgd;
 mod gameobj;
+mod phy;
 mod prefab;
 mod bg;
 mod brush;
@@ -589,6 +591,7 @@ fn main() {
         .insert_resource(settings::Settings::load())
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
+        .init_resource::<drop::Dropping>()
         .init_resource::<tools::Groups>()
         .init_resource::<tools::Clip>()
         .init_resource::<tools::Figures>()
@@ -610,6 +613,7 @@ fn main() {
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
+        .add_systems(Update, drop::tick.after(actions::run_actions))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {

@@ -79,6 +79,13 @@ impl Bvh {
             .chain(self.extra.iter().flat_map(|x| x.tris.iter()))
     }
 
+    /// The triangles of no brush (displacements and other ground); every triangle when they are not told apart.
+    pub fn ground_tris(&self) -> impl Iterator<Item = &[Vec3; 3]> {
+        let core = &self.core;
+        let tagged = !core.ids.is_empty();
+        core.tris.iter().enumerate().filter(move |(i, _)| !tagged || core.ids.get(*i) == Some(&0)).map(|(_, t)| t)
+    }
+
     /// Box around all triangles; `None` when empty.
     pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
         match (self.core.bounds(), self.extra.as_ref().and_then(|e| e.bounds())) {

@@ -7,7 +7,9 @@ plain message; «Набросать» 30 drums settles within bounded time with 
 While a pile falls, Ctrl+Z, Delete and a click in the view are refused with a plain line and the history stays as
 it was; Esc then takes the copies out by their own step. A drum dropped over a lake sinks to its bed; a drum over a
 standing model without a collision shape lands on that model's box; opening another map in the middle of a fall
-leaves the things of the same numbers on the new map where its file puts them.
+leaves the things of the same numbers on the new map where its file puts them. A drag held when a fall starts
+goes back and its release moves nothing; the window's close button during a pile takes the copies out and closes
+without asking, the file untouched.
 Usage: assets_drop.py [scale]"""
 import os, sys, time
 
@@ -277,6 +279,47 @@ try:
     fresh = place_of(ed, [902])
     check(st.get('active') is False, f'the fall ended with the old map: {st}')
     check(same(fresh, {902: start[902]}, 0.0), f'on the new map 902 is where its file puts them: {fresh}')
+
+    # a drag in progress when a fall starts goes back; the button let go after the fall moves nothing
+    ed.call(cmd='camera', pos=[300, 256, 1300], ang=[89.9, 90])
+    ed.settle(10)
+    choose(ed, [900])
+    h0 = len(ed.call(cmd='history')['undo'])
+    at = center_px(ed, 900)
+    ed.inp({'move': at}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [at[0] + 90, at[1]], 'frames': 8}}, {'wait': 2}, frames=3)
+    carried = (ed.call(cmd='ui').get('handles') or {}).get('drag')
+    r = ed.call(cmd='drop', op='start')
+    ed.inp({'drag': {'to': [at[0] + 180, at[1] + 40], 'frames': 8}}, {'wait': 2}, frames=3)
+    after = (ed.call(cmd='ui').get('handles') or {}).get('drag')
+    check(carried is not None and after is None, f'the drum was being carried, and the fall let go of it: {carried} -> {after}')
+    lastd, _ = drop_done(ed)
+    landed = place_of(ed, [900])
+    ed.inp({'drag': {'to': [at[0] + 220, at[1] + 60], 'frames': 4}}, {'release': 'left'}, {'wait': 4}, frames=6)
+    print('drag then fall', carried, json.dumps(r)[:300], flush=True)
+    check(r.get('started') is True, f'the fall starts while the button is held: {r}')
+    hist = ed.call(cmd='history')['undo']
+    check(len(hist) == h0 + 1 and hist[-1]['label'] == 'Уронить', f'one step, the fall, and no move from the drag: {[g["label"] for g in hist[h0:]]}')
+    check(place_of(ed, [900]) == landed, f'letting the button go after the fall moves nothing: {place_of(ed, [900])} vs {landed}')
+    ed.ctrl('z', frames=10)
+    check(same(place_of(ed, [900]), {900: start[900]}, 0.0), f'one Ctrl+Z puts the drum where the file has it: {place_of(ed, [900])}')
+    ed.ctrl('y', frames=10)
+    ed.ctrl('z', frames=10)
+
+    # the window's close button in the middle of a pile: the copies go, the map is as before, the program
+    # closes without asking about changes it never had
+    check(ed.unsaved() is False, 'the map has nothing unsaved before the pile')
+    before = open(vmf2, 'rb').read()
+    pid = ed.proc.pid
+    r = ed.call(cmd='drop', op='scatter', ids=[904], count=20, radius=60.0, seed=3)
+    check(r.get('started') is True and ed.unsaved() is True, f'the pile is falling, its copies make the map unsaved: {str(r)[:200]}')
+    ed.call(cmd='input', steps=['close_window'])
+    try:
+        code = ed.proc.wait(20)
+    except subprocess.TimeoutExpired:
+        code = None
+        ed.shot('5_close_asks')
+    check(code == 0, f'the editor closed by its window button during the fall, without a question: exit {code} (pid {pid})')
+    check(open(vmf2, 'rb').read() == before, 'the map file is untouched')
 finally:
     ed.stop()
 finish()

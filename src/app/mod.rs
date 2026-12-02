@@ -236,7 +236,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (watch_load, poll_dialog, drops).chain().after(crate::actions::run_actions))
         .add_systems(Update, window_title)
         .add_systems(Update, window_icon)
-        .add_systems(Last, remember_on_exit);
+        .add_systems(Last, (crate::drop::on_exit, remember_on_exit).chain());
 }
 
 /// Before anything else reads the data folder.

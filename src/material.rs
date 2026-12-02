@@ -150,13 +150,19 @@ fn dx_test(key: &str) -> Option<bool> {
 }
 
 /// Parameters as the game reads them on this hardware: what a fitting DirectX block sets wins over the
-/// plain ones, blocks for other levels are dropped.
+/// plain ones, a later fitting block over an earlier one, blocks for other levels are dropped. Blocks
+/// inside a fitting block are read the same way.
 fn for_this_hardware(params: Vec<Node>) -> Vec<Node> {
+    within(params, 0)
+}
+
+fn within(params: Vec<Node>, depth: u32) -> Vec<Node> {
     let mut plain = Vec::new();
     let mut over = Vec::new();
     for n in params {
         match (dx_test(&n.key), &n.value) {
-            (Some(true), kv::Value::Block(b)) => over.extend(b.iter().cloned()),
+            // no real material nests these more than a level or two
+            (Some(true), kv::Value::Block(b)) if depth < 8 => over.extend(within(b.clone(), depth + 1)),
             (Some(_), kv::Value::Block(_)) => {}
             _ => plain.push(n),
         }
@@ -259,5 +265,42 @@ mod tests {
         assert_eq!(get("$basetexture").as_deref(), Some("Models/a_noalpha"));
         assert_eq!(get("$bumpmap").as_deref(), Some("a_normal"));
         assert_eq!((dx_test(">=dx90"), dx_test("<dx90"), dx_test("dx95"), dx_test("$color")), (Some(true), Some(false), Some(true), None));
+    }
+
+    fn read(text: &str) -> Vec<Node> {
+        let root = kv::parse(text).into_iter().find(|n| matches!(n.value, kv::Value::Block(_))).unwrap();
+        for_this_hardware(root.children().to_vec())
+    }
+
+    fn value(p: &[Node], k: &str) -> Option<String> {
+        p.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(str::to_string)
+    }
+
+    #[test]
+    fn directx_blocks_inside_a_fitting_block_are_read_too() {
+        let p = read("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"plain\"\n\t\">=dx90\"\n\t{\n\t\t\"$envmap\" \"env_cubemap\"\n\t\t\">=dx90_20b\"\n\t\t{\n\t\t\t\"$basetexture\" \"deep\"\n\t\t\t\"<dx95\"\n\t\t\t{\n\t\t\t\t\"$basetexture\" \"too_old\"\n\t\t\t}\n\t\t}\n\t}\n}\n");
+        assert_eq!(value(&p, "$basetexture").as_deref(), Some("deep"));
+        assert_eq!(value(&p, "$envmap").as_deref(), Some("env_cubemap"));
+        // no block is left over for the shader to stumble on
+        assert!(p.iter().all(|n| dx_test(&n.key).is_none()));
+    }
+
+    #[test]
+    fn of_several_fitting_blocks_the_later_one_wins() {
+        let p = read("\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"plain\"\n\t\"$surfaceprop\" \"metal\"\n\t\">=dx80\"\n\t{\n\t\t\"$basetexture\" \"first\"\n\t\t\"$detail\" \"d1\"\n\t}\n\t\"dx95\"\n\t{\n\t\t\"$BaseTexture\" \"second\"\n\t}\n}\n");
+        assert_eq!(value(&p, "$basetexture").as_deref(), Some("second"));
+        assert_eq!(value(&p, "$detail").as_deref(), Some("d1"));
+        assert_eq!(value(&p, "$surfaceprop").as_deref(), Some("metal"));
+        assert_eq!(p.iter().filter(|n| n.key.eq_ignore_ascii_case("$basetexture")).count(), 1);
+    }
+
+    #[test]
+    fn blocks_for_older_or_newer_cards_change_nothing() {
+        // each pair is a test and its opposite, as materials write them; case does not matter
+        let p = read("\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"plain\"\n\t\"<dx90\"\n\t{\n\t\t\"$basetexture\" \"dx8\"\n\t}\n\t\"<DX90_20B\"\n\t{\n\t\t\"$basetexture\" \"sm2\"\n\t}\n\t\">dx95\"\n\t{\n\t\t\"$basetexture\" \"future\"\n\t}\n\t\"DX80\"\n\t{\n\t\t\"$bumpmap\" \"\"\n\t}\n\t\">=DX90_20B\"\n\t{\n\t\t\"$phong\" \"1\"\n\t}\n}\n");
+        assert_eq!(value(&p, "$basetexture").as_deref(), Some("plain"));
+        assert_eq!(value(&p, "$bumpmap"), None);
+        assert_eq!(value(&p, "$phong").as_deref(), Some("1"));
+        assert_eq!((dx_test("<=DX95"), dx_test(">Dx90"), dx_test(" >=dx90_20b "), dx_test("dx9x")), (Some(true), Some(true), Some(true), None));
     }
 }

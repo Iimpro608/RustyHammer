@@ -1190,6 +1190,10 @@ fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped:
     if collab::active(world) {
         return;
     }
+    // copies thrown by «Набросать» hang in the air until the fall ends: the crash copy waits for it
+    if world.get_resource::<drop::Dropping>().is_some_and(|d| d.active()) {
+        return;
+    }
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let now = (ed.revision, ed.doc.epoch);
     let mut file = None;

@@ -166,17 +166,34 @@ pub fn apply(world: &mut World) {
     }
 }
 
+/// Lets go of whatever the pointer is doing in the views, keeping the tool in hand: a drag goes back, a
+/// sculpt stroke is finished, a frame, a block or a cut line being drawn is forgotten.
+pub fn let_go(world: &mut World) {
+    handles::cancel(world);
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        crate::sculpt::finish(world);
+    }
+    super::frame::end(world);
+    let mut u = world.resource_mut::<UiState>();
+    u.grips.drag = None;
+    u.block = None;
+    u.block_box = None;
+    u.clip = None;
+    u.clip_line = None;
+    u.press = None;
+    u.cut.drag = None;
+    u.stroke = None;
+    u.drag = None;
+    u.extra.ortho.drop_drags();
+}
+
 /// Into mode `m`. With `end_tool` the tool in hand is put down and whatever it was dragging is dropped,
 /// not applied; a tool that brought the mode along stays in hand. With `trim` the selection keeps only
 /// what the new mode picks (a group stays whole while one of its things fits); navigation that chose the
 /// mode for its selection passes false.
 pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
     if end_tool {
-        handles::cancel(world);
-        let stroke = world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some());
-        if stroke {
-            crate::sculpt::finish(world);
-        }
+        let_go(world);
         if let Some(mut b) = world.get_resource_mut::<crate::build::BuildUi>() {
             while b.back() {}
         }
@@ -192,18 +209,8 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
             }
         }
         let mut u = world.resource_mut::<UiState>();
-        u.grips.drag = None;
-        u.block = None;
-        u.block_box = None;
-        u.clip = None;
-        u.clip_line = None;
-        u.press = None;
-        u.cut.drag = None;
-        u.stroke = None;
-        u.drag = None;
         u.overlay.pick = None;
         u.overlay.cycle = None;
-        u.extra.ortho.drop_drags();
         u.tool = Tool::Select;
         u.tg.open = None;
         u.tg.more = false;

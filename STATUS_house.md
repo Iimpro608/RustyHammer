@@ -105,7 +105,7 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
 
 **Map seams (t-junctions, BSP lump 39):** Widows Field uses 64 959 of 65 536 primindices.
 - Parts keep their corners off the edges of neighbouring faces (`geom::RECESS` = 0.5):
-  - sills, lintels and arch wedges stand 0.5 back from the piers' faces and top;
+  - wall pieces no longer stand back: since 2026-12-02 they are flush and meet corner to corner (see «Flush openings» below);
   - floor and ceiling corners are bevelled 0.5 (`geom::clear_corners`);
   - ceilings sit 1 under the wall tops;
   - a wall in a T at both ends (between two rooms) is 0.5 short at top and bottom;
@@ -151,7 +151,8 @@ Every part (one straight wall for now) is its own `func_detail` brush entity. It
   - a whole part moved or turned about the vertical takes its recipe and leaves along in the same undo step; its brushes move to a new entity with the new `rh_part`, and the selection follows;
   - a copy of a whole part is a part of its own at the new place;
   - a whole part deleted takes its leaves;
-  - anything else (part of a part, a tilt or mirror) leaves plain func_detail brushes with no recipe, and their leaves become plain props;
+  - a whole part mirrored keeps its recipe too (see «Mirror of built parts» below);
+  - anything else (part of a part, a tilt) leaves plain func_detail brushes with no recipe, and their leaves become plain props; the answer and the card say how many parts became plain blocks;
   - face and material edits keep the recipe, so a rebuild of that part brings back the recipe's materials;
   - check: `scripts/checks/h_follow.py`.
 - **N13, the leaf tag carries the storey:** `ax,ay;bx,by;at;base`. The old three-field tag is still matched when its wall is rebuilt. `h_resave.py` builds a second room straight above the first, with a door at the same place, and checks that both leaves survive saving and replay.
@@ -437,7 +438,7 @@ Recommendation: B, with A as what «В мир» does if the owner still wants it
 - A mirror keeps the planes facing out: two plane points swap under a matrix with a negative determinant (`Rigid::mirrors`). Texture axes move with the face, so the texture is mirrored with it.
 - A mirror keeps mechanisms working: a hinged door's hinge is mirrored and its reverse flag flips, so it opens the mirrored way. A sliding door's direction is mirrored. Outputs and names stay.
 - Things carried along and things mirrored alone get their place and facing (yaw) mirrored. A ladder's climb points and its step-off points are mirrored too. Models are not turned inside out: an unsymmetric model stands turned, not mirrored.
-- A built part (wall, room) under a mirror becomes plain blocks, as with any change its recipe cannot follow. The card says so, and Ctrl+Z brings it back.
+- A built part taken whole stays a part under a mirror (see «Mirror of built parts»). One taken only in part becomes plain blocks; the answer and the card say so, and Ctrl+Z brings it back.
 - Check `scripts/checks/arrange.py [1.0|1.5]`:
   - Blocks: three blocks picked by click and Shift+click; «к хвосту» along Y, where the lamp on a moved block goes with it and the one on the block that stays does not, then one undo; «Поровну вдоль X».
   - Mirror: a hinged door and a block, mirrored from the command search. Both stand mirrored and closed (8 corners each), the hinge is mirrored and the free edge's turn is mirrored. Undo and redo.
@@ -530,3 +531,178 @@ Eight findings on 025656f (`qa_cmp/logs/HOUSE_CARRY1_carbon.md`), each checked a
 7. real — a cellar lamp hanging under a selected floor went along; a thing under a block is not «on» it.
 8. real — each edit anywhere with a house selected ran the whole search and put every brush of the map in a map. World brushes are culled by the box first, and later edits only judge new things. `info.carried_ms` gives the time of the last search.
 Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U and courtyard, delete with empty-sides / counted / hidden decals, shared names and parentname on copy, mirrored wall decal); passes at 1.0. Not covered by input: a thing added while the house stays selected — placing selects the new thing, so the house is picked anew.
+
+## Mirror of built parts (9812fee, b69b948)
+
+- A built part taken whole (double click or Ctrl+click on the house) stays a part under «Расставить» → «Зеркально вдоль X/Y»: its brushes keep the mirrored text (one undo step, decals stay on their faces) and its recipe is mirrored to match, so the next build edit rebuilds the same thing where it stands, the same way round.
+  - Wall: walked the other way (inside stays on the left), openings counted from the other end. A door, window or gate leaf is a model and cannot be mirrored: it is turned round instead, and the opening remembers it (leaf field `2` in `rh_part`; a reader that knows only `1` keeps the wall and drops just the leaf).
+  - Slab: outline and holes reversed. Roof: outline reversed from its lowest corner, ridge side and stopped edges remapped; an L swaps which wing runs through. Stair and ramp: their ends mirrored (they climb the mirrored way). Fence: walked the other way, gates and ground mirrored; with an odd number of stakes the slants start the other way (`sl=1`).
+  - Mechanisms, ladders and decals were already mirrored by `arrange` and `mech::carry_keys`.
+- A part taken only in part still becomes plain blocks under a move, turn or mirror; now the answer and the card say how many and how to keep them (take the whole house), Ctrl+Z brings them back. Built pieces no longer get the off-the-grid hint on the card.
+- `house op=rebuild_preview` (read only): the brushes the recipes would write now, as plane points, for checks.
+- Unit tests: `a_mirrored_recipe_builds_the_mirror_image` (every part kind incl. L and T roofs, both axes: rebuilt from the mirrored recipe = mirror of the original, by vertical-column sampling and face sets; mirrored twice = original), `a_mirrored_door_hangs_on_the_mirrored_side`.
+- Check `scripts/checks/mirror_parts.py`: 49/49 at 1.0. A room with door leaf and window, floor, ceiling with a stairwell, stair, gable roof, loft with a ladder, a lift with buttons, a drawbridge; mirrored by input; every part still a part and where the mirror puts it, recipes mirrored, rebuild preview fills exactly what stands (15 631 columns); leaf, ladder, step-offs, lift, bridge mirrored and working the same way; a real top-grip drag rebuilds the wall with the door gap and outer material in place; one pier mirrored alone says so; save → reopen; draft BSP has the mirrored leaf, ladder and lift.
+- Review (`qa_cmp/logs/HOUSE_MIRROR1_codex.txt`): stake slants with an odd count — fixed (`sl=1`); flip as a separate eighth field — rejected, an old reader drops a wall with eight opening fields, `2` keeps it; stale module comment — fixed.
+
+## One roof over two joined rooms (a4ccf2f)
+
+- «Крыша» on a room next to another of the same wall height: one roof over both when they make an L or a T. The newcomer gets one roof per house to pick and edit, not two roofs to line up.
+- T: gable or flat. The wing with the higher ridge runs through (the crossbar, or the stem carried through it when the stem is wider than the crossbar is deep); the others run into its slopes and end along the valleys. Hip and single-pitch on a T are refused with the reason, as on an L.
+- A room roofed alone first: clicking the room drawn on next to it grows that roof over both, in one undo step, keeping its look. Only a plain roof over just that room grows (gable or flat, nothing stopped short); otherwise the two roofs stay apart with the shared edge stopped, as before. A single room's roof is untouched.
+- Limit seen: the room tool refuses a room whose side lies partly on a shorter wall («сторона частично ложится на стену — поставьте угол на её конец»), so a T is drawn crossbar first.
+- Unit test `t_roof_covers_once_and_meets_at_seams` (four T outlines, gable and flat).
+- Check `scripts/checks/h14_joined_roof.py`: 50/50 at 1.0. A bare T by one click; a wide-stem T and an L whose first room had its roof already; each roof judged from its brushes column by column: nothing below the wall tops inside, every spot under the eaves covered once, no slope under another, no step, nothing past the eave line; save → reopen the same.
+- Review (`qa_cmp/logs/HOUSE_ROOF2_codex.txt`): no P1/P2; P3 a mirror flipped `side` on a T, where it means nothing — now left as is.
+
+## A carried house: the cases left out (7ac816d)
+
+- Check `scripts/checks/carry_more.py`: 28/28 at 1.0 (carry_house 56/56). A lamp placed inside while the house is selected: placing selects the lamp, the house taken again carries it, an arrow drag moves it along. The house mirrored with a wall decal, a ladder and a door leaf: one step, the decal on the mirrored wall, ladder and step-offs mirrored, kept after reopening. Delete → «Только блоки»: the blocks go with the decal and the leaf the question counted («Без этих блоков не останутся наклейки и двери на них: 2 вещи»), lamps, table and ladder stay.
+- Checks now fall back to Ctrl+click when a slow frame splits the double click (it showed as a flaky carry_house case 8); each still fails unless at least one double click took the house by itself.
+- Review (`qa_cmp/logs/HOUSE_CARRY3_codex.txt`): the fallback could hide a broken double click — fixed as above; whole house not proven selected before the mirror and the delete — fixed (every part's blocks must be in the selection); leaf checked only along X — now place across the wall, height and the half turn; ladder looked up after a fixed pause — now waited for. The question's wording matches what «Только блоки» takes (read in `src/ui/extra.rs`).
+
+## Flush openings (2026-12-02)
+
+- Cause of the seams around openings: sills, lintels and arch wedges stood `RECESS` = 0.5 behind and below the piers. The lintel top sat 0.5 under the wall top (the notch on the top edge) and its face 0.5 back, which bared a strip of the pier's reveal beside the arch.
+- Now a wall with openings is cut in its elevation into convex pieces that tile the wall minus the openings exactly (`geom::wall_pieces`): 45° joints from opening corners to the top or the foot, steeper near a neighbour or the wall end, an arch cut upright at its corners. Every piece takes its faces from the wall's own planes, every corner of a piece is a corner of its neighbours (no t-junction for vbsp to patch), corners stay on whole units, and the texture runs on across joints and round the arch soffit.
+- Battlements are flush with the faces. The body is cut upright under each merlon edge, joints that would land under a merlon move to its edge (or the merlon is parted there), a thick wall is also cut lengthwise at the parapet's back, so no top corner sits inside a merlon foot.
+- vbsp merges coplanar faces of one texinfo across brushes and drops the corners between them, which makes t-junctions again. Pieces meeting in one plane get texture shifts whole periods of 4096 texels apart (`stagger`): the picture is the same, the texinfo differs. Texture axes are written with 6 decimals (3 left 0.2–0.5 texel jumps at joints).
+- «Проём…» on a plain block cuts the same way: joints from every hole corner to the block edge, one piece per hole edge, several holes side by side cut from the whole with fences between them; a new hole in a block that has holes re-cuts the whole. Joints between pieces are nodraw. Falls back to the old column cut when joints cannot be laid.
+- Cost (`flushcost`, primitive indices of a draft BSP over the plain map, cumulative): thin wall with battlements, thick with battlements, thin with openings, thick gate with battlements, a room — 0 at every step (the old build: +18, +18, +48, +108, 0). More brushes: 217 against 79 for that set (bands and merlon cuts).
+- Unit tests `walls_are_one_surface` (every opening kind on thin, thick, crenellated, plinth, sunk walls: union = wall minus openings, no gaps or overlaps, zero t-junctions, texture continuous modulo the period, coplanar neighbours on different shifts) and `pieces_meet_corner_to_corner_and_the_texture_runs_on` (8 hole shapes and two holes side by side on a block, the same plus no pair vbsp would merge).
+- Check `scripts/checks/h15_flush.py` (library `flushlib.py`): built by input — a thin wall with a door and window, a 64 wall with battlements and an arch (the 16.png case), a gate, a sunk wall, a room on a plinth, «Проём…» on a plain block. In the saved map: union sampled against the wall minus openings, t-junctions among wall pieces 0, outer faces coplanar, texture continuous, no merging pair; grazing frames looked at; draft compile clean. FAILS 0.
+- Limits: holes stacked over one another in one block fall back to the column cut (t-junctions there). A wall of several plain blocks without holes is cut per block. The floor and plinth meeting a wall's foot keep their old t-junctions. A texture whose size is not a power of two could show the 4096 shift.
+- Checks brought up to date: the card keeps plinth and battlements per kind, so `h2_room`, `h3_open`, `h4_roof` turn the plinth off after choosing «Комната», `h8_castle` and `h_plinth` set them on the kind they build. The two `h4_roof` failures on b15c159 were this (the roof stood on walls raised by the plinth), not the roof.
+### Fewer blocks under battlements (2026-12-02)
+
+- Under the merlons the wall was cut upright at every merlon edge through its whole height, and a thick wall was also cut lengthwise: the 16.png wall (64 thick, 384 long, battlements, an arch) took 92 blocks against 21 before the flush work.
+- Now the piece whose top runs under a merlon edge is split there by one cut down to a corner it already has, or to a new one on the foot, which is never seen; no other piece is touched. On plain wall the two cuts under a merlon meet on the foot, so the column narrows to a point and the merlon makes one convex block with it (its corners on the top are the column's own). A wall takes a block per merlon and one per gap. Merlons at a wall's end, and on turned walls (planes written to a thousandth would move the corners), stay blocks of their own as before.
+- A thick wall keeps its lengthwise cut under battlements: the walkway behind the parapet is a seen face, and without the cut every merlon edge would put a corner on its edge (a t-junction vbsp patches out of lump 39). The merged parapet's back is drawn; below the top it lies against the inner band and vbsp drops it.
+- Brushes / primitive indices of a draft compile (`brushcost.py`, each case alone on the test map; before the flush work → flush → now):
+  - thin wall 384 with a door and a window, on its plinth: 7 / 0 → 7 / 0 → 7 / 0;
+  - the 16.png wall: 21 / 84 → 92 / 0 → 60 / 0;
+  - a room 320×256 on its plinth: 7 / 0 → 7 / 0 → 7 / 0;
+  - «Дом целиком» (default size, roof): 39 / 276 → 39 / 0 → 39 / 0.
+- Houses that fit: by blocks 8192 / 39 ≈ 210 under the SDK 2013 limit (65 536 / 39 ≈ 1680 under the limit the editor's «Лимиты» panel uses); by lump 39 the house measured 0 now, against 276 before (≈ 237 houses in an empty map, 2 in the ≈ 577 indices Widows Field has left).
+- The «Швы карты» line counts lump 39 only (`seam_cost`, constants measured on Widows Field before the flush work); it does not depend on block counts. Against these measurements it over-counts (a house: about 100 expected, 0 measured on the test map), so it errs on the safe side; it was not re-measured on Widows Field.
+## The plinth goes with its object (2026-12-02)
+
+- Link rule (`build::plinth`: `links`, `of_wall`, `of_group`, `riders`, `taken_along`, `deleted`, `refit`): a «found» slab belongs to the walls standing on it — wall base = its top (±0.5), the wall's middle over it. A block alone in its group («Фундамент», or a plinth let go with «Отвязать цоколь») is a foundation of its own: walls stand on it, it never follows them; raising it still lifts them. A block joined under two rooms (plinth.rs `under_room` keeps the old room's group) carries the walls of both, so each room's card finds it; it follows only when every wall on it goes.
+- «Править»: moving (Mid), an end (A/B), the thickness (card or brush grip) of a free wall lays its strip again (same top and stone, bottom from the ground there); a room wall moved by handles or by the Room-tool arrow moves each plinth side that stood a ledge past the walls (`room::move_wall` no longer touches «found» slabs — its t/2 test never matched them). Delete of a free wall takes the strip; «Эта часть» of a room wall leaves it; «Вся комната» keeps a block that still carries another room. Openings, height and battlements leave the plinth alone. The wall's card shows «Цоколь» (stone edits reach the plinth) and «Отвязать цоколь» (op `unplinth`); the picked wall's outline includes its plinth. All in the same undo step.
+- Brush tool: a wall or room taken whole takes its plinth in `commit_moves` (move, turn, mirror, align/spread), `duplicate` and `delete`; the delete question does not count it. «Расставить» keeps a room (one group) and its plinth as one piece.
+- Battlements: a field of the wall recipe, carried by every path. Sunk part (`bottom < base`): refitted by «Править» end edits and Room arrows; brush moves shift it rigidly with the base, which is consistent (the move is a 3D move), left as is.
+- Check `scripts/checks/h16_plinth_follow.py` (by input): 39 ok, 0 fail. Unit tests: 284 pass. Rerun at 1.0: h_plinth 12/0, h_follow 14/0, h6_edit 26/0, h2_room 24/0, h8_house 20/0, h5_site 21/0, mirror_parts 49/0, h3_open 16/1 (3e_arch_low judged by colour: crown 41,46,52 vs wall 34,40,45 vs sky 50,52,55 in a dark low view; the frame shows the wall whole over the arch; the check passes 2 of 3 views; walls there have no plinth, so no new code runs).
+- Not done: «Копия дома» is still offered only for grouped parts (a free wall copies with Ctrl+D). The drag preview of a brush move shows only the selected blocks; the plinth jumps along on release. A wall moved off a let-go block keeps its base (hangs over bare ground), as with walls on «Фундамент».
+
+## «Вырезать форму…» (2026-12-02)
+
+- **Where:**
+  - «Вырезать форму…» on the block card (`brush:shapecut`);
+  - strip «Строить» → «Вырезать форму» (`tool.shapecut`), also in the command search;
+  - guide card (F1);
+  - the control port takes `tool name=shapecut`.
+- **Tool card** (`src/ui/shapecut.rs`):
+  - outline: Круг / Прямоугольник / Арка / Многоугольник / По точкам (`shape:kind:<code>`);
+  - smoothness 8–32 (`shape:smooth:<n>`), sides for the polygon (`shape:sides:<n>`);
+  - result: «Вырезать дыру» / «Оставить только это» (`shape:do:hole|keep`); hovering one shows its pieces in yellow;
+  - «Заново», «Готово».
+- **Drawing:**
+  - Ready shapes: press at the centre, drag; on the grid, sizes by the cursor.
+  - Points: click corners. It closes with a click on the first point, Enter, or a double click. Backspace takes the last point back; Esc or a right press resets.
+  - Opened from a block's card, only the selected block's faces take points.
+  - Any face, slanted ones too.
+- **Geometry** (`src/shapecut.rs`, brush op `shape_cut`):
+  - The outline is tidied to whole units and counter-clockwise.
+  - Crossing or touching lines, under 3 or over 32 points, too small, or off the face are refused in plain words.
+  - Each piece is the block clipped by planes square to the face through the cell edges. Hole edges get a drawn side; joints are nodraw.
+  - Convex hole in a convex face: one piece per hole edge, joints straight out of each corner to the block's rim (`split_radial`). The triangulated split left slivers that vbsp cut into extra triangles (lump 39 +54..+216).
+  - Other outlines: ear clipping plus joining while strictly convex, with several bridges tried (`split_ring`). No T-junctions, the texture shift is staggered (`cutout::stagger`).
+  - Volume is checked against the block; at most 64 pieces.
+  - One undo step. A lone detail block becomes one func_detail marked `rh_cut`; a click on a piece takes them all. World blocks stay world blocks, so they are not grouped.
+- **Checks:**
+  - unit tests in `shapecut.rs`;
+  - `scripts/checks/h17_cut_shape.py` (circle, rectangle, L by points, «Оставить только это»; save → open; compile, lump 39 per case): FAILS 0.
+- **Not yet:** «Отрезать по линии».
+## Walls of an older version (2026-12-02)
+
+- An existing map's walls do not heal by themselves: a wall is written again from its recipe only when it is touched (an opening, a move, a height, any card edit), together with the walls it meets.
+- When a map is opened the editor now looks for built walls with openings or battlements whose blocks are not what the recipe writes now (`src/build/heal.rs`).
+  - It counts them as an older version when the saved blocks fill what the recipe's pieces fill. The test samples points over the wall; points within 2 units of a recipe face are skipped, and 1 in 100 may differ. The blocks must also stay inside the wall's box and use no material the recipe does not. The volume is not tested: the older pieces fall short of the recipe near openings (7 696 of 638 976 on a wall with a door and a window) while filling the same space at every sampled point.
+  - Anything else counts as changed by hand. Older walls that meet such a wall are left alone too, because rebuilding a wall also rebuilds the walls it meets.
+- It offers once per opening: «На карте N стен со швами от старой версии — выровнять все? M изменены вручную — не тронуты.»
+  - «Выровнять все» rebuilds them as one undo step.
+  - «Не сейчас» leaves the same button at the top of «Проблемы» (Alt+P).
+  - House ops `stale` (with `why` per wall) and `heal`.
+- Check `scripts/checks/h18_heal.py`: the older build (`basetarget`, before the flush work) builds three walls; one block of the third is moved in the file. This build must offer the two, rebuild them flush, keep the third, undo in one step, and offer nothing after reopening.
+- Codex read (HOUSE_HEAL): three findings, all fixed:
+  - a hand edit read as old;
+  - the neighbours of a hand-changed wall;
+  - the cost of building every wall on each opening.
+- Not covered: a texture whose side does not divide 4096 (for example 768) would show a step between pieces, since neighbouring pieces' texture shifts differ by 4096 texels. The sizes of the stock wall materials were not checked.
+
+## The plinth: second reader's findings (HOUSE_PLINTH)
+
+- Fixed (7c2c1d9): deleting the room whose group a shared plinth carried left the plinth alone in that group, so it stopped following the room still on it. The «Править» delete now hands it to that room's group.
+- Open: the same through a brush-tool delete of that room.
+- Open: a room or tower turned off the axes in the brush tool keeps its plinth in place when a wall is moved by a Room arrow (`refit` handles rectangles on the axes only).
+### Next: what is under a roof (design, not started)
+
+What a newcomer wants under a roof is one of three things; the roof's card offers them as one plain choice, «Под крышей: чердак / закрыто / открыто до крыши», changeable after the roof is built.
+
+- **Recipe.** `roof::Roof` gets `attic: Attic` with three values: `Walk`, `Shut`, `Open`. It is saved in `rh_part` like the other fields. Old maps read as `Walk` when the room has a ceiling under the roof, otherwise `Open`.
+- **Changing it rebuilds three parts of the same room in one plan, so it is one undo step:**
+  - the ceiling slab under the roof (kind "ceiling" of the group at `zb`);
+  - the gable infill (`fill`);
+  - the roof's inner faces (`under`).
+- **Чердак** (an attic one can walk in), as today:
+  - The ceiling is the attic floor (top drawn, wood).
+  - Gables are drawn inside and out.
+  - Under-faces are drawn.
+  - «Люк» is an opening kind in a ceiling slab: `Slab.holes` already exist, cut flush with `cutout`. A ladder or stair from the hatch is a later step.
+  - A dormer is a later step: a small gable roof on a wall opening in the slope.
+- **Закрыто** (nobody goes in; it should cost nothing):
+  - The ceiling's top, the gables' inner sides and the roof's under-faces become nodraw.
+  - The attic volume must not stand as an empty leaf the game draws and lights.
+  - Options to measure with a draft compile on the test map and on a copy of Widows Field:
+    - (a) nodraw inside only. Cheapest in brushes, but the empty air is still a vis leaf behind world brushes.
+    - (b) fill the attic with one or a few convex blocks of nodraw under the slopes (a prism per roof part, func_detail). This removes the leaf from vis and lighting. It costs some blocks, and the slopes' corners must meet the fill's corners to stay seam-free.
+    - (c) like (b) but world (not detail) so it seals vis. Then the roof blocks touching it must not leave t-junctions on the outer faces.
+  - Choose by measured faces, leaves, lump 39 and lightmap size, and by vrad time.
+- **Открыто до крыши** (no attic):
+  - The ceiling slab is dropped.
+  - The gable walls continue up to the slopes (`fill` on, inner faces drawn with the room's wall material).
+  - Under-faces are drawn with the ceiling material.
+  - The walls' tops under the eaves stay as they are.
+  - Openings in gables stay possible.
+- **Seams.** All three keep the flush rules of the wall pieces: corners meet corners on seen faces, and neighbouring pieces get staggered texture shifts. Run `flushlib` (t-junctions, merging) on every variant of gable, hip and single-pitch roofs.
+- **Cut into a roof slope** (hatch, skylight, damage hole): the cut-to-shape tool (`src/shapecut.rs`) works on a face's plane. Roof blocks are slanted convex prisms, so the tool must:
+  - take a slanted face;
+  - cut through along the face normal;
+  - keep the pieces flush with the slope's neighbours.
+  - A built roof keeps its recipe through the cut: a hole list on the roof, like `Wall.openings`, read back the way `cutout` reads holes from pieces.
+- **Checks.** A new h-check by real input:
+  - each choice on gable, hip and single-pitch roofs;
+  - switching back and forth with one-step undo;
+  - save → open;
+  - a draft compile with 0 new lump-39 indices;
+  - for «Закрыто», no visible attic leaf (leaf count and faces before/after);
+  - frames from inside the room and the attic.
+
+## Where the night ended (2026-12-02, 05:50)
+
+- Done and committed:
+  - task 1, seams around openings;
+  - task 2, the plinth goes with its object, with «Отвязать цоколь»;
+  - healing walls built before the seam work;
+  - task 3, «Вырезать форму…», without «Отрезать по линии».
+- Checks:
+  - h15 69/0, h16 39/0, h17 51/0, h18 17/0;
+  - unit tests 291/0;
+  - h3_open 16/1. The fail is `3e_arch_low`, a colour sample in a dark view; the start commit f1e4d23 fails the same way.
+- Codex reads: HOUSE_FLUSH2 none; HOUSE_PLINTH 2 (1 fixed, 2 open, listed above); HOUSE_HEAL 3 fixed; HOUSE_SHAPECUT none.
+- Tomorrow, in order:
+  1. The roof («Под крышей»), from the design above.
+  2. «Отрезать по линии».
+  3. Group the pieces of a world block cut to a shape, so that one click takes them all.
+  4. Whole-unit points on slanted faces.
+  5. The plinth gaps from HOUSE_PLINTH.
+  6. Check the stock wall texture sizes against the 4096 shift.

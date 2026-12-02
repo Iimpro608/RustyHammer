@@ -396,29 +396,37 @@ pub fn materials(vfs: &crate::vfs::Vfs) -> Vec<String> {
 struct Bound {
     branch: u64,
     epoch: u64,
+    /// What the steps not yet looked at touched: gathered every frame, worked through once no sculpt stroke runs.
+    ents: HashSet<u64>,
+    solids: HashSet<u64>,
 }
 
-/// Re-binds pictures a new undo step moved or whose faces it rebuilt, and writes the new side ids into that step.
+/// Re-binds pictures new undo steps moved or whose faces they rebuilt, and writes the new side ids into the latest step.
 fn keep_bound(world: &mut World) {
-    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
-        return;
-    }
+    // a sculpt dab is a step of its own: the pictures are gone over once the stroke ends
+    let stroking = world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some());
     let (Some(h), Some(ed)) = (world.get_resource::<History>(), world.get_resource::<Editor>()) else { return };
     let (branch, epoch) = (h.branch, ed.doc.epoch);
+    let have_brushes = world.contains_resource::<Brushes>();
+    let fresh = world.get_resource::<Bound>().is_some_and(|st| st.branch != branch && st.epoch == epoch);
+    let touched = h.undo.last().filter(|_| fresh).map(|g| (g.changes.iter().map(|c| c.id).collect::<Vec<_>>(), g.solids.iter().map(|c| c.id).collect::<Vec<_>>()));
     let mut st = world.resource_mut::<Bound>();
-    if st.branch == branch && st.epoch == epoch {
+    if st.epoch != epoch {
+        *st = Bound { branch, epoch, ..Default::default() };
         return;
     }
-    let first = st.epoch != epoch;
-    st.branch = branch;
-    st.epoch = epoch;
-    if first || !world.contains_resource::<Brushes>() {
+    if st.branch != branch {
+        st.branch = branch;
+        if let Some((e, s)) = touched {
+            st.ents.extend(e);
+            st.solids.extend(s);
+        }
+    }
+    if stroking || (st.ents.is_empty() && st.solids.is_empty()) || !have_brushes {
         return;
     }
-    let (ents, solids): (HashSet<u64>, Vec<u64>) = match world.resource::<History>().undo.last() {
-        Some(g) => (g.changes.iter().map(|c| c.id).collect(), g.solids.iter().map(|c| c.id).collect()),
-        None => return,
-    };
+    let ents = std::mem::take(&mut st.ents);
+    let solids = std::mem::take(&mut st.solids);
     let fixes: Vec<(u64, Ent)> = {
         let ed = world.resource::<Editor>();
         let b = world.resource::<Brushes>();

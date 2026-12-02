@@ -85,6 +85,9 @@ pub struct Settings {
     pub handle_size: f32,
     /// The layer switches stay on screen as a small window.
     pub layers_pinned: bool,
+    /// Last address joined for shared editing, and the name given there.
+    pub collab_addr: String,
+    pub collab_name: String,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
@@ -93,8 +96,16 @@ pub struct Settings {
     pub daylight: bool,
     /// The note about editing a dark map in even light was read.
     pub daylight_hint_seen: bool,
+    /// The offer to show a map with its own weather in the game light was answered.
+    pub game_view_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
+    /// Folder of «Наборы» picked by the owner; empty — Documents/RustyHammer/packs.
+    pub library_dir: String,
+    /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
+    pub keys_panel: bool,
+    /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
+    pub big_stay_closed: bool,
 }
 
 impl Default for Settings {
@@ -139,11 +150,17 @@ impl Default for Settings {
             pinned: Vec::new(),
             handle_size: 1.0,
             layers_pinned: false,
+            collab_addr: String::new(),
+            collab_name: String::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
             daylight: false,
             daylight_hint_seen: false,
+            game_view_hint_seen: false,
             ground_grid: false,
+            library_dir: String::new(),
+            keys_panel: true,
+            big_stay_closed: false,
         }
     }
 }
@@ -182,7 +199,9 @@ pub fn file() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
+        let s = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped();
+        crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {

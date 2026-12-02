@@ -435,6 +435,7 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
     let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    v.set_library(crate::content::library::mounted());
     v.set_borrowed(c.borrowed.clone());
     crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)
@@ -518,6 +519,12 @@ pub fn detect_gmod() -> Option<PathBuf> {
         .clone()
 }
 
+/// The game a map of this project is read with: its content goes in only when the project takes it and the
+/// folder really holds Garry's Mod.
+pub fn read_game(l: &Located) -> Option<PathBuf> {
+    l.proj.game_content.then(|| l.game_dir()).flatten().filter(|g| is_gmod(g))
+}
+
 /// Whether the game the editor would use without a project is there.
 pub fn gmod_found() -> bool {
     cli().1.clone().or_else(detect_gmod).is_some_and(|g| is_gmod(&g))
@@ -573,6 +580,8 @@ pub struct ProjectState {
     pub cur: Option<Located>,
     /// The content key the open map was loaded with.
     pub loaded_key: String,
+    /// The game whose content the open map was read with; none when it was read without one.
+    pub loaded_game: Option<PathBuf>,
     /// Set when a load starts; becomes `cur` when it succeeds.
     pub pending: Option<(Located, String)>,
     /// Shared with code that only sees `&World` (bookmarks).
@@ -676,6 +685,7 @@ pub fn loaded(world: &mut World) {
     }
     let mut st = world.resource_mut::<ProjectState>();
     st.loaded_key = key;
+    st.loaded_game = read_game(&l);
     st.error = None;
     st.set(Some(l));
 }
@@ -917,7 +927,9 @@ pub fn execute(world: &mut World, req: ProjectReq) -> Result<Value, String> {
     let get = |world: &World| -> Result<Value, String> {
         let st = world.resource::<ProjectState>();
         let l = st.cur.as_ref().ok_or("Проект не открыт: сначала откройте карту")?;
-        Ok(json_of(l, map_path(world).as_deref(), &st.loaded_key))
+        let mut v = json_of(l, map_path(world).as_deref(), &st.loaded_key);
+        v["read_with_game"] = json!(st.loaded_game.as_ref().map(|g| g.display().to_string()));
+        Ok(v)
     };
     match req {
         ProjectReq::Get => get(world),

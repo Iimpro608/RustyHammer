@@ -30,6 +30,7 @@ pub enum Cmd {
     ToolVertex,
     ToolClip,
     ToolCutout,
+    ToolShapeCut,
     ToolLadder,
     ToolDecal,
     Hollow,
@@ -97,6 +98,11 @@ pub enum Cmd {
     Stats,
     Heavy,
     Limits,
+    OptHidden,
+    OptDetail,
+    OptPortal,
+    OptFade,
+    Cordon,
     Problems,
     History,
     Checkpoint,
@@ -193,6 +199,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать блок", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
     Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::BuildStairs, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolFaces, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolShapeCut, id: "tool.shapecut", label: "Вырезать форму: круглая дыра, по точкам, оставить только форму", words: "вырезать форму круг круглая дыра отверстие дырка люк по точкам контур многоугольник прямоугольник арка оставить только это обрезать shape cut hole circle round outline points", icon: Icon::ShapeCut, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolCutout, id: "tool.cutout", label: "Проём в стене: прямоугольник, арка, круг, овал", words: "проём дыра отверстие окно дверь арка круг круглое овал вырезать прорезать своя форма opening hole window door arch circle oval cut", icon: Icon::BuildOpening, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
@@ -261,6 +268,11 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Heavy, id: "view.heavy", label: "Что тяжёлое", words: "оптимизация нагрузка тяжёлое тяжело лимиты fps швы t-junction грани блоки облегчить optimize", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptHidden, id: "opt.hidden", label: "Невидимые грани", words: "оптимизация невидимые грани пустота nodraw закрасить облегчить", icon: Icon::OptHidden, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptDetail, id: "opt.detail", label: "Мелкие блоки — в детали", words: "оптимизация деталь func_detail мелкие блоки облегчить", icon: Icon::OptDetail, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptPortal, id: "opt.portal", label: "Порталы в дверях", words: "оптимизация портал areaportal двери облегчить", icon: Icon::OptPortal, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Cordon, id: "opt.cordon", label: "Собрать только часть карты", words: "кордон cordon часть карты область рамка собрать только кусок", icon: Icon::OptCordon, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptFade, id: "opt.fade", label: "Дальность мелких вещей", words: "оптимизация дальность исчезновения fade мелкие модели облегчить", icon: Icon::OptFade, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Limits, id: "view.limits", label: "Лимиты карты", words: "оптимизация лимиты пределы движка грани свет сущности переполнение limits", icon: Icon::Problems, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Problems, id: "view.problems", label: "Проблемы", words: "ошибки проверка висит утонул check", icon: Icon::Problems, need: Need::Map, keys: &[alt(K::KeyP)], hammer: None },
     Def { cmd: Cmd::History, id: "view.history", label: "История шагов и варианты", words: "отмена шаги вариант чекпоинт", icon: Icon::History, need: Need::Map, keys: &[ctrl(K::KeyH)], hammer: Some(&[]) },
@@ -518,6 +530,12 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
             return None;
         }
         Cmd::Paste => {
+            // a picture copied after the editor's own last copy is what the hand means: it becomes a texture
+            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.ents.is_empty());
+            if !crate::collab::client::shared() && (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
+                let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
+                return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
+            }
             let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(to_source);
             Action::Paste { pos: at }
         }

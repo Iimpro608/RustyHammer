@@ -228,6 +228,16 @@ pub struct Lit {
     cap_probe: Option<(Option<usize>, f32, Instant)>,
     cap_cool: Option<Instant>,
     cap_raise: Option<Instant>,
+    /// «Светлее, чтобы работать»: the view lifts a dark scene by itself; not the game's picture.
+    pub brighter: bool,
+    /// The far clip the view shows now, Source units.
+    pub farz: Option<f32>,
+    /// The far clip the map sets, in the light buffer whether or not the view shows it.
+    map_farz: Option<f32>,
+    /// The exposure range of the game, before «Светлее» widens it.
+    exposure_base: (f32, f32),
+    /// No lamp and no light_environment: the engine finds no world lights and draws the map fullbright.
+    pub unlit: bool,
 }
 
 impl Default for Lit {
@@ -242,7 +252,9 @@ impl Default for Lit {
             want,
             overlay: false,
             hatch: true,
-            quality: std::env::var("WF_LIGHT_QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
+            // moon shadows only: every shadowed lamp is six more views, and on a big map four of them take a
+            // frame from 5 to 18 ms; a map with its own weather opens in this view
+            quality: std::env::var("WF_LIGHT_QUALITY").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             bsp: None,
             bake: None,
             job: None,
@@ -285,6 +297,11 @@ impl Default for Lit {
             cap_probe: None,
             cap_cool: None,
             cap_raise: None,
+            brighter: false,
+            farz: None,
+            map_farz: None,
+            exposure_base: TONEMAP_DEFAULT,
+            unlit: false,
         }
     }
 }
@@ -294,6 +311,9 @@ struct ShadowLight(usize);
 
 /// The game-light views draw the LDR set (`litbsp::Bsp::set(false)`); measured against the owner's client.
 const LDR_VIEW: bool = true;
+
+/// How much «Светлее, чтобы работать» may lift the view over the game's exposure.
+pub const WORK_LIGHT_MAX: f32 = 16.0;
 
 /// mat_autoexposure_min / max when no env_tonemap_controller input changes them.
 const TONEMAP_DEFAULT: (f32, f32) = (0.5, 2.0);
@@ -345,6 +365,8 @@ fn tonemap(world: &mut World) {
         let mut l = world.resource_mut::<Lit>();
         // Source aims the frame's 60th-percentile pixel at about 0.6; with surfaces near 0.3 albedo that is 2 / light
         let (lo, hi) = l.exposure_range;
+        // the probe traces lamps and the sky; a fullbright map has neither and is lit through and through
+        let level = if l.unlit { Some(2.0) } else { level };
         l.exposure_aim = (2.0 / level.unwrap_or(0.0).max(1e-4)).clamp(lo, hi);
     }
     // while flying the camera moves every frame: a probe at most four times a second, never in the frame
@@ -363,11 +385,15 @@ fn tonemap(world: &mut World) {
         }
     }
     let mut l = world.resource_mut::<Lit>();
-    // the engine adapts at about one stop a second
+    let (lo, hi) = l.exposure_range;
+    l.exposure_aim = l.exposure_aim.clamp(lo, hi);
+    // the engine adapts at about one stop a second; the work light is no picture of the game and need not wait
+    let rate = if l.brighter { dt * 4.0 } else { dt };
     let (cur, aim) = (l.exposure.max(1e-3).log2(), l.exposure_aim.max(1e-3).log2());
-    let step = (aim - cur).clamp(-dt, dt);
+    let step = (aim - cur).clamp(-rate, rate);
+    // every frame's step counts: at a few hundred frames a second one is well under a thousandth
     let next = 2f32.powf(cur + step);
-    if (next - l.exposure).abs() > 0.005 {
+    if next != l.exposure {
         l.exposure = next;
     }
 }
@@ -412,6 +438,10 @@ fn bar(
     ed: Option<Res<crate::editor::Editor>>,
     settings: Res<crate::settings::Settings>,
     mut uis: Option<ResMut<crate::ui::UiState>>,
+    mut env: ResMut<crate::env::EnvState>,
+    mut actions: ResMut<crate::actions::Actions>,
+    mut fog_seen: Local<Option<((Option<Instant>, u64), (bool, bool))>>,
+    loaded: Res<crate::Loaded>,
 ) -> Result {
     use crate::icons::Icon;
     use crate::ui::theme;
@@ -526,6 +556,19 @@ fn bar(
                 if !short {
                     ui.ctx().data_mut(|d| d.insert_temp(full_id, line.response.rect.width() + 14.0));
                 }
+                // the fog lives in things' fields: a sculpt dab or a block edit leaves it, and the map's load time
+                // tells maps apart
+                let key = (loaded.at, ed.as_ref().map_or(0, |e| e.doc.heads_rev()));
+                let fog = match (ed.as_ref(), *fog_seen) {
+                    (Some(_), Some((k, fog))) if k == key => fog,
+                    (Some(e), _) => {
+                        let fog = map_fog(&e.doc);
+                        *fog_seen = Some((key, fog));
+                        fog
+                    }
+                    (None, _) => (false, false),
+                };
+                ui.horizontal(|ui| atmosphere(ui, &mut lit, &mut env, &mut actions, fog));
                 let st = status(&lit);
                 if !st.is_empty() {
                     // one line at most: on a narrow view the bar already covers part of the map
@@ -549,6 +592,74 @@ fn bar(
         theme::mark(&ctx, "light:bar", r);
     }
     Ok(())
+}
+
+/// «Время суток» of the light bar: weather presets of the «Мир» tab, by the names a mapper looks for.
+const TIMES: [(&str, &str, &str); 4] = [
+    ("day", "День", "Ясный день: высокое солнце, даль в лёгкой дымке"),
+    ("dusk", "Вечер", "Солнце у края земли, рыжий свет и лиловая тень"),
+    ("dead_night", "Ночь", "Тёмная ночь: низкая тусклая луна, густой туман — видно только у фонарей"),
+    ("moon_night", "Ночь с луной", "Ясная ночь: луна светит холодным светом, туман только вдали"),
+];
+
+/// The second row of the bar: the map's fog in the view, the work light, the time of day.
+fn atmosphere(ui: &mut bevy_egui::egui::Ui, lit: &mut Lit, env: &mut crate::env::EnvState, actions: &mut crate::actions::Actions, (has_fog, clip): (bool, bool)) {
+    use crate::actions::Action;
+    use crate::ui::theme;
+    use crate::world::WorldReq;
+    use bevy_egui::egui;
+    let preset = |code: &str, op: &str| Action::World(WorldReq { op: op.into(), preset: Some(code.into()), ..Default::default() });
+    if lit.mode != Mode::Flat {
+        // a controller with its fog off still cuts the view at its edge: that gets a switch of its own
+        if has_fog || clip {
+            let (name, tip) = if has_fog {
+                ("Туман", "Туман карты и край, дальше которого игра ничего не рисует. Выключается только в этом окне: на карту и игру не влияет")
+            } else {
+                ("Край мира", "Тумана на карте нет, но дальше края игра ничего не рисует (край задан в настройках тумана). Выключается только в этом окне: на карту и игру не влияет")
+            };
+            let mut on = !env.fog_off;
+            let r = ui.checkbox(&mut on, name).on_hover_text(tip);
+            theme::mark(ui.ctx(), "light:fog", r.rect);
+            if r.changed() {
+                env.fog_off = !on;
+            }
+        }
+        if !has_fog {
+            let r = egui::ComboBox::from_id_salt("light_add_fog").selected_text("Добавить туман").show_ui(ui, |ui| {
+                for (code, name, tip) in [("moon_night", "Ночной туман", "Тёмный, начинается в 17 м, сплошной в 115 м"), ("day", "Дневная дымка", "Светлая, начинается в 48 м, сплошная в 305 м")] {
+                    let b = ui.selectable_label(false, name).on_hover_text(tip);
+                    theme::mark(ui.ctx(), format!("light:add_fog:{code}"), b.rect);
+                    if b.clicked() {
+                        actions.push(preset(code, "fog_preset"));
+                    }
+                }
+                ui.label(theme::faint("Туман виден в игре сразу, без сборки света. Отменить — Ctrl+Z"));
+            });
+            theme::mark(ui.ctx(), "light:add_fog", r.response.rect);
+        }
+        let tip = "Поднять яркость тёмной сцены, чтобы было видно, что строишь. В игре так светло НЕ будет: выключите, чтобы проверить, хватает ли света";
+        let r = ui.selectable_label(lit.brighter, "Светлее, чтобы работать").on_hover_text(tip);
+        theme::mark(ui.ctx(), "light:brighter", r.rect);
+        if r.clicked() {
+            lit.set_brighter(!lit.brighter);
+        }
+        if lit.brighter {
+            let k = format!("не как в игре: светлее в {}", times(lit.lift()));
+            let r = ui.label(egui::RichText::new(k).color(theme::WARN).strong());
+            theme::mark(ui.ctx(), "light:brighter_tag", r.rect);
+        }
+    }
+    let r = egui::ComboBox::from_id_salt("light_time").selected_text("Время суток…").show_ui(ui, |ui| {
+        for (code, name, tip) in TIMES {
+            let b = ui.selectable_label(false, name).on_hover_text(tip);
+            theme::mark(ui.ctx(), format!("light:time:{code}"), b.rect);
+            if b.clicked() {
+                actions.push(preset(code, "preset"));
+            }
+        }
+        ui.label(theme::faint("Луна, солнце, туман и небо — одним шагом, Ctrl+Z отменит. Туман и небо в игре сразу; свет луны и солнца — после сборки карты"));
+    });
+    theme::mark(ui.ctx(), "light:time", r.response.rect);
 }
 
 /// Stops of the false colours in wf.wgsl `heat`, with what a player sees at that level.
@@ -1012,7 +1123,11 @@ fn rebuild_buffer(world: &mut World) {
         }
         (lights, sun, range)
     };
-    world.resource_mut::<Lit>().exposure_range = range;
+    {
+        let mut l = world.resource_mut::<Lit>();
+        l.exposure_base = range;
+        l.exposure_range = l.work_range();
+    }
     let mut buf = vec![0.0f32; HEADER];
     // world lights for the fast view
     let lights_off = buf.len();
@@ -1074,7 +1189,14 @@ fn rebuild_buffer(world: &mut World) {
         buf.extend_from_slice(&s.top);
     }
     let moon_shadow = world.resource::<Lit>().moon_shadow();
+    let farz = map_farz(&world.resource::<crate::editor::Editor>().doc);
+    world.resource_mut::<Lit>().map_farz = farz;
+    // R_LevelInit: a level without world lights runs with mat_fullbright 1
+    let unlit = lights.is_empty() && sun.is_none();
+    world.resource_mut::<Lit>().unlit = unlit;
     let h = &mut buf[..HEADER];
+    h[29] = farz.unwrap_or(0.0);
+    h[30] = if unlit { 1.0 } else { 0.0 };
     h[2] = lights.len() as f32;
     h[3] = lights_off as f32;
     h[4] = lo.x;
@@ -1109,6 +1231,20 @@ fn rebuild_buffer(world: &mut World) {
         l.buffer_dirty = false;
     }
     crate::wlog!("свет: буфер {} КБ за {:.0} мс", buf.len() * 4 / 1024, t.elapsed().as_secs_f32() * 1000.0);
+}
+
+/// Where the game stops drawing the map: the master env_fog_controller's farz (−1 or 0 is off), fog on or off:
+/// the engine's GetZFar takes farz whenever it is above zero. The view leaves it out while the person has the
+/// fog switched off or looks at the whole map (`camera_flag`).
+fn map_farz(doc: &crate::doc::Doc) -> Option<f32> {
+    let (_, e) = crate::world::fog_controller(doc)?;
+    e.get("farz").and_then(|v| v.trim().parse::<f32>().ok()).filter(|z| *z > 0.0)
+}
+
+/// What the map's fog controller shows: (its fog is on, it cuts the view at farz).
+fn map_fog(doc: &crate::doc::Doc) -> (bool, bool) {
+    let on = crate::world::fog_controller(doc).is_some_and(|(_, e)| e.get("fogenable").is_none_or(|v| v.trim() != "0"));
+    (on, map_farz(doc).is_some())
 }
 
 /// One record per drawn model, and the MeshTag on its parts pointing at it.
@@ -1584,14 +1720,29 @@ fn camera_flag(world: &mut World) {
         let l = world.resource::<Lit>();
         (l.mode, l.overlay, l.hatch, l.exposure)
     };
+    // the far clip off rides here too (+4 on the overlay channel): a change of the light buffer makes every
+    // material rebuild its bind group, a hitch of a few hundred ms on a big map for a click on «Туман»
+    let clip_off = world.get_resource::<crate::env::EnvState>().is_some_and(|e| e.no_fog || e.fog_off);
+    {
+        let mut l = world.resource_mut::<Lit>();
+        let farz = l.map_farz.filter(|_| !clip_off);
+        if l.farz != farz {
+            l.farz = farz;
+        }
+    }
     // shot cameras see what the main view sees
-    let cams: Vec<Entity> = world.query_filtered::<Entity, Or<(With<MainCam>, With<crate::actions::ShotCam>)>>().iter(world).collect();
+    let cams: Vec<Entity> = world.query_filtered::<Entity, (Or<(With<MainCam>, With<crate::actions::ShotCam>)>, Without<crate::actions::EvenShot>)>().iter(world).collect();
     for c in cams {
         if mode == Mode::Flat {
             world.entity_mut(c).remove::<AmbientLight>();
         } else {
             let a = AmbientLight {
-                color: Color::linear_rgba(mode.code(), if std::env::var_os("WF_LIGHT_DEBUG_COLORS").is_some() { 2.0 } else if overlay { 1.0 } else { 0.0 }, if hatch { -exposure } else { exposure }, -1.0),
+                color: Color::linear_rgba(
+                    mode.code(),
+                    (if std::env::var_os("WF_LIGHT_DEBUG_COLORS").is_some() { 2.0 } else if overlay { 1.0 } else { 0.0 }) + if clip_off { 4.0 } else { 0.0 },
+                    if hatch { -exposure } else { exposure },
+                    -1.0,
+                ),
                 brightness: 1.0,
                 ..default()
             };
@@ -1615,6 +1766,37 @@ impl Lit {
         self.buffer_dirty = true;
     }
 
+    /// «Светлее, чтобы работать» on or off. Off goes straight back to the game's exposure, without a fade.
+    pub fn set_brighter(&mut self, on: bool) {
+        if self.brighter == on {
+            return;
+        }
+        self.brighter = on;
+        self.exposure_range = self.work_range();
+        self.exposure_probe = None;
+        self.exposure_view += 1;
+        if !on {
+            self.exposure = 1.0;
+            self.exposure_aim = 1.0;
+        }
+    }
+
+    /// The exposure range in view: the work light lifts up to four stops over the game, aimed like the engine's
+    /// auto exposure.
+    fn work_range(&self) -> (f32, f32) {
+        if self.brighter { (self.exposure_base.0, WORK_LIGHT_MAX) } else { self.exposure_base }
+    }
+
+    /// How many times brighter than the game the view is drawn now (1 in the game's own exposure).
+    pub fn lift(&self) -> f32 {
+        if self.brighter { self.exposure.max(1.0) } else { 1.0 }
+    }
+
+    /// The game light's exposure is still fading toward its aim: it moves only while frames are drawn.
+    pub fn adapting(&self) -> bool {
+        self.mode != Mode::Flat && (self.exposure_aim - self.exposure).abs() > 0.005
+    }
+
     pub fn busy(&self) -> bool {
         self.want.is_some()
             || self.job.is_some()
@@ -1627,6 +1809,32 @@ impl Lit {
 
 /// Short line for the view's status: how old the light is and what changed since.
 pub fn status(l: &Lit) -> String {
+    // what a dark place looks like is the point of this view: first say whose brightness it is
+    let exposure = if l.mode == Mode::Flat {
+        String::new()
+    } else if l.brighter {
+        format!("СВЕТЛЕЕ, ЧЕМ В ИГРЕ, в {} · ", times(l.lift()))
+    } else {
+        "яркость как в игре · ".to_string()
+    };
+    if l.mode == Mode::Fast && l.unlit {
+        return exposure + "на карте нет ни ламп, ни луны: игра рисует такую карту ровно, без теней. Поставьте лампу или выберите «Время суток»";
+    }
+    exposure + &status_light(l)
+}
+
+/// «2 раза», «5,5 раза»: how much the work light lifts the view.
+fn times(k: f32) -> String {
+    let k = (k * 2.0).round() / 2.0;
+    if k.fract() == 0.0 {
+        let n = k as usize;
+        format!("{n} {}", crate::names::plural(n, "раз", "раза", "раз"))
+    } else {
+        format!("{} раза", format!("{k:.1}").replace('.', ","))
+    }
+}
+
+fn status_light(l: &Lit) -> String {
     match l.mode {
         Mode::Flat => String::new(),
         Mode::Fast => {
@@ -1700,21 +1908,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fog_controller_with_its_fog_off_still_cuts_the_view() {
+        let ent = |id: u32, kv: &str| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"env_fog_controller\"\n{kv}}}\n");
+        let doc = |ents: String| crate::doc::Doc::from_text("t.vmf".into(), format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{ents}")).unwrap();
+        let d = doc(ent(10, "\t\"fogenable\" \"1\"\n\t\"farz\" \"-1\"\n") + &ent(11, "\t\"spawnflags\" \"1\"\n\t\"fogenable\" \"0\"\n\t\"farz\" \"4600\"\n"));
+        assert_eq!(map_fog(&d), (false, true));
+        assert_eq!(map_farz(&d), Some(4600.0));
+        let d = doc(ent(10, "\t\"fogenable\" \"1\"\n"));
+        assert_eq!(map_fog(&d), (true, false));
+    }
+
+    #[test]
+    fn a_map_without_lights_says_it_is_drawn_fullbright() {
+        let mut l = Lit { mode: Mode::Fast, unlit: true, ..Default::default() };
+        assert!(status(&l).contains("нет ни ламп, ни луны"), "{}", status(&l));
+        l.unlit = false;
+        assert!(!status(&l).contains("нет ни ламп"), "{}", status(&l));
+    }
+
+    #[test]
     fn the_fast_view_says_which_shadows_are_on() {
         let mut l = Lit { mode: Mode::Fast, quality: 2, ..Default::default() };
-        assert!(status(&l).starts_with("тени только от луны · 0 источников"), "{}", status(&l));
+        assert!(status_light(&l).starts_with("тени только от луны · 0 источников"), "{}", status_light(&l));
         let lamp = crate::litbake::DocLight { id: 0, origin: Vec3::ZERO, spot: false, intensity: Vec3::ONE, attn: [0.0, 0.0, 1.0], radius: 0.0, dir: Vec3::Z, stopdot: 0.0, stopdot2: 0.0, exponent: 0.0, fade: (0.0, 0.0) };
         l.lights = vec![lamp; 6];
-        assert!(status(&l).starts_with("тени от луны и 4 ближних ламп ·"), "{}", status(&l));
+        assert!(status_light(&l).starts_with("тени от луны и 4 ближних ламп ·"), "{}", status_light(&l));
         l.shadow_cap = Some(1);
-        assert!(status(&l).starts_with("тени от луны и 1 ближней лампы из 4: с большим числом кадр слишком долгий"), "{}", status(&l));
+        assert!(status_light(&l).starts_with("тени от луны и 1 ближней лампы из 4: с большим числом кадр слишком долгий"), "{}", status_light(&l));
         l.shadow_cap = Some(0);
-        assert!(status(&l).starts_with("тени только от луны:"), "{}", status(&l));
+        assert!(status_light(&l).starts_with("тени только от луны:"), "{}", status_light(&l));
         l.quality = 0;
-        assert!(status(&l).starts_with("теней нет"), "{}", status(&l));
+        assert!(status_light(&l).starts_with("теней нет"), "{}", status_light(&l));
         l.mode = Mode::Baked;
         l.bake = None;
-        assert_eq!(status(&l), "читаю свет сборки…");
+        assert_eq!(status_light(&l), "читаю свет сборки…");
+        assert_eq!(status(&l), "яркость как в игре · читаю свет сборки…");
+        l.brighter = true;
+        l.exposure = 4.0;
+        assert!(status(&l).starts_with("СВЕТЛЕЕ, ЧЕМ В ИГРЕ, в 4 раза · "), "{}", status(&l));
+        l.mode = Mode::Flat;
+        assert_eq!(status(&l), "");
     }
 
     #[test]

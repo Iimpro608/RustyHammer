@@ -3,7 +3,6 @@ a single-pitch and a flat roof put on them by clicking; R turns the ridge; a roo
 is refused; a room wall moved by its arrow carries the roof; undo; save, reopen, vbsp++-ready file.
 usage: h4_roof.py [scale]; leaves maps/h4_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 
@@ -49,9 +48,10 @@ try:
     time.sleep(2)
     cam([-260, -1300, 900], [40, 90])
     ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
-    # these checks are about walls in the ground; the plinth has h_plinth.py
-    ed.house(op='settings', plinth=False)
     ed.click('seg:Комната')
+    # these checks are about walls in the ground; the plinth has h_plinth.py. The card keeps it per kind,
+    # so it goes off once the room is chosen
+    ed.house(op='settings', plinth=False)
     ed.click('build:room_ceiling')
     for a, b in ROOMS:
         pa, pb = px((a[0], a[1], 0), (b[0], b[1], 0))

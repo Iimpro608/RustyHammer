@@ -394,6 +394,10 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
             ui.label(theme::dim(tech));
             if let Some(m) = &model {
                 ui.label(theme::faint(m));
+                if let Some(p) = crate::content::library::holder(m) {
+                    let r = ui.label(theme::dim(format!("из набора «{p}»")));
+                    theme::mark(ui.ctx(), "card:pack", r.rect);
+                }
             }
         });
     });
@@ -466,6 +470,25 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         "env_fire" => {
             theme::rule(ui);
             fire_block(ui, actions, e);
+        }
+        "env_fog_controller" | "light_environment" | "env_sun" | "shadow_control" | "env_tonemap_controller" => {
+            // the atmosphere has its plain controls in «Мир», where every change shows in the view at once
+            theme::rule(ui);
+            let (what, about) = match lc.as_str() {
+                "env_fog_controller" => ("Настроить туман", "Цвет, где туман начинается, где он сплошной и насколько густой — ползунками, вид меняется сразу"),
+                "light_environment" => ("Настроить луну и свет", "Где луна, её цвет и яркость, свет в тени; готовые «День», «Ночь» и другие"),
+                _ => ("Открыть «Мир»", "Луна, туман, небо и остальная погода карты простыми словами"),
+            };
+            ui.label(theme::dim(about));
+            let r = ui.button(what);
+            theme::mark(ui.ctx(), "card:to_world", r.rect);
+            if r.clicked() {
+                u.tab = Tab::World;
+            }
+            if !u.simple {
+                theme::section(ui, "Ключи");
+                kv_table(ui, u, actions, e, false);
+            }
         }
         "env_sprite" | "env_glow" => {
             theme::rule(ui);

@@ -112,6 +112,33 @@ pub struct ExtraUi {
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
+    if let Some(what) = crate::collab::client::unshared_cmd(c) {
+        super::modebar::say(world, crate::collab::client::not_shared_text(what), None);
+        return true;
+    }
+    let opt = match c {
+        Cmd::OptHidden => Some("hidden"),
+        Cmd::OptDetail => Some("detail"),
+        Cmd::OptPortal => Some("portal"),
+        Cmd::OptFade => Some("fade"),
+        _ => None,
+    };
+    if c == Cmd::Cordon {
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        world.resource_mut::<UiState>().tool = Tool::Select;
+        world.resource_mut::<Actions>().push(crate::actions::Action::Cordon(crate::cordon::CordonReq { op: "edit".into(), on: Some(true), ..Default::default() }));
+        return true;
+    }
+    if let Some(key) = opt {
+        // the tools live in the «Оптимизация» panel: it opens on the tool, which looks at once
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        crate::opt::summary::go(&mut world.resource_mut::<Actions>(), key);
+        return true;
+    }
     let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
     match c {
         Cmd::ToolSelect => u.tool = Tool::Select,
@@ -141,6 +168,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolShapeCut => u.tool = Tool::ShapeCut,
         Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
@@ -274,7 +302,10 @@ pub fn run_cmds(world: &mut World) {
             continue;
         }
         if matches!(c, cmds::Cmd::Night | cmds::Cmd::Sky) && world.resource::<crate::env::EnvState>().game {
-            world.resource_mut::<Actions>().last_ui = Some(format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK));
+            // the key does nothing here: say so where the person looks, not only in the log
+            let msg = format!("{}: {}", cmds::def(c).label, crate::env::GAME_LOCK);
+            world.resource_mut::<Actions>().last_ui = Some(msg.clone());
+            world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
             continue;
         }
         if ui_command(world, c) {
@@ -1352,7 +1383,7 @@ pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents
     }
 }
 
-pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
+pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &mut crate::build::BuildUi) {
     if !u.extra.problems_open {
         return;
     }
@@ -1381,7 +1412,17 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         });
         ui.label(theme::faint("То, что в игре будет выглядеть или работать неправильно. Наведите на кнопку — в 3D-виде видно, что она сделает. Любое исправление отменяется Ctrl+Z."));
         ui.checkbox(&mut cx.settings.problem_marks, "Значки над вещами в 3D-виде");
+        if let Some(text) = bu.heal_offer.clone() {
+            ui.add_space(4.0);
+            ui.label(theme::dim(text));
+            let r = ui.button("Выровнять все").on_hover_text("Стены пересоберутся по своим рецептам, без швов; один шаг Ctrl+Z");
+            theme::mark(ui.ctx(), "problems:heal", r.rect);
+            if r.clicked() {
+                bu.heal_now = true;
+            }
+        }
         crate::ui::resources::workshop_block(ui, cx.actions, "problems");
+        crate::ui::packs::problems_block(ui, cx.actions);
         let mut by_kind: HashMap<Trouble, Vec<&work::Problem>> = HashMap::new();
         for p in &pr.items {
             by_kind.entry(p.kind).or_default().push(p);
@@ -2126,7 +2167,7 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
         }),
         Tool::Place(m) if m.is_empty() => Some("Выберите модель в каталоге справа, потом щёлкайте по земле".into()),
         Tool::Place(_) => Some(format!(
-            "щелчок — поставить · колесо, Z/X — поворот · Alt + мышь вверх-вниз — высота · {} · Esc — хватит",
+            "щелчок — поставить · колесо, Z/X — поворот · {} · Esc — хватит",
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
         )),
         _ => None,

@@ -592,3 +592,33 @@ Check `carry_house.py` gained section 8 (two-step move, lamp put in, cellar, U a
 - Battlements: a field of the wall recipe, carried by every path. Sunk part (`bottom < base`): refitted by «Править» end edits and Room arrows; brush moves shift it rigidly with the base, which is consistent (the move is a 3D move), left as is.
 - Check `scripts/checks/h16_plinth_follow.py` (by input): 39 ok, 0 fail. Unit tests: 284 pass. Rerun at 1.0: h_plinth 12/0, h_follow 14/0, h6_edit 26/0, h2_room 24/0, h8_house 20/0, h5_site 21/0, mirror_parts 49/0, h3_open 16/1 (3e_arch_low judged by colour: crown 41,46,52 vs wall 34,40,45 vs sky 50,52,55 in a dark low view; the frame shows the wall whole over the arch; the check passes 2 of 3 views; walls there have no plinth, so no new code runs).
 - Not done: «Копия дома» is still offered only for grouped parts (a free wall copies with Ctrl+D). The drag preview of a brush move shows only the selected blocks; the plinth jumps along on release. A wall moved off a let-go block keeps its base (hangs over bare ground), as with walls on «Фундамент».
+
+## «Вырезать форму…» (2026-12-02)
+
+- **Where:**
+  - «Вырезать форму…» on the block card (`brush:shapecut`);
+  - strip «Строить» → «Вырезать форму» (`tool.shapecut`), also in the command search;
+  - guide card (F1);
+  - the control port takes `tool name=shapecut`.
+- **Tool card** (`src/ui/shapecut.rs`):
+  - outline: Круг / Прямоугольник / Арка / Многоугольник / По точкам (`shape:kind:<code>`);
+  - smoothness 8–32 (`shape:smooth:<n>`), sides for the polygon (`shape:sides:<n>`);
+  - result: «Вырезать дыру» / «Оставить только это» (`shape:do:hole|keep`); hovering one shows its pieces in yellow;
+  - «Заново», «Готово».
+- **Drawing:**
+  - Ready shapes: press at the centre, drag; on the grid, sizes by the cursor.
+  - Points: click corners. It closes with a click on the first point, Enter, or a double click. Backspace takes the last point back; Esc or a right press resets.
+  - Opened from a block's card, only the selected block's faces take points.
+  - Any face, slanted ones too.
+- **Geometry** (`src/shapecut.rs`, brush op `shape_cut`):
+  - The outline is tidied to whole units and counter-clockwise.
+  - Crossing or touching lines, under 3 or over 32 points, too small, or off the face are refused in plain words.
+  - Each piece is the block clipped by planes square to the face through the cell edges. Hole edges get a drawn side; joints are nodraw.
+  - Convex hole in a convex face: one piece per hole edge, joints straight out of each corner to the block's rim (`split_radial`). The triangulated split left slivers that vbsp cut into extra triangles (lump 39 +54..+216).
+  - Other outlines: ear clipping plus joining while strictly convex, with several bridges tried (`split_ring`). No T-junctions, the texture shift is staggered (`cutout::stagger`).
+  - Volume is checked against the block; at most 64 pieces.
+  - One undo step. A lone detail block becomes one func_detail marked `rh_cut`; a click on a piece takes them all. World blocks stay world blocks, so they are not grouped.
+- **Checks:**
+  - unit tests in `shapecut.rs`;
+  - `scripts/checks/h17_cut_shape.py` (circle, rectangle, L by points, «Оставить только это»; save → open; compile, lump 39 per case): FAILS 0.
+- **Not yet:** «Отрезать по линии».

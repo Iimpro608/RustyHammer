@@ -61,10 +61,23 @@ e.inp({'key': 'Escape'}, frames=4)
 L.click('group:light')
 L.click('tool:Поставить')
 L.done(4, '«Свет» → «Поставить» in hand')
-L.tap(L.px([o1[0] + 120, o1[1] + 100, gz]))
+# the light tool's strip of options lies over the view: a spot by the barrel it covers is passed over
+vr = e.ui()['view_rect']
+spot = None
+for dx, dy in ((120, 100), (120, -100), (-120, -100), (-120, 100), (200, 0), (-200, 0)):
+    p = L.px([o1[0] + dx, o1[1] + dy, gz])
+    if not (vr[0] + 20 < p[0] < vr[2] - 20 and vr[1] + 20 < p[1] < vr[3] - 20):
+        continue
+    e.inp({'move': p}, {'wait': 3}, frames=3)
+    if not e.ui().get('over_ui'):
+        spot = p
+        break
+e.check(spot is not None, f'a free spot on the ground by the barrel for the lamp ({spot})')
+L.tap(spot or L.px([o1[0] + 120, o1[1] + 100, gz]))
 L.done(5, 'a lamp')
 st = e.call(cmd='list', limit=500) or {}
-lights = [t for t in st.get('entities', st.get('items', [])) if (t.get('class') or t.get('classname') or '').startswith('light')]
+# the new map's sun is a light_environment: only a placed lamp counts
+lights = [t for t in st.get('entities', st.get('items', [])) if (t.get('class') or t.get('classname') or '') in ('light', 'light_spot')]
 e.check(len(lights) >= 1, f'a lamp is on the map ({len(lights)})')
 e.shot('place_lamp')
 L.end_card(nxt='build', guide=['tool.place', 'tool.light'])

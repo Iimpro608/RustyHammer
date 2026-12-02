@@ -1126,7 +1126,7 @@ pub fn system(
         picker(&ctx, &mut l, &settings, &mut actions);
     }
     if actions.ui_report.is_object() {
-        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved})));
+        let st = l.run.as_ref().and_then(|r| l.list.get(r.lesson).map(|x| serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved, "say": x.steps.get(r.step).map(|s| crate::cmds::fill(&s.say))})));
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);
         actions.ui_report["lesson_end"] = l.ended.and_then(|i| l.list.get(i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
         actions.ui_report["lesson_offer"] = l.offer.as_ref().and_then(|(i, _)| l.list.get(*i)).map_or(Value::Null, |x| Value::from(x.id.clone()));

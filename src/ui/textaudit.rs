@@ -27,6 +27,8 @@ struct Painted {
     texts: Vec<Text>,
     covers: Vec<(usize, egui::Rect)>,
     n: usize,
+    /// Every text of the frame, longer than `Text::text`: a check reads what a tooltip or a hint says.
+    lines: Vec<String>,
 }
 
 fn found() -> &'static Mutex<Value> {
@@ -65,6 +67,9 @@ fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Painted) {
         }
         egui::Shape::Text(t) => {
             let text: String = t.galley.text().chars().take(48).collect();
+            if !text.trim().is_empty() && out.lines.len() < 600 {
+                out.lines.push(t.galley.text().chars().take(200).collect());
+            }
             if !text.trim().is_empty() {
                 out.n += 1;
                 out.texts.push(Text { clip, rect: t.visual_bounding_rect(), text, at: out.n });
@@ -79,7 +84,9 @@ fn walk(s: &egui::Shape, clip: egui::Rect, out: &mut Painted) {
 }
 
 fn audit_painted(p: &Painted) -> Value {
-    audit_with(&p.texts, &p.covers)
+    let mut v = audit_with(&p.texts, &p.covers);
+    v["lines"] = json!(p.lines);
+    v
 }
 
 #[cfg(test)]

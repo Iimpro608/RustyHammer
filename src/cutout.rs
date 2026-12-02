@@ -1250,7 +1250,7 @@ fn same_period(axis: &str) -> String {
 /// the next piece keeps there is a t-junction after all. Pieces whose faces of one material meet in one
 /// plane get texture shifts a whole number of `geom::SHIFT_PERIOD`s apart: the face looks the same and the
 /// texinfo differs.
-fn stagger(texts: &mut [String]) {
+pub(crate) fn stagger(texts: &mut [String]) {
     let drawn: Vec<Vec<(V3, f64, String, Vec<V3>)>> = texts
         .iter()
         .map(|t| {

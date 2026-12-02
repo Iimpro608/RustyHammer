@@ -31,6 +31,8 @@ pub struct Roof {
     pub edge: String,
     pub out: String,
     pub inn: String,
+    /// What is under it, a code of `attic::ATTICS`.
+    pub attic: String,
 }
 
 /// Local frame of a rectangle: centre, axis along the ridge, axis across, the two side lengths.
@@ -365,6 +367,7 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<V
     let rim = Lab::Rim;
     let mut out = Vec::new();
     let flat = r.shape == "flat";
+    let (under_mat, inn_mat) = super::attic::inside_mats(r);
     for (poly, under) in &slopes {
         let poly = stopped(poly.clone(), rim);
         if poly.len() < 3 || area(&poly) < 1.0 {
@@ -374,7 +377,7 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<V
             poly,
             lo: *under,
             hi: lifted(*under, if flat { r.thick } else { lift }),
-            lo_mat: r.under.clone(),
+            lo_mat: under_mat.clone(),
             hi_mat: r.roof.clone(),
         };
         let edge = r.edge.clone();
@@ -417,7 +420,7 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, lift: f64, start: usize) -> Result<Vec<V
                     continue;
                 }
                 let pc = Piece { poly: p, lo: ZPlane::flat(r.zb), hi: *under, lo_mat: geom::NODRAW.into(), hi_mat: geom::NODRAW.into() };
-                let (mo, mi) = (r.out.clone(), r.inn.clone());
+                let (mo, mi) = (r.out.clone(), inn_mat.clone());
                 let sides = geom::piece_sides(&pc, &move |l| match l {
                     Lab::Outer => mo.clone(),
                     Lab::Inner => mi.clone(),
@@ -492,7 +495,21 @@ mod tests {
             edge: "E".into(),
             out: "O".into(),
             inn: "I".into(),
+            attic: String::new(),
         }
+    }
+
+    #[test]
+    fn a_shut_attic_draws_nothing_inside() {
+        let mut r = roof("gable");
+        r.attic = "shut".into();
+        let b = roof_brushes(&r).unwrap();
+        let mats: Vec<&str> = b.iter().flatten().map(|s| s.mat.as_str()).collect();
+        assert!(mats.contains(&"R") && mats.contains(&"O"), "{mats:?}");
+        assert!(!mats.contains(&"U") && !mats.contains(&"I"), "{mats:?}");
+        // the same blocks as an attic one walks in: only materials differ
+        r.attic = String::new();
+        assert_eq!(roof_brushes(&r).unwrap().len(), b.len());
     }
 
     fn parse_all(b: &[Vec<SideSpec>]) {

@@ -6,7 +6,7 @@
 //!   wall1 a=x,y b=x,y z=bottom,base,top t=8 mo=MAT mi=MAT me=MAT [g=GROUP] [o=kind,at,w,z0,h,arch[,leaf]|...]
 //!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [h=x,y;...|x,y;...] [g=GROUP]
 //!         (h: convex holes, a stairwell or a hatch)
-//!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1
+//!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1 [at=shut|open]
 //!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
 //!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [gz=Z,Z,...] [sl=1] [g=GROUP]  (o: gates; sl: stakes slant the other way round; gz: ground at stations evenly from a to b)
@@ -179,6 +179,7 @@ pub fn format(b: &Built) -> String {
                 clean(&r.out),
                 clean(&r.inn)
             ) + &if r.stop.is_empty() { String::new() } else { format!(" st={}", r.stop.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")) }
+                + &if r.attic.is_empty() { String::new() } else { format!(" at={}", clean(&r.attic)) }
         }
     };
     if let Some(g) = &b.group {
@@ -284,6 +285,7 @@ pub fn parse(s: &str) -> Option<Built> {
                 edge: get("me")?.into(),
                 out: get("mo")?.into(),
                 inn: get("mi")?.into(),
+                attic: get("at").unwrap_or("").into(),
             })
         }
         _ => return None,
@@ -338,10 +340,14 @@ mod tests {
                 edge: "E".into(),
                 out: "O".into(),
                 inn: "I".into(),
+                attic: "shut".into(),
             }),
             group: Some("r2".into()),
         };
-        assert_eq!(parse(&format(&r)), Some(r));
+        assert_eq!(parse(&format(&r)), Some(r.clone()));
+        // a roof saved before the choice is an attic
+        let old = format(&r).replace(" at=shut", "");
+        assert!(matches!(parse(&old).map(|b| b.part), Some(Part::Roof(x)) if x.attic.is_empty()));
         let s = Built {
             part: Part::Stair(Stair { a: [0.0, 8.0], b: [160.0, 8.0], w: 48.0, bottom: -8.0, z0: 4.0, z1: 148.0, tread: "T".into(), side: "S".into() }),
             group: None,

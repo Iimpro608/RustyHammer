@@ -1122,6 +1122,42 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
     }
+    if now == 1 {
+        physics_options(ui, actions, e);
+    }
+}
+
+/// What a pushable model does at the start and how heavy it is: the spawnflags a beginner asks about.
+fn physics_options(ui: &mut egui::Ui, actions: &mut Actions, e: &Ent) {
+    let f = things::flags(e);
+    let mut nf = f;
+    for (bit, label, tip) in [
+        (1u32, "Ждёт толчка", "Лежит неподвижно, пока её не тронут: не дрожит и не съезжает в начале игры"),
+        (8, "Заморожена", "Не двигается совсем, пока её не освободят физганом или событием"),
+        (4, "Мелочь", "Не сталкивается с игроками и NPC: для мусора и осколков, игре дешевле"),
+        (256, "Не поднять руками", "Игрок не может взять её клавишей «использовать»"),
+    ] {
+        let mut on = f & bit != 0;
+        let r = ui.checkbox(&mut on, label).on_hover_text(tip);
+        theme::mark(ui.ctx(), format!("card:phys:{bit}"), r.rect);
+        if r.changed() {
+            nf = things::with_flag(nf, bit, on);
+        }
+    }
+    let mass = e.get("massScale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|m| *m > 0.0).unwrap_or(1.0);
+    let mut m = mass;
+    let r = ui.add(egui::Slider::new(&mut m, 0.1..=10.0).logarithmic(true).max_decimals(1).suffix("×").text("тяжелее обычного"));
+    theme::mark(ui.ctx(), "card:phys:mass", r.rect);
+    let mut kv = serde_json::Map::new();
+    if nf != f {
+        kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
+    }
+    if committed(&r) && (m - mass).abs() > 0.01 {
+        kv.insert("massScale".into(), serde_json::Value::String(crate::doc::fmt_num((m * 10.0).round() / 10.0)));
+    }
+    if !kv.is_empty() {
+        actions.push(Action::Set { ids: None, model: None, skin: None, class: None, kv: Some(kv) });
+    }
 }
 
 // ------------------------------------------------------------------------------------------ world side

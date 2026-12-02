@@ -229,6 +229,9 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
         if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)", Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
+        if b(ui, Icon::PrefabSave, "Заготовка", "Запомнить как заготовку: поставить такую же в любом месте и на другой карте", None) {
+            u.prefab.ask = Some(String::new());
+        }
         if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
             replace = true;
         }
@@ -290,6 +293,9 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         }
         if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
+        }
+        if b(ui, Icon::PrefabSave, "Заготовка", "Запомнить как заготовку: поставить такую же в любом месте и на другой карте", true, false) {
+            u.prefab.ask = Some(String::new());
         }
         if b(ui, Icon::Hide, "Скрыть", super::hidden_ui::HIDE_TIP, true, false) {
             actions.push(Action::Hide { ids: None });

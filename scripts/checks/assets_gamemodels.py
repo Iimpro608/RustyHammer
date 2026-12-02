@@ -1,7 +1,7 @@
 """Game objects with a world model are drawn as that model: 300 weapons, ammo, kits, chargers and people on a
 small map. Each of them is picked by its model (the click box is the model's, not a marker's); a sound and a
-teleport exit stay markers; frame time with all 300 in view against the same 300 places as plain markers.
-Usage: assets_gamemodels.py [scale]"""
+teleport exit stay markers. What a frame costs (drawn all the time, no vsync, no frame limit) with all 300 in view as
+models, as plain markers, and with none of them, back to back on the same scene. Usage: assets_gamemodels.py [scale]"""
 import os, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -24,27 +24,33 @@ def ents(cls_of):
     return ''.join(out)
 
 
-def frame_ms(ed, seconds=6):
-    """Mean frame time over wall-clock seconds, the camera still."""
-    samples = []
-    t0 = time.time()
-    while time.time() - t0 < seconds:
-        s = ed.call(cmd='status')
-        if s.get('frame_ms') is not None:
-            samples.append(s['frame_ms'])
-        time.sleep(0.5)
-    return sum(samples[2:]) / max(1, len(samples[2:]))
+def frame_ms(ed, seconds=8):
+    """Median frame time over wall-clock seconds, the camera still, frames drawn all the time."""
+    ed.call(cmd='perf', reset=True)
+    time.sleep(seconds)
+    p = ed.call(cmd='perf', reset=True)
+    # all threads' processor time per frame: what a frame costs even when the frames come at a fixed pace
+    cpu = p.get('cpu_core_pct', 0) / 100 * p.get('seconds', 0) * 1000 / max(1, p.get('frames', 1))
+    return p.get('ms_p50'), p.get('frames'), round(cpu, 2)
 
+
+FAST = {'WF_CONTINUOUS': '1'}
+sp = W + '/settings.json'
+s0 = json.load(open(sp, encoding='utf-8')) if os.path.exists(sp) else {}
+s0.update({'vsync': False, 'fps_limit': 0, 'background_fps': 0})
+json.dump(s0, open(sp, 'w', encoding='utf-8'))
 
 results = {}
-for label, cls_of in (('markers', lambda i: 'info_target'), ('models', lambda i: CLASSES[i % len(CLASSES)])):
-    vmf = make_map(f'rhgm_{label}', ents(cls_of), roof=False)
-    ed = Ed(f'{tag}_{label}', args=[vmf], scale=scale)
+cpu = {}
+for label, cls_of in (('none', None), ('markers', lambda i: 'info_target'), ('models', lambda i: CLASSES[i % len(CLASSES)])):
+    vmf = make_map(f'rhgm_{label}', ents(cls_of) if cls_of else '', roof=False)
+    ed = Ed(f'{tag}_{label}', args=[vmf], scale=scale, extra_env=FAST)
     try:
         ed.wait_loaded()
         ed.call(cmd='camera', pos=[256, 60, 520], ang=[62, 90])
         ed.settle(30)
-        results[label] = frame_ms(ed)
+        results[label], frames, cpu[label] = frame_ms(ed)
+        print(label, results[label], 'ms median over', frames, 'frames,', cpu[label], 'ms of processor time a frame', flush=True)
         ed.shot('view')
         if label == 'models':
             ui = ed.call(cmd='ui')
@@ -68,10 +74,11 @@ for label, cls_of in (('markers', lambda i: 'info_target'), ('models', lambda i:
     finally:
         ed.stop()
 print('frame ms', results, flush=True)
-# the bare frame time depends on what else the machine runs; the two maps are measured back to back
-print(f'300 objects: {results.get("models")} ms a frame as models, {results.get("markers")} ms as markers', flush=True)
-check(results.get('models', 99) < results.get('markers', 0) * 2 + 4, f'models cost at most twice the markers plus 4 ms: {results}')
+none, mk, md = (results.get(k) or 99 for k in ('none', 'markers', 'models'))
+print(f'300 objects: {md} ms a frame as models, {mk} ms as markers, {none} ms without them; processor time a frame {cpu}', flush=True)
+check(md - none <= 1.0, f'300 game objects as models cost at most 1 ms of the frame: {md} against {none} ms')
+check(mk - none <= 1.0, f'300 markers cost at most 1 ms of the frame: {mk} against {none} ms')
 finish()
 if not FAILS:
-    for n in ('markers', 'models'):
+    for n in ('none', 'markers', 'models'):
         shutil.rmtree(f'{MAPS}/rhgm_{n}', ignore_errors=True)

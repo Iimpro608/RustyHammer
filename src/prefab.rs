@@ -396,9 +396,26 @@ fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
         ids.extend(more);
         brushes.extend(bs.carried_solids.iter().copied().filter(|id| !bs.ids.contains(id)));
     }
+    let mut also = ALSO.lock().unwrap();
+    match also.as_ref() {
+        Some((things, with)) if *with == sorted(&bs.ids) => ids.extend(things.iter().copied().filter(|id| ed.doc.is_point(*id))),
+        _ => *also = None,
+    }
+    ids.sort_unstable();
+    ids.dedup();
     let hidden = &world.resource::<crate::editor::ViewState>().hidden;
     ids.retain(|id| !hidden.contains(id));
     (ids, brushes)
+}
+
+/// Things «Добавить в выделение» took in beside blocks, which the selection cannot hold together, and the
+/// blocks they were taken with: they go into the piece while those blocks stay selected.
+static ALSO: Mutex<Option<(Vec<u64>, Vec<u64>)>> = Mutex::new(None);
+
+fn sorted<'a>(ids: impl IntoIterator<Item = &'a u64>) -> Vec<u64> {
+    let mut v: Vec<u64> = ids.into_iter().copied().collect();
+    v.sort_unstable();
+    v
 }
 
 fn save(world: &mut World, name: &str, replace: Option<&str>, keep_outside: bool) -> ActionResult {
@@ -422,11 +439,15 @@ fn save(world: &mut World, name: &str, replace: Option<&str>, keep_outside: bool
     }
     let links = outside(&parts, &world.resource::<Editor>().doc);
     if !links.is_empty() && !keep_outside {
-        let v = json!({"saved": false, "outside": links.iter().map(|l| json!({"from": l.from, "target": l.target, "shown": l.shown})).collect::<Vec<_>>()});
-        *OUTSIDE.lock().unwrap() = Some(Outside { name: name.to_string(), replace: replace.map(str::to_string), links });
+        let names: Vec<String> = links.iter().map(|l| l.target.clone()).collect();
+        let (p, o) = reach(&world.resource::<Editor>().doc, &names, &own_names(&parts));
+        let more = p.len() + o.len();
+        let v = json!({"saved": false, "more": more, "outside": links.iter().map(|l| json!({"from": l.from, "target": l.target, "shown": l.shown})).collect::<Vec<_>>()});
+        *OUTSIDE.lock().unwrap() = Some(Outside { name: name.to_string(), replace: replace.map(str::to_string), links, more });
         return Ok(v);
     }
     let slug = write(&parts, name, replace, &nl)?;
+    *ALSO.lock().unwrap() = None;
     let n = parts.things();
     world.resource_mut::<crate::actions::Actions>().last_ui = Some(format!("Заготовка «{name}» запомнена: она в каталоге, в «Моих заготовках»"));
     Ok(json!({"slug": slug, "name": name, "things": n, "blocks": parts.solids.len(), "file": dir().join(format!("{slug}.vmf")).display().to_string()}))
@@ -602,6 +623,8 @@ pub struct Outside {
     pub name: String,
     pub replace: Option<String>,
     pub links: Vec<Link>,
+    /// How many things «Добавить в выделение» takes in: all the wires lead to, wire after wire.
+    pub more: usize,
 }
 
 pub static OUTSIDE: Mutex<Option<Outside>> = Mutex::new(None);
@@ -645,13 +668,43 @@ pub fn link_text(l: &Link) -> String {
     format!("{} в заготовке связана с «{}» — этого нет в заготовке. Добавьте в выделение, иначе на другой карте связь останется пустой.", l.from, l.shown)
 }
 
+/// Everything the wires lead to from `names` on, wire after wire, that `inside` (names, lower case) does not
+/// already hold: (point things, brush entities).
+fn reach(doc: &Doc, names: &[String], inside: &std::collections::HashSet<String>) -> (Vec<u64>, Vec<u64>) {
+    let mut by: HashMap<String, Vec<(u64, Head)>> = HashMap::new();
+    for (id, h) in doc.heads() {
+        if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) {
+            by.entry(n).or_default().push((id, h));
+        }
+    }
+    let mut seen = inside.clone();
+    let mut todo: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).filter(|n| seen.insert(n.clone())).collect();
+    let (mut points, mut owners) = (Vec::new(), Vec::new());
+    while let Some(n) = todo.pop() {
+        for (id, h) in by.get(&n).into_iter().flatten() {
+            if doc.is_point(*id) { points.push(*id) } else { owners.push(*id) }
+            for a in aims(h) {
+                let a = a.to_ascii_lowercase();
+                if seen.insert(a.clone()) {
+                    todo.push(a);
+                }
+            }
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    owners.sort_unstable();
+    owners.dedup();
+    (points, owners)
+}
+
 fn include(world: &mut World, names: &[String]) -> ActionResult {
-    let (points, solids): (Vec<u64>, Vec<u64>) = {
+    let (ids, brushes) = chosen(world);
+    let (points, solids) = {
         let ed = world.resource::<Editor>();
-        let want = |h: &Head| h.get("targetname").is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)));
-        let points = ed.doc.points().filter(|(_, e)| want(&Head { kv: e.kv.clone(), conn: String::new() })).map(|(id, _)| id).collect();
-        let owners: Vec<u64> = ed.doc.heads().into_iter().filter(|(id, h)| !ed.doc.is_point(*id) && want(h)).map(|(id, _)| id).collect();
-        let solids = ed.doc.solids().filter(|(_, o)| o.entity().is_some_and(|e| owners.contains(&e))).map(|(id, _)| id).collect();
+        let inside = own_names(&Parts::of(&ed.doc, &ids, &brushes));
+        let (points, owners) = reach(&ed.doc, names, &inside);
+        let solids: Vec<u64> = ed.doc.solids().filter(|(_, o)| o.entity().is_some_and(|e| owners.contains(&e))).map(|(id, _)| id).collect();
         (points, solids)
     };
     let before = world.resource::<Selection>().ids.clone();
@@ -659,10 +712,21 @@ fn include(world: &mut World, names: &[String]) -> ActionResult {
         let first = solids.first().copied();
         crate::brushes::select(world, solids.clone(), true, first, None);
     }
-    let mut s = world.resource_mut::<Selection>();
-    s.ids = before;
-    s.ids.extend(points.iter().copied());
-    Ok(json!({"things": points, "brushes": solids}))
+    let blocks = sorted(&world.resource::<crate::brushes::BrushSel>().ids);
+    if blocks.is_empty() {
+        world.resource_mut::<Selection>().ids.extend(points.iter().copied());
+        *ALSO.lock().unwrap() = None;
+    } else {
+        // things and blocks are not selected together: the things are kept beside the blocks for the save
+        let things: Vec<u64> = before.iter().copied().chain(points.iter().copied()).collect();
+        *ALSO.lock().unwrap() = Some((things, blocks.clone()));
+    }
+    let mut notice = None;
+    if !points.is_empty() || !solids.is_empty() {
+        let n = points.len() + solids.iter().filter_map(|s| world.resource::<Editor>().doc.solid_owner(*s).and_then(|o| o.entity())).collect::<std::collections::HashSet<u64>>().len();
+        notice = Some(format!("Добавлено в заготовку: {n} {}", crate::names::plural(n, "вещь", "вещи", "вещей")));
+    }
+    Ok(json!({"things": points, "brushes": solids, "notice": notice}))
 }
 // ------------------------------------------------------------------------------------------ picture
 
@@ -779,6 +843,24 @@ mod tests {
         assert_eq!(out.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), vec!["vorota_1"]);
         assert!(link_text(&out[0]).contains("«vorota_1»"));
         assert!(outside(&Parts::of(&doc, &[20, 21], &[]), &doc).is_empty());
+    }
+    #[test]
+    fn adding_takes_in_all_the_wires_lead_to() {
+        let ent = |id: u32, class: &str, name: &str, conn: &str| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\tconnections\n\t{{\n{conn}\t}}\n\t\"origin\" \"0 0 0\"\n}}\n");
+        let map = format!(
+            "{ROOM}{}{}{}{}{}",
+            ent(21, "logic_relay", "r1", "\t\t\"OnTrigger\" \"vorota_1,Open,,0,-1\"\n"),
+            ent(20, "logic_relay", "vorota_1", "\t\t\"OnTrigger\" \"lampa,TurnOn,,0,-1\"\n\t\t\"OnTrigger\" \"r1,Kill,,0,-1\"\n"),
+            ent(22, "light", "lampa", "\t\t\"OnTrigger\" \"zvuk,PlaySound,,0,-1\"\n"),
+            ent(23, "ambient_generic", "zvuk", ""),
+            ent(24, "light", "drugaya", ""),
+        );
+        let doc = Doc::from_text(PathBuf::from("m.vmf"), map).unwrap();
+        let inside = own_names(&Parts::of(&doc, &[21], &[]));
+        let (points, owners) = reach(&doc, &["vorota_1".into()], &inside);
+        // the door, the lamp it lights and the sound the lamp plays; not the piece itself, not the unwired lamp
+        assert_eq!(points, vec![20, 22, 23]);
+        assert!(owners.is_empty());
     }
     #[test]
     fn parts_stand_on_their_bottom_middle() {

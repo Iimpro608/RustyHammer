@@ -1,7 +1,7 @@
 """Game cards and prefab wires by hand at scale 1.0. The catalogue answers while the game's FGD is read; a key
 written twice in an entity is edited on its card and both copies carry the new value in the saved file; a button
-wired to a door it is saved without asks first, «Добавить в выделение» takes the door in and the piece is saved
-with it, «Сохранить без них» saves the button alone; put down on another map, the lone button says once which
+wired to a door it is saved without asks first, «Добавить в выделение» takes the door in, and the lamp the door
+lights, and the piece is saved with them, «Сохранить без них» saves the button alone; put down on another map, the lone button says once which
 wire is empty there. Usage: assets_review.py [scale]"""
 import os, sys, time
 
@@ -21,7 +21,9 @@ def brush_ent(eid, cls, keys, solid, conn=''):
     return f'entity\n{{\n\t"id" "{eid}"\n\t"classname" "{cls}"\n{k}{c}{solid}}}\n'
 
 
-EXTRA = (brush_ent(400, 'func_door', [('targetname', 'vorota_1'), ('speed', '100'), ('movedir', '0 0 0'), ('spawnflags', '0')], box(200, 200, 0, 264, 216, 96, WALL, 40))
+EXTRA = (brush_ent(400, 'func_door', [('targetname', 'vorota_1'), ('speed', '100'), ('movedir', '0 0 0'), ('spawnflags', '0')], box(200, 200, 0, 264, 216, 96, WALL, 40),
+                   '\t\t"OnOpen" "lampa,TurnOn,,0,-1"\n')
+         + 'entity\n{\n\t"id" "602"\n\t"classname" "light"\n\t"targetname" "lampa"\n\t"_light" "255 200 120 200"\n\t"origin" "232 160 80"\n}\n'
          + brush_ent(401, 'func_button', [('targetname', 'knopka'), ('speed', '5'), ('wait', '3'), ('spawnflags', '256')], box(300, 200, 0, 332, 232, 16, WALL, 41),
                      '\t\t"OnPressed" "vorota_1,Open,,0,-1"\n')
          + 'entity\n{\n\t"id" "600"\n\t"classname" "env_shake"\n\t"amplitude" "4"\n\t"radius" "500"\n\t"duration" "1"\n\t"frequency" "2.5"\n'
@@ -89,10 +91,12 @@ try:
     ed.click('prefab:outside:add', frames=8)
     ed.wait_rect('prefab:name')
     check(sorted(ed.call(cmd='brush', op='info').get('ids') or []) == [40, 41], f'«Добавить в выделение» takes the door in: {ed.call(cmd="brush", op="info").get("ids")}')
+    toast = ed.call(cmd='ui').get('toast') or ''
+    check('Добавлено в заготовку: 2 вещи' in toast, f'it says how many it took in, the door and the lamp it lights one wire further: {toast}')
     ed.shot('3_door_added')
     ed.click('prefab:save', frames=10)
     lst = ed.call(cmd='prefab', op='list')
-    check(len(lst) == 1 and lst[0]['name'] == 'Кнопка с воротами' and lst[0]['things'] == 2, f'saved with the door: {lst}')
+    check(len(lst) == 1 and lst[0]['name'] == 'Кнопка с воротами' and lst[0]['things'] == 3, f'saved with the door and the lamp: {lst}')
 
     # and once more without it
     ed.key('Escape', frames=3)

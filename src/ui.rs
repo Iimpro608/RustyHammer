@@ -1420,6 +1420,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
+    // a click in the view would pick or move things while they fall
+    if world.resource::<crate::drop::Dropping>().active() {
+        if buttons.just_pressed(MouseButton::Left) && !over_ui {
+            crate::ui::modebar::say(world, crate::drop::WAIT.into(), None);
+        }
+        return;
+    }
     let gizmo_busy = world.resource::<UiState>().hd.busy();
     let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     if tool != Tool::Block && world.resource::<UiState>().block_seen {

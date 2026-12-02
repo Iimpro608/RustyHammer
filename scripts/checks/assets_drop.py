@@ -4,6 +4,10 @@ clicks with a model that has no collision shape, fall by «Уронить» on t
 shapeless model goes straight down; one Ctrl+Z puts all back; the same drop again gives the same numbers; Esc
 in the middle of a fall leaves everything where it was; a drum dropped outside the walls comes back with a
 plain message; «Набросать» 30 drums settles within bounded time with nothing sunk in; save, reopen keeps it.
+While a pile falls, Ctrl+Z, Delete and a click in the view are refused with a plain line and the history stays as
+it was; Esc then takes the copies out by their own step. A drum dropped over a lake sinks to its bed; a drum over a
+standing model without a collision shape lands on that model's box; opening another map in the middle of a fall
+leaves the things of the same numbers on the new map where its file puts them.
 Usage: assets_drop.py [scale]"""
 import os, sys, time
 
@@ -32,7 +36,10 @@ def detail(eid, solid):
 EXTRA = (detail(950, box(300, 100, 0, 400, 200, 32, WALL, 96)) + detail(951, box(100, 300, PLANK_Z - 4, 228, 428, PLANK_Z, WALL, 97))
          + prop(900, 'prop_physics', DRUM, (120, 120, 100), '20 30 10') + prop(901, 'prop_physics', CRATE, (350, 150, 140), '0 15 30')
          + prop(902, 'prop_physics', DRUM, (164, 364, 200), '5 0 0') + prop(903, 'prop_static', NOSHAPE, (420, 400, 80), '0 0 0')
-         + prop(904, 'prop_physics', DRUM, (620, 256, 100), '0 0 0') + prop(905, 'prop_static', COUCH, (430, 300, 0), '0 0 0'))
+         + prop(904, 'prop_physics', DRUM, (620, 256, 100), '0 0 0') + prop(905, 'prop_static', COUCH, (430, 300, 0), '0 0 0')
+         + prop(906, 'prop_physics', DRUM, (295, 460, 120), '0 0 0') + prop(907, 'prop_static', NOSHAPE, (60, 420, 0), '0 0 0')
+         + prop(908, 'prop_physics', DRUM, (60, 420, 170), '0 0 0'))
+LAKE = (250, 420, 0, 340, 500, 40)
 FALL = [900, 901, 902, 903]
 
 
@@ -94,13 +101,25 @@ def resting(last, what):
     return each
 
 
-vmf = make_map('rhdrop', EXTRA, roof=False)
+
+
+def with_lake(path):
+    """The map with a pool of water standing on the floor, as a world brush."""
+    text = open(path, encoding='utf-8').read()
+    at = text.index('}\nentity\n{\n\t"id" "100"')
+    text = text[:at] + box(*LAKE, 'NATURE/WATER_WASTELAND002A', 98) + text[at:]
+    open(path, 'w', encoding='utf-8', newline='\r\n').write(text)
+    return path
+
+
+vmf = with_lake(make_map('rhdrop', EXTRA, roof=False))
+vmf2 = make_map('rhdrop2', EXTRA, roof=False)
 ed = Ed(tag, args=[vmf], scale=scale)
 try:
     ed.wait_loaded()
     ed.call(cmd='camera', pos=[300, 256, 1300], ang=[89.9, 90])
     ed.settle(10)
-    start = place_of(ed, FALL + [904])
+    start = place_of(ed, FALL + [904, 906, 908])
     # the shapes from the .phy files lie where the drawn models are, along every axis
     for i in (900, 901, 905):
         s = ed.call(cmd='drop', op='shape', ent=i)
@@ -162,6 +181,23 @@ try:
     check(toast.startswith('Вылетело за край карты') and 'Упало' not in toast, f'and the message says so plainly: {toast}')
     check(place_of(ed, [904]) == {904: start[904]}, 'it stands where it stood')
 
+    # over the lake: through the water to its bed
+    choose(ed, [906])
+    press_drop(ed)
+    last5, _ = drop_done(ed)
+    b5 = {b['id']: b for b in last5.get('bodies', [])}.get(906, {})
+    check(abs(b5.get('low', 99)) < 1.0, f'the drum dropped over the lake lies on its bed, not on the water: lowest point z {b5.get("low")}')
+    ed.ctrl('z', frames=10)
+
+    # over a standing model without a collision shape: on its box
+    choose(ed, [908])
+    press_drop(ed)
+    last6, _ = drop_done(ed)
+    b6 = {b['id']: b for b in last6.get('bodies', [])}.get(908, {})
+    top = ed.call(cmd='drop', op='shape', ent=907).get('drawn', {}).get('hi', [0, 0, 0])[1]
+    check(abs(b6.get('low', 99) - top) < 1.0, f'the drum over the shapeless model lies on its box: lowest point z {b6.get("low")}, box top {top:.1f}')
+    check((last6.get('still') or {}).get('model_boxes', 0) >= 1, f'the model stood in by its box: {last6.get("still")}')
+    ed.ctrl('z', frames=10)
     # a pile of 30
     choose(ed, [900])
     ed.call(cmd='ui', panel='props')
@@ -172,6 +208,33 @@ try:
     ed.inp({'text': '30'}, frames=2)
     ed.key('Enter', frames=4)
     n_before = len(ed.call(cmd='list', **{'class': 'prop_physics'}, limit=500)['entities'])
+    hist0 = ed.call(cmd='history')
+
+    # while it falls nothing else changes the map: Ctrl+Z, Delete, a click are refused; Esc takes the copies out
+    ed.click('card:scatter', frames=2)
+    time.sleep(0.3)
+    ed.ctrl('z', frames=4)
+    t_z = ed.call(cmd='ui').get('toast') or ''
+    ed.key('Delete', frames=4)
+    t_del = ed.call(cmd='ui').get('toast') or ''
+    ed.inp({'move': center_px(ed, 901)}, {'wait': 2}, {'click': 'left'}, frames=4)
+    t_click = ed.call(cmd='ui').get('toast') or ''
+    busy = ed.call(cmd='drop', op='status')
+    ed.shot('4_wait')
+    check(busy.get('active') is True, f'the pile still falls: {busy.get("steps")} steps')
+    for what, t in (('Ctrl+Z', t_z), ('Delete', t_del), ('a click', t_click)):
+        check('Подождите, пока вещи улягутся' in t, f'{what} during the fall is refused plainly: {t}')
+    ed.key('Escape', frames=4)
+    st, _ = drop_done(ed, 10)
+    ed.settle(4)
+    check(st.get('cancelled') is True, f'Esc stops the pile: {st}')
+    check(len(ed.call(cmd='list', **{'class': 'prop_physics'}, limit=500)['entities']) == n_before, 'after Esc not one copy is left')
+    check(ed.call(cmd='history') == hist0, 'and the history is as before the pile')
+
+    choose(ed, [900])
+    ed.call(cmd='ui', panel='props')
+    ed.settle(6)
+    ed.wait_rect('card:scatter')
     t0 = time.time()
     ed.click('card:scatter', frames=2)
     last4, took4 = drop_done(ed, 120)
@@ -198,8 +261,25 @@ try:
     ed = Ed(tag + 'b', args=[vmf], scale=scale)
     ed.wait_loaded()
     check(same(place_of(ed, made), pile), 'after reopening the pile lies as it fell')
+
+    # another map opened in the middle of a fall: its things of the same numbers stay as its file has them
+    ed.call(cmd='camera', pos=[300, 256, 1300], ang=[89.9, 90])
+    ed.settle(10)
+    choose(ed, [902])
+    press_drop(ed)
+    time.sleep(0.2)
+    mid = ed.call(cmd='drop', op='status')
+    check(mid.get('active') is True, f'the drum is still falling when the other map is opened: {mid.get("steps")} steps')
+    ed.call(cmd='open', path=vmf2, force=True)
+    ed.wait_loaded()
+    ed.settle(30)
+    st = ed.call(cmd='drop', op='status')
+    fresh = place_of(ed, [902])
+    check(st.get('active') is False, f'the fall ended with the old map: {st}')
+    check(same(fresh, {902: start[902]}, 0.0), f'on the new map 902 is where its file puts them: {fresh}')
 finally:
     ed.stop()
 finish()
 if not FAILS:
-    shutil.rmtree(f'{MAPS}/rhdrop', ignore_errors=True)
+    for n in ('rhdrop', 'rhdrop2'):
+        shutil.rmtree(f'{MAPS}/{n}', ignore_errors=True)

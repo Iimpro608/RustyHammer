@@ -111,7 +111,7 @@ ids = [x['id'] for x in e.call(cmd='list', query='prop_static', limit=50)['entit
 thing = ids[0]
 e.call(cmd='select', ids=[thing])
 e.settle(8)
-e.check(until(lambda: state() == 'selected', 2) and has('Delete') and has('Ctrl+D') and has('End'), f'a thing selected: Delete, Ctrl+D and End are listed ({[r[0] for r in kn().get("rows") or []]})')
+e.check(until(lambda: state() == 'selected', 2) and has('Del') and has('Ctrl+D') and has('End'), f'a thing selected: Del, Ctrl+D and End are listed ({[r[0] for r in kn().get("rows") or []]})')
 e.shot('keys_selected')
 n0 = nents()
 e.inp({'move': centre(vr)}, {'key': 'Delete'}, frames=8)

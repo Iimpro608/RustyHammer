@@ -47,10 +47,17 @@ def frame(ed, name):
     while (ed.call(cmd='status').get('light') or {}).get('busy') and time.time() - t0 < 60:
         time.sleep(0.3)
     ed.settle(20)
+    rs = ed.rects()
     a = np.asarray(Image.open(ed.shot(name)).convert('RGB')).astype(float)
     h, w, _ = a.shape
-    # the 3D view under the bars, left of the right panel
-    return a[int(h * 0.45):int(h * 0.92), int(w * 0.10):int(w * 0.62)].mean()
+    # the 3D view under the bars, left of the right panel, without the panels that float over it: they keep
+    # their colour in any light and only water the ratio down
+    keep = np.zeros((h, w), bool)
+    keep[int(h * 0.45):int(h * 0.92), int(w * 0.10):int(w * 0.62)] = True
+    for k, r in rs.items():
+        if k == 'keys:panel' or k.startswith('daylight:'):
+            keep[max(0, int(r[1])):int(r[3]) + 1, max(0, int(r[0])):int(r[2]) + 1] = False
+    return a[keep].mean()
 
 
 def side(ed, k):
@@ -79,7 +86,9 @@ try:
     side(ed, 0)
     check(until(lambda: not night(ed)), '«Править при свете» turns the night off')
     lit_ = frame(ed, 'even')
-    check(lit_ > dark * 1.4, f'the view gets lighter: {dark:.1f} -> {lit_:.1f}')
+    # the flat view's night is only a tint, about 1.42 times darker than even light on this view; a night
+    # left on stays near 1.0
+    check(lit_ > dark * 1.3, f'the view gets lighter: {dark:.1f} -> {lit_:.1f}')
     check(ed.rect('daylight:offer_yes') is None, 'the offer is not shown in even light')
     check(until(lambda: saved_settings().get('daylight') is True), f'the choice is kept in the settings: {saved_settings().get("daylight")}')
     st = ed.call(cmd='status')

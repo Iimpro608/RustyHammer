@@ -1,3 +1,54 @@
+# Пачка 21, разбор провалов и ворота — 2026-12-02 день (остановлено по просьбе: работа передаётся)
+
+`batch` поверх 178e850 — только правки проверок; код редактора тот же, exe
+`scratchpad/mergetarget/release/rusty-hammer.exe` собран из этих исходников (сборка на a792261 — «Finished» без
+пересборки), cargo test 379/0. Ничего не опубликовано.
+
+Что исправлено (коммиты):
+- d41cf4d, 61744ce, этот коммит — `ownport.py`: предел редакторов на всю машину (3, `WF_GPU_MAX`). Замок на каждый
+  редактор в `C:/Users/user/Desktop/RustyHammer/qa_cmp/locks`, взятый под общим `take.lock` (владелец — живой процесс,
+  чужой не снимается), плюс обход процессов: всё с `--control` и всё `rusty-hammer*.exe`; python/powershell/cmd
+  (и `python3.13.exe`) — запускалки, не редакторы. Старая папка `scratchpad/gpu_slots` ещё читается. Проверено своими
+  тестами (`fakeed.exe` со сном + `--control`): три редактора — четвёртый ждёт, шесть разом — не больше трёх,
+  мёртвый держатель освобождает место, живой владелец `take.lock` не теряет его через 20 с. Тест слотов надо гонять
+  на пустой карте: он видит и настоящие редакторы.
+- 1a, лепка 4 кадра/с и паузы fps_newmap: на том же exe при пустой видеокарте не повторяется — t2 23/0, 85–101 кадр/с,
+  74 мазка; fps_newmap 4,22 мс / 233 к/с. Счёт «почему кадр» в `perf` — во время мазка каждый кадр «keys». fps_newmap
+  вообще идёт с `WF_CONTINUOUS=1` (сон `idle.rs` выключен). Ночью кадры шли только по таймеру 250 мс: после трёх сбросов
+  видеодрайвера при пяти редакторах и, возможно, со спящим экраном. Код не менялся.
+- 1b, h15_flush: проверка. Длинная карточка «Арка» прокручивает панель свойств, плитки видов уходят выше видимого;
+  щелчок `seg:Стена` попадал в строку вкладок, и стена строилась аркой (проход 400−2·24 = 352). c4072a4/61744ce:
+  `hlib.click` прокручивает панель к плитке вида (метка `build:kind:*`). h15 69/0.
+- 1c, ux_lesson_offer: стенд. При запуске с портом управления предложения уроков по умолчанию выключены
+  (`lessons.rs::offers_on`), а `sbux/set_full.json` не включал `lesson_offers`. Сделан `sbux/set_offer.json`
+  (`ux_run.ps1 … -Set set_offer.json`): 16/0.
+- 1d, mirror_parts: двойной щелчок ждал «3 кадра» — при 4 к/с это 750 мс, два щелчка. a792261: 120 мс по часам. 49/0.
+- 1e, thin_ground: на чистой машине 33/0 (ночное зависание — тот же сбойный период).
+- Стенд: `cargo_low.ps1` — 4 потока, ниже обычного; `run.ps1`/`ux_run.ps1` ждут загрузку < 90 (`ux_run.ps1` сохранять
+  в UTF-8 с BOM, иначе ломается кириллица в поиске строки порта); opt_navgen — копия сборки Вдовьего поля положена в
+  `sbmerge/sbnavwf`.
+
+Ворота на 61744ce (exe тот же), масштаб 1.0, логи `sbmerge/res/b23_lane*.log`:
+- Прошло: все 12 `ux_lesson_*` (blocks 20, build 27, faces 14, game 13, ground 16, light 16, look 25, mech 13, new 14,
+  place 18, show 13, offer 16); ux_keyhints 111; h15 69, h16 39, h17 51, h18 17, mirror_parts 49, nogame_reread 17,
+  thin_ground 33; assets_owntex 34, clippaste 12, guide 35, libpacks 37, a2 29, src 24, sharemap 51; opt_build_lost 10,
+  opt_navgen 44; review1 4, brush_rt 20, carry 14, rt 18, rt_disp 6, rt_water 21, rt_water2 5, rt_whole 18,
+  world_night_cases 24; t2 и fps_newmap — см. 1a (прогоны вне ворот, но на этом же exe).
+- Упало, не разобрано: world_daylight 19/1 («the view gets lighter: 52.8 -> 73.8»); world_night --built 43/много —
+  всё «baked … [36, 38, 42]», т. е. в собранной карте ровный серый свет вместо запечённого (возможно, сборка света не
+  дошла или проверка читает не тот кадр). Начинать отсюда: сравнить с ночью пачки 20 (`b20_fix_gate3.log`, там 58/0).
+- Остановлено посреди: ux_keyhints look (lane A), лента C после world_night.
+- Не запускалось: ux_modes, ux_props (1280×800, 1600×900, узкая), ux_settings (обе), sel_frame, keys_now, block_height,
+  text_fit, big_return, cordon; t2 и fps_newmap в воротах; collab_basic/blocks/ui; world_panel, world_light_tools,
+  world_light_cost, world_moat, world_toggle_cost, newmap_decal/leak/ready/cubemaps/sendpack; вся лента D (ladder,
+  clip, breakable, lift, arrange, turn_blocks, carry_house, opt_hidden/detail/portal/fade/nav/summary/mapswitch/
+  nodraw_file, ux_build_kinds, ux_menus, ux_hidden).
+- Скрипты ворот: `sbmerge/b23_laneA.ps1` (уроки, интерфейс), `b23_laneB.ps1` (дом, земля, assets, opt),
+  `b23_alone.ps1` (t2, fps_newmap, collab — по одному на карте), `b23_rest.ps1 -Lane C|D`. Две ленты разом — не больше
+  двух редакторов. Чтение изменений проверок: `qa_cmp/logs/B23_checks_codex.txt` (P1 и три P2 исправлены в 61744ce).
+
+Следующий шаг: world_daylight и world_night --built; затем «не запускалось» выше; `batch-next` — после публикации.
+
 # Пачка 21 — 2026-12-02 утро
 
 `batch` поверх опубликованной `20261202-030010-bfe6c34`, влито по порядку:

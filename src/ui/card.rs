@@ -105,7 +105,8 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());
             let first = super::mech::brush_first(ui, u, actions, ed, b);
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
-            if !first {
+            // a road is ground to drive on: doors and invisible walls make no sense for it
+            if !first && b.road.is_none() {
                 super::mech::brush_block(ui, u, actions, ed, b);
             }
         });

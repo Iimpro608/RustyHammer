@@ -779,7 +779,7 @@ pub(crate) fn in_metres(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
 }
 
 /// A number that rebuilds the body: kept while dragged or typed, sent once on release or Enter.
-fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64) -> bool {
+pub(crate) fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64) -> bool {
     let key = egui::Id::new(name).with("typed");
     if r.changed() && (r.dragged() || r.has_focus()) {
         ui.ctx().data_mut(|d| d.insert_temp(key, *v));

@@ -1,0 +1,339 @@
+"""Road by points, by real input on a fresh map with a hill.
+  1. «Земля → Дорога», «бордюр» in its card, five clicks over the flank of a hill, Enter: one undo step. Along
+     the whole middle line the road's top is 1–5 units over the ground, the ground is level across the road
+     (left and right edge within 4 units, 2 % of the width), the road climbs the hill (it is not cut through it), the materials
+     are the asphalt and the kerb;
+  2. a click on the road takes all of it; its card switches the edge to «обочина»: one undo step, the shoulder's
+     gravel appears;
+  3. on a block platform a two-point road lies 3 units over the block top;
+  4. saved, reopened: the road shows its five points again; a point dragged to the other flank rebuilds it as
+     one undo step, the road is under the new place and gone from the old;
+  5. a draft compile (vbsp++) of the saved map: no leak, no bad brush, no editor keys, the asphalt is in the bsp.
+Shots from above and from low beside the road. usage: shape_road.py   env TER_EXE, SHAPE_PORT"""
+import math, os, re, shutil, struct, subprocess, sys, time, zlib
+
+SB = 'C:/rh_sandbox'
+os.environ.setdefault('TER_SB', SB + '/sbshape')
+os.environ.setdefault('TER_PORT', os.environ.get('SHAPE_PORT', '27893'))
+os.environ.setdefault('TER_EXE', SB + '/shapetarget/release/rusty-hammer.exe')
+sys.path.insert(0, os.path.dirname(__file__))
+from terlib import *  # noqa: F401,F403
+
+os.makedirs(SHOTS, exist_ok=True)
+tag = 'shape_road'
+ASPHALT, KERB, GRAVEL = 'CONCRETE/CONCRETEFLOOR037A', 'CONCRETE/CONCRETEFLOOR011A', 'NATURE/GRAVELFLOOR004A'
+WIDTH = 192
+HALF = WIDTH / 2
+
+
+def info(e):
+    return e.call(cmd='shape', op='info')
+
+
+def steps(e):
+    return e.call(cmd='status').get('undo', 0)
+
+
+def wait_steps(e, n0, want=1, t=30):
+    t0 = time.time()
+    while time.time() - t0 < t and steps(e) < n0 + want:
+        e.settle(3)
+    return steps(e) - n0
+
+
+def save(e):
+    e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=4)
+    t0 = time.time()
+    while time.time() - t0 < 180:
+        s = e.call(cmd='status')
+        if not s['busy'] and not s['unsaved']:
+            e.settle(4)
+            if e.rect('report:ok'):
+                e.click('report:ok')
+            return
+        time.sleep(0.3)
+    raise RuntimeError('save did not finish')
+
+
+def curve(pts, step=16.0):
+    """The editor's Catmull-Rom through the points (points::curve), as (x, y) samples."""
+    n = len(pts)
+    at = lambda i: pts[max(0, min(n - 1, i))]
+    out = [tuple(pts[0])]
+    for i in range(n - 1):
+        p0, p1, p2, p3 = at(i - 1), at(i), at(i + 1), at(i + 2)
+        k = max(1, math.ceil(math.dist(p1, p2) / step))
+        for j in range(1, k + 1):
+            t = j / k
+            out.append(tuple(0.5 * (2 * p1[a] + (p2[a] - p0[a]) * t + (2 * p0[a] - 5 * p1[a] + 4 * p2[a] - p3[a]) * t * t + (3 * p1[a] - p0[a] - 3 * p2[a] + p3[a]) * t ** 3) for a in range(2)))
+    return out
+
+
+def across(c, i):
+    """The unit normal of the curve at sample i."""
+    a, b = c[max(0, i - 1)], c[min(len(c) - 1, i + 1)]
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l = math.hypot(dx, dy) or 1
+    return -dy / l, dx / l
+
+
+def probe(e, pts):
+    out = []
+    for k in range(0, len(pts), 300):
+        out += e.call(cmd='shape', op='probe', at=[list(p) for p in pts[k:k + 300]])['at']
+    return out
+
+
+def lies(e, clicked, name, kerb_edge=16):
+    """The road over its ground along the middle line, and the ground level across it."""
+    c = curve(clicked)
+    inner = c[6:-6]
+    r = probe(e, inner)
+    gap = [p['top'] - p['ground'] for p in r if p['top'] is not None and p['ground'] is not None]
+    missing = sum(1 for p in r if p['top'] is None)
+    bad = [g for g in gap if not 1.0 <= g <= 5.0]
+    print(f'   {name}: {len(gap)} samples, top over ground {min(gap):.2f}..{max(gap):.2f}, missing {missing}')
+    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: road top 1–5 units over the ground all along ({len(bad)} off, {missing} with no road)')
+    # level across: ground at both edges (and under the kerbs) the same
+    left, right, idx = [], [], list(range(6, len(c) - 6, 4))
+    for i in idx:
+        nx, ny = across(c, i)
+        for off, lst in ((HALF - 8, left), (-(HALF - 8), right)):
+            lst.append((c[i][0] + nx * off, c[i][1] + ny * off))
+    gl, gr = probe(e, left), probe(e, right)
+    tilt = [abs(a['ground'] - b['ground']) for a, b in zip(gl, gr) if a['ground'] is not None and b['ground'] is not None]
+    worst = sorted(zip(tilt, idx), reverse=True)[:3]
+    print('   worst tilt', [(round(t, 2), c[i]) for t, i in worst])
+    check(len(tilt) == len(idx) and max(tilt) <= 4.0, f'{name}: ground level across the road (worst {max(tilt):.2f} units over {len(tilt)} sections)')
+    return c, r
+
+
+maps = W + '/maps'
+shutil.rmtree(maps, ignore_errors=True)
+pic = W + '/road_hill.png'
+os.makedirs(W, exist_ok=True)
+N = 129
+raw = b''.join(b'\x00' + b''.join(struct.pack('>H', round(65535 * math.exp(-(((x / (N - 1) - 0.5) * 4096) ** 2 + ((y / (N - 1) - 0.5) * 4096) ** 2) / (2 * 700.0 ** 2)))) for x in range(N)) for y in range(N))
+chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+open(pic, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', N, N, 16, 0, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b''))
+
+e = Ed(tag, extra_env={'WF_MAPS_DIR': maps}, args=('--start',))
+try:
+    e.settle(5)
+    e.call(cmd='new_map', name='дороги', size='small', ground='grass', time='day', dir=maps, force=True)
+    e.wait_loaded()
+    e.settle(20)
+    t0 = time.time()
+    while time.time() - t0 < 6:
+        if e.ui().get('tour') is not None:
+            e.key('Escape', frames=6)
+            break
+        e.settle(3)
+    vmf = e.call(cmd='app', op='state').get('map')
+    # the hill: a picture of heights, as «Земля → Из картинки» takes it
+    e.call(cmd='heightmap', op='show', on=True)
+    e.settle(6)
+    e.call(cmd='heightmap', op='pick_result', what='image', path=pic)
+    e.call(cmd='heightmap', op='set', height=384, smooth='none')
+    e.call(cmd='heightmap', op='create')
+    e.settle(20)
+    e.call(cmd='heightmap', op='show', on=False)
+    e.settle(6)
+    hz = e.call(cmd='heightmap', op='sample', at=[[0, 0], [0, 380], [1800, 0]])['z']
+    check(hz[0] - hz[2] > 300, f'a hill to drive over: {hz}')
+    v = e.ui()['view_rect']
+    zm = e.ui().get('zoom') or 1
+    v = [x * zm for x in v]
+    cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
+
+    tops = {}
+
+    def top(c, h=4200):
+        """Screen point of a ground point under a camera from above; measured while the tool is armed (the
+        cursor's ground point is known then), the same camera later reuses it."""
+        e.call(cmd='camera', pos=[c[0], c[1], h + 400], ang=[89.9, 90])
+        e.settle(12)
+        if (c, h) in tops:
+            return tops[(c, h)]
+
+        def at(sx, sy):
+            for _ in range(6):
+                e.inp({'move': [sx + 1, sy]}, {'sleep': 60}, {'move': [sx, sy]}, {'sleep': 120}, frames=4)
+                p = info(e).get('cur')
+                if p is not None:
+                    return p
+                e.settle(4)
+            raise RuntimeError('no ground under the cursor')
+        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy - 120)
+        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / -120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / -120]]
+        det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
+        check(abs(det) > 1e-6, f'screen mapping from above at {c}')
+        tops[(c, h)] = lambda p: [cx + (m[1][1] * (p[0] - a0[0]) - m[0][1] * (p[1] - a0[1])) / det,
+                                  cy + (-m[1][0] * (p[0] - a0[0]) + m[0][0] * (p[1] - a0[1])) / det]
+        return tops[(c, h)]
+
+    def clicks(s, pts):
+        for p in pts:
+            e.inp({'move': s(p)}, {'sleep': 120}, {'press': 'left'}, {'sleep': 80}, {'release': 'left'}, {'sleep': 550}, frames=3)
+
+    def low(name, c, yaw=0, back=900, h=None):
+        a = math.radians(yaw)
+        g = e.call(cmd='heightmap', op='sample', at=[[c[0] - back * math.cos(a), c[1] - back * math.sin(a)]])['z'][0] or 0
+        e.call(cmd='camera', pos=[c[0] - back * math.cos(a), c[1] - back * math.sin(a), (h or 120) + g], ang=[8, yaw])
+        e.settle(25)
+        return e.shot(name)
+
+    # 1: the tool from the «Земля» group, the kerb from its card
+    e.call(cmd='select', clear=True)
+
+    def road_tool():
+        if not e.rect('tool:Дорога') and not e.rect('group:row:ground'):
+            e.click('group:ground', frames=6)
+        if not e.rect('tool:Дорога') and e.rect('group:more:ground'):
+            e.click('group:more:ground', frames=6)
+        if not e.rect('tool:Дорога'):
+            print('   rects', sorted(k for k in (e.ui().get('rects') or {}) if k.startswith(('tool:', 'group:'))), e.shot('no_tool'))
+        e.click('tool:Дорога', frames=8)
+    road_tool()
+    i = info(e)
+    check(i['armed'] and i['what'] == 'road', f'«Дорога» starts drawing a road ({i["armed"]}, {i["what"]})')
+    u = e.ui().get('rects') or {}
+    check(all(k in u for k in ('shape:width', 'shape:mat:0', 'shape:mat:3', 'shape:edge:1')), f'road card: width, surface, edges ({sorted(k for k in u if k.startswith("shape:"))})')
+    e.click('shape:edge:1', frames=4)
+    check(info(e)['edge'] == 1, 'card: «бордюр» chosen')
+    R = [(-1750, -150), (-800, 250), (0, 380), (800, 250), (1750, -150)]
+    s = top((0, 0))
+    clicks(s, R)
+    i = info(e)
+    check(len(i['pts']) == 5 and len(i['labels']) == 4, f'five points, four lengths shown ({len(i["pts"])}, {[t[1] for t in i["labels"]]})')
+    e.shot('road_drawing')
+    n0 = steps(e)
+    e.key('Enter', frames=6)
+    check(wait_steps(e, n0) == 1, 'road: Enter lays it as one undo step')
+    e.settle(10)
+    i = info(e)
+    rep = i['report'] or {}
+    print('   report', {k: rep.get(k) for k in ('made', 'stations', 'moved', 'length', 'mats', 'warn', 'ms', 'ms_parts')})
+    print('   last', i.get('last'))
+    check(i['sel'] is not None and i['sel']['what'] == 'road' and rep.get('made', 0) > 20, f'road: made and selected ({rep.get("made")} pieces)')
+    check(set(rep.get('mats') or []) == {ASPHALT, KERB}, f'road: asphalt with a kerb ({rep.get("mats")})')
+    check((rep.get('moved') or 0) > 50, f'road: the ground under it was levelled ({rep.get("moved")} vertices)')
+    e.shot('road_top')
+    c, r = lies(e, R, 'road')
+    mid = r[len(r) // 2]
+    check(mid['ground'] is not None and mid['ground'] > hz[2] + 200, f'road: it climbs the hill (ground under its middle {mid["ground"]}, foot {hz[2]})')
+    low('road_low_side', (0, 380), yaw=90, back=1100, h=180)
+    low('road_low_along', (-800, 250), yaw=10, back=700, h=60)
+    low('road_kerb', (-400, 330), yaw=95, back=260, h=40)
+
+    # 2: a click on the road takes it whole; the card switches to a shoulder
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    s = top((0, 0))
+    p = c[len(c) // 3]
+    e.inp({'move': s(p)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(6)
+    i = info(e)
+    sel_n = e.call(cmd='brush', op='info').get('selected') or 0
+    check(i['sel'] is not None and i['sel']['what'] == 'road' and sel_n == len(i['sel']['ids']), f'a click takes the whole road ({sel_n} of {i["sel"] and len(i["sel"]["ids"])})')
+    u = e.ui().get('rects') or {}
+    check(all(k in u for k in ('road:width', 'road:mat:1', 'road:edge:2', 'road:points', 'road:delete')), f'road card shown ({sorted(k for k in u if k.startswith("road:"))})')
+    e.shot('road_card')
+    n0 = steps(e)
+    e.click('road:edge:2', frames=8)
+    check(wait_steps(e, n0) == 1, 'card: «обочина» rebuilds as one undo step')
+    e.settle(8)
+    rep = info(e)['report'] or {}
+    check(set(rep.get('mats') or []) == {ASPHALT, GRAVEL} and (info(e).get('sel') or {}).get('edge') == 2, f'shoulder: gravel beside the asphalt ({rep.get("mats")}), kept {rep.get("kept")} of {rep.get("made")}')
+    lies(e, R, 'road with shoulders', kerb_edge=48)
+    low('road_shoulder', (-400, 330), yaw=95, back=320, h=50)
+    e.call(cmd='select', clear=True)
+
+    # 3: on a block platform
+    g0 = e.call(cmd='heightmap', op='sample', at=[[1450, -1550]])['z'][0]
+    ptop = round(g0) + 48
+    e.call(cmd='brush', op='box', lo=[1000, -1950, ptop - 64], hi=[1900, -1150, ptop], material='CONCRETE/CONCRETEFLOOR001A', detail=False)
+    e.call(cmd='select', clear=True)
+    e.settle(6)
+    road_tool()
+    e.click('shape:edge:0', frames=4)
+    P = [(1150, -1800), (1750, -1300)]
+    s = top((1450, -1550), 2400)
+    clicks(s, P)
+    n0 = steps(e)
+    e.key('Enter', frames=6)
+    check(wait_steps(e, n0) == 1, 'platform road: one undo step')
+    e.settle(8)
+    rep = info(e)['report'] or {}
+    pr = probe(e, curve(P)[3:-3])
+    ptops = [x['top'] for x in pr]
+    check(all(t is not None and abs(t - ptop - 3) < 0.6 for t in ptops) and rep.get('on_blocks') == rep.get('samples'), f'platform road: 3 units over the block top {ptop} ({min(t for t in ptops if t is not None)}..{max(t for t in ptops if t is not None)}), on blocks {rep.get("on_blocks")}/{rep.get("samples")}')
+    check((rep.get('moved') or 0) == 0, f'platform road: the terrain under the platform untouched ({rep.get("moved")})')
+    low('platform_low', (1450, -1550), yaw=40, back=700, h=ptop - g0 + 60)
+    e.call(cmd='select', clear=True)
+
+    # 4: save, reopen, move a point
+    save(e)
+    text = open(vmf, encoding='utf-8').read()
+    check(text.count('"rh_shape" "road') == 2, f'saved: two road records ({text.count(chr(34) + "rh_shape" + chr(34) + " " + chr(34) + "road")})')
+    check(ASPHALT in text and GRAVEL in text, 'saved: the road materials are in the file')
+    e.call(cmd='open', path=vmf, force=True)
+    e.wait_loaded()
+    e.settle(30)
+    s = top((0, 0))
+    p = c[len(c) // 3]
+    e.inp({'move': s(p)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(8)
+    i = info(e)
+    check(i['sel'] is not None and len(i['sel']['pts']) == 5 and i['sel']['edge'] == 2, f'reopened: the road shows its five points ({i["sel"] and len(i["sel"]["pts"])})')
+    if i['sel']:
+        p2 = i['sel']['pts'][2]
+        n0 = steps(e)
+        to = (p2[0], p2[1] - 760)
+        # the handle where the editor draws it (the hill puts it off the ground mapping a little)
+        q = (i.get('pts_px') or [None] * 5)[2] or s(p2)
+        print('   handle', q, 'mapped', s(p2), 'tool', e.ui().get('tool'), 'info', {k: v for k, v in i.items() if k not in ('sel', 'report', 'pts_px')})
+        e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s(to), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        check(wait_steps(e, n0) == 1, 'reopened: a dragged point rebuilds the road as one undo step')
+        e.settle(8)
+        i = info(e)
+        q = i['sel'] and i['sel']['pts'][2]
+        check(bool(q) and abs(q[1] - to[1]) < 70, f'reopened: the record keeps the moved point ({q})')
+        R2 = [tuple(x[:2]) for x in i['sel']['pts']]
+        lies(e, R2, 'moved road', kerb_edge=48)
+        was = probe(e, [(0, 380)])[0]
+        check(was['top'] is None, f'moved road: gone from where the point was ({was})')
+        e.shot('road_moved_top')
+        low('road_moved_low', (0, R2[2][1]), yaw=90, back=1100, h=180)
+        save(e)
+finally:
+    e.stop()
+
+# draft compile of the saved map, the records left out as the editor's build does
+sys.path.insert(0, r'C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/tools')
+import hcommon as H
+cdir = W + '/vbsp_road'
+shutil.rmtree(cdir, ignore_errors=True)
+os.makedirs(cdir)
+out = cdir + '/shape_road.vmf'
+src = open(vmf, encoding='utf-8', newline='').read()
+blocks = re.split(r'(?m)^(?=entity\r?$)', src)
+kept = [b for b in blocks if not (b.startswith('entity') and '"rh_shape"' in re.split(r'(?m)^}\r?$', b, maxsplit=1)[0])]
+open(out, 'w', encoding='utf-8', newline='').write(''.join(kept))
+r = subprocess.run([str(H.TOOLS / 'vbsp++.exe'), '-threads', '6', '-game', str(H.HAMMER_GAME), out], creationflags=0x4000, capture_output=True, text=True, errors='replace')
+log = r.stdout + r.stderr
+open(cdir + '/vbsp.txt', 'w', encoding='utf-8').write(log)
+bad = [ln.strip() for ln in log.splitlines() if re.search(r'LEAK|leaked|Brush \d+: |invalid|Bad |mixed face|MAX_MAP|outside world|Error', ln)]
+check(r.returncode == 0 and os.path.exists(out[:-4] + '.bsp'), f'draft compile: vbsp++ exit {r.returncode}, bsp made')
+check(not bad, f'draft compile: no leak or bad brush ({bad[:5]})')
+if os.path.exists(out[:-4] + '.bsp'):
+    b = open(out[:-4] + '.bsp', 'rb').read()
+    ofs, ln = struct.unpack('<ii', b[8:16])
+    ents = b[ofs:ofs + ln].decode('latin1')
+    check('rh_shape' not in ents and 'rh_pts' not in ents, 'draft compile: no editor keys in the map')
+    # texdata string data (lump 43): the materials the faces use
+    ofs, ln = struct.unpack('<ii', b[8 + 43 * 16:16 + 43 * 16])
+    names = b[ofs:ofs + ln].decode('latin1').upper()
+    check(ASPHALT in names and GRAVEL in names, f'draft compile: the road is in the bsp ({ASPHALT in names}, {GRAVEL in names})')
+print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
+sys.exit(1 if FAILS else 0)

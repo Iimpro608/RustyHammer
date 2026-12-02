@@ -306,6 +306,8 @@ pub struct BrushView {
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
     pub water: Option<crate::water::WaterView>,
+    /// The selection is a road made by points.
+    pub road: Option<crate::shape::RoadCard>,
     pub owners: String,
     pub height: Option<Height>,
     pub names: Vec<(String, usize, usize)>,
@@ -1018,19 +1020,21 @@ fn respawn(world: &mut World, id: u64) {
 
 /// Takes brushes out of their merged chunks and draws them on their own.
 fn detach(world: &mut World, ids: &[u64]) {
-    let fresh: Vec<u64> = {
-        let mut b = world.resource_mut::<Brushes>();
-        let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
-        for id in &fresh {
-            b.detached.insert(*id);
-            let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-            b.dirty_chunks.extend(keys);
-        }
-        fresh
-    };
-    for id in fresh {
+    for id in unchunk(&mut world.resource_mut::<Brushes>(), ids) {
         respawn(world, id);
     }
+}
+
+/// Marks brushes as drawn on their own and their chunks for a rebuild, without drawing them: for callers
+/// that respawn every one of them next anyway. The ones newly taken out.
+fn unchunk(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
+    let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
+    for id in &fresh {
+        b.detached.insert(*id);
+        let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+        b.dirty_chunks.extend(keys);
+    }
+    fresh
 }
 
 fn rebuild_chunks(world: &mut World) {
@@ -1170,12 +1174,15 @@ fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
     }
     let boxes: Vec<([f64; 3], [f64; 3])> = changed.iter().map(|id| (b.info[id].geo.lo, b.info[id].geo.hi)).collect();
     let touches = |lo: &[f64; 3], hi: &[f64; 3]| boxes.iter().any(|(l, h)| lo[0] <= h[0] + 1.0 && hi[0] >= l[0] - 1.0 && lo[1] <= h[1] + 1.0 && hi[1] >= l[1] - 1.0);
+    // sets: the loops below go over every brush of the map
+    let changed: std::collections::HashSet<u64> = changed.into_iter().collect();
     let near: Vec<u64> = b
         .info
         .iter()
         .filter(|(id, i)| i.geo.disp && !changed.contains(id) && touches(&i.geo.lo, &i.geo.hi))
         .map(|(id, _)| *id)
         .collect();
+    let near_set: std::collections::HashSet<u64> = near.iter().copied().collect();
     let Brushes { info, orig, .. } = b;
     for id in &near {
         if let Some(i) = info.get_mut(id) {
@@ -1188,7 +1195,7 @@ fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
     let mut only: Vec<usize> = Vec::new();
     for (id, i) in info.iter_mut() {
         let mine = changed.contains(id);
-        if !mine && !near.contains(id) {
+        if !mine && !near_set.contains(id) {
             continue;
         }
         for (k, a) in i.cur.iter_mut().flatten() {
@@ -1344,7 +1351,7 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     }
     let mut live: Vec<u64> = ids.to_vec();
     live.extend(weld_around(&mut world.resource_mut::<Brushes>(), ids));
-    detach(world, &live);
+    unchunk(&mut world.resource_mut::<Brushes>(), &live);
     for id in &live {
         respawn(world, *id);
     }
@@ -1624,6 +1631,7 @@ fn refresh_view(world: &mut World) {
         if let Some(w) = v.water.as_mut() {
             w.shape = s.ids.iter().next().and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
         }
+        v.road = s.ids.iter().next().filter(|_| v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -3122,7 +3130,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 bvh_touch(&mut b, ids.iter().copied());
                 b.rev += 1;
             }
-            detach(world, &ids);
+            unchunk(&mut world.resource_mut::<Brushes>(), &ids);
             for id in &ids {
                 respawn(world, *id);
             }
@@ -3366,6 +3374,11 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
             let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
             return true;
         }
+        // a road is taken whole: its pieces move by its points
+        if let Some(ids) = crate::shape::body(world.resource::<Editor>(), id) {
+            let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
+            return true;
+        }
     }
     if split {
         let _ = op(world, BrushReq { op: "split".into(), brush: Some(id), ..Default::default() });
@@ -3495,6 +3508,10 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
 /// brushes and entity classes.
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
     if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return serde_json::Value::Null;
+    }
+    if let Some(r) = &v.road {
+        crate::shape::road_card(ui, actions, r);
         return serde_json::Value::Null;
     }
     let mut report = serde_json::Value::Null;

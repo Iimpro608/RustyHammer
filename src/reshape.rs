@@ -42,6 +42,90 @@ pub fn corners(text: &str) -> Vec<V3> {
     out
 }
 
+/// The block's own frame: its turn about the vertical (0..90°, from its largest upright side), its width, depth
+/// and height along that turn, and the middle of that box. A cylinder's turn is that of its widest side.
+pub fn own_frame(text: &str) -> Option<(f64, V3, V3)> {
+    let solid = brushedit::parse(text)?;
+    let (faces, _) = brush::solid_faces(&solid);
+    let mut best: Option<(f64, f64)> = None;
+    for f in &faces {
+        if f.normal[2].abs() > 0.01 || f.verts.len() < 3 {
+            continue;
+        }
+        let mut a = [0.0; 3];
+        for i in 1..f.verts.len() - 1 {
+            let c = cross(sub(f.verts[i], f.verts[0]), sub(f.verts[i + 1], f.verts[0]));
+            a = [a[0] + c[0], a[1] + c[1], a[2] + c[2]];
+        }
+        let area = len(a);
+        // the widest side wins; among equal ones the turn nearest zero, so a plain box reads 0
+        let deg = (f.normal[1].atan2(f.normal[0]).to_degrees().rem_euclid(90.0) * 1000.0).round() / 1000.0;
+        let deg = if deg >= 90.0 { 0.0 } else { deg + 0.0 };
+        let better = match best {
+            None => true,
+            Some((ba, bd)) => area > ba * 1.001 || (area > ba * 0.999 && deg.min(90.0 - deg) < bd.min(90.0 - bd)),
+        };
+        if better {
+            best = Some((area, deg));
+        }
+    }
+    let yaw = best.map_or(0.0, |b| b.1);
+    let cs = corners(text);
+    if cs.is_empty() {
+        return None;
+    }
+    let (s, c) = (-yaw).to_radians().sin_cos();
+    let mut lo = [f64::MAX; 3];
+    let mut hi = [f64::MIN; 3];
+    for p in &cs {
+        let q = [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+        for k in 0..3 {
+            lo[k] = lo[k].min(q[k]);
+            hi[k] = hi[k].max(q[k]);
+        }
+    }
+    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let (s, c) = yaw.to_radians().sin_cos();
+    let centre = [mid[0] * c - mid[1] * s, mid[0] * s + mid[1] * c, mid[2]];
+    Some((yaw, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], centre))
+}
+
+/// Corners of the block stretched to `size` along its own frame: the middle stays where it is, the bottom stays
+/// down. Corners of an unturned block land on whole units.
+pub fn resized(text: &str, size: V3) -> Option<(Vec<V3>, Vec<V3>)> {
+    let (yaw, cur, mid) = own_frame(text)?;
+    if (0..3).any(|k| cur[k] < 0.01 || size[k] < 1.0) {
+        return None;
+    }
+    let from = corners(text);
+    let z0 = from.iter().fold(f64::MAX, |a, p| a.min(p[2]));
+    if yaw == 0.0 {
+        // an unturned block keeps whole units: whole sides, the new low edge rounded once
+        let size = size.map(f64::round);
+        let lo = [0, 1].map(|k| from.iter().fold(f64::MAX, |a, p| a.min(p[k])));
+        let lo2 = [0, 1].map(|k| (mid[k] - size[k] / 2.0).round());
+        let to = from
+            .iter()
+            .map(|p| {
+                let q = [lo2[0] + (p[0] - lo[0]) * size[0] / cur[0], lo2[1] + (p[1] - lo[1]) * size[1] / cur[1], z0 + (p[2] - z0) * size[2] / cur[2]];
+                q.map(|x| (x * 1000.0).round() / 1000.0)
+            })
+            .collect();
+        return Some((from, to));
+    }
+    let (s, c) = yaw.to_radians().sin_cos();
+    let k = [size[0] / cur[0], size[1] / cur[1], size[2] / cur[2]];
+    let to = from
+        .iter()
+        .map(|p| {
+            let (dx, dy) = (p[0] - mid[0], p[1] - mid[1]);
+            let (u, v) = ((dx * c + dy * s) * k[0], (-dx * s + dy * c) * k[1]);
+            [mid[0] + u * c - v * s, mid[1] + u * s + v * c, z0 + (p[2] - z0) * k[2]].map(|x| (x * 1000.0).round() / 1000.0)
+        })
+        .collect();
+    Some((from, to))
+}
+
 /// Edges as pairs of corner indices: two corners that share two faces.
 pub fn edges(text: &str) -> Vec<(usize, usize)> {
     let cs = corners(text);
@@ -829,6 +913,47 @@ mod tests {
             n += 1;
             n
         })
+    }
+
+    #[test]
+    fn own_frame_of_plain_and_turned_blocks() {
+        let mut n = 10;
+        let text = brushedit::box_solid([0.0, 0.0, 0.0], [128.0, 64.0, 32.0], "DEV/DEV_MEASUREGENERIC01B", || {
+            n += 1;
+            n
+        });
+        let (yaw, size, mid) = own_frame(&text).unwrap();
+        assert_eq!(yaw, 0.0);
+        assert_eq!(size, [128.0, 64.0, 32.0]);
+        assert_eq!(mid, [64.0, 32.0, 16.0]);
+        let (from, to) = resized(&text, [200.0, 64.0, 32.0]).unwrap();
+        let out = move_corners(&text, &from, &to, || {
+            n += 1;
+            n
+        })
+        .unwrap();
+        let (yaw, size, mid) = own_frame(&out).unwrap();
+        assert_eq!((yaw, size, mid), (0.0, [200.0, 64.0, 32.0], [64.0, 32.0, 16.0]));
+        // turned by 30°: the frame reads the turn back and resizes along it
+        let pts = shape_points("block", [-64.0, -32.0, 0.0], [64.0, 32.0, 32.0], 4).unwrap();
+        let (s, c) = 30f64.to_radians().sin_cos();
+        let turned: Vec<V3> = pts.iter().map(|p| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]).collect();
+        let text = solid_from_points(&turned, "DEV/DEV_MEASUREGENERIC01B", || {
+            n += 1;
+            n
+        })
+        .unwrap();
+        let (yaw, size, _) = own_frame(&text).unwrap();
+        assert!((yaw - 30.0).abs() < 0.01, "{yaw}");
+        assert!((size[0] - 128.0).abs() < 0.05 && (size[1] - 64.0).abs() < 0.05, "{size:?}");
+        let (from, to) = resized(&text, [128.0, 96.0, 32.0]).unwrap();
+        let out = move_corners(&text, &from, &to, || {
+            n += 1;
+            n
+        })
+        .unwrap();
+        let (yaw, size, mid) = own_frame(&out).unwrap();
+        assert!((yaw - 30.0).abs() < 0.01 && (size[1] - 96.0).abs() < 0.05 && mid[0].abs() < 0.05 && mid[1].abs() < 0.05, "{yaw} {size:?} {mid:?}");
     }
 
     fn boxed(lo: V3, hi: V3, mat: &str, n: &mut u64) -> String {

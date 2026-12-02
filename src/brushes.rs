@@ -325,6 +325,8 @@ pub struct BrushView {
     pub cutter: Option<u64>,
     /// One brush with a level top: a typed height moves that top.
     pub flat_top: bool,
+    /// One brush: its turn about the vertical and its width, depth and height along that turn.
+    pub own: Option<(f64, [f64; 3])>,
     /// The selection is the walls «Сделать полым» made, this thick.
     pub hollowed: Option<f64>,
     /// Classnames of the selected brushes' owners («мир» for the world), with counts.
@@ -1612,6 +1614,7 @@ fn refresh_view(world: &mut World) {
     if s.ids.len() == 1 {
         let id = *s.ids.iter().next().unwrap();
         v.flat_top =world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
+        v.own = world.resource::<Editor>().doc.solid(id).filter(|t| !brushedit::has_disp(t)).and_then(crate::reshape::own_frame).map(|(yaw, size, _)| (yaw, size));
     }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
         v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
@@ -2838,6 +2841,27 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
+        "resize" => {
+            // width, depth and height along the block's own turn; the middle and the bottom stay
+            let (Some(id), Some(size)) = (r.brush, r.size) else { return Err("resize: give brush and size [width, depth, height]".into()) };
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            if brushedit::has_disp(&text) {
+                return Err("Рельеф меняют кистью «Рельеф», не размерами".into());
+            }
+            let (from, to) = crate::reshape::resized(&text, size).ok_or("Размер: каждая сторона — хотя бы 1 ед.")?;
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| format!("Размер так не поменять: {}", e.text()))?;
+            let (ids, parts) = apply_hand_edit(world, "Размер блока", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
+        }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
             if from.len() != to.len() || from.is_empty() {
@@ -3299,6 +3323,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "turn_step": world.get_resource::<crate::settings::Settings>().map(|s| s.block_turn),
         "turn_pivot": turn_pivot(world),
         "off_turn": v.off_turn,
+        "own": v.own.map(|(yaw, size)| json!({"turn": yaw, "size": size})),
         "carried_solids": v.carried_solids,
         "carried_solid_ids": s.carried_solids.iter().take(64).collect::<Vec<_>>(),
         "doubtful_ids": s.doubtful.iter().take(64).collect::<Vec<_>>(),
@@ -3469,6 +3494,92 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
 use crate::icons::{self, Icon, IconSet};
 use crate::ui::theme;
 use bevy_egui::egui;
+
+/// A number typed in metres, with the engine's units quiet beside. The typed or dragged value is held until it
+/// is let go; then the new value in units comes back once, as one undo step.
+fn metre_field(ui: &mut egui::Ui, key: &str, label: &str, tip: &str, cur: f64, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
+    let upm = crate::tools::UNITS_PER_M as f64;
+    ui.label(theme::dim(label));
+    let hid = egui::Id::new(("brush_num", key, cur.to_bits()));
+    // a typed «1 м» lands on whole units (52) and would read back as 0.99: a round number within half a unit is shown
+    let nice = ((cur / upm) / 0.05).round() * 0.05;
+    let shown = if (nice * upm - cur).abs() < 0.5 { nice } else { cur / upm } + 0.0;
+    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(shown);
+    let r = ui.add(egui::DragValue::new(&mut x).range(*range.start() / upm..=*range.end() / upm).speed(0.02).max_decimals(2).suffix(" м")).on_hover_text(tip);
+    theme::mark(ui.ctx(), format!("brush:{key}"), r.rect);
+    ui.label(theme::faint(format!("{:.0} ед.", (x * upm).round() + 0.0)));
+    ui.end_row();
+    if r.drag_stopped() || r.lost_focus() {
+        ui.data_mut(|d| d.remove::<f64>(hid));
+        let u = x * upm;
+        return ((x - shown).abs() > 1e-9 && (u - cur).abs() >= 0.5).then_some(u);
+    }
+    if r.changed() || r.dragged() || r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(hid, x));
+    }
+    None
+}
+
+/// Width, depth, height and turn of one block; height above the ground and the place of any selection.
+fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {
+    let one = match (v.ids.as_slice(), v.count) {
+        ([id], 1) => Some(*id),
+        _ => None,
+    };
+    let mid = [(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, (v.lo[2] + v.hi[2]) / 2.0];
+    egui::Grid::new("brush_size_place").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+        if let (Some(id), Some((yaw, size))) = (one, v.own) {
+            let along = if yaw == 0.0 { "" } else { " (вдоль его поворота)" };
+            if let Some(w) = metre_field(ui, "width", "Ширина", &format!("Ширина блока{along}; середина остаётся на месте"), size[0], 1.0..=32768.0) {
+                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([w, size[1], size[2]]), ..Default::default() }));
+            }
+            if let Some(d) = metre_field(ui, "depth", "Глубина", &format!("Глубина блока{along}; середина остаётся на месте"), size[1], 1.0..=32768.0) {
+                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([size[0], d, size[2]]), ..Default::default() }));
+            }
+            let cur = v.hi[2] - v.lo[2];
+            if let Some(h) = metre_field(ui, "height", "Высота", "Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани", cur, 1.0..=16384.0) {
+                // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
+                let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(id), dist: Some(h.round()), ..Default::default() } };
+                actions.push(Action::Brush(req));
+            }
+            ui.label(theme::dim("Поворот"));
+            let hid = egui::Id::new(("brush_turn", id, yaw.to_bits()));
+            let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(yaw);
+            let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Поворот блока вокруг его середины, против часовой стрелки при взгляде сверху");
+            theme::mark(ui.ctx(), "brush:turn", r.rect);
+            ui.label("");
+            ui.end_row();
+            if r.drag_stopped() || r.lost_focus() {
+                ui.data_mut(|d| d.remove::<f64>(hid));
+                if (x - yaw).abs() >= 0.05 {
+                    actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(((x - yaw) * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
+                }
+            } else if r.changed() || r.dragged() || r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(hid, x));
+            }
+        }
+        let lift = |dz: f64| Action::Brush(BrushReq { op: "move".into(), delta: Some([0.0, 0.0, dz.round()]), ..Default::default() });
+        match v.height {
+            Some(h) => {
+                if let Some(z) = metre_field(ui, "above", "Над землёй", "Низ встанет на эту высоту над землёй под ним; 0 — стоит на земле", h.min.round(), -16384.0..=16384.0) {
+                    actions.push(lift(z - h.min.round()));
+                }
+            }
+            None => {
+                if let Some(z) = metre_field(ui, "bottom", "Низ на", "Высота низа над серединой карты: земли под ним нет", v.lo[2], -16384.0..=16384.0) {
+                    actions.push(lift(z - v.lo[2]));
+                }
+            }
+        }
+        for (k, (key, label)) in [("place_x", "Место X"), ("place_y", "Место Y")].into_iter().enumerate() {
+            if let Some(c) = metre_field(ui, key, label, "Где середина выбранного на карте; сдвигает всё выбранное вместе с вещами на нём", mid[k], -32768.0..=32768.0) {
+                let mut d = [0.0; 3];
+                d[k] = (c - mid[k]).round();
+                actions.push(Action::Brush(BrushReq { op: "move".into(), delta: Some(d), ..Default::default() }));
+            }
+        }
+    });
+}
 
 /// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
 fn plain_kind(class: &str) -> (&str, &'static str) {
@@ -3700,34 +3811,16 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
     }
     ui.add_space(6.0);
+    theme::section(ui, "Размер и место");
+    size_and_place(ui, actions, v);
+    ui.add_space(6.0);
     theme::section(ui, "Форма");
-    if let ([id], true) = (v.ids.as_slice(), v.count == 1) {
-        ui.horizontal(|ui| {
-            {
-                ui.label(theme::dim("Высота"));
-                // the typed or dragged number is held until it is let go, then the top moves once
-                let hid = egui::Id::new(("brush_height", *id));
-                let cur = v.hi[2] - v.lo[2];
-                let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
-                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани");
-                theme::mark(ui.ctx(), "brush:height", r.rect);
-                if r.drag_stopped() || r.lost_focus() {
-                    ui.data_mut(|d| d.remove::<f64>(hid));
-                    if (h - cur).abs() >= 0.5 {
-                        // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
-                        let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(*id), dist: Some(h.round()), ..Default::default() } };
-                        actions.push(Action::Brush(req));
-                    }
-                } else if r.changed() || r.dragged() || r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(hid, h));
-                }
-            }
-            let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
-            theme::mark(ui.ctx(), "brush:slope", b.rect);
-            if b.clicked() {
-                actions.tool_req = Some(crate::actions::ToolReq::Slope);
-            }
-        });
+    if v.count == 1 {
+        let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
+        theme::mark(ui.ctx(), "brush:slope", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Slope);
+        }
     }
     let tid = egui::Id::new("brush_hollow_t");
     let mut t: f64 = ui.data_mut(|d| d.get_temp(tid)).unwrap_or(HOLLOW_DEFAULT);

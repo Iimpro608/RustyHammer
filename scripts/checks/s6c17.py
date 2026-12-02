@@ -154,7 +154,7 @@ try:
     i = drag_block(e, (-256, -128, gz), (256, 128, gz))
     ids['floor'] = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 16)
+    type_into(e, 'brush:height', f'{16 / 52.4934:.2f}')
     lo, hi = bounds(info(e))
     check(lo[2] == gz and hi[2] == gz + 16, f'floor 16 on the grass: {lo[2]}..{hi[2]}')
     ft = gz + 16
@@ -178,7 +178,7 @@ try:
     i = drag_block(e, (-160, -100, ft), (-112, -140, gz))
     door = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 96)
+    type_into(e, 'brush:height', f'{96 / 52.4934:.2f}')
     print('door block', bounds(info(e)))
     pieces = subtract(e, (-200, -128, wt - 20), (-136, -140, ft + 50), door, 'door')
     check(len(pieces) == 3, f'the door cut: {pieces}')
@@ -188,7 +188,7 @@ try:
     i = drag_block(e, (-40, -24, ft), (40, 24, ft))
     way = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 96)
+    type_into(e, 'brush:height', f'{96 / 52.4934:.2f}')
     print('doorway block', bounds(info(e)))
     pieces = subtract(e, (8, 70, wt - 2), (-30, 0, ft + 60), way, 'doorway')
     check(len(pieces) == 3, f'the doorway between the rooms: {pieces}')
@@ -200,7 +200,7 @@ try:
         i = drag_block(e, (a[0], a[1], ft), (b[0], b[1], ft if b[1] < 0 else ft))
         wid = (i.get('ids') or [None])[0]
         tool(e, 'select')
-        type_into(e, 'brush:height', 48)
+        type_into(e, 'brush:height', f'{48 / 52.4934:.2f}')
         lift_by_arrow(e, 48, name)
         lo, hi = bounds(info(e))
         print(name, 'block', [lo, hi])
@@ -222,7 +222,7 @@ try:
     i = drag_block(e, (-250, -122, wt), (272, 144, wt))
     ids['roof'] = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 80)
+    type_into(e, 'brush:height', f'{80 / 52.4934:.2f}')
     c = e.call(cmd='brush', op='corners', brush=ids['roof'])['corners']
     zs = sorted(set(round(p[2]) for p in c))
     ridge = [p for p in c if round(p[2]) == max(zs)]

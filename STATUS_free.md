@@ -325,6 +325,50 @@ Each finding first got a unit test on 57f7a1a; 9 of the new tests failed there, 
   Pieces stay few: the arrow is 3 blocks, the star n + 1, a cone 1. Icon `act_block_figure` (variant b of three).
 - Check `scripts/checks/free_figure.py` (see Proof).
 
+## «Текст на блоке» (round of 03.12)
+- «Блок» → «Надпись»: type the words, point at a face (wall, floor, a block's side) and click. Ways:
+  «Выпуклый» (letters stand out of the face by «Выступ»), «Вырезанный» (cut into the block; the block keeps
+  a back wall in its own id; at the block's full thickness the wall goes and the text is a stencil),
+  «Отдельно» (letters stand on an upward face, turned to the camera, snapped to 8 directions; refused on
+  walls). Card: words, font (Fira Sans or Hack, both with Cyrillic, open licences in «О программе»),
+  height in metres (24 units at least), depth, spacing, alignment, turn, letter paint and «фон» plate paint
+  (11 plain paints made into «Мои текстуры» on first use). Live ghost and «Из N блоков (на всю карту можно
+  21 845)» with a warning over 400 and «проще»; characters the font lacks are boxes and are named.
+- Geometry `src/textblock.rs`: ttf-parser outlines flattened with a tolerance tied to the height, corners on
+  the unit grid, holes bridged, ear clipping, Hertel–Mehlhorn merge, slivers under 1 unit dropped (at most
+  5 % of a letter's area below 48 units high, 1.5 % above). Letters are func_detail with the recipe
+  `rh_text` (escaped). A cut text rebuilds only its own block. One text is one object: a click picks it all,
+  Delete removes it and gives a cut block its face back, every edit is one undo step; a cut text cannot be
+  switched to raised (make a new one).
+- The rule for moving: a text goes with a selected block it touches (the wall it is written on, the block it
+  is cut into), and with a text that goes; a selected text alone takes no other text along. A mirror makes
+  a text plain blocks.
+- Check `scripts/checks/free_text.py` (see Proof).
+
+## Proof of the round of 03.12 (all at scale 1.0, real input, one editor at a time)
+- cargo test 434 passed / 0 failed (2 ignored); on the figures commit alone 426 / 0.
+- free_figure 189 ok / 0 fail: triangle, rhombus, star, arch, pyramid, cone each drawn by a drag (one undo
+  step, blocks as the panel said), a number on the card (one step, volume against the formula), switched
+  (trap, poly, cross, sector, frustum, ball: place and size kept), corners edited, turned 30°, mirrored,
+  copied and deleted, cut by a line (the saved file has the recipe as `plain`), Ctrl+Z / Ctrl+Y per step; a star
+  drawn on a wall; saved, opened again byte for byte, still the shapes; draft build clean, every block a
+  brush in the BSP. Volumes: exact for triangle, rhombus, pyramid, cone (0.01 %); star and arch within
+  0.4 % (whole-unit corners; the check's bound is the rounding of the outline, 1.7–2.5 %).
+- free_text 82 ok / 0 fail: «ВХОД 24» and «Склад №3» raised and cut on a wall and on a slab, «ВХОД 24»
+  standing on the slab; words, height, depth, turn and paint edited on the card (one step each, Ctrl+Z
+  back exactly, Ctrl+Y forward again); cut right through (no back wall, Ctrl+Z gives it back byte for byte); the wall moved 128
+  with what is on it, both texts went along and stay editable; Delete gives the wall its face and material
+  back, Ctrl+Z brings the text back; «"}{\» ё й № % ; = kept exactly; a missing character (☃) named;
+  saved, opened again byte for byte (441 pieces), still texts and editable, saved again unchanged; draft
+  build clean, no leak, 449 brushes for 449 blocks. Blocks: «ВХОД 24» raised 50, standing 50; «Склад №3»
+  cut 99 + its back wall; the hostile line 93. Typing 30 characters: frames p50 4.2 ms, p99 4.8 ms, max
+  7.9 ms, none over 50 ms.
+- Seen, not fixed: after Ctrl+Y of a text edit only the letters the edit added stay selected, so the card
+  shows «Блоки» until the text is clicked again. The status command keeps reporting the first map after
+  «Сохранить как» (the file itself is saved under the new name).
+- Regressions: free_stale 12 / 0, free_outline 179 / 0, free_pipe 79 / 0, free_dome 55 / 0, free_bar 48 / 0.
+- Not run: scale 1.5 (by decision), the game. No outside review of this round yet.
+
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
 

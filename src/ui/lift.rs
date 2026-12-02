@@ -99,7 +99,7 @@ pub fn words(v: f32) -> String {
 
 /// World units one window point of vertical mouse travel adds at `at`: up the screen as fast as the cursor
 /// where the vertical shows on screen, by the ground's scale where it does not (looking straight down).
-fn unit_at(world: &mut World, at: Vec3) -> f32 {
+pub(crate) fn unit_at(world: &mut World, at: Vec3) -> f32 {
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
     let Ok((cam, gt)) = q.single(world) else { return 1.0 };
     let side = gt.right().as_vec3();
@@ -117,7 +117,7 @@ fn screen_len(dv: f32, dh: f32) -> f32 {
 }
 
 /// The block height for a mouse travel: whole grid steps (whole units with Ctrl), never under one step.
-fn height_for(base: f32, travel: f32, unit: f32, step: Option<f32>) -> f32 {
+pub(crate) fn height_for(base: f32, travel: f32, unit: f32, step: Option<f32>) -> f32 {
     let raw = base + travel * unit;
     let v = match step {
         Some(s) => (raw / s).round() * s,
@@ -185,6 +185,11 @@ pub fn idle(u: &mut UiState) {
 /// The thin line from the block's base up to its top while Alt sets the height.
 pub fn gizmos(l: &Lift, g: &mut Gizmos) {
     let Some((a, b)) = l.line else { return };
+    mark(a, b, g);
+}
+
+/// A height being set: a line from base to top with a cross at each end. Walls in «Строить» show the same.
+pub fn mark<C: GizmoConfigGroup>(a: Vec3, b: Vec3, g: &mut Gizmos<C>) {
     let c = Color::srgb(0.98, 0.82, 0.45);
     g.line(a, b, c);
     g.line(a - Vec3::X * 10.0, a + Vec3::X * 10.0, c);

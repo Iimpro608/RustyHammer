@@ -205,6 +205,10 @@ build_found                 18  Фундамент
 build_level_up              14  Этаж выше
 build_level_down            14  Этаж ниже
 act_unplinth                14  Отвязать цоколь от стены
+act_roof_window             16  Окно в скате крыши
+act_roof_hatch              16  Люк в скате крыши
+act_dormer                  16  Слуховое окно на скате
+act_ladder_hatch            16  Люк в потолке с лестницей
 act_shape_cut               18  Вырезать форму: дыра насквозь или только форма
 shape_circle                16  Форма: круг
 shape_rect                  16  Форма: прямоугольник

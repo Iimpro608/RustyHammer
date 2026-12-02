@@ -235,6 +235,10 @@ icon_table! {
     LevelUp "build_level_up" 14 "Этаж выше";
     LevelDown "build_level_down" 14 "Этаж ниже";
     Unplinth "act_unplinth" 14 "Отвязать цоколь от стены";
+    RoofWindow "act_roof_window" 16 "Окно в скате крыши";
+    RoofHatch "act_roof_hatch" 16 "Люк в скате крыши";
+    Dormer "act_dormer" 16 "Слуховое окно на скате";
+    LadderHatch "act_ladder_hatch" 16 "Люк в потолке с лестницей";
     // cutting a block to a shape
     ShapeCut "act_shape_cut" 18 "Вырезать форму: дыра насквозь или только форма";
     ShapeCircle "shape_circle" 16 "Форма: круг";

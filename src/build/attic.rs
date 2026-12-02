@@ -122,11 +122,12 @@ mod tests {
             out: "O".into(),
             inn: "I".into(),
             attic: attic.into(),
+            holes: vec![],
         }
     }
 
     fn ceiling(holes: Vec<Vec<[f64; 2]>>) -> Found {
-        let s = super::super::parts::Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 118.0, z1: 126.0, top: "F".into(), bottom: "C".into(), rim: "E".into(), holes };
+        let s = super::super::parts::Slab { kind: "ceiling".into(), poly: vec![[6.0, 6.0], [250.0, 6.0], [250.0, 186.0], [6.0, 186.0]], z0: 118.0, z1: 126.0, top: "F".into(), bottom: "C".into(), rim: "E".into(), holes, ladders: vec![] };
         Found { ent: 7, solids: vec![], built: Built { part: Part::Slab(s), group: Some("r1".into()) } }
     }
 

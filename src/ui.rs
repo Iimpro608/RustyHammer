@@ -805,6 +805,8 @@ fn hotkeys(
             b.dialog = false;
         } else if face_ui.browser {
             face_ui.browser = false;
+        } else if face_sel.paint.is_some() {
+            actions.push(Action::Face(crate::faces::FaceReq { op: "paint_mode".into(), on: Some(false), ..Default::default() }));
         } else if ui.tool == Tool::Faces && (face_sel.eyedrop || !face_sel.faces.is_empty()) {
             let op = if face_sel.eyedrop { "eyedrop" } else { "clear" };
             actions.push(Action::Face(crate::faces::FaceReq { op: op.into(), on: Some(false), ..Default::default() }));

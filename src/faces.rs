@@ -619,6 +619,25 @@ pub fn info(world: &mut World) -> Value {
     })
 }
 
+/// Another map is open: no faces picked, no brush armed, no replacement waiting.
+pub fn forget(world: &mut World) {
+    if let Some(mut s) = world.get_resource_mut::<FaceSel>() {
+        s.faces.clear();
+        s.paint = None;
+        s.stroke = None;
+        s.eyedrop = false;
+        s.hover = None;
+        s.rev += 1;
+    }
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        f.replace_from = None;
+        f.replace_to = None;
+        f.replace_pick = false;
+        f.paint_pick = false;
+        f.browser = false;
+    }
+}
+
 // ------------------------------------------------------------------------------------------ view
 
 fn to_bevy_poly(poly: &[V3]) -> Vec<Vec3> {
@@ -745,17 +764,19 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, le
             let id = s.strokes;
             s.stroke = Some((id, BTreeSet::new()));
         }
+        // a press and release within one frame still paints the face under it
+        let mut paint = None;
+        if let (Some(f), Some((id, done))) = (hover, s.stroke.as_mut()) {
+            if (left_down || left_pressed) && done.insert(f) {
+                paint = Some((f, *id));
+            }
+        }
         if !left_down || left_released {
             s.stroke = None;
-            return;
         }
-        let Some(f) = hover else { return };
-        let Some((id, done)) = s.stroke.as_mut() else { return };
-        if !done.insert(f) {
-            return;
+        if let Some((f, id)) = paint {
+            world.resource_mut::<Actions>().push(Action::Face(FaceReq { op: "paint".into(), brush: Some(f.0), side: Some(f.1), stroke: Some(id), ..default() }));
         }
-        let id = *id;
-        world.resource_mut::<Actions>().push(Action::Face(FaceReq { op: "paint".into(), brush: Some(f.0), side: Some(f.1), stroke: Some(id), ..default() }));
         return;
     }
     if left_pressed {

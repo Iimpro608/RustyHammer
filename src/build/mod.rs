@@ -543,12 +543,13 @@ fn round_groups(world: &World, add: &[(Built, Vec<Vec<SideSpec>>)]) -> HashSet<S
     walls
         .into_iter()
         .filter(|(g, ws)| {
+            // the walls being made close a ring themselves, or one wall of a ring already standing is remade
             let l = ws[0].len();
-            if ws.iter().any(|w| (w.len() - l).abs() > 0.5) {
-                return false;
-            }
-            let before = cache.map_or(0, |c| c.parts.iter().filter(|f| f.built.group.as_deref() == Some(*g) && matches!(f.built.part, Part::Wall(_))).count());
-            ws.len().max(before) >= ROUND_WALLS
+            let mids: Vec<V2> = ws.iter().map(|w| mul2(add2(w.a, w.b), 0.5)).collect();
+            let c = mul2(mids.iter().fold([0.0, 0.0], |s, m| add2(s, *m)), 1.0 / mids.len() as f64);
+            let r = len2(sub2(mids[0], c));
+            let ring = ws.len() >= ROUND_WALLS && ws.iter().all(|w| (w.len() - l).abs() <= 0.5) && mids.iter().all(|m| (len2(sub2(*m, c)) - r).abs() <= 1.0);
+            ring || cache.and_then(|c| tower::ring_of(&c.parts, g)).is_some_and(|rg| rg.n >= ROUND_WALLS)
         })
         .map(|(g, _)| g.to_string())
         .collect()

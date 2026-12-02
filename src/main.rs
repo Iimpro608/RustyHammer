@@ -833,6 +833,7 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(History::default());
     repeat::forget();
     pivot::forget();
+    faces::forget(world);
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::read_recorded(world);

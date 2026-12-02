@@ -9,6 +9,7 @@ mod bounds;
 pub(crate) mod starter;
 mod heightmap;
 mod foreign;
+mod frame;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -62,7 +63,7 @@ use crate::work::{self, Finder, Problems};
 use crate::assets::Lib;
 use crate::catalog::{self, Catalog};
 use crate::doc::Ent;
-use crate::editor::{self, EntRoot, Ents, History, Selection, ViewState};
+use crate::editor::{self, Ents, History, Selection, ViewState};
 use crate::icons::{self, Icon, IconSet};
 use crate::settings::Settings;
 use crate::sound::Sounds;
@@ -269,6 +270,8 @@ pub struct UiState {
     zoom: f32,
     occluded: HashSet<u64>,
     occl_cursor: usize,
+    /// A frame being dragged over the 3D view or the top view to select many things.
+    frame: frame::Live,
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
@@ -387,6 +390,7 @@ impl UiState {
             zoom: 1.0,
             occluded: HashSet::new(),
             occl_cursor: 0,
+            frame: Default::default(),
             sel_radius: 512.0,
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
@@ -1340,6 +1344,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
     }
+    frame::top(world);
     let tool = world.resource::<UiState>().tool.clone();
     let place_model = match &tool {
         Tool::Place(m) => Some(m.clone()),
@@ -1795,34 +1800,18 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     }
                 } else if p0.distance(p1) < 5.0 {
                     click_pick(world, p1, r, shift);
-                } else if tool == Tool::Select {
-                    // things and blocks are never selected together, and a frame that caught a thing is
-                    // about that thing: blocks only when it caught none, and Shift adds to things already held
-                    let (ids, mut other) = box_pick(world, p0, p1);
-                    let adding_things = shift && !world.resource::<Selection>().ids.is_empty();
-                    let blocks = if ids.is_empty() && !adding_things {
-                        let (b, o) = frame_blocks(world, p0, p1);
-                        for t in o {
-                            if !other.contains(&t) {
-                                other.push(t);
-                            }
-                        }
-                        b
-                    } else {
-                        Vec::new()
-                    };
-                    if ids.is_empty() && blocks.is_empty() && !other.is_empty() {
-                        // a frame in a mode that caught only other kinds says so, instead of doing nothing
-                        let m = crate::modes::home_of(&other);
-                        crate::ui::modebar::say(world, format!("В рамке только {} — они выбираются в режиме «{}»", crate::modes::words_of(&other), m.def().label), Some(m));
-                    }
-                    if !ids.is_empty() || blocks.is_empty() {
-                        world.resource_mut::<Actions>().push(Action::Select { ids: Some(ids), add: shift, remove: false, toggle: false, clear: !shift, min: None, max: None, exact: false });
-                    }
-                    if !blocks.is_empty() {
-                        world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(blocks), add: shift, ..Default::default() }));
-                    }
+                } else if matches!(tool, Tool::Select | Tool::Move) {
+                    frame::apply(world, frame::Over::View, p0, p1, frame::Op::of(shift, ctrl));
                 }
+            } else if matches!(tool, Tool::Select | Tool::Move) && buttons.pressed(MouseButton::Left) {
+                let press = world.resource::<UiState>().press;
+                match (press, ray) {
+                    (Some(p0), Some((p1, _))) if p0.distance(p1) >= 5.0 => frame::live(world, frame::Over::View, p0, p1, frame::Op::of(shift, ctrl)),
+                    _ => {}
+                }
+            }
+            if world.resource::<UiState>().press.is_none() && world.resource::<UiState>().frame.over == Some(frame::Over::View) {
+                frame::end(world);
             }
         }
     }
@@ -1897,114 +1886,6 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
     };
     drop(u);
     world.resource_mut::<Actions>().push(select_one(id, false));
-}
-
-/// Brushes lying wholly inside the screen rectangle, as a frame in Hammer takes them; the ground and
-/// brushes as big as the map are left out, so a frame over a house takes the house and not the land.
-/// A brush the ground hides on every side (the 3D sky room under the map, a cellar under a hill) is not
-/// taken; one hidden only by other brushes is, as walls under a roof are part of the house.
-/// The kinds of the brushes the current mode left out come back beside them.
-fn frame_blocks(world: &mut World, a: Vec2, b: Vec2) -> (Vec<u64>, Vec<crate::modes::Thing>) {
-    let (lo, hi) = (a.min(b), a.max(b));
-    let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
-    let Ok((cam, gt)) = q.single(world) else { return (vec![], vec![]) };
-    let (cam, gt) = (cam.clone(), *gt);
-    let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return (vec![], vec![]) };
-    let mut out: Vec<u64> = brushes
-        .info
-        .iter()
-        .filter(|(id, i)| !i.geo.disp && !i.geo.tools && !i.huge() && brushes.pickable(**id))
-        .filter(|(_, i)| {
-            (0..8).all(|c| {
-                let p = [0, 1, 2].map(|k| if c >> k & 1 == 1 { i.geo.hi[k] } else { i.geo.lo[k] });
-                cam.world_to_viewport(&gt, Vec3::from(scene::to_bevy(p))).is_ok_and(|s| s.x >= lo.x && s.x <= hi.x && s.y >= lo.y && s.y <= hi.y)
-            })
-        })
-        .map(|(id, _)| *id)
-        .collect();
-    let eye = gt.translation();
-    let terrain = brushes.terrain();
-    out.retain(|id| {
-        let Some(i) = brushes.info.get(id) else { return false };
-        let (lo, hi) = (i.geo.lo, i.geo.hi);
-        // points spread over every side, a hair inside it: one seen straight from the eye shows the brush
-        (0..6).any(|f| {
-            let (k, up) = (f / 2, f % 2 == 1);
-            (0..9).any(|n| {
-                let mut p = [0.0f64; 3];
-                for a in 0..3 {
-                    let at = [0.1, 0.5, 0.9][if a == (k + 1) % 3 { n % 3 } else { n / 3 }];
-                    p[a] = lo[a] + (hi[a] - lo[a]) * at;
-                }
-                p[k] = if up { hi[k] - 0.01 } else { lo[k] + 0.01 };
-                let to = Vec3::from(scene::to_bevy(p)) - eye;
-                let dist = to.length();
-                dist < 1.0 || terrain.as_ref().is_none_or(|t| t.ray(eye, to / dist, dist).is_none_or(|h| h.t > dist - 1.0))
-            })
-        })
-    });
-    let mode = crate::modes::current(world);
-    let mut other = Vec::new();
-    if mode != crate::modes::Mode::All {
-        out.retain(|id| {
-            let t = crate::modes::thing_of_brush(world, *id);
-            if !mode.picks(t) && !other.contains(&t) {
-                other.push(t);
-            }
-            mode.picks(t)
-        });
-    }
-    out.sort_unstable();
-    (out, other)
-}
-
-/// Visible point entities whose origin projects inside the screen rectangle and is not behind
-/// or under the world (sky_camera below the terrain, sounds inside closed rooms).
-/// The kinds of the things the current mode left out come back beside them.
-fn box_pick(world: &mut World, a: Vec2, b: Vec2) -> (Vec<u64>, Vec<crate::modes::Thing>) {
-    let lo = a.min(b);
-    let hi = a.max(b);
-    let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
-    let Ok((cam, gt)) = q.single(world) else { return (vec![], vec![]) };
-    let (cam, gt) = (cam.clone(), *gt);
-    let eye = gt.translation();
-    let mut inside = Vec::new();
-    let mut qe = world.query::<(&EntRoot, &Transform, &InheritedVisibility)>();
-    for (root, tf, vis) in qe.iter(world) {
-        if !vis.get() {
-            continue;
-        }
-        if let Ok(p) = cam.world_to_viewport(&gt, tf.translation) {
-            if p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y {
-                inside.push((root.id, tf.translation));
-            }
-        }
-    }
-    let none = HashSet::new();
-    let ed = world.resource::<editor::Editor>();
-    let seen: Vec<u64> = inside
-        .into_iter()
-        .filter(|(id, _)| ed.doc.get(*id).map(|e| !e.class().eq_ignore_ascii_case("sky_camera")).unwrap_or(true))
-        .filter(|(_, at)| {
-            let to = *at - eye;
-            let dist = to.length();
-            // origins of props sit on or slightly in the ground, so a hit this close to the point still counts as seen
-            dist < 1.0 || editor::cast(world, eye, to / dist, &none, false).map(|h| h.t > dist - 24.0).unwrap_or(true)
-        })
-        .map(|(id, _)| id)
-        .collect();
-    let mut other = Vec::new();
-    let ids = seen
-        .into_iter()
-        .filter(|id| {
-            let ok = crate::modes::ent_ok(world, *id);
-            if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !ok && !other.contains(t)) {
-                other.push(t);
-            }
-            ok
-        })
-        .collect();
-    (ids, other)
 }
 
 /// How far below a point the surface is (brushes, terrain and other things), looking down from a
@@ -3334,13 +3215,12 @@ fn ui_system(
         extra::finder_bar(&ctx, u, &finder, cx.actions, s, view_rect);
     }
 
-    // box selection rectangle
-    if let (Some(p0), Some(p1), Tool::Select) = (u.press, u.cursor, &u.tool) {
+    // the selection frame and its count
+    if let (Some(p0), Some(p1), Tool::Select | Tool::Move, Some(frame::Over::View)) = (u.press, u.cursor, &u.tool, u.frame.over) {
         if p0.distance(p1) >= 5.0 {
             let r = egui::Rect::from_two_pos(egui::pos2(p0.x / zoom, p0.y / zoom), egui::pos2(p1.x / zoom, p1.y / zoom));
-            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "box".into()));
-            painter.rect_filled(r, 0.0, egui::Color32::from_rgba_unmultiplied(226, 176, 92, 26));
-            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Middle);
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "box".into())).with_clip_rect(view_rect);
+            frame::paint(&painter, r, &u.frame);
         }
     }
 
@@ -3689,7 +3569,7 @@ fn ui_system(
         let titles = |ids: &[u64]| -> Vec<String> { ids.iter().take(12).map(|id| overlay::title(ed, cat, *id)).collect() };
         let stacks: Vec<usize> = u.overlay.badges.iter().map(|b| b.2.len()).collect();
         // built apart: one json! of the whole report runs past the macro recursion limit
-        let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
+        let views = ortho::Axis::ALL.iter().filter(|a| u.extra.ortho.get(**a).on).map(|a| serde_json::json!({"view": a.code(), "drawn": u.extra.ortho.get(*a).drawn, "dots": u.extra.ortho.get(*a).dots, "hover": u.extra.ortho.get(*a).hover, "hover_block": u.extra.ortho.get(*a).hover_block, "scale": u.extra.ortho.get(*a).scale, "center": [u.extra.ortho.get(*a).center.0, u.extra.ortho.get(*a).center.1]})).collect::<Vec<_>>();
         let cat_rows: Vec<serde_json::Value> =
             u.browser.cat_rows.iter().zip(&u.browser.cat_labels).take(24).map(|(p, l)| serde_json::json!({"model": p, "title": l, "cat": cat.and_then(|c| c.item(p)).map(|i| i.cat.clone()), "kind": cat.map(|c| c.tags_of(p).into_iter().find(|t| t.starts_with("kind_"))), "noun": cat.and_then(|c| c.tags.get(p)).map(|a| a.noun.clone()), "pack": cat.and_then(|c| c.item(p)).map(|i| i.pack.clone())})).collect();
         let brush_card = u.brush_card.take();
@@ -3741,6 +3621,7 @@ fn ui_system(
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
+        actions.ui_report["frame"] = u.frame.json();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

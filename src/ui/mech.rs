@@ -805,6 +805,34 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
             actions.push(Action::Mech(MechReq::Look { material: mech::GLASS_LOOK.into() }));
         }
     }
+    let back = crate::mechfix::Restore::of(h);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        let (r, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        crate::icons::paint(ui.painter(), r, crate::icons::Icon::MechRestore, theme::TEXT_DIM, &u.icons);
+        ui.label(super::kb("Восстанавливается"));
+        let after = if let crate::mechfix::Restore::After(s) = back { s } else { 30.0 };
+        for (key, label, on, tip) in [
+            ("never", "никогда", back == crate::mechfix::Restore::Never, "Разбили — и больше его нет до перезапуска карты"),
+            ("after", "через время", matches!(back, crate::mechfix::Restore::After(_)), "Появится снова целым через столько секунд после того, как его разбили"),
+            ("button", "по кнопке", back == crate::mechfix::Restore::Button, "Появится снова, когда кнопка или рычаг скажет «Починить»"),
+        ] {
+            if chip(ui, u, &format!("fix:{key}"), label, on, tip) && !on {
+                actions.push(Action::Mech(MechReq::Restore { id, mode: key.into(), secs: Some(after) }));
+            }
+        }
+        if let crate::mechfix::Restore::After(s) = back {
+            let mut v = s;
+            let r = ui.add(egui::DragValue::new(&mut v).range(1.0..=3600.0).speed(1.0).suffix(" с"));
+            theme::mark(ui.ctx(), "mech:fix:secs", r.rect);
+            if committed(&r) && (v - s).abs() > 0.01 {
+                actions.push(Action::Mech(MechReq::Restore { id, mode: "after".into(), secs: Some(v) }));
+            }
+        }
+    });
+    if back == crate::mechfix::Restore::Button {
+        ui.label(theme::faint("Кнопке или рычагу: «Добавить действие…», щелчок по нему — «Починить»."));
+    }
     ui.label(theme::faint(format!("В игре: когда наберёт {} урона, разлетится — {}. Что при этом случится — ниже, «Когда разбили».", fmt_num(health as f32), mat.map_or("куски", |m| m.pieces))));
     let r = ui.button("Показать, как разобьётся").on_hover_text("Проиграть в окне, как он разлетится на куски");
     theme::mark(ui.ctx(), "mech:preview", r.rect);
@@ -845,7 +873,11 @@ fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
 fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
     let moments = mech::moments_of(h);
     let moments = moments.as_slice();
-    let ix = index(&mut u.mech, ed).clone_view(id);
+    let mut ix = index(&mut u.mech, ed).clone_view(id);
+    // the rows that bring a breakable back belong to «Восстанавливается», not to what the player sets up
+    if let Some(fix) = crate::mechfix::fix_relay(&ed.doc, h).and_then(|r| ed.doc.head(r)).and_then(|r| r.get("targetname").map(str::to_string)) {
+        ix.links.retain(|l| !crate::outputs::names(&l.row.target, &fix));
+    }
     let kind = mech::kind_of(h.class());
     if moments.is_empty() && ix.links.is_empty() && ix.incoming.is_empty() && kind == Kind::Other && mech::shown_name(h).is_empty() {
         return;

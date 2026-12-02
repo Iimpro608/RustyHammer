@@ -157,7 +157,14 @@ pub fn acts_of(h: &Head) -> Vec<Act> {
     if h.get(crate::mechset::SET_KEY).is_some_and(|s| !s.is_empty()) {
         return crate::mechset::SET_ACTS.to_vec();
     }
-    acts(h.class())
+    if h.get(crate::mechfix::PART_KEY) == Some("fix") {
+        return vec![crate::mechfix::FIX_ACT];
+    }
+    let mut v = acts(h.class());
+    if crate::mechfix::Restore::of(h) != crate::mechfix::Restore::Never && h.class().eq_ignore_ascii_case("func_breakable") {
+        v.insert(0, crate::mechfix::FIX_ACT);
+    }
+    v
 }
 
 pub fn moment_label(class: &str, output: &str) -> String {
@@ -327,7 +334,7 @@ pub fn fresh_name(doc: &Doc, word: &str) -> (String, String) {
 }
 
 /// Gives a thing a name when it has none; returns its targetname.
-fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
+pub(crate) fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
     if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
         return n.to_string();
     }
@@ -1117,6 +1124,14 @@ pub enum MechReq {
     },
     /// The sets of the map.
     Sets,
+    /// A breakable comes back: `mode` never, after `secs`, or button.
+    Restore {
+        #[serde(rename = "ent")]
+        id: u64,
+        mode: String,
+        #[serde(default)]
+        secs: Option<f32>,
+    },
     /// A lamp, a fire or a sound is off at the start of the game (`off`), or on.
     StartOff {
         #[serde(rename = "ent")]
@@ -1397,6 +1412,14 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
                         *id = s;
                     }
                 }
+                // «Починить» goes to the repair relay of the breakable
+                if input == crate::mechfix::FIX_ACT.1 {
+                    for id in ids.iter_mut() {
+                        if let Some(r) = ed.doc.head(*id).filter(|h| h.class().eq_ignore_ascii_case("func_breakable")).and_then(|h| crate::mechfix::fix_relay(&ed.doc, &h)) {
+                            *id = r;
+                        }
+                    }
+                }
                 ids.dedup();
                 let mut heads: Vec<(u64, Head)> = vec![(from, fh)];
                 for id in &ids {
@@ -1444,6 +1467,15 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         MechReq::SetMake { set, name, side, shown, ents, brushes } => crate::mechset::make(world, set, name, side.min(1), shown, ents, brushes),
         MechReq::SetStart { set, shown } => crate::mechset::set_start(world, &set, shown),
         MechReq::SetView { set, side } => crate::mechset::set_view(world, &set, side),
+        MechReq::Restore { id, mode, secs } => {
+            let r = match mode.as_str() {
+                "never" => crate::mechfix::Restore::Never,
+                "button" => crate::mechfix::Restore::Button,
+                "after" => crate::mechfix::Restore::After(secs.unwrap_or(30.0)),
+                _ => return Err("mode: never, after, button".into()),
+            };
+            crate::mechfix::restore(world, id, r)
+        }
         MechReq::Sets => Ok(json!(crate::mechset::sets_of(&world.resource::<Editor>().doc).values().map(crate::mechset::set_json).collect::<Vec<_>>())),
         MechReq::StartOff { id, off } => {
             let mut h = world.resource::<Editor>().doc.head(id).ok_or(format!("нет вещи {id}"))?;

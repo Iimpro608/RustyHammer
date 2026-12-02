@@ -34,6 +34,9 @@ pub struct MechUi {
     pub clip_all: bool,
     /// The layer of invisible walls and zones is switched off in the view.
     pub helpers_off: bool,
+    /// The zones of the map: id, box (Source), kind; and the revisions they were read at.
+    pub zones: Vec<(u64, [f64; 3], [f64; 3], crate::mechzone::ZoneKind)>,
+    pub zones_rev: Option<(u64, u64)>,
     /// The end of the selected mechanism's way being dragged in the view: entity, way so far.
     pub end_drag: Option<(u64, f64)>,
     /// Where the pointer pressed on the grip, until it moves.
@@ -833,6 +836,10 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
     if back == crate::mechfix::Restore::Button {
         ui.label(theme::faint("Кнопке или рычагу: «Добавить действие…», щелчок по нему — «Починить»."));
     }
+    if back != crate::mechfix::Restore::Never {
+        let r = ui.label(egui::RichText::new("Вернётся, даже если на этом месте кто-то стоит: игрок может застрять. Ставьте там, где не ходят, или чините по кнопке, когда рядом пусто.").color(theme::WARN));
+        theme::mark(ui.ctx(), "mech:fix:warn", r.rect);
+    }
     ui.label(theme::faint(format!("В игре: когда наберёт {} урона, разлетится — {}. Что при этом случится — ниже, «Когда разбили».", fmt_num(health as f32), mat.map_or("куски", |m| m.pieces))));
     let r = ui.button("Показать, как разобьётся").on_hover_text("Проиграть в окне, как он разлетится на куски");
     theme::mark(ui.ctx(), "mech:preview", r.rect);
@@ -1208,4 +1215,34 @@ fn target_at(world: &World, p: Vec2, r: Ray3d) -> Option<u64> {
         (None, None) => None,
     }
     .filter(real)
+}
+
+/// A mark over every zone that does something on its own: its kind's icon on a tinted disc.
+pub fn zone_marks(ctx: &egui::Context, u: &UiState, cam: &Camera, gt: &GlobalTransform, view_rect: egui::Rect, quiet: bool) {
+    use crate::mechzone::ZoneKind as Z;
+    if quiet || u.mech.helpers_off || u.mech.zones.is_empty() {
+        return;
+    }
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, "zone_marks".into())).with_clip_rect(view_rect);
+    let (fwd, eye) = (gt.forward().as_vec3(), gt.translation());
+    for (_, lo, hi, kind) in &u.mech.zones {
+        let (icon, tint) = match kind {
+            Z::Tell => continue,
+            Z::Hurt => (crate::icons::Icon::MechZoneHurt, egui::Color32::from_rgb(200, 60, 50)),
+            Z::Push => (crate::icons::Icon::MechZonePush, egui::Color32::from_rgb(60, 130, 200)),
+            Z::Carry => (crate::icons::Icon::MechZoneCarry, egui::Color32::from_rgb(140, 80, 200)),
+        };
+        let top = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, (hi[2] + 8.0) as f32]));
+        if (top - eye).dot(fwd) <= 0.0 {
+            continue;
+        }
+        let Ok(s) = cam.world_to_viewport(gt, top) else { continue };
+        let q = egui::pos2(s.x / u.zoom, s.y / u.zoom);
+        if !view_rect.contains(q) {
+            continue;
+        }
+        p.circle_filled(q, 12.0, tint.gamma_multiply(0.85));
+        p.circle_stroke(q, 12.0, egui::Stroke::new(1.0, egui::Color32::from_white_alpha(140)));
+        crate::icons::paint(&p, egui::Rect::from_center_size(q, egui::vec2(16.0, 16.0)), icon, egui::Color32::WHITE, &u.icons);
+    }
 }

@@ -81,6 +81,23 @@ try:
     R.cclick('mech:zone:dest', frames=10)
     print(ed.shot('3_dest_picked'))
 
+    # an arrival point under the ground is a problem with «Показать»
+    dest = ed.call(cmd='list', **{'class': 'info_teleport_destination'}, limit=10)['entities'][0]['id']
+    good = R.head(dest).get('origin')
+    x, y, _ = good.split()
+    ed.call(cmd='io', op='set', ent=dest, kv={'origin': f'{x} {y} {g - 64}'})
+    ed.settle(30)
+
+    def arrival_problem():
+        r = ed.call(cmd='problems')
+        items = r.get('items', r.get('problems', [])) if isinstance(r, dict) else r
+        return [p for p in items if p.get('id') == dest]
+    probs = arrival_problem()
+    check(probs and 'точка прибытия' in str(probs[0]), f'an arrival point under the ground is in the problem list: {probs}')
+    ed.call(cmd='io', op='set', ent=dest, kv={'origin': good})
+    ed.settle(30)
+    check(not arrival_problem(), 'back on the ground: no problem')
+
     R.save()
     R.kept_as_written()
     ents = vmf_ents(open(R.path, encoding='utf-8').read())
@@ -102,11 +119,30 @@ try:
 
     R.reopen()
     ed.settle(20)
-    # an opened map starts with zones not drawn, so it is read through the port
+    pick(XS[2])
+    check(R.picked() and R.owner(R.picked()[0]).get('id') == carry, f'reopened: a click picks the carrying zone: {R.picked()}')
+    check(ed.rect('mech:zone:kind:carry') is not None and ed.rect('mech:zone:dest') is not None, 'reopened: its card opens with the arrival point')
+    print(ed.shot('4_reopened_zone'))
     ks = [R.head(z) for z in zones]
     check([k.get('classname') for k in ks] == ['trigger_hurt', 'trigger_push', 'trigger_teleport'], f'reopened: the three kinds: {[k.get("classname") for k in ks]}')
     check(ks[2].get('target') == t[0]['kv'].get('target') and ks[1].get('pushdir') == '0 90 0', f'reopened: target and direction kept: {ks[2]}')
     print(ed.shot('4_reopened'))
+
+    # a map with many zones keeps them out of the view until «Игровое»
+    for i in range(40):
+        ed.call(cmd='mech', op='zone', lo=[-2000 + i * 96, 3000, g], hi=[-1936 + i * 96, 3064, g + 64], once=False)
+    R.save()
+    R.reopen()
+    ed.settle(20)
+    ed.key('Escape')
+    pick(XS[2])
+    check(not R.picked(), f'many zones, mode «Всё»: the zone is not picked: {R.picked()}')
+    print(ed.shot('5_many_quiet'))
+    ed.click('top:workmode', frames=6)
+    ed.click('workmode:game', frames=10)
+    pick(XS[2])
+    check(R.picked() and R.owner(R.picked()[0]).get('id') == carry and ed.rect('mech:zone:dest') is not None, f'«Игровое»: picked, card open: {R.picked()}')
+    print(ed.shot('5_many_game'))
 
     bents = R.draft()
     if bents:

@@ -45,6 +45,7 @@ try:
     ed.key('Escape')
     R.click3((32, 0, g + 40))
     check(ed.rect('mech:fix:secs') is not None, 'the seconds field is shown')
+    check(ed.rect('mech:fix:warn') is not None, 'the card warns that it comes back even onto a player')
     print(ed.shot('1_after'))
     ed.key('Escape')
 

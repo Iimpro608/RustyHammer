@@ -1988,6 +1988,43 @@ fn middle(world: &World, id: u64) -> Option<[f64; 3]> {
     bx.map(|(lo, hi)| [0, 1, 2].map(|k| (lo[k] + hi[k]) / 2.0))
 }
 
+/// Above this many zones a map shows them only in «Игровое».
+const ZONES_SHOWN: usize = 40;
+
+/// The zones of the map with their box and kind, for their marks in the view; whether there are too many.
+fn zones_seen(world: &mut World) {
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return };
+    let rev = (world.resource::<Editor>().revision, b.rev);
+    if world.get_resource::<crate::ui::UiState>().is_none_or(|u| u.mech.zones_rev == Some(rev)) {
+        return;
+    }
+    let mut boxes: HashMap<u64, ([f64; 3], [f64; 3])> = HashMap::new();
+    for i in b.info.values() {
+        if !i.geo.trigger {
+            continue;
+        }
+        let Some(e) = i.owner.entity() else { continue };
+        let bx = boxes.entry(e).or_insert((i.geo.lo, i.geo.hi));
+        for k in 0..3 {
+            bx.0[k] = bx.0[k].min(i.geo.lo[k]);
+            bx.1[k] = bx.1[k].max(i.geo.hi[k]);
+        }
+    }
+    let doc = &world.resource::<Editor>().doc;
+    let mut zones: Vec<(u64, [f64; 3], [f64; 3], crate::mechzone::ZoneKind)> = boxes
+        .into_iter()
+        .filter_map(|(id, (lo, hi))| Some((id, lo, hi, crate::mechzone::ZoneKind::of(doc.head(id)?.class())?)))
+        .collect();
+    zones.sort_by_key(|z| z.0);
+    let many = zones.len() > ZONES_SHOWN;
+    if world.resource::<crate::editor::ViewState>().many_zones != many {
+        world.resource_mut::<crate::editor::ViewState>().many_zones = many;
+    }
+    let mut u = world.resource_mut::<crate::ui::UiState>();
+    u.mech.zones = zones;
+    u.mech.zones_rev = Some(rev);
+}
+
 fn prepare(world: &mut World) {
     if world.get_resource::<Editor>().is_none() {
         return;
@@ -1998,6 +2035,7 @@ fn prepare(world: &mut World) {
             u.mech.helpers_off = off;
         }
     }
+    zones_seen(world);
     let sel = selected_entity(world);
     // the motion shown belongs to the selected mechanism: another pick stops it
     if world.resource::<Preview>().0.is_some_and(|p| Some(p.0) != sel) {

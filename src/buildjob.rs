@@ -338,7 +338,12 @@ fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
 fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]), String> {
     let cam = crate::actions::main_cam_pub(world).map(|(_, t)| crate::scene::to_source(t.translation));
     if let Some(b) = req.area {
-        let spawn = req.spawn.or(cam).unwrap_or([(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, (b[2] + b[5]) / 2.0]);
+        let inside = |p: &[f32; 3]| (0..3).all(|k| p[k] > b[k] + 16.0 && p[k] < b[k + 3] - 16.0);
+        // a spawn outside the box would stand in the void past its sky walls
+        let spawn = match req.spawn.or(cam).filter(inside) {
+            Some(s) => s,
+            None => spawn_on_ground(world, [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, b[5] - 32.0], &b),
+        };
         return Ok((b, spawn));
     }
     let r = req.radius.unwrap_or(1536.0).clamp(256.0, 8192.0);
@@ -410,16 +415,23 @@ fn spawn_on_ground(world: &World, p: [f32; 3], b: &[f32; 6]) -> [f32; 3] {
     }
 }
 
-fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
+fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if world.resource::<BuildUi>().job.as_ref().is_some_and(|j| j.running()) {
         return Err("a build is already running".into());
     }
     if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
         return Err("a build is already running".into());
     }
-    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    let mut mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if !MODES.iter().any(|m| m.0 == mode) {
         return Err(format!("mode: draft, area, full (not {mode})"));
+    }
+    // cordons switched on: only what is inside them is built, sealed with sky as Hammer seals them
+    if let Some((lo, hi)) = world.get_resource::<crate::cordon::CordonUi>().and_then(|u| u.c.build_box()) {
+        if req.area.is_none() {
+            req.area = Some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
+            mode = "area".into();
+        }
     }
     if crate::app::is_plain(world) {
         let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
@@ -716,6 +728,13 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 }
                 theme::rule(ui);
             }
+        }
+        if let Some((lo, hi)) = ed.and_then(|e| e.doc.cordons_text()).map(|t| crate::cordon::parse(&t)).and_then(|c| c.build_box()) {
+            let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
+            let text = format!("Включена рамка «Собрать только часть карты» ({} × {} м): соберётся только то, что внутри, закрытое небом. Выключить — в «Оптимизации».", m(hi[0] - lo[0]), m(hi[1] - lo[1]));
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
+            theme::mark(ui.ctx(), "build:cordon", r.rect);
+            ui.add_space(4.0);
         }
         for (id, label, about) in MODES {
             let est = match &plan {

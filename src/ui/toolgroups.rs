@@ -176,6 +176,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
     t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),
     t("opt.fade", Group::Opt, Cmd::OptFade, Icon::OptFade, "Дальность", "Мелким вещам без дальности поставить её: вдали они пропадают", true, false),
+    t("opt.cordon", Group::Opt, Cmd::Cordon, Icon::OptCordon, "Кордон", "Рамка вокруг места: сборка возьмёт только то, что внутри", true, false),
     t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];

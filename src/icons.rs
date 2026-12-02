@@ -249,6 +249,7 @@ icon_table! {
     OptDetail "opt_detail" 24 "Мелкие блоки в стенах сделать деталью";
     OptPortal "opt_portal" 24 "Портал в двери: за закрытой дверью не рисовать";
     OptFade "opt_fade" 24 "Дальность: мелкие вещи пропадают вдали";
+    OptCordon "opt_cordon" 24 "Кордон: собрать только то, что внутри рамки";
     KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";

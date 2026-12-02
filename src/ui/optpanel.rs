@@ -10,13 +10,15 @@ use crate::icons::{Icon, IconSet};
 use crate::opt::summary;
 use crate::settings::Settings;
 
-pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actions: &mut crate::actions::Actions, rev: (u64, u64), icons: &IconSet) {
+#[allow(clippy::too_many_arguments)]
+pub fn panel(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actions: &mut crate::actions::Actions, rev: (u64, u64), icons: &IconSet, cordons: &crate::cordon::CordonUi) {
     // one scroll for all of it: a tool asked for from the list above scrolls its findings into view
-    let all = egui::ScrollArea::vertical().id_salt("opt_tools").auto_shrink([false, false]).show(ui, |ui| body(ui, st, ready, out, actions, rev, icons));
+    let all = egui::ScrollArea::vertical().id_salt("opt_tools").auto_shrink([false, false]).show(ui, |ui| body(ui, st, ready, out, actions, rev, icons, cordons));
     theme::mark(ui.ctx(), "opt:tools", all.inner_rect);
 }
 
-fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actions: &mut crate::actions::Actions, rev: (u64, u64), icons: &IconSet) {
+#[allow(clippy::too_many_arguments)]
+fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actions: &mut crate::actions::Actions, rev: (u64, u64), icons: &IconSet, cordons: &crate::cordon::CordonUi) {
     answer(ui, ready, out);
     ui.add_space(8.0);
     ui.label(egui::RichText::new("Что сделать").strong());
@@ -38,6 +40,8 @@ fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actio
         crate::limits::status_chip(ui);
     });
     ui.separator();
+    cordon(ui, ready, actions, cordons);
+    ui.separator();
     crate::opt::hidden::panel(ui, ready, rev, actions);
     ui.separator();
     crate::opt::detail::panel(ui, ready, rev, actions);
@@ -55,6 +59,7 @@ const ACTIONS: &[(Cmd, Option<&str>, Icon, &str, &str)] = &[
     (Cmd::OptDetail, Some("detail"), Icon::OptDetail, "Мелкие блоки — в детали", "ящики, ступени, балки в стенах: карта считается проще"),
     (Cmd::OptPortal, Some("portal"), Icon::OptPortal, "Порталы в дверях", "за закрытой дверью игра не рисует комнату"),
     (Cmd::OptFade, Some("fade"), Icon::OptFade, "Дальность мелких вещей", "мелочь пропадает вдали, а не рисуется через всю карту"),
+    (Cmd::Cordon, None, Icon::OptCordon, "Собрать только часть карты", "рамка вокруг места: сборка возьмёт только то, что внутри"),
     (Cmd::Heavy, None, Icon::Stats, "Что тяжёлое", "соберёт карту и покажет цветом, что нагружает больше всего"),
     (Cmd::Limits, None, Icon::Problems, "Лимиты карты", "сколько карта взяла от пределов движка: грани, свет, сущности"),
     (Cmd::Stats, None, Icon::Stats, "Счёт вещей", "сколько на карте моделей, блоков и источников света"),
@@ -121,4 +126,47 @@ fn action_row(ui: &mut egui::Ui, icons: &IconSet, icon: Icon, title: &str, about
     ui.painter().galley(egui::pos2(x, rect.top() + pad), tg, tint);
     ui.painter().galley(egui::pos2(x, rect.top() + pad + th + 2.0), ag, theme::TEXT_DIM);
     r
+}
+
+/// «Собрать только часть карты»: the cordon's switch, its size, and the way to draw or change it.
+fn cordon(ui: &mut egui::Ui, ready: bool, actions: &mut crate::actions::Actions, c: &crate::cordon::CordonUi) {
+    use crate::actions::Action;
+    use crate::cordon::CordonReq;
+    let req = |op: &str, on: Option<bool>| Action::Cordon(CordonReq { op: op.into(), on, ..Default::default() });
+    ui.label(egui::RichText::new("Собрать только часть карты").strong());
+    ui.add(egui::Label::new(theme::faint("Рамка (кордон) вокруг места: включённая, она оставляет в сборке только то, что внутри, и закрывает себя небом.")).wrap());
+    let first = c.c.list.first();
+    match first {
+        Some(k) => {
+            let mut on = c.c.active;
+            let r = ui.add_enabled(ready, egui::Checkbox::new(&mut on, "Собирать только внутри рамки"));
+            theme::mark(ui.ctx(), "cordon:on", r.rect);
+            if r.changed() {
+                actions.push(req("on", Some(on)));
+            }
+            let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
+            ui.label(theme::dim(format!("Рамка {} × {} м, высота {} м", m(k.hi[0] - k.lo[0]), m(k.hi[1] - k.lo[1]), m(k.hi[2] - k.lo[2]))));
+        }
+        None => {
+            ui.label(theme::dim("Рамки пока нет."));
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        let label = if c.edit { "Хватит править" } else if first.is_some() { "Править рамку" } else { "Нарисовать рамку" };
+        let b = ui.add_enabled(ready, egui::Button::new(label));
+        theme::mark(ui.ctx(), "cordon:edit", b.rect);
+        if b.clicked() {
+            actions.push(req("edit", Some(!c.edit)));
+        }
+        if first.is_some() {
+            let d = ui.add_enabled(ready, egui::Button::new("Убрать рамку"));
+            theme::mark(ui.ctx(), "cordon:clear", d.rect);
+            if d.clicked() {
+                actions.push(req("clear", None));
+            }
+        }
+    });
+    if c.edit {
+        ui.add(egui::Label::new(theme::faint("Тяните по земле — новая рамка; квадратные ручки — размер, круглая — переставить; Esc — хватит.")).wrap());
+    }
 }

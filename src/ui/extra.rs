@@ -118,6 +118,14 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::OptFade => Some("fade"),
         _ => None,
     };
+    if c == Cmd::Cordon {
+        if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {
+            world.resource_mut::<UiState>().tab = Tab::Opt;
+        }
+        world.resource_mut::<UiState>().tool = Tool::Select;
+        world.resource_mut::<Actions>().push(crate::actions::Action::Cordon(crate::cordon::CordonReq { op: "edit".into(), on: Some(true), ..Default::default() }));
+        return true;
+    }
     if let Some(key) = opt {
         // the tools live in the «Оптимизация» panel: it opens on the tool, which looks at once
         if world.resource::<ViewState>().mode == crate::modes::Mode::Opt {

@@ -103,15 +103,31 @@ fn dist(a: V3, b: V3) -> f64 {
     dot(sub(a, b), sub(a, b)).sqrt()
 }
 
-fn axis_aligned(n: V3) -> bool {
-    n.iter().filter(|x| x.abs() < 1e-9).count() == 2
+fn local(a: f64, rx: f64, ry: f64) -> [f64; 2] {
+    [(rx * a.cos()).round() + 0.0, (ry * a.sin()).round() + 0.0]
+}
+
+/// A strictly convex outline, one way round, no corner on a straight line.
+fn convex(q: &[[f64; 2]]) -> bool {
+    let n = q.len();
+    let turns: Vec<f64> = (0..n)
+        .map(|i| {
+            let (a, b, c) = (q[i], q[(i + 1) % n], q[(i + 2) % n]);
+            (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        })
+        .collect();
+    turns.iter().all(|t| *t > 0.5) || turns.iter().all(|t| *t < -0.5)
 }
 
 impl Round {
     /// A new pipe or dome on the footprint `lo`..`hi` (x, y) standing at `lo[2]`, `h` high.
     pub fn new(kind: Kind, lo: V3, hi: V3, h: f64, sides: u32, rings: u32, wall: f64, arc: u32) -> Round {
         let (x0, x1, y0, y1) = (lo[0].min(hi[0]), lo[0].max(hi[0]), lo[1].min(hi[1]), lo[1].max(hi[1]));
-        let o = [(x0 + x1) / 2.0, (y0 + y1) / 2.0, lo[2].min(hi[2])];
+        let mut o = [(x0 + x1) / 2.0, (y0 + y1) / 2.0, lo[2].min(hi[2])];
+        if kind == Kind::Pipe {
+            // a whole middle keeps the snapped corners whole in the world
+            o = o.map(|x| x.round() + 0.0);
+        }
         let r = match kind {
             Kind::Pipe => [(x1 - x0) / 2.0, (y1 - y0) / 2.0],
             Kind::Dome => {
@@ -142,6 +158,27 @@ impl Round {
         } else {
             k as f64 * step
         }
+    }
+
+    /// Whether a pipe's corners go to whole units of its own frame (whole in the world too while the frame
+    /// lies along the world axes, its middle being whole). Each wedge is then a prism over four snapped
+    /// corners, so its sides stay flat however the pipe is turned, and a rebuild after any turn gives back
+    /// the turned pieces. Taken only when every snapped outline is still convex; a tiny thin pipe keeps
+    /// exact corners.
+    fn snaps(&self) -> bool {
+        if self.kind != Kind::Pipe {
+            return false;
+        }
+        let (rx, ry, t) = (self.r[0], self.r[1], self.wall);
+        (0..self.steps()).all(|k| {
+            let (a, b) = (self.angle(k), self.angle(k + 1));
+            convex(&[local(a, rx, ry), local(b, rx, ry), local(b, rx - t, ry - t), local(a, rx - t, ry - t)])
+        })
+    }
+
+    /// A corner of the pipe: snapped in its frame when the pipe snaps.
+    fn corner(&self, round: bool, a: f64, rx: f64, ry: f64, z: f64) -> V3 {
+        if round { self.frame.at(local(a, rx, ry), z.round() + 0.0) } else { self.at(a, rx, ry, z) }
     }
 
     fn at(&self, a: f64, rx: f64, ry: f64, z: f64) -> V3 {
@@ -193,14 +230,13 @@ impl Round {
         match self.kind {
             Kind::Pipe => {
                 let (rx, ry, t) = (self.r[0], self.r[1], self.wall);
-                let round = axis_aligned(self.frame.n);
-                let fix = |p: V3| if round { p.map(|x| x.round() + 0.0) } else { p };
+                let round = self.snaps();
                 for k in 0..n {
                     let mut pts = Vec::new();
                     for (kk, a) in [(k, self.angle(k)), (k + 1, self.angle(k + 1))] {
                         for (outer, (ax, ay)) in [(true, (rx, ry)), (false, (rx - t, ry - t))] {
                             for (j, z) in [(0, 0.0), (1, self.h)] {
-                                pts.push((fix(self.at(a, ax, ay, z)), Tag { outer, k: kk % self.sides as usize, j }));
+                                pts.push((self.corner(round, a, ax, ay, z), Tag { outer, k: kk % self.sides as usize, j }));
                             }
                         }
                     }
@@ -354,8 +390,7 @@ impl Round {
         let t = if outer { 0.0 } else { self.wall };
         match self.kind {
             Kind::Pipe => {
-                let p = self.at(self.angle(k), self.r[0] - t, self.r[1] - t, if j == 0 { 0.0 } else { self.h });
-                if axis_aligned(self.frame.n) { p.map(|x| x.round() + 0.0) } else { p }
+                self.corner(self.snaps(), self.angle(k), self.r[0] - t, self.r[1] - t, if j == 0 { 0.0 } else { self.h })
             }
             Kind::Dome => {
                 let m = self.rings as usize;
@@ -720,6 +755,84 @@ mod tests {
         assert!(!fits(&p, &turned.iter().map(String::as_str).collect::<Vec<_>>()));
         assert!(Round { wall: 200.0, ..p.clone() }.why_not().is_some());
         assert!(Round { sides: 10, ..p }.why_not().is_some());
+    }
+
+    /// Every wedge is a closed convex piece whose corners are exactly the eight it was made from, so no face
+    /// was bent by the snapping: all sides, cuts, walls, at a small and a large radius.
+    #[test]
+    fn snapped_wedges_keep_flat_faces() {
+        let mut snapped = 0;
+        for n in SIDES {
+            for (arc, _) in ARCS {
+                for r in [10.0, 13.0, 37.0, 100.0, 1000.0] {
+                    for wall in [2.0, 3.0, 8.0, 16.0, 64.0] {
+                        let p = Round::new(Kind::Pipe, [-r, -r * 0.8, 0.0], [r, r * 0.8, 0.0], 64.0, n, 4, wall, arc);
+                        if p.why_not().is_some() {
+                            continue;
+                        }
+                        snapped += p.snaps() as usize;
+                        let s = p.solids("X", ids()).unwrap_or_else(|e| panic!("{n} {arc} {r} {wall}: {e}"));
+                        for (t, piece) in s.iter().zip(p.pieces()) {
+                            assert!(crate::freecut::fault(t).is_none(), "{n} {arc} {r} {wall}");
+                            let cs = crate::reshape::corners(t);
+                            assert_eq!(cs.len(), 8, "{n} {arc} {r} {wall}: {cs:?}");
+                            assert!(piece.pts.iter().all(|q| cs.iter().any(|c| dist(*c, q.0) < 1e-3)), "{n} {arc} {r} {wall}: a corner left its face");
+                            if p.snaps() {
+                                assert!(cs.iter().all(|c| c.iter().all(|x| (x - x.round()).abs() < 1e-6)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(snapped > 200, "most pipes snap: {snapped}");
+    }
+
+    /// Turned 30 degrees and then made taller and thicker on the card: every corner is the turned corner of
+    /// the pipe snapped in its own frame, within a unit of the turned circle; the dome the same.
+    #[test]
+    fn a_turn_by_any_angle_keeps_the_shape() {
+        let p = pipe(360);
+        let m = Rigid::rot_z(30.0, [0.0, 0.0, 0.0]);
+        let q = moved(&p, &m);
+        assert!(q.snaps());
+        let turned: Vec<String> = p.solids("X", ids()).unwrap().iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+        assert!(fits(&q, &turned.iter().map(String::as_str).collect::<Vec<_>>()));
+        let taller = Round { h: 256.0, wall: 24.0, ..q.clone() };
+        let s = taller.solids("X", ids()).unwrap();
+        let (c, sn) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (mut want, mut circle) = (Vec::new(), Vec::new());
+        for k in 0..12 {
+            let a = taller.angle(k);
+            for r in [128.0, 104.0] {
+                let ([x, y], (ex, ey)) = (local(a, r, r), (r * a.cos(), r * a.sin()));
+                for z in [0.0, 256.0] {
+                    want.push([x * c - y * sn, x * sn + y * c, z]);
+                    circle.push([ex * c - ey * sn, ex * sn + ey * c, z]);
+                }
+            }
+        }
+        for t in &s {
+            assert!(crate::freecut::fault(t).is_none());
+            for cc in crate::reshape::corners(t) {
+                assert!(want.iter().any(|w| dist(*w, cc) < 1e-3), "a corner off its snapped turned place: {cc:?}");
+                assert!(circle.iter().any(|w| dist(*w, cc) < 1.0), "a corner far from the turned circle: {cc:?}");
+            }
+        }
+        // the card's rebuild right after the turn gives back the turned pieces
+        let again = q.solids("X", ids()).unwrap();
+        for (a, b) in again.iter().zip(&turned) {
+            let (ca, cb) = (crate::reshape::corners(a), crate::reshape::corners(b));
+            assert!(ca.iter().all(|x| cb.iter().any(|y| dist(*x, *y) < 1e-3)));
+        }
+        let back = moved(&q, &Rigid::rot_z(-30.0, [0.0, 0.0, 0.0]));
+        assert!(back.snaps(), "turned back square it snaps again: {:?}", back.frame);
+        let d = Round::new(Kind::Dome, [-192.0, -192.0, 0.0], [192.0, 192.0, 0.0], 192.0, 12, 4, 16.0, 360);
+        let dt = moved(&d, &m);
+        let ds: Vec<String> = d.solids("X", ids()).unwrap().iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+        assert!(fits(&dt, &ds.iter().map(String::as_str).collect::<Vec<_>>()));
+        let lower = Round { h: 128.0, ..dt };
+        assert!(lower.solids("X", ids()).unwrap().iter().all(|t| crate::freecut::fault(t).is_none()));
     }
 
     #[test]

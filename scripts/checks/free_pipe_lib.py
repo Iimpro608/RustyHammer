@@ -130,6 +130,41 @@ def outer_sides(texts, c):
 
 
 
+def turned_corners(rc, deg):
+    """Where a pipe of recipe `rc` turned `deg` about the upright has its corners: each snapped to whole units
+    in the pipe's own frame (the frame turned by `deg`), and the exact circle beside them."""
+    import math
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    o, (rx, ry), t, h, n = rc['centre'], rc['r'], rc['wall'], rc['h'], rc['sides']
+    steps = n * rc['arc'] // 360
+    snapped, exact = [], []
+    for k in range(steps + (0 if rc['arc'] == 360 else 1)):
+        a = ((k + 0.5) * 2 * math.pi / n - math.pi / 2) if rc['arc'] == 360 else k * 2 * math.pi / n
+        for ax, ay in ((rx, ry), (rx - t, ry - t)):
+            for (x, y), out in (((round(ax * math.cos(a)), round(ay * math.sin(a))), snapped), ((ax * math.cos(a), ay * math.sin(a)), exact)):
+                for z in (0, round(h)):
+                    out.append((o[0] + x * c - y * s, o[1] + x * s + y * c, o[2] + z))
+    return snapped, exact
+
+
+def turned_right(e, name, deg):
+    """Every corner of the picked pipe where the turned pipe puts it, within a unit of the turned circle."""
+    rc = recipe(e)
+    along = rc.get('along') or [1, 0, 0]
+    import math
+    want = (math.cos(math.radians(deg)), math.sin(math.radians(deg)))
+    check(abs(along[0] - want[0]) < 1e-6 and abs(along[1] - want[1]) < 1e-6, f"{name}: the frame of the pipe turned {deg}°: {along}")
+    snapped, exact = turned_corners(rc, deg)
+    bad = []
+    for i in picked(e):
+        for c in G.corners(text(e, i))[0]:
+            ds = min(math.dist(c, w) for w in snapped)
+            de = min(math.dist(c, w) for w in exact)
+            if ds > 0.01 or de > 1.0:
+                bad.append((i, [round(x, 3) for x in c], round(ds, 3), round(de, 3)))
+    check(not bad, f"{name}: every corner on its turned place (snapped in the frame of the pipe, within a unit of the circle): {bad[:3]}")
+
+
 def lit_shot(e, name, cam):
     """A frame in «Как в игре (запечённый)», the light of the last build: smoothing groups reach the light
     only through the compiler, the editor's quick view shades every face flat. Switched on the light bar of

@@ -524,6 +524,27 @@ mod tests {
         assert!(fits(&rf, &fl), "{rf:?}");
     }
 
+    /// Turned 30 degrees, the outline and its height still rebuild the very block, on the ground and on a wall.
+    #[test]
+    fn a_turn_by_any_angle_keeps_the_outline() {
+        let l = vec![[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [128.0, 128.0], [128.0, 256.0], [0.0, 256.0]];
+        let m = crate::brushedit::Rigid::rot_z(30.0, [64.0, 32.0, 0.0]);
+        for frame in [None, Some(Frame::on_face([0.0, -1.0, 0.0], 256.0))] {
+            let r = Recipe { pts: l.clone(), z0: 0.0, z1: 64.0, frame };
+            let s = r.solids("X", ids()).unwrap();
+            let turned: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &m)).collect();
+            let rm = moved(&r, &m).unwrap();
+            assert!(fits(&rm, &turned.iter().map(String::as_str).collect::<Vec<_>>()), "{rm:?}");
+            assert_eq!(parse(&format(&rm)).map(|x| x.pts.len()), Some(l.len()));
+            let thick = Recipe { z1: 96.0, ..rm.clone() };
+            let st = thick.solids("X", ids()).unwrap();
+            assert!(st.iter().all(|t| crate::freecut::fault(t).is_none()));
+            let want: f64 = s.iter().map(|t| crate::reshape::volume(t).unwrap()).sum::<f64>() * 1.5;
+            let got: f64 = st.iter().map(|t| crate::reshape::volume(t).unwrap()).sum();
+            assert!((got - want).abs() < want * 1e-4, "{got} {want}");
+        }
+    }
+
     /// An outline on a wall: the corners in the wall's plane, the block grows out along the wall's normal;
     /// on an upright wall every corner is whole, on a slope the block still fits its recipe after the file.
     #[test]

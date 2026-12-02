@@ -6,7 +6,7 @@ two texts of one box crossing each other overlap. Everything is opened by real i
 menus and the mode menu, Alt+1…9 for the modes with their strip and panel, the command search (Ctrl+K) for the
 windows, a click on a thing and on a block for their cards.
 
-usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW)
+usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; it saves the open map once: run it on a sandbox's)
 """
 import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -60,6 +60,25 @@ def click_mark(name):
 
 n0 = look('start')
 e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
+
+# ---------------------------------------------------------------- a toast clear of the panels at the bottom
+# saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown
+esc(2)
+e.call(cmd='tool', name='select')
+e.settle(6)
+e.call(cmd='save')
+toast = until(lambda: rects().get('toast'), 10)
+e.settle(3)
+rs = rects()
+toast = rs.get('toast') or toast
+panels = {k: v for k, v in rs.items() if k in ('keys:panel', 'lesson:card', 'lesson:offer', 'lesson:end', 'modenote') or k.startswith('daylight:')}
+crossed = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+hit = [k for k, v in panels.items() if toast and crossed(toast, v)]
+e.shot('fit_toast')
+e.check(bool(toast) and 'keys:panel' in panels and not hit, f'{SIZE}: a toast lies clear of the keys panel, the light offers and the lesson cards: toast {toast}, over {hit}')
+esc(2)
+e.call(cmd='tool', name='select')
+
 
 # ---------------------------------------------------------------- top bar menus
 for m in ['menu:Файл', 'menu:Места', 'menu:Слои', 'menu:Вид', 'menu:2D']:

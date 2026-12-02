@@ -497,6 +497,19 @@ try:
     check(co.get('editable') is True and co.get('normal') == [0.0, -1.0, 0.0], f'mirrored: still one block on the wall: {co}')
     keys(e, 'z', ctrl=True)
     until(lambda: undo_n(e) == n0)
+    whole(e, (-64, 384, 128), sign, 'the sign mirrored back')
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 1)
+    type_into(e, 'brush:height', 0.5)
+    until(lambda: undo_n(e) == n0 + 2)
+    co = card_outline(e)
+    st = [text(e, i) for i in picked(e)]
+    nrm = co.get('normal') or [0, 0, 0]
+    check(co.get('editable') is True and abs(nrm[0] - 0.5) < 1e-6 and abs(nrm[1] + 0.866025) < 1e-5 and co.get('points') == pts2(S2) and abs(sum(G.volume(t) for t in st) - area(S2) * round(0.5 * M)) < area(S2) * round(0.5 * M) * 1e-4,
+          f'the sign turned 30°, then «Толщина» 0.5 m: its plane turned, the same corners, that thick: {co} volume {sum(G.volume(t) for t in st):.1f} of {area(S2) * round(0.5 * M)}')
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == n0 + k - 1)
     # on the slope of a wedge: a buttress
     e.call(cmd='camera', **SLOPE_CAM)
     e.call(cmd='tool', name='block')
@@ -568,6 +581,28 @@ try:
     until(lambda: undo_n(e) == u1)
     whole(e, (-200, 0, height), known, 'turned back')
     check(card_outline(e).get('points') == pts2(P2), 'Ctrl+Z turns it back')
+    # by an odd angle, then a new height: the same outline turned, as tall as typed
+    u1 = undo_n(e)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == u1 + 1)
+    co = card_outline(e)
+    tt = [text(e, i) for i in picked(e)]
+    # a free turn writes the planes to a thousandth: the volume within a ten-thousandth
+    v30 = sum(G.volume(t) for t in tt)
+    check(co.get('editable') is True and abs(area(co.get('points') or [[0, 0]]) - AREA) < 1 and abs(v30 - vol) < vol * 1e-4, f'turned 30° on the card: still one block, the same outline: area {area(co.get("points") or [[0, 0]]):.1f} of {AREA}, volume {v30:.1f} of {vol}')
+    type_into(e, 'brush:height', 4)
+    until(lambda: undo_n(e) == u1 + 2)
+    tt = [text(e, i) for i in picked(e)]
+    proper('turned 30°, 4 m', tt)
+    co = card_outline(e)
+    v4, w4 = sum(G.volume(t) for t in tt), AREA * (round(4 * M) - tops(tt)[0][0])
+    check(co.get('editable') is True and tops(tt)[1] == [round(4 * M)] and abs(v4 - w4) < w4 * 1e-4,
+          f'turned 30°, then «Высота» 4 m: the turned outline that tall, one step: {tops(tt)} volume {v4:.1f} of {w4}')
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == u1 + k - 1)
+    whole(e, (-200, 0, height), known, 'turned 30° back')
+    check(card_outline(e).get('points') == pts2(P2), 'two Ctrl+Z: the block as it was')
     # «Зеркально по высоте»: upside down in place it is still the same block, its corners still edited
     u1 = undo_n(e)
     e.click('bar:arrange', frames=6)
@@ -673,9 +708,21 @@ try:
     keys(e, 'Escape')
     print(e.shot('5_done'))
 
-    # 6. saved, opened again, built
+    # 6. a copy of the sign set far back and turned 30°, then all saved, opened again, built
+    whole(e, (-64, 384, 128), sign, 'the sign before the copy')
+    n0 = undo_n(e)
+    keys(e, 'd', ctrl=True)
+    until(lambda: undo_n(e) == n0 + 1 and set(picked(e)).isdisjoint(sign))
+    odd = sorted(picked(e))
+    type_into(e, 'brush:place_y', 12)
+    until(lambda: undo_n(e) == n0 + 2)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 3)
+    until(lambda: card_outline(e).get('editable') is not None)
+    check(card_outline(e).get('editable') is True and sorted(picked(e)) == odd, f'the turned copy of the sign is one block with its corners: {card_outline(e)}')
     vols = {i: G.volume(text(e, i)) for i in known}
-    wall_texts = {i: text(e, i) for i in list(sign) + list(slope)}
+    wall_texts = {i: text(e, i) for i in list(sign) + list(slope) + odd}
+    check(any(abs(x - round(x)) > 1e-3 for i in odd for c in G.corners(wall_texts[i])[0] for x in c), 'the turned copy has corners off the grid')
     r = e.call(cmd='save')
     path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
     saved = G.solids_of(open(path, encoding='utf-8', errors='replace').read())
@@ -692,7 +739,11 @@ try:
     tt = [text(e, i) for i in picked(e)]
     check(tops(tt) == ([0], [round(2 * M)]), f'and takes a new height: {tops(tt)}')
     tnew = sorted(picked(e))
-    check(all(text(e, i) == t for i, t in wall_texts.items()), 'the sign and the buttress read back byte for byte (the slope has corners off the grid)')
+    check(all(text(e, i) == t for i, t in wall_texts.items()), 'the sign, its turned copy and the buttress read back byte for byte (off-grid corners too)')
+    e.call(cmd='brush', op='select', ids=odd)
+    until(lambda: sorted(picked(e)) == odd)
+    until(lambda: card_outline(e).get('editable') is not None)
+    check(card_outline(e).get('editable') is True and card_outline(e).get('points') == pts2(S2), f'the turned copy keeps its corners through the file: {card_outline(e)}')
     whole(e, (-64, 384, 128), sign, 'the sign opened again')
     co = card_outline(e)
     check(co.get('editable') is True and co.get('normal') == [0.0, -1.0, 0.0] and co.get('points') == pts2(S2), f'the sign keeps its wall and corners through the file: {co}')

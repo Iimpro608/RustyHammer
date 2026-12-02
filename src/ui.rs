@@ -10,6 +10,7 @@ pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod frame;
+mod keypanel;
 mod leak;
 pub(crate) mod ready;
 mod cubemaps;
@@ -272,6 +273,8 @@ pub struct UiState {
     occl_cursor: usize,
     /// A frame being dragged over the 3D view or the top view to select many things.
     frame: frame::Live,
+    /// The keys that work now, for the panel at the bottom left of the view.
+    keys_now: keypanel::Table,
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
@@ -391,6 +394,7 @@ impl UiState {
             occluded: HashSet::new(),
             occl_cursor: 0,
             frame: Default::default(),
+            keys_now: Default::default(),
             sel_radius: 512.0,
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
@@ -1345,6 +1349,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     frame::top(world);
+    keypanel::update(world);
     let tool = world.resource::<UiState>().tool.clone();
     let place_model = match &tool {
         Tool::Place(m) => Some(m.clone()),
@@ -3170,6 +3175,7 @@ fn ui_system(
         }
         u.lift.follow_map(loaded.at);
         lift::overlay(&ctx, u, view_rect, settings.hints);
+        keypanel::paint(&ctx, u, &mut settings, view_rect);
         if let Some(c) = u.cursor {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
@@ -3622,6 +3628,7 @@ fn ui_system(
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         actions.ui_report["frame"] = u.frame.json();
+        actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

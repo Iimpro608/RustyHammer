@@ -1810,6 +1810,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let mut u = world.resource_mut::<UiState>();
                 u.block = at;
                 u.block_level = level;
+                // a new attempt: the reason the last one was refused is no longer news
+                u.round.refused = None;
             }
             let grid = world.resource::<ViewState>().block_grid();
             let (start, height, on_brush) = {
@@ -1890,9 +1892,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     u.round.recipe(u.block_shape, lo, hi, height).map(|r| (r, u.round.why.clone()))
                 };
                 if let Some((r, why)) = round {
-                    world.resource_mut::<UiState>().round.why = None;
-                    if let Some(w) = why {
-                        world.resource_mut::<UiState>().round.refused = Some((format!("{}: {w}", r.kind.name()), std::time::Instant::now()));
+                    let mut u = world.resource_mut::<UiState>();
+                    u.round.why = None;
+                    u.round.refused = why.map(|w| (format!("{}: {w}", r.kind.name()), std::time::Instant::now()));
+                    if u.round.refused.is_some() {
                         return;
                     }
                     let req = crate::brushes::BrushReq { op: "round".into(), lo: Some(lo), hi: Some(hi), shape: Some(r.kind.code().into()), sides: Some(r.sides), rings: Some(r.rings), wall: Some(r.wall), arc: Some(r.arc), dist: Some(r.h), material: Some(material), ..Default::default() };
@@ -2519,7 +2522,13 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid, cordon_ui): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>),
+    (lit, tview, ggrid, cordon_ui, (water_draw, ground_draw)): (
+        Res<crate::lit::Lit>,
+        Option<Res<crate::terrain::TerrainView>>,
+        Res<crate::groundgrid::GroundGrid>,
+        Res<crate::cordon::CordonUi>,
+        (Option<Res<crate::water::WaterDraw>>, Option<Res<crate::disp_new::TerrainDraw>>),
+    ),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -3439,8 +3448,12 @@ fn ui_system(
         if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
-        extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
-        extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        // the bars edit what is picked; over an area being drawn or in «Оптимизация» they only cover the view
+        let area_tool = view.mode == crate::modes::Mode::Opt || cordon_ui.edit || water_draw.as_ref().is_some_and(|w| w.armed) || ground_draw.as_ref().is_some_and(|g| g.armed);
+        if !area_tool {
+            extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+            extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        }
         extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

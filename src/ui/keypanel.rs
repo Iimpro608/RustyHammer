@@ -166,7 +166,18 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if t.rows.is_empty() {
         return;
     }
-    let r = egui::Area::new(egui::Id::new("keys_now")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(view.left_bottom() + egui::vec2(10.0, -10.0)).constrain_to(view).show(ctx, |ui| {
+    let id = egui::Id::new("keys_now");
+    let mut bottom = view.bottom() - 10.0;
+    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
+    let starter = egui::Id::new("starter_tiles");
+    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
+    if let (true, Some(tiles)) = (shown, tiles) {
+        let w = mine.map_or(316.0, |r| r.width());
+        if tiles.left() < view.left() + 10.0 + w {
+            bottom = bottom.min(tiles.top() - 8.0);
+        }
+    }
+    let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);
             ui.spacing_mut().item_spacing.y = 1.0;

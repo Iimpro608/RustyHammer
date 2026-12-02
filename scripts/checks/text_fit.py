@@ -2,9 +2,11 @@
 panel and window a newcomer opens. Run at 1280×800 and at 1600×900 (WF_WINDOW).
 
 The editor reads the shapes it is about to paint (`ui` → `texts`): text past the side of its clip box is cut,
-two texts of one box crossing each other overlap. Everything is opened by real input — clicks on the top bar
-menus and the mode menu, Alt+1…9 for the modes with their strip and panel, the command search (Ctrl+K) for the
-windows, a click on a thing and on a block for their cards.
+two texts of one box crossing each other overlap. Panels over the 3D view (the keys, «С чего начать», the light
+switch, lesson cards, a toast) are separate boxes, so they are checked pair by pair not to cover each other.
+Everything is opened by real input — clicks on the top bar menus and the mode menu, Alt+1…9 for the modes with
+their strip and panel, the command search (Ctrl+K) for the windows, a click on a thing and on a block for their
+cards.
 
 usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; it saves the open map once: run it on a sandbox's)
 """
@@ -58,8 +60,23 @@ def click_mark(name):
     return r
 
 
+crossed = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def panels_apart(rs):
+    """The text audit compares lines inside one box; two panels over the view are two boxes, so it never sees
+    one covering the other. Each pair of them must lie apart."""
+    ps = {k: v for k, v in rs.items() if k in ('keys:panel', 'starter:panel', 'lesson:card', 'lesson:offer', 'lesson:end', 'modenote', 'toast') or k.startswith('daylight:')}
+    group = lambda k: k.split(':')[0]
+    return ps, [(a, b) for a in ps for b in ps if a < b and group(a) != group(b) and crossed(ps[a], ps[b])]
+
+
 n0 = look('start')
 e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
+ps, over = panels_apart(rects())
+e.shot('fit_start_panels')
+e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
+        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
 
 # ---------------------------------------------------------------- a toast clear of the panels at the bottom
 # saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown
@@ -71,11 +88,11 @@ toast = until(lambda: rects().get('toast'), 10)
 e.settle(3)
 rs = rects()
 toast = rs.get('toast') or toast
-panels = {k: v for k, v in rs.items() if k in ('keys:panel', 'lesson:card', 'lesson:offer', 'lesson:end', 'modenote') or k.startswith('daylight:')}
-crossed = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
-hit = [k for k, v in panels.items() if toast and crossed(toast, v)]
+panels, pairs = panels_apart(rs)
+hit = [k for k, v in panels.items() if k != 'toast' and toast and crossed(toast, v)]
 e.shot('fit_toast')
 e.check(bool(toast) and 'keys:panel' in panels and not hit, f'{SIZE}: a toast lies clear of the keys panel, the light offers and the lesson cards: toast {toast}, over {hit}')
+e.check(not pairs, f'{SIZE}: with the toast up no two panels at the bottom cover each other: {pairs}')
 esc(2)
 e.call(cmd='tool', name='select')
 

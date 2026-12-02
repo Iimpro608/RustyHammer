@@ -4,7 +4,8 @@
   it on release: twelve closed convex wedges on whole units, one step of undo, their volume near the true
   ring's, every hidden joint face to face with its neighbour (no gap), the curved faces smoothed and the
   joints nodraw. A click on one wedge picks the whole pipe; Ctrl+Z takes it all away, Ctrl+Y brings it back.
-- A wall too thick for the circle draws the ghost red with the reason by the pointer and makes nothing.
+- A wall too thick for the circle draws the ghost red with the reason by the pointer and makes nothing;
+  a good pipe made straight after leaves no old reason behind.
 - Its card is one «Труба»: «Толщина стенки» typed rebuilds it in one step and the painted outside keeps its
   paint, «Сторон» 16 and «Отрезок» half rebuild it (an open pipe shows its ends), each one step.
 - Turned 30° every corner is where the turned pipe puts it, and so after «Высота» on the card;
@@ -17,6 +18,8 @@
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python free_pipe.py
 """
+import time
+
 from free_pipe_lib import *  # noqa: F401,F403
 
 exe = F.setup()
@@ -86,8 +89,21 @@ try:
     refused = (block(e).get('round') or {}).get('refused') or ''
     check('Стенка' in refused and e.rect('lift:hint') is not None and e.rect('toast') is None, f'after the release the reason stays by the pointer, no toast across the panels: {refused!r} toast {e.rect("toast")}')
     print(e.shot('1b_refused'))
+    t_refused = time.monotonic()
     type_into(e, 'block:wall', 16)
     until(lambda: (block(e).get('round') or {}).get('pipe_wall') == 16)
+    # a good pipe straight after: the old reason must not come back by the pointer
+    u2 = undo_n(e)
+    drag(e, (256, -96, 0), (448, 96, 0))
+    check((block(e).get('round') or {}).get('refused') is None, f'a new drag forgets the refusal: {block(e).get("round")}')
+    release(e)
+    until(lambda: undo_n(e) == u2 + 1)
+    late = time.monotonic() - t_refused
+    check(late < 4.0 and undo_n(e) == u2 + 1 and (block(e).get('round') or {}).get('refused') is None,
+          f'made within {late:.1f} s of the refusal, and no old reason left: {block(e).get("round")}')
+    print(e.shot('1b_after'))
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == u2)
 
     # 2. the card's numbers; the outside painted first, to see it kept
     parts = whole(e, FRONT, 'the card', 12)

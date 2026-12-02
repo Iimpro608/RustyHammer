@@ -246,6 +246,8 @@ icon_table! {
     ShapeArch "shape_arch" 16 "Форма: арка";
     ShapePolygon "shape_polygon" 16 "Форма: многоугольник";
     ShapePoints "shape_points" 16 "Форма: по точкам";
+    Hole "act_hole" 18 "Отверстие в блоке: круглое, квадратное или арка, насквозь или на глубину";
+    ToolBevel "tool_bevel" 22 "Срезать угол блока: ровно или скруглить";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";

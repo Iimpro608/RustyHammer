@@ -21,6 +21,7 @@ mod extra;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod shapecut;
+pub(crate) mod cutline;
 pub(crate) mod ladder;
 mod decal;
 mod grips;
@@ -102,6 +103,7 @@ pub enum Tool {
     Block,
     Vertex,
     Clip,
+    Bevel,
     Cutout,
     ShapeCut,
     Ladder,
@@ -131,7 +133,8 @@ impl Tool {
             Tool::Build => ("Строить", "тяните по земле — стена"),
             Tool::Block => ("Блок", "тяните по земле — основание по сетке; Alt + мышь вверх-вниз — высота блока; форма — в панели справа; Esc — хватит"),
             Tool::Vertex => ("Вершины", "выберите блок и тяните угол или точку ребра; Alt — вверх и вниз"),
-            Tool::Clip => ("Резать", "выберите блок и проведите линию поперёк — он распадётся на два по отвесной плоскости"),
+            Tool::Clip => ("Резать", "два щелчка по грани блока — линия разреза; тяните вверх-вниз — наклон; Enter — оставить обе части, щелчок по части — убрать её"),
+            Tool::Bevel => ("Срезать угол", "нажмите на ребро блока и тяните поперёк грани — на сколько срезать; правая кнопка — отмена, Esc — хватит"),
             Tool::Cutout => ("Проём", "протяните по стене — где и какого размера; Ctrl — без сетки, правая кнопка — отмена, Esc — хватит"),
             Tool::ShapeCut => ("Вырезать форму", "нажмите в середине формы на грани блока и тяните, или щёлкайте точки; правая кнопка — сбросить, Esc — хватит"),
             Tool::Ladder => ("Лестница", "нажмите на стену внизу и тяните вверх; щелчок по модели лестницы — путь под неё; Esc — хватит"),
@@ -257,9 +260,11 @@ pub struct UiState {
     /// Material of a new block's every side, and whether the material window is choosing it.
     pub block_material: String,
     pub block_pick: bool,
-    /// A cut line being drawn: the press (ray and screen point) and the ends so far, Source units.
-    pub clip: Option<(Ray3d, Vec2)>,
-    pub clip_line: Option<([f64; 3], [f64; 3])>,
+    /// «Резать»: the line on a block's face, the tilt and both halves; a side chosen on the card.
+    pub cutl: cutline::CutUi,
+    pub cutl_keep: Option<&'static str>,
+    /// «Срезать угол»: the edge, flat or round, the size.
+    pub bevel: cutline::BevelUi,
     /// «Проём»: the shape, its sides and the hole being dragged.
     pub cut: cutout::CutUi,
     /// «Вырезать форму»: the outline on a block's face and what it gives.
@@ -391,8 +396,9 @@ impl UiState {
             block_stuck: [false; 4],
             block_material: crate::brushes::BOX_MATERIAL.to_string(),
             block_pick: false,
-            clip: None,
-            clip_line: None,
+            cutl: Default::default(),
+            cutl_keep: None,
+            bevel: Default::default(),
             cut: Default::default(),
             shape: Default::default(),
             shape_refresh: false,
@@ -442,6 +448,9 @@ pub fn add(app: &mut App) {
         .add_systems(Update, cutout::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, shapecut::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, shapecut::draw.after(actions::run_actions))
+        .insert_gizmo_config(cutline::OverBlocks, GizmoConfig { depth_bias: -1.0, ..default() })
+        .add_systems(EguiPrimaryContextPass, cutline::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, cutline::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
@@ -507,8 +516,20 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Block => Tool::Block,
             ToolReq::Vertex | ToolReq::Slope => Tool::Vertex,
             ToolReq::Clip => Tool::Clip,
+            ToolReq::Bevel => Tool::Bevel,
+            ToolReq::Hole => {
+                ui.shape.reset();
+                ui.shape.hole = true;
+                if !matches!(ui.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
+                    ui.shape.kind = crate::shapecut::Kind::Circle;
+                }
+                Tool::ShapeCut
+            }
             ToolReq::Cutout => Tool::Cutout,
-            ToolReq::ShapeCut => Tool::ShapeCut,
+            ToolReq::ShapeCut => {
+                ui.shape.hole = false;
+                Tool::ShapeCut
+            }
             ToolReq::Ladder => Tool::Ladder,
             ToolReq::Decal => Tool::Decal,
         };
@@ -659,7 +680,7 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Ladder | Tool::Decal) {
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Clip | Tool::Bevel | Tool::Ladder | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
     } else if let Some(r) = ui.extra.rpress.as_mut() {
         r.frames += 1;
@@ -859,6 +880,10 @@ fn hotkeys(
             }
         } else if ui.tool == Tool::ShapeCut && ui.shape.busy() {
             ui.shape.reset();
+        } else if ui.tool == Tool::Clip && ui.cutl.busy() {
+            ui.cutl.reset();
+        } else if ui.tool == Tool::Bevel && (ui.bevel.busy() || ui.bevel.edge.is_some()) {
+            ui.bevel.cancel();
         } else if ui.tool == Tool::Build {
             // the build tool steps back on its own: chain, then the tool
         } else if mm.is_some_and(|m| m.show) {
@@ -968,6 +993,10 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::ShapeCut && !u.shape.points.is_empty() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
+    // a cut line drawn: Enter cuts and keeps both halves
+    if u.tool == Tool::Clip && u.cutl.stage() == 2 {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter]);
+    }
     v
 }
 
@@ -987,6 +1016,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
+        KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Clip => u.cutl.enter = true,
         _ => {}
     }
 }
@@ -1362,38 +1392,6 @@ fn tilt_for_block(world: &mut World) -> bool {
         t.translation = target + back * dist;
     }
     true
-}
-
-/// An end of a cut line in Source units, snapped to the grid across the ground.
-pub fn clip_point(p: Vec3, grid: f32) -> [f64; 3] {
-    let s = to_source(p);
-    let g = grid.max(1.0) as f64;
-    [((s[0] as f64) / g).round() * g, ((s[1] as f64) / g).round() * g, (s[2] as f64).round()]
-}
-
-/// The ends of a cut line drawn from ray `r0` to ray `r1`. They are taken where the rays cross a level plane
-/// over the selected brushes, so the cut runs where the line is seen on them, not on the ground behind: their
-/// top seen from above, their middle seen from below it. With nothing selected, or a ray along that plane,
-/// the ground under the cursor.
-fn clip_line(world: &World, r0: Ray3d, r1: Ray3d, ground: Option<Vec3>) -> Option<([f64; 3], [f64; 3])> {
-    let grid = world.resource::<ViewState>().block_grid();
-    let sel = !world.resource::<crate::brushes::BrushSel>().ids.is_empty();
-    let level = sel.then(|| {
-        let v = world.resource::<crate::brushes::BrushView>();
-        if (r0.origin.y as f64) > v.hi[2] { v.hi[2] as f32 } else { ((v.lo[2] + v.hi[2]) / 2.0) as f32 }
-    });
-    let on_level = |r: Ray3d| -> Option<Vec3> {
-        let y = level?;
-        let d = r.direction.y;
-        if d.abs() < 1e-3 {
-            return None;
-        }
-        let t = (y - r.origin.y) / d;
-        (t > 0.0 && t < 60000.0).then(|| r.origin + *r.direction * t)
-    };
-    let a = on_level(r0).or_else(|| level.is_none().then_some(ground).flatten())?;
-    let b = on_level(r1).or(ground)?;
-    Some((clip_point(a, grid), clip_point(b, grid)))
 }
 
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
@@ -1785,31 +1783,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         }
         Tool::Clip => {
             world.resource_mut::<UiState>().ghost_origin = None;
-            if buttons.just_pressed(MouseButton::Left) && !over_ui {
-                world.resource_mut::<UiState>().clip = ray.map(|(p, r)| (r, p));
-            }
-            let line = match (world.resource::<UiState>().clip, ray) {
-                (Some((r0, _)), Some((_, r1))) => clip_line(world, r0, r1, hit.map(|h| h.0)),
-                _ => None,
-            };
-            world.resource_mut::<UiState>().clip_line = line;
-            if buttons.just_released(MouseButton::Left) {
-                let start = world.resource_mut::<UiState>().clip.take();
-                world.resource_mut::<UiState>().clip_line = None;
-                let (Some((_, p0)), Some((p1, r))) = (start, ray) else { return };
-                // a click picks what to cut
-                if p0.distance(p1) < 5.0 {
-                    click_pick(world, p1, r, shift);
-                    return;
-                }
-                let Some((a, b)) = line else { return };
-                let grid = world.resource::<ViewState>().block_grid();
-                if (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0 {
-                    world.resource_mut::<Actions>().last_ui = Some(format!("Резать: линия короче клетки сетки ({grid} ед.)"));
-                    return;
-                }
-                world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clip".into(), lo: Some(a), hi: Some(b), ..Default::default() }));
-            }
+            cutline::card_keep(world);
+            cutline::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::Bevel => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            cutline::bevel_viewport(world, ray, over_ui, &buttons, ctrl);
         }
         Tool::Measure | Tool::Figure => {
             if buttons.just_pressed(MouseButton::Left) && !over_ui {
@@ -2138,12 +2117,7 @@ pub fn light_reach(e: &Ent) -> (Option<f32>, f32, bool) {
 
 /// Selection boxes, light reach, brush circle, ruler, figures; drawn in shots too.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, bsel: Option<Res<crate::brushes::BrushSel>>, bview: Option<Res<crate::brushes::BrushView>>, view: Option<Res<ViewState>>) {
-    // heights of the selected brushes, for the cut sheet
-    let brush_box = match (bsel, bview) {
-        (Some(s), Some(v)) if !s.ids.is_empty() => Some((v.lo[2], v.hi[2])),
-        _ => None,
-    };
+pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, ui: Option<Res<UiState>>, ed: Option<Res<editor::Editor>>, figs: Res<Figures>, view: Option<Res<ViewState>>) {
     // models up to the outline limit have an outline; their box only hints the bounds
     let outlined = sel.ids.len() <= crate::outline::MAX_OUTLINED;
     let gold = if outlined { Color::srgba(1.0, 0.82, 0.2, 0.35) } else { Color::srgb(1.0, 0.82, 0.2) };
@@ -2301,22 +2275,6 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
     }
     if matches!(ui.tool, Tool::Select | Tool::Move | Tool::Vertex) {
         grips::draw(&mut gizmos, &ui.grips);
-    }
-    if ui.tool == Tool::Clip {
-        if let Some((sa, sb)) = ui.clip_line {
-            // the cut as an upright sheet between the two snapped ends
-            let (lo, hi) = match brush_box {
-                Some((l, h)) => (l - 16.0, h + 16.0),
-                None => (sa[2].min(sb[2]) - 64.0, sa[2].max(sb[2]) + 64.0),
-            };
-            let at = |p: [f64; 3], z: f64| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, z as f32]));
-            let c = Color::srgb(1.0, 0.45, 0.35);
-            gizmos.line(at(sa, lo), at(sb, lo), c);
-            gizmos.line(at(sa, hi), at(sb, hi), c.with_alpha(0.5));
-            gizmos.line(at(sa, lo), at(sa, hi), c.with_alpha(0.5));
-            gizmos.line(at(sb, lo), at(sb, hi), c.with_alpha(0.5));
-            gizmos.line(at(sa, sa[2]), at(sb, sb[2]), c);
-        }
     }
     if ui.tool == Tool::Block {
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
@@ -3973,6 +3931,18 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 shapecut::options(ui, u, actions)
+            });
+        }
+        Tool::Clip => {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                cutline::options(ui, u, actions)
+            });
+        }
+        Tool::Bevel => {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                cutline::bevel_options(ui, u, actions)
             });
         }
         Tool::Ladder => {

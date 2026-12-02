@@ -800,6 +800,80 @@ pub fn cut(text: &str, n: V3, outline: &[V2], outcome: Outcome, fresh: &mut dyn 
     Ok(Cut { pieces, sum, whole })
 }
 
+/// The outline of a plain hole `size` across round `c`: a circle, a square, or an arch (a half circle on a
+/// rectangle, as high as it is wide). `sides` is the circle's (0: enough to look round at that size).
+pub fn hole_outline(kind: Kind, c: V2, size: f64, sides: u32) -> Option<Vec<V2>> {
+    let h = (size / 2.0).round();
+    if h * 2.0 < MIN_SIZE {
+        return None;
+    }
+    let (lo, hi) = ([c[0] - h, c[1] - h], [c[0] + h, c[1] + h]);
+    match kind {
+        Kind::Rect => Some(vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]),
+        Kind::Arch => crate::cutout::outline(crate::cutout::Shape::Arch, lo, hi, sides),
+        _ => crate::cutout::outline(crate::cutout::Shape::Circle, lo, hi, sides),
+    }
+}
+
+/// How deep the block is under its face facing `n`.
+pub fn depth_of(text: &str, n: V3) -> Option<f64> {
+    let (pl, _) = face_of(text, n)?;
+    let back = crate::reshape::corners(text).iter().map(|p| dot(pl.n, *p)).fold(f64::MAX, f64::min);
+    Some(pl.w - back)
+}
+
+/// `text` with nodraw on its side facing `n` at `w`.
+fn nodraw_facing(text: &str, n: V3, w: f64) -> String {
+    let Some(fs) = faces(text) else { return text.to_string() };
+    match fs.iter().find(|f| f.verts.len() >= 3 && dot(f.normal, n) > 1.0 - 1e-6 && (dot(f.normal, f.verts[0]) - w).abs() < 0.01) {
+        Some(f) => brushedit::set_side(text, f.side_index, &[("material", "TOOLS/TOOLSNODRAW".to_string())]),
+        None => text.to_string(),
+    }
+}
+
+/// A hole `depth` deep into the face facing `n`: the block is split at that depth into a slab in front, which
+/// gets the hole right through it, and the rest behind, whose face inside the outline is the bottom of the
+/// hole. A depth that leaves less than a unit behind goes right through.
+pub fn cut_to_depth(text: &str, n: V3, outline: &[V2], depth: f64, fresh: &mut dyn FnMut() -> u64) -> Result<Cut, String> {
+    let (pl, _) = face_of(text, n).ok_or("Выберите грань обычного блока (не рельефа)")?;
+    let thick = depth_of(text, n).unwrap_or(0.0);
+    if depth >= thick - 1.0 {
+        return cut(text, n, outline, Outcome::Hole, fresh);
+    }
+    if depth < 1.0 {
+        return Err("Глубина меньше единицы".into());
+    }
+    let w = pl.w - depth;
+    let cp = crate::freecut::three_points(pl.at([0.0, 0.0], w), pl.at([64.0, 0.0], w), pl.at([0.0, 64.0], w)).ok_or("Глубина не сложилась")?;
+    let (l, r) = crate::freecut::split(text, &cp, fresh)?;
+    let (front, back) = if dot(cp.n, pl.n) > 0.0 { (l, r) } else { (r, l) };
+    let (Some(front), Some(back)) = (front, back) else { return Err("Глубина больше блока".into()) };
+    if let Some(f) = crate::freecut::fault(&back).or(crate::freecut::fault(&front)) {
+        return Err(format!("Так не выйдет: {f}"));
+    }
+    // the side between the slabs is covered on both sides: nodraw on the front slab's
+    let front = nodraw_facing(&front, [-pl.n[0], -pl.n[1], -pl.n[2]], -w);
+    let c = cut(&front, n, outline, Outcome::Hole, fresh)?;
+    let mut pieces = c.pieces;
+    // the slab behind is cut along the same cells, so its corners meet the front pieces' corner to corner:
+    // round the hole its face is covered (nodraw), inside the outline it is the drawn bottom
+    let ring = cut(&back, n, outline, Outcome::Hole, fresh)?;
+    pieces.extend(ring.pieces.iter().map(|t| nodraw_facing(t, pl.n, w)));
+    pieces.extend(cut(&back, n, outline, Outcome::Keep, fresh)?.pieces);
+    if pieces.len() > MAX_PIECES {
+        return Err(format!("Вышло бы {} кусков (можно до {MAX_PIECES}) — возьмите меньше граней у круга", pieces.len()));
+    }
+    crate::cutout::stagger(&mut pieces);
+    let whole = crate::reshape::volume(text).unwrap_or(0.0);
+    let sum: f64 = pieces.iter().map(|t| crate::reshape::volume(t).unwrap_or(0.0)).sum();
+    let want = whole - area(outline) * depth;
+    let tol = if pl.square() { 0.05_f64.max(whole * 1e-6) } else { 0.5_f64.max(whole * 2e-5) };
+    if (sum - want).abs() > tol {
+        return Err("Куски не сложились обратно в блок — отверстие не вырезано".into());
+    }
+    Ok(Cut { pieces, sum, whole })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,5 +1114,64 @@ mod tests {
         convex_ok(&c.pieces);
         assert!((c.sum - c.whole).abs() < c.whole * 2e-5);
         assert_eq!(seams(&c.pieces).1, 0, "no merging pair on the slanted face");
+    }
+
+    #[test]
+    fn plain_holes_round_square_arch_and_their_sides() {
+        for size in [16.0, 64.0, 128.0, 256.0] {
+            for kind in [Kind::Circle, Kind::Rect, Kind::Arch] {
+                let o = hole_outline(kind, [512.0, 256.0], size, 0).unwrap();
+                let (lo, hi) = bbox(&o);
+                assert!((hi[0] - lo[0] - size).abs() < 1.0, "{kind:?} {size}: {lo:?}..{hi:?}");
+                assert!(o.iter().all(|p| p[0].fract() == 0.0 && p[1].fract() == 0.0));
+                assert!(area(&o) > 0.0);
+            }
+            // more sides for a bigger circle, by itself
+            let n = hole_outline(Kind::Circle, [0.0, 0.0], size, 0).unwrap().len();
+            assert!(n >= 8 && n <= 24, "{size}: {n}");
+        }
+        let small = hole_outline(Kind::Circle, [0.0, 0.0], 64.0, 0).unwrap().len();
+        let big = hole_outline(Kind::Circle, [0.0, 0.0], 256.0, 0).unwrap().len();
+        assert!(big > small);
+        assert_eq!(hole_outline(Kind::Circle, [0.0, 0.0], 64.0, 24).unwrap().len(), 24);
+        assert!(hole_outline(Kind::Circle, [0.0, 0.0], 2.0, 0).is_none());
+    }
+
+    #[test]
+    fn a_hole_to_a_depth_leaves_a_bottom() {
+        let mut id = 0;
+        let (lo, hi) = ([0.0, 0.0, 0.0], [256.0, 64.0, 192.0]);
+        let wall = boxed(lo, hi, &mut id);
+        let mut fresh = || {
+            id += 1;
+            id
+        };
+        let n = [0.0, -1.0, 0.0];
+        for kind in [Kind::Circle, Kind::Rect, Kind::Arch] {
+            let hole = hole_outline(kind, [128.0, 96.0], 96.0, 0).unwrap();
+            let c = cut_to_depth(&wall, n, &hole, 24.0, &mut fresh).unwrap();
+            convex_ok(&c.pieces);
+            let got: f64 = c.pieces.iter().map(|t| crate::reshape::volume(t).unwrap()).sum();
+            let want = c.whole - area(&hole) * 24.0;
+            assert!((got - want).abs() < 0.05, "{kind:?}: volume {got}, want {want}");
+            // the hole goes 24 deep from the front (y = 0) and no further
+            sampled(&c.pieces, lo, hi, &|p| !(in_poly([p[0], p[2]], &hole) && p[1] < 24.0));
+            assert_eq!(seams(&c.pieces), (0, 0), "{kind:?}: seams");
+            for t in &c.pieces {
+                assert!(crate::freecut::fault(t).is_none(), "{kind:?}: {:?}", crate::freecut::fault(t));
+            }
+            // the bottom of the hole is drawn in the wall's material
+            let bottom = drawn_faces(&c.pieces).into_iter().filter(|f| f.2[1] < -0.999 && (f.1[0][1] - 24.0).abs() < 1e-3).count();
+            assert_eq!(bottom, 1, "{kind:?}: one drawn bottom");
+            // every drawn face on the front keeps the wall's texture direction (shift a whole period apart)
+            for f in drawn_faces(&c.pieces).into_iter().filter(|f| f.2[1] < -0.999 && f.1[0][1].abs() < 1e-3) {
+                assert_eq!(f.3, "BRICK/BRICKWALL001A");
+                assert!(f.4.starts_with("[1 0 0 "), "{}", f.4);
+            }
+        }
+        // deeper than the wall: right through
+        let hole = hole_outline(Kind::Circle, [128.0, 96.0], 64.0, 0).unwrap();
+        let c = cut_to_depth(&wall, n, &hole, 64.0, &mut fresh).unwrap();
+        sampled(&c.pieces, lo, hi, &|p| !in_poly([p[0], p[2]], &hole));
     }
 }

@@ -37,6 +37,64 @@ Branch `free` from `integration` bfe6c34. Build: own target `freetarget` in the 
   reveals and caps stay 0, square rooms stay 0. The VMF keeps them, the draft build compiles that file.
   Check `scripts/checks/free_smooth.py`. Not covered: arches (cut by `cutout.rs`) stay faceted.
 
+- Free cutting (batch merged in at 347ad05 first).
+  - «Отрезать по линии» replaces the old drag-across «Резать» (tile and command id stay `tool.clip`; the block
+    card has the chip). Two clicks on any face of the picked blocks draw the line; the plane goes through it
+    square to the face, a vertical drag tilts it (15° steps, Ctrl 1°). Preview: cyan and orange halves set
+    apart, the one under the pointer red. Enter keeps both, a click on a half drops it; the card has the same
+    and the tilt. Several blocks at once; blocks the plane misses stay untouched. One undo step. Geometry in
+    `src/freecut.rs` (`line_plane`, `split`, `fault`), UI in `src/ui/cutline.rs`, brush op `clip`
+    (lo, hi, normal, deg, keep). The lesson «Блоки» step and `ux_lesson_blocks.py` now press Enter.
+  - «Отверстие» (tile `tool.hole`, chip «Отверстие…»): «Вырезать форму» in hole mode. Press the middle on a
+    face and drag — size; card: Круг / Квадрат / Арка, Насквозь / На глубину (depth), size, sides of the
+    circle («авто» from the size, or 8–32), «Вырезать отверстие». A blind hole splits the block at the depth,
+    cuts through the front slab and cuts the back slab along the same cells (round the hole nodraw, inside
+    it the drawn bottom), then staggers texture shifts. `shapecut::cut_to_depth`, `hole_outline`.
+  - «Срезать угол» (tile `tool.bevel`, chip): hover an edge, press and drag across the face; flat (one face)
+    or «Скруглить» (several faces, smoothing group 1, sides auto or 2–8). Size can be typed. Brush op `bevel`.
+  - Icons `act_hole`, `tool_bevel` (variant a of three, compared on the block card).
+  - Checks `free_cut.py`, `free_hole.py`, `free_bevel.py` (+ `freegeo.py`: corners, volume, closed/convex,
+    draft build with clean compiler logs).
+  - Not done: a block of any outline (task 4). The hole mode lights the «Вырезать форму» tile, not «Отверстие».
+
+### Where the free-cutting work stopped (handover)
+Committed as one unfinished commit. The last edits were made after the last successful build and are NOT
+compiled yet:
+- `src/ui/cutline.rs`: after review — the cut applies to the blocks the preview was made for (`CutUi.ids`,
+  `Halves.len`, `targets()`), the preview refreshes when the selection or a block changes (`card_keep`);
+  bevel state is cancelled when another tool is taken (`draw`); `hover` added to the `bevel` ui report.
+- `src/shapecut.rs`: `cut_to_depth` marks the front slab's back side nodraw by plane (`nodraw_facing`),
+  not by side index.
+- `src/ui/guide.rs`: guide entries for tool.clip (new text), tool.bevel, tool.hole.
+- `scripts/checks/free_hole.py`: clicks «Насквозь» for the square; new asserts on the faces toward the front
+  (wall face drawn, hole bottom drawn, faces between the slabs nodraw).
+- `scripts/checks/free_cut.py`: Shift+click (not Ctrl) to add the second block; the tilt test measures a
+  tilted horizontal plane.
+
+Results on the build before those edits (exe `<scratchpad>/freetarget/release/rusty-hammer.exe`, scratchpad
+`C:/Users/user/AppData/Local/Temp/claude/7e752c86baaa9fb9/1339560a-df86-4801-857f-dec9546b114d/scratchpad`,
+build script `free_build.ps1 build|test <filter>` there, own target `freetarget`):
+- Unit tests: all 392 passed (2 ignored), including the new freecut and shapecut ones
+  (`a_hole_to_a_depth_leaves_a_bottom`, `plain_holes_round_square_arch_and_their_sides`, 8 in freecut).
+- free_cut.py: the straight cut, Enter, volumes, textures, one undo, Ctrl+Z, tilt 15°, half picking, save,
+  reopen, draft build with clean logs — ok; 5 fails were the check's own (Ctrl+click instead of Shift+click,
+  wrong slant test), fixed in the script, not rerun. Sandbox `<scratchpad>/free_sb_cut` (kept, shots inside).
+- free_hole.py: round hole 16 deep — 25 closed convex pieces, volume, empty to the depth and full behind,
+  one undo; square through: pieces ok; 3 fails because the card remembers «На глубину» (check now clicks
+  «Насквозь»), not rerun. Draft build clean. Sandbox `<scratchpad>/free_sb_hole`.
+- free_bevel.py: flat 32×32 at 45° exact volume, textures kept, one undo; round between quarter round and
+  flat, 4 smoothed faces; save/reopen; draft build clean. 2 fails: `hover` missing from the ui report (added,
+  not rerun). Sandbox `<scratchpad>/free_sb_bevel`.
+- Frames looked at: cut preview (cyan/orange halves, red half under the pointer), tilted preview, hole
+  preview and result, bevel drag preview and result — all as intended.
+- Not run: ux_lesson_blocks.py (lesson step now needs Enter; launcher `<scratchpad>/free_uxrun.py
+  scripts/checks/ux_lesson_blocks.py` written, never run), free_smooth.py, s6c15.py.
+- Codex review: `qa_cmp/logs/FREE_CUT_REVIEW_codex.txt` — its 3 points are the edits listed above.
+
+Next step: `free_build.ps1 test ::` then `free_build.ps1 build`, fix compile errors if any; rerun free_cut,
+free_hole, free_bevel (`WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python scripts/checks/<check>.py`), then
+ux_lesson_blocks (through free_uxrun.py), free_smooth, s6c15; a second Codex read; then task 4.
+
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
 

@@ -195,8 +195,8 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
         u.grips.drag = None;
         u.block = None;
         u.block_box = None;
-        u.clip = None;
-        u.clip_line = None;
+        u.cutl.reset();
+        u.bevel.drag_off();
         u.press = None;
         u.cut.drag = None;
         u.stroke = None;

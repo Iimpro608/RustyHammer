@@ -20,8 +20,8 @@ pub struct MechUi {
     pub pick: Option<(u64, String)>,
     /// The thing under the pointer while choosing.
     pub hover: Option<u64>,
-    /// The target is chosen, the action not yet: source, moment, target.
-    pub chosen: Option<(u64, String, u64)>,
+    /// The targets are chosen, the action not yet: source, moment, targets (one action for all of them).
+    pub chosen: Option<(u64, String, Vec<u64>)>,
     moment: usize,
     delay: f32,
     name: Option<(u64, String)>,
@@ -201,7 +201,11 @@ fn number(ui: &mut egui::Ui, m: &mut MechUi, actions: &mut Actions, id: u64, key
 }
 
 fn chip(ui: &mut egui::Ui, u: &UiState, mark: &str, label: &str, on: bool, tip: &str) -> bool {
-    let r = theme::chip(ui, &u.icons, None, label, None, on);
+    chip_icon(ui, u, None, mark, label, on, tip)
+}
+
+fn chip_icon(ui: &mut egui::Ui, u: &UiState, icon: Option<crate::icons::Icon>, mark: &str, label: &str, on: bool, tip: &str) -> bool {
+    let r = theme::chip(ui, &u.icons, icon, label, None, on);
     named(ui, &format!("mech:{mark}"), &r);
     r.on_hover_text(tip).clicked()
 }
@@ -218,6 +222,14 @@ fn named(ui: &egui::Ui, name: &str, r: &egui::Response) {
 fn with_flag(h: &Head, flag: u32, on: bool) -> String {
     let f = mech::flags(h);
     (if on { f | flag } else { f & !flag }).to_string()
+}
+
+/// «Рычаг включили», «Зона 2: OnUser1»: a moment said of the thing it happens to.
+fn sentence(who: &str, moment: &str) -> String {
+    match moment.strip_prefix("Когда ") {
+        Some(m) => format!("{who} {m}"),
+        None => format!("{who}: {moment}"),
+    }
 }
 
 /// A thing's name for a row: its own name, else what it is and its number.
@@ -241,7 +253,33 @@ pub fn point_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     if h.class().eq_ignore_ascii_case(crate::ladder::CLASS) {
         super::ladder::card(ui, u, actions, ed, id);
     }
+    start_off(ui, u, actions, ed, id, &h);
     links(ui, u, actions, ed, id, &h);
+}
+
+/// «В начале игры: горит / не горит» of a lamp or a fire, «звучит / тихо» of a sound: off at the start, it
+/// comes on by an action of a button, a lever or a zone.
+fn start_off(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
+    let Some(off) = mech::starts_off(h) else { return };
+    theme::rule(ui);
+    let (on_word, off_word) = if mech::kind_of(h.class()) == Kind::Sound { ("звучит", "тихо") } else { ("горит", "не горит") };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.label(super::kb("В начале игры"));
+        for (o, label, tip) in [(false, on_word, "Как только карта загрузилась"), (true, off_word, "Включится только действием: кнопки, рычага или зоны")] {
+            if chip(ui, u, &format!("start:{}", if o { "off" } else { "on" }), label, off == o, tip) && off != o {
+                actions.push(Action::Mech(MechReq::StartOff { id, off: o }));
+            }
+        }
+    });
+    if mech::kind_of(h.class()) == Kind::Light {
+        let n = index(&mut u.mech, ed).lamp_names();
+        if n > mech::LIGHT_STYLES {
+            ui.label(egui::RichText::new(format!("Переключаемых светов уже {n}, а игра умеет только {}: лишние не будут включаться и выключаться. Дайте лампам, которые включаются вместе, одно имя.", mech::LIGHT_STYLES)).color(theme::WARN));
+        } else if off || h.get("targetname").is_some_and(|n| !n.is_empty()) {
+            ui.label(theme::faint(format!("Свет, который включают и выключают: {n} из {} на карте. Лампы с одним именем считаются за одну.", mech::LIGHT_STYLES)));
+        }
+    }
 }
 
 /// The one entity the selected blocks belong to, with its head.
@@ -288,7 +326,11 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
                 "slide" | "swing" => format!("Сделать дверью: {}", if m.key == "slide" { "едет" } else { "на петлях" }),
                 _ => m.label.to_string(),
             };
-            if chip(ui, u, &format!("make:{}", m.key), &label, false, m.what) {
+            let icon = match m.key {
+                "lever" => Some(crate::icons::Icon::MechLever),
+                _ => None,
+            };
+            if chip_icon(ui, u, icon, &format!("make:{}", m.key), &label, false, m.what) {
                 actions.push(Action::Mech(MechReq::Make { kind: m.key.into(), ids: None }));
             }
         }
@@ -458,6 +500,7 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
         "func_door" => "Дверь, которая едет",
         "func_door_rotating" => "Дверь на петлях",
         "func_button" => "Кнопка",
+        "func_rot_button" => "Рычаг",
         _ => "Подвижная часть",
     };
     theme::section(ui, title);
@@ -540,19 +583,58 @@ fn brush_mech(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64
             common(ui, u, actions, id, h, "wait", true);
         }
         _ => {
+            let lever = class == "func_rot_button";
+            let switch = mech::flags(h) & mech::SF_BUTTON_TOGGLE != 0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(super::kb("Вид"));
+                for (on, label, tip) in [(false, "кнопка", "Нажимается на месте"), (true, "рычаг", "Поворачивается у нижнего края, как рукоять")] {
+                    if chip(ui, u, &format!("look:{}", if on { "lever" } else { "button" }), label, lever == on, tip) && lever != on {
+                        let kv = mech::look_keys(h, on, lo, hi).into_iter().map(|(k, v)| (k, v.map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
+                        actions.push(Action::Io(IoReq::Set { id, kv }));
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                ui.label(super::kb("Нажимается"));
+                for (on, label, tip) in [
+                    (false, "каждый раз одинаково", "Каждое нажатие — «Когда нажали»"),
+                    (true, "как выключатель", "Первое нажатие — «Когда включили», второе — «Когда выключили», и так по кругу"),
+                ] {
+                    if chip(ui, u, &format!("switch:{}", if on { "on" } else { "off" }), label, switch == on, tip) && switch != on {
+                        set(actions, id, &[("spawnflags", with_flag(h, mech::SF_BUTTON_TOGGLE, on)), ("wait", if on { "-1" } else { "1" }.into())]);
+                    }
+                }
+            });
             egui::Grid::new("button_opts").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-                ui.label(super::kb("Снова через"));
-                number(ui, &mut u.mech, actions, id, "wait", mech::num(h, "wait", 1.0).max(0.0), 0.0..=600.0, " с", "Через сколько секунд её можно нажать снова");
-                ui.end_row();
+                if lever {
+                    ui.label(super::kb("Угол"));
+                    number(ui, &mut u.mech, actions, id, "distance", mech::num(h, "distance", 45.0), 5.0..=180.0, "°", "На сколько градусов поворачивается рычаг");
+                    ui.end_row();
+                }
+                if !switch {
+                    ui.label(super::kb("Снова через"));
+                    number(ui, &mut u.mech, actions, id, "wait", mech::num(h, "wait", 1.0).max(0.0), 0.0..=600.0, " с", "Через сколько секунд её можно нажать снова");
+                    ui.end_row();
+                }
             });
             let locked = mech::flags(h) & mech::SF_DOOR_LOCKED != 0;
             let mut l = locked;
-            let r = ui.checkbox(&mut l, "Заперта").on_hover_text("Не нажимается, пока её не отопрут");
+            let r = ui.checkbox(&mut l, if lever { "Заперт" } else { "Заперта" }).on_hover_text("Не нажимается, пока не отопрут");
             theme::mark(ui.ctx(), "mech:locked", r.rect);
             if l != locked {
                 set(actions, id, &[("spawnflags", with_flag(h, mech::SF_DOOR_LOCKED, l))]);
             }
-            ui.label(theme::faint("Игрок нажимает E, глядя на неё. Что она делает — ниже, в «Что происходит»."));
+            let on = if lever { "него" } else { "неё" };
+            ui.label(theme::faint(if switch {
+                format!("Игрок нажимает E, глядя на {on}: включил — выключил. Что при этом случится — ниже, в «Что происходит».")
+            } else {
+                format!("Игрок нажимает E, глядя на {on}. Что при этом случится — ниже, в «Что происходит».")
+            }));
+            if lever {
+                preview_button(ui, actions, id);
+            }
             return;
         }
     }
@@ -638,7 +720,8 @@ fn zone(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &
 // ------------------------------------------------------------------------------------------ links
 
 fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, id: u64, h: &Head) {
-    let moments = mech::moments(h.class());
+    let moments = mech::moments_of(h);
+    let moments = moments.as_slice();
     let ix = index(&mut u.mech, ed).clone_view(id);
     let kind = mech::kind_of(h.class());
     if moments.is_empty() && ix.links.is_empty() && ix.incoming.is_empty() && kind == Kind::Other && mech::shown_name(h).is_empty() {
@@ -667,10 +750,14 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
         if ix.links.is_empty() {
             ui.label(theme::faint("Пока ничего. «Добавить действие» — и щёлкните в окне по вещи, с которой это сделать."));
         }
+        let who = {
+            let w = mech::shown_name(h);
+            if w.is_empty() { mech::word_of(h).to_string() } else { w }
+        };
         for l in &ix.links {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                ui.label(egui::RichText::new(format!("{} →", l.moment)).color(theme::TEXT_DIM));
+                ui.label(egui::RichText::new(format!("{} →", sentence(&who, &l.moment))).color(theme::TEXT_DIM));
                 let broken = l.targets.is_empty() && !l.row.target.starts_with('!');
                 let t = egui::RichText::new(&l.target_name).color(if broken { theme::WARN } else { theme::ACCENT });
                 let r = ui.add(egui::Label::new(t).sense(egui::Sense::click())).on_hover_text(if broken { "Такой вещи на карте нет" } else { "Щелчок — выбрать её" });
@@ -678,7 +765,8 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
                 if r.clicked() && l.targets.len() == 1 {
                     actions.push(Action::Mech(MechReq::Select { id: l.targets[0], focus: false }));
                 }
-                let mut act = format!("→ {}", l.act);
+                ui.add_space(-4.0);
+                let mut act = format!(": {}", l.act.to_lowercase());
                 if l.row.delay_s() > 0.0 {
                     act.push_str(&format!(" через {} с", fmt_num(l.row.delay_s())));
                 }
@@ -698,7 +786,7 @@ fn links(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor,
         theme::section(ui, "Что с ней делают");
         for (from, row) in &ix.incoming {
             let (fclass, _, _) = ix.info_of(*from);
-            let text = format!("{}: {} → {}", ix.title_of(*from), mech::moment_label(&fclass, &row.event), mech::act_label(h.class(), &row.input));
+            let text = format!("{} → {}", sentence(&ix.title_of(*from), &mech::moment_label(&fclass, &row.event)), mech::act_label_row(h.class(), &row.input, &row.param).to_lowercase());
             let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::TEXT_DIM)).sense(egui::Sense::click())).on_hover_text("Щелчок — выбрать, откуда это");
             if r.clicked() {
                 actions.push(Action::Mech(MechReq::Select { id: *from, focus: false }));
@@ -726,8 +814,12 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
     }
     if let Some((from, _)) = &u.mech.pick {
         if *from == id {
-            ui.label(egui::RichText::new("Щёлкните в окне по вещи, с которой это сделать").color(theme::ACCENT));
-            let r = ui.button("Отмена");
+            let got = u.mech.chosen.as_ref().filter(|c| c.0 == id).map_or(0, |c| c.2.len());
+            ui.label(egui::RichText::new("Щёлкните в окне по вещи, с которой это сделать; с Shift — по нескольким").color(theme::ACCENT));
+            if got > 0 {
+                ui.label(theme::faint(format!("Уже выбрано: {got}")));
+            }
+            let r = ui.button(if got > 0 { "Готово" } else { "Отмена" });
             theme::mark(ui.ctx(), "mech:pick:cancel", r.rect);
             if r.clicked() {
                 u.mech.pick = None;
@@ -736,23 +828,39 @@ fn add_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Edito
             return;
         }
     }
-    if let Some((from, event, to)) = u.mech.chosen.clone() {
+    if let Some((from, event, list)) = u.mech.chosen.clone().filter(|c| !c.2.is_empty()) {
         if from == id {
-            let tclass = ed.doc.head(to).map(|h| h.class().to_string()).unwrap_or_default();
             let ix = index(&mut u.mech, ed);
-            let who = title(ix, to);
-            ui.label(format!("{} → {who} → что сделать?", mech::moment_label(ed.doc.head(id).map(|h| h.class().to_string()).unwrap_or_default().as_str(), &event)));
+            let mut who: Vec<String> = list.iter().take(3).map(|t| title(ix, *t)).collect();
+            if list.len() > 3 {
+                who.push(format!("ещё {}", list.len() - 3));
+            }
+            let who = who.join(", ");
+            let class = ed.doc.head(id).map(|h| h.class().to_string()).unwrap_or_default();
+            ui.label(format!("{} → {who} → что сделать?", mech::moment_label(&class, &event)));
+            // only what every chosen thing can do
+            let all: Vec<Vec<mech::Act>> = list.iter().map(|t| ed.doc.head(*t).map(|h| mech::acts(h.class())).unwrap_or_default()).collect();
+            let common: Vec<mech::Act> = all[0].iter().copied().filter(|a| all.iter().all(|l| l.iter().any(|b| b.1 == a.1))).collect();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                for (label, input) in mech::acts(&tclass) {
-                    if chip(ui, u, &format!("act:{input}"), label, false, "") {
+                for (label, input) in common {
+                    let tip = if input.split('+').count() > 1 { "Видно и твёрдо — или не видно и сквозь проходят" } else { "" };
+                    if chip(ui, u, &format!("act:{input}"), label, false, tip) {
                         let delay = (u.mech.delay > 0.0).then_some(u.mech.delay);
-                        actions.push(Action::Mech(MechReq::Link { from, event: event.clone(), to, input: input.into(), delay }));
+                        actions.push(Action::Mech(MechReq::Link { from, event: event.clone(), to: list[0], more: list[1..].to_vec(), input: input.into(), delay }));
                         u.mech.chosen = None;
                     }
                 }
             });
+            if list.iter().any(|t| ed.doc.head(*t).is_some_and(|h| h.class().eq_ignore_ascii_case("prop_static"))) {
+                ui.label(theme::faint("Неподвижная модель станет управляемой: в игре её можно будет показать и спрятать."));
+            }
             ui.horizontal(|ui| {
+                let m = ui.button("Ещё вещь…").on_hover_text("То же действие сразу с несколькими вещами");
+                theme::mark(ui.ctx(), "mech:chosen:more", m.rect);
+                if m.clicked() {
+                    u.mech.pick = Some((from, event.clone()));
+                }
                 ui.label(super::kb("Через"));
                 let r = ui.add(egui::DragValue::new(&mut u.mech.delay).range(0.0..=600.0).speed(0.1).max_decimals(1).suffix(" с"));
                 theme::mark(ui.ctx(), "mech:delay", r.rect);
@@ -831,15 +939,29 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, pr
         Some((p, r)) if !over_ui => target_at(world, p, r),
         _ => None,
     };
+    let shift = {
+        let k = world.resource::<ButtonInput<KeyCode>>();
+        k.pressed(KeyCode::ShiftLeft) || k.pressed(KeyCode::ShiftRight)
+    };
     let mut u = world.resource_mut::<UiState>();
     u.mech.hover = target;
     if !pressed || over_ui {
         return false;
     }
     if let Some(t) = target {
-        u.mech.chosen = Some((from, event, t));
-        u.mech.pick = None;
-        u.mech.hover = None;
+        // «Ещё вещь…» or Shift: the same action for one more thing
+        match &mut u.mech.chosen {
+            Some((f, e, list)) if *f == from && *e == event => {
+                if !list.contains(&t) {
+                    list.push(t);
+                }
+            }
+            _ => u.mech.chosen = Some((from, event, vec![t])),
+        }
+        if !shift {
+            u.mech.pick = None;
+            u.mech.hover = None;
+        }
     }
     true
 }

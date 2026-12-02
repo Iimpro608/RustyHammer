@@ -250,6 +250,10 @@ icon_table! {
     KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
+    // mechanisms
+    MechLever "mech_lever" 14 "Рычаг: включили — выключили";
+    MechSwap "mech_swap" 14 "Сменяемое: видно или спрятано по кнопке";
+    MechRestore "mech_restore" 14 "Ломается и восстанавливается";
 }
 
 impl Icon {

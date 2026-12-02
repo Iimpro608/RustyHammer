@@ -2228,7 +2228,16 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
         if let Some((o, a, n)) = ui.thing.ghost {
             let k = ui.thing.kind();
             let c = Color::srgb(1.0, 0.82, 0.2);
+            let mount = ui.thing.mount();
+            let other = ui.thing.kind == crate::things::OTHER;
             match k.key {
+                _ if matches!(mount, crate::things::Mount::Zone(_)) => {
+                    let crate::things::Mount::Zone(s) = mount else { unreachable!() };
+                    things::draw_zone_ghost(&mut gizmos, o, s, a[1], if other { "" } else { k.key }, c);
+                }
+                _ if other => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
+                }
                 "spawn" => things::draw_spawn(&mut gizmos, o, scene::view_dir(0.0, a[1]), c),
                 "sound" => {
                     gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
@@ -3750,7 +3759,7 @@ fn ui_system(
         actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);
         actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
-        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "class": u.thing.class(), "fgd": crate::fgd::current().map(|f| f.list().len()), "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);

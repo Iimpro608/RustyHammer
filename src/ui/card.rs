@@ -104,7 +104,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());
-            let first = super::mech::brush_first(ui, u, actions, ed, b);
+            let first = super::things::brush_first(ui, u, actions, ed, b) || super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_other(ui, u, actions, ed, b);
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
             if !first {
                 super::mech::brush_block(ui, u, actions, ed, b);
@@ -506,10 +506,18 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
             theme::rule(ui);
             super::things::card_block(ui, u, actions, id, e);
         }
-        _ if model.is_none() && !u.simple => {
+        _ if model.is_none() => {
             theme::rule(ui);
-            theme::section(ui, "Ключи");
-            kv_table(ui, u, actions, e, false);
+            let hand = super::things::game_block(ui, u, actions, ed, id);
+            let made = ed.doc.head(id).is_some_and(|h| super::things::fgd_more(ui, u, actions, id, &h, hand));
+            if !u.simple {
+                if made || hand {
+                    egui::CollapsingHeader::new("Все параметры").id_salt(("all_kv", id)).default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, false));
+                } else {
+                    theme::section(ui, "Ключи");
+                    kv_table(ui, u, actions, e, false);
+                }
+            }
         }
         _ => {}
     }

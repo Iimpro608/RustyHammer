@@ -5,6 +5,8 @@ mod actions;
 mod app;
 mod arrange;
 mod assets;
+mod fgd;
+mod gameobj;
 mod bg;
 mod brush;
 mod bsp;

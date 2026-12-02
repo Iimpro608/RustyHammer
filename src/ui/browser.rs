@@ -503,6 +503,17 @@ pub fn panel(
     }
 
     if u.browser.source == Source::Catalog {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            let r = theme::chip(ui, set, Some(Icon::EntSpawn), "Игровые объекты", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, жители, телепорт, опасные зоны, надписи");
+            theme::mark(ui.ctx(), "cat:game", r.rect);
+            if r.clicked() {
+                u.tool = Tool::Thing;
+            }
+        });
+    }
+
+    if u.browser.source == Source::Catalog {
         if let Some(p) = super::packs::SHOW_IN_CATALOG.lock().unwrap().take() {
             u.browser.pack = p;
             u.browser.search.clear();

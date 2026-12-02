@@ -115,6 +115,22 @@ icon_table! {
     EntSpark "ent_env_spark" 26 "Искры";
     EntCubemap "ent_env_cubemap" 26 "Точка отражений";
     EntGeneric "ent_generic" 26 "Прочая сущность";
+    EntWeapon "ent_weapon" 26 "Оружие на земле";
+    EntAmmo "ent_ammo" 26 "Патроны";
+    EntHealth "ent_health" 26 "Аптечка";
+    EntArmor "ent_armor" 26 "Броня";
+    EntCharger "ent_charger" 26 "Зарядник на стене";
+    EntNpc "ent_npc" 26 "Житель или существо";
+    EntTeleport "ent_teleport" 26 "Телепорт и его выход";
+    EntHurt "ent_hurt" 26 "Опасная зона";
+    EntPush "ent_push" 26 "Толкающая зона";
+    EntText "ent_text" 26 "Надпись в воздухе";
+    EntHint "ent_hint" 26 "Подсказка в зоне";
+    EntMore "ent_more" 26 "Другие игровые объекты (для опытных)";
+    PrefabSave "act_prefab_save" 18 "Запомнить выбранное как заготовку";
+    Prefabs "cat_prefabs" 18 "Мои заготовки в каталоге";
+    PhysDrop "act_phys_drop" 18 "Уронить: вещи падают и ложатся, как в игре";
+    PhysScatter "act_phys_scatter" 18 "Набросать кучу вещей, которые падают и ложатся";
     // catalogue tags: kind
     KindTree "kind_tree" 14 "Деревья";
     KindStump "kind_stump" 14 "Пни, брёвна, коряги";

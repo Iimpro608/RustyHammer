@@ -3835,19 +3835,19 @@ fn ui_system(
     // keys still work while a hint is up (ux_tipkeys.py)
     u.popup_open = egui::Popup::is_any_open(&ctx);
     if crate::input::port_only() {
-        check_strip(&ctx);
+        check_strip(&ctx, theme::view_rect());
     }
     Ok(())
 }
 
-/// A thin strip along the bottom of a check's window: mouse and keys there do nothing. Painted only, it takes
-/// no clicks and moves nothing on the panels.
-pub(crate) fn check_strip(ctx: &egui::Context) {
-    let r = ctx.content_rect();
+/// A thin strip at the bottom of `r` (the 3D view, so it sits just above the status bar and covers none of its
+/// text): mouse and keys in a check's window do nothing. Painted only, it takes no clicks and moves nothing.
+pub(crate) fn check_strip(ctx: &egui::Context, r: egui::Rect) {
+    let r = if r.is_finite() { r } else { ctx.content_rect() };
     let text = "Окно проверки: мышь и клавиатура отключены".to_string();
     let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("check_strip")));
     let g = p.layout_no_wrap(text, egui::FontId::proportional(11.0), egui::Color32::from_gray(20));
-    let band = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 9.0), g.size() + egui::vec2(16.0, 4.0));
+    let band = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 11.0), g.size() + egui::vec2(16.0, 4.0));
     p.rect_filled(band, 3.0, theme::WARN.gamma_multiply(0.85));
     p.galley(band.min + egui::vec2(8.0, 2.0), g, egui::Color32::from_gray(20));
 }

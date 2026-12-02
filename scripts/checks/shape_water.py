@@ -205,6 +205,21 @@ try:
     bed_under(e, sel, level, 'river moved')
     e.shot('river_moved_top')
     low('river_moved_low', (0, -500), yaw=90, back=1100)
+    # 2b: the river's own card: plain words, its width / depth / bank, «Править точки»
+    e.call(cmd='camera', pos=[0, 0, 4200], ang=[89.9, 90])
+    e.settle(10)
+    u = e.ui().get('rects') or {}
+    check(all(k in u for k in ('shape:width', 'shape:depth', 'shape:bank:0', 'shape:level', 'shape:points')), f'river card: its own controls ({sorted(k for k in u if k.startswith("shape:"))})')
+    n0 = steps(e)
+    e.click('shape:bank:0', frames=8)
+    check(wait_steps(e, n0) == 1, 'river card: «пологий» bank rebuilds as one undo step')
+    e.settle(6)
+    check((info(e).get('sel') or {}).get('bank') == 0, f'river card: the record keeps the bank ({(info(e).get("sel") or {}).get("bank")})')
+    sel, level = cover(e, 'river gentle bank')
+    e.shot('river_card')
+    e.click('shape:points', frames=10)
+    e.settle(10)
+    e.shot('river_points_view')
     e.call(cmd='select', clear=True)
     e.inp({'key': 'Escape'}, frames=4)
 

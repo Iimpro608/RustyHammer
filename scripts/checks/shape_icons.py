@@ -33,9 +33,13 @@ for letter in sys.argv[1:]:
             e.key('Escape', frames=6)
         e.click('tool:Земля', frames=10)
         e.settle(10)
+        if e.rect('group:more:ground'):
+            e.click('group:more:ground', frames=10)
         print(letter, e.shot(f'icons_{letter}'))
         e.click('tool:Строить', frames=10)
         e.settle(10)
+        if e.rect('group:more:build'):
+            e.click('group:more:build', frames=10)
         print(letter, e.shot(f'icons_build_{letter}'))
     finally:
         e.stop()

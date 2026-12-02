@@ -78,12 +78,13 @@ def cover(e, name):
     # water seen outside: a water top over ground lower than it, further out than the shore's slack
     out_seen = [r for r in res if r['s'] is not None and r['s'] < -24 and r['water'] is not None and r['ground'] is not None and r['ground'] < r['water'] - 0.5]
     outside = [r for r in res if r['s'] is not None and r['s'] < -24]
-    a_in = len(inside) * 24 * 24
+    # the water seen: a water top over lower ground, anywhere
+    a_wet = sum(1 for r in res if r['water'] is not None and r['ground'] is not None and r['ground'] < r['water'] - 0.5) * 24 * 24
     print(f'   {name}: level {level}, margin {margin}, outline area {pr["area"]:.0f}, inside probes {len(inside)} wet {len(wet)}, '
           f'water seen outside {len(out_seen)} of {len(outside)}')
     check(len(inside) > 50 and len(wet) >= 0.97 * len(inside), f'{name}: water covers the outline ({len(wet)}/{len(inside)})')
     check(len(out_seen) <= 0.003 * max(1, len(outside)) + 2, f'{name}: no water shows outside the banks ({len(out_seen)})')
-    check(abs(a_in - pr['area']) <= 0.06 * pr['area'] + 4000, f'{name}: probed area {a_in:.0f} within a few percent of the outline {pr["area"]:.0f}')
+    check(abs(a_wet - pr['area']) <= 0.06 * pr['area'], f'{name}: water seen over {a_wet:.0f}, within a few percent of the outline {pr["area"]:.0f}')
     return s, level
 
 
@@ -91,7 +92,7 @@ def bed_under(e, s, level, name):
     pts = s['pts']
     line = []
     for a, b in zip(pts, pts[1:]):
-        for k in range(12):
+        for k in range(1 if a is pts[0] else 0, 12):
             f = k / 12
             line.append([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f])
     r = e.call(cmd='shape', op='probe', at=line)['at']
@@ -135,8 +136,8 @@ try:
                     return p
                 e.settle(4)
             raise RuntimeError('no ground under the cursor')
-        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy + 200)
-        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / 200], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / 200]]
+        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy - 120)
+        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / -120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / -120]]
         det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
         return lambda p: [cx + (m[1][1] * (p[0] - a0[0]) - m[0][1] * (p[1] - a0[1])) / det,
                           cy + (-m[1][0] * (p[0] - a0[0]) + m[0][0] * (p[1] - a0[1])) / det]
@@ -156,7 +157,9 @@ try:
     R = [(-1800, -300), (-900, 400), (0, -200), (900, 350), (1700, -100)]
     arm('water')
     s = top((0, 0))
-    clicks(s, R)
+    clicks(s, R + [(1500, 700)])
+    check(len(info(e)['pts']) == 6, 'river: a sixth click adds a point')
+    e.key('Backspace', frames=6)
     i = info(e)
     check(len(i['pts']) == 5, f'river: five points taken ({len(i["pts"])})')
     check(len(i['labels']) == 4 and all(re.match(r'^\d+(\.\d)? м$', t[1]) for t in i['labels']), f'river: segment lengths shown ({[t[1] for t in i["labels"]]})')
@@ -164,12 +167,13 @@ try:
     check(all(abs(a - b) < 80 for a, b in zip(i['lengths'], exp)), f'river: lengths {[round(x) for x in i["lengths"]]} as clicked {[round(x) for x in exp]}')
     e.shot('river_drawing')
     n0 = steps(e)
-    e.key('Return', frames=6)
+    e.key('Enter', frames=6)
     check(wait_steps(e, n0) == 1, 'river: Enter makes it as one undo step')
     e.settle(10)
     i = info(e)
-    print('   report', {k: i['report'].get(k) for k in ('made', 'level', 'margin', 'moved', 'painted', 'area', 'warn')})
-    check(i['sel'] is not None and i['report'].get('made', 0) > 5, f'river: water made and selected ({i["report"].get("made")} pieces)')
+    print('   report', {k: (i['report'] or {}).get(k) for k in ('made', 'level', 'margin', 'moved', 'painted', 'area', 'warn')})
+    print('   last', i.get('last'))
+    check(i['sel'] is not None and (i['report'] or {}).get('made', 0) > 5, f'river: water made and selected ({i["report"].get("made")} pieces)')
     e.shot('river_top')
     sel, level = cover(e, 'river')
     bed_under(e, sel, level, 'river')
@@ -196,7 +200,7 @@ try:
     e.inp({'key': 'Escape'}, frames=4)
 
     # 3: a lake, closed by a click on its first point
-    L0 = (300, 2300)
+    L0 = (200, 1350)
     L = [(L0[0] + 600 * math.cos(a), L0[1] + 420 * math.sin(a)) for a in [k * math.tau / 6 + 0.3 for k in range(6)]]
     arm('water')
     s = top(L0, 3400)
@@ -212,13 +216,29 @@ try:
     e.call(cmd='select', clear=True)
 
     # 4: a level patch on the slope the river left
-    F0 = (-1200, -1900)
+    F0 = (-1100, -1300)
+    # a hill first, so there is something to level
+    e.call(cmd='select', clear=True)
+    e.key('Escape', frames=4)
+    e.click('tool:Земля', frames=8)
+    if e.rect('tool:Лепить'):
+        e.click('tool:Лепить', frames=8)
+    e.call(cmd='camera', pos=[F0[0], F0[1], 3400], ang=[89.9, 90])
+    e.settle(12)
+    if e.rect('terrain:brush:raise'):
+        e.click('terrain:brush:raise', frames=4)
+    for k in range(5):
+        e.inp({'move': [cx - 60, cy - 40 + 20 * k]}, {'sleep': 120}, {'press': 'left'},
+              *[x for j in range(1, 10) for x in ({'move': [cx - 60 + 14 * j, cy - 40 + 20 * k]}, {'sleep': 100})],
+              {'release': 'left'}, {'sleep': 200}, frames=4)
+    e.inp({'key': 'Escape'}, frames=4)
+    e.inp({'key': 'Escape'}, frames=4)
     F = [(F0[0] - 400, F0[1] - 300), (F0[0] + 350, F0[1] - 350), (F0[0] + 450, F0[1] + 250), (F0[0] - 100, F0[1] + 400), (F0[0] - 450, F0[1] + 100)]
     arm('flat')
     s = top(F0, 3400)
     clicks(s, F)
     n0 = steps(e)
-    e.key('Return', frames=6)
+    e.key('Enter', frames=6)
     check(wait_steps(e, n0) == 1, 'level patch: Enter makes it as one undo step')
     e.settle(6)
     rep = info(e)['report']
@@ -227,8 +247,31 @@ try:
     g = [p['ground'] for p in e.call(cmd='shape', op='probe', at=inner)['at']]
     off = [x for x in g if x is None or abs(x - z) > 2.0]
     check(z is not None and not off, f'level patch: ground inside at {z} (off: {len(off)} of {len(g)})')
+    check((rep.get('moved') or 0) > 20, f'level patch: the hill was levelled ({rep.get("moved")} vertices moved)')
     e.shot('flat_top')
     low('flat_low', F0, yaw=45, back=900)
+
+    # 4b: a fence along four points with two corners, finished by a double click
+    def fences():
+        return [p for p in e.call(cmd='house', op='info')['parts'] if p.get('kind') == 'fence']
+    C0 = (1300, -1300)
+    K = [(C0[0] - 500, C0[1] - 300), (C0[0] + 100, C0[1] - 350), (C0[0] + 350, C0[1] + 150), (C0[0] - 200, C0[1] + 400)]
+    f0 = len(fences())
+    arm('fence')
+    s = top(C0, 3400)
+    clicks(s, K)
+    n0 = steps(e)
+    q = s(K[-1])
+    e.inp({'move': q}, {'sleep': 80}, {'click': 'left'}, {'sleep': 80}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    check(wait_steps(e, n0) == 1, 'fence: a double click builds it as one undo step')
+    e.settle(6)
+    fs = fences()
+    check(len(fs) - f0 == 3, f'fence: three runs, one per segment ({len(fs) - f0})')
+    ends = [tuple(round(v) for v in x['a']) for x in fs[f0:]] + [tuple(round(v) for v in x['b']) for x in fs[f0:]]
+    corner = [k for k in K[1:3] if sum(1 for p in ends if math.dist(p, k) < 40) == 2]
+    check(len(corner) == 2, f'fence: the runs meet at both corners ({len(corner)})')
+    e.shot('fence_top')
+    low('fence_low', C0, yaw=60, back=900)
 
     # 5: save, reopen, compile
     before = e.call(cmd='water', op='info')
@@ -246,6 +289,18 @@ try:
     i = info(e)
     check(i['sel'] is not None and len(i['sel']['pts']) == 5, f'reopened: the river shows its five points ({i["sel"] and len(i["sel"]["pts"])})')
     low('river_reopened_low', (0, -500), yaw=90, back=1100)
+    # after reopening the ground under the river is not known any more: a moved point fills the old bed back
+    if i['sel']:
+        p1 = i['sel']['pts'][1]
+        s = top((0, 0))
+        n0 = steps(e)
+        e.inp({'move': s(p1)}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s((p1[0] + 350, p1[1] + 250)), 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        check(wait_steps(e, n0) == 1, 'reopened: a dragged point rebuilds the river as one undo step')
+        e.settle(8)
+        was = e.call(cmd='shape', op='probe', at=[[p1[0], p1[1]]])['at'][0]
+        check(was['water'] is None and was['ground'] is not None and was['ground'] > -8, f'reopened: the old bed is filled where the point was ({was})')
+        cover(e, 'river after reopening')
+        e.shot('river_reopened_moved_top')
 finally:
     e.stop()
 
@@ -256,7 +311,11 @@ cdir = W + '/vbsp'
 shutil.rmtree(cdir, ignore_errors=True)
 os.makedirs(cdir)
 out = cdir + '/shape_water.vmf'
-shutil.copy2(vmf, out)
+# what the editor's build does to the text first: the shape records stay out (shape::strip_records)
+src = open(vmf, encoding='utf-8', newline='').read()
+blocks = re.split(r'(?m)^(?=entity\r?$)', src)
+kept = [b for b in blocks if not (b.startswith('entity') and '"rh_shape"' in re.split(r'(?m)^}\r?$', b, maxsplit=1)[0])]
+open(out, 'w', encoding='utf-8', newline='').write(''.join(kept))
 r = subprocess.run([str(H.TOOLS / 'vbsp++.exe'), '-threads', '6', '-game', str(H.HAMMER_GAME), out], creationflags=0x4000, capture_output=True, text=True, errors='replace')
 log = r.stdout + r.stderr
 open(cdir + '/vbsp.txt', 'w', encoding='utf-8').write(log)

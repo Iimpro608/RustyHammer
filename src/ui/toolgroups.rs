@@ -152,6 +152,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
+    t("build.fence_points", Group::Build, Cmd::FencePoints, Icon::FencePoints, "Ограда по точкам", "Щёлкайте точки по земле — ограда пойдёт по ним, углы сойдутся сами", false, false),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
     tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Нажмите в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
     tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Арка", "Тяните поперёк прохода — арка на двух опорах", false, "arch"),

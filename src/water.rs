@@ -227,6 +227,29 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
             pts.push((g.lo[0] - 4.0, y));
             pts.push((g.hi[0] + 4.0, y));
         }
+        if !is_box(g) {
+            // a slanted piece (water drawn by points): its box's ring lies off its edge, so each probe is pulled
+            // toward the middle until it stands just outside the piece's own sides
+            let c = ((g.lo[0] + g.hi[0]) / 2.0, (g.lo[1] + g.hi[1]) / 2.0);
+            // side planes are vertical, so the height drops out of n·p − d
+            let out = |x: f64, y: f64| g.planes.iter().filter(|(n, _)| n[2].abs() < 1e-6).map(|(n, d)| n[0] * x + n[1] * y - d).fold(f64::MIN, f64::max);
+            pts = pts
+                .into_iter()
+                .filter_map(|(x, y)| {
+                    let (mut a, mut b) = (0.0f64, 1.0f64);
+                    let at = |t: f64| (c.0 + (x - c.0) * t, c.1 + (y - c.1) * t);
+                    if out(at(1.0).0, at(1.0).1) < 4.0 {
+                        return Some((x, y));
+                    }
+                    for _ in 0..24 {
+                        let m = (a + b) / 2.0;
+                        let (px, py) = at(m);
+                        if out(px, py) < 4.0 { a = m } else { b = m }
+                    }
+                    Some(at(b))
+                })
+                .collect();
+        }
         for (x, y) in pts {
             if inside_body(x, y) && geos.iter().any(|o| !std::ptr::eq(*o, *g) && x >= o.lo[0] - TOUCH && x <= o.hi[0] + TOUCH && y >= o.lo[1] - TOUCH && y <= o.hi[1] + TOUCH) {
                 continue;

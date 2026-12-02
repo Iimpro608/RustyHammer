@@ -25,6 +25,7 @@ pub(crate) mod shapecut;
 pub(crate) mod cutline;
 pub(crate) mod blockpts;
 pub(crate) mod ladder;
+pub(crate) mod rope;
 mod decal;
 mod grips;
 pub mod guide;
@@ -48,6 +49,7 @@ pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
 pub(crate) mod mech;
+pub(crate) mod typing;
 pub(crate) mod toolgroups;
 pub(crate) mod modebar;
 mod optpanel;
@@ -196,6 +198,11 @@ pub struct UiState {
     pub hit: Option<(Vec3, Vec3)>,
     over_ui: bool,
     typing: bool,
+    /// The focused field gives up its focus on the next frame, so it writes what was typed.
+    focus_drop: bool,
+    /// A text field has the keys (no question on screen).
+    text_typing: bool,
+
     /// The right button is down: the letters fly the camera.
     flying: bool,
     /// A menu or a drop-down of the interface is open: letter keys stay off the map.
@@ -278,6 +285,8 @@ pub struct UiState {
     pub shape_refresh: bool,
     /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
     pub ladder: ladder::LadderUi,
+    /// «Верёвка»: the points being put, the point of a selected rope being dragged.
+    pub rope: rope::RopeUi,
     /// «Наклейка»: the picture chosen, the one being laid or turned.
     pub decal: decal::DecalUi,
     pub grips: grips::Grips,
@@ -321,6 +330,12 @@ pub struct UiState {
 }
 
 impl UiState {
+    /// The field that had the keys gives them up.
+    pub fn drop_focus(&mut self) {
+        self.focus_drop = true;
+    }
+
+
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
         self.hd.drag.is_some()
@@ -360,6 +375,9 @@ impl UiState {
             hit: None,
             over_ui: false,
             typing: false,
+            focus_drop: false,
+            text_typing: false,
+
             flying: false,
             popup_open: false,
             toast: None,
@@ -418,6 +436,7 @@ impl UiState {
             shape: Default::default(),
             shape_refresh: false,
             ladder: Default::default(),
+            rope: Default::default(),
             decal: Default::default(),
             grips: Default::default(),
             lift: Default::default(),
@@ -460,7 +479,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
-        .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
@@ -475,6 +494,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, blockpts::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, rope::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, rope::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, decal::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, decal::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
@@ -862,6 +883,11 @@ fn hotkeys(
             }
         }
     }
+    // Ctrl+S saves while a number is being typed too: the field gives it up first (see Actions::leaves_fields)
+    if kc.typing && ui.text_typing && ctrl && !shift && !alt && keys.just_pressed(KeyCode::KeyS) {
+        actions.push(Action::Save { path: None });
+        return;
+    }
     if kc.typing || kc.busy {
         return;
     }
@@ -1063,6 +1089,9 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if matches!(u.area_tool, Some(Some(_))) {
         v.push(KeyCode::Delete);
     }
+    if rope::placing(u) && !u.rope.pts.is_empty() {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
+    }
     v
 }
 
@@ -1089,6 +1118,8 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
+        KeyCode::Enter | KeyCode::NumpadEnter if rope::placing(u) => u.rope.enter = true,
+        KeyCode::Backspace if rope::placing(u) => u.rope.pop = true,
         KeyCode::Delete if matches!(u.area_tool, Some(Some(_))) => u.area_delete = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Clip => u.cutl.enter = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Block => u.outline.enter = true,
@@ -1553,6 +1584,16 @@ fn tilt_for_block(world: &mut World) -> bool {
     true
 }
 
+/// A press in the view while a number is typed: the number is written for its own thing first, before the
+/// handles, the tools and the picking see the press.
+fn typed_before_press(world: &mut World) {
+    let over_ui = world.resource::<UiState>().over_ui;
+    let b = world.resource::<ButtonInput<MouseButton>>();
+    if !over_ui && b.get_just_pressed().next().is_some() && typing::active() {
+        typing::flush(world);
+    }
+}
+
 fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     if !world.contains_resource::<editor::Editor>() || !world.resource::<Loaded>().done {
         return;
@@ -1645,6 +1686,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     if crate::repeat::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
+        return;
+    }
+    if rope::viewport(world, ray, over_ui, &buttons, esc) {
         return;
     }
     if matches!(tool, Tool::Select | Tool::Move | Tool::Rotate) && crate::zones::viewport(world, hit, over_ui, buttons.just_pressed(MouseButton::Left), handle) {
@@ -3478,6 +3522,7 @@ fn ui_system(
             actions.push(select_one(Some(id), false));
         }
         extra::beacons(&ctx, u, &finder, &ents, cam, gt, view_rect);
+        mech::zone_marks(&ctx, u, cam, gt, view_rect, view.zones_quiet());
         if settings.problem_marks {
             extra::problem_marks(&ctx, u, &problems, &ents, cam, gt, view_rect, settings.marker_range.max(3000.0), simple);
         }
@@ -3977,7 +4022,8 @@ fn ui_system(
             .unwrap_or(false);
     // A clicked button or list row keeps egui's keyboard focus: Tab, Space and Enter would then go to it
     // and every shortcut would stay off. Only a text field holds the keyboard.
-    if !ctx.text_edit_focused() {
+    typing::end_pass(&ctx);
+    if !ctx.text_edit_focused() || std::mem::take(&mut u.focus_drop) {
         if let Some(id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
@@ -3986,6 +4032,7 @@ fn ui_system(
     if !u.settings_open {
         u.extra.bind.stop();
     }
+    u.text_typing = ctx.text_edit_focused() && !u.confirm_exit && session.confirm.is_none();
     u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some();
     // menus, open combo lists and popups only: egui keeps hover hints out of its open-popup memory, so the map's
     // keys still work while a hint is up (ux_tipkeys.py)

@@ -345,6 +345,11 @@ mod tests {
     /// Lines that name the mouse in words on purpose: (file, a piece of the line, why).
     const EXCEPTIONS: &[(&str, &str, &str)] = &[
         ("tagger.rs", "колесо", "a cart wheel: a word of the catalogue search"),
+        ("mech.rs", "вентилятор, колесо", "a wheel that turns"),
+        ("guide.rs", "вентилятор, колесо", "a wheel that turns"),
+        ("mech.rs", "колесо мельницы", "a mill wheel"),
+        ("mech.rs", "как колесо", "turning like a wheel"),
+        ("mech.rs", "Колесо, мост", "a wheel, solid to stand on"),
     ];
 
     const STEMS: &[&str] = &["щелч", "щёлк", "щелк", "кликн", "пкм", "лкм", "правой кнопк", "правая кнопк", "правую кнопк", "левой кнопк", "левая кнопк", "левую кнопк", "кнопку мыши", "колесо", "колесом"];

@@ -740,7 +740,7 @@ fn secs(s: f64) -> String {
     if s >= 90.0 { format!("{:.0} мин {:02.0} с", (s / 60.0).floor(), s % 60.0) } else { format!("{s:.0} с") }
 }
 
-fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>, ui_state: Option<Res<crate::ui::UiState>>) -> Result {
+fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>, ui_state: Option<Res<crate::ui::UiState>>, blocks: Option<Res<crate::brushes::BrushSel>>) -> Result {
     if !b.dialog && b.refused.is_some() {
         b.refused = None;
     }
@@ -749,7 +749,8 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
     }
     let ctx = contexts.ctx_mut()?.clone();
     if b.dialog {
-        dialog(&ctx, &mut b, &mut actions, ed.as_deref(), sel.ids.len(), ui_state.as_deref().map(|u| &u.icons));
+        // a piece is built around selected blocks as well as things (area_box)
+        dialog(&ctx, &mut b, &mut actions, ed.as_deref(), sel.ids.len() + blocks.map_or(0, |s| s.ids.len()), ui_state.as_deref().map(|u| &u.icons));
     }
     if b.show_job {
         job_window(&ctx, &mut b, &mut actions, ed.as_deref());
@@ -859,9 +860,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         }
         if b.mode == "area" {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut b.around_selection, false, "вокруг камеры");
+                let r = ui.radio_value(&mut b.around_selection, false, "вокруг камеры");
+                theme::mark(ui.ctx(), "build:around:camera", r.rect);
                 ui.add_enabled_ui(selected > 0, |ui| {
-                    ui.radio_value(&mut b.around_selection, true, format!("вокруг выбранного ({selected})"));
+                    let r = ui.radio_value(&mut b.around_selection, true, format!("вокруг выбранного ({selected})"));
+                    theme::mark(ui.ctx(), "build:around:selection", r.rect);
                 });
             });
             if selected == 0 {

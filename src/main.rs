@@ -86,7 +86,14 @@ mod terrain;
 mod things;
 mod outputs;
 mod mech;
+mod mechcount;
+mod mechfix;
+mod mechpair;
+mod mechset;
+mod mechspin;
+mod mechzone;
 mod ladder;
+mod rope;
 mod sculpt;
 mod water;
 mod points;
@@ -626,6 +633,7 @@ fn main() {
         limits::add(&mut app);
         opt::add(&mut app);
         cordon::add(&mut app);
+        rope::add(&mut app);
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
@@ -847,7 +855,11 @@ fn poll_loader(world: &mut World) {
             let (mesh, aabb) = render::make_world_mesh(m);
             let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let layer = layers::of_world(&key.0);
-            world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
+            let zone = brushes::zone_faces(&key.0);
+            let e = world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key))).id();
+            if zone {
+                world.entity_mut(e).insert(brushes::ZoneFaces);
+            }
         }
     });
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
@@ -1226,7 +1238,7 @@ fn apply_visibility(
     ents: Res<Ents>,
     cam: Query<&Transform, (With<MainCam>, Without<EntRoot>)>,
     mut q: Query<(&EntRoot, &Transform, &mut Visibility), Without<WorldPart>>,
-    mut wq: Query<(&WorldPart, &mut Visibility), Without<EntRoot>>,
+    mut wq: Query<(&WorldPart, &mut Visibility, Option<&brushes::ZoneFaces>), Without<EntRoot>>,
 ) {
     *tick += 1;
     let fading = view.foliage_distance > 0.0;
@@ -1241,8 +1253,8 @@ fn apply_visibility(
             continue;
         }
         let layer = ents.layer.get(&root.id).copied().unwrap_or(Layer::Other);
-        let show = sel.ids.contains(&root.id)
-            || (!view.layers_off.contains(&layer)
+        let show = !ents.backstage.contains(&root.id) && sel.ids.contains(&root.id)
+            || (!ents.backstage.contains(&root.id) && !view.layers_off.contains(&layer)
                 && (!view.only_mine || ents.mine.contains(&root.id))
                 && !(fading && layer.is_foliage() && tf.translation.distance_squared(c.translation) > d2));
         if !show {
@@ -1253,8 +1265,9 @@ fn apply_visibility(
             *vis = want;
         }
     }
-    for (wp, mut vis) in &mut wq {
-        let want = if view.layers_off.contains(&wp.0) { Visibility::Hidden } else { Visibility::Inherited };
+    let quiet = view.zones_quiet();
+    for (wp, mut vis, zone) in &mut wq {
+        let want = if view.layers_off.contains(&wp.0) || (quiet && zone.is_some()) { Visibility::Hidden } else { Visibility::Inherited };
         if *vis != want {
             *vis = want;
         }

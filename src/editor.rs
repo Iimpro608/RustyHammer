@@ -93,6 +93,8 @@ pub struct Ents {
     pub markers: HashSet<u64>,
     /// The work-mode kind of each thing, see `modes::thing_of_ent`.
     pub thing: HashMap<u64, crate::modes::Thing>,
+    /// Helpers a card stands for (the counter of «По счёту»): never drawn or picked in the view.
+    pub backstage: HashSet<u64>,
 }
 
 #[derive(Resource, Default)]
@@ -191,11 +193,20 @@ pub struct ViewState {
     pub angle_snap: f32,
     /// The work mode: what the strip offers and what a click picks; kept per map.
     pub mode: crate::modes::Mode,
+    /// The map has more zones than a view can show without clutter.
+    pub many_zones: bool,
+}
+
+impl ViewState {
+    /// Zones are left out of the view: many of them and not «Игровое», where the mechanisms are.
+    pub fn zones_quiet(&self) -> bool {
+        self.many_zones && self.mode != crate::modes::Mode::Game
+    }
 }
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default() }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default(), many_zones: false }
     }
 }
 
@@ -389,12 +400,12 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     };
     let m = tf.to_matrix();
     let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);
-    let (layer, mine, thing) = {
+    let (layer, mine, thing, backstage) = {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e)),
-            None => (Layer::Other, false, crate::modes::Thing::Game),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e), crate::mechcount::backstage(e) || crate::rope::is_node(e)),
+            None => (Layer::Other, false, crate::modes::Thing::Game, false),
         }
     };
     let marker = model.is_none();
@@ -411,6 +422,11 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
         ents.markers.insert(id);
     } else {
         ents.markers.remove(&id);
+    }
+    if backstage {
+        ents.backstage.insert(id);
+    } else {
+        ents.backstage.remove(&id);
     }
 }
 
@@ -449,6 +465,7 @@ pub fn sync(world: &mut World, id: u64) {
             ents.thing.remove(&id);
             ents.mine.remove(&id);
             ents.markers.remove(&id);
+            ents.backstage.remove(&id);
         }
         (have, Some(e)) => {
             let kind = kind_of(&e);
@@ -632,6 +649,41 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
             }
         }
         None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None }),
+    }
+    Ok(())
+}
+
+/// Point entities changed as part of the last undo step: what goes with an edit the person made.
+pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result<(), String> {
+    let mut changes = Vec::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        for (id, after) in states {
+            let before = ed.doc.get(id).cloned();
+            if before == after {
+                continue;
+            }
+            ed.doc.put(id, after.clone())?;
+            changes.push(Change { id, before, after });
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        ed.revision += 1;
+        for c in &changes {
+            ed.retouch(c.id, &c.before);
+        }
+    }
+    for c in &changes {
+        sync(world, c.id);
+        if c.after.is_none() {
+            world.resource_mut::<Selection>().ids.remove(&c.id);
+        }
+    }
+    let mut h = world.resource_mut::<History>();
+    match h.undo.last_mut() {
+        Some(g) => g.changes.extend(changes),
+        None => h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None }),
     }
     Ok(())
 }

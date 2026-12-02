@@ -156,6 +156,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             }
             super::prop::note(ui, "Нажмите {mouse:left} по месту — там встанет звук. Свои звуки — во вкладке «Ресурсы»: нажмите там на звук, и он возьмётся сюда.");
         }
+        "rope" => super::rope::options(ui, u),
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
             super::prop::note(ui, if on_wall { "Нажмите {mouse:left} по земле, стене или потолку: вещь смотрит от поверхности." } else { "Нажмите {mouse:left} по земле или полу — там она встанет." });

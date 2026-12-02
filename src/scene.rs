@@ -608,7 +608,8 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     for e in vmf.entities.iter() {
         let class = e.classname().unwrap_or("").to_ascii_lowercase();
         if let Some(ss) = &e.solids {
-            if !class.starts_with("trigger_") && !SKIP_BRUSH_CLASSES.contains(&class.as_str()) {
+            // zones load as blocks too: drawn see-through and picked like the ones drawn here
+            if !SKIP_BRUSH_CLASSES.contains(&class.as_str()) {
                 solids.extend(ss.iter());
             }
         }
@@ -742,7 +743,8 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
                 water_tris.push([Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])]);
             }
         }
-        if !blend {
+        // zones and invisible walls are not ground: nothing is placed on them
+        if !blend && crate::layers::of_world(&k.0) != crate::layers::Layer::Helpers {
             for t in a.idx.chunks_exact(3) {
                 let tri = [Vec3::from_array(a.pos[t[0] as usize]), Vec3::from_array(a.pos[t[1] as usize]), Vec3::from_array(a.pos[t[2] as usize])];
                 if k.3 {

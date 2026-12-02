@@ -119,6 +119,10 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     }
     egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
         theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+        if let Some(r) = crate::rope::selected(&ed.doc, &sel.ids) {
+            super::rope::card(ui, u, actions, &r);
+            return;
+        }
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;
@@ -418,16 +422,30 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         };
     }
     theme::section(ui, "Положение");
-    let mut commit = theme::axis_row(ui, "Место", ["X", "Y", "Z"], &mut u.num.origin, 1.0, "");
+    // a typed number is written for this thing with the rest of its place as it is now
+    let (o0, a0, s0) = (u.num.origin, u.num.angles, has_model.then_some(u.num.scale));
+    let tf = move |origin: [f32; 3], angles: [f32; 3], scale: Option<f32>| Some(Action::Transform { items: vec![TfItem { id, origin: Some(origin), angles: Some(angles), scale }], notice: None });
+    let mut commit = theme::axis_row(ui, "Место", ["X", "Y", "Z"], &mut u.num.origin, 1.0, "", id, move |k, x| {
+        let mut o = o0;
+        o[k] = x as f32;
+        tf(o, a0, s0)
+    });
     if !u.simple {
-        commit |= theme::axis_row(ui, "Поворот", ["Н", "П", "К"], &mut u.num.angles, 1.0, "°");
+        commit |= theme::axis_row(ui, "Поворот", ["Н", "П", "К"], &mut u.num.angles, 1.0, "°", id, move |k, x| {
+            let mut a = a0;
+            a[k] = x as f32;
+            tf(o0, a, s0)
+        });
     }
     if has_model && !u.simple {
         ui.horizontal(|ui| {
             ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new("Размер").color(TEXT_DIM).size(12.5)));
             ui.add_space(14.0);
-            let r = ui.add_sized([80.0, 22.0], egui::DragValue::new(&mut u.num.scale).update_while_editing(false).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× "));
-            if committed(&r) {
+            let dv = egui::DragValue::new(&mut u.num.scale).update_while_editing(false).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× ");
+            let t = ui.allocate_ui(vec2(80.0, 22.0), |ui| {
+                super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("scale", id)), dv, || super::typing::comma(s0.unwrap_or(1.0) as f64, 2, ""), |t: &str| super::typing::parse_comma("")(t.trim().trim_start_matches('×')), move |x| tf(o0, a0, Some(x.clamp(0.05, 20.0) as f32)))
+            }).inner;
+            if !t.typing && t.resp.drag_stopped() {
                 commit = true;
             }
         });

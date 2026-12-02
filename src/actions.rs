@@ -868,6 +868,12 @@ impl Action {
         "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
     ];
 
+    /// Saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
+    /// yet taken with Enter is written first, for the thing it was typed for.
+    pub fn leaves_fields(&self) -> bool {
+        matches!(self, Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
+    }
+
     fn needs_scene(&self) -> bool {
         !matches!(
             self,
@@ -995,7 +1001,8 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(),
+            job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1506,6 +1513,16 @@ fn replaces_map(a: &Action) -> bool {
         Action::Open { .. } | Action::NewMap(_) => true,
         Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
         _ => false,
+    }
+}
+
+/// An action run at once, outside the queue: a typed number written before what comes next sees the map.
+pub fn run_now(world: &mut World, action: Action) {
+    if let Some(job) = execute(world, Pending { action, reply: None }) {
+        let mut a = world.resource_mut::<Actions>();
+        if a.job.is_none() {
+            a.job = Some(job);
+        }
     }
 }
 
@@ -2102,28 +2119,25 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                 }
             };
-            let mut states = Vec::new();
-            let mut new_ids = Vec::new();
-            let mut copies: Vec<crate::doc::Ent> = ids
-                .iter()
-                .map(|id| {
-                    let mut e = editor::clone_for_copy(&get_ent(world, *id));
-                    let o = e.vec3("origin").unwrap_or([0.0; 3]);
-                    e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
-                    e
-                })
-                .collect();
-            // a named thing's copy gets a name of its own, or a button would drive both doors
+            // a rope is copied whole: any node of it picked, or both its ends on things copied
+            let ids = crate::rope::copy_set(&world.resource::<Editor>().doc, &ids);
+            let src: Vec<(u64, crate::doc::Ent)> = ids.iter().map(|id| (*id, get_ent(world, *id))).collect();
             let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
-            crate::repeat::rename_copies(&world.resource::<Editor>().doc, &mut names, &mut copies);
-            for e in copies {
-                let nid = world.resource_mut::<Editor>().doc.alloc_id();
-                new_ids.push(nid);
-                states.push((nid, Some(e)));
-            }
-            let r = edited(world, "Копия", states)?;
+            let states = crate::rope::copy_batch(world, &mut names, &src, |_, e| {
+                let o = e.vec3("origin").unwrap_or([0.0; 3]);
+                e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
+            });
+            let new_ids: Vec<u64> = states.iter().map(|s| s.0).collect();
+            let counted = {
+                let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
+                ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
+            };
+            let mut r = edited(world, "Копия", states)?;
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
             crate::repeat::copied_things(ids.clone(), new_ids);
+            if counted && r.is_object() {
+                r["notice"] = json!(crate::mechcount::COPY_NOTE);
+            }
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
@@ -2133,7 +2147,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();
-            edited(world, "Удаление", states)
+            let r = edited(world, "Удаление", states)?;
+            crate::mechcount::tidy(world)?;
+            Ok(r)
         })(),
         Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv } => (|| {
             let at_bevy = match pos {
@@ -3265,8 +3281,13 @@ pub fn run_actions(world: &mut World) {
             return;
         }
     }
+    // a number typed and taken (Enter, the field left) is written before anything queued after it
+    crate::ui::typing::flush_done(world);
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
+        if world.resource::<Actions>().queue.front().is_some_and(|p| p.action.leaves_fields()) {
+            crate::ui::typing::flush(world);
+        }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
         let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
         let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));

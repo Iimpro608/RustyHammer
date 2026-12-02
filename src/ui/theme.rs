@@ -415,8 +415,9 @@ pub fn segmented_icons(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)],
     out
 }
 
-/// One row of three numbers with axis-coloured letters. True when a value was committed.
-pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], speed: f64, suffix: &str) -> bool {
+/// One row of three numbers of the thing `owner` with axis-coloured letters. True when a drag was let go; a
+/// typed number is written by `write(axis, value)` for that thing (see `typing`).
+pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], speed: f64, suffix: &'static str, owner: u64, write: impl Fn(usize, f64) -> Option<crate::actions::Action> + Clone + Send + 'static) -> bool {
     let mut commit = false;
     ui.horizontal(|ui| {
         ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new(label).color(TEXT_DIM).size(12.5)));
@@ -426,10 +427,14 @@ pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], 
         for k in 0..3 {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letters[k], FontId::proportional(12.5), AXIS[k]);
-            // typed numbers apply on Enter or focus loss, as one undo step
-            let resp = ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false));
-            mark(ui.ctx(), format!("axis:{label}:{k}"), resp.rect);
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            let shown = v[k] as f64;
+            let dv = egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false);
+            let wr = write.clone();
+            let t = ui.allocate_ui(vec2(w, 22.0), |ui| {
+                super::typing::num(ui, super::typing::Owner::Ent(owner), egui::Id::new(("axis", label, k, owner)), dv, || super::typing::comma(shown, 2, suffix), super::typing::parse_comma(suffix), move |x| wr(k, x))
+            }).inner;
+            mark(ui.ctx(), format!("axis:{label}:{k}"), t.resp.rect);
+            if !t.typing && t.resp.drag_stopped() {
                 commit = true;
             }
         }

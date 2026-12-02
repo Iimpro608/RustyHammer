@@ -8,6 +8,7 @@ pub mod follow;
 pub mod house;
 pub mod leaf;
 pub mod plinth;
+pub mod heal;
 pub mod parts;
 pub mod roof;
 pub mod site;
@@ -181,6 +182,14 @@ pub struct BuildUi {
     fill_at: Option<V2>,
     /// The footprint last aimed at stands on a slope: it and the fall of the ground under it.
     pub steep: Option<(Vec<V2>, f64)>,
+    /// Walls of an older version found when the map was opened: what the offer to rebuild them says.
+    pub heal_offer: Option<String>,
+    /// The map the older walls were last looked for in, so the offer comes once per opening.
+    pub heal_seen: Option<std::path::PathBuf>,
+    /// «Выровнять все» was pressed on the offer.
+    pub heal_now: bool,
+    /// «Не сейчас»: the offer stays in «Проблемы» only.
+    pub heal_later: bool,
     /// «Выровнять площадку» was pressed on the card.
     pub level_site: bool,
     /// The opening card: which ready opening, and its size.
@@ -345,6 +354,10 @@ impl Default for BuildUi {
             handles: Vec::new(),
             fill_ok: None,
             steep: None,
+            heal_offer: None,
+            heal_seen: None,
+            heal_now: false,
+            heal_later: false,
             level_site: false,
             fill_at: None,
             op_kind: 0,
@@ -552,7 +565,7 @@ struct GhostGizmos;
 
 pub fn add(app: &mut App) {
     app.insert_gizmo_config(GhostGizmos, GizmoConfig { depth_bias: -0.5, line: GizmoLineConfig { width: 2.0, ..default() }, ..default() });
-    app.init_resource::<BuildUi>().init_resource::<BuiltCache>().init_resource::<GhostLines>().add_systems(Update, (draw_lines, tidy));
+    app.init_resource::<BuildUi>().init_resource::<BuiltCache>().init_resource::<GhostLines>().add_systems(Update, (draw_lines, tidy, look_for_old_walls));
 }
 
 /// Another tool took over: the ghost and the chain go.
@@ -663,6 +676,34 @@ pub fn refresh(world: &mut World) {
     let mut c = world.resource_mut::<BuiltCache>();
     c.parts = parts;
     c.rev = rev;
+}
+
+/// Once per opened map, whatever tool is on: walls an older version wrote, offered to be rebuilt flush.
+fn look_for_old_walls(world: &mut World) {
+    if !world.contains_resource::<crate::brushes::Brushes>() {
+        return;
+    }
+    if std::mem::take(&mut world.resource_mut::<BuildUi>().heal_now) {
+        refresh(world);
+        let (old, _) = heal::stale(world);
+        let done = heal::heal_plan(world, &old).and_then(|p| commit(world, "Выровнять старые стены", p).map(|_| ()));
+        let mut u = world.resource_mut::<BuildUi>();
+        u.heal_offer = None;
+        if let Err(e) = done {
+            u.error = Some(e);
+        }
+        return;
+    }
+    let path = world.resource::<Editor>().doc.path.clone();
+    if world.resource::<BuildUi>().heal_seen.as_ref() == Some(&path) {
+        return;
+    }
+    refresh(world);
+    let (old, hand) = heal::stale(world);
+    let mut u = world.resource_mut::<BuildUi>();
+    u.heal_offer = heal::offer_text(old.len(), hand.len());
+    u.heal_seen = Some(path);
+    u.heal_later = false;
 }
 
 /// A stair whose top end comes within reach of a door: the door's threshold height and the top end
@@ -1461,6 +1502,17 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let n = p.neighbours;
             commit(world, label, p)?;
             Ok(json!({"removed": e, "neighbours": n}))
+        }
+        "stale" => {
+            let (old, hand) = heal::stale(world);
+            Ok(json!({"old": old, "hand": hand, "offer": heal::offer_text(old.len(), hand.len())}))
+        }
+        "heal" => {
+            let (old, hand) = heal::stale(world);
+            let p = heal::heal_plan(world, &old)?;
+            commit(world, "Выровнять старые стены", p)?;
+            world.resource_mut::<BuildUi>().heal_offer = None;
+            Ok(json!({"healed": old.len(), "hand": hand.len()}))
         }
         "unplinth" => {
             // the plinth under a wall or a room becomes a foundation of its own: a group with nothing else in it

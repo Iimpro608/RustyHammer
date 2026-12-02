@@ -10,7 +10,7 @@ use bevy_egui::egui::{self, Color32, Sense, vec2};
 use super::theme::{self, ACCENT, TEXT, TEXT_DIM, WARN};
 use super::{Tool, UiState};
 use crate::actions::{Action, Actions, TfItem};
-use crate::doc::Ent;
+use crate::doc::{Ent, Head};
 use crate::editor::{self, Selection, ViewState};
 use crate::icons::{self, Icon, IconSet};
 use crate::things::{self, Kind, Mount, SpawnTrouble};
@@ -30,6 +30,9 @@ pub struct ThingUi {
     pub spawn: Option<(u64, (u64, u64, bool), Option<SpawnTrouble>)>,
     /// Whether a model has a collision shape (a .phy beside it).
     pub phy: HashMap<String, bool>,
+    /// «Набросать»: how many copies and over how wide a circle, metres.
+    pub scatter_n: u32,
+    pub scatter_m: f32,
     /// The picker of sounds is open on the card of this thing.
     pub picking: Option<u64>,
     /// Where the next click puts the thing, and its angles.
@@ -41,6 +44,16 @@ pub struct ThingUi {
     made_for: std::sync::Weak<crate::pick::Bvh>,
     /// The content the sound and model notes were read from.
     read_from: std::sync::Weak<Vfs>,
+    /// The variant picked per kind (its class).
+    pub variant: HashMap<&'static str, &'static str>,
+    /// What is typed in the search over the game objects.
+    pub find: String,
+    /// The class of «Другие объекты» in hand, and whether it is a zone.
+    pub other: Option<(String, bool)>,
+    /// Text a new «Надпись в воздухе» or «Подсказка в зоне» starts with.
+    pub text: String,
+    /// The game folder the descriptions were asked for, once per content.
+    fgd_asked: bool,
 }
 
 impl Default for ThingUi {
@@ -53,18 +66,47 @@ impl Default for ThingUi {
             loops: HashMap::new(),
             spawn: None,
             phy: HashMap::new(),
+            scatter_n: 10,
+            scatter_m: 2.0,
             picking: None,
             ghost: None,
             refuse: None,
             made_for: std::sync::Weak::new(),
             read_from: std::sync::Weak::new(),
+            variant: HashMap::new(),
+            find: String::new(),
+            other: None,
+            text: String::new(),
+            fgd_asked: false,
         }
     }
 }
 
+/// A point of «Другие объекты» stands this high over the floor clicked; a zone of them is this big.
+const OTHER_POINT: Mount = Mount::Above(8.0);
+const OTHER_ZONE: Mount = Mount::Zone([128.0, 128.0, 128.0]);
+
 impl ThingUi {
     pub fn kind(&self) -> &'static Kind {
         things::kind(self.kind).unwrap_or(&things::KINDS[0])
+    }
+
+    /// The class the next click puts down.
+    pub fn class(&self) -> String {
+        if self.kind == things::OTHER {
+            return self.other.as_ref().map(|o| o.0.clone()).unwrap_or_default();
+        }
+        let k = self.kind();
+        self.variant.get(k.key).copied().unwrap_or(k.class).to_string()
+    }
+
+    /// Where the next click puts it.
+    pub fn mount(&self) -> Mount {
+        match (&self.other, self.kind == things::OTHER) {
+            (Some((_, true)), true) => OTHER_ZONE,
+            (_, true) => OTHER_POINT,
+            _ => self.kind().mount,
+        }
     }
 
     fn sounds(&mut self, vfs: &Arc<Vfs>) -> Arc<Vec<String>> {
@@ -102,37 +144,104 @@ fn loop_line(l: Option<Option<bool>>) -> Option<(&'static str, Color32)> {
     }
 }
 
-/// The tool's panel: tiles of the kinds, what the chosen one does, its settings.
+/// Whether a kind answers the words typed: its name, what it does or one of its variants.
+fn kind_matches(k: &Kind, words: &[String]) -> bool {
+    let hay = format!("{} {} {} {}", k.label, k.what, k.class, k.variants.iter().map(|(c, w)| format!("{c} {w}")).collect::<Vec<_>>().join(" ")).to_lowercase();
+    words.iter().all(|w| hay.contains(w.as_str()) || (w.chars().count() > 4 && hay.contains(&w.chars().take(w.chars().count() - 1).collect::<String>())))
+}
+
+fn tile(ui: &mut egui::Ui, set: &IconSet, w: f32, icon: Icon, label: &str, on: bool, mark: String, tip: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
+    p.rect_stroke(r, theme::RADIUS, egui::Stroke::new(1.0, if on { ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+    let ir = egui::Rect::from_center_size(egui::pos2(r.left() + 20.0, r.center().y), vec2(24.0, 24.0));
+    theme::ent_badge(p, set, ir.center(), 26.0, icon, super::browser::kind_tint(icon));
+    let text = egui::Rect::from_min_max(egui::pos2(r.left() + 38.0, r.top()), egui::pos2(r.right() - 4.0, r.bottom()));
+    let g = p.layout(label.to_string(), egui::FontId::proportional(12.5), if on { TEXT } else { TEXT_DIM }, text.width());
+    p.galley(egui::pos2(text.left(), r.center().y - g.size().y / 2.0), g, TEXT);
+    let resp = resp.on_hover_text(tip);
+    theme::mark(ui.ctx(), mark, resp.rect);
+    resp.clicked()
+}
+
+fn metres(v: f32) -> String {
+    crate::names::num((v / UNITS_PER_M) as f64, 1)
+}
+
+/// The tool's panel: «Игровые объекты» by what they do, what the chosen one does, its settings; then the
+/// game's other classes for those who know them.
 pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>) {
-    super::prop::title(ui, "Игровая вещь");
+    super::prop::title(ui, "Игровые объекты");
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     let set = &u.icons;
     let t = &mut u.thing;
-    egui::Grid::new("thing_kinds").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
-        for (i, k) in things::KINDS.iter().enumerate() {
-            if i > 0 && i % 2 == 0 {
-                ui.end_row();
-            }
-            let on = t.kind == k.key;
-            let (r, resp) = ui.allocate_exact_size(vec2(tile_w, 40.0), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
-            p.rect_stroke(r, theme::RADIUS, egui::Stroke::new(1.0, if on { ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
-            let ir = egui::Rect::from_center_size(egui::pos2(r.left() + 20.0, r.center().y), vec2(24.0, 24.0));
-            theme::ent_badge(p, set, ir.center(), 26.0, k.icon, super::browser::kind_tint(k.icon));
-            let text = egui::Rect::from_min_max(egui::pos2(r.left() + 38.0, r.top()), egui::pos2(r.right() - 4.0, r.bottom()));
-            let g = p.layout(k.label.to_string(), egui::FontId::proportional(12.5), if on { TEXT } else { TEXT_DIM }, text.width());
-            p.galley(egui::pos2(text.left(), r.center().y - g.size().y / 2.0), g, TEXT);
-            let resp = resp.on_hover_text(k.what);
-            theme::mark(ui.ctx(), format!("thing:kind:{}", k.key), resp.rect);
-            if resp.clicked() {
-                t.kind = k.key;
-            }
-        }
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+        icons::paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
+        let s = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Найти: аптечка, оружие, телепорт…").desired_width(ui.available_width() - 4.0));
+        theme::mark(ui.ctx(), "thing:find", s.rect);
     });
+    let words: Vec<String> = t.find.trim().to_lowercase().split_whitespace().map(str::to_string).collect();
+    let mut shown = 0;
+    for (g, title) in things::GROUPS {
+        let kinds: Vec<&Kind> = things::KINDS.iter().filter(|k| k.group == *g && kind_matches(k, &words)).collect();
+        if kinds.is_empty() {
+            continue;
+        }
+        shown += kinds.len();
+        let r = ui.label(egui::RichText::new(*title).size(12.0).color(TEXT_DIM));
+        theme::mark(ui.ctx(), format!("thing:group:{g}"), r.rect);
+        egui::Grid::new(("thing_kinds", *g)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
+            for (i, k) in kinds.iter().enumerate() {
+                if i > 0 && i % 2 == 0 {
+                    ui.end_row();
+                }
+                if tile(ui, set, tile_w, k.icon, k.label, t.kind == k.key, format!("thing:kind:{}", k.key), k.what) {
+                    t.kind = k.key;
+                }
+            }
+        });
+        ui.add_space(4.0);
+    }
+    if !words.is_empty() && shown == 0 {
+        ui.label(theme::faint("Среди простых объектов такого нет — посмотрите ниже, в «Других объектах»."));
+    }
+    let other_on = t.kind == things::OTHER;
+    ui.add_space(2.0);
+    if tile(ui, set, ui.available_width(), Icon::EntMore, "Другие объекты (для опытных)", other_on, "thing:kind:other".into(), "Любой класс игры по имени: trigger_once, func_rotating, env_shake…") {
+        t.kind = things::OTHER;
+    }
+    if t.kind == things::OTHER {
+        other_list(ui, t, &words);
+        return;
+    }
     let k = t.kind();
     super::prop::section(ui, k.label);
     ui.add(egui::Label::new(egui::RichText::new(k.what).size(13.0).color(TEXT)).wrap());
+    if !k.variants.is_empty() {
+        let cur = t.variant.get(k.key).copied().unwrap_or(k.class);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (c, w) in k.variants {
+                let r = theme::chip(ui, set, None, w, None, cur == *c);
+                theme::mark(ui.ctx(), format!("thing:variant:{c}"), r.rect);
+                if r.clicked() {
+                    t.variant.insert(k.key, c);
+                }
+            }
+        });
+    }
+    if let Mount::Zone(s) = k.mount {
+        ui.label(theme::faint(format!("Зона {} × {} м, высота {} м; размер потом меняют, потянув за края.", metres(s[0]), metres(s[1]), metres(s[2]))));
+    }
+    if matches!(k.key, "message" | "hint") {
+        ui.horizontal(|ui| {
+            ui.label(theme::dim("Текст"));
+            let r = ui.add(egui::TextEdit::singleline(&mut t.text).hint_text(if k.key == "hint" { "Найдите ключ" } else { "Надпись" }).desired_width(ui.available_width() - 4.0));
+            theme::mark(ui.ctx(), "thing:text", r.rect);
+        });
+    }
     match k.key {
         "spawn" => {
             super::prop::note(ui, "Нажмите {mouse:left} по земле или полу. {mouse:wheel} или Z / X — повернуть, куда игрок будет смотреть.");
@@ -157,9 +266,56 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             super::prop::note(ui, "Нажмите {mouse:left} по месту — там встанет звук. Свои звуки — во вкладке «Ресурсы»: нажмите там на звук, и он возьмётся сюда.");
         }
         "rope" => super::rope::options(ui, u),
+        "teleport" => {
+            super::prop::note(ui, &format!("{{mouse:left}} по полу — встанет зона, а её выход — в {} м впереди. Z / X поворачивают, куда смотрит выход; сам выход потом переносят куда нужно.", metres(things::TELEPORT_REACH)));
+        }
+        "push" => {
+            super::prop::note(ui, "{mouse:left} по полу — встанет зона. Стрелка показывает, куда она толкает; Z / X её поворачивают.");
+        }
+        _ if matches!(k.mount, Mount::Zone(_)) => {
+            super::prop::note(ui, "{mouse:left} по полу — встанет зона. В игре её не видно.");
+        }
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
             super::prop::note(ui, if on_wall { "Нажмите {mouse:left} по земле, стене или потолку: вещь смотрит от поверхности." } else { "Нажмите {mouse:left} по земле или полу — там она встанет." });
+        }
+    }
+}
+
+/// «Другие объекты»: every class of the game's descriptions, found by its name or words of its description.
+fn other_list(ui: &mut egui::Ui, t: &mut ThingUi, words: &[String]) {
+    let Some(f) = crate::fgd::current() else {
+        ui.label(theme::faint("Описания объектов игры не найдены: нужна папка Garry's Mod (bin/*.fgd)."));
+        return;
+    };
+    ui.label(theme::faint(format!("Объекты игры по их именам в движке — {} штук. Ищите по имени или по словам описания (по-английски) в поле выше.", f.list().len())));
+    let q = words.join(" ");
+    let found = crate::gameobj::search(&f, &q);
+    egui::ScrollArea::vertical().id_salt("thing_other").max_height(220.0).auto_shrink([false, true]).show_rows(ui, 34.0, found.len().min(400), |ui, range| {
+        for i in range {
+            let c = found[i];
+            let on = t.other.as_ref().is_some_and(|o| o.0 == c.name);
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+            let p = ui.painter();
+            p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
+            p.text(r.left_top() + vec2(6.0, 2.0), egui::Align2::LEFT_TOP, format!("{}{}", c.name, if c.solid { " · зона" } else { "" }), egui::FontId::proportional(13.0), if on { ACCENT } else { TEXT });
+            let line = c.line();
+            let g = p.layout_no_wrap(line.clone(), egui::FontId::proportional(11.0), TEXT_DIM);
+            p.with_clip_rect(r.shrink(2.0)).galley(r.left_top() + vec2(6.0, 17.0), g, TEXT_DIM);
+            theme::mark(ui.ctx(), format!("thing:other:{}", c.name), r);
+            if resp.on_hover_text(&c.desc).clicked() {
+                t.other = Some((c.name.clone(), c.solid));
+            }
+        }
+    });
+    match &t.other {
+        Some((c, solid)) => {
+            let r = ui.label(egui::RichText::new(c.as_str()).strong());
+            theme::mark(ui.ctx(), "thing:other:chosen", r.rect);
+            super::prop::note(ui, if *solid { "Щёлкните по полу — встанет зона 2,4 × 2,4 м; края потом тянут. Её настройки — в карточке." } else { "Щёлкните по месту — встанет объект. Его настройки — в карточке." });
+        }
+        None => {
+            ui.label(theme::faint("Нажмите на строку, чтобы взять объект."));
         }
     }
 }
@@ -229,7 +385,7 @@ fn ru_word(w: &str) -> &str {
 // ------------------------------------------------------------------------------------------ placing
 
 /// Where a click on `hit` puts a thing of `k`, and its angles; `None` where it cannot go.
-pub fn spot(world: &World, k: &Kind, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec3, [f32; 3], Vec3)> {
+pub fn spot(world: &World, mount: Mount, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec3, [f32; 3], Vec3)> {
     let (p, n) = hit;
     let view = world.resource::<ViewState>();
     let flat = n.y > 0.7;
@@ -240,8 +396,8 @@ pub fn spot(world: &World, k: &Kind, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec
         }
         q
     };
-    match k.mount {
-        Mount::Floor => flat.then(|| (snap(p), [0.0, yaw, 0.0], Vec3::Y)),
+    match mount {
+        Mount::Floor | Mount::Zone(_) => flat.then(|| (snap(p), [0.0, yaw, 0.0], Vec3::Y)),
         Mount::Feet => {
             if !flat {
                 return None;
@@ -260,13 +416,27 @@ pub fn spot(world: &World, k: &Kind, hit: (Vec3, Vec3), yaw: f32) -> Option<(Vec
     }
 }
 
+/// The box of a zone `size` big standing on `bottom` (Source units), its corners.
+pub fn zone_box(bottom: [f32; 3], size: [f32; 3]) -> ([f64; 3], [f64; 3]) {
+    let b = bottom.map(|v| v.round() as f64);
+    let s = size.map(|v| v as f64);
+    ([b[0] - s[0] / 2.0, b[1] - s[1] / 2.0, b[2]], [b[0] + s[0] / 2.0, b[1] + s[1] / 2.0, b[2] + s[2]])
+}
+
 /// The tool in the 3D view: keeps where the next click goes and places on a click.
 pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw: f32) {
-    let k = world.resource::<UiState>().thing.kind();
-    let g = hit.and_then(|h| spot(world, k, h, yaw));
+    let (k, other, class, mount, text) = {
+        let t = &world.resource::<UiState>().thing;
+        (t.kind(), t.kind == things::OTHER, t.class(), t.mount(), t.text.clone())
+    };
+    let none = other && class.is_empty();
+    let g = hit.filter(|_| !none).and_then(|h| spot(world, mount, h, yaw));
     let refuse = match (hit, g) {
-        (Some(_), None) if k.mount == Mount::Feet => Some("Точку появления — на землю или пол"),
-        (Some(_), None) => Some("Огонь горит только на земле или полу"),
+        _ if none => Some("Сначала выберите объект в списке"),
+        (Some(_), None) if mount == Mount::Feet => Some("Точку появления — на землю или пол"),
+        (Some(_), None) if matches!(mount, Mount::Zone(_)) => Some("Зону ставят на землю или пол"),
+        (Some(_), None) if k.key == "fire" && !other => Some("Огонь горит только на земле или полу"),
+        (Some(_), None) => Some("Сюда не встанет: щёлкните по земле или полу"),
         _ => None,
     };
     {
@@ -278,11 +448,40 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
     let Some((o, angles, _)) = g.filter(|_| clicked) else {
         return;
     };
-    let sound = world.resource::<UiState>().thing.sound.clone();
-    let kv = things::place_kv(k, angles, Some(&sound));
+    if let Mount::Zone(s) = mount {
+        let b = crate::scene::to_source(o);
+        let (lo, hi) = zone_box(b, s);
+        let t = (!text.trim().is_empty()).then_some(text);
+        world.resource_mut::<Actions>().push(Action::Game(crate::gameobj::GameReq::Zone {
+            kind: (!other).then(|| k.key.to_string()),
+            class: other.then_some(class),
+            lo,
+            hi,
+            yaw: Some(angles[1]),
+            text: t,
+        }));
+        return;
+    }
+    let mut kv = if other {
+        let mut m = serde_json::Map::new();
+        for (a, b) in crate::gameobj::fgd_defaults(&class) {
+            m.insert(a, serde_json::Value::String(b));
+        }
+        m.insert("angles".into(), serde_json::Value::String(crate::doc::fmt_vec3(angles)));
+        m
+    } else {
+        let sound = world.resource::<UiState>().thing.sound.clone();
+        things::place_kv(k, angles, Some(&sound))
+    };
+    for (a, b) in things::variant_keys(&class) {
+        kv.insert(a.to_string(), serde_json::Value::String(b.to_string()));
+    }
+    if k.key == "message" && !other && !text.trim().is_empty() {
+        kv.insert("message".into(), serde_json::Value::String(text));
+    }
     world.resource_mut::<Actions>().push(Action::Place {
         model: None,
-        class: Some(k.class.into()),
+        class: Some(class),
         pos: Some(crate::scene::to_source(o)),
         angles: Some(angles),
         skin: None,
@@ -291,6 +490,27 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         brightness: None,
         kv: Some(kv),
     });
+}
+
+/// The box a zone will take, with the push arrow or the teleport's exit.
+pub fn draw_zone_ghost(g: &mut Gizmos, bottom: Vec3, size: [f32; 3], yaw: f32, key: &str, c: Color) {
+    // Source x, y, z sizes are Bevy x, z, y
+    let s = Vec3::new(size[0], size[2], size[1]);
+    g.cube(Transform::from_translation(bottom + Vec3::Y * s.y * 0.5).with_scale(s), c);
+    let fwd = crate::scene::view_dir(0.0, yaw);
+    let mid = bottom + Vec3::Y * s.y * 0.5;
+    match key {
+        "push" => {
+            g.arrow(mid - fwd * s.x * 0.4, mid + fwd * s.x * 0.6, c);
+        }
+        "teleport" => {
+            let src = crate::scene::to_source(bottom);
+            let exit = Vec3::from_array(crate::scene::to_bevy32(things::teleport_exit(src, yaw)));
+            g.line(mid, exit + Vec3::Y * 36.0, c.with_alpha(0.6));
+            draw_spawn(g, exit, fwd, Color::srgb(0.55, 0.85, 1.0));
+        }
+        _ => {}
+    }
 }
 
 /// The player's box with an arrow where he looks.
@@ -487,6 +707,362 @@ pub fn sound_extra(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id
     }
 }
 
+// ------------------------------------------------------------------------------------------ game objects
+
+fn io_set(actions: &mut Actions, id: u64, pairs: &[(&str, Option<String>)]) {
+    let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone().map_or(serde_json::Value::Null, serde_json::Value::String))).collect();
+    actions.push(Action::Io(crate::outputs::IoReq::Set { id, kv }));
+}
+
+fn hnum(h: &Head, k: &str, d: f32) -> f32 {
+    h.get(k).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(d)
+}
+
+fn hflags(h: &Head) -> u32 {
+    h.get("spawnflags").and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as u32
+}
+
+/// A text field written on Enter or when it loses the keyboard, if it changed.
+fn text_key(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head, key: &str, hint: &str, mark: &str) {
+    let cur = h.get(key).unwrap_or("").to_string();
+    let mem = egui::Id::new(("game_text", id, key.to_string()));
+    let mut buf: String = ui.data_mut(|d| d.get_temp::<(String, String)>(mem)).filter(|(was, _)| *was == cur).map(|(_, b)| b).unwrap_or_else(|| cur.clone());
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).hint_text(hint).desired_width(ui.available_width() - 4.0));
+    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+    if r.lost_focus() && buf != cur {
+        io_set(actions, id, &[(key, Some(buf.clone()))]);
+    }
+    ui.data_mut(|d| d.insert_temp(mem, (cur, buf)));
+}
+
+/// A number shown in metres, kept in engine units; written when the drag ends or the typed value is taken.
+#[allow(clippy::too_many_arguments)]
+fn metres_key(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head, key: &str, d: f32, scale: f32, range: std::ops::RangeInclusive<f32>, text: &str, mark: &str) {
+    let cur = hnum(h, key, d) * scale / UNITS_PER_M;
+    let mut m = cur;
+    let r = ui.add(egui::Slider::new(&mut m, range).step_by(0.1).suffix(" м").text(text));
+    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+    if committed(&r) && (m - cur).abs() > 1e-3 {
+        io_set(actions, id, &[(key, Some(crate::doc::fmt_num((m * UNITS_PER_M / scale).round())))]);
+    }
+}
+
+/// Which way a thing faces, 0..355° about the vertical, written into an angles key.
+fn yaw_key(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head, key: &str, text: &str, mark: &str) {
+    let a: Vec<f32> = h.get(key).unwrap_or("0 0 0").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    let (p, y0) = (a.first().copied().unwrap_or(0.0), a.get(1).copied().unwrap_or(0.0));
+    let mut y = y0.rem_euclid(360.0).round();
+    let r = ui.add(egui::Slider::new(&mut y, 0.0..=355.0).step_by(5.0).suffix("°").text(text));
+    theme::mark(ui.ctx(), mark.to_string(), r.rect);
+    if committed(&r) && (y - y0.rem_euclid(360.0)).abs() > 0.5 {
+        io_set(actions, id, &[(key, Some(crate::doc::fmt_vec3([p, y, 0.0])))]);
+    }
+}
+
+fn find_named(ed: &editor::Editor, name: &str) -> Option<(u64, Head)> {
+    if name.is_empty() {
+        return None;
+    }
+    ed.doc.heads().into_iter().find(|(_, h)| h.get("targetname").is_some_and(|n| n.eq_ignore_ascii_case(name)))
+}
+
+fn select_point(actions: &mut Actions, id: u64) {
+    actions.push(Action::Select { ids: Some(vec![id]), add: false, remove: false, toggle: false, clear: false, min: None, max: None, exact: true });
+}
+
+/// The game_text a hint zone shows, if the zone is one: its first «вошли → Display» row.
+fn hint_text_of(ed: &editor::Editor, h: &Head) -> Option<(u64, Head)> {
+    if !h.class().eq_ignore_ascii_case("trigger_multiple") && !h.class().eq_ignore_ascii_case("trigger_once") {
+        return None;
+    }
+    crate::outputs::rows(&h.conn).into_iter().filter(|o| o.input.eq_ignore_ascii_case("Display")).find_map(|o| find_named(ed, &o.target).filter(|(_, t)| t.class().eq_ignore_ascii_case("game_text")))
+}
+
+/// Hand-made settings of a point game object (weapons, ammo, health, people, a text, a teleport's exit);
+/// true when it drew them.
+pub fn game_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, id: u64) -> bool {
+    let Some(h) = ed.doc.head(id) else { return false };
+    let lc = h.class().to_ascii_lowercase();
+    if let Some((k, _)) = things::variant_of(&lc) {
+        theme::section(ui, k.label);
+        ui.add(egui::Label::new(theme::dim(k.what)).wrap());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            for (c, w) in k.variants {
+                let r = theme::chip(ui, &u.icons, None, w, None, lc == *c);
+                theme::mark(ui.ctx(), format!("game:variant:{c}"), r.rect);
+                if r.clicked() && lc != *c {
+                    let mut pairs: Vec<(&str, Option<String>)> = vec![("classname", Some(c.to_string()))];
+                    let keep = things::variant_keys(c);
+                    if k.key == "npc" {
+                        for key in things::variant_only_keys() {
+                            if h.get(key).is_some() && !keep.iter().any(|(a, _)| a.eq_ignore_ascii_case(key)) {
+                                pairs.push((key, None));
+                            }
+                        }
+                    }
+                    for (a, b) in keep {
+                        pairs.push((a, Some(b.to_string())));
+                    }
+                    io_set(actions, id, &pairs);
+                }
+            }
+        });
+        return true;
+    }
+    match lc.as_str() {
+        "item_battery" => {
+            theme::section(ui, "Броня");
+            ui.add(egui::Label::new(theme::dim(things::kind("armor").map(|k| k.what).unwrap_or_default())).wrap());
+        }
+        "point_message" => {
+            theme::section(ui, "Надпись в воздухе");
+            text_key(ui, actions, id, &h, "message", "Надпись", "game:message:text");
+            metres_key(ui, actions, id, &h, "radius", 128.0, 1.0, 1.0..=40.0, "видно с", "game:message:radius");
+            ui.label(theme::faint("Русские буквы в игре не проверены: если вместо них квадраты — пишите латиницей."));
+        }
+        "game_text" => {
+            theme::section(ui, "Текст на экране");
+            text_key(ui, actions, id, &h, "message", "Подсказка", "game:hint:text");
+            let mut s = hnum(&h, "holdtime", 4.0);
+            let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
+            if committed(&r) {
+                io_set(actions, id, &[("holdtime", Some(crate::doc::fmt_num(s)))]);
+            }
+        }
+        "info_teleport_destination" => {
+            theme::section(ui, "Выход телепорта");
+            let name = h.get("targetname").unwrap_or("").to_string();
+            let from: Vec<(u64, Head)> = ed.doc.heads().into_iter().filter(|(_, t)| t.class().eq_ignore_ascii_case("trigger_teleport") && t.get("target").is_some_and(|x| !name.is_empty() && x.eq_ignore_ascii_case(&name))).collect();
+            match from.first() {
+                Some((_, t)) => {
+                    let r = ui.label(theme::dim(format!("Сюда переносит «{}»{}.", crate::mech::shown_name(t), if from.len() > 1 { format!(" и ещё {}", from.len() - 1) } else { String::new() })));
+                    theme::mark(ui.ctx(), "game:exit:from", r.rect);
+                }
+                None => {
+                    ui.colored_label(WARN, "Сюда не ведёт ни один телепорт.");
+                }
+            }
+            yaw_key(ui, actions, id, &h, "angles", "смотрит", "game:exit:yaw");
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Hand-made settings of a zone (hurt, push, teleport, hint) over the card of its blocks; true when drawn.
+pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView) -> bool {
+    let Some((id, h)) = super::mech::brush_owner(ed, v) else { return false };
+    let lc = h.class().to_ascii_lowercase();
+    let hint = hint_text_of(ed, &h);
+    match lc.as_str() {
+        "trigger_hurt" => {
+            theme::section(ui, "Опасная зона");
+            ui.add(egui::Label::new(theme::dim(things::kind("hurt").map(|k| k.what).unwrap_or_default())).wrap());
+            // the game hurts every half second
+            let per_s = hnum(&h, "damage", 10.0) * 2.0;
+            let mut d = per_s;
+            let r = ui.add(egui::Slider::new(&mut d, 1.0..=500.0).logarithmic(true).max_decimals(0).text("урона в секунду"));
+            theme::mark(ui.ctx(), "game:hurt:damage", r.rect);
+            if committed(&r) && (d - per_s).abs() > 0.5 {
+                io_set(actions, id, &[("damage", Some(crate::doc::fmt_num((d / 2.0).round().max(1.0))))]);
+            }
+            ui.label(theme::faint("у игрока 100 здоровья"));
+            let ty = hnum(&h, "damagetype", 0.0) as i64;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                ui.label(theme::dim("Чем"));
+                for (v, w) in [(0, "просто ранит"), (8, "огнём"), (256, "током"), (131072, "ядом"), (262144, "радиацией"), (32, "как падение")] {
+                    let r = theme::chip(ui, &u.icons, None, w, None, ty == v);
+                    theme::mark(ui.ctx(), format!("game:hurt:type:{v}"), r.rect);
+                    if r.clicked() && ty != v {
+                        io_set(actions, id, &[("damagetype", Some(v.to_string()))]);
+                    }
+                }
+            });
+            who(ui, actions, id, &h);
+        }
+        "trigger_push" => {
+            theme::section(ui, "Толкающая зона");
+            ui.add(egui::Label::new(theme::dim(things::kind("push").map(|k| k.what).unwrap_or_default())).wrap());
+            metres_key(ui, actions, id, &h, "speed", 40.0, 1.0, 0.5..=60.0, "в секунду", "game:push:speed");
+            let a: Vec<f32> = h.get("pushdir").unwrap_or("0 0 0").split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let mut up = a.first().copied().unwrap_or(0.0) <= -45.0;
+            let r = ui.checkbox(&mut up, "Вверх, как батут");
+            theme::mark(ui.ctx(), "game:push:up", r.rect);
+            if r.changed() {
+                let y = a.get(1).copied().unwrap_or(0.0);
+                io_set(actions, id, &[("pushdir", Some(crate::doc::fmt_vec3([if up { -90.0 } else { 0.0 }, y, 0.0])))]);
+            }
+            if !up {
+                yaw_key(ui, actions, id, &h, "pushdir", "куда", "game:push:yaw");
+            }
+            who(ui, actions, id, &h);
+        }
+        "trigger_teleport" => {
+            theme::section(ui, "Телепорт");
+            ui.add(egui::Label::new(theme::dim(things::kind("teleport").map(|k| k.what).unwrap_or_default())).wrap());
+            match find_named(ed, h.get("target").unwrap_or("")) {
+                Some((pid, t)) => {
+                    let r = ui.button(format!("Показать выход «{}»", crate::mech::shown_name(&t)));
+                    theme::mark(ui.ctx(), "game:teleport:exit", r.rect);
+                    if r.on_hover_text("Выберет выход: его можно перенести или повернуть").clicked() {
+                        select_point(actions, pid);
+                    }
+                }
+                None => {
+                    let r = ui.colored_label(theme::ERROR, "У телепорта нет выхода: он никуда не переносит.");
+                    theme::mark(ui.ctx(), "game:teleport:noexit", r.rect);
+                }
+            }
+            who(ui, actions, id, &h);
+        }
+        _ if hint.is_some() => {
+            let (tid, t) = hint.unwrap();
+            theme::section(ui, "Подсказка в зоне");
+            ui.add(egui::Label::new(theme::dim(things::kind("hint").map(|k| k.what).unwrap_or_default())).wrap());
+            text_key(ui, actions, tid, &t, "message", "Подсказка", "game:hint:text");
+            let mut s = hnum(&t, "holdtime", 4.0);
+            let r = ui.add(egui::Slider::new(&mut s, 1.0..=20.0).step_by(0.5).suffix(" с").text("на экране"));
+            if committed(&r) {
+                io_set(actions, tid, &[("holdtime", Some(crate::doc::fmt_num(s)))]);
+            }
+            ui.label(theme::faint("Текст видит тот, кто вошёл; снова — не раньше чем через 5 с."));
+        }
+        _ => return false,
+    }
+    fgd_more(ui, u, actions, id, &h, true);
+    theme::rule(ui);
+    true
+}
+
+/// Any other brush class of the game's descriptions that no card speaks for: the card made from them.
+pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView) -> bool {
+    let Some((id, h)) = super::mech::brush_owner(ed, v) else { return false };
+    let lc = h.class().to_ascii_lowercase();
+    if lc == "func_detail" || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
+        return false;
+    }
+    theme::section(ui, &crate::names::class_ru(&lc));
+    fgd_more(ui, u, actions, id, &h, false);
+    theme::rule(ui);
+    true
+}
+
+/// «Кого задевает»: the three ticks of a trigger's spawnflags a beginner needs.
+fn who(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head) {
+    let f = hflags(h);
+    let mut nf = f;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(theme::dim("Кого"));
+        for (bit, w) in [(1, "игроков"), (2, "NPC"), (8, "вещи")] {
+            let mut on = f & bit != 0;
+            let r = ui.checkbox(&mut on, w);
+            theme::mark(ui.ctx(), format!("game:who:{bit}"), r.rect);
+            if r.changed() {
+                nf = things::with_flag(nf, bit, on);
+            }
+        }
+    });
+    if nf != f {
+        io_set(actions, id, &[("spawnflags", Some(nf.to_string()))]);
+    }
+}
+
+/// The card made from the game's descriptions under a hand-made block (folded), or as the card itself.
+pub fn fgd_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, folded: bool) -> bool {
+    let Some(f) = crate::fgd::current() else { return false };
+    let Some(c) = f.class(h.class()) else { return false };
+    if folded {
+        egui::CollapsingHeader::new("Ещё настройки (для опытных)").id_salt(("fgd_more", id)).default_open(false).show(ui, |ui| fgd_card(ui, u, actions, id, h, c));
+    } else {
+        fgd_card(ui, u, actions, id, h, c);
+    }
+    true
+}
+
+/// Every key of the class as the game describes it: a list for choices, a tick for yes/no, ticks for the
+/// flags, a field for the rest. Each control writes only its own key.
+pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, c: &crate::fgd::Class) {
+    let line = c.line();
+    if !line.is_empty() {
+        ui.add(egui::Label::new(theme::faint(line)).wrap()).on_hover_text(&c.desc);
+    }
+    let skip = ["origin", "angles", "classname", "targetname", "parentname", "hammerid", "id"];
+    egui::Grid::new(("fgd", id)).num_columns(2).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
+        for k in c.keys.iter().filter(|k| !skip.contains(&k.name.to_ascii_lowercase().as_str())) {
+            let cur = h.get(&k.name).map(str::to_string);
+            let val = cur.clone().unwrap_or_else(|| k.default.clone());
+            let tip = if k.desc.is_empty() { k.name.clone() } else { format!("{}\n{}", k.desc.replace("\\n", "\n"), k.name) };
+            let r = ui.label(egui::RichText::new(&k.label).size(12.5).color(if cur.is_some() { TEXT } else { TEXT_DIM }));
+            r.on_hover_text(&tip);
+            let mark = format!("fgd:{}", k.name);
+            match k.kind.as_str() {
+                _ if !k.choices.is_empty() => {
+                    let shown = k.choices.iter().find(|(v, _)| v.trim() == val.trim()).map_or_else(|| val.clone(), |(_, l)| l.clone());
+                    let cb = egui::ComboBox::from_id_salt(("fgd_c", id, &k.name)).selected_text(shown).width(ui.available_width().max(120.0) - 4.0).show_ui(ui, |ui| {
+                        for (v, l) in &k.choices {
+                            let r = ui.selectable_label(v.trim() == val.trim(), l);
+                            theme::mark(ui.ctx(), format!("{mark}:{v}"), r.rect);
+                            if r.clicked() && v.trim() != val.trim() {
+                                io_set(actions, id, &[(k.name.as_str(), Some(v.clone()))]);
+                            }
+                        }
+                    });
+                    theme::mark(ui.ctx(), mark, cb.response.rect);
+                }
+                "boolean" => {
+                    let mut on = val.trim() == "1";
+                    let r = ui.checkbox(&mut on, "");
+                    theme::mark(ui.ctx(), mark, r.rect);
+                    if r.changed() {
+                        io_set(actions, id, &[(k.name.as_str(), Some(if on { "1" } else { "0" }.to_string()))]);
+                    }
+                }
+                "color255" => {
+                    let mut rgb = {
+                        let v: Vec<f32> = val.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        if v.len() >= 3 { [v[0] as u8, v[1] as u8, v[2] as u8] } else { [255, 255, 255] }
+                    };
+                    let r = ui.color_edit_button_srgb(&mut rgb);
+                    theme::mark(ui.ctx(), mark, r.rect);
+                    if r.changed() {
+                        io_set(actions, id, &[(k.name.as_str(), Some(format!("{} {} {}", rgb[0], rgb[1], rgb[2])))]);
+                    }
+                }
+                _ => {
+                    let mem = egui::Id::new(("fgd_t", id, k.name.clone()));
+                    let mut buf: String = ui.data_mut(|d| d.get_temp::<(String, String)>(mem)).filter(|(was, _)| *was == val).map(|(_, b)| b).unwrap_or_else(|| val.clone());
+                    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width((ui.available_width() - 4.0).max(80.0)).font(egui::TextStyle::Small));
+                    theme::mark(ui.ctx(), mark, r.rect);
+                    if r.lost_focus() && buf != val {
+                        io_set(actions, id, &[(k.name.as_str(), Some(buf.clone()))]);
+                    }
+                    ui.data_mut(|d| d.insert_temp(mem, (val.clone(), buf)));
+                }
+            }
+            ui.end_row();
+        }
+    });
+    if !c.flags.is_empty() {
+        let f = h.get("spawnflags").and_then(|v| v.trim().parse::<i64>().ok()).map(|v| v.max(0) as u32).unwrap_or_else(|| c.flags.iter().filter(|x| x.on).map(|x| x.bit).sum());
+        let mut nf = f;
+        ui.label(theme::dim("Флажки"));
+        for fl in &c.flags {
+            let mut on = f & fl.bit != 0;
+            let r = ui.checkbox(&mut on, &fl.label);
+            theme::mark(ui.ctx(), format!("fgd:flag:{}", fl.bit), r.rect);
+            if r.changed() {
+                nf = things::with_flag(nf, fl.bit, on);
+            }
+        }
+        if nf != f {
+            io_set(actions, id, &[("spawnflags", Some(nf.to_string()))]);
+        }
+    }
+    let _ = u;
+}
+
 // ------------------------------------------------------------------------------------------ model kind
 
 /// How a model behaves in the game: three choices, each refused when the model cannot do it.
@@ -552,6 +1128,64 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
     }
+    if now == 1 {
+        physics_options(ui, actions, e);
+    }
+    if phy == Some(true) {
+        drop_block(ui, u, actions);
+    }
+}
+
+/// «Набросать» for a model with a collision shape; «Уронить» is on the card's row of actions.
+fn drop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    theme::section(ui, "Падение по физике");
+    ui.horizontal_wrapped(|ui| {
+        let r = theme::chip_key(ui, &u.icons, Some(Icon::PhysScatter), "Набросать", None, false, None).on_hover_text("Копии этой вещи падают россыпью в круге вокруг неё");
+        theme::mark(ui.ctx(), "card:scatter", r.rect);
+        let n = ui.add(egui::DragValue::new(&mut u.thing.scatter_n).range(1..=crate::drop::MAX_COPIES).suffix(" шт."));
+        theme::mark(ui.ctx(), "card:scatter:n", n.rect);
+        ui.label("в круге");
+        let m = ui.add(egui::DragValue::new(&mut u.thing.scatter_m).range(0.0..=60.0).speed(0.1).max_decimals(1).suffix(" м"));
+        theme::mark(ui.ctx(), "card:scatter:m", m.rect);
+        if r.clicked() {
+            let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+            actions.push(Action::Drop(crate::drop::DropReq::Scatter { ids: None, count: u.thing.scatter_n, radius: u.thing.scatter_m * UNITS_PER_M, seed }));
+        }
+    });
+    ui.label(egui::RichText::new("Ложится почти как в игре: игра считает физику немного иначе, и в начале игры вещь может чуть сдвинуться.").size(11.5).color(TEXT_DIM));
+}
+
+/// What a pushable model does at the start and how heavy it is: the spawnflags a beginner asks about.
+fn physics_options(ui: &mut egui::Ui, actions: &mut Actions, e: &Ent) {
+    let f = things::flags(e);
+    let mut nf = f;
+    for (bit, label, tip) in [
+        (1u32, "Ждёт толчка", "Лежит неподвижно, пока её не тронут: не дрожит и не съезжает в начале игры"),
+        (8, "Заморожена", "Не двигается совсем, пока её не освободят физганом или событием"),
+        (4, "Мелочь", "Не сталкивается с игроками и NPC: для мусора и осколков, игре дешевле"),
+        (256, "Не поднять руками", "Игрок не может взять её клавишей «использовать»"),
+    ] {
+        let mut on = f & bit != 0;
+        let r = ui.checkbox(&mut on, label).on_hover_text(tip);
+        theme::mark(ui.ctx(), format!("card:phys:{bit}"), r.rect);
+        if r.changed() {
+            nf = things::with_flag(nf, bit, on);
+        }
+    }
+    let mass = e.get("massScale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|m| *m > 0.0).unwrap_or(1.0);
+    let mut m = mass;
+    let r = ui.add(egui::Slider::new(&mut m, 0.1..=10.0).logarithmic(true).max_decimals(1).suffix("×").text("тяжелее обычного"));
+    theme::mark(ui.ctx(), "card:phys:mass", r.rect);
+    let mut kv = serde_json::Map::new();
+    if nf != f {
+        kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
+    }
+    if committed(&r) && (m - mass).abs() > 0.01 {
+        kv.insert("massScale".into(), serde_json::Value::String(crate::doc::fmt_num((m * 10.0).round() / 10.0)));
+    }
+    if !kv.is_empty() {
+        actions.push(Action::Set { ids: None, model: None, skin: None, class: None, kv: Some(kv) });
+    }
 }
 
 // ------------------------------------------------------------------------------------------ world side
@@ -561,6 +1195,17 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
 pub fn refresh(world: &mut World) {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return };
     let vfs = lib.vfs.clone();
+    if !world.resource::<UiState>().thing.fgd_asked {
+        world.resource_mut::<UiState>().thing.fgd_asked = true;
+        let game = crate::plainbuild::current(world)
+            .and_then(|(l, _)| l.game_dir())
+            .map(|g| crate::app::project::game_root(&g).to_path_buf())
+            .filter(|g| crate::app::project::is_gmod(g))
+            .or_else(crate::app::project::detect_gmod);
+        std::thread::spawn(move || {
+            crate::fgd::of_game(game.as_deref());
+        });
+    }
     let rev = world.resource::<editor::Editor>().revision;
     // the ground's collision is built in the background after opening: a check made before it knows no ground
     let made_on = world.get_resource::<crate::brushes::Brushes>().map_or((rev, 0, false), |b| (rev, b.rev, b.terrain().is_some()));

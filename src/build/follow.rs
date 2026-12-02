@@ -258,6 +258,57 @@ pub fn plinths_along(world: &World, ids: &HashSet<u64>) -> Vec<(u64, Vec<u64>)> 
         .collect()
 }
 
+/// Room groups taken by built parts on the open map: a new group starts above them.
+pub fn free_group(world: &World) -> u64 {
+    // read off the document: the cache of parts may not have caught up with the last change
+    let doc = &world.resource::<Editor>().doc;
+    let used: std::collections::BTreeSet<u64> = doc
+        .heads()
+        .iter()
+        .filter_map(|(_, h)| h.get(parts::KEY).and_then(parts::parse))
+        .filter_map(|b| b.group.and_then(|g| g.strip_prefix('r').and_then(|x| x.parse::<u64>().ok())))
+        .collect();
+    next_free(&used)
+}
+
+/// One past the highest number in use; when that runs past u64 (a hand-written map), the lowest free one.
+fn next_free(used: &std::collections::BTreeSet<u64>) -> u64 {
+    match used.last() {
+        None => 1,
+        Some(n) => n.checked_add(1).unwrap_or_else(|| (1..).find(|k| !used.contains(k)).unwrap_or(1)),
+    }
+}
+
+/// A whole part's recipe carried by a rigid motion, as for a part copied off the map and back (a prefab).
+/// `groups` gives the copy room groups of its own: old group to new, the next free number. Also the leaf
+/// tags of its openings, old to new. None when the motion tilts the part: it is then a plain brush.
+pub fn carry_recipe(recipe: &str, m: &Rigid, groups: Option<(&mut HashMap<String, String>, &mut u64)>) -> Option<(String, Vec<(String, String)>)> {
+    let built = parts::parse(recipe)?;
+    let (f, dz, mir) = flat_motion(m)?;
+    let part = if mir { mirrored(&built.part, &f, dz) } else { moved(&built.part, &f, dz) };
+    let group = match (built.group.clone(), groups) {
+        (Some(g), Some((map, next))) => Some(
+            map.entry(g)
+                .or_insert_with(|| {
+                    let x = format!("r{next}");
+                    *next += 1;
+                    x
+                })
+                .clone(),
+        ),
+        (g, _) => g,
+    };
+    let mut tags = Vec::new();
+    if let (Part::Wall(a), Part::Wall(b)) = (&built.part, &part) {
+        for (oa, ob) in a.openings.iter().zip(&b.openings) {
+            if oa.leaf {
+                tags.push((leaf::tag(a, oa), leaf::tag(b, ob)));
+                tags.push((leaf::legacy_tag(a, oa), leaf::tag(b, ob)));
+            }
+        }
+    }
+    Some((parts::format(&Built { part, group }), tags))
+}
 /// Brings the recipes of the built parts touched by an ordinary brush change in line with it. `m`: the
 /// rigid motion of the change, when it is one. Returns the changes to apply and the new ids of brushes
 /// that had to move to a new entity (old id → new id), for the selection, and how many parts on the map
@@ -510,6 +561,34 @@ mod tests {
     use crate::build::roof::Roof;
     use crate::build::site::{Fence, Ramp, Stair};
 
+    #[test]
+    fn group_numbers_do_not_run_over() {
+        let used = |v: &[u64]| v.iter().copied().collect::<std::collections::BTreeSet<u64>>();
+        assert_eq!(next_free(&used(&[])), 1);
+        assert_eq!(next_free(&used(&[1, 7])), 8);
+        assert_eq!(next_free(&used(&[1, 2, u64::MAX])), 3);
+    }
+
+    #[test]
+    fn a_copied_room_gets_groups_of_its_own() {
+        let w = Wall { a: [0.0, 0.0], b: [256.0, 0.0], bottom: 0.0, base: 0.0, top: 128.0, t: 12.0, mats: Mats { out: "A".into(), inn: "B".into(), edge: "C".into() }, openings: vec![Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: true, flip: false }], crenel: 0.0 };
+        let r = parts::format(&Built { part: Part::Wall(w.clone()), group: Some("r3".into()) });
+        let other = parts::format(&Built { part: Part::Wall(Wall { a: [256.0, 0.0], b: [256.0, 256.0], ..w.clone() }), group: Some("r3".into()) });
+        let m = Rigid::translate([1000.0, 0.0, 0.0]);
+        let (mut map, mut next) = (HashMap::new(), 7u64);
+        let (a, tags) = carry_recipe(&r, &m, Some((&mut map, &mut next))).unwrap();
+        let (b, _) = carry_recipe(&other, &m, Some((&mut map, &mut next))).unwrap();
+        let (a, b) = (parts::parse(&a).unwrap(), parts::parse(&b).unwrap());
+        assert_eq!(a.group.as_deref(), Some("r7"));
+        assert_eq!(b.group.as_deref(), Some("r7"), "parts of one room stay one room");
+        assert_eq!(next, 8);
+        let Part::Wall(aw) = &a.part else { panic!() };
+        assert_eq!(aw.a, [1000.0, 0.0]);
+        assert!(tags.iter().any(|(o, n)| o == &leaf::tag(&w, &w.openings[0]) && n == &leaf::tag(aw, &aw.openings[0])));
+        // kept as it is when the piece is only being written down
+        let (k, _) = carry_recipe(&r, &Rigid::translate([0.0, 0.0, 0.0]), None).unwrap();
+        assert_eq!(parts::parse(&k).unwrap().group.as_deref(), Some("r3"));
+    }
     /// Where the vertical line through `p` is inside the brushes: merged (bottom, top) spans.
     fn column(brushes: &[Vec<SideSpec>], p: V2) -> Vec<(f64, f64)> {
         let mut spans: Vec<(f64, f64)> = Vec::new();

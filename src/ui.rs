@@ -48,6 +48,7 @@ mod start;
 pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
+mod prefabs;
 pub(crate) mod mech;
 pub(crate) mod typing;
 pub(crate) mod toolgroups;
@@ -96,6 +97,8 @@ pub enum Tool {
     Light,
     /// «Игровые»: a game thing of the kind chosen in its panel.
     Thing,
+    /// «Мои заготовки»: the prefab in hand by its file name, none while choosing.
+    Prefab(String),
     Scatter,
     Erase,
     Foliage,
@@ -126,7 +129,8 @@ impl Tool {
             Tool::Rotate => ("Повернуть", "{mouse:drag} за кольцо — повернуть; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "{mouse:left} по земле, {mouse:wheel} — поворот, выше — потом стрелкой вверх, Esc — хватит"),
             Tool::Light => ("Свет", "{mouse:left} — поставить источник, выше или ниже — потом стрелкой, Esc — хватит"),
-            Tool::Thing => ("Игровые", "{mouse:left} по месту — поставить выбранную вещь, Esc — хватит"),
+            Tool::Thing => ("Игровые", "{mouse:left} по месту — поставить выбранную вещь, R — повернуть, Esc — хватит"),
+            Tool::Prefab(_) => ("Заготовка", "{mouse:left} по земле или стене — поставить копию, R — повернуть, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле — рассыпать; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "{mouse:drag} по земле — стереть; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "{mouse:drag} по земле — сажать; Shift — стереть, Alt + {mouse:left} — взять модель, {mouse:wheel} — размер"),
@@ -222,6 +226,7 @@ pub struct UiState {
     confirm_exit: bool,
     pub lamp: crate::lamp::Lamp,
     pub thing: things::ThingUi,
+    pub prefab: prefabs::PrefabUi,
     pub mech: mech::MechUi,
     num: NumEdit,
     drag: Option<bool>,
@@ -392,6 +397,7 @@ impl UiState {
             confirm_exit: false,
             lamp: Default::default(),
             thing: Default::default(),
+            prefab: Default::default(),
             mech: Default::default(),
             num: NumEdit::default(),
             drag: None,
@@ -776,7 +782,7 @@ pub(crate) fn cam_control(
     };
     if notches != 0.0 && !ui.over_ui {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if (matches!(ui.tool, Tool::Place(_)) || (ui.tool == Tool::Thing && ui.thing.kind == "spawn")) && !looking {
+        if matches!(ui.tool, Tool::Place(_) | Tool::Prefab(_) | Tool::Thing) && !looking {
             let step = view.place_turn_step();
             ui.place_yaw = (ui.place_yaw + notches.signum() * step).rem_euclid(360.0);
         } else if ui.tool == Tool::Foliage && !looking {
@@ -1052,7 +1058,7 @@ fn hotkeys(
 /// caps on buttons leave them out, so a cap never promises a key the tool would take.
 fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     let mut v = Vec::new();
-    if matches!(u.tool, Tool::Place(_) | Tool::Thing) {
+    if matches!(u.tool, Tool::Place(_) | Tool::Thing | Tool::Prefab(_)) {
         v.extend([KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyR]);
     }
     // the build tool turns its roof ridge with R, the terrain stamp turns with it too
@@ -1104,7 +1110,7 @@ pub fn toast(world: &mut World, msg: &str) {
 
 /// A key the tool in hand keeps. The build tool and the build strip read theirs themselves.
 fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
-    let place = matches!(u.tool, Tool::Place(_) | Tool::Thing);
+    let place = matches!(u.tool, Tool::Place(_) | Tool::Thing | Tool::Prefab(_));
     let trail = u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Trail;
     match code {
         KeyCode::KeyZ if place => u.place_yaw = (u.place_yaw - view.place_turn_step()).rem_euclid(360.0),
@@ -1614,6 +1620,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     world.resource_mut::<UiState>().cursor = ray.map(|r| r.0);
+    // a click in the view would pick or move things while they fall
+    if world.resource::<crate::drop::Dropping>().active() {
+        if buttons.just_pressed(MouseButton::Left) && !over_ui {
+            crate::ui::modebar::say(world, crate::drop::WAIT.into(), None);
+        }
+        return;
+    }
     let gizmo_busy = world.resource::<UiState>().hd.busy();
     let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     if tool != Tool::Block && world.resource::<UiState>().block_seen {
@@ -1820,6 +1833,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
             let yaw = world.resource::<UiState>().place_yaw;
             things::viewport(world, if over_ui { None } else { hit }, clicked, yaw);
+        }
+        Tool::Prefab(_) => {
+            let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
+            let yaw = world.resource::<UiState>().place_yaw;
+            prefabs::viewport(world, if over_ui { None } else { hit }, clicked, yaw);
         }
         Tool::Scatter | Tool::Erase => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -2457,7 +2475,16 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
         if let Some((o, a, n)) = ui.thing.ghost {
             let k = ui.thing.kind();
             let c = Color::srgb(1.0, 0.82, 0.2);
+            let mount = ui.thing.mount();
+            let other = ui.thing.kind == crate::things::OTHER;
             match k.key {
+                _ if matches!(mount, crate::things::Mount::Zone(_)) => {
+                    let crate::things::Mount::Zone(s) = mount else { unreachable!() };
+                    things::draw_zone_ghost(&mut gizmos, o, s, a[1], if other { "" } else { k.key }, c);
+                }
+                _ if other => {
+                    gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
+                }
                 "spawn" => things::draw_spawn(&mut gizmos, o, scene::view_dir(0.0, a[1]), c),
                 "sound" => {
                     gizmos.sphere(Isometry3d::from_translation(o), 8.0, c);
@@ -2474,6 +2501,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    prefabs::draw_ghost(&mut gizmos, &ui, ui.place_yaw);
     lift::gizmos(&ui.lift, &mut gizmos);
     if ui.tool == Tool::Light {
         if let Some(o) = ui.ghost_origin {
@@ -3361,6 +3389,13 @@ fn ui_system(
             let out = egui::ScrollArea::vertical().id_salt("thing_panel").max_height(h).show(ui, |ui| frame.show(ui, |ui| things::tool_panel(ui, u, &mut actions, &lib.vfs, playing.as_deref())));
             theme::mark(ui.ctx(), "thing:panel", out.inner_rect);
         }
+        if let Tool::Prefab(_) = &u.tool {
+            let can_save = !sel.ids.is_empty() || brush_view.is_some_and(|v| v.count > 0);
+            let h = (ui.available_height() * 0.62).max(220.0);
+            let out = egui::ScrollArea::vertical().id_salt("prefab_panel").max_height(h).show(ui, |ui| prop::frame().show(ui, |ui| prefabs::tool_panel(ui, u, &mut actions, can_save)));
+            theme::mark(ui.ctx(), "prefab:panel", out.inner_rect);
+        }
+        prefabs::dialog(ui.ctx(), u, &mut actions);
         things::cursor_hint(ui.ctx(), u);
         if u.tool == Tool::Block {
             prop::frame().show(ui, |ui| {
@@ -3996,7 +4031,8 @@ fn ui_system(
         actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);
         actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));
         actions.ui_report["foliage"] = serde_json::json!({"models": u.foliage.models, "preset": u.foliage.preset, "own": u.foliage.own});
-        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
+        actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "class": u.thing.class(), "fgd": crate::fgd::current().map(|f| f.list().len()), "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
+        actions.ui_report["prefab"] = prefabs::report(u);
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);

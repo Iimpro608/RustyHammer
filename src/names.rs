@@ -107,7 +107,17 @@ pub fn class_ru(class: &str) -> String {
         "logic_auto" => "Запуск при загрузке карты",
         "point_template" => "Образец для починки",
         "math_counter" => "Счёт нажатий",
+        "item_healthkit" => "Аптечка",
+        "item_healthvial" => "Аптечка, малая",
+        "item_battery" => "Броня",
+        "item_healthcharger" => "Зарядник здоровья",
+        "item_suitcharger" => "Зарядник брони",
+        "point_message" => "Надпись в воздухе",
+        "game_text" => "Текст на экране",
         _ => {
+            if let Some((k, v)) = crate::things::variant_of(&c) {
+                return format!("{}: {v}", k.label);
+            }
             if let Some(r) = c.strip_prefix("trigger_") {
                 return format!("Триггер {r}");
             }
@@ -143,6 +153,17 @@ pub fn icon_of(class: &str, has_model: bool) -> Icon {
         "env_spark" => Icon::EntSpark,
         "env_cubemap" => Icon::EntCubemap,
         "info_particle_system" => Icon::EntParticles,
+        "item_healthkit" | "item_healthvial" => Icon::EntHealth,
+        "item_battery" => Icon::EntArmor,
+        "item_healthcharger" | "item_suitcharger" => Icon::EntCharger,
+        "trigger_teleport" | "info_teleport_destination" | "info_target_teleport" => Icon::EntTeleport,
+        "trigger_hurt" => Icon::EntHurt,
+        "trigger_push" => Icon::EntPush,
+        "point_message" => Icon::EntText,
+        "game_text" | "env_hudhint" | "env_message" => Icon::EntHint,
+        _ if c.starts_with("weapon_") => Icon::EntWeapon,
+        _ if c.starts_with("item_ammo") || c.starts_with("item_box_") || c == "item_rpg_round" => Icon::EntAmmo,
+        _ if c.starts_with("npc_") => Icon::EntNpc,
         _ if has_model => Icon::EntProp,
         _ => Icon::EntGeneric,
     }

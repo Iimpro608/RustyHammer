@@ -1070,7 +1070,7 @@ impl Index {
 /// Keys that hold another thing's name; a rename follows them.
 /// Keys that hold another thing's name: a rename follows into them. A template names what it copies; the
 /// helpers of «Восстанавливается» and of a carrying zone name the thing they serve.
-const NAME_REFS: &[&str] = &[
+pub const NAME_REFS: &[&str] = &[
     "parentname", "target", "slavename", "chainstodoor", "Template01", "Template02", "Template03", "Template04", "Template05", "Template06", "Template07", "Template08",
     "Template09", "Template10", "Template11", "Template12", "Template13", "Template14", "Template15", "Template16", crate::mechfix::OF_KEY, crate::mechzone::DEST_OF,
 ];

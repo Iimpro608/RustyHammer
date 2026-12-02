@@ -514,6 +514,8 @@ fn main() {
                 },
                 present_mode: PresentMode::AutoVsync,
                 visible: !hidden,
+                // a check's window comes up behind the window someone works in
+                focused: !input::port_only(),
                 ..default()
             }),
             close_when_requested: false,

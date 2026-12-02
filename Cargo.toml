@@ -37,6 +37,7 @@ arboard = "3.7"
 
 [target.'cfg(windows)'.dependencies]
 clipboard-win = "5.4"
+raw-window-handle = "0.6"
 
 [profile.dev]
 opt-level = 1

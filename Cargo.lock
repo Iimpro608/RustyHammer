@@ -5109,6 +5109,7 @@ dependencies = [
  "flate2",
  "image",
  "lzma-rs",
+ "raw-window-handle",
  "rayon",
  "resvg",
  "rfd",

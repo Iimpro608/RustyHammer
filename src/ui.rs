@@ -3812,7 +3812,7 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
 fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: Option<&std::sync::Arc<crate::vfs::Vfs>>) {
     if u.outline.edit.is_some() {
         prop::title(ui, "Правка углов блока");
-        prop::note(ui, "Тяните угол — он встанет по сетке, с Ctrl — без сетки. Щелчок по стороне — новый угол. Backspace или Delete — убрать угол под мышью. Каждая правка — один шаг, Ctrl+Z её вернёт. Красный контур — так нельзя, причина у мыши.");
+        prop::note(ui, "Тяните угол — он встанет по сетке, с Ctrl — без сетки. Потяните сторону — появится новый угол. Backspace или Delete — убрать угол под мышью. Каждая правка — один шаг, Ctrl+Z её вернёт. Красный контур — так нельзя, причина у мыши.");
         let b = ui.button("Готово").on_hover_text("Закончить правку углов (Esc)");
         theme::mark(ui.ctx(), "outline:done", b.rect);
         if b.clicked() {

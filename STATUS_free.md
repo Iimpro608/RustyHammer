@@ -155,6 +155,18 @@ editor at a time through ownport.
 - Frames looked at: card with «Править углы» (three icons), corner drag ghost, red crossing ghost with the
   reason, Alt height line with metres, plain-build note after the cut, the hut and the house from low.
 
+### Outline block after review (02.12)
+- «Зеркально по высоте» keeps the recipe: `polyblock::moved` takes a z flip (levels transformed and sorted,
+  corners kept) and refuses only a real tilt; unit test in `the_recipe_follows_the_block`.
+- A side pressed grabs a new corner under the mouse; let go without moving, nothing changes and no step is
+  made (it used to stay drawn and vanish). Hints say «потяните сторону — появится новый угол».
+- Deleting some pieces of an outline block sets its `rh_outline` to `plain` in the same undo step (brush op
+  `delete`), so the rest is an ordinary build for the right reason.
+- Unit tests 401 / 0 (2 ignored); free_outline 123 ok / 0 fail (new: side press-release no corner and no
+  step, press-drag one step; mirror by height → still «Править углы», a corner drags after it; one piece
+  deleted → outline dropped, Ctrl+Z brings it back), free_mirror 9 / 0, ux_lesson_blocks 20 / 0, all at 1.0.
+  Frames looked at: the mirrored L with «Править углы», the card after a piece deleted.
+
 Next step: outlines on a wall or roof face, curved sides; after the merge with `shape`, take
 `points::Points` for the corner input. Arches smoothing.
 

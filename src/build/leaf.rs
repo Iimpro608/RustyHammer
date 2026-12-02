@@ -124,6 +124,19 @@ pub fn leaf_ent(vfs: &crate::vfs::Vfs, w: &Wall, o: &Opening) -> Option<Ent> {
     Some(e)
 }
 
+/// The leaf of a hole in a plain block: the same model and keys as a wall's, without the tag that ties it
+/// to a wall of «Строить».
+pub fn plain_leaf(vfs: &crate::vfs::Vfs, kind: &str, origin: [f32; 3], yaw: f64) -> Option<Ent> {
+    let path = model_for(kind)?;
+    let (_, stat) = model_info(vfs, path)?;
+    if kind == "door" {
+        let mut e = door_ent(path, origin, yaw as f32, "");
+        e.remove(KEY);
+        return Some(e);
+    }
+    Some(crate::editor::new_prop(if stat { "prop_static" } else { "prop_dynamic" }, path, origin, [0.0, yaw as f32, 0.0], 0))
+}
+
 /// Origin and yaw of a leaf model with bounds `b` in opening `o`.
 pub(crate) fn placement(w: &Wall, o: &Opening, b: &Box3) -> ([f32; 3], f64) {
     let d = w.dir();

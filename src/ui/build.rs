@@ -466,15 +466,9 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
 fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
     let editing = b.kind == Kind::Edit;
     if editing {
-        if let (None, Some((_, Some(why)))) = (&b.sel, b.plain.clone()) {
-            prop::section(ui, "Блок");
-            let r = prop::note(ui, format!("Этот блок не стена и не пол по форме: {why}. Его размер, углы, срезы и проёмы — на карточке блока."));
-            theme::mark(ui.ctx(), "build:plain_note", r.rect);
-            return;
-        }
         let Some(s) = b.sel.clone() else {
             prop::section(ui, "Править");
-            prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет."));
+            prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет. Любой другой блок нажатием выбирается, как в «Выборе»: его размер — на его карточке."));
             return;
         };
         prop::section(ui, &s.label);

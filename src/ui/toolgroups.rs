@@ -115,10 +115,11 @@ const fn tm(id: &'static str, group: Group, cmd: Cmd, icon: Icon, label: &'stati
 }
 
 /// The mode the tool in hand is in, in the codes of [`ToolDef::mode`].
-pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind) -> Option<&'static str> {
+pub fn mode_now(tool: &Tool, brush: crate::sculpt::Brush, kind: Kind, hole: bool) -> Option<&'static str> {
     match tool {
         Tool::Build => Some(kind.code()),
         Tool::Terrain => Some(if matches!(brush, crate::sculpt::Brush::Paint | crate::sculpt::Brush::Auto) { "paint" } else { "sculpt" }),
+        Tool::ShapeCut => Some(if hole { "hole" } else { "shape" }),
         _ => None,
     }
 }
@@ -161,9 +162,11 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; тяните — размер", true, false),
     t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "Тяните по сетке, чтобы создать выбранную форму", false, false),
     t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Тяните угол или точку ребра выбранного блока; Alt — вверх и вниз", false, false),
-    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Проведите линию поперёк выбранного блока — он распадётся на два", false, false),
+    t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "Два щелчка по любой грани блока — линия разреза; тяните вверх-вниз — наклон. Оставьте обе части или щёлкните ненужную", false, false),
+    t("tool.bevel", Group::Build, Cmd::ToolBevel, Icon::ToolBevel, "Срезать угол", "Нажмите на ребро блока и тяните поперёк грани: угол срежется ровно или скруглится", false, false),
+    tm("tool.hole", Group::Build, Cmd::ToolHole, Icon::Hole, "Отверстие", "Круглая, квадратная или арочная дыра в блоке: щелчок в середине, тяните — размер; насквозь или на глубину", false, "hole"),
     t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::BuildStairs, "Приставная", "Тяните по стене снизу вверх — лестница, по которой игрок залезает", false, false),
-    t("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, false),
+    tm("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, "shape"),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф». Ведите по земле с зажатой кнопкой: поднять, опустить, сгладить, выровнять; колесо — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "Ведите по земле: второй слой текстуры (трава, грязь, камень); колесо — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),

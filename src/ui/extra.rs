@@ -167,8 +167,24 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolBlock => u.tool = Tool::Block,
         Cmd::ToolVertex => u.tool = Tool::Vertex,
         Cmd::ToolClip => u.tool = Tool::Clip,
+        Cmd::ToolBevel => u.tool = Tool::Bevel,
+        Cmd::ToolHole => {
+            u.tg.mode_req = None;
+            u.shape.reset();
+            u.shape.hole = true;
+            if !matches!(u.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
+                u.shape.kind = crate::shapecut::Kind::Circle;
+            }
+            u.tool = Tool::ShapeCut;
+        }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
-        Cmd::ToolShapeCut => u.tool = Tool::ShapeCut,
+        Cmd::ToolShapeCut => {
+            u.tg.mode_req = None;
+            // a shape put down in the other mode is not carried over, as «Отверстие» does the other way
+            u.shape.reset();
+            u.shape.hole = false;
+            u.tool = Tool::ShapeCut;
+        }
         Cmd::ToolLadder => u.tool = Tool::Ladder,
         Cmd::ToolDecal => u.tool = Tool::Decal,
         Cmd::ToolScatter | Cmd::ToolPlace | Cmd::ToolFoliage => {
@@ -907,7 +923,7 @@ fn arrange_menu(ui: &mut egui::Ui, n: usize, out: &mut Vec<Cmd>) {
                 }
             });
         };
-        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y")], out);
+        row(ui, "Зеркально", 1, &[(Cmd::MirrorX, "по X"), (Cmd::MirrorY, "по Y"), (Cmd::MirrorZ, "по высоте")], out);
         row(ui, "Выровнять по X", 2, &[(Cmd::AlignXMin, "к хвосту"), (Cmd::AlignXMid, "середины"), (Cmd::AlignXMax, "к острию")], out);
         row(ui, "Выровнять по Y", 2, &[(Cmd::AlignYMin, "к хвосту"), (Cmd::AlignYMid, "середины"), (Cmd::AlignYMax, "к острию")], out);
         row(ui, "По высоте", 2, &[(Cmd::AlignZMin, "низ к низу")], out);

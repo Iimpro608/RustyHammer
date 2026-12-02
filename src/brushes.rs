@@ -176,6 +176,8 @@ pub struct BrushSel {
     /// Brushes a hand edit just turned from built parts into plain ones, and how many parts: the card
     /// says so while they stay selected.
     pub released: Option<(BTreeSet<u64>, usize)>,
+    /// Pieces of an outline block a hand edit just made plain: the card says so while they stay selected.
+    pub outline_plain: Option<BTreeSet<u64>>,
     last_click: Option<(Instant, u64)>,
     /// The brush «Вычесть» cuts out of the others: the one picked last, or the one «Поменять» chose.
     pub cutter: Option<u64>,
@@ -325,6 +327,8 @@ pub struct BrushView {
     pub cutter: Option<u64>,
     /// One brush with a level top: a typed height moves that top.
     pub flat_top: bool,
+    /// One brush: its turn about the vertical and its width, depth and height along that turn.
+    pub own: Option<(f64, [f64; 3])>,
     /// The selection is the walls «Сделать полым» made, this thick.
     pub hollowed: Option<f64>,
     /// Classnames of the selected brushes' owners («мир» for the world), with counts.
@@ -349,6 +353,37 @@ pub struct BrushView {
     pub ask_delete: Option<(usize, usize, usize)>,
     /// Things that stay although they stand walled in by the selection: a yard.
     pub doubtful_ids: Vec<u64>,
+    /// The selection is all of one outline block.
+    pub outline: Option<OutlineView>,
+    /// A hand edit just made the selected outline block plain.
+    pub outline_plain: bool,
+}
+
+/// An outline block on the card: its outline and level, and whether its corners can still be edited.
+#[derive(Clone, Debug, Default)]
+pub struct OutlineView {
+    pub pts: Vec<crate::build::geom::V2>,
+    pub z0: f64,
+    pub z1: f64,
+    pub editable: bool,
+}
+
+/// The outline block `ids` are, when they are all the pieces of one: what its recipe says, or a plain one
+/// (cut or reshaped since) with no outline.
+pub fn outline_view(ed: &Editor, ids: &BTreeSet<u64>) -> Option<OutlineView> {
+    let first = *ids.iter().next()?;
+    let o = ed.doc.solid_owner(first)?;
+    let e = o.entity()?;
+    let kv = ed.doc.owner_kv(o)?;
+    let raw = kv.iter().find(|(k, _)| k == crate::polyblock::KEY)?.1.clone();
+    let all: BTreeSet<u64> = ed.doc.solids().filter(|(_, so)| so.entity() == Some(e)).map(|(s, _)| s).collect();
+    if all != *ids {
+        return None;
+    }
+    let Some(r) = crate::polyblock::parse(&raw) else { return Some(OutlineView::default()) };
+    let texts: Vec<&str> = all.iter().filter_map(|s| ed.doc.solid(*s)).collect();
+    let editable = crate::polyblock::fits(&r, &texts);
+    Some(OutlineView { pts: r.pts, z0: r.z0, z1: r.z1, editable })
 }
 
 /// A hollowed block looks the same from outside: its emptiness is drawn through the walls for a moment.
@@ -482,6 +517,9 @@ pub struct BrushReq {
     /// «delete» from the interface: with things inside, ask first instead of deleting.
     #[serde(default)]
     pub ask: Option<bool>,
+    /// «clip»: what to keep, "both" (default), "left" or "right" of the line seen from outside the face.
+    #[serde(default)]
+    pub keep: Option<String>,
 }
 
 /// Material of a new block when none is given: plain stone from the stock HL2 content, which every GMod has.
@@ -571,16 +609,85 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
     let (solids, leaves, renames, parts) = release_parts(world, solids);
     let mechs = crate::mech::owners_moving(world, &solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect());
+    // an outline block cut or reshaped by hand is no longer the block its outline makes
+    let outlines: BTreeSet<u64> = {
+        let ed = world.resource::<Editor>();
+        solids.iter().filter_map(|(_, _, o)| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| crate::polyblock::recipe_of(&kv).is_some()))).collect()
+    };
     editor::apply_mixed(world, label, leaves, solids)?;
     // a reshaped hinged door keeps its hinge on the same edge
-    let (heads, _) = crate::mech::moved_heads(world, mechs.into_iter().map(|m| m.partly()).collect(), &brushedit::Rigid::translate([0.0; 3]));
+    let (mut heads, _) = crate::mech::moved_heads(world, mechs.into_iter().map(|m| m.partly()).collect(), &brushedit::Rigid::translate([0.0; 3]));
+    for e in &outlines {
+        let Some(before) = world.resource::<Editor>().doc.head(*e) else { continue };
+        let mut h = heads.iter().find(|x| x.0 == *e).map_or_else(|| before.clone(), |x| x.2.clone());
+        h.set(crate::polyblock::KEY, crate::polyblock::PLAIN.to_string());
+        heads.retain(|x| x.0 != *e);
+        heads.push((*e, before, h));
+    }
     editor::join_heads(world, heads)?;
     let ids: Vec<u64> = ids.iter().map(|id| *renames.get(id).unwrap_or(id)).collect();
+    if !outlines.is_empty() {
+        world.resource_mut::<BrushSel>().outline_plain = Some(ids.iter().copied().collect());
+    }
     if parts > 0 {
         crate::build::refresh(world);
         world.resource_mut::<BrushSel>().released = Some((ids.iter().copied().collect(), parts));
     }
     Ok((ids, parts))
+}
+
+/// The brushes `ids` cut by `pl`, keeping "both" parts or only the "left" or "right" one. A brush the plane
+/// does not cross stays as it is. Returns the changes, the brushes after them, and how many were cut.
+fn clip_solids(world: &mut World, ids: &[u64], pl: &crate::freecut::CutPlane, keep: &str) -> Result<(Vec<SolidChange>, Vec<u64>, usize), String> {
+    let mut solids = Vec::new();
+    let mut pieces = Vec::new();
+    let mut cut = 0;
+    let mut why: Option<String> = None;
+    let mut ed = world.resource_mut::<Editor>();
+    for id in ids {
+        let (Some(text), Some(owner)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
+        let (l, r) = match crate::freecut::split(&text, pl, &mut || ed.doc.alloc_id()) {
+            Ok(x) => x,
+            Err(e) => {
+                why = Some(e);
+                continue;
+            }
+        };
+        let (Some(l), Some(r)) = (l, r) else {
+            pieces.push(*id);
+            continue;
+        };
+        let kept: Vec<&String> = match keep {
+            "left" => vec![&l],
+            "right" => vec![&r],
+            _ => vec![&l, &r],
+        };
+        if let Some(f) = kept.iter().find_map(|t| crate::freecut::fault(t)) {
+            return Err(format!("Не разрезано: {f}"));
+        }
+        cut += 1;
+        match keep {
+            "left" => {
+                solids.push((*id, Some(l), owner));
+                pieces.push(*id);
+            }
+            "right" => {
+                solids.push((*id, Some(r), owner));
+                pieces.push(*id);
+            }
+            _ => {
+                let nid = ed.doc.alloc_id();
+                let r = crate::reshape::with_new_ids(&r, nid, || ed.doc.alloc_id());
+                solids.push((*id, Some(l), owner.clone()));
+                solids.push((nid, Some(r), owner));
+                pieces.extend([*id, nid]);
+            }
+        }
+    }
+    if cut == 0 {
+        return Err(format!("Не разрезано: {}", why.as_deref().unwrap_or("линия не проходит через выбранные блоки")));
+    }
+    Ok((solids, pieces, cut))
 }
 
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
@@ -1562,6 +1669,12 @@ fn refresh_view(world: &mut World) {
     v.doubtful_ids = doubtful;
     v.cutter = s.cutter(b);
     v.hollowed = s.hollowed.as_ref().filter(|(ids, _)| *ids == s.ids).map(|x| x.1);
+    v.outline = outline_view(world.resource::<Editor>(), &s.ids);
+    v.outline_plain = s.outline_plain.as_ref().is_some_and(|ids| *ids == s.ids);
+    // an outline block is one thing: its pieces are not blocks to merge or to cut out of each other
+    if v.outline.is_some() {
+        v.cutter = None;
+    }
     // one brush, or pieces of one wall: that wall's openings
     if let Some(first) = s.ids.iter().next().copied().filter(|_| s.ids.len() <= 64) {
         if let Some(w) = crate::openings::wall_of(b, world.resource::<Editor>(), first) {
@@ -1615,6 +1728,7 @@ fn refresh_view(world: &mut World) {
     if s.ids.len() == 1 {
         let id = *s.ids.iter().next().unwrap();
         v.flat_top =world.resource::<Editor>().doc.solid(id).and_then(brushedit::parse).is_some_and(|solid| crate::brush::solid_faces(&solid).0.iter().any(|f| f.normal[2] > 0.999));
+        v.own = world.resource::<Editor>().doc.solid(id).filter(|t| !brushedit::has_disp(t)).and_then(crate::reshape::own_frame).map(|(yaw, size, _)| (yaw, size));
     }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
         v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
@@ -2045,6 +2159,14 @@ pub fn turn_pivot(world: &World) -> Option<[f64; 3]> {
     Some([r((lo[0] + hi[0]) / 2.0), r((lo[1] + hi[1]) / 2.0), lo[2].round()])
 }
 
+/// The turning point chosen by hand for the selection as it is, or none for the middle.
+pub fn set_turn_pivot(world: &mut World, pivot: Option<[f64; 3]>) {
+    match pivot {
+        Some(p) => remember_turn(world, p),
+        None => world.resource_mut::<BrushSel>().turned = None,
+    }
+}
+
 fn remember_turn(world: &mut World, pivot: [f64; 3]) {
     let ids = world.resource::<BrushSel>().ids.clone();
     let bx = world.resource::<Brushes>().bounds(&ids);
@@ -2052,8 +2174,11 @@ fn remember_turn(world: &mut World, pivot: [f64; 3]) {
 }
 
 fn commit(world: &mut World, label: &str, m: &Rigid) -> ActionResult {
-    let ids: Vec<u64> = world.resource::<BrushSel>().ids.iter().copied().collect();
-    commit_moves(world, label, vec![(ids, *m)], true)
+    let before = world.resource::<BrushSel>().ids.clone();
+    let ids: Vec<u64> = before.iter().copied().collect();
+    let v = commit_moves(world, label, vec![(ids, *m)], true)?;
+    crate::repeat::moved_brushes(&before, &world.resource::<BrushSel>().ids, m);
+    Ok(v)
 }
 
 /// Each group of brushes moved by its own motion, all in one step. Things carried along all go with the one
@@ -2386,10 +2511,15 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (pl, _) = crate::shapecut::face_of(&text, n).ok_or("Выберите грань обычного блока (не рельефа)")?;
             let outline = crate::shapecut::drawn(&pts.iter().map(|p| pl.uv(*p)).collect::<Vec<_>>())?;
             let mut temp = 1_000_000_000u64;
-            let cut = crate::shapecut::cut(&text, pl.n, &outline, outcome, &mut || {
+            let mut fresh = || {
                 temp += 1;
                 temp
-            })?;
+            };
+            // dist: «Отверстие» to that depth (0 or none: right through)
+            let cut = match r.dist.filter(|d| *d > 0.0) {
+                Some(depth) if outcome == crate::shapecut::Outcome::Hole => crate::shapecut::cut_to_depth(&text, pl.n, &outline, depth, &mut fresh)?,
+                _ => crate::shapecut::cut(&text, pl.n, &outline, outcome, &mut fresh)?,
+            };
             let (changes, made) = {
                 let mut ed = world.resource_mut::<Editor>();
                 let mut changes: Vec<SolidChange> = vec![(id, None, owner)];
@@ -2401,7 +2531,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
                 (changes, made)
             };
-            let label = if outcome == crate::shapecut::Outcome::Hole { "Вырезать дыру" } else { "Оставить только форму" };
+            let label = match (outcome, r.dist) {
+                (crate::shapecut::Outcome::Hole, Some(_)) => "Отверстие",
+                (crate::shapecut::Outcome::Hole, None) => "Вырезать дыру",
+                _ => "Оставить только форму",
+            };
             let (made, parts) = apply_hand_edit(world, label, changes, &made)?;
             select(world, made.clone(), false, made.first().copied(), None);
             let mut v = info(world)?;
@@ -2568,7 +2702,8 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     let lo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
                     let hi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
                     let pts = crate::reshape::shape_points(shape, lo, hi, r.sides.unwrap_or(8)).ok_or_else(|| format!("box: shape is one of {}", crate::reshape::SHAPES.map(|s| s.0).join(", ")))?;
-                    crate::reshape::solid_from_points(&pts, &mat, || ed.doc.alloc_id()).ok_or("Фигура не вышла: основание слишком мало для стольких сторон")?
+                    let t = crate::reshape::solid_from_points(&pts, &mat, || ed.doc.alloc_id()).ok_or("Фигура не вышла: основание слишком мало для стольких сторон")?;
+                    if shape == "cylinder" { crate::reshape::smooth_round(&t) } else { t }
                 };
                 let sid = brushedit::key_id(&text).ok_or("box: no id")?;
                 let owner = if r.detail.unwrap_or(true) {
@@ -2588,6 +2723,103 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["created"] = json!(sid);
             Ok(v)
         }
+        "outline" => {
+            let pts = r.from.filter(|p| p.len() >= 3).ok_or("outline: give from (three corners or more)")?;
+            let height = r.dist.ok_or("outline: give dist (the height)")?;
+            // on uneven ground the block stands from the lowest corner, so that no corner floats
+            let z = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            let mat = r.material.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            if !ensure_material(world, &mat) {
+                return Err(format!("outline: no material {mat}"));
+            }
+            let flat: Vec<crate::build::geom::V2> = pts.iter().map(|p| [p[0], p[1]]).collect();
+            let (texts, eid) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let t = crate::polyblock::solids(&flat, z, height, &mat, || ed.doc.alloc_id())?;
+                (t, ed.doc.alloc_id())
+            };
+            let mut ids = Vec::new();
+            let mut solids = Vec::new();
+            let recipe = crate::polyblock::Recipe { pts: crate::polyblock::clean(&flat).map_err(String::from)?, z0: z, z1: z + height };
+            for t in texts {
+                let sid = brushedit::key_id(&t).ok_or("outline: no id")?;
+                ids.push(sid);
+                // `rh_cut`: a click takes all pieces of the outline, as it does the pieces of a cut shape
+                let kv = vec![("classname".into(), "func_detail".into()), ("rh_cut".into(), "1".into()), (crate::polyblock::KEY.into(), crate::polyblock::format(&recipe))];
+                solids.push((sid, Some(t), SolidOwner::New { id: eid, kv, conn: String::new() }));
+            }
+            editor::apply_mixed(world, "Новый блок: по точкам", Vec::new(), solids)?;
+            select(world, ids.clone(), false, ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["created"] = json!(ids);
+            Ok(v)
+        }
+        "outline_edit" => {
+            // from: the new corners (their height is not used), dist: the new height; either kept when not given
+            let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("Править углы: сначала выберите блок по контуру")?;
+            let (owner, kv, olds) = {
+                let ed = world.resource::<Editor>();
+                let o = ed.doc.solid_owner(id).cloned().ok_or_else(|| format!("{id}: no such brush"))?;
+                let e = o.entity().ok_or(crate::polyblock::NOT_OUTLINE)?;
+                let kv = ed.doc.owner_kv(&o).unwrap_or_default();
+                let olds: Vec<(u64, String)> = ed.doc.solids().filter(|(_, so)| so.entity() == Some(e)).map(|(s, _)| s).collect::<Vec<_>>().into_iter().filter_map(|s| ed.doc.solid(s).map(|t| (s, t.to_string()))).collect();
+                (o, kv, olds)
+            };
+            let rec = crate::polyblock::recipe_of(&kv).ok_or(crate::polyblock::NOT_OUTLINE)?;
+            let texts: Vec<&str> = olds.iter().map(|o| o.1.as_str()).collect();
+            if !crate::polyblock::fits(&rec, &texts) {
+                return Err(crate::polyblock::NOT_OUTLINE.into());
+            }
+            let pts: Vec<crate::build::geom::V2> = match &r.from {
+                Some(p) => p.iter().map(|q| [q[0], q[1]]).collect(),
+                None => rec.pts.clone(),
+            };
+            let height = r.dist.map(f64::round).unwrap_or(rec.z1 - rec.z0);
+            let pts = crate::polyblock::clean(&pts).map_err(String::from)?;
+            let recipe = crate::polyblock::Recipe { pts, z0: rec.z0, z1: rec.z0 + height };
+            if recipe == rec {
+                return info(world);
+            }
+            let mat = crate::polyblock::main_material(&texts).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            let solids = {
+                let mut ed = world.resource_mut::<Editor>();
+                let made = crate::polyblock::solids(&recipe.pts, recipe.z0, height, &mat, || ed.doc.alloc_id())?;
+                let made: Vec<String> = made.iter().map(|t| crate::polyblock::repaint(t, &texts)).collect();
+                // the old pieces' ids go to the new ones as far as they reach, so the entity is never left empty
+                let mut solids: Vec<SolidChange> = Vec::new();
+                for (k, t) in made.into_iter().enumerate() {
+                    match olds.get(k) {
+                        Some((oid, _)) => {
+                            let t = crate::reshape::with_new_ids(&t, *oid, || ed.doc.alloc_id());
+                            solids.push((*oid, Some(t), owner.clone()));
+                        }
+                        None => {
+                            let sid = ed.doc.alloc_id();
+                            let t = crate::reshape::with_new_ids(&t, sid, || ed.doc.alloc_id());
+                            solids.push((sid, Some(t), owner.clone()));
+                        }
+                    }
+                }
+                for (oid, _) in olds.iter().skip(solids.len()) {
+                    solids.push((*oid, None, owner.clone()));
+                }
+                solids
+            };
+            let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
+            let label = if r.from.is_some() { "Править углы блока" } else { "Высота блока" };
+            editor::apply_mixed(world, label, Vec::new(), solids)?;
+            let e = owner.entity().unwrap_or_default();
+            if let Some(before) = world.resource::<Editor>().doc.head(e) {
+                let mut h = before.clone();
+                h.set(crate::polyblock::KEY, crate::polyblock::format(&recipe));
+                editor::join_heads(world, vec![(e, before, h)])?;
+            }
+            select(world, ids.clone(), false, ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(ids);
+            v["outline"] = json!(recipe.pts);
+            Ok(v)
+        }
         "text" => {
             let Some(id) = r.brush else { return Err("text: give brush".into()) };
             let ed = world.resource::<Editor>();
@@ -2601,8 +2833,14 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(json!({"corners": crate::reshape::corners(text), "edges": crate::reshape::edges(text)}))
         }
         "clip" => {
-            // lo and hi are the two ends of the cut line
+            // lo and hi are the two ends of the cut line on a face facing `normal` (default up: an upright
+            // cut seen from above); `deg` tilts the plane about the line
             let (Some(a), Some(b)) = (r.lo, r.hi) else { return Err("clip: give lo and hi, the ends of the line".into()) };
+            let keep = r.keep.as_deref().unwrap_or("both");
+            if !matches!(keep, "both" | "left" | "right") {
+                return Err("clip: keep is both, left or right".into());
+            }
+            let pl = crate::freecut::line_plane(a, b, r.normal.unwrap_or([0.0, 0.0, 1.0]), r.deg.unwrap_or(0.0)).ok_or("Резать: линия короче единицы")?;
             let ids: Vec<u64> = match r.ids.clone() {
                 Some(ids) => ids,
                 None => world.resource::<BrushSel>().ids.iter().copied().collect(),
@@ -2610,33 +2848,35 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if ids.is_empty() {
                 return Err("Резать: сначала выберите блок".into());
             }
-            let mut solids = Vec::new();
-            let mut pieces = Vec::new();
-            let mut why = None;
-            {
-                let mut ed = world.resource_mut::<Editor>();
-                for id in &ids {
-                    let (Some(text), Some(owner)) = (ed.doc.solid(*id).map(str::to_string), ed.doc.solid_owner(*id).cloned()) else { continue };
-                    let new_id = ed.doc.alloc_id();
-                    match crate::reshape::clip(&text, a, b, new_id, || ed.doc.alloc_id()) {
-                        Ok((left, right)) => {
-                            solids.push((*id, Some(left), owner.clone()));
-                            solids.push((new_id, Some(right), owner));
-                            pieces.extend([*id, new_id]);
-                        }
-                        Err(e) => why = Some(e),
-                    }
-                }
-            }
-            if solids.is_empty() {
-                return Err(format!("Не разрезано: {}", why.map_or("нет блока", |e| e.text())));
-            }
-            let cut = pieces.len() / 2;
-            let (pieces, parts) = apply_hand_edit(world, "Разрезать блок", solids, &pieces)?;
+            let (solids, pieces, cut) = clip_solids(world, &ids, &pl, keep)?;
+            let label = if keep == "both" { "Разрезать блок" } else { "Отрезать часть блока" };
+            let (pieces, parts) = apply_hand_edit(world, label, solids, &pieces)?;
             select(world, pieces.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(pieces);
             v["cut"] = json!(cut);
+            Ok(with_release(v, parts))
+        }
+        "bevel" => {
+            // from: the two ends of the edge; dist: how far back along both faces; sides: 1 flat, more rounded
+            let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("Срезать угол: сначала выберите блок")?;
+            let Some(e) = r.from.clone().filter(|e| e.len() == 2) else { return Err("bevel: give from, the two ends of the edge".into()) };
+            let size = r.dist.ok_or("bevel: give dist")?;
+            let segs = r.sides.unwrap_or(1);
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id).map(str::to_string), ed.doc.solid_owner(id).cloned()) else { return Err(format!("{id}: no such brush")) };
+                (t, o)
+            };
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::freecut::bevel(&text, e[0], e[1], size, segs, &mut || ed.doc.alloc_id()).map_err(|w| format!("Не срезано: {w}"))?
+            };
+            let label = if segs > 1 { "Скруглить угол" } else { "Срезать угол" };
+            let (ids, parts) = apply_hand_edit(world, label, vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(ids);
             Ok(with_release(v, parts))
         }
         "hollow" => {
@@ -2935,6 +3175,27 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
+        "resize" => {
+            // width, depth and height along the block's own turn; the middle and the bottom stay
+            let (Some(id), Some(size)) = (r.brush, r.size) else { return Err("resize: give brush and size [width, depth, height]".into()) };
+            let (text, owner) = {
+                let ed = world.resource::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id), ed.doc.solid_owner(id)) else { return Err(format!("{id}: no such brush")) };
+                (t.to_string(), o.clone())
+            };
+            if brushedit::has_disp(&text) {
+                return Err("Рельеф меняют кистью «Рельеф», не размерами".into());
+            }
+            let (from, to) = crate::reshape::resized(&text, size).ok_or("Размер: каждая сторона — хотя бы 1 ед.")?;
+            let out = {
+                let mut ed = world.resource_mut::<Editor>();
+                crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
+            };
+            let out = out.map_err(|e| format!("Размер так не поменять: {}", e.text()))?;
+            let (ids, parts) = apply_hand_edit(world, "Размер блока", vec![(id, Some(out), owner)], &[id])?;
+            select(world, ids.clone(), false, Some(ids[0]), None);
+            Ok(with_release(info(world)?, parts))
+        }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
             if from.len() != to.len() || from.is_empty() {
@@ -3013,7 +3274,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     crate::actions::beside_offset(world, lo.min(hi), lo.max(hi)).map(|x| x as f64)
                 }
             };
-            let m = Rigid::translate(d);
+            // «Ещё так же» and the ring copy by a turn as well
+            let m = match r.r {
+                Some(rr) => Rigid { r: rr, t: r.t.unwrap_or([0.0; 3]), lock: true },
+                None => Rigid::translate(d),
+            };
             let (mut solids, mut ents) = moved_states(world, &m);
             let picked: BTreeSet<u64> = world.resource::<BrushSel>().ids.clone();
             let olds: Vec<u64> = solids.iter().map(|s| s.0).collect();
@@ -3144,6 +3409,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 (a, c)
             };
             select(world, sel_new.clone(), false, sel_new.first().copied(), None);
+            if let Some((lo, hi)) = world.resource::<Brushes>().bounds(&sel_new.iter().copied().collect()) {
+                crate::repeat::copied_brushes(&sel_new, m, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
+            }
             let (rev, world_mark) = {
                 let ed = world.resource::<Editor>();
                 (ed.revision, ed.doc.peek_id())
@@ -3198,7 +3466,33 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (solids, ents) = delete_plan(world, r.on != Some(false));
             let n = ids.len();
             let blocks = solids.len();
+            // an outline block that loses some of its pieces is no longer the block its outline makes
+            let outlines: BTreeSet<u64> = {
+                let ed = world.resource::<Editor>();
+                solids
+                    .iter()
+                    .filter(|s| s.1.is_none())
+                    .filter_map(|s| ed.doc.solid_owner(s.0))
+                    .filter_map(|o| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| crate::polyblock::recipe_of(&kv).is_some())))
+                    .collect()
+            };
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
+            let heads: Vec<_> = {
+                let ed = world.resource::<Editor>();
+                outlines
+                    .iter()
+                    .filter(|e| ed.doc.solids().any(|(_, o)| o.entity() == Some(**e)))
+                    .filter_map(|e| {
+                        let before = ed.doc.head(*e)?;
+                        let mut h = before.clone();
+                        h.set(crate::polyblock::KEY, crate::polyblock::PLAIN.to_string());
+                        Some((*e, before, h))
+                    })
+                    .collect()
+            };
+            if !heads.is_empty() {
+                editor::join_heads(world, heads)?;
+            }
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": blocks.saturating_sub(n)}))
         }
@@ -3398,6 +3692,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "turn_step": world.get_resource::<crate::settings::Settings>().map(|s| s.block_turn),
         "turn_pivot": turn_pivot(world),
         "off_turn": v.off_turn,
+        "own": v.own.map(|(yaw, size)| json!({"turn": yaw, "size": size})),
         "carried_solids": v.carried_solids,
         "carried_solid_ids": s.carried_solids.iter().take(64).collect::<Vec<_>>(),
         "doubtful_ids": s.doubtful.iter().take(64).collect::<Vec<_>>(),
@@ -3569,6 +3864,113 @@ use crate::icons::{self, Icon, IconSet};
 use crate::ui::theme;
 use bevy_egui::egui;
 
+/// A number typed in metres, with the engine's units quiet beside. The typed or dragged value is held until it
+/// is let go; then the new value in units comes back once, as one undo step.
+fn metre_field(ui: &mut egui::Ui, key: &str, label: &str, tip: &str, cur: f64, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
+    let upm = crate::tools::UNITS_PER_M as f64;
+    ui.label(theme::dim(label));
+    let hid = egui::Id::new(("brush_num", key, cur.to_bits()));
+    // a typed «1 м» lands on whole units (52) and would read back as 0.99: a round number within half a unit is shown
+    let nice = ((cur / upm) / 0.05).round() * 0.05;
+    let shown = if (nice * upm - cur).abs() < 0.5 { nice } else { cur / upm } + 0.0;
+    let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(shown);
+    let r = ui.add(egui::DragValue::new(&mut x).range(*range.start() / upm..=*range.end() / upm).speed(0.02).max_decimals(2).suffix(" м")).on_hover_text(tip);
+    theme::mark(ui.ctx(), format!("brush:{key}"), r.rect);
+    ui.label(theme::faint(format!("{:.0} ед.", (x * upm).round() + 0.0)));
+    ui.end_row();
+    if r.drag_stopped() || r.lost_focus() {
+        ui.data_mut(|d| d.remove::<f64>(hid));
+        let u = x * upm;
+        return ((x - shown).abs() > 1e-9 && (u - cur).abs() >= 0.5).then_some(u);
+    }
+    if r.changed() || r.dragged() || r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(hid, x));
+    }
+    None
+}
+
+/// Width, depth, height and turn of one block; height above the ground and the place of any selection.
+fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {
+    let one = match (v.ids.as_slice(), v.count) {
+        ([id], 1) => Some(*id),
+        _ => None,
+    };
+    let mid = [(v.lo[0] + v.hi[0]) / 2.0, (v.lo[1] + v.hi[1]) / 2.0, (v.lo[2] + v.hi[2]) / 2.0];
+    egui::Grid::new("brush_size_place").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+        if let Some(o) = v.outline.as_ref().filter(|o| o.editable) {
+            let first = v.ids.first().copied();
+            if let Some(h) = metre_field(ui, "height", "Высота", "Блок станет такой высоты: низ остаётся на месте, все его куски вместе", o.z1 - o.z0, 1.0..=16384.0) {
+                actions.push(Action::Brush(BrushReq { op: "outline_edit".into(), brush: first, dist: Some(h.round()), ..Default::default() }));
+            }
+            ui.label(theme::dim("Повернуть"));
+            let hid = egui::Id::new(("outline_turn", first));
+            let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(0.0);
+            let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Повернуть весь блок вокруг его середины на столько градусов, против часовой стрелки при взгляде сверху");
+            theme::mark(ui.ctx(), "brush:turn", r.rect);
+            ui.label("");
+            ui.end_row();
+            if r.drag_stopped() || r.lost_focus() {
+                ui.data_mut(|d| d.remove::<f64>(hid));
+                if x.abs() >= 0.05 {
+                    actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some((x * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
+                }
+            } else if r.changed() || r.dragged() || r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(hid, x));
+            }
+        }
+        if let (Some(id), Some((yaw, size))) = (one, v.own) {
+            let along = if yaw == 0.0 { "" } else { " (вдоль его поворота)" };
+            if let Some(w) = metre_field(ui, "width", "Ширина", &format!("Ширина блока{along}; середина остаётся на месте"), size[0], 1.0..=32768.0) {
+                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([w, size[1], size[2]]), ..Default::default() }));
+            }
+            if let Some(d) = metre_field(ui, "depth", "Глубина", &format!("Глубина блока{along}; середина остаётся на месте"), size[1], 1.0..=32768.0) {
+                actions.push(Action::Brush(BrushReq { op: "resize".into(), brush: Some(id), size: Some([size[0], d, size[2]]), ..Default::default() }));
+            }
+            let cur = v.hi[2] - v.lo[2];
+            if let Some(h) = metre_field(ui, "height", "Высота", "Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани", cur, 1.0..=16384.0) {
+                // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
+                let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(id), dist: Some(h.round()), ..Default::default() } };
+                actions.push(Action::Brush(req));
+            }
+            ui.label(theme::dim("Поворот"));
+            let hid = egui::Id::new(("brush_turn", id, yaw.to_bits()));
+            let mut x: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(yaw);
+            let r = ui.add(egui::DragValue::new(&mut x).range(-360.0..=360.0).speed(1.0).max_decimals(1).suffix("°")).on_hover_text("Поворот блока вокруг его середины, против часовой стрелки при взгляде сверху");
+            theme::mark(ui.ctx(), "brush:turn", r.rect);
+            ui.label("");
+            ui.end_row();
+            if r.drag_stopped() || r.lost_focus() {
+                ui.data_mut(|d| d.remove::<f64>(hid));
+                if (x - yaw).abs() >= 0.05 {
+                    actions.push(Action::Brush(BrushReq { op: "rotate".into(), deg: Some(((x - yaw) * 10.0).round() / 10.0), pivot: Some(mid), ..Default::default() }));
+                }
+            } else if r.changed() || r.dragged() || r.has_focus() {
+                ui.data_mut(|d| d.insert_temp(hid, x));
+            }
+        }
+        let lift = |dz: f64| Action::Brush(BrushReq { op: "move".into(), delta: Some([0.0, 0.0, dz.round()]), ..Default::default() });
+        match v.height {
+            Some(h) => {
+                if let Some(z) = metre_field(ui, "above", "Над землёй", "Низ встанет на эту высоту над землёй под ним; 0 — стоит на земле", h.min.round(), -16384.0..=16384.0) {
+                    actions.push(lift(z - h.min.round()));
+                }
+            }
+            None => {
+                if let Some(z) = metre_field(ui, "bottom", "Низ на", "Высота низа над серединой карты: земли под ним нет", v.lo[2], -16384.0..=16384.0) {
+                    actions.push(lift(z - v.lo[2]));
+                }
+            }
+        }
+        for (k, (key, label)) in [("place_x", "Место X"), ("place_y", "Место Y")].into_iter().enumerate() {
+            if let Some(c) = metre_field(ui, key, label, "Где середина выбранного на карте; сдвигает всё выбранное вместе с вещами на нём", mid[k], -32768.0..=32768.0) {
+                let mut d = [0.0; 3];
+                d[k] = (c - mid[k]).round();
+                actions.push(Action::Brush(BrushReq { op: "move".into(), delta: Some(d), ..Default::default() }));
+            }
+        }
+    });
+}
+
 /// What a brush entity class is, in plain words for the simple mode, and what it means for the map.
 fn plain_kind(class: &str) -> (&str, &'static str) {
     match class {
@@ -3604,16 +4006,23 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             let (one, many, w) = if simple { ("Блок", "Блоки", ["блок", "блока", "блоков"]) } else { ("Блок", "Блоки", ["блок", "блока", "блоков"]) };
             let title = match (&v.name, v.structure, v.count) {
                 (Some(n), _, _) => n.clone(),
+                (None, _, _) if v.outline.as_ref().is_some_and(|o| o.editable) => "Блок по контуру".into(),
                 (None, true, _) => "Постройка".into(),
                 (None, false, 1) => one.into(),
                 _ => many.into(),
             };
             let r = ui.label(egui::RichText::new(&title).size(17.0).strong());
             theme::mark(ui.ctx(), "brush:title", r.rect);
-            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed});
+            report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed, "outline": v.outline.as_ref().map(|o| serde_json::json!({"editable": o.editable, "points": o.pts, "z": [o.z0, o.z1]}))});
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
             let count = crate::names::count(v.count, w[0], w[1], w[2]);
-            if simple {
+            if v.outline.as_ref().is_some_and(|o| o.editable) {
+                let m = |u: f64| crate::names::num(u / crate::tools::UNITS_PER_M as f64, 2);
+                let mat = v.mats.first().map(|(x, _)| if simple { crate::paint::name_of(x) } else { x.rsplit('/').next().unwrap_or(x).to_string() }).unwrap_or_default();
+                let r = ui.label(theme::dim(format!("{} × {} м, высота {} м · {mat}", m(size[0]), m(size[1]), m(size[2]))));
+                theme::mark(ui.ctx(), "brush:kind", r.rect);
+                r.on_hover_text(format!("{:.0} × {:.0} × {:.0} ед.; углов {}", size[0], size[1], size[2], v.outline.as_ref().map_or(0, |o| o.pts.len())));
+            } else if simple {
                 let kinds: Vec<String> = v.kinds.iter().map(|(k, n)| if *n > 1 && v.kinds.len() > 1 { format!("{} ×{n}", plain_kind(k).0) } else { plain_kind(k).0.to_string() }).collect();
                 let tip: Vec<&str> = v.kinds.iter().map(|(k, _)| plain_kind(k).1).filter(|t| !t.is_empty()).collect();
                 let r = ui.label(theme::dim(format!("{count} · {:.0}×{:.0}×{:.0} ед. · {}", size[0], size[1], size[2], kinds.join(", "))));
@@ -3627,7 +4036,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             }
         });
     });
-    if !v.mats.is_empty() {
+    if !v.mats.is_empty() && !v.outline.as_ref().is_some_and(|o| o.editable) {
         let short = |m: &str| if simple { crate::paint::name_of(m) } else { m.rsplit('/').next().unwrap_or(m).to_string() };
         let r = ui.label(theme::faint(v.mats.iter().take(3).map(|(m, n)| format!("{} ×{n}", short(m))).collect::<Vec<_>>().join(" · ")));
         if simple {
@@ -3637,6 +4046,22 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if let Some(t) = v.hollowed {
         let r = ui.label(egui::RichText::new(format!("Внутри пусто: стены по {t:.0} ед. Снаружи блок выглядит как прежде; голубой контур сквозь стены показал пустоту внутри.")).color(egui::Color32::from_rgb(115, 215, 255)));
         theme::mark(ui.ctx(), "brush:hollowed", r.rect);
+    }
+    match &v.outline {
+        Some(o) if o.editable => {
+            let b = theme::chip(ui, set, Some(Icon::BlockOutline), "Править углы", None, false)
+                .on_hover_text("Тяните угол; потяните сторону — появится новый угол; Backspace или Delete — убрать угол под мышью, Esc — готово");
+            theme::mark(ui.ctx(), "brush:outline_edit", b.rect);
+            if b.clicked() {
+                actions.tool_req = Some(crate::actions::ToolReq::OutlineEdit);
+            }
+        }
+        Some(_) => {
+            let text = if v.outline_plain { "Блок по контуру стал обычной постройкой: его разрезали или поменяли форму, углы больше не правятся. Ctrl+Z вернёт его." } else { "Это обычная постройка из блоков: раньше её поставили по точкам, но потом резали или меняли, и углы больше не правятся." };
+            let r = ui.label(egui::RichText::new(text).color(theme::WARN));
+            theme::mark(ui.ctx(), "brush:outline_plain", r.rect);
+        }
+        None => {}
     }
     if v.off_turn > 0 {
         let r = ui.label(theme::faint("Повёрнут не на прямой угол: углы блока не на сетке. Так можно; соседние блоки ставьте вплотную к его граням, а не по сетке. ⟲ 90° сохраняет углы на сетке."));
@@ -3655,6 +4080,24 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:faces", b.rect);
         if b.clicked() {
             actions.tool_req = Some(crate::actions::ToolReq::Faces);
+        }
+        let b = theme::chip(ui, set, Some(Icon::ToolClip), "Отрезать по линии", None, false)
+            .on_hover_text("Два щелчка по любой грани блока — линия; блок режется по ней прямо вглубь или с наклоном. Потом оставьте обе части или щёлкните ненужную");
+        theme::mark(ui.ctx(), "brush:clip", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Clip);
+        }
+        let b = theme::chip(ui, set, Some(Icon::Hole), "Отверстие…", None, false)
+            .on_hover_text("Круглое, квадратное или арка — насквозь или на глубину. Щелчок в середине на грани, тяните — размер");
+        theme::mark(ui.ctx(), "brush:hole", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Hole);
+        }
+        let b = theme::chip(ui, set, Some(Icon::ToolBevel), "Срезать угол", None, false)
+            .on_hover_text("Нажмите на ребро блока и тяните поперёк грани: угол срежется ровно или скруглится");
+        theme::mark(ui.ctx(), "brush:bevel", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
         let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
             .on_hover_text("Дыра насквозь через стену: прямоугольник, арка, круг или овал. Выберите форму и протяните по стене — где и какого размера.
@@ -3815,35 +4258,18 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if let Some(h) = v.height {
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
     }
+    crate::repeat::card_ui(ui, set, actions);
+    ui.add_space(6.0);
+    theme::section(ui, "Размер и место");
+    size_and_place(ui, actions, v);
     ui.add_space(6.0);
     theme::section(ui, "Форма");
-    if let ([id], true) = (v.ids.as_slice(), v.count == 1) {
-        ui.horizontal(|ui| {
-            {
-                ui.label(theme::dim("Высота"));
-                // the typed or dragged number is held until it is let go, then the top moves once
-                let hid = egui::Id::new(("brush_height", *id));
-                let cur = v.hi[2] - v.lo[2];
-                let mut h: f64 = ui.data_mut(|d| d.get_temp(hid)).unwrap_or(cur);
-                let r = ui.add(egui::DragValue::new(&mut h).range(1.0..=16384.0).speed(1.0).suffix(" ед.")).on_hover_text("Верх блока встанет на эту высоту от низа; то же делает квадратик на верхней грани");
-                theme::mark(ui.ctx(), "brush:height", r.rect);
-                if r.drag_stopped() || r.lost_focus() {
-                    ui.data_mut(|d| d.remove::<f64>(hid));
-                    if (h - cur).abs() >= 0.5 {
-                        // a level top moves as a face (a built wall keeps its recipe); any other shape stretches
-                        let req = if v.flat_top { BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some([0.0, 0.0, 1.0]), dist: Some(h.round() - cur), ..Default::default() } } else { BrushReq { op: "height".into(), brush: Some(*id), dist: Some(h.round()), ..Default::default() } };
-                        actions.push(Action::Brush(req));
-                    }
-                } else if r.changed() || r.dragged() || r.has_focus() {
-                    ui.data_mut(|d| d.insert_temp(hid, h));
-                }
-            }
-            let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
-            theme::mark(ui.ctx(), "brush:slope", b.rect);
-            if b.clicked() {
-                actions.tool_req = Some(crate::actions::ToolReq::Slope);
-            }
-        });
+    if v.count == 1 {
+        let b = ui.button("Скат").on_hover_text("Верхние рёбра и углы: тяните одно вверх или вниз — верх станет скатом");
+        theme::mark(ui.ctx(), "brush:slope", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(crate::actions::ToolReq::Slope);
+        }
     }
     let tid = egui::Id::new("brush_hollow_t");
     let mut t: f64 = ui.data_mut(|d| d.get_temp(tid)).unwrap_or(HOLLOW_DEFAULT);
@@ -3896,7 +4322,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         });
     });
     ui.data_mut(|d| d.insert_temp(cid, class));
-    if v.count >= 2 {
+    if v.count >= 2 && v.outline.is_none() {
         let b = ui.button("Слить в один").on_hover_text("Блоки, которые вместе дают ровный выпуклый объём, станут одним блоком");
         theme::mark(ui.ctx(), "brush:merge", b.rect);
         if b.clicked() {

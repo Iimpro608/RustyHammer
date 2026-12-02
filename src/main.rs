@@ -12,6 +12,8 @@ mod litbsp;
 mod openings;
 mod cutout;
 mod shapecut;
+mod freecut;
+mod polyblock;
 mod lightcheck;
 mod lamp;
 mod lit;
@@ -20,6 +22,8 @@ mod litcheck;
 mod litglow;
 mod brushedit;
 mod reshape;
+mod repeat;
+mod pivot;
 mod brushes;
 mod build;
 mod buildjob;
@@ -618,6 +622,8 @@ fn main() {
         buildjob::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
+    repeat::add(&mut app);
+    pivot::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
     if app.run().is_error() {
@@ -843,6 +849,9 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(work::Finder::default());
     world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
+    repeat::forget();
+    pivot::forget();
+    faces::forget(world);
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::read_recorded(world);

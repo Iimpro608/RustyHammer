@@ -230,13 +230,15 @@ fn tri_hit(o: V3, d: V3, a: V3, b: V3, c: V3) -> Option<f64> {
     }
     let inv = 1.0 / det;
     let s = sub(o, a);
+    // a ray right on an edge shared by two triangles must not slip between them
+    const EDGE: f64 = 1e-9;
     let u = dot(s, p) * inv;
-    if !(0.0..=1.0).contains(&u) {
+    if !(-EDGE..=1.0 + EDGE).contains(&u) {
         return None;
     }
     let q = cross(s, e1);
     let v = dot(d, q) * inv;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -EDGE || u + v > 1.0 + EDGE {
         return None;
     }
     Some(dot(e2, q) * inv)

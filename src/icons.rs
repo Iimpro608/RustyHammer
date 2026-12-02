@@ -47,12 +47,16 @@ icon_table! {
     Ground "act_ground" 18 "Поставить на землю";
     Align "act_align" 18 "Встать по склону земли";
     Mirror "act_mirror" 18 "Зеркально: отразить выбранное";
+    MirrorZ "act_mirror_z" 18 "Зеркально по высоте: вверх ногами";
     LineUp "act_line_up" 18 "Выровнять края или середины по одной линии";
     Spread "act_spread" 18 "Расставить поровну: равные промежутки";
     Focus "act_focus" 18 "Показать: подлететь к выбранному";
     Hide "act_hide" 18 "Скрыть в редакторе";
     Show "act_show" 18 "Показать скрытое";
     Copy "act_copy" 18 "Копия рядом (Ctrl+D)";
+    RepeatAgain "act_repeat_again" 18 "Ещё так же: копии с тем же сдвигом и поворотом";
+    RepeatRing "act_repeat_ring" 18 "Копии по кругу";
+    ReplaceMat "act_replace_mat" 18 "Заменить материал везде на карте";
     ClipCopy "act_clip_copy" 18 "Копировать в буфер (Ctrl+C)";
     Paste "act_paste" 18 "Вставить у курсора (Ctrl+V)";
     Delete "act_delete" 18 "Удалить";
@@ -246,6 +250,9 @@ icon_table! {
     ShapeArch "shape_arch" 16 "Форма: арка";
     ShapePolygon "shape_polygon" 16 "Форма: многоугольник";
     ShapePoints "shape_points" 16 "Форма: по точкам";
+    Hole "act_hole" 18 "Отверстие в блоке: круглое, квадратное или арка, насквозь или на глубину";
+    ToolBevel "tool_bevel" 22 "Срезать угол блока: ровно или скруглить";
+    BlockOutline "act_block_outline" 18 "Блок по точкам: углы контура, их можно тянуть";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";
@@ -1034,6 +1041,14 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             for k in 0..4 {
                 let t0 = -0.95 + k as f32 * 0.5;
                 p.line_segment([pt(0.2 - t0 * 0.16, t0), pt(0.2 - (t0 + 0.25) * 0.16, t0 + 0.25)], egui::Stroke::new(1.0, c));
+            }
+        }
+        Icon::BlockOutline => {
+            // an L-shaped outline with a handle on each corner
+            let corners = [pt(-0.8, -0.75), pt(0.1, -0.75), pt(0.1, 0.0), pt(0.8, 0.0), pt(0.8, 0.75), pt(-0.8, 0.75)];
+            p.add(egui::Shape::closed_line(corners.to_vec(), s));
+            for q in corners {
+                p.rect_filled(egui::Rect::from_center_size(q, egui::vec2(u * 0.36, u * 0.36)), 0.0, c);
             }
         }
         Icon::KindBlock => {

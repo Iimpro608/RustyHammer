@@ -580,6 +580,33 @@ pub struct Found {
     pub built: Built,
 }
 
+/// A ring of this many walls and more is drawn smooth, like a round tower.
+const ROUND_WALLS: usize = 10;
+
+/// Groups among `add` whose walls close a ring of `ROUND_WALLS` or more equal walls.
+fn round_groups(world: &World, add: &[(Built, Vec<Vec<SideSpec>>)]) -> HashSet<String> {
+    let mut walls: HashMap<&str, Vec<&Wall>> = HashMap::new();
+    for (b, _) in add {
+        if let (Part::Wall(w), Some(g)) = (&b.part, &b.group) {
+            walls.entry(g.as_str()).or_default().push(w);
+        }
+    }
+    let cache = world.get_resource::<BuiltCache>();
+    walls
+        .into_iter()
+        .filter(|(g, ws)| {
+            // the walls being made close a ring themselves, or one wall of a ring already standing is remade
+            let l = ws[0].len();
+            let mids: Vec<V2> = ws.iter().map(|w| mul2(add2(w.a, w.b), 0.5)).collect();
+            let c = mul2(mids.iter().fold([0.0, 0.0], |s, m| add2(s, *m)), 1.0 / mids.len() as f64);
+            let r = len2(sub2(mids[0], c));
+            let ring = ws.len() >= ROUND_WALLS && ws.iter().all(|w| (w.len() - l).abs() <= 0.5) && mids.iter().all(|m| (len2(sub2(*m, c)) - r).abs() <= 1.0);
+            ring || cache.and_then(|c| tower::ring_of(&c.parts, g)).is_some_and(|rg| rg.n >= ROUND_WALLS)
+        })
+        .map(|(g, _)| g.to_string())
+        .collect()
+}
+
 #[derive(Resource, Default)]
 pub struct BuiltCache {
     rev: u64,
@@ -945,6 +972,7 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
         }
     }
     let mut ents = Vec::new();
+    let round = round_groups(world, &p.add);
     {
         let mut ed = world.resource_mut::<Editor>();
         let nl = ed.doc.line_break();
@@ -952,8 +980,17 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
             let eid = ed.doc.alloc_id();
             ents.push(eid);
             let kv = vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), parts::format(b))];
+            // the long faces of a round tower's walls shade as one curve; ends, reveals and caps stay sharp
+            let along = match (&b.part, &b.group) {
+                (Part::Wall(w), Some(g)) if round.contains(g) => Some(unit2(sub2(w.b, w.a))),
+                _ => None,
+            };
             for s in sides {
                 let (sid, text) = geom::solid_text(s, nl, &mut || ed.doc.alloc_id());
+                let text = match along {
+                    Some(d) => crate::reshape::smooth_sides(&text, 1, |n| n[2].abs() < 0.01 && (n[0] * d[0] + n[1] * d[1]).abs() < 0.05),
+                    None => text,
+                };
                 solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone(), conn: String::new() }));
             }
         }

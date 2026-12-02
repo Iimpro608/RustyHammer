@@ -3370,12 +3370,8 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     let split = world.resource::<BrushSel>().split_next;
     // water is taken as the whole body it belongs to
     if !split && !shift && !ctrl {
-        if let Some(ids) = crate::water::body(world.resource::<Brushes>(), id) {
-            let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
-            return true;
-        }
-        // a road is taken whole: its pieces move by its points
-        if let Some(ids) = crate::shape::body(world.resource::<Editor>(), id) {
+        // a thing drawn by points first: its pieces move by its points
+        if let Some(ids) = crate::shape::body(world.resource::<Editor>(), id).or_else(|| crate::water::body(world.resource::<Brushes>(), id)) {
             let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
             return true;
         }

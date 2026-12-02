@@ -436,7 +436,10 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
     match r.op.as_str() {
         "select" => {
             let id = r.brush.ok_or("brush")?;
-            let ids = body(world.resource::<Brushes>(), id).ok_or_else(|| format!("{id}: not water"))?;
+            if !is_water(world.resource::<Brushes>(), id) {
+                return Err(format!("{id}: not water"));
+            }
+            let ids = crate::shape::body(world.resource::<Editor>(), id).or_else(|| body(world.resource::<Brushes>(), id)).ok_or_else(|| format!("{id}: not water"))?;
             select(world, ids);
             info(world)
         }

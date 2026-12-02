@@ -4,8 +4,9 @@
   2. the river selected: a point dragged, the river rebuilt as one more undo step, the old bed filled back;
   3. a lake: six clicks round, a click on the first point closes it; covered as the river;
   4. a level patch: five corners, Enter; the ground inside within 2 units of one height;
-  5. saved, reopened: the same water and records; a draft compile (vbsp++) of the saved map has no leak and no
-     editor keys.
+  5. saved, reopened: the same water and records, no bar of block tools over the points of the river or the
+     lake, a point of each dragged rebuilds it as one undo step; a draft compile (vbsp++) of the saved map has no
+     leak and no editor keys.
 Shots from above and from a low camera at the bank. usage: shape_water.py   env TER_EXE, SHAPE_PORT"""
 import math
 import time, os, re, shutil, subprocess, sys, time
@@ -191,6 +192,8 @@ try:
 
     # 2: a point dragged on the selected river
     s = s0 = top((0, 0))
+    u = e.ui().get('rects') or {}
+    check(not any(k.startswith('bar:') for k in u), f'river selected: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
     p2 = sel['pts'][2]
     n0 = steps(e)
     e.inp({'move': s(p2)}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s((p2[0] + 0, p2[1] - 500)), 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
@@ -363,8 +366,34 @@ try:
         e.settle(8)
         was = e.call(cmd='shape', op='probe', at=[[p1[0], p1[1]]])['at'][0]
         check(was['water'] is None and was['ground'] is not None and was['ground'] > -8, f'reopened: the old bed is filled where the point was ({was})')
+        u = e.ui().get('rects') or {}
+        check(not any(k.startswith('bar:') for k in u), f'reopened river: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
         cover(e, 'river after reopening')
         e.shot('river_reopened_moved_top')
+    # the lake after reopening: a click on its water takes the lake alone (the moved river may touch it), and a
+    # point dragged outwards rebuilds it. The screen mapping is taken while the river is still selected.
+    s = top(L0, 3400)
+    e.call(cmd='select', clear=True)
+    e.settle(6)
+    e.inp({'move': s(L0)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(8)
+    i = info(e)
+    check(i['sel'] is not None and i['sel']['closed'] and len(i['sel']['pts']) == 6, f'reopened: the lake shows its six points ({i["sel"] and len(i["sel"]["pts"])})')
+    if i['sel'] and i['sel']['closed']:
+        i = info(e)
+        u = e.ui().get('rects') or {}
+        check(not any(k.startswith('bar:') for k in u), f'reopened lake: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
+        p0 = i['sel']['pts'][0]
+        to = (L0[0] + (p0[0] - L0[0]) * 1.4, L0[1] + (p0[1] - L0[1]) * 1.4)
+        q = (i.get('pts_px') or [None])[0] or s(p0)
+        n0 = steps(e)
+        e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s(to), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        check(wait_steps(e, n0) == 1, 'reopened lake: a dragged point rebuilds it as one undo step')
+        e.settle(8)
+        q = (info(e)['sel'] or {}).get('pts', [None])[0]
+        check(bool(q) and math.dist(q[:2], to) < 40, f'reopened lake: the record keeps the moved point ({q}, wanted {to})')
+        cover(e, 'lake after reopening')
+        e.shot('lake_reopened_moved_top')
 finally:
     e.stop()
 

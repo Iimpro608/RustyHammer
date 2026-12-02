@@ -303,10 +303,11 @@ fn cell_need(ui: &Ui, cells: &[Cell]) -> f32 {
 fn lay_cells(ui: &mut Ui, id: &str, cells: &[Cell], cols: usize, on: &dyn Fn(usize) -> bool) -> Option<usize> {
     let room = ui.available_width();
     let enabled = ui.is_enabled();
-    let w = ((room - (cols.max(1) - 1) as f32 * GAP) / cols.max(1) as f32).floor();
     let mut out = None;
     let mut first = 0;
     for len in rows(cells.len(), cols) {
+        // every row spans the whole width: a shorter last row has wider cells, not a gap at its end
+        let w = ((room - (len.max(1) - 1) as f32 * GAP) / len.max(1) as f32).floor();
         let (strip, _) = ui.allocate_exact_size(vec2(room, CELL_H), Sense::hover());
         let start = first;
         first += len;

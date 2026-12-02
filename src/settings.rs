@@ -56,6 +56,11 @@ pub struct Settings {
     pub tour_done: bool,
     /// Where each lesson of «Обучение» stopped.
     pub lessons: crate::lessons::ProgressMap,
+    /// A tool taken for the first time offers its lesson. Unset: on, except when the editor is driven
+    /// through the control port, so checks of other things never meet the offer.
+    pub lesson_offers: Option<bool>,
+    /// Tool rows whose lesson was offered already.
+    pub lessons_offered: Vec<String>,
     /// Each placed copy gets its own turn and size.
     pub place_vary: bool,
     /// Up to this many degrees either way.
@@ -126,6 +131,8 @@ impl Default for Settings {
             key_caps: true,
             tour_done: false,
             lessons: Default::default(),
+            lesson_offers: None,
+            lessons_offered: Vec::new(),
             place_vary: false,
             vary_yaw: 180.0,
             vary_scale: 0.1,

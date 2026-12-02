@@ -40,7 +40,7 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
 pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool {
     let mut open = true;
     let set = &u.icons;
-    let mut tour = false;
+    let mut lessons = false;
     let mut zoom = u.zoom_edit.unwrap_or(s.ui_scale);
     let win = egui::Window::new("Настройки").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("settings")).open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
         let h = crate::ui::theme::work_rect().height().min(ctx.content_rect().height()) - 150.0;
@@ -192,8 +192,16 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
             row(ui, "Постройка везёт вещи", |ui| {
                 ui.checkbox(&mut s.take_along, "").on_hover_text("Сдвинутая или скопированная постройка берёт с собой вещи внутри и на ней");
             });
-            if ui.small_button("Показать знакомство ещё раз").clicked() {
-                tour = true;
+            row(ui, "Предлагать уроки", |ui| {
+                let mut on = s.lesson_offers.unwrap_or(true);
+                let r = ui.checkbox(&mut on, "").on_hover_text("Когда инструмент взят впервые, предложить короткий урок о нём");
+                crate::ui::theme::mark(ui.ctx(), "set:lesson_offers", r.rect);
+                if r.changed() {
+                    s.lesson_offers = Some(on);
+                }
+            });
+            if ui.small_button("Открыть обучение").clicked() {
+                lessons = true;
             }
 
             head(ui, set, Icon::SetKeys, "Клавиши");
@@ -242,8 +250,8 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
     if let Some(w) = &win {
         crate::ui::theme::mark(ctx, "win:settings", w.response.rect);
     }
-    if tour {
-        u.extra.tour = Some(0);
+    if lessons {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     u.zoom_edit = if (zoom - s.ui_scale).abs() > 1e-4 { Some(zoom) } else { None };
     !open

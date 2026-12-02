@@ -9,8 +9,9 @@
 //!   locked ones Unlock / Enable after T. SetValue, not SetValueNoFire: only a value that passes through the
 //!   counter clears its «max reached» guard, so OnHitMax can fire again.
 //!
-//! A counter found in any map reads the same way: a math_counter whose OnHitMax reaches the thing, fed by
-//! rows that Add to it.
+//! A counter found in any map reads the same way when it is nothing more than this: a math_counter whose rows
+//! are those above, OnHitMax to one thing. One that does more (fires an alarm too) is shown as it is, to look at.
+//! Editing a counter of ours rewrites only the rows above and keeps every other row as written.
 
 use bevy::prelude::*;
 use serde_json::{Value, json};
@@ -37,6 +38,40 @@ pub struct Count {
     /// What it does to the target: the action id (`Open`, `Enable+EnableCollision`).
     pub act: String,
     pub reset: Option<f32>,
+    /// Made here or nothing more than this recipe: the card may change it. Else it is only shown.
+    pub editable: bool,
+}
+
+/// Keys a counter of this recipe has, made here or by Hammer from the same entity definition.
+const RECIPE_KEYS: [&str; 9] = ["id", "classname", "targetname", "origin", "startvalue", "min", "max", "startdisabled", NAME_KEY];
+
+/// A counter of another editor that is only this recipe: plain keys at their start values, OnHitMax to one
+/// thing, and for a reset OnChangedFromMin → itself SetValue 0 or → a press Unlock / Enable.
+fn fits(kv: &[(String, String)], conn: &str) -> bool {
+    let get = |k: &str| kv.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v.trim());
+    if !get("classname").is_some_and(|c| c.eq_ignore_ascii_case(CLASS)) {
+        return false;
+    }
+    if !kv.iter().all(|(k, _)| k.eq_ignore_ascii_case(MODE_KEY) || RECIPE_KEYS.iter().any(|r| r.eq_ignore_ascii_case(k))) {
+        return false;
+    }
+    let zero = |k: &str| get(k).is_none_or(|v| v.parse::<f64>().is_ok_and(|x| x == 0.0));
+    if !zero("startvalue") || !zero("min") || !zero("startdisabled") || !get("max").and_then(|v| v.parse::<f64>().ok()).is_some_and(|m| m >= 1.0) {
+        return false;
+    }
+    let own = get("targetname").unwrap_or("");
+    let rows = outputs::rows(conn);
+    let hits: Vec<&Output> = rows.iter().filter(|r| r.event.eq_ignore_ascii_case("OnHitMax")).collect();
+    if hits.is_empty() || hits.iter().any(|r| !r.target.eq_ignore_ascii_case(&hits[0].target)) {
+        return false;
+    }
+    rows.iter().all(|r| {
+        r.event.eq_ignore_ascii_case("OnHitMax")
+            || (r.event.eq_ignore_ascii_case("OnChangedFromMin")
+                && ((r.input.eq_ignore_ascii_case("SetValue") && r.param.trim() == "0" && !own.is_empty() && r.target.eq_ignore_ascii_case(own))
+                    || r.input.eq_ignore_ascii_case("Unlock")
+                    || r.input.eq_ignore_ascii_case("Enable")))
+    })
 }
 
 fn rows_id(rows: &[&Output]) -> String {
@@ -55,7 +90,9 @@ pub fn counts_for(ix: &Index, target: u64) -> Vec<Count> {
         if hit.is_empty() {
             continue;
         }
-        out.push(read(ix, *cid, h, &rows_id(&hit)));
+        let mut c = read(ix, *cid, h, &rows_id(&hit));
+        c.editable = h.get(MODE_KEY).is_some() || fits(&h.kv, &h.conn);
+        out.push(c);
     }
     out.sort_by_key(|c| c.id);
     out
@@ -79,7 +116,7 @@ fn read(ix: &Index, cid: u64, h: &Head, act: &str) -> Count {
         Some("times") => false,
         _ => sources.len() > 1,
     };
-    Count { id: cid, name, max, sources, all, act: act.to_string(), reset }
+    Count { id: cid, name, max, sources, all, act: act.to_string(), reset, editable: false }
 }
 
 /// The counter a row of a thing feeds: the counter's id when `target` names one.
@@ -105,11 +142,34 @@ pub fn backstage(e: &crate::doc::Ent) -> bool {
     if !e.class().eq_ignore_ascii_case(CLASS) {
         return false;
     }
-    if e.get(MODE_KEY).is_some() {
-        return true;
+    e.get(MODE_KEY).is_some() || fits(&e.kv, &e.conn())
+}
+
+/// After a copy of a thing that works by count: the copy is a thing of its own, the presses stay with the original.
+pub const COPY_NOTE: &str = "Копия без «По счёту»: кнопки и рычаги по-прежнему открывают оригинал. Для копии настройте «По счёту» на её карточке";
+
+/// Shown on the target's card for a counter it cannot change.
+pub const FOREIGN_NOTE: &str = "Этот счётчик сделан в другом редакторе — здесь его можно только посмотреть";
+
+/// A row of the counter this recipe writes: OnHitMax to the target, the reset to itself, the unlock of a press.
+fn owned(r: &Output, ix: &Index, target: u64, cname: &str, presses: &[String]) -> bool {
+    if r.event.eq_ignore_ascii_case("OnHitMax") {
+        return ix.reach(&r.target).contains(&target);
     }
-    let rows = outputs::rows(&e.conn());
-    rows.iter().any(|r| r.event.eq_ignore_ascii_case("OnHitMax")) && rows.iter().all(|r| r.event.eq_ignore_ascii_case("OnHitMax") || r.event.eq_ignore_ascii_case("OnChangedFromMin"))
+    r.event.eq_ignore_ascii_case("OnChangedFromMin")
+        && ((r.input.eq_ignore_ascii_case("SetValue") && r.target.eq_ignore_ascii_case(cname))
+            || ((r.input.eq_ignore_ascii_case("Unlock") || r.input.eq_ignore_ascii_case("Enable")) && presses.iter().any(|p| !p.is_empty() && r.target.eq_ignore_ascii_case(p))))
+}
+
+/// The counter's rows with this recipe's rows now `mine`: every other row stays where and as it was; the recipe
+/// goes where its first row stood.
+fn with_own_rows(conn: &str, mine: Vec<Output>, is_owned: impl Fn(&Output) -> bool) -> Vec<Output> {
+    let rows = outputs::rows(conn);
+    let at = rows.iter().position(&is_owned);
+    let mut out: Vec<Output> = rows.into_iter().filter(|r| !is_owned(r)).collect();
+    let at = at.unwrap_or(out.len()).min(out.len());
+    out.splice(at..at, mine);
+    out
 }
 
 /// Whether a thing can be one of the presses.
@@ -143,10 +203,11 @@ fn to_ent(doc: &crate::doc::Doc, id: u64, h: &Head) -> Result<Ent, String> {
 fn strip(h: &mut Head, name: &str, nl: &str, sep: char) {
     let own = h.get("targetname").unwrap_or("").to_string();
     let rows = outputs::rows(&h.conn);
-    let moments: Vec<String> = rows.iter().filter(|r| r.target.eq_ignore_ascii_case(name)).map(|r| r.event.to_ascii_lowercase()).collect();
+    let counts = |r: &Output| r.target.eq_ignore_ascii_case(name) && (r.input.eq_ignore_ascii_case("Add") || r.input.eq_ignore_ascii_case("Subtract"));
+    let moments: Vec<String> = rows.iter().filter(|r| counts(r)).map(|r| r.event.to_ascii_lowercase()).collect();
     let keep: Vec<Output> = rows
         .into_iter()
-        .filter(|r| !r.target.eq_ignore_ascii_case(name))
+        .filter(|r| !counts(r))
         .filter(|r| !(r.target.eq_ignore_ascii_case(&own) && !own.is_empty() && moments.contains(&r.event.to_ascii_lowercase()) && (r.input.eq_ignore_ascii_case("Lock") || r.input.eq_ignore_ascii_case("Disable"))))
         .collect();
     if keep.len() != outputs::rows(&h.conn).len() {
@@ -173,6 +234,11 @@ pub fn set(world: &mut World, target: u64, spec: Option<Spec>) -> ActionResult {
             _ => (target, th0),
         };
         let old = counts_for(&ix, target).into_iter().next();
+        if old.as_ref().is_some_and(|c| !c.editable) {
+            return Err(FOREIGN_NOTE.into());
+        }
+        // names of the presses before and after: their unlock rows on the counter are the recipe's own
+        let mut presses: Vec<String> = old.iter().flat_map(|c| c.sources.iter()).filter_map(|s| ix.heads.get(&s.0).and_then(|h| h.get("targetname")).map(str::to_string)).collect();
         // names given in this step are taken at once: two unnamed buttons must not get the same one
         let mut names = mech::Names::of(doc);
         let name_it = |h: &mut Head, names: &mut mech::Names| -> String {
@@ -226,7 +292,17 @@ pub fn set(world: &mut World, target: u64, spec: Option<Spec>) -> ActionResult {
         match spec {
             None => {
                 if let Some(c) = &old {
-                    points.push((c.id, None));
+                    let mut e = doc.get(c.id).cloned().ok_or("нет счётчика")?;
+                    let rest = with_own_rows(&e.conn(), Vec::new(), |r| owned(r, &ix, target, &c.name, &presses));
+                    if rest.is_empty() {
+                        points.push((c.id, None));
+                    } else {
+                        // rows another editor added stay, on a counter now shown as a thing of its own
+                        let conn = outputs::splice(&e.conn(), &rest, nl, sep);
+                        e.set_conn(&conn);
+                        e.kv.retain(|(k, _)| k != MODE_KEY && k != NAME_KEY);
+                        points.push((c.id, Some(e)));
+                    }
                 }
             }
             Some(sp) => {
@@ -285,16 +361,21 @@ pub fn set(world: &mut World, target: u64, spec: Option<Spec>) -> ActionResult {
                 let origin = middle.unwrap_or_else(|| mech::num3(&th0, "origin"));
                 let (cid, mut e) = match old.as_ref().and_then(|c| doc.get(c.id).cloned().map(|e| (c.id, e))) {
                     Some(x) => x,
-                    None => (fresh, Ent { kv: vec![("id".into(), fresh.to_string()), ("classname".into(), CLASS.into()), ("targetname".into(), cname.clone())], subs: String::new() }),
+                    None => {
+                        let mut e = Ent { kv: vec![("id".into(), fresh.to_string()), ("classname".into(), CLASS.into()), ("targetname".into(), cname.clone())], subs: String::new() };
+                        e.set("origin", &format!("{} {} {}", fmt_num(origin[0] as f32), fmt_num(origin[1] as f32), fmt_num(origin[2] as f32)));
+                        e.set("startvalue", "0");
+                        e.set("min", "0");
+                        (fresh, e)
+                    }
                 };
-                e.set("origin", &format!("{} {} {}", fmt_num(origin[0] as f32), fmt_num(origin[1] as f32), fmt_num(origin[2] as f32)));
-                e.set("startvalue", "0");
-                e.set("min", "0");
                 e.set("max", &max.to_string());
                 e.set(MODE_KEY, if sp.all { "all" } else { "times" });
                 e.set(NAME_KEY, &format!("Счёт: {}", { let p = mech::shown_name(&heads.get(&target).map(|h| h.1.clone()).unwrap_or(th0.clone())); if p.is_empty() { mech::word_of(&th0).to_string() } else { p } }));
-                // the counter's own rows are all of this recipe: written anew
-                e.set_conn(&outputs::splice("", &crows, nl, sep));
+                presses.extend(srcs.iter().filter_map(|s| heads.get(s).map(|h| h.1.clone()).or_else(|| doc.head(*s)).and_then(|h| h.get("targetname").map(str::to_string))));
+                let now = with_own_rows(&e.conn(), crows, |r| owned(r, &ix, target, &cname, &presses));
+                let conn = outputs::splice(&e.conn(), &now, nl, sep);
+                e.set_conn(&conn);
                 points.push((cid, Some(e)));
             }
         }
@@ -315,6 +396,77 @@ pub fn set(world: &mut World, target: u64, spec: Option<Spec>) -> ActionResult {
     Ok(json!(counts_for(&ix, target).iter().map(count_json).collect::<Vec<_>>()))
 }
 
+/// After things were deleted: a counter of ours whose target went goes too, one whose presses went counts the
+/// ones left (and goes when none are left). Joined to the deletion's undo step.
+pub fn tidy(world: &mut World) -> Result<(), String> {
+    let (points, heads) = {
+        let doc = &world.resource::<Editor>().doc;
+        plan_tidy(doc)?
+    };
+    crate::editor::join_states(world, points)?;
+    crate::editor::join_heads(world, heads)
+}
+
+fn plan_tidy(doc: &crate::doc::Doc) -> Result<(Vec<(u64, Option<Ent>)>, Vec<(u64, Head, Head)>), String> {
+    let (nl, sep) = (doc.line_break(), doc.output_sep());
+    let ix = mech::index(doc, 0);
+    let mut points: Vec<(u64, Option<Ent>)> = Vec::new();
+    let mut heads: Vec<(u64, Head, Head)> = Vec::new();
+    let ours: Vec<(u64, Ent)> = doc.points().filter(|(_, e)| e.class().eq_ignore_ascii_case(CLASS) && e.get(MODE_KEY).is_some()).map(|(i, e)| (i, e.clone())).collect();
+    for (cid, e) in ours {
+        let name = e.get("targetname").unwrap_or("").to_string();
+        let mut sources: Vec<u64> = Vec::new();
+        for (from, r) in ix.incoming(cid) {
+            if r.input.eq_ignore_ascii_case("Add") && !sources.contains(&from) {
+                sources.push(from);
+            }
+        }
+        if counter_target(&ix, cid).is_empty() || sources.is_empty() {
+            for s in &sources {
+                let Some(before) = doc.head(*s) else { continue };
+                let mut after = before.clone();
+                strip(&mut after, &name, nl, sep);
+                if after != before {
+                    if doc.is_point(*s) {
+                        points.push((*s, Some(to_ent(doc, *s, &after)?)));
+                    } else {
+                        heads.push((*s, before, after));
+                    }
+                }
+            }
+            // rows another editor added keep the counter, now shown as a thing of its own
+            let left: Vec<Output> = outputs::rows(&e.conn()).into_iter().filter(|r| !r.event.eq_ignore_ascii_case("OnHitMax") && !r.event.eq_ignore_ascii_case("OnChangedFromMin")).collect();
+            if left.is_empty() {
+                points.push((cid, None));
+            } else {
+                let mut k = e.clone();
+                k.set_conn(&outputs::splice(&e.conn(), &left, nl, sep));
+                k.kv.retain(|(key, _)| key != MODE_KEY && key != NAME_KEY);
+                points.push((cid, Some(k)));
+            }
+            continue;
+        }
+        // the unlock of a press that is gone; «все» is as many as are left
+        let rows = outputs::rows(&e.conn());
+        let keep: Vec<Output> = rows
+            .iter()
+            .filter(|r| !(r.event.eq_ignore_ascii_case("OnChangedFromMin") && (r.input.eq_ignore_ascii_case("Unlock") || r.input.eq_ignore_ascii_case("Enable")) && ix.reach(&r.target).is_empty()))
+            .cloned()
+            .collect();
+        let mut k = e.clone();
+        if keep.len() != rows.len() {
+            k.set_conn(&outputs::splice(&e.conn(), &keep, nl, sep));
+        }
+        if e.get(MODE_KEY) == Some("all") && mech::num3_or(&e, "max") != sources.len() as f64 {
+            k.set("max", &sources.len().to_string());
+        }
+        if k != e {
+            points.push((cid, Some(k)));
+        }
+    }
+    Ok((points, heads))
+}
+
 pub fn count_json(c: &Count) -> Value {
     json!({"id": c.id, "name": c.name, "max": c.max, "all": c.all, "act": c.act, "reset": c.reset, "sources": c.sources.iter().map(|s| json!({"id": s.0, "event": s.1})).collect::<Vec<_>>()})
 }
@@ -322,6 +474,86 @@ pub fn count_json(c: &Count) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_this_recipe_is_read_as_ours() {
+        let kv = |v: &[(&str, &str)]| v.iter().map(|(k, x)| (k.to_string(), x.to_string())).collect::<Vec<_>>();
+        let base = kv(&[("id", "9"), ("classname", "math_counter"), ("targetname", "c"), ("startvalue", "0"), ("min", "0"), ("max", "3"), ("StartDisabled", "0"), ("origin", "0 0 0")]);
+        let conn = |rows: &[Output]| outputs::splice("", rows, "\n", '\x1b');
+        let open = Output::new("OnHitMax", "gate", "Open");
+        assert!(fits(&base, &conn(&[open.clone()])));
+        let mut reset = Output::new("OnChangedFromMin", "c", "SetValue");
+        reset.param = "0".into();
+        assert!(fits(&base, &conn(&[open.clone(), reset, Output::new("OnChangedFromMin", "k1", "Unlock")])));
+        // an alarm beside the gate, a second target, a key of its own: shown as it is
+        assert!(!fits(&base, &conn(&[open.clone(), Output::new("OnHitMax", "alarm", "PlaySound")])));
+        assert!(!fits(&base, &conn(&[open.clone(), Output::new("OnHitMin", "lamp", "TurnOff")])));
+        let mut more = base.clone();
+        more.push(("startvalue2".into(), "1".into()));
+        assert!(!fits(&more, &conn(&[open.clone()])));
+        let mut started = base.clone();
+        started[3].1 = "1".into();
+        assert!(!fits(&started, &conn(&[open])));
+    }
+
+    #[test]
+    fn rows_of_others_stay_in_place() {
+        let rows = vec![Output::new("OnHitMax", "gate", "Open"), Output::new("OnHitMax", "alarm", "PlaySound"), Output::new("OnHitMin", "lamp", "TurnOff")];
+        let conn = outputs::splice("", &rows, "\n", '\x1b');
+        let mine = |r: &Output| r.target == "gate";
+        let now = with_own_rows(&conn, vec![Output::new("OnHitMax", "gate", "Close")], mine);
+        let got: Vec<(String, String)> = now.iter().map(|r| (r.target.clone(), r.input.clone())).collect();
+        assert_eq!(got, [("gate".to_string(), "Close".to_string()), ("alarm".into(), "PlaySound".into()), ("lamp".into(), "TurnOff".into())]);
+        let text = outputs::splice(&conn, &now, "\n", '\x1b');
+        for l in conn.lines().filter(|l| !l.contains("gate")) {
+            assert!(text.contains(l), "{l} kept byte for byte");
+        }
+    }
+
+    fn map() -> crate::doc::Doc {
+        let ent = |id: u32, class: &str, name: &str, rows: &str| {
+            format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"0 0 0\"\n{rows}}}\n")
+        };
+        let rows = |r: &[&str]| format!("\tconnections\n\t{{\n{}\t}}\n", r.iter().map(|x| format!("\t\t{x}\n")).collect::<String>());
+        let counter = ent(5, "math_counter", "c", &rows(&["\"OnHitMax\" \"lamp,TurnOn,,0,-1\""])).replace("\t\"origin\"", "\t\"rh_count\" \"all\"\n\t\"max\" \"2\"\n\t\"origin\"");
+        let text = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}{}{}{}",
+            ent(2, "light", "lamp", ""),
+            ent(3, "logic_relay", "k1", &rows(&["\"OnTrigger\" \"c,Add,1,0,-1\"", "\"OnTrigger\" \"lamp,Toggle,,0,-1\""])),
+            ent(4, "logic_relay", "k2", &rows(&["\"OnTrigger\" \"c,Add,1,0,-1\""])),
+            counter
+        );
+        crate::doc::Doc::from_text("t.vmf".into(), text).unwrap()
+    }
+
+    #[test]
+    fn a_press_gone_counts_the_rest() {
+        let mut d = map();
+        d.put(4, None).unwrap();
+        let (points, heads) = plan_tidy(&d).unwrap();
+        assert!(heads.is_empty());
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].0, 5);
+        assert_eq!(points[0].1.as_ref().and_then(|e| e.get("max")), Some("1"));
+    }
+
+    #[test]
+    fn the_target_gone_takes_the_counter() {
+        let mut d = map();
+        d.put(2, None).unwrap();
+        let (points, _) = plan_tidy(&d).unwrap();
+        assert!(points.iter().any(|(id, e)| *id == 5 && e.is_none()), "the counter goes");
+        let k1 = points.iter().find(|p| p.0 == 3).and_then(|p| p.1.as_ref()).expect("the press loses its row");
+        let left: Vec<String> = outputs::rows(&k1.conn()).iter().map(|r| r.input.clone()).collect();
+        assert_eq!(left, ["Toggle"], "only the row to the counter goes");
+        assert!(points.iter().any(|p| p.0 == 4 && p.1.as_ref().is_some_and(|e| e.conn().trim().is_empty() || outputs::rows(&e.conn()).is_empty())));
+    }
+
+    #[test]
+    fn nothing_to_tidy_on_a_whole_map() {
+        let (points, heads) = plan_tidy(&map()).unwrap();
+        assert!(points.is_empty() && heads.is_empty());
+    }
 
     #[test]
     fn what_counts() {

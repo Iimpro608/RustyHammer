@@ -175,7 +175,7 @@ pub enum Unit {
     Plain(&'static str, usize),
 }
 
-fn metres(u: f64) -> String {
+pub fn metres(u: f64) -> String {
     format!("{:.2} м", u / UNITS_PER_M).replace('.', ",")
 }
 

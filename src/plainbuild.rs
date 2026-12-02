@@ -583,7 +583,9 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
     let mut kept_points = 0;
     for (id, class, o) in points {
         let spawnpoint = matches!(class.as_str(), "info_player_start" | "info_player_deathmatch");
-        let keep = !spawnpoint && class != "sky_camera" && (GLOBAL.contains(&class.as_str()) || o.is_some_and(|o| inside([o[0] as f64, o[1] as f64, o[2] as f64], [o[0] as f64, o[1] as f64, o[2] as f64])));
+        // a counter of «По счёту» is decided below, by what it opens
+        let counter = d.get(id).is_some_and(crate::mechcount::backstage);
+        let keep = counter || !spawnpoint && class != "sky_camera" && (GLOBAL.contains(&class.as_str()) || o.is_some_and(|o| inside([o[0] as f64, o[1] as f64, o[2] as f64], [o[0] as f64, o[1] as f64, o[2] as f64])));
         if !keep {
             d.put(id, None)?;
             continue;
@@ -597,6 +599,16 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
                 e.set("origin", crate::doc::fmt_vec3(c));
                 d.put(id, Some(e))?;
             }
+        }
+    }
+    // a counter stays exactly when what it opens stays, wherever it stands
+    let names: Vec<String> = d.heads().into_iter().filter(|(_, h)| !h.class().eq_ignore_ascii_case(crate::mechcount::CLASS)).filter_map(|(_, h)| h.get("targetname").map(str::to_string)).collect();
+    let counters: Vec<(u64, String)> = d.points().filter(|(_, e)| crate::mechcount::backstage(e)).map(|(id, e)| (id, e.conn())).collect();
+    for (id, conn) in counters {
+        let opens = crate::outputs::rows(&conn).iter().filter(|r| r.event.eq_ignore_ascii_case("OnHitMax")).any(|r| names.iter().any(|n| crate::outputs::names(&r.target, n)));
+        if !opens {
+            d.put(id, None)?;
+            kept_points -= 1;
         }
     }
     let nl = d.line_break();
@@ -1382,6 +1394,26 @@ pub fn cancel() {
 mod tests {
     use super::*;
     use crate::app::project::{Kind, Project};
+
+    #[test]
+    fn a_piece_keeps_a_counter_with_what_it_opens() {
+        let ent = |id: u32, class: &str, name: &str, at: &str, more: &str| {
+            format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{at}\"\n{more}}}\n")
+        };
+        let counter = |id: u32, name: &str, target: &str| {
+            ent(id, "math_counter", name, "900 900 0", &format!("\t\"rh_count\" \"all\"\n\t\"max\" \"2\"\n\tconnections\n\t{{\n\t\t\"OnHitMax\" \"{target},TurnOn,,0,-1\"\n\t}}\n"))
+        };
+        let text = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}{}{}{}",
+            ent(2, "light", "inside", "0 0 0", ""),
+            ent(3, "light", "outside", "2000 0 0", ""),
+            counter(4, "c_in", "inside"),
+            counter(5, "c_out", "outside")
+        );
+        let (out, _, _) = cut_area(Path::new("t.vmf"), text, [-100.0, -100.0, -100.0, 100.0, 100.0, 100.0], [0.0, 0.0, 0.0]).unwrap();
+        assert!(out.contains("\"c_in\""), "the counter of a lamp in the piece stays, though it stands outside");
+        assert!(!out.contains("\"c_out\"") && !out.contains("\"outside\""), "the counter of a lamp left out goes with it");
+    }
 
     fn proj(output: &str) -> Located {
         let proj = Project { output: output.into(), ..Default::default() };

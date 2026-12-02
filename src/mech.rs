@@ -473,6 +473,11 @@ pub fn word_of(h: &Head) -> &'static str {
 /// How far a new lift goes up when there is no floor beside it to go to.
 pub const LIFT_TRAVEL: f64 = 128.0;
 
+/// A number key of a point entity, 0 when missing.
+pub fn num3_or(e: &crate::doc::Ent, k: &str) -> f64 {
+    e.get(k).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0)
+}
+
 /// A drawbridge's hinge across its `end` (0 the low end, 1 the high end of its long side), on its top edge so
 /// that, raised, it stands on its own footprint; and the flags that turn it about that edge with the free end
 /// going up.

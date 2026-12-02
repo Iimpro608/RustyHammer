@@ -2081,8 +2081,15 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 new_ids.push(nid);
                 states.push((nid, Some(e)));
             }
-            let r = edited(world, "Копия", states)?;
+            let counted = {
+                let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
+                ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
+            };
+            let mut r = edited(world, "Копия", states)?;
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
+            if counted && r.is_object() {
+                r["notice"] = json!(crate::mechcount::COPY_NOTE);
+            }
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
@@ -2090,7 +2097,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();
-            edited(world, "Удаление", states)
+            let r = edited(world, "Удаление", states)?;
+            crate::mechcount::tidy(world)?;
+            Ok(r)
         })(),
         Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv } => (|| {
             let at_bevy = match pos {

@@ -14,11 +14,12 @@ use crate::editor::Editor;
 use crate::mech;
 use crate::outputs;
 
-/// func_rotating: 1 Start ON, 2 Reverse Direction, 4 X Axis, 8 Y Axis.
+/// func_rotating: 1 Start ON, 2 Reverse Direction, 4 X Axis, 8 Y Axis, 64 Not Solid.
 pub const SF_SPIN_ON: u32 = 1;
 pub const SF_SPIN_REVERSE: u32 = 2;
 pub const SF_SPIN_X: u32 = 4;
 pub const SF_SPIN_Y: u32 = 8;
+pub const SF_SPIN_NOT_SOLID: u32 = 64;
 
 /// Degrees per second in one turn per minute.
 pub const DEG_PER_RPM: f64 = 6.0;
@@ -169,6 +170,10 @@ mod tests {
         assert_eq!(axis(&fan), 1);
         assert_eq!(rpm(&fan), 10.0);
         assert_eq!(with_axis(&fan, 2), 9);
+        // a fan one walks through keeps that when its axis changes
+        let open = h(&[("classname", "func_rotating"), ("spawnflags", "69")]);
+        assert_eq!(with_axis(&open, 0), 65);
+        assert_eq!(with_axis(&open, 0) & SF_SPIN_NOT_SOLID, SF_SPIN_NOT_SOLID);
         let valve = h(&[("classname", "func_door_rotating"), ("spawnflags", "288"), ("origin", "8 8 8"), (mech::MECH_KEY, "turn")]);
         assert!(is_turn(&valve, None));
         assert_eq!(with_axis(&valve, 1), 288 | mech::SF_ROT_X);

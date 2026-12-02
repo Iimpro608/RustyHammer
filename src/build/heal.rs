@@ -62,36 +62,58 @@ fn shape(texts: &[String]) -> Option<Shape> {
     Some(Shape { key, vol, bx })
 }
 
-/// Walls whose blocks are not what their recipe writes now: (written by an older version, changed by hand).
+fn materials(texts: &[String]) -> std::collections::BTreeSet<String> {
+    texts.iter().filter_map(|t| crate::brushedit::parse(t)).flat_map(|s| s.sides.into_iter().map(|x| x.material.to_ascii_uppercase())).collect()
+}
+
+/// Walls whose blocks are not what their recipe writes now: (written by an older version, left alone). Left
+/// alone are walls changed by hand, and older ones meeting such a wall, since rebuilding a wall rebuilds the
+/// walls it meets as well.
 pub fn stale(world: &World) -> (Vec<u64>, Vec<u64>) {
     let parts = world.resource::<BuiltCache>().parts.clone();
-    let walls: Vec<_> = parts.iter().filter(|f| matches!(f.built.part, Part::Wall(_))).collect();
+    // an older version wrote plain walls the same way; only openings and battlements were cut otherwise
+    let walls: Vec<_> = parts.iter().filter(|f| matches!(&f.built.part, Part::Wall(w) if !w.openings.is_empty() || w.crenel > 0.0)).collect();
     if walls.is_empty() {
         return (vec![], vec![]);
     }
     let ents: Vec<u64> = walls.iter().map(|f| f.ent).collect();
     let Ok(p) = plan(&parts, &ents, walls.iter().map(|f| f.built.clone()).collect()) else { return (vec![], vec![]) };
     let ed = world.resource::<crate::editor::Editor>();
+    let nodraw = super::geom::NODRAW.to_ascii_uppercase();
     let nl = ed.doc.line_break();
     let (mut old, mut hand) = (Vec::new(), Vec::new());
     for (f, (_, brushes)) in walls.iter().zip(&p.add) {
+        let Part::Wall(w) = &f.built.part else { continue };
         let mut id = 0;
-        let want: Vec<String> = brushes.iter().map(|b| super::geom::solid_text(b, nl, &mut || { id += 1; id }).1).collect();
-        let have: Option<Vec<String>> = f.solids.iter().map(|s| ed.doc.solid(*s).map(str::to_string)).collect();
-        let (Some(want), Some(have)) = (shape(&want), have.as_deref().and_then(shape)) else { continue };
+        let want_t: Vec<String> = brushes.iter().map(|b| super::geom::solid_text(b, nl, &mut || { id += 1; id }).1).collect();
+        let Some(have_t): Option<Vec<String>> = f.solids.iter().map(|s| ed.doc.solid(*s).map(str::to_string)).collect() else { continue };
+        let (Some(want), Some(have)) = (shape(&want_t), shape(&have_t)) else { continue };
         if want.key == have.key {
             continue;
         }
         let inside = (0..3).all(|k| have.bx[0][k] >= want.bx[0][k] - 1.0 && have.bx[1][k] <= want.bx[1][k] + 1.0);
-        // the old pieces were set back half a unit around openings: a sliver of the wall's volume
-        let same = (have.vol - want.vol).abs() <= 0.03 * want.vol.max(1.0);
-        if inside && same {
+        // the older pieces stood half a unit back around the openings: at most that much volume differs
+        let recess: f64 = w.openings.iter().map(|o| 0.5 * w.t * 2.0 * (o.w + o.h)).sum::<f64>() + 1.0;
+        let same = (have.vol - want.vol).abs() <= recess;
+        let mats = materials(&want_t);
+        let dressed = materials(&have_t).iter().all(|m| *m == nodraw || mats.contains(m));
+        if inside && same && dressed {
             old.push(f.ent);
         } else {
             hand.push(f.ent);
         }
     }
-    (old, hand)
+    let wall_of = |e: u64| parts.iter().find(|f| f.ent == e).and_then(|f| if let Part::Wall(w) = &f.built.part { Some(w.clone()) } else { None });
+    let hands: Vec<_> = hand.iter().filter_map(|e| wall_of(*e)).collect();
+    let (mut keep, mut near) = (Vec::new(), Vec::new());
+    for e in old {
+        match wall_of(e) {
+            Some(w) if hands.iter().any(|h| super::touches(&w, h) || super::touches(h, &w)) => near.push(e),
+            _ => keep.push(e),
+        }
+    }
+    hand.extend(near);
+    (keep, hand)
 }
 
 /// The walls in `ents` written again from their recipes, with the walls they meet.

@@ -7,7 +7,8 @@
   5. saved, reopened: the same water and records; a draft compile (vbsp++) of the saved map has no leak and no
      editor keys.
 Shots from above and from a low camera at the bank. usage: shape_water.py   env TER_EXE, SHAPE_PORT"""
-import math, os, re, shutil, subprocess, sys, time
+import math
+import time, os, re, shutil, subprocess, sys, time
 
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 os.environ.setdefault('TER_SB', SB + '/sbshape')
@@ -70,16 +71,24 @@ def cover(e, name):
     pts = grid(bb, 24.0)
     res = []
     for k in range(0, len(pts), 400):
-        res += e.call(cmd='shape', op='probe', at=pts[k:k + 400])['at']
+        got = e.call(cmd='shape', op='probe', at=pts[k:k + 400])['at']
+        for q, r in zip(pts[k:k + 400], got):
+            r['p'] = [round(q[0]), round(q[1])]
+        res += got
     level = info(e)['report'].get('level')
     margin = info(e)['report'].get('margin') or 64
     inside = [r for r in res if r['s'] is not None and r['s'] > 12]
     wet = [r for r in inside if r['water'] is not None and r['ground'] is not None and r['ground'] < r['water'] - 0.5]
     # water seen outside: a water top over ground lower than it, further out than the shore's slack
+    # only as far as this body's pieces reach under the banks: further out may be another body (the lake)
+    near = margin + 48
+    res = [r for r in res if r['s'] is None or r['s'] > -near]
     out_seen = [r for r in res if r['s'] is not None and r['s'] < -24 and r['water'] is not None and r['ground'] is not None and r['ground'] < r['water'] - 0.5]
     outside = [r for r in res if r['s'] is not None and r['s'] < -24]
     # the water seen: a water top over lower ground, anywhere
     a_wet = sum(1 for r in res if r['water'] is not None and r['ground'] is not None and r['ground'] < r['water'] - 0.5) * 24 * 24
+    if out_seen:
+        print('   seen outside, first:', [(r.get('at') or r.get('p'), round(r['s']), round(r['ground'], 1), r['water']) for r in out_seen[:6]], list(out_seen[0].keys()))
     print(f'   {name}: level {level}, margin {margin}, outline area {pr["area"]:.0f}, inside probes {len(inside)} wet {len(wet)}, '
           f'water seen outside {len(out_seen)} of {len(outside)}')
     check(len(inside) > 50 and len(wet) >= 0.97 * len(inside), f'{name}: water covers the outline ({len(wet)}/{len(inside)})')
@@ -181,7 +190,7 @@ try:
     low('river_low2', (-900, 400), yaw=0, back=900)
 
     # 2: a point dragged on the selected river
-    s = top((0, 0))
+    s = s0 = top((0, 0))
     p2 = sel['pts'][2]
     n0 = steps(e)
     e.inp({'move': s(p2)}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s((p2[0] + 0, p2[1] - 500)), 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
@@ -273,6 +282,43 @@ try:
     e.shot('fence_top')
     low('fence_low', C0, yaw=60, back=900)
 
+    # 4b: plants inside an outline (an L, so the cut-out corner must stay empty)
+    P0 = (1350, 1300)
+    PL = [(P0[0] - 450, P0[1] - 400), (P0[0] + 450, P0[1] - 400), (P0[0] + 450, P0[1]), (P0[0], P0[1]), (P0[0], P0[1] + 400), (P0[0] - 450, P0[1] + 400)]
+
+    def inside(p, poly):
+        c = False
+        for k in range(len(poly)):
+            a, b = poly[k], poly[k - 1]
+            if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]:
+                c = not c
+        return c
+    e.key('Escape', frames=4)
+    if not e.rect('tool:Растения'):
+        e.click('group:things', frames=6)
+    e.click('tool:Растения', frames=8)
+    e.click('foliage:populate', frames=8)
+    e.click('populate:area:outline', frames=8)
+    check(bool(info(e).get('armed')), 'plants: «По точкам» in «Заселить» starts the outline')
+    s = top(P0, 3400)
+    clicks(s, PL)
+    q = s(PL[0])
+    e.inp({'move': q}, {'sleep': 120}, {'press': 'left'}, {'sleep': 80}, {'release': 'left'}, {'sleep': 400}, frames=6)
+    t0 = time.time()
+    pv = {}
+    while time.time() - t0 < 60:
+        pv = e.call(cmd='populate', op='items')
+        if pv.get('state') == 'ready' and pv.get('items') is not None:
+            break
+        e.settle(10)
+    its = pv.get('items') or []
+    out = [x for x in its if not inside((x[1], x[2]), PL)]
+    notch = [x for x in its if x[1] > P0[0] + 40 and x[2] > P0[1] + 40]
+    check(len(its) >= 3 and not out and not notch, f'plants: {len(its)} planned, all inside the outline (outside: {len(out)}, in the cut-out: {len(notch)})')
+    e.shot('plants_top')
+    if e.rect('populate:close'):
+        e.click('populate:close', frames=6)
+
     # 5: save, reopen, compile
     before = e.call(cmd='water', op='info')
     rec_n = open(vmf, encoding='utf-8').read().count('"rh_shape"') if os.path.exists(vmf) else 0
@@ -284,7 +330,8 @@ try:
     e.settle(30)
     # select the river again by its first piece and check it reads back
     rid = [int(x) for x in re.findall(r'"rh_ids" "(\d+);', text)]
-    e.call(cmd='brush', op='select', ids=[rid[0]])
+    # as a click on the water does: the whole body
+    e.call(cmd='water', op='select', brush=rid[0])
     e.settle(6)
     i = info(e)
     check(i['sel'] is not None and len(i['sel']['pts']) == 5, f'reopened: the river shows its five points ({i["sel"] and len(i["sel"]["pts"])})')
@@ -292,9 +339,11 @@ try:
     # after reopening the ground under the river is not known any more: a moved point fills the old bed back
     if i['sel']:
         p1 = i['sel']['pts'][1]
-        s = top((0, 0))
+        e.call(cmd="camera", pos=[0, 0, 4200], ang=[89.9, 90])
+        e.settle(12)
+        s = s0
         n0 = steps(e)
-        e.inp({'move': s(p1)}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s((p1[0] + 350, p1[1] + 250)), 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        e.inp({'move': s(p1)}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s((p1[0], p1[1] + 800)), 'ms': 600}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
         check(wait_steps(e, n0) == 1, 'reopened: a dragged point rebuilds the river as one undo step')
         e.settle(8)
         was = e.call(cmd='shape', op='probe', at=[[p1[0], p1[1]]])['at'][0]

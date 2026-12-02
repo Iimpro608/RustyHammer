@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *  # noqa: F401,F403
 
 SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'icons')
-IDS = ['tool_water_points', 'tool_flat_points']
+IDS = ['tool_water_points', 'tool_flat_points', 'tool_fence_points']
 os.makedirs(SHOTS, exist_ok=True)
 for letter in sys.argv[1:]:
     d = f'{W}/icons_{letter}'
@@ -34,5 +34,8 @@ for letter in sys.argv[1:]:
         e.click('tool:Земля', frames=10)
         e.settle(10)
         print(letter, e.shot(f'icons_{letter}'))
+        e.click('tool:Строить', frames=10)
+        e.settle(10)
+        print(letter, e.shot(f'icons_build_{letter}'))
     finally:
         e.stop()

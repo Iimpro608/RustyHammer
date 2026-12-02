@@ -343,6 +343,9 @@ pub enum Action {
         /// Source x0, y0, x1, y1 for a rectangle.
         #[serde(default)]
         rect: Option<[f32; 4]>,
+        /// Source x, y corners for an outline (area «outline»).
+        #[serde(default)]
+        poly: Option<Vec<[f32; 2]>>,
         #[serde(default)]
         recipe: Option<String>,
         #[serde(default)]
@@ -2259,14 +2262,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
             o => Err(format!("op must be paint or erase, not {o}")),
         },
-        Action::Populate { op, area, rect, recipe, rows, density, seed } => match op.as_str() {
+        Action::Populate { op, area, rect, poly, recipe, rows, density, seed } => match op.as_str() {
             "plan" => (|| {
                 let key = recipe.clone().unwrap_or_else(|| if rows.is_some() { "own".into() } else { "forest_edge".into() });
                 let rows = match rows {
                     Some(r) => r,
                     None => crate::populate::recipe(&key).ok_or_else(|| format!("no recipe {key}"))?.rows,
                 };
-                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
+                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, poly, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
                 crate::populate::start(world, spec)
             })(),
             "apply" => crate::populate::apply(world),

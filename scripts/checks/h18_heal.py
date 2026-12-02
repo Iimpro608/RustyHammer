@@ -6,9 +6,18 @@ offers once «На карте 2 стены со швами от старой в�
 t-junction, one outer plane, texture runs on, nothing vbsp would merge), the third is left as it was; the
 offer also stands in «Проблемы» after «Не сейчас»; after saving and reopening nothing is offered.
 usage: h18_heal.py [old exe]"""
-import math, os, re, shutil, sys, time
+import json, math, os, re, shutil, sys, time
 from hlib import *
 import flushlib as F
+
+# the older build opens its tour over the viewport, and the door click would land on it
+try:
+    _s = json.load(open(W + '/settings.json', encoding='utf-8'))
+except (OSError, ValueError):
+    _s = {}
+if not _s.get('tour_done'):
+    _s['tour_done'] = True
+    json.dump(_s, open(W + '/settings.json', 'w', encoding='utf-8'), indent=2)
 
 OLD = sys.argv[1] if len(sys.argv) > 1 else os.environ.get('WF_OLD_EXE', SB + '/basetarget/release/rusty-hammer.exe')
 tag = 'h18'

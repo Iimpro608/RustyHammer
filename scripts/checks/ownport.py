@@ -61,6 +61,24 @@ def _created(pid):
         k.CloseHandle(h)
 
 
+def _owner(txt):
+    """(pid, creation time) written in a lock file. Older copies of this file wrote the bare pid, without the
+    time: then it is None. ValueError for an empty or half-written file."""
+    txt = txt.strip()
+    if txt.isdigit():
+        return int(txt), None
+    h = json.loads(txt)
+    if not isinstance(h, dict) or not isinstance(h.get('pid'), int):
+        raise ValueError(f'no pid in {txt[:60]!r}')
+    return h['pid'], h.get('created')
+
+
+def _owner_alive(pid, created):
+    # a bare pid can only be checked for a live process of that number
+    now = _created(pid)
+    return now is not None and (created is None or now == created)
+
+
 def _holder_alive(path):
     try:
         st = os.stat(path)
@@ -71,10 +89,10 @@ def _holder_alive(path):
     except OSError:
         return True
     try:
-        h = json.loads(txt)
+        pid, created = _owner(txt)
     except ValueError:
         return time.time() - st.st_mtime < FRESH_S
-    return _created(h['pid']) == h['created']
+    return _owner_alive(pid, created)
 
 
 def _write(path, pid, tag):
@@ -196,7 +214,10 @@ def _locks(d):
             continue
         try:
             with open(p, encoding='utf-8') as f:
-                out.append((p, json.load(f)))
+                txt = f.read()
+            pid, _ = _owner(txt)
+            h = json.loads(txt) if not txt.strip().isdigit() else {}
+            out.append((p, dict(h, pid=pid)))
         except (OSError, ValueError):
             out.append((p, {'pid': None, 'starting': True}))
     return out
@@ -236,11 +257,11 @@ class _Mutex:
         except OSError:
             return None
         try:
-            h = json.loads(txt)
+            pid, created = _owner(txt)
         except ValueError:
             # created but not written yet; a file left half-written by a killed owner goes after a while
             return txt if time.time() - st.st_mtime > MUTEX_S else None
-        return txt if _created(h['pid']) != h['created'] else None
+        return None if _owner_alive(pid, created) else txt
 
     def __enter__(self):
         t0 = last = time.time()

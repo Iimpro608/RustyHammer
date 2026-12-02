@@ -37,9 +37,7 @@ pub fn add(app: &mut App) {
     if std::env::var("WF_CONTINUOUS").is_ok_and(|v| v == "1") {
         return;
     }
-    // a check's window starts behind others and paces as the one in front
-    let behind = if crate::input::port_only() { UpdateMode::reactive(FOCUSED_WAIT) } else { UpdateMode::reactive_low_power(UNFOCUSED_WAIT) };
-    app.insert_resource(WinitSettings { focused_mode: UpdateMode::reactive(FOCUSED_WAIT), unfocused_mode: behind })
+    app.insert_resource(WinitSettings { focused_mode: UpdateMode::reactive(FOCUSED_WAIT), unfocused_mode: UpdateMode::reactive_low_power(UNFOCUSED_WAIT) })
         .init_resource::<Awake>()
         .add_systems(Startup, keep_proxy)
         .add_systems(PreUpdate, quiet_modifiers.after(bevy_egui::EguiPreUpdateSet::ProcessInput).before(bevy_egui::EguiPreUpdateSet::BeginPass))

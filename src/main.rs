@@ -470,6 +470,7 @@ fn main() {
         },
         None => None,
     };
+    input::arm(control_port.is_some());
     let shots_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shots")))
@@ -498,7 +499,7 @@ fn main() {
     } else {
         app.add_plugins(DefaultPlugins.set(image_plugin).set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) }).set(WindowPlugin {
             primary_window: Some(Window {
-                title: app::NAME.into(),
+                title: if input::port_only() { format!("{} — {}", app::NAME, input::MARK) } else { app::NAME.into() },
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
                 // WF_WINDOW=2560x1440 sets the window size in pixels for the same kind of check
                 resolution: {

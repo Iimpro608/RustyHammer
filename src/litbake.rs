@@ -86,13 +86,37 @@ pub struct Baked {
     pub pages: Vec<Vec<u32>>,
     pub faces: Vec<LmFace>,
     by_mat: HashMap<String, Vec<usize>>,
-    /// Displacement vertex positions (rounded) → (displacement, u, v).
-    disp_at: HashMap<[i32; 3], (u32, u16, u16)>,
+    /// Displacement vertex positions (rounded) → (displacement, u, v); a point on the edge between two
+    /// displacements is a vertex of both.
+    disp_at: HashMap<[i32; 3], DispAt>,
     /// Per displacement: its lightmapped face and the vertex count per side.
     disps: Vec<(usize, usize)>,
     pub static_props: HashSet<(String, [i32; 3])>,
     pub light_origins: HashSet<[i32; 3]>,
     pub luxels: usize,
+}
+
+/// (displacement, u, v) of one vertex position. Most belong to a single displacement, so that one is kept
+/// inline; only the vertices on a border between displacements get a list.
+enum DispAt {
+    One((u32, u16, u16)),
+    Many(Vec<(u32, u16, u16)>),
+}
+
+impl DispAt {
+    fn push(&mut self, d: (u32, u16, u16)) {
+        match self {
+            DispAt::One(a) => *self = DispAt::Many(vec![*a, d]),
+            DispAt::Many(v) => v.push(d),
+        }
+    }
+
+    fn as_slice(&self) -> &[(u32, u16, u16)] {
+        match self {
+            DispAt::One(a) => std::slice::from_ref(a),
+            DispAt::Many(v) => v,
+        }
+    }
 }
 
 fn key3(p: Vec3) -> [i32; 3] {
@@ -203,7 +227,7 @@ impl Baked {
             faces.push(lf);
         }
         // displacements: vertex positions as the engine builds them, corner 0 at the start position
-        let mut disp_at = HashMap::new();
+        let mut disp_at: HashMap<[i32; 3], DispAt> = HashMap::new();
         let mut disps = Vec::new();
         for (di, dinfo) in bsp.disps.iter().enumerate() {
             let fi = set.faces.iter().position(|f| f.disp as i32 == di as i32);
@@ -231,7 +255,8 @@ impl Baked {
                     let flat = c[0].lerp(c[1], fv).lerp(c[3].lerp(c[2], fv), fu);
                     let Some(dv) = bsp.disp_verts.get(dinfo.vert_start as usize + v * n + u) else { continue };
                     let p = flat + sv(dv.vec) * dv.dist;
-                    disp_at.insert(key3(p), (di as u32, u as u16, v as u16));
+                    let d = (di as u32, u as u16, v as u16);
+                    disp_at.entry(key3(p)).and_modify(|a| a.push(d)).or_insert(DispAt::One(d));
                 }
             }
             disps.push((lf, n));
@@ -245,21 +270,21 @@ impl Baked {
         self.bsp.set(false).expect("checked on load")
     }
 
-    fn disp_lookup(&self, p: Vec3) -> Option<(u32, u16, u16)> {
+    fn disp_lookup(&self, p: Vec3) -> &[(u32, u16, u16)] {
         let k = key3(p);
         if let Some(v) = self.disp_at.get(&k) {
-            return Some(*v);
+            return v.as_slice();
         }
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(v) = self.disp_at.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                        return Some(*v);
+                        return v.as_slice();
                     }
                 }
             }
         }
-        None
+        &[]
     }
 }
 
@@ -372,9 +397,15 @@ impl Baked {
                 }
             };
             // displacement: all three corners on the same compiled displacement
+            // the one all three share: corners on a border between two belong to both
             let dl = [self.disp_lookup(p[0]), self.disp_lookup(p[1]), self.disp_lookup(p[2])];
-            if let [Some(a), Some(b), Some(c)] = dl {
-                if a.0 == b.0 && b.0 == c.0 && self.disps[a.0 as usize].0 != usize::MAX {
+            let shared = dl[0].iter().find_map(|a| {
+                let b = dl[1].iter().find(|b| b.0 == a.0)?;
+                let c = dl[2].iter().find(|c| c.0 == a.0)?;
+                Some((*a, *b, *c))
+            });
+            if let Some((a, b, c)) = shared {
+                if self.disps[a.0 as usize].0 != usize::MAX {
                     let (fi, n) = self.disps[a.0 as usize];
                     let f = &self.faces[fi];
                     let luv = |d: (u32, u16, u16)| {

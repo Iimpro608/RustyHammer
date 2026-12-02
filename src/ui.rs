@@ -249,6 +249,8 @@ pub struct UiState {
     pub block_shape_now: &'static str,
     pub block_sides: u32,
     pub block_height: f32,
+    /// «Труба» and «Купол»: their numbers for the next one, and why the one dragged now cannot be made.
+    pub round: RoundUi,
     /// What the brush card showed this frame, for the `ui` command.
     pub brush_card: Option<serde_json::Value>,
     /// «Блок» has looked at the camera since it was picked (and tipped a flat one down).
@@ -395,6 +397,7 @@ impl UiState {
             block_shape_now: "block",
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
+            round: RoundUi::default(),
             block_seen: false,
             brush_card: None,
             block_level: false,
@@ -1424,6 +1427,89 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
     }
 }
 
+/// Panels at the bottom of the view a toast must not cover: the keys, the light switch with its offers, the
+/// lesson cards and the starter tiles.
+const TOAST_AVOIDS: [(&str, egui::Order); 6] = [
+    ("keys_now", egui::Order::Middle),
+    ("daylight", egui::Order::Middle),
+    ("starter_tiles", egui::Order::Middle),
+    ("lesson_card", egui::Order::Foreground),
+    ("lesson_offer", egui::Order::Foreground),
+    ("lesson_end", egui::Order::Foreground),
+];
+
+/// The bottom of the toast: near the bottom of the view, raised above every such panel it would lie over
+/// (sizes from the frame before).
+fn toast_bottom(ctx: &egui::Context, view: egui::Rect) -> f32 {
+    let size = ctx.memory(|m| m.area_rect(egui::Id::new("toast"))).map_or(egui::vec2(420.0, 34.0), |r| r.size());
+    let panels: Vec<egui::Rect> = TOAST_AVOIDS
+        .iter()
+        .filter_map(|(id, order)| {
+            let id = egui::Id::new(*id);
+            ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id))).0.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
+        })
+        .collect();
+    let mut bottom = view.bottom() - 18.0;
+    // each raise can bring it over a taller panel beside the first; a few rounds settle it
+    for _ in 0..panels.len() + 1 {
+        let me = egui::Rect::from_center_size(egui::pos2(view.center().x, bottom - size.y / 2.0), size).expand(4.0);
+        let Some(top) = panels.iter().filter(|p| p.intersects(me)).map(|p| p.top()).reduce(f32::min) else { break };
+        bottom = top - 8.0;
+    }
+    bottom.max(view.top() + size.y + 8.0)
+}
+
+/// The panel's choices for a pipe or a dome, and what is wrong with the one being drawn.
+#[derive(Clone, Debug)]
+pub struct RoundUi {
+    pub sides: u32,
+    pub pipe_wall: f32,
+    pub dome_wall: f32,
+    pub arc: u32,
+    pub rings: u32,
+    /// A dome as high as half its width; Alt and the mouse give it a height of its own.
+    pub dome_tall: bool,
+    pub why: Option<String>,
+    /// A release refused for that reason, and when: said by the pointer for a few seconds.
+    pub refused: Option<(String, std::time::Instant)>,
+    /// The recipe last checked, so a drag does not rebuild the pieces every frame.
+    checked: Option<(String, Option<String>)>,
+}
+
+impl Default for RoundUi {
+    fn default() -> Self {
+        RoundUi { sides: crate::roundblock::DEFAULT_SIDES, pipe_wall: 16.0, dome_wall: 0.0, arc: 360, rings: crate::roundblock::DEFAULT_RINGS, dome_tall: true, why: None, refused: None, checked: None }
+    }
+}
+
+impl RoundUi {
+    /// The pipe or dome a drag over `lo`..`hi` makes with these numbers.
+    pub fn recipe(&self, shape: &str, lo: [f64; 3], hi: [f64; 3], height: f32) -> Option<crate::roundblock::Round> {
+        use crate::roundblock::{Kind, Round};
+        let kind = Kind::of(shape)?;
+        let wall = if kind == Kind::Pipe { self.pipe_wall } else { self.dome_wall } as f64;
+        let mut r = Round::new(kind, lo, hi, height.round() as f64, self.sides, self.rings, wall.round(), self.arc);
+        if kind == Kind::Dome && self.dome_tall {
+            r.h = r.r[0].round();
+        }
+        Some(r)
+    }
+
+    /// Why `r` cannot be made, worked out once per recipe.
+    fn check(&mut self, r: &crate::roundblock::Round) -> Option<String> {
+        let key = crate::roundblock::format(r);
+        if self.checked.as_ref().map(|c| &c.0) != Some(&key) {
+            let mut id = 0;
+            let why = r.why_not().or_else(|| r.solids("X", || {
+                id += 1;
+                id
+            }).err());
+            self.checked = Some((key, why));
+        }
+        self.checked.as_ref().and_then(|c| c.1.clone())
+    }
+}
+
 /// Tips a flat camera down to [`BLOCK_PITCH`] around the point it looks at. True when it did.
 fn tilt_for_block(world: &mut World) -> bool {
     if world.resource::<crate::CamCtl>().pitch < -BLOCK_MIN_PITCH.to_radians() {
@@ -1738,19 +1824,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Block => {
             world.resource_mut::<UiState>().ghost_origin = None;
             if world.resource::<UiState>().outline.edit.is_some() {
-                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                blockpts::viewport(world, ray, hit, over_ui, &buttons, ctrl);
                 return;
             }
             let first = !std::mem::replace(&mut world.resource_mut::<UiState>().block_seen, true);
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
-            if (first || (press && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
+            // corners are clicked on walls too, which are seen best from a level view: «По точкам» keeps it
+            let outline = world.resource::<UiState>().block_shape == "outline";
+            if (first || (press && !outline && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
                 let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — зажмите {mouse:left} и протяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
                 world.resource_mut::<Actions>().last_ui = Some(cmds::fill(why));
                 return;
             }
             if world.resource::<UiState>().block_shape == "outline" {
-                blockpts::viewport(world, ray, hit.map(|h| h.0), over_ui, &buttons, ctrl);
+                blockpts::viewport(world, ray, hit, over_ui, &buttons, ctrl);
                 return;
             }
             if press {
@@ -1758,6 +1846,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 let mut u = world.resource_mut::<UiState>();
                 u.block = at;
                 u.block_level = level;
+                // a new attempt: the reason the last one was refused is no longer news
+                u.round.refused = None;
             }
             let grid = world.resource::<ViewState>().block_grid();
             let (start, height, on_brush) = {
@@ -1785,6 +1875,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     _ => h.block = shaped.map(|((lo, hi), s)| (lo, hi, s)),
                 }
             }
+            if world.resource::<UiState>().lift.holding() && world.resource::<UiState>().block_shape == "dome" {
+                world.resource_mut::<UiState>().round.dome_tall = false;
+            }
             if world.resource::<UiState>().lift.holding() {
                 let base = match (shaped, hit) {
                     (Some(((lo, hi), _)), _) => Some(Vec3::from_array(crate::scene::to_bevy([(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2]]))),
@@ -1802,6 +1895,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (Some(a), Some(b)) => shape_along(u.block_shape, a, b),
                     _ => u.block_shape,
                 };
+                let shape = u.block_shape;
+                let made = shaped.and_then(|((lo, hi), _)| u.round.recipe(shape, lo, hi, height));
+                let why = made.and_then(|r| u.round.check(&r));
+                u.round.why = why;
             }
             if buttons.just_released(MouseButton::Left) {
                 let start = world.resource_mut::<UiState>().block.take();
@@ -1824,6 +1921,21 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 };
                 if world.resource::<UiState>().mech.zone {
                     world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Zone { lo, hi, once: false }));
+                    return;
+                }
+                let round = {
+                    let u = world.resource::<UiState>();
+                    u.round.recipe(u.block_shape, lo, hi, height).map(|r| (r, u.round.why.clone()))
+                };
+                if let Some((r, why)) = round {
+                    let mut u = world.resource_mut::<UiState>();
+                    u.round.why = None;
+                    u.round.refused = why.map(|w| (format!("{}: {w}", r.kind.name()), std::time::Instant::now()));
+                    if u.round.refused.is_some() {
+                        return;
+                    }
+                    let req = crate::brushes::BrushReq { op: "round".into(), lo: Some(lo), hi: Some(hi), shape: Some(r.kind.code().into()), sides: Some(r.sides), rings: Some(r.rings), wall: Some(r.wall), arc: Some(r.arc), dist: Some(r.h), material: Some(material), ..Default::default() };
+                    world.resource_mut::<Actions>().push(Action::Brush(req));
                     return;
                 }
                 world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "box".into(), lo: Some(lo), hi: Some(hi), shape: Some(shape.to_string()), sides: Some(sides), material: Some(material), ..Default::default() }));
@@ -2345,6 +2457,15 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
         if let (Some(a), Some((b, _))) = (ui.block, ui.hit) {
             let c = Color::srgb(0.55, 0.85, 1.0);
             match ui.block_box {
+                Some((lo, hi)) if crate::roundblock::Kind::of(ui.block_shape).is_some() => {
+                    let c = if ui.round.why.is_some() { Color::srgb(1.0, 0.35, 0.3) } else { c };
+                    let at = |p: [f64; 3]| Vec3::from_array(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
+                    if let Some(r) = ui.round.recipe(ui.block_shape, lo, hi, ui.block_height) {
+                        for (p, q) in r.ghost() {
+                            gizmos.line(at(p), at(q), c);
+                        }
+                    }
+                }
                 Some((lo, hi)) => {
                     // the shape's own outline: its corners joined where they share two faces
                     let pts = crate::reshape::shape_points(ui.block_shape_now, lo, hi, ui.block_sides).unwrap_or_default();
@@ -2437,7 +2558,13 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid, cordon_ui, shape_draw): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>, Option<Res<crate::shape::ShapeDraw>>),
+    (lit, tview, ggrid, cordon_ui, (shape_draw, water_draw, ground_draw)): (
+        Res<crate::lit::Lit>,
+        Option<Res<crate::terrain::TerrainView>>,
+        Res<crate::groundgrid::GroundGrid>,
+        Res<crate::cordon::CordonUi>,
+        (Option<Res<crate::shape::ShapeDraw>>, Option<Res<crate::water::WaterDraw>>, Option<Res<crate::disp_new::TerrainDraw>>),
+    ),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -3237,7 +3364,8 @@ fn ui_system(
         } else {
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
-            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
+            let bottom = toast_bottom(&ctx, view_rect);
+            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, bottom)).show(&ctx, |ui| {
                 egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
@@ -3356,8 +3484,14 @@ fn ui_system(
         if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
-        // a thing drawn by points is edited by its points and its card; the bars would sit on those points
-        if !shape_draw.as_ref().is_some_and(|d| d.sel.is_some()) {
+        // the bars edit what is picked; over an area being drawn, a thing edited by its points or in «Оптимизация»
+        // they only cover the view
+        let area_tool = view.mode == crate::modes::Mode::Opt
+            || cordon_ui.edit
+            || shape_draw.as_ref().is_some_and(|d| d.armed || d.sel.is_some())
+            || water_draw.as_ref().is_some_and(|w| w.armed)
+            || ground_draw.as_ref().is_some_and(|g| g.armed);
+        if !area_tool {
             extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
             extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
         }
@@ -3788,7 +3922,8 @@ fn ui_system(
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
-        actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});
+        actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height, "shape": u.block_shape,
+            "round": {"why": u.round.why, "refused": u.round.refused.as_ref().filter(|r| r.1.elapsed().as_secs_f32() < crate::ui::lift::REFUSED_SECS).map(|r| r.0.clone()), "sides": u.round.sides, "arc": u.round.arc, "rings": u.round.rings, "pipe_wall": u.round.pipe_wall, "dome_wall": u.round.dome_wall, "dome_tall": u.round.dome_tall}});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);
@@ -3872,6 +4007,61 @@ fn build_failure_ru(lines: &[String], code: Option<i32>) -> String {
     }
 }
 
+/// The numbers of the next pipe or dome: one drag and a few numbers, nothing more.
+fn round_panel(ui: &mut egui::Ui, u: &mut UiState) {
+    use crate::roundblock::{ARCS, RINGS, SIDES};
+    let dome = u.block_shape == "dome";
+    if dome {
+        prop::note(ui, "{mouse:drag} от края до края — по земле ляжет круг, на нём встанет купол высотой в половину ширины. Чтобы задать свою высоту, зажмите Alt и ведите мышь вверх или вниз. Толщина стенки 0 — купол сплошной.");
+        prop::row(ui, "Высота", "Высота купола; сначала она равна половине его ширины", |ui| {
+            let r = ui.checkbox(&mut u.round.dome_tall, "как половина ширины");
+            theme::mark(ui.ctx(), "block:dome_tall", r.rect);
+        });
+        if !u.round.dome_tall {
+            prop::row(ui, "", "Высота купола", |ui| {
+                prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+            });
+        }
+        prop::row(ui, "Толщина стенки", "0 — купол сплошной; больше — пустой внутри, с такой стенкой", |ui| {
+            prop::field(ui, "block:wall", &mut u.round.dome_wall, 0.0..=1024.0, 1.0, prop::Unit::Units, true);
+        });
+    } else {
+        prop::note(ui, "{mouse:drag} от края до края — по земле ляжет круг трубы. Чтобы задать высоту, зажмите Alt и ведите мышь вверх или вниз. Половина трубы — полукруглая стена, четверть — скруглённый угол.");
+        prop::row(ui, "Высота", "Высота трубы", |ui| {
+            prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+        });
+        prop::row(ui, "Толщина стенки", "Насколько толста стенка трубы; снаружи она той же ширины", |ui| {
+            prop::field(ui, "block:wall", &mut u.round.pipe_wall, 2.0..=1024.0, 1.0, prop::Unit::Units, true);
+        });
+        prop::row(ui, "Отрезок", "Целая труба, её половина или четверть", |ui| {
+            let cells: Vec<prop::Cell> = ARCS.iter().map(|(a, w)| prop::Cell::new(*w, format!("block:arc:{a}"))).collect();
+            let cur = ARCS.iter().position(|a| a.0 == u.round.arc);
+            if let Some(k) = prop::choice(ui, "round_arc", &cells, cur) {
+                u.round.arc = ARCS[k].0;
+            }
+        });
+    }
+    prop::row(ui, "Сторон", "Сколько ровных граней по кругу: больше — круглее, но тяжелее для карты", |ui| {
+        let cells: Vec<prop::Cell> = SIDES.iter().map(|n| prop::Cell::new(n.to_string(), format!("block:round_sides:{n}"))).collect();
+        let cur = SIDES.iter().position(|n| *n == u.round.sides);
+        if let Some(k) = prop::choice(ui, "round_sides", &cells, cur) {
+            u.round.sides = SIDES[k];
+        }
+    });
+    if dome {
+        prop::row(ui, "Колец", "Сколько поясов от низа до верха: больше — круглее, но тяжелее для карты", |ui| {
+            prop::field(ui, "block:rings", &mut u.round.rings, *RINGS.start()..=*RINGS.end(), 0.1, prop::Unit::Plain("", 0), false);
+        });
+    }
+    // the weight does not depend on the size: any footprint will do
+    if let Some(r) = u.round.recipe(u.block_shape, [-256.0, -256.0, 0.0], [256.0, 256.0, 0.0], u.block_height) {
+        if let Some(w) = r.heavy() {
+            let l = ui.label(egui::RichText::new(w).color(theme::WARN));
+            theme::mark(ui.ctx(), "block:round_heavy", l.rect);
+        }
+    }
+}
+
 /// «Блок»: what the new block is, its shape and height, and the material of all its sides.
 fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: Option<&std::sync::Arc<crate::vfs::Vfs>>) {
     if u.outline.edit.is_some() {
@@ -3907,7 +4097,7 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
     prop::section(ui, "Форма");
     prop::row(ui, "Вид", "", |ui| {
         // the drawn shapes, then the outline clicked corner by corner
-        let shapes: Vec<(&'static str, &'static str)> = crate::reshape::SHAPES.iter().copied().chain([("outline", "По точкам")]).collect();
+        let shapes: Vec<(&'static str, &'static str)> = crate::reshape::SHAPES.iter().copied().chain([("pipe", "Труба"), ("dome", "Купол"), ("outline", "По точкам")]).collect();
         let cells: Vec<prop::Cell> = shapes.iter().map(|(code, label)| prop::Cell::new(*label, format!("block:shape:{code}"))).collect();
         // every shape in sight, never folded into a list: a lesson points at «Клин» by name
         let cur = shapes.iter().position(|(code, _)| *code == u.block_shape);
@@ -3916,11 +4106,20 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
         }
     });
     if u.block_shape == "outline" {
-        prop::note(ui, "Ставьте углы контура: {mouse:left} по земле. {mouse:left} по первому углу или Enter — блок встанет на высоту ниже. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
+        prop::note(ui, "Ставьте углы контура: {mouse:left} по земле или по стене. {mouse:left} по первому углу или Enter — блок встанет на высоту ниже; на стене он выйдет из неё на эту толщину. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
     }
-    prop::row(ui, "Высота", "Высота нового блока", |ui| {
-        prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
-    });
+    if u.block_shape == "pipe" || u.block_shape == "dome" {
+        round_panel(ui, u);
+        if u.mech.zone || u.mech.clip {
+            return;
+        }
+    } else {
+        let wall = u.block_shape == "outline" && u.outline.plane.or(u.outline.face).is_some();
+        let (name, tip) = if wall { ("Толщина", "Насколько блок выйдет из стены") } else { ("Высота", "Высота нового блока") };
+        prop::row(ui, name, tip, |ui| {
+            prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+        });
+    }
     if u.block_shape == "cylinder" {
         prop::row(ui, "Сторон", "Сколько ровных граней у круглого блока", |ui| {
             prop::field(ui, "block:sides", &mut u.block_sides, 3..=64, 0.2, prop::Unit::Plain("", 0), false);

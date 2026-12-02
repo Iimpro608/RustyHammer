@@ -149,6 +149,33 @@ def draft_build(e, F, check):
     return bsps[-1] if bsps else None
 
 
+def hidden_uncovered(texts, eps=0.02):
+    """The nodraw sides of `texts` that no neighbour covers face to face: the same plane turned the other
+    way with the same corners. Empty when every hidden joint sits on a neighbour, with no gap between."""
+    faces = []
+    for i, t in enumerate(texts):
+        _, ss, on = corners(t)
+        for s, face in zip(ss, on):
+            faces.append((i, s, face))
+    same = lambda a, b: len(a) == len(b) and all(any(dot(sub(p, q), sub(p, q)) < eps * eps for q in b) for p in a)
+    bad = []
+    for i, s, face in faces:
+        if (s['material'] or '').upper() != 'TOOLS/TOOLSNODRAW':
+            continue
+        if not any(j != i and dot(s['n'], z['n']) < -0.9999 and abs(s['w'] + z['w']) < eps * 10 and same(face, f2) for j, z, f2 in faces):
+            bad.append((i, s['n']))
+    return bad
+
+
+def bsp_brushes(path):
+    """How many brushes a compiled BSP holds (lump 18, 12 bytes each)."""
+    import struct
+    with open(path, 'rb') as f:
+        head = f.read(8 + 64 * 16)
+    ofs, length = struct.unpack_from('<ii', head, 8 + 18 * 16)
+    return length // 12
+
+
 def solids_of(vmf):
     """Every world and entity solid of a VMF: {id: text}."""
     out = {}

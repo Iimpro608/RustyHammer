@@ -78,6 +78,14 @@ impl Cordons {
         self.list.iter().filter(|c| c.active).flat_map(|c| c.boxes.iter().map(Bx::arr)).collect()
     }
 
+    /// The name of the area of each of [`Cordons::build_boxes`].
+    pub fn build_names(&self) -> Vec<String> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.list.iter().filter(|c| c.active).flat_map(|c| c.boxes.iter().map(|_| c.name.clone())).collect()
+    }
+
     /// The box around all of [`Cordons::build_boxes`].
     pub fn build_box(&self) -> Option<([f32; 3], [f32; 3])> {
         let b = self.build_boxes();
@@ -151,10 +159,10 @@ fn parse_nodes(t: &str) -> Vec<Node> {
                 tk.push(Tk::Close(i));
                 i += 1;
             }
-            c if c.is_ascii_whitespace() => i += 1,
+            c if c.is_ascii_whitespace() || c == 0 => i += 1,
             _ => {
                 let s = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'{' | b'}' | b'"') {
+                while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], 0 | b'{' | b'}' | b'"') {
                     i += 1;
                 }
                 tk.push(Tk::Word(s..i));
@@ -253,7 +261,8 @@ pub fn parse(text: &str) -> Cordons {
     for (ti, n) in top.iter().enumerate() {
         let Node::Block(blk) = n else { continue };
         if blk.name.eq_ignore_ascii_case("cordons") {
-            out.active = kv(&blk.kids, "active") == Some("1");
+            // several blocks: on when any of them is
+            out.active |= kv(&blk.kids, "active") == Some("1");
             for (ki, k) in blk.kids.iter().enumerate() {
                 let Node::Block(c) = k else { continue };
                 if !c.name.eq_ignore_ascii_case("cordon") {
@@ -284,9 +293,15 @@ fn v3(p: [f32; 3]) -> String {
 
 /// One `cordon` entry as Hammer writes it, at indent `ind`; `extra` goes in as it is, after the switch.
 fn render_entry(k: &Cordon, ind: &str, nl: &str, extra: &str) -> String {
+    render_entry_with(k, ind, nl, extra, &[])
+}
+
+/// [`render_entry`] with what else each box held, as it is, after its mins and maxs.
+fn render_entry_with(k: &Cordon, ind: &str, nl: &str, extra: &str, in_box: &[String]) -> String {
     let mut s = format!("{ind}cordon{nl}{ind}{{{nl}{ind}\t\"name\" \"{}\"{nl}{ind}\t\"active\" \"{}\"{nl}{extra}", k.name, k.active as u8);
-    for b in &k.boxes {
-        s += &format!("{ind}\tbox{nl}{ind}\t{{{nl}{ind}\t\t\"mins\" \"{}\"{nl}{ind}\t\t\"maxs\" \"{}\"{nl}{ind}\t}}{nl}", v3(b.lo), v3(b.hi));
+    for (j, b) in k.boxes.iter().enumerate() {
+        let more = in_box.get(j).map_or("", |x| x.as_str());
+        s += &format!("{ind}\tbox{nl}{ind}\t{{{nl}{ind}\t\t\"mins\" \"{}\"{nl}{ind}\t\t\"maxs\" \"{}\"{nl}{more}{ind}\t}}{nl}", v3(b.lo), v3(b.hi));
     }
     s += &format!("{ind}}}{nl}");
     s
@@ -395,21 +410,7 @@ pub fn write(raw: &str, old: &Cordons, new: &Cordons, nl: &str) -> String {
                     continue;
                 }
                 // what else the old block held goes along: its comments, keys and blocks, a level deeper
-                let from = raw[b.open + 1..b.close].find('\n').map_or(b.open + 1, |i| b.open + 1 + i + 1);
-                let to = line_start(b.close).max(from);
-                let mut cut: Vec<std::ops::Range<usize>> = b.kids.iter().filter_map(|x| match x {
-                    Node::Kv(k) if ["mins", "maxs", "active"].iter().any(|w| k.key.eq_ignore_ascii_case(w)) => Some(whole(&k.at)),
-                    _ => None,
-                }).collect();
-                cut.sort_by_key(|r| r.start);
-                let mut extra = String::new();
-                let mut p = from;
-                for r in cut.iter().filter(|r| r.start >= from && r.end <= to) {
-                    extra += &raw[p..r.start];
-                    p = r.end;
-                }
-                extra += &raw[p..to];
-                let extra: String = extra.split_inclusive('\n').map(|l| if l.trim().is_empty() { l.to_string() } else { format!("\t{l}") }).collect();
+                let extra = rest_of(raw, b, |n| matches!(n, Node::Kv(k) if ["mins", "maxs", "active"].iter().any(|w| k.key.eq_ignore_ascii_case(w))));
                 let ind = modern.first().map_or("\t".to_string(), |m| format!("{}\t", indent(m.at.start)));
                 moved.push((t, render_entry(n, &ind, nl, &extra)));
                 gone_legacy.push(t);
@@ -479,6 +480,115 @@ pub fn write(raw: &str, old: &Cordons, new: &Cordons, nl: &str) -> String {
     out
 }
 
+/// The line end the blocks use, `nl` when they have none.
+fn block_nl<'a>(raw: &str, nl: &'a str) -> &'a str {
+    if raw.contains("\r\n") { "\r\n" } else if raw.contains('\n') { "\n" } else { nl }
+}
+
+/// Where the line holding `p` starts.
+fn line_start(raw: &str, p: usize) -> usize {
+    raw[..p].rfind('\n').map_or(0, |i| i + 1)
+}
+
+/// A span's whole lines when it has them to itself, else its own bytes.
+fn whole(raw: &str, r: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let s = line_start(raw, r.start);
+    let start = if raw[s..r.start].trim().is_empty() { s } else { r.start };
+    let rest = raw[r.end..].find('\n').map_or(raw.len(), |i| r.end + i + 1);
+    let end = if raw[r.end..rest].trim().is_empty() { rest } else { r.end };
+    start..end
+}
+
+/// What block `b` holds besides its children that `drop` picks: comments, keys and blocks as written, one
+/// tab deeper, for an entry written anew.
+fn rest_of(raw: &str, b: &Blk, drop: impl Fn(&Node) -> bool) -> String {
+    let from = raw[b.open + 1..b.close].find('\n').map_or(b.open + 1, |i| b.open + 1 + i + 1);
+    let to = line_start(raw, b.close).max(from);
+    let mut cut: Vec<std::ops::Range<usize>> = b
+        .kids
+        .iter()
+        .filter(|n| drop(n))
+        .map(|n| match n {
+            Node::Kv(k) => whole(raw, &k.at),
+            Node::Block(x) => whole(raw, &x.at),
+        })
+        .collect();
+    cut.sort_by_key(|r| r.start);
+    let mut extra = String::new();
+    let mut p = from;
+    for r in &cut {
+        if r.start < p || r.end > to {
+            continue;
+        }
+        extra += &raw[p..r.start];
+        p = r.end;
+    }
+    extra += &raw[p..to];
+    extra.split_inclusive('\n').map(|l| if l.trim().is_empty() { l.to_string() } else { format!("\t{l}") }).collect()
+}
+
+/// The areas `new` written anew, with all else the file's blocks held carried over: the main block's own
+/// comments, keys and blocks, and each entry's. For when [`write`] cannot change the text in place.
+fn render_keeping(raw: &str, new: &Cordons, nl: &str) -> String {
+    let nl = block_nl(raw, nl);
+    let top = parse_nodes(raw);
+    let mut head = String::new();
+    for n in &top {
+        if let Node::Block(b) = n {
+            if b.name.eq_ignore_ascii_case("cordons") {
+                head += &rest_of(raw, b, |n| matches!(n, Node::Kv(k) if k.key.eq_ignore_ascii_case("active")) || matches!(n, Node::Block(c) if c.name.eq_ignore_ascii_case("cordon")))
+                    .split_inclusive('\n')
+                    .map(|l| l.strip_prefix('\t').unwrap_or(l))
+                    .collect::<String>();
+            }
+        }
+    }
+    let mut s = format!("cordons{nl}{{{nl}\t\"active\" \"{}\"{nl}{head}", new.active as u8);
+    for k in &new.list {
+        let entry = match k.src {
+            Some(Src::Entry(t, i)) => match top.get(t) {
+                Some(Node::Block(b)) => match b.kids.get(i) {
+                    Some(Node::Block(c)) => Some((c, false)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Some(Src::Legacy(t)) => match top.get(t) {
+                Some(Node::Block(b)) => Some((b, true)),
+                _ => None,
+            },
+            None => None,
+        };
+        let known = |n: &Node| match n {
+            Node::Kv(x) => ["name", "active", "mins", "maxs"].iter().any(|w| x.key.eq_ignore_ascii_case(w)),
+            Node::Block(x) => x.name.eq_ignore_ascii_case("box") && boxed(&x.kids).is_some(),
+        };
+        let fix = |t: String| t.replace("\r\n", "\n").replace('\n', nl);
+        let extra = entry.map_or(String::new(), |(c, legacy)| {
+            let e = rest_of(raw, c, known);
+            if legacy { e } else { e.split_inclusive('\n').map(|l| l.strip_prefix('\t').unwrap_or(l)).collect() }
+        });
+        // a box's own extras, kept with the box of the same place
+        let in_box: Vec<String> = entry
+            .filter(|(_, legacy)| !legacy)
+            .map(|(c, _)| box_nodes(c).into_iter().filter(|b| !std::ptr::eq(*b, c)).map(|b| fix(rest_of(raw, b, known).split_inclusive('\n').map(|l| l.strip_prefix('\t').unwrap_or(l)).collect())).collect())
+            .unwrap_or_default();
+        s += &render_entry_with(k, "\t", nl, &fix(extra), &in_box);
+    }
+    s += &format!("}}{nl}");
+    s
+}
+
+/// Whether `out` lost anything `raw` held besides the areas themselves: every other line is still in it.
+fn lost_lines(raw: &str, out: &str) -> bool {
+    let own = |l: &str| {
+        let t = l.trim().trim_matches('\u{0}').trim();
+        t.is_empty() || matches!(t.to_ascii_lowercase().as_str(), "{" | "}" | "cordons" | "cordon" | "box") || ["\"name\"", "\"active\"", "\"mins\"", "\"maxs\""].iter().any(|k| t.to_ascii_lowercase().starts_with(k))
+    };
+    let have: std::collections::HashSet<&str> = out.lines().map(str::trim).collect();
+    raw.lines().filter(|l| !own(l)).any(|l| !have.contains(l.trim()))
+}
+
 /// A name the file can hold: VMF strings have no escapes.
 fn clean_name(s: &str) -> String {
     let t: String = s.chars().filter(|c| *c != '"' && !c.is_control()).collect();
@@ -533,8 +643,13 @@ pub struct CordonUi {
     dimmed: Option<Vec<[f32; 6]>>,
     /// More switched-on boxes than [`DIM_MAX`]: the view dims around the first of them only.
     pub dim_over: bool,
-    /// The area chosen in the view or the list: Delete takes it away.
+    /// The area chosen in the view or the list.
     pub chosen: Option<usize>,
+    /// The last click was on an area (a handle, its row): Delete takes the chosen area. Something selected on
+    /// the map after that gives Delete back to the map.
+    pub focus: bool,
+    /// What was selected on the map when last looked: a change to something selected takes the focus.
+    sel_seen: (usize, u64),
 }
 
 /// Area edits from the panel, the view and the control port.
@@ -595,9 +710,19 @@ fn follow(world: &mut World) {
     let boxes = world.resource::<CordonUi>().c.build_boxes();
     dim(world, boxes);
     // the keys table and Delete: the key handler sees only the interface's state
+    let ids = &world.resource::<crate::editor::Selection>().ids;
+    let blocks = world.get_resource::<crate::brushes::BrushSel>().map(|b| b.ids.clone()).unwrap_or_default();
+    let sel = (ids.len() + blocks.len(), ids.iter().chain(blocks.iter()).fold(0u64, |h, id| h.rotate_left(7) ^ id));
+    if world.resource::<CordonUi>().sel_seen != sel {
+        let mut u = world.resource_mut::<CordonUi>();
+        u.sel_seen = sel;
+        if sel.0 > 0 {
+            u.focus = false;
+        }
+    }
     let tool = {
         let u = world.resource::<CordonUi>();
-        u.edit.then(|| u.chosen.and_then(|i| u.c.list.get(i).map(|k| (i, k.name.clone()))))
+        u.edit.then(|| u.chosen.filter(|_| u.focus).and_then(|i| u.c.list.get(i).map(|k| (i, k.name.clone()))))
     };
     if let Some(mut ui) = world.get_resource_mut::<crate::ui::UiState>() {
         if ui.area_tool != tool {
@@ -755,7 +880,9 @@ pub fn input(world: &mut World, pointer: Option<Vec2>, hit: Option<Vec3>, presse
         None if pressed => {
             let d = match (hover, hit) {
                 (Some(h), _) => {
-                    world.resource_mut::<CordonUi>().chosen = Some(h.c);
+                    let mut u = world.resource_mut::<CordonUi>();
+                    u.chosen = Some(h.c);
+                    u.focus = true;
                     let was = world.resource::<CordonUi>().c.list.get(h.c).and_then(|c| c.boxes.get(h.b)).copied();
                     was.map(|was| Drag::Grip { h, start: pointer.unwrap_or_default(), was })
                 }
@@ -970,6 +1097,7 @@ fn commit(world: &mut World, label: &str, c: Cordons) -> Result<Cordons, String>
     let before = ed.doc.cordons_text();
     let nl = ed.doc.line_break();
     // Hammer writes an empty block on every map; a map that had none gets none back
+    let mut lost = false;
     let text = match &before {
         _ if c.list.is_empty() && !c.active && !ed.doc.has_cordons_block() => None,
         Some(raw) => {
@@ -977,14 +1105,25 @@ fn commit(world: &mut World, label: &str, c: Cordons) -> Result<Cordons, String>
             if same(&parse(&t), &c) {
                 Some(t)
             } else {
-                crate::wlog!("области сборки: правка по месту не сошлась, блок записан заново");
-                Some(render(&c, nl))
+                crate::wlog!("области сборки: правка по месту не сошлась, блок записан заново с тем, что в нём было");
+                let k = render_keeping(raw, &c, nl);
+                if same(&parse(&k), &c) {
+                    lost = lost_lines(raw, &k);
+                    Some(k)
+                } else {
+                    lost = true;
+                    Some(render(&c, nl))
+                }
             }
         }
         None => Some(render(&c, nl)),
     };
     ed.doc.set_cordons(text);
     let after = ed.doc.cordons_text();
+    if lost {
+        crate::ui::toast(world, "Блок областей сборки записан заново: часть его строк, которые редактор не понял, в файл не попала. Ctrl+Z вернёт как было.");
+    }
+    let mut ed = world.resource_mut::<Editor>();
     let now = after.as_deref().map(parse).unwrap_or_default();
     if before == after {
         return Ok(now);
@@ -1034,12 +1173,16 @@ pub fn op(world: &mut World, req: CordonReq) -> Result<Value, String> {
             let b = c.list.get(i).and_then(|k| k.boxes.get(req.bx.unwrap_or(0))).copied().ok_or_else(|| format!("no area {i}"))?;
             let g = ground_of(world, &b);
             show(world, b, g)?;
-            world.resource_mut::<CordonUi>().chosen = Some(i);
+            let mut u = world.resource_mut::<CordonUi>();
+            u.chosen = Some(i);
+            u.focus = true;
             return Ok(json(world.resource::<CordonUi>()));
         }
         "choose" => {
             let i = req.index.filter(|i| *i < c.list.len());
-            world.resource_mut::<CordonUi>().chosen = i;
+            let mut u = world.resource_mut::<CordonUi>();
+            u.chosen = i;
+            u.focus = i.is_some();
             return Ok(json(world.resource::<CordonUi>()));
         }
         "add" => {
@@ -1124,6 +1267,9 @@ pub fn op(world: &mut World, req: CordonReq) -> Result<Value, String> {
             _ => u.chosen,
         }
         .filter(|i| *i < c.list.len());
+        if matches!(req.op.as_str(), "add" | "set" | "move") {
+            u.focus = true;
+        }
         u.c = c;
         u.hover = None;
         u.key = key;
@@ -1267,6 +1413,38 @@ mod tests {
             c.active = false;
         });
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn written_anew_it_still_keeps_what_it_held() {
+        let mut c = parse(FOREIGN);
+        c.list[0].name = "двор".into();
+        let out = render_keeping(FOREIGN, &c, "\n");
+        assert!(same(&parse(&out), &c), "{out}");
+        for kept in ["// kept by hand", "\"note\" \"left by another editor\"", "\"color\" \"255 0 0\"", "\"visgroupid\" \"7\"", "// nested", "\"tint\" \"1\"", "\"w\" \"3\""] {
+            assert!(out.contains(kept), "{kept} lost: {out}");
+        }
+        assert!(!lost_lines(FOREIGN, &out));
+        assert!(!out.replace("\r\n", "").contains('\n'), "the block's own line ends");
+        assert!(lost_lines(FOREIGN, &render(&c, "\r\n")), "a plain rewrite is seen to lose them");
+    }
+
+    #[test]
+    fn several_blocks_each_keep_their_own() {
+        let a = "cordons\n{\n\t\"active\" \"0\"\n\tcordon\n\t{\n\t\t\"name\" \"a\"\n\t\t\"active\" \"1\"\n\t\tbox\n\t\t{\n\t\t\t\"mins\" \"(0 0 0)\"\n\t\t\t\"maxs\" \"(256 256 256)\"\n\t\t}\n\t}\n}\n";
+        let b = a.replace("\"active\" \"0\"", "\"active\" \"1\"").replace("\"name\" \"a\"", "\"name\" \"b\"").replace("(0 0 0)", "(512 0 0)").replace("(256 256 256)", "(768 256 256)");
+        let raw = format!("{a}{}{b}", crate::doc::CORDON_SEP);
+        let c = parse(&raw);
+        assert!(c.active, "on when any block is on");
+        assert_eq!(c.list.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        // an edit of the second area goes into the second block, the first stays as it was
+        let (out, _) = edited(&raw, |c| c.list[1].boxes[0].hi[0] = 1024.0);
+        let parts: Vec<&str> = out.split(crate::doc::CORDON_SEP).collect();
+        assert_eq!(parts, vec![a.to_string(), b.replace("(768 256 256)", "(1024 256 256)")]);
+        // the main switch off: every block says so
+        let (out, _) = edited(&raw, |c| c.active = false);
+        assert_eq!(out.matches("\t\"active\" \"0\"\n\tcordon").count(), 2, "{out}");
+        assert_eq!(out.matches(crate::doc::CORDON_SEP).count(), 1);
     }
 
     #[test]

@@ -53,6 +53,9 @@ pub struct CompileReq {
     /// Several boxes built together, sealed as one (build areas): x0 y0 z0 x1 y1 z1 each.
     #[serde(default)]
     pub areas: Option<Vec<[f32; 6]>>,
+    /// The name of the area each of `areas` belongs to, for the build window.
+    #[serde(default)]
+    pub area_names: Option<Vec<String>>,
     /// Area around: "camera" (default) or "selection".
     #[serde(default)]
     pub around: Option<String>,
@@ -72,6 +75,8 @@ pub struct CompileReq {
 
 #[derive(Default, Debug)]
 pub struct JobState {
+    /// The names of the build's areas, by box, for what the window says about them.
+    pub area_names: Vec<String>,
     pub lines: Vec<String>,
     pub stages: Vec<String>,
     pub why: String,
@@ -108,6 +113,20 @@ fn area_words(a: &Value) -> String {
     if !left.is_empty() {
         let more = left.len().saturating_sub(5);
         s += &format!(" Не вошли, хотя на них ссылается то, что внутри: {}{}.", left[..left.len().min(5)].join(", "), if more > 0 { format!(" и ещё {more}") } else { String::new() });
+    }
+    for g in a.get("grown").and_then(|x| x.as_array()).into_iter().flatten() {
+        let name = g.get("name").and_then(|x| x.as_str()).map_or("Область".to_string(), |n| format!("Область «{n}»"));
+        let what = g.get("what").and_then(|x| x.as_str()).unwrap_or("блоки");
+        let verb = if what == "блоки" { "проходят" } else { "проходит" };
+        let m = crate::names::num(crate::plainbuild::REACH / crate::tools::UNITS_PER_M as f64, 0);
+        s += &format!("\n{name} расширена: через её границу {verb} {what}");
+        if g.get("cut").and_then(|x| x.as_bool()) == Some(true) {
+            s += &format!(", а что дальше {m} м от края, в сборку не вошло");
+        }
+        if g.get("past").and_then(|x| x.as_bool()) == Some(true) {
+            s += ", землю область взяла целиком";
+        }
+        s.push('.');
     }
     if a.get("fitted").and_then(|x| x.as_bool()) == Some(true) {
         s += " Область выходила за край карты или была тоньше 64 — собрана подогнанная.";
@@ -453,6 +472,7 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     let parts = world.get_resource::<crate::cordon::CordonUi>().map(|u| u.c.build_boxes()).unwrap_or_default();
     if !parts.is_empty() && req.area.is_none() && req.areas.is_none() {
         req.areas = Some(parts);
+        req.area_names = world.get_resource::<crate::cordon::CordonUi>().map(|u| u.c.build_names());
         mode = "area".into();
     }
     // an area from a file or from the port may reach past the engine's edge or be paper thin

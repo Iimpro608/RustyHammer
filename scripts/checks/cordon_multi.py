@@ -183,17 +183,29 @@ if e.check(gm is not None, 'area 2 shows its move handle'):
     rows = (e.ui().get('keys_now') or {}).get('rows') or []
     e.check(any(r[0] == 'Delete' and '«Область 2»' in r[1] for r in rows), f'the keys panel offers Delete for the chosen area ({rows})')
     e.shot('keys_chosen')
-    # a marker selected on the map: Delete still takes the area, not the marker
     marks = lambda: [x['id'] for x in e.call(cmd='list', expr='class=info_target').get('entities') or []]
-    e.call(cmd='select', ids=marks()[:1])
     before = lst()
+    # the last click was on the area: Delete takes it, the map keeps everything
     e.key('Delete', frames=8)
     hist = e.call(cmd='history')['undo']
     e.check(until(lambda: len(lst()) == 1, 5) and len(hist) == n + 1 and 'Область 2' in hist[-1]['label'] and hist[-1]['things'] == 0, f'Delete takes the chosen area away, one step, nothing else ({len(lst())} areas, {hist[-1]["label"]})')
     e.check(len(marks()) == 3, f'the three markers are all still there ({len(marks())})')
     ctrl('z')
     e.check(until(lambda: lst() == before, 5), 'Ctrl+Z brings the area back')
+    # then a marker is selected on the map: Delete is the map's again, and the keys panel says so
+    e.call(cmd='select', ids=marks()[:1])
+    e.settle(4)
+    rows = (e.ui().get('keys_now') or {}).get('rows') or []
+    e.check(any(r[0] == 'Delete' and 'на карте' in r[1] for r in rows) and not any('убрать область' in r[1] for r in rows), f'after a selection on the map the keys panel gives Delete to it ({rows})')
+    e.key('Delete', frames=8)
+    e.check(until(lambda: len(marks()) == 2, 5) and len(lst()) == 2, f'Delete removes the selected marker, the areas stay ({len(marks())} markers, {len(lst())} areas)')
+    ctrl('z')
+    e.check(until(lambda: len(marks()) == 3, 5), 'Ctrl+Z brings the marker back')
     e.call(cmd='select', ids=[])
+    # a click on the area's handle again: Delete is the area's
+    e.click(centre(e.ui().get('rects', {}).get('cordon:grip:1:0:move') or gm), frames=8)
+    rows = (e.ui().get('keys_now') or {}).get('rows') or []
+    e.check(any(r[0] == 'Delete' and '«Область 2»' in r[1] for r in rows), f'a click on its handle gives Delete back to the area ({rows})')
 
 # ---------------------------------------------------------------- Esc while drawing
 n = undo_len()
@@ -544,10 +556,13 @@ if not LOOK:
         # the world's own box (model 0) reaches the wall's ends and the house's far side: kept whole, inside the sky
         mins = struct.unpack_from('<3f', lump2(14), 0)
         maxs = struct.unpack_from('<3f', lump2(14), 12)
-        e.check(mins[0] <= -1900 and maxs[0] >= 1900 and maxs[1] >= 900, f'BSP: the long wall and the house are whole ({mins} .. {maxs})')
+        e.check(maxs[1] >= 900 and maxs[0] >= 1000, f'BSP: the house across the edge is whole ({mins} .. {maxs})')
         e.check(all(abs(v) <= 16384 for v in mins + maxs), 'BSP: inside the engine\'s edge')
         # and the sky walls stand right around them: 16 thick just past the wall's ends, not around the area alone
-        e.check(-1900 - 16.5 <= mins[0] and maxs[0] <= 1900 + 16.5, f"BSP: the sky walls close in right past the wall's ends ({mins[0]} .. {maxs[0]})")
+        # the ground under the area pulls in its patches, those under the grown room theirs: up to the map's
+        # edge here, past the 1024 a block may grow it; the long wall then lies inside whole
+        e.check(mins[0] <= -1900 and maxs[0] >= 1900 and abs(mins[0] + 2048 + 16) <= 0.5 and abs(maxs[0] - 2048 - 16) <= 0.5, f"BSP: the wall whole, the sky right past the ground's edge ({mins[0]} .. {maxs[0]})")
+        e.check('«Область 1» расширена' in words and 'земля' in words and 'целиком' in words, f'the build window says the area was grown for the ground ({words})')
         for q in ('relay_out', 'count_out'):
             o = [float(v) for v in tn[q].get('origin', '0 0 0').split()]
             e.check(all(mins[k] < o[k] < maxs[k] for k in range(3)), f'BSP: {q} stands inside the sky ({o})')

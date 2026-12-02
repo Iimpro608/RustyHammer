@@ -682,6 +682,52 @@ pub fn fit_part(b: [f64; 6]) -> ([f64; 6], bool) {
     (o, moved)
 }
 
+/// How far past what was drawn an area grows for what crosses its edge, Source units on a side.
+pub const REACH: f64 = 1024.0;
+
+/// The brush cut down to the box `b` (nothing of it outside), its new faces tool nodraw: they face the sky
+/// walls. None when it does not reach into the box or does not parse.
+fn clip_to(t: &str, b: &[f64; 6]) -> Option<String> {
+    let mut out = t.to_string();
+    for k in 0..3 {
+        for (s, v) in [(1.0, b[k + 3]), (-1.0, b[k])] {
+            let (lo, hi) = piece_box(&out)?;
+            if (s > 0.0 && hi[k] <= v + 0.01) || (s < 0.0 && lo[k] >= v - 0.01) {
+                continue;
+            }
+            let mut n = [0.0; 3];
+            n[k] = s;
+            // three points on the plane with Source's normal (p2 - p0) x (p1 - p0) along n
+            let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+            let mut p0 = [0.0; 3];
+            p0[k] = v;
+            let (mut p1, mut p2) = (p0, p0);
+            p1[j] += 256.0;
+            p2[i] += 256.0;
+            let cross = |a: [f64; 3], c: [f64; 3]| [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]];
+            let d = |a: [f64; 3]| [a[0] - p0[0], a[1] - p0[1], a[2] - p0[2]];
+            if cross(d(p2), d(p1))[k] * s < 0.0 {
+                std::mem::swap(&mut p1, &mut p2);
+            }
+            let plane = [p0, p1, p2].iter().map(|q| format!("({} {} {})", crate::doc::fmt_num(q[0] as f32), crate::doc::fmt_num(q[1] as f32), crate::doc::fmt_num(q[2] as f32))).collect::<Vec<_>>().join(" ");
+            let mut kv = crate::brushedit::side_kvs(&out).into_iter().next()?;
+            let (u, w) = crate::reshape::world_axes(n, "", "");
+            for (key, val) in kv.iter_mut() {
+                match key.as_str() {
+                    "plane" => *val = plane.clone(),
+                    "material" => *val = "TOOLS/TOOLSNODRAW".into(),
+                    "uaxis" => *val = u.clone(),
+                    "vaxis" => *val = w.clone(),
+                    "rotation" => *val = "0".into(),
+                    _ => {}
+                }
+            }
+            out = crate::reshape::with_extra_side(&out, kv)?;
+        }
+    }
+    Some(out)
+}
+
 /// What [`cut_area`] kept and left out.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Cut {
@@ -695,16 +741,27 @@ pub struct Cut {
     pub left_out: Vec<String>,
     /// Some area reached past the engine's edge or was thinner than [`THIN`] and was fitted.
     pub fitted: bool,
+    /// Areas built noticeably larger than drawn: the area's index, what crosses its edge (a long wall, the
+    /// ground, blocks), whether a block was cut at [`REACH`], whether ground went past it whole.
+    pub grown: Vec<(usize, &'static str, bool, bool)>,
 }
 
 fn spawnish(class: &str) -> bool {
     matches!(class.to_ascii_lowercase().as_str(), "info_player_start" | "info_player_deathmatch" | "sky_camera")
 }
 
-/// Point entities that are only wiring: nothing to see, so standing elsewhere changes nothing.
+/// Point classes that are only wiring: where they stand changes nothing, so one outside an area may be moved
+/// into it. Whatever else is wired to the area from outside (sounds, soundscapes, targets, teleport ends,
+/// templates, effects) is placed by its position and stays out.
+pub const WIRING_PREFIX: [&str; 3] = ["logic_", "math_", "filter_"];
+pub const WIRING: [&str; 14] = [
+    "env_global", "env_fade", "env_screenoverlay", "env_hudhint", "env_texturetoggle", "point_servercommand", "point_clientcommand",
+    "point_broadcastclientcommand", "game_text", "game_end", "game_score", "game_ui", "game_player_equip", "ai_relationship",
+];
+
 fn wiring(h: &crate::doc::Head) -> bool {
     let c = h.class().to_ascii_lowercase();
-    h.get("model").is_none_or(str::is_empty) && !c.starts_with("light") && !c.starts_with("prop_") && !c.starts_with("info_overlay") && c != "infodecal" && !spawnish(&c)
+    WIRING_PREFIX.iter().any(|p| c.starts_with(p)) || WIRING.contains(&c.as_str())
 }
 
 /// The names an entity is wired to: its outputs' targets and any keyvalue (target, parentname, filtername,
@@ -743,38 +800,132 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
         return Err("no area to cut".into());
     }
     let hits = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] <= b[k + 3] && z[k] >= b[k]);
-    let inside = |a: [f64; 3], z: [f64; 3]| parts.iter().any(|b| hits(b, a, z));
-    // each area grown to the pieces kept across its edges; the sky walls go around these
+    // into a room, not along its face: ground patches side by side only touch
+    let reaches = |b: &[f64; 6], a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] < b[k + 3] - 0.01 && z[k] > b[k] + 0.01);
+    // each area grows to what crosses its edge, and what then reaches into the grown room comes too, until
+    // nothing more does; never past REACH beyond what was drawn, where a block is cut and only ground goes on
+    let cap: Vec<[f64; 6]> = parts.iter().map(|p| [0, 1, 2, 3, 4, 5].map(|i| if i < 3 { (p[i] - REACH).max(-EDGE) } else { (p[i] + REACH).min(EDGE) })).collect();
     let mut room = parts.clone();
+    // what draws more in: the drawn area grown by blocks only; ground grows the room for the sky walls, but
+    // what stands on a big patch beside the area is not the area's
+    let mut pull = parts.clone();
     // who is who before anything goes: a brush thing whose brushes all go is still a name to report
     let heads = d.heads();
     let points: BTreeSet<u64> = d.points().map(|(id, _)| id).collect();
-    let solids: Vec<(u64, Option<u64>)> = d.solids().map(|(id, o)| (id, o.entity())).collect();
-    let mut kept_solids = 0;
-    let mut keep: BTreeSet<u64> = BTreeSet::new();
-    for (id, owner) in solids {
+    struct Piece {
+        id: u64,
+        owner: Option<u64>,
+        lo: [f64; 3],
+        hi: [f64; 3],
+        disp: bool,
+        sealing: bool,
+    }
+    let mut pending: Vec<Piece> = Vec::new();
+    for (id, owner) in d.solids().map(|(id, o)| (id, o.entity())).collect::<Vec<_>>() {
         let Some(t) = d.solid(id) else { continue };
-        let piece = piece_box(t).or_else(|| solid_box(t));
-        // a nodraw or sky slab of the map's own shell across an edge only seals; the sky walls do that here
-        let across = |(a, z): &([f64; 3], [f64; 3])| !parts.iter().any(|b| (0..3).all(|k| a[k] >= b[k] && z[k] <= b[k + 3]));
-        let sealing = piece.as_ref().is_some_and(across) && shell_piece(t);
-        let Some((a, z)) = piece.filter(|(a, z)| inside(*a, *z) && !sealing) else {
+        let Some((lo, hi)) = piece_box(t).or_else(|| solid_box(t)) else {
             d.put_solid(id, None)?;
             continue;
         };
-        kept_solids += 1;
-        if let Some(o) = owner {
-            keep.insert(o);
+        // a nodraw or sky slab of the map's own shell across an edge only seals; the sky walls do that here
+        let whole_in = parts.iter().any(|b| (0..3).all(|k| lo[k] >= b[k] && hi[k] <= b[k + 3]));
+        pending.push(Piece { id, owner, lo, hi, disp: crate::brushedit::has_disp(t), sealing: !whole_in && shell_piece(t) });
+    }
+    let mut kept_solids = 0;
+    let mut keep: BTreeSet<u64> = BTreeSet::new();
+    let mut blocks: Vec<(u64, [f64; 3], [f64; 3], Vec<usize>)> = Vec::new();
+    let mut grown: Vec<(usize, &'static str, bool, bool)> = Vec::new();
+    let note = |grown: &mut Vec<(usize, &'static str, bool, bool)>, i: usize, what: &'static str, cut: bool, past: bool| match grown.iter_mut().find(|g| g.0 == i) {
+        Some(g) => {
+            // the ground or a long wall says more than blocks
+            if what != "блоки" {
+                g.1 = what;
+            }
+            g.2 |= cut;
+            g.3 |= past;
         }
-        for (r, p) in room.iter_mut().zip(&parts) {
-            if hits(p, a, z) {
+        None => grown.push((i, what, cut, past)),
+    };
+    loop {
+        let mut joined = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let p = &pending[i];
+            let touched: Vec<usize> = (0..pull.len()).filter(|r| reaches(&pull[*r], p.lo, p.hi)).collect();
+            if touched.is_empty() {
+                i += 1;
+                continue;
+            }
+            let p = pending.swap_remove(i);
+            if p.sealing {
+                d.put_solid(p.id, None)?;
+                continue;
+            }
+            joined = true;
+            kept_solids += 1;
+            if let Some(o) = p.owner {
+                keep.insert(o);
+            }
+            // a block grows the room only up to the reach and is cut to the room once it is known; ground whole
+            let (mut lo, mut hi) = (p.lo, p.hi);
+            if !p.disp {
+                let reach = touched.iter().skip(1).fold(cap[touched[0]], |a, r| {
+                    let c = &cap[*r];
+                    [a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]), a[3].max(c[3]), a[4].max(c[4]), a[5].max(c[5])]
+                });
                 for k in 0..3 {
-                    r[k] = r[k].min(a[k]).max(-EDGE);
-                    r[k + 3] = r[k + 3].max(z[k]).min(EDGE);
+                    lo[k] = lo[k].max(reach[k]);
+                    hi[k] = hi[k].min(reach[k + 3]);
+                }
+                blocks.push((p.id, p.lo, p.hi, touched.clone()));
+            }
+            let cut = false;
+            let what = if p.disp { "земля" } else if (0..3).map(|k| p.hi[k] - p.lo[k]).fold(0.0, f64::max) > REACH { "длинная стена" } else { "блоки" };
+            for r in touched {
+                let was = room[r];
+                if !p.disp {
+                    for k in 0..3 {
+                        pull[r][k] = pull[r][k].min(lo[k]).max(-EDGE);
+                        pull[r][k + 3] = pull[r][k + 3].max(hi[k]).min(EDGE);
+                    }
+                }
+                for k in 0..3 {
+                    room[r][k] = room[r][k].min(lo[k]).max(-EDGE);
+                    room[r][k + 3] = room[r][k + 3].max(hi[k]).min(EDGE);
+                }
+                let past = (0..3).any(|k| room[r][k] < cap[r][k] - 0.01 || room[r][k + 3] > cap[r][k + 3] + 0.01);
+                // noticeably larger than drawn: more than a few steps past a side
+                let more = (0..3).any(|k| parts[r][k] - room[r][k] > 64.0 || room[r][k + 3] - parts[r][k + 3] > 64.0);
+                if more && room[r] != was {
+                    note(&mut grown, r, what, cut, past);
                 }
             }
         }
+        if !joined {
+            break;
+        }
     }
+    for p in pending {
+        d.put_solid(p.id, None)?;
+    }
+    // blocks that reach past the rooms they joined are cut at them, in this copy only
+    for (id, lo, hi, touched) in blocks {
+        let r = touched.iter().skip(1).fold(room[touched[0]], |a, i| {
+            let c = &room[*i];
+            [a[0].min(c[0]), a[1].min(c[1]), a[2].min(c[2]), a[3].max(c[3]), a[4].max(c[4]), a[5].max(c[5])]
+        });
+        if (0..3).all(|k| lo[k] >= r[k] - 0.01 && hi[k] <= r[k + 3] + 0.01) {
+            continue;
+        }
+        if let Some(t) = d.solid(id).and_then(|t| clip_to(t, &r)) {
+            d.put_solid(id, Some(t))?;
+            let what = if (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f64::max) > REACH { "длинная стена" } else { "блоки" };
+            for i in touched {
+                note(&mut grown, i, what, true, false);
+            }
+        }
+    }
+    let inside = |a: [f64; 3], z: [f64; 3]| pull.iter().any(|b| hits(b, a, z));
     for (id, h) in &heads {
         if !points.contains(id) || spawnish(h.class()) {
             continue;
@@ -858,7 +1009,8 @@ pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) 
     e.set("angles", "0 0 0");
     d.put(id, Some(e))?;
     let left_out = left_out.iter().filter(|id| !keep.contains(id)).filter_map(|id| heads.iter().find(|(i, _)| i == id)).map(|(_, h)| h.get("targetname").filter(|n| !n.is_empty()).unwrap_or(h.class()).to_string()).collect();
-    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted })
+    grown.sort_by_key(|g| g.0);
+    Ok(Cut { text: d.render(), solids: kept_solids, entities: kept_points, linked: by_link.len(), left_out, fitted, grown })
 }
 
 /// Room left between the lowest ground or water and the floor of the map's shell.
@@ -1253,7 +1405,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     }
     // the trail of the last build is about the map as it was then
     crate::leak::set(None);
-    let state = Arc::new(Mutex::new(JobState::default()));
+    let state = Arc::new(Mutex::new(JobState { area_names: req.area_names.clone().unwrap_or_default(), ..Default::default() }));
     {
         let mut s = state.lock().unwrap();
         s.estimate = saved_times(&setup.out, &mode, &stages);
@@ -1317,7 +1469,9 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
     if let Some((b, spawn)) = area {
         let cut = cut_area(source, text, &b, spawn)?;
         text = cut.text;
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted}));
+        let names = st.lock().unwrap().area_names.clone();
+        let grown: Vec<Value> = cut.grown.iter().map(|(i, what, cut, past)| json!({"name": names.get(*i), "what": what, "cut": cut, "past": past})).collect();
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": cut.solids, "entities": cut.entities, "linked": cut.linked, "left_out": cut.left_out, "fitted": cut.fitted, "grown": grown}));
     }
     if cancelled() {
         return Ok(false);
@@ -2086,5 +2240,116 @@ mod tests {
         let took = t0.elapsed().as_secs_f64();
         eprintln!("32 areas apart: shell {took:.2} s, {} walls", sh.len());
         assert!(took < 5.0 && sh.len() <= 32 * 6 * 4, "{took} s, {} walls", sh.len());
+    }
+
+    /// The new map without its ground: blocks only, so a test sees just its own pieces.
+    fn no_ground() -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), new_map()).unwrap();
+        let disps: Vec<u64> = d.solids().map(|(id, _)| id).filter(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).collect();
+        for id in disps {
+            d.put_solid(id, None).unwrap();
+        }
+        d.render()
+    }
+
+    /// One ground patch of the new map, the one from (0, 0), made `k` times as big; the others gone.
+    fn one_tile(k: f64) -> String {
+        let mut d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), new_map()).unwrap();
+        let disps: Vec<u64> = d.solids().map(|(id, _)| id).filter(|id| d.solid(*id).is_some_and(crate::brushedit::has_disp)).collect();
+        let keep = disps.iter().copied().find(|id| d.solid(*id).and_then(solid_box).is_some_and(|(lo, _)| lo[0] == 0.0 && lo[1] == 0.0)).unwrap();
+        for id in disps.iter().filter(|id| **id != keep) {
+            d.put_solid(*id, None).unwrap();
+        }
+        let scale = |line: &str| {
+            let mut out = String::new();
+            let mut num = String::new();
+            let flush = |num: &mut String, out: &mut String| {
+                if !num.is_empty() {
+                    out.push_str(&crate::doc::fmt_num((num.parse::<f64>().unwrap() * k) as f32));
+                    num.clear();
+                }
+            };
+            for c in line.chars() {
+                if c.is_ascii_digit() || c == '.' || (c == '-' && num.is_empty()) {
+                    num.push(c);
+                } else {
+                    flush(&mut num, &mut out);
+                    out.push(c);
+                }
+            }
+            flush(&mut num, &mut out);
+            out
+        };
+        let t: String = d.solid(keep).unwrap().split_inclusive('\n').map(|l| if l.contains("\"plane\"") || l.contains("\"startposition\"") { scale(l) } else { l.to_string() }).collect();
+        d.put_solid(keep, Some(t)).unwrap();
+        d.render()
+    }
+
+    fn cut_of(t: String, area: [f32; 6]) -> (Cut, Vec<([f64; 3], [f64; 3])>, ([f64; 3], [f64; 3])) {
+        let cut = cut_area(Path::new("m.vmf"), t, &[area], [area[0] + 32.0, area[1] + 32.0, 64.0]).unwrap();
+        let d = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let walls = sky_walls(&d);
+        let lo = [0, 1, 2].map(|k| walls.iter().map(|w| w.0[k]).fold(f64::MAX, f64::min) + SEAL);
+        let hi = [0, 1, 2].map(|k| walls.iter().map(|w| w.1[k]).fold(f64::MIN, f64::max) - SEAL);
+        let pieces = d.solids().filter_map(|(id, _)| d.solid(id)).filter(|t| !materials(t).all(|m| m == "TOOLS/TOOLSSKYBOX")).filter_map(piece_box).collect();
+        (cut, pieces, (lo, hi))
+    }
+
+    #[test]
+    fn what_reaches_into_the_grown_room_comes_too() {
+        let mut t = with_box(&no_ground(), [400.0, 100.0, 0.0], [800.0, 200.0, 128.0], "DEV/DEV_MEASUREGENERIC01B");
+        // only the grown room reaches it
+        t = with_box(&t, [700.0, 150.0, 0.0], [1100.0, 250.0, 128.0], "DEV/DEV_MEASUREWALL01A");
+        t = with_box(&t, [2000.0, 0.0, 0.0], [2100.0, 100.0, 128.0], "DEV/DEV_MEASURECRATE01");
+        let (cut, pieces, (lo, hi)) = cut_of(t, [0.0, 0.0, -128.0, 512.0, 512.0, 640.0]);
+        assert!(cut.text.contains("DEV/DEV_MEASUREWALL01A") && !cut.text.contains("DEV/DEV_MEASURECRATE01"), "the second block in, the far one out");
+        assert_eq!((lo[0], hi[0]), (0.0, 1100.0));
+        assert!(pieces.iter().all(|(a, z)| (0..3).all(|k| a[k] >= lo[k] - 0.01 && z[k] <= hi[k] + 0.01)));
+        assert!(cut.grown.iter().any(|g| g.0 == 0 && g.1 == "блоки" && !g.2), "{:?}", cut.grown);
+    }
+
+    #[test]
+    fn a_long_wall_is_cut_where_the_growth_stops() {
+        let t = with_box(&no_ground(), [-2000.0, -16.0, 0.0], [2000.0, 16.0, 256.0], "DEV/DEV_MEASUREWALL01A");
+        let (cut, pieces, (lo, hi)) = cut_of(t, [-256.0, -256.0, -128.0, 256.0, 256.0, 640.0]);
+        assert_eq!((lo[0], hi[0]), (-256.0 - REACH, 256.0 + REACH), "the room stops at the reach");
+        let wall = pieces.iter().find(|(a, z)| z[0] - a[0] > 1000.0).expect("the wall is kept");
+        assert_eq!((wall.0[0], wall.1[0]), (-256.0 - REACH, 256.0 + REACH), "cut at the reach");
+        assert_eq!(cut.grown, vec![(0, "длинная стена", true, false)]);
+    }
+
+    #[test]
+    fn ground_under_an_area_is_kept_whole() {
+        // a 2048 patch under a 512 area: within the reach, whole, and the room around it
+        // a crate on the same patch but away from the area is not the area's
+        let t = with_box(&one_tile(4.0), [100.0, 100.0, 0.0], [200.0, 200.0, 96.0], "DEV/DEV_MEASURECRATE01");
+        let (cut, pieces, (lo, hi)) = cut_of(t, [768.0, 768.0, -128.0, 1280.0, 1280.0, 640.0]);
+        assert!(!cut.text.contains("DEV/DEV_MEASURECRATE01"));
+        let tile = pieces.iter().find(|(a, z)| z[0] - a[0] > 2000.0).expect("the ground is kept");
+        assert_eq!((tile.0[0], tile.1[0], tile.0[1], tile.1[1]), (0.0, 2048.0, 0.0, 2048.0));
+        assert_eq!((lo[0], hi[0], lo[1], hi[1]), (0.0, 2048.0, 0.0, 2048.0));
+        assert_eq!(cut.grown, vec![(0, "земля", false, false)]);
+        // a 4096 one goes past the reach: still whole, and said so
+        let (cut, pieces, (lo, hi)) = cut_of(one_tile(8.0), [1792.0, 1792.0, -128.0, 2304.0, 2304.0, 640.0]);
+        assert!(pieces.iter().any(|(a, z)| a[0] == 0.0 && z[0] == 4096.0));
+        assert_eq!((lo[0], hi[0]), (0.0, 4096.0));
+        assert_eq!(cut.grown, vec![(0, "земля", false, true)]);
+    }
+
+    #[test]
+    fn only_wiring_is_brought_in_from_outside() {
+        let mut t = new_map();
+        t = with_ent(&t, "logic_auto", "start", "0 0 64", &["\"OnMapSpawn\" \"snd,PlaySound,,0,-1\"", "\"OnMapSpawn\" \"scape,Enable,,0,-1\"", "\"OnMapSpawn\" \"dest,Use,,0,-1\"", "\"OnMapSpawn\" \"tmpl,ForceSpawn,,0,-1\"", "\"OnMapSpawn\" \"glob,TurnOn,,0,-1\"", "\"OnMapSpawn\" \"cmd,Command,,0,-1\""]);
+        for (class, name) in [("ambient_generic", "snd"), ("env_soundscape", "scape"), ("info_teleport_destination", "dest"), ("point_template", "tmpl"), ("env_global", "glob"), ("point_servercommand", "cmd")] {
+            t = with_ent(&t, class, name, "3000 0 64", &[]);
+        }
+        let cut = cut_area(Path::new("m.vmf"), t, &[[-512.0, -512.0, -128.0, 512.0, 512.0, 640.0]], [0.0, 0.0, 64.0]).unwrap();
+        let out = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), cut.text.clone()).unwrap();
+        let has = |n: &str| out.points().any(|(_, e)| e.get("targetname") == Some(n));
+        assert!(has("glob") && has("cmd"), "wiring comes");
+        let mut left = cut.left_out.clone();
+        left.sort();
+        assert_eq!(left, vec!["dest", "scape", "snd", "tmpl"], "what goes by its place stays out, named");
+        assert!(["snd", "scape", "dest", "tmpl"].iter().all(|n| !has(n)));
     }
 }

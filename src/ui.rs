@@ -809,6 +809,10 @@ fn hotkeys(
             ui.help = false;
         } else if ui.browser.big {
             ui.browser.big = false;
+            ui.browser.big_back = false;
+        } else if ui.browser.big_back && matches!(ui.tool, Tool::Place(_)) {
+            // placing a model from the large catalogue given up: it comes back
+            ui.tool = Tool::Select;
         } else if ui.more_open {
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
@@ -1522,6 +1526,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     });
                     if vary {
                         world.resource_scope(|world, mut u: Mut<UiState>| extra::reroll(&mut u, world.resource::<Settings>()));
+                    }
+                    // one thing placed from the large catalogue: it comes back for the next
+                    if place_model.is_some() {
+                        let mut u = world.resource_mut::<UiState>();
+                        if std::mem::take(&mut u.browser.big_back) {
+                            u.browser.big = true;
+                        }
                     }
                     let a = match &place_model {
                         Some(m) => Action::Place {
@@ -3118,6 +3129,14 @@ fn ui_system(
     u.view_rect = Some(egui::Rect::from_min_max((view_rect.min.to_vec2() * zoom).to_pos2(), (view_rect.max.to_vec2() * zoom).to_pos2()));
     u.zoom = zoom;
 
+    // placing given up (Esc, another tool): the large catalogue it was taken from comes back
+    if u.browser.big_back && !matches!(u.tool, Tool::Place(_)) {
+        u.browser.big_back = false;
+        u.browser.big = true;
+        // the panel follows the tool to the card; the large catalogue lives over the catalogue
+        u.tab = Tab::Browser;
+        u.browser.source = browser::Source::Catalog;
+    }
     // the large catalogue covers the view while the catalogue is the panel in front
     if u.browser.big && !(ready && u.tab == Tab::Browser && u.browser.source == browser::Source::Catalog && !matches!(u.tool, Tool::Build | Tool::Faces)) {
         u.browser.big = false;
@@ -3127,7 +3146,7 @@ fn ui_system(
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !u.esc_done && u.extra.palette.is_none() && u.extra.ctx.is_none() {
             u.browser.big = false;
         } else {
-            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect);
+            browser::big_catalog(&ctx, u, &mut actions, catalog.as_deref_mut(), &tex, &sel, view_rect, &mut settings);
         }
     }
     let big = u.browser.big;
@@ -3641,6 +3660,7 @@ fn ui_system(
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
+        actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);
         // the numbers the «Свойства» card shows for the thing it is open on
         actions.ui_report["card_num"] = serde_json::json!({"id": u.num.id, "origin": u.num.origin, "angles": u.num.angles});
         actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});

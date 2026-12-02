@@ -66,6 +66,18 @@ Branch `free` from `integration` bfe6c34. Build: own target `freetarget` in the 
   (geometry, 4 unit tests), `src/ui/blockpts.rs` (corners, ghost, hint), brush op `outline`, key panel
   rows, guide tip. Pieces share one func_detail with `rh_cut`, so a click picks the whole block.
   Check `scripts/checks/free_outline.py` (26 ok / 0 fail).
+- Outline block after review: an outline whose sides touch (a corner on another side, one side along
+  another) or that runs back along its own side is refused with a reason (red ghost), a corner in the
+  middle of a straight side is still just dropped; at most 64 corners (`polyblock::MAX_CORNERS`, a plain
+  message when reached); the check of the outline under the pointer runs only when the corners or the
+  snapped pointer change. Unit tests: partition (pieces convex, cover the outline once, areas add up),
+  touching / folding outlines. «Отверстие» ↔ «Вырезать форму» both start clean (card button and
+  command). free_outline now also moves the L by the arrow, copies it (Ctrl+D) and deletes the copy (Del),
+  cuts one piece by «Отрезать по линии» and drills «Отверстие» through one piece: the block stays one
+  thing, each step one undo, save → reopen keeps it; it waits on the editor's state, not frame counts.
+- Seen, not fixed: the card of a picked outline block reads «Постройка · 2 блока» and offers «Слить в
+  один» / «Вычесть» (one piece drawn red as the one to subtract) — as for separate blocks. For a beginner
+  the L is one block; the card should say so and hide «Вычесть» there.
 
 ### Block of any outline — plan (task 4, HAMMERPP_GAP #3)
 - Where: «Блок» gets the form «По точкам» beside Блок / Клин / … on its card; no new tile.
@@ -103,6 +115,9 @@ editor at a time through ownport.
 - The green three-sided frame seen inside the blind hole is the new map's player start hull standing inside
   the test wall (its face at y −16 is the hole bottom), not the hole.
 - Not run: s6c15.py, s6c17/18; scale 1.5 (by decision). No second outside review of this round.
+- After the review fixes (same exe path, rebuilt): unit tests 398 passed / 0 failed (2 ignored);
+  free_outline 64 ok / 0 fail, free_cut 48 / 0, free_hole 70 / 0. Other checks not rerun this round.
+  Frames looked at: the L under the move arrow, the round hole through one piece of the L.
 
 Next step: a review read of the outline block and the mode change; then the outline block's next pieces
 (drag a corner after closing, height by Alt-drag as the plain block, outlines on a wall or roof face) —

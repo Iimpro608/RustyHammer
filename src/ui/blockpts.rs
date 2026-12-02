@@ -26,6 +26,9 @@ pub struct OutlineUi {
     pub last: Option<String>,
     pub enter: bool,
     pub back: bool,
+    /// The outline last checked and what was wrong with it: the check runs again only when the corners or
+    /// the snapped pointer change, not every frame.
+    checked: Option<(Vec<V3>, Option<String>)>,
 }
 
 impl OutlineUi {
@@ -40,7 +43,7 @@ impl OutlineUi {
     /// The outline as it would be closed now: the corners, and the pointer as one more unless it closes.
     fn shown(&self) -> Vec<V3> {
         let mut p = self.pts.clone();
-        if let Some(q) = self.pointer.filter(|_| !self.closing) {
+        if let Some(q) = self.pointer.filter(|_| !self.closing && self.pts.len() < crate::polyblock::MAX_CORNERS) {
             p.push(q);
         }
         p
@@ -108,7 +111,11 @@ pub fn viewport(world: &mut World, screen: Option<Vec2>, ground: Option<Vec3>, o
         u.outline.pointer = here;
         u.outline.closing = closing;
         let shown = u.outline.shown();
-        u.outline.why = if shown.len() >= 3 { crate::polyblock::pieces(&flat(&shown)).err().map(String::from) } else { None };
+        if u.outline.checked.as_ref().is_none_or(|c| c.0 != shown) {
+            let why = if shown.len() >= 3 { crate::polyblock::pieces(&flat(&shown)).err().map(String::from) } else { None };
+            u.outline.checked = Some((shown, why));
+        }
+        u.outline.why = u.outline.checked.as_ref().and_then(|c| c.1.clone());
     }
     if !(buttons.just_pressed(MouseButton::Left) && !over_ui) {
         return;
@@ -122,6 +129,10 @@ pub fn viewport(world: &mut World, screen: Option<Vec2>, ground: Option<Vec3>, o
         return;
     };
     let mut u = world.resource_mut::<UiState>();
+    if u.outline.pts.len() >= crate::polyblock::MAX_CORNERS {
+        u.outline.last = Some(format!("Углов уже {} — больше нельзя. Замкните контур: щелчок по первому углу или Enter", crate::polyblock::MAX_CORNERS));
+        return;
+    }
     if u.outline.pts.last().is_some_and(|l| (l[0] - q[0]).hypot(l[1] - q[1]) < 0.5) {
         return;
     }

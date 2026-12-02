@@ -107,26 +107,45 @@ class Slot:
 
 
 EDITOR_IMAGE = re.compile(r'^rusty-hammer(?!-launcher)[^\\/]*\.exe$', re.I)
+# python3.13.exe is what the Store python runs as
+LAUNCHER = re.compile(r'(?i)^(python[\d.]*w?|py|powershell|pwsh|cmd|bash|sh|conhost)\.exe$')
 CONTROL_ARG = re.compile(r'(^|\s|")--control(\s|=|"|$)')
 
 
+class _Unread(Exception):
+    pass
+
+
 def _scan_psutil():
+    """Services of other accounts hide their command lines and are no editors of ours; a process of this
+    account that hides it makes the scan incomplete (_Unread)."""
     import psutil
+    try:
+        me = psutil.Process().username()
+    except Exception:
+        me = None
     out = {}
     for p in psutil.process_iter(['pid', 'name']):
-        try:
-            name = p.info['name'] or ''
-            if EDITOR_IMAGE.match(name):
-                out[p.pid] = name
-                continue
-            if name.lower() in ('python.exe', 'pythonw.exe', 'py.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe',
-                                'bash.exe', 'sh.exe', 'conhost.exe'):
-                continue  # a launcher holding `--control` among its own arguments is not an editor
-            cmd = p.cmdline()
-            if '--control' in cmd or any(a.startswith('--control=') for a in cmd):
-                out[p.pid] = name
-        except Exception:
+        name = p.info['name'] or ''
+        if EDITOR_IMAGE.match(name):
+            out[p.pid] = name
             continue
+        if LAUNCHER.match(name):
+            continue  # a launcher holding `--control` among its own arguments is not an editor
+        try:
+            cmd = p.cmdline()
+        except psutil.NoSuchProcess:
+            continue
+        except Exception:
+            try:
+                mine = me is not None and p.username() == me
+            except Exception:
+                mine = False
+            if mine:
+                raise _Unread(f'pid {p.pid} {name}')
+            continue
+        if '--control' in cmd or any(a.startswith('--control=') for a in cmd):
+            out[p.pid] = name
     return out
 
 
@@ -143,7 +162,7 @@ def _scan_cim():
         pid, name, cmd = int(parts[0]), parts[1], parts[2] if len(parts) > 2 else ''
         if EDITOR_IMAGE.match(name):
             out[pid] = name
-        elif not re.match(r'(?i)^(python|pythonw|py|powershell|pwsh|cmd|bash|sh|conhost)\.exe$', name) \
+        elif not LAUNCHER.match(name) \
                 and CONTROL_ARG.search(cmd):
             out[pid] = name
     return out
@@ -153,7 +172,7 @@ def editors():
     """pid -> image name of every editor running on this machine, however it was started."""
     try:
         return _scan_psutil()
-    except ImportError:
+    except (ImportError, _Unread):
         return _scan_cim()
 
 
@@ -201,33 +220,63 @@ def holders():
 
 
 class _Mutex:
+    """take.lock holds its owner's pid and creation time: it is taken over only when that process is gone, however
+    long a live owner keeps it (a slow scan, a paused check), and an owner removes it only while it is still its own."""
+
     def __init__(self):
         self.path = os.path.join(LOCKS, 'take.lock')
+        self.me = json.dumps({'pid': os.getpid(), 'created': _created(os.getpid())})
+
+    def _dead_owner(self):
+        """The text of take.lock when its owner is gone, else None."""
+        try:
+            st = os.stat(self.path)
+            with open(self.path, encoding='utf-8') as f:
+                txt = f.read()
+        except OSError:
+            return None
+        try:
+            h = json.loads(txt)
+        except ValueError:
+            # created but not written yet; a file left half-written by a killed owner goes after a while
+            return txt if time.time() - st.st_mtime > MUTEX_S else None
+        return txt if _created(h['pid']) != h['created'] else None
 
     def __enter__(self):
-        t0 = time.time()
+        t0 = last = time.time()
         while True:
             try:
                 fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
+                os.write(fd, self.me.encode())
                 os.close(fd)
                 return self
             except FileExistsError:
-                try:
-                    if time.time() - os.stat(self.path).st_mtime > MUTEX_S:
-                        dead = f'{self.path}.dead.{os.getpid()}'
+                old = self._dead_owner()
+                if old is not None:
+                    dead = f'{self.path}.dead.{os.getpid()}'
+                    try:
                         os.rename(self.path, dead)
-                        os.remove(dead)
-                        continue
-                except OSError:
-                    pass
-            if time.time() - t0 > 120:
-                raise RuntimeError(f'{self.path} is held for over 120 s')
+                        with open(dead, encoding='utf-8') as f:
+                            got = f.read()
+                        # another taker cleared the dead file first and took the mutex in between: give it back
+                        if got != old:
+                            os.rename(dead, self.path)
+                        else:
+                            os.remove(dead)
+                    except OSError:
+                        pass
+                    continue
+            if time.time() - last > 60:
+                print(f'  {self.path} is held by a live process for {int(time.time() - t0)} s', flush=True)
+                last = time.time()
             time.sleep(0.1)
 
     def __exit__(self, *exc):
         try:
-            os.remove(self.path)
+            with open(self.path, encoding='utf-8') as f:
+                mine = f.read() == self.me
+            if mine:
+                os.remove(self.path)
         except OSError:
             pass
 
@@ -346,7 +395,13 @@ def start(popen, tag='', keep_autosave=False):
     except BaseException:
         slot.release()
         raise
-    slot.bind(proc)
+    try:
+        slot.bind(proc)
+    except BaseException:
+        proc.kill()
+        proc.wait(90)
+        slot.release()
+        raise
     return proc
 
 

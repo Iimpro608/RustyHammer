@@ -26,6 +26,7 @@ FOREIGN = (
     'entity\n{\n\t"id" "501"\n\t"classname" "logic_relay"\n\t"targetname" "relay1"\n\t"spawnflags" "0"\n\tconnections\n\t{\n'
     '\t\t"OnTrigger" "quake,StartShake,,0,-1"\n\t\t"OnTrigger" "quake,StopShake,,2.5,1"\n\t}\n\t"origin" "940 740 32"\n\teditor\n\t{\n'
     '\t\t"color" "0 100 250"\n\t\t"visgroupshown" "1"\n\t\t"visgroupautoshown" "1"\n\t\t"logicalpos" "[0 1500]"\n\t}\n}\n'
+    'entity\n{\n\t"id" "505"\n\t"classname" "prop_physics"\n\t"model" "models/props_c17/oildrum001.mdl"\n\t"spawnflags" "256"\n\t"angles" "0 0 0"\n\t"origin" "840 940 0"\n}\n'
 )
 
 
@@ -188,6 +189,21 @@ try:
         ch2 = {k for k in set(after) | set(a2) if after.get(k) != a2.get(k)}
         check(ch2 == {'spawnflags'} and a2.get('spawnflags') == '5', f'the tick sets bit 4 only: {ch2} {a2.get("spawnflags")}')
 
+    # the options of a pushable model
+    ed.key('Escape', frames=3)
+    ed.call(cmd='select', ids=[505])
+    ed.call(cmd='ui', panel='props')
+    ed.settle(8)
+    p0 = dict(ed.call(cmd='io', op='get', ent=505)['kv'])
+    ok_p = ed.rect('card:phys:8') is not None
+    check(ok_p, 'a pushable model shows its physics options')
+    if ok_p:
+        ed.click('card:phys:8', frames=6)
+        p1 = dict(ed.call(cmd='io', op='get', ent=505)['kv'])
+        chp = {k for k in set(p0) | set(p1) if p0.get(k) != p1.get(k)}
+        check(chp == {'spawnflags'} and p1.get('spawnflags') == '264', f'«Заморожена» sets bit 8 only: {chp} {p1.get("spawnflags")}')
+        ed.shot('3b_physics')
+
     # the generated card of a foreign brush entity: a choice
     ed.key('Escape', frames=3)
     ed.call(cmd='brush', op='select', ids=[9])
@@ -289,7 +305,7 @@ try:
     # the foreign entities nobody touched are the same bytes as in the file the map came from
     orig_blocks = {k.get('id'): body for c, body, k in vmf_entities(original)}
     now_blocks = {k.get('id'): body for c, body, k in E}
-    for i in ('504', '501', '506'):
+    for i in ('504', '501', '506'):  # 505 was changed above
         check(orig_blocks.get(i) is not None and orig_blocks.get(i) == now_blocks.get(i), f'untouched foreign entity {i} is byte for byte the same')
     ed.stop()
 
@@ -326,7 +342,7 @@ try:
     if os.path.isfile(bsp):
         ent_text = bsp_lump(open(bsp, 'rb').read(), 0).decode('utf-8', 'replace')
         for c in ('weapon_shotgun', 'item_ammo_smg1', 'item_healthvial', 'item_battery', 'npc_zombie', 'trigger_hurt', 'trigger_push', 'trigger_teleport',
-                  'info_teleport_destination', 'point_message', 'game_text', 'trigger_multiple', 'env_shooter', 'env_shake', 'logic_relay'):
+                  'info_teleport_destination', 'point_message', 'game_text', 'trigger_multiple', 'env_shooter', 'env_shake', 'logic_relay', 'prop_physics'):
             check(f'"classname" "{c}"' in ent_text, f'BSP has {c}')
         tl = re.search(r'\{[^{}]*"classname" "trigger_teleport"[^{}]*\}', ent_text)
         check(tl is not None and re.search(r'"model" "\*\d+"', tl.group(0)) is not None, 'the teleport is a brush model in the BSP')

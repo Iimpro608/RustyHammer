@@ -226,6 +226,19 @@ fn plain_kv() -> Vec<(String, String)> {
     vec![("classname".to_string(), "func_detail".to_string())]
 }
 
+/// Keys and outputs for the entity a moved part's brushes go to: all the old one had, the recipe written
+/// anew (or dropped, for a part let go as plain brushes).
+fn carried_kv(old: crate::doc::Head, new_built: Option<&Built>) -> (Vec<(String, String)>, String) {
+    let mut kv: Vec<(String, String)> = old.kv.into_iter().filter(|(k, _)| !k.eq_ignore_ascii_case("id") && !k.eq_ignore_ascii_case(parts::KEY)).collect();
+    if !kv.iter().any(|(k, _)| k.eq_ignore_ascii_case("classname")) {
+        kv.insert(0, plain_kv().remove(0));
+    }
+    if let Some(nb) = new_built {
+        kv.extend(recipe_kv(nb).into_iter().filter(|(k, _)| k == parts::KEY));
+    }
+    (kv, old.conn)
+}
+
 /// The plinths that go with brushes `ids`: each one whose walls are all among them, whole. Gives a brush of
 /// one of its walls and the plinth's own brushes.
 pub fn plinths_along(world: &World, ids: &HashSet<u64>) -> Vec<(u64, Vec<u64>)> {
@@ -333,8 +346,10 @@ pub fn follow(world: &mut World, m: Option<&Rigid>, solids: Vec<SolidCh>, mut en
                 }
                 None => hatch_free.extend(ladder_ents(&built.part).into_iter().map(|x| x.0)),
             }
-            let kv = new_built.as_ref().map(recipe_kv).unwrap_or_else(plain_kv);
-            let owner = SolidOwner::New { id: world.resource_mut::<Editor>().doc.alloc_id(), kv, conn: String::new() };
+            // the part's brushes go over to a new entity: it is the same part, so it takes the name, outputs and
+            // other keys the user gave the old one
+            let (kv, conn) = carried_kv(world.resource::<Editor>().doc.head(eid).unwrap_or_default(), new_built.as_ref());
+            let owner = SolidOwner::New { id: world.resource_mut::<Editor>().doc.alloc_id(), kv, conn };
             let current: HashMap<u64, String> = {
                 let ed = world.resource::<Editor>();
                 all.iter().filter_map(|s| ed.doc.solid(*s).map(|t| (*s, t.to_string()))).collect()
@@ -608,6 +623,28 @@ mod tests {
 
     /// Built again from its mirrored recipe, every part stands exactly where the mirror puts its brushes:
     /// walls keep their inside in, openings their places, roofs their ridge and stopped edges.
+    #[test]
+    fn a_moved_part_keeps_its_name_and_outputs() {
+        let w = Wall { a: [0.0, 0.0], b: [256.0, 0.0], bottom: 0.0, base: 0.0, top: 128.0, t: 12.0, mats: mats(), openings: vec![], crenel: 0.0 };
+        let old_b = Built { part: Part::Wall(w.clone()), group: Some("r1".into()) };
+        let conn = ["\tconnections", "\t{", "\t\t\"OnUser1\" \"lamp,TurnOn,,0,-1\"", "\t}", ""].join("\n");
+        let old = crate::doc::Head {
+            kv: vec![("id".into(), "7".into()), ("classname".into(), "func_detail".into()), ("targetname".into(), "wall_n".into()), (parts::KEY.into(), parts::format(&old_b))],
+            conn: conn.clone(),
+        };
+        let nb = Built { part: moved(&old_b.part, &|p| [p[0] + 2600.0, p[1]], 0.0), group: old_b.group.clone() };
+        let (kv, c) = carried_kv(old.clone(), Some(&nb));
+        assert_eq!(c, conn);
+        assert!(kv.contains(&("targetname".into(), "wall_n".into())));
+        assert!(!kv.iter().any(|(k, _)| k == "id"));
+        let recipes: Vec<&String> = kv.iter().filter(|(k, _)| k == parts::KEY).map(|x| &x.1).collect();
+        assert_eq!(recipes, vec![&parts::format(&nb)]);
+        // let go as plain brushes: still named and wired, no recipe
+        let (kv, c) = carried_kv(old, None);
+        assert_eq!(c, conn);
+        assert!(kv.contains(&("targetname".into(), "wall_n".into())) && !kv.iter().any(|(k, _)| k == parts::KEY));
+    }
+
     #[test]
     fn a_mirrored_recipe_builds_the_mirror_image() {
         for (axis, c) in [(0usize, 300.0), (1, -40.5)] {

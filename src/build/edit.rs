@@ -943,7 +943,10 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
     }
     let sel = sel.filter(|_| alive.is_some());
     if let Some(s) = &sel {
-        if s.reload || alive.as_ref().is_some_and(|a| a.built != s.built) {
+        // a recipe changed under the card waits while a field is typed in or dragged and until a typed value is
+        // sent, or the typed text is lost
+        let changed = alive.as_ref().is_some_and(|a| a.built != s.built) && !typing && !buttons.pressed(MouseButton::Left) && world.resource::<BuildUi>().egrab.is_none() && vals(&world.resource::<BuildUi>()) == s.vals;
+        if s.reload || changed {
             let _ = select(world, s.ent, s.room);
             return;
         }

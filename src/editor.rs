@@ -699,6 +699,8 @@ pub fn apply_mixed_stroke(
         }
         for (id, after, owner) in solids {
             let before = ed.doc.solid(id).map(str::to_string);
+            // a brush already there stays under its entity whatever the change names: undo checks against that
+            let owner = ed.doc.solid_owner(id).cloned().unwrap_or(owner);
             if before != after {
                 if let crate::doc::SolidOwner::Entity(e) = owner {
                     if !shells.iter().any(|s| s.0 == e) {
@@ -896,7 +898,11 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             for c in order {
                 let state = if redo { c.after.clone() } else { c.before.clone() };
                 let prev = ed.doc.solid(c.id).map(str::to_string);
-                if ed.doc.solid_owner(c.id).is_some() {
+                if let Some(now) = ed.doc.solid_owner(c.id) {
+                    // a brush moved under another entity since: its old text does not belong there
+                    if now.entity() != c.owner.entity() {
+                        return Err(CHANGED.to_string());
+                    }
                     ed.doc.put_solid(c.id, state)?;
                 } else if let Some(t) = state {
                     let o = c.owner_now(&ed.doc, &g.shells).ok_or(GONE)?;
@@ -1143,6 +1149,51 @@ mod tests {
         let d = Doc::from_text("x.vmf".into(), other).unwrap();
         assert!(d.has_slot(9));
         assert_eq!(c.owner_now(&d, &shells), None);
+    }
+
+    fn world_with(d: Doc, g: Group) -> World {
+        let mut w = World::new();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        w.insert_resource(Editor {
+            doc: d,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 0,
+            saved_revision: 0,
+            touched: HashSet::new(),
+            found: HashMap::new(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: HashSet::new(),
+            opened_recorded: None,
+        });
+        let mut h = History::default();
+        h.undo.push(g);
+        w.insert_resource(h);
+        w
+    }
+
+    fn step(solids: Vec<SolidChange>, shells: Vec<Shell>) -> Group {
+        Group { label: "t".into(), changes: Vec::new(), solids, stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), shells }
+    }
+
+    /// Brush 10 under entity 11 instead of 9; entity 9 is not in the file.
+    fn moved_map() -> String {
+        MAP.replace("\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\t\"targetname\" \"mine\"\n", "\t\"id\" \"11\"\n\t\"classname\" \"func_detail\"\n\t\"targetname\" \"other\"\n")
+    }
+
+    #[test]
+    fn undo_leaves_a_brush_that_went_under_another_entity() {
+        let d = Doc::from_text("x.vmf".into(), moved_map()).unwrap();
+        let now = d.solid(10).unwrap().to_string();
+        let c = SolidChange { id: 10, before: Some(now.replace("\"id\" \"10\"", "\"id\" \"10\"\n\t\t\"x\" \"1\"")), after: Some(now.clone()), owner: SolidOwner::Entity(9) };
+        let mut w = world_with(d, step(vec![c], Vec::new()));
+        assert!(undo(&mut w, false).is_none());
+        assert_eq!(w.resource::<History>().failed.as_deref(), Some(CHANGED));
+        assert_eq!(w.resource::<History>().undo.len(), 1, "the step stays to be tried again");
+        let ed = w.resource::<Editor>();
+        assert_eq!(ed.doc.solid(10), Some(now.as_str()));
+        assert_eq!(ed.doc.solid_owner(10).and_then(|o| o.entity()), Some(11));
     }
 
     #[test]

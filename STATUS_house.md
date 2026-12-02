@@ -43,6 +43,35 @@ same parts, every id once, no part entity without brushes; a sculpt stroke on a 
 sbmerge/py and the terrain sandbox): rt 18/0, brush_rt 20/0, review1 4/0, carry 14/0 (Python chain; they do
 not start the editor). h20 session e takes the dormer back with Ctrl+Z after the save again.
 
+Follow-up to entity reuse (build/edit.rs): the part card re-read the part only when its entity went away, so
+with the entity kept it showed the old recipe after «Убрать непоместившиеся», undo or redo (h20 caught it:
+the drop button stayed). `Sel` now keeps the recipe it was loaded from (`built`) and loads the part again
+when the recipe changes.
+
+h16 fails one check («after reopening the north wall moved…»: the drag on the north wall's arrow after
+reopening does nothing). The batch build fails it the same way, with the same script, so it is older than
+this round. Not looked into yet.
+
+Checks after the card fix: h20 196/0 (session e takes each dormer back with Ctrl+Z after the save), h21 26/0,
+h22 24/0, h3_open 17/0, h15 69/0, h16 38/1 (above), h17 51/0, h18 17/0, h19 26/0, carry_house 56/0,
+mirror_parts 49/0, undo_after_save 46/0; unit 400/0. Not run: an independent review of this round; scale 1.5.
+
+Slope underside in baked light (sandbox map seam.vmf: room, gable 40°, a window on the south slope, a dormer
+on the north one, a lamp in the attic, the test map's daylight; vbsp/vvis/vrad -threads 6 below normal, no
+editor running; shots sbhouse/shots/seamb_seam_*.png, crops seamb_crop_*.png): a seam shows, faint — thin
+bands along the dormer's cheek feet and light steps at the lines of the cut. From the BSP (scratchpad
+bsp_faces.py / bsp_edges.py): every underside face of a slope has the same normal, the same texture and
+lightmap axes and scale 16; the offsets of the pieces differ by whole texture periods (4096 on a 512×128
+texture) and whole luxels, and the luxel grids line up. One near-copy plane on the south slope under the
+window (d off by 0.004). What differs is the light itself across face edges: read bilinearly along each
+shared edge over the attic, the step is median 0.8 %, worst 5 %, and every edge over 4 % belongs to an 8-unit
+strip — the lines along the dormer's cheek feet and sill. Those lines are cut across the whole roof, through
+both slopes (round 3, so every corner meets a corner), so the strips run from eave to ridge and along the
+whole slope. A/B: vrad -final changes nothing; lightmap scale 8 or 4 on the slivers only makes it worse (8 %:
+the coarse neighbour is the inexact one); scale 4 on all the underside brings the worst to 3.8 % at 16× the
+lightmap. Not fixed: the cause is the strips, and taking them out means cutting the stand lines only where
+the dormer stands, which brings t-junction points back (vbsp mends them) — a change of the round-3 rule.
+
 ## HANDOVER 2026-12-02, round 3 — dormer corners, opening tiles, «Убрать» with a shared wall
 
 Done:

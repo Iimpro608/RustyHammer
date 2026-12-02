@@ -891,8 +891,7 @@ fn hotkeys(
         }
         return;
     }
-    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it (a tile's
-    // tooltip counts as an open popup, so it is not let stop the few keys that work over it)
+    // the large catalogue covers the view: neither the tool in hand nor the map's keys are behind it
     if ui.browser.big && ui.extra.ctx.is_none() {
         // the keys that do not touch the map behind it still work
         for code in keys.get_just_pressed() {
@@ -3795,6 +3794,8 @@ fn ui_system(
         u.extra.bind.stop();
     }
     u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some();
+    // menus, open combo lists and popups only: egui keeps hover hints out of its open-popup memory, so the map's
+    // keys still work while a hint is up (ux_tipkeys.py)
     u.popup_open = egui::Popup::is_any_open(&ctx);
     Ok(())
 }

@@ -107,6 +107,8 @@ class Slot:
 
 
 EDITOR_IMAGE = re.compile(r'^rusty-hammer(?!-launcher)[^\\/]*\.exe$', re.I)
+# python3.13.exe is what the Store python runs as
+LAUNCHER = re.compile(r'(?i)^(python[\d.]*w?|py|powershell|pwsh|cmd|bash|sh|conhost)\.exe$')
 CONTROL_ARG = re.compile(r'(^|\s|")--control(\s|=|"|$)')
 
 
@@ -128,8 +130,7 @@ def _scan_psutil():
         if EDITOR_IMAGE.match(name):
             out[p.pid] = name
             continue
-        if name.lower() in ('python.exe', 'pythonw.exe', 'py.exe', 'powershell.exe', 'pwsh.exe', 'cmd.exe',
-                            'bash.exe', 'sh.exe', 'conhost.exe'):
+        if LAUNCHER.match(name):
             continue  # a launcher holding `--control` among its own arguments is not an editor
         try:
             cmd = p.cmdline()
@@ -161,7 +162,7 @@ def _scan_cim():
         pid, name, cmd = int(parts[0]), parts[1], parts[2] if len(parts) > 2 else ''
         if EDITOR_IMAGE.match(name):
             out[pid] = name
-        elif not re.match(r'(?i)^(python|pythonw|py|powershell|pwsh|cmd|bash|sh|conhost)\.exe$', name) \
+        elif not LAUNCHER.match(name) \
                 and CONTROL_ARG.search(cmd):
             out[pid] = name
     return out

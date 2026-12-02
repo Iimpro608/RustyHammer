@@ -99,8 +99,11 @@ pub fn table(world: &World) -> Table {
     }
     if let Some(chosen) = &u.area_tool {
         let mut r = rows(AREA);
+        // Delete goes to what was clicked last: the chosen area, else what is selected on the map
         if let Some((_, name)) = chosen {
             r.push(Row { keys: "Delete".into(), what: format!("убрать область «{name}»") });
+        } else if things + blocks > 0 {
+            r.push(Row { keys: "Delete".into(), what: "удалить выбранное на карте".into() });
         }
         r.push(Row { keys: "Esc".into(), what: "отменить начатое, ещё раз — хватит".into() });
         return t("cordon", "Области сборки", r);

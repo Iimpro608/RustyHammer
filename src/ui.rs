@@ -980,6 +980,13 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     v
 }
 
+/// A short line over the view, as the commands show theirs.
+pub fn toast(world: &mut World, msg: &str) {
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        u.toast = Some((msg.to_string(), std::time::Instant::now()));
+    }
+}
+
 /// A key the tool in hand keeps. The build tool and the build strip read theirs themselves.
 fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
     let place = matches!(u.tool, Tool::Place(_) | Tool::Thing);

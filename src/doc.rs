@@ -235,6 +235,9 @@ fn next_heads() -> u64 {
     HEADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Between the file's cordon blocks in [`Doc::cordons_text`]: a character no VMF holds, read as a space.
+pub const CORDON_SEP: &str = "\u{0}";
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -1274,14 +1277,20 @@ impl Doc {
         match &self.cordon_set {
             Some(t) => t.clone(),
             None if self.cordon_ranges.is_empty() => None,
-            None => Some(self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect()),
+            None => Some(self.own_cordons()),
         }
+    }
+
+    /// The file's cordon blocks, each as it stands, joined by [`CORDON_SEP`] so an edit can go back to the
+    /// block it came from.
+    fn own_cordons(&self) -> String {
+        self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect::<Vec<_>>().join(CORDON_SEP)
     }
 
     /// Replaces the cordon blocks with `text` (the whole `cordons` block), or takes them out with None.
     /// The file's own text given back counts as untouched: an undo to it writes the file as it was.
     pub fn set_cordons(&mut self, text: Option<String>) {
-        let own = (!self.cordon_ranges.is_empty()).then(|| self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect::<String>());
+        let own = (!self.cordon_ranges.is_empty()).then(|| self.own_cordons());
         self.cordon_set = if text == own { None } else { Some(text) };
         self.cordon_rev += 1;
     }
@@ -1542,10 +1551,14 @@ impl Doc {
         for (i, seg) in self.segs.iter().enumerate() {
             match seg {
                 Seg::Raw(r) if self.cordon_set.is_some() && self.cordon_ranges.contains(r) => {
-                    // the edited block goes where the first one was; the old ones go
-                    if self.cordon_ranges.first() == Some(r) {
-                        if let Some(Some(t)) = &self.cordon_set {
-                            out.push_str(t);
+                    // each block back where it stood; text that does not split into as many goes where the first was
+                    if let Some(Some(t)) = &self.cordon_set {
+                        let parts: Vec<&str> = t.split(CORDON_SEP).collect();
+                        let i = self.cordon_ranges.iter().position(|x| x == r).unwrap_or(0);
+                        if parts.len() == self.cordon_ranges.len() {
+                            out.push_str(parts[i]);
+                        } else if i == 0 {
+                            out.push_str(&parts.concat());
                         }
                     }
                 }

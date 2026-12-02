@@ -156,6 +156,8 @@ try:
     ed.key('Delete', frames=10)
     ed.settle(8)
     check(not any(y['ent'] == int(eid) for y in parts('wall')), 'Delete removed it')
+    toast = ed.ui().get('toast') or ''
+    check('сначала выберите' not in toast, f'and no «Удалить: сначала выберите вещь» besides: {toast!r}')
     saved = save(MAP)
     check(not entity_block(saved, eid), f'saved: the entity {eid} is gone from the file with its last brush')
     ctrl('z')

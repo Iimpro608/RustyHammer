@@ -3060,9 +3060,10 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     } else {
         area_frame(world, f, kind, draw);
     }
-    let del = kind == Kind::Opening && {
+    // Delete belongs to the tool here: an opening under the cursor, or the part picked in «Править»
+    let del = {
         let u = world.resource::<BuildUi>();
-        u.hover_op.is_some() || u.hover_roof.is_some() || u.hover_hatch
+        (kind == Kind::Opening && (u.hover_op.is_some() || u.hover_roof.is_some() || u.hover_hatch)) || (kind == Kind::Edit && u.sel.is_some())
     };
     world.resource_mut::<crate::ui::UiState>().build_delete = del;
     if on_ground && !over_ui && ray.is_some() {

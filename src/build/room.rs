@@ -539,15 +539,38 @@ pub fn kept_shared(parts: &[Found], gone: &[u64]) -> Vec<(u64, Built)> {
         let mut groups: Vec<&str> = stay.iter().map(|s| s.1).filter(|o| *o != g).collect();
         groups.sort();
         groups.dedup();
-        let to = groups.into_iter().find(|o| {
-            let ws: Vec<&Wall> = stay.iter().filter(|s| s.1 == *o && level(s.0)).map(|s| s.0).collect();
-            let ends = ws.iter().any(|x| near(w.a, x)) && ws.iter().any(|x| near(w.b, x));
+        let len = len2(sub2(w.b, w.a));
+        if len < 1.0 {
+            continue;
+        }
+        let dir = mul2(sub2(w.b, w.a), 1.0 / len);
+        let kept = groups.into_iter().find_map(|o| {
+            let ws: Vec<&Wall> = stay.iter().filter(|s| s.1 == o && level(s.0)).map(|s| s.0).collect();
             // the room has a wall of its own along this one: nothing to keep
             let own = ws.iter().any(|x| seg_dist(x.a, w.a, w.b).0 < w.t && seg_dist(x.b, w.a, w.b).0 < w.t);
-            ends && !own
+            if own {
+                return None;
+            }
+            if ws.iter().any(|x| near(w.a, x)) && ws.iter().any(|x| near(w.b, x)) {
+                return Some((o, w.clone()));
+            }
+            // the room leans on a stretch of it only (a short wing on a long room): that stretch is kept
+            let mut at: Vec<f64> = ws
+                .iter()
+                .flat_map(|x| [x.a, x.b])
+                .filter(|p| seg_dist(*p, w.a, w.b).0 < w.t.max(1.0))
+                .map(|p| dot2(sub2(p, w.a), dir).clamp(0.0, len))
+                .collect();
+            at.sort_by(|a, b| a.total_cmp(b));
+            let (s0, s1) = (*at.first()?, *at.last()?);
+            if s1 - s0 < 8.0 {
+                return None;
+            }
+            let openings = w.openings.iter().filter(|q| q.at - q.w / 2.0 >= s0 - 0.01 && q.at + q.w / 2.0 <= s1 + 0.01).map(|q| geom::Opening { at: q.at - s0, ..q.clone() }).collect();
+            Some((o, Wall { a: add2(w.a, mul2(dir, s0)), b: add2(w.a, mul2(dir, s1)), openings, ..w.clone() }))
         });
-        if let Some(o) = to {
-            out.push((f.ent, Built { part: f.built.part.clone(), group: Some(o.to_string()) }));
+        if let Some((o, wall)) = kept {
+            out.push((f.ent, Built { part: Part::Wall(wall), group: Some(o.to_string()) }));
         }
     }
     out
@@ -586,6 +609,32 @@ mod tests {
         assert!(kept_shared(&own, &[1, 2, 3, 4]).is_empty());
         // the shared wall deleted alone goes: that is what was asked
         assert!(kept_shared(&parts, &[2]).is_empty());
+    }
+
+    #[test]
+    fn a_short_wing_keeps_the_stretch_of_wall_it_leans_on() {
+        let f = |ent: u64, x: Wall, g: &str| Found { ent, solids: vec![], built: Built { part: Part::Wall(x), group: Some(g.into()) } };
+        // a long room and a short wing on part of its north side; a door in that stretch, a window past it
+        let mut north = w([512.0, 256.0], [0.0, 256.0]);
+        let op = |kind: &str, at: f64| geom::Opening { kind: kind.into(), at, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false, flip: false };
+        north.openings = vec![op("window", 100.0), op("door", 400.0)];
+        let parts = vec![
+            f(1, w([0.0, 0.0], [512.0, 0.0]), "r1"),
+            f(2, w([512.0, 0.0], [512.0, 256.0]), "r1"),
+            f(3, north, "r1"),
+            f(4, w([0.0, 256.0], [0.0, 0.0]), "r1"),
+            f(5, w([192.0, 256.0], [192.0, 512.0]), "r2"),
+            f(6, w([192.0, 512.0], [0.0, 512.0]), "r2"),
+            f(7, w([0.0, 512.0], [0.0, 256.0]), "r2"),
+        ];
+        let k = kept_shared(&parts, &[1, 2, 3, 4]);
+        assert_eq!(k.len(), 1);
+        let Part::Wall(x) = &k[0].1.part else { panic!() };
+        // the stretch from the wing's east wall to its west wall, the same way round, with the door moved along
+        assert_eq!((k[0].0, k[0].1.group.as_deref(), x.a, x.b), (3, Some("r2"), [192.0, 256.0], [0.0, 256.0]));
+        assert_eq!(x.openings.iter().map(|o| (o.kind.as_str(), o.at)).collect::<Vec<_>>(), vec![("door", 80.0)]);
+        let after: Vec<Wall> = parts.iter().filter(|p| p.ent > 4).filter_map(|p| if let Part::Wall(x) = &p.built.part { Some(x.clone()) } else { None }).chain([x.clone()]).collect();
+        assert!(!loops_at(&after, [96.0, 384.0]).is_empty(), "the wing is still closed");
     }
 
     #[test]

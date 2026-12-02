@@ -41,6 +41,9 @@ const FOLIAGE: &[(&str, &str)] = &[("тянуть по земле", "сажат�
 const CLIP: &[(&str, &str)] = &[("щелчок", "выбрать блок"), ("тянуть поперёк", "линия разреза"), ("Esc", "хватит")];
 const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
 const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
+const BUILD_WALL: &[(&str, &str)] = &[("тянуть по земле", "стена"), ("щелчок, щелчок", "стена от точки до точки"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
+const BUILD_ROOM: &[(&str, &str)] = &[("тянуть по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
+const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const SELECT: &[(&str, &str)] = &[("щелчок", "выбрать"), ("тянуть по пустому", "рамка: выбрать много"), ("Shift + щелчок", "добавить или убрать"), ("ПКМ + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + щелчок", "добавить или убрать"), ("Alt + щелчок", "копия сюда")];
@@ -105,7 +108,15 @@ pub fn table(world: &World) -> Table {
         Tool::Foliage => t("foliage", "Растения", rows(FOLIAGE)),
         Tool::Clip => t("clip", "Резать", rows(CLIP)),
         Tool::Cutout => t("cutout", "Проём", rows(CUTOUT)),
-        Tool::Build => t("build", "Строить", rows(BUILD)),
+        Tool::Build => {
+            let b = world.get_resource::<crate::build::BuildUi>();
+            match b.map(|b| (b.kind, b.alt_hold.is_some())) {
+                Some((crate::build::Kind::Wall | crate::build::Kind::Room, true)) => t("build_alt", "Высота стен", rows(BUILD_ALT)),
+                Some((crate::build::Kind::Wall, false)) => t("build_wall", "Стена", rows(BUILD_WALL)),
+                Some((crate::build::Kind::Room, false)) => t("build_room", "Комната", rows(BUILD_ROOM)),
+                _ => t("build", "Строить", rows(BUILD)),
+            }
+        }
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {
             let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd));
             r.extend(rows(SELECTED));

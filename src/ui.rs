@@ -26,7 +26,7 @@ mod decal;
 mod grips;
 pub mod guide;
 pub(crate) mod handles;
-mod lift;
+pub(crate) mod lift;
 pub(crate) mod more;
 mod newmap;
 mod nogame;

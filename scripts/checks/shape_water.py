@@ -30,6 +30,16 @@ def steps(e):
     return e.call(cmd='status').get('undo', 0)
 
 
+def ctrl_to(e, n, key):
+    """Ctrl and a key with the mouse left where it is, then the undo count by the clock."""
+    e.inp({'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
+    t0 = time.time()
+    while time.time() - t0 < 20 and steps(e) != n:
+        time.sleep(0.2)
+    e.settle(6)
+    return steps(e)
+
+
 def wait_steps(e, n0, want=1, t=20):
     t0 = time.time()
     while time.time() - t0 < t and steps(e) < n0 + want:
@@ -212,10 +222,14 @@ try:
     e.settle(10)
     u = e.ui().get('rects') or {}
     check(all(k in u for k in ('shape:width', 'shape:depth', 'shape:bank:0', 'shape:level', 'shape:points')), f'river card: its own controls ({sorted(k for k in u if k.startswith("shape:"))})')
+    bank0 = (info(e).get('sel') or {}).get('bank')
     n0 = steps(e)
     e.click('shape:bank:0', frames=8)
     check(wait_steps(e, n0) == 1, 'river card: «пологий» bank rebuilds as one undo step')
     e.settle(6)
+    # the keys right after a card button, the mouse still resting on it
+    check(ctrl_to(e, n0, 'z') == n0 and (info(e).get('sel') or {}).get('bank') == bank0, f'river card: Ctrl+Z over «пологий» undoes it (bank {(info(e).get("sel") or {}).get("bank")}, was {bank0})')
+    check(ctrl_to(e, n0 + 1, 'y') == n0 + 1, 'river card: Ctrl+Y over «пологий» brings it back')
     check((info(e).get('sel') or {}).get('bank') == 0, f'river card: the record keeps the bank ({(info(e).get("sel") or {}).get("bank")})')
     sel, level = cover(e, 'river gentle bank')
     e.shot('river_card')
@@ -239,6 +253,20 @@ try:
     e.shot('lake_top')
     cover(e, 'lake')
     low('lake_low', L0, yaw=0, back=1000)
+    # «Удалить воду» from the lake's card, then the keys with the mouse left where the button was
+    e.call(cmd='camera', pos=[L0[0], L0[1], 3400], ang=[89.9, 90])
+    e.settle(10)
+    blocks = lambda: e.call(cmd='brush', op='info').get('brushes')
+    B0 = blocks()
+    n0 = steps(e)
+    if e.rect('water:delete'):
+        e.click('water:delete', frames=8)
+        check(wait_steps(e, n0) == 1 and blocks() < B0, f'lake card: «Удалить воду» is one undo step ({B0 - blocks()} blocks gone)')
+        check(ctrl_to(e, n0, 'z') == n0 and blocks() == B0, f'lake card: Ctrl+Z where the button was brings the lake back ({blocks()} of {B0} blocks)')
+        check(ctrl_to(e, n0 + 1, 'y') == n0 + 1 and blocks() < B0, 'lake card: Ctrl+Y takes it away again')
+        check(ctrl_to(e, n0, 'z') == n0 and blocks() == B0, 'lake card: Ctrl+Z again, the lake back for the rest')
+    else:
+        check(False, f'lake card: «Удалить воду» shown ({sorted(k for k in (e.ui().get("rects") or {}) if k.startswith(("water:", "shape:")))})')
     e.call(cmd='select', clear=True)
 
     # 4: a level patch on the slope the river left

@@ -35,6 +35,16 @@ METRE = 52.49
 HILL_BUDGET, FLAT_BUDGET = 150, 20
 
 
+def ctrl_to(e, n, key):
+    """Ctrl and a key with the mouse left where it is, then the undo count by the clock."""
+    e.inp({'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
+    t0 = time.time()
+    while time.time() - t0 < 20 and steps(e) != n:
+        time.sleep(0.2)
+    e.settle(6)
+    return steps(e)
+
+
 def per_100m(rep):
     return rep.get('made', 0) * 100 / max(1e-9, (rep.get('length') or 0) / METRE)
 
@@ -337,6 +347,9 @@ try:
     e.click('road:edge:2', frames=8)
     check(wait_steps(e, n0) == 1, 'card: «обочина» rebuilds as one undo step')
     e.settle(8)
+    # the keys right after a card button, the mouse still resting on it
+    check(ctrl_to(e, n0, 'z') == n0 and (info(e).get('sel') or {}).get('edge') != 2, f'card: Ctrl+Z over «обочина» undoes it (edge {(info(e).get("sel") or {}).get("edge")})')
+    check(ctrl_to(e, n0 + 1, 'y') == n0 + 1 and (info(e).get('sel') or {}).get('edge') == 2, f'card: Ctrl+Y over «обочина» brings it back (edge {(info(e).get("sel") or {}).get("edge")})')
     rep = info(e)['report'] or {}
     check(set(rep.get('mats') or []) == {ASPHALT, GRAVEL} and (info(e).get('sel') or {}).get('edge') == 2, f'shoulder: gravel beside the asphalt ({rep.get("mats")}), kept {rep.get("kept")} of {rep.get("made")}')
     check(per_100m(rep) <= HILL_BUDGET, f'shoulder: {per_100m(rep):.0f} pieces per 100 m over the hill (at most {HILL_BUDGET})')
@@ -358,8 +371,8 @@ try:
         return len(d) == len(a) and max(d) < 0.01, round(max(d), 3) if d else None
 
     def key_to(n, key):
-        # the hand back over the map: a tooltip under the cursor holds the map's keys
-        e.inp({'move': [cx, cy]}, {'sleep': 200}, {'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
+        # the mouse stays where it is: over the card button just pressed
+        e.inp({'key_down': 'Control'}, {'key': key}, {'key_up': 'Control'}, frames=6)
         t0 = time.time()
         while time.time() - t0 < 20 and steps(e) != n:
             time.sleep(0.2)

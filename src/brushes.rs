@@ -1602,8 +1602,9 @@ fn refresh_view(world: &mut World) {
     if s.ids.len() <= 400 {
         let ed = world.resource::<Editor>();
         // a side standing across the grid's axes: built pieces may have corners off whole units and still be
-        // square, and a built part's mitred corners and hips are meant to stand across
-        let built = |id: &u64| ed.doc.solid_owner(*id).and_then(|o| ed.doc.owner_kv(o)).is_some_and(|kv| kv.iter().any(|(k, _)| k == crate::build::parts::KEY));
+        // square, a built part's mitred corners and hips are meant to stand across, and so are the joints of a
+        // block cut to a shape
+        let built = |id: &u64| ed.doc.solid_owner(*id).and_then(|o| ed.doc.owner_kv(o)).is_some_and(|kv| kv.iter().any(|(k, _)| k == crate::build::parts::KEY || k == "rh_cut"));
         v.off_turn = s.ids.iter().filter(|id| !built(id)).filter_map(|id| ed.doc.solid(*id)).filter(|t| !brushedit::has_disp(t)).filter_map(|t| brushedit::parse(t)).filter(|solid| {
             crate::brush::solid_faces(solid).0.iter().any(|f| {
                 let (x, y) = (f.normal[0].abs(), f.normal[1].abs());
@@ -2259,6 +2260,20 @@ pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u
     world.resource_mut::<Brushes>().rev += 1;
 }
 
+/// The blocks a click takes: all pieces of a block cut by «Вырезать форму» (one entity with `rh_cut`), else
+/// the block alone.
+fn cut_group(world: &World, id: u64) -> Vec<u64> {
+    let ed = world.resource::<Editor>();
+    let Some(o) = ed.doc.solid_owner(id) else { return vec![id] };
+    let Some(e) = o.entity() else { return vec![id] };
+    if !ed.doc.owner_kv(o).is_some_and(|kv| kv.iter().any(|(k, _)| k == "rh_cut")) {
+        return vec![id];
+    }
+    let mut v: Vec<u64> = ed.doc.solids().filter(|(_, x)| x.entity() == Some(e)).map(|(i, _)| i).collect();
+    v.sort_unstable();
+    v
+}
+
 /// A brush that a stale record's missing brush most likely became: same sides and materials, nearest.
 fn candidate(b: &Brushes, m: &Miss, taken: &HashSet<u64>) -> Option<u64> {
     if m.sides == 0 {
@@ -2339,10 +2354,59 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 ids.retain(|b| crate::modes::brush_ok(world, *b));
                 select(world, ids, r.add, Some(id), Some(reach));
             } else {
-                select(world, vec![id], r.add, Some(id), None);
+                let ids = cut_group(world, id);
+                select(world, ids, r.add, Some(id), None);
                 world.resource_mut::<BrushSel>().cutter = Some(id);
             }
             info(world)
+        }
+        "shape_cut" => {
+            let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("shape_cut: give brush")?;
+            let (Some(n), Some(pts)) = (r.normal, r.from.clone()) else { return Err("shape_cut: give brush, normal (the face's outward normal) and from (the outline's corners on that face)".into()) };
+            let outcome = crate::shapecut::Outcome::from_code(r.shape.as_deref().unwrap_or("hole")).ok_or("shape_cut: shape is hole or keep")?;
+            let (text, owner, new_owner) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let (Some(t), Some(o)) = (ed.doc.solid(id).map(|t| t.to_string()), ed.doc.solid_owner(id).cloned()) else { return Err(format!("{id}: no such brush")) };
+                let kv = ed.doc.owner_kv(&o);
+                let has = |k: &str| kv.as_ref().is_some_and(|kv| kv.iter().any(|(kk, _)| kk == k));
+                let detail = kv.as_ref().is_some_and(|kv| kv.iter().any(|(k, v)| k == "classname" && v.eq_ignore_ascii_case("func_detail")));
+                let alone = o.entity().is_some_and(|e| ed.doc.solids().filter(|(_, x)| x.entity() == Some(e)).count() == 1);
+                // the pieces of a lone detail block become one entity of their own, which a click takes whole;
+                // a world brush stays world (it may seal the map), any other entity keeps its pieces
+                let new_owner = if detail && alone && !has(crate::build::parts::KEY) && !has("rh_cut") {
+                    let mut kv: Vec<(String, String)> = kv.clone().unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect();
+                    kv.push(("rh_cut".into(), "1".into()));
+                    let conn = ed.doc.owner_conn(&o);
+                    SolidOwner::New { id: ed.doc.alloc_id(), kv, conn }
+                } else {
+                    o.clone()
+                };
+                (t, o, new_owner)
+            };
+            let (pl, _) = crate::shapecut::face_of(&text, n).ok_or("Выберите грань обычного блока (не рельефа)")?;
+            let outline = crate::shapecut::drawn(&pts.iter().map(|p| pl.uv(*p)).collect::<Vec<_>>())?;
+            let mut temp = 1_000_000_000u64;
+            let cut = crate::shapecut::cut(&text, pl.n, &outline, outcome, &mut || {
+                temp += 1;
+                temp
+            })?;
+            let (changes, made) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let mut changes: Vec<SolidChange> = vec![(id, None, owner)];
+                let mut made = Vec::new();
+                for t in &cut.pieces {
+                    let nid = ed.doc.alloc_id();
+                    changes.push((nid, Some(crate::reshape::with_new_ids(t, nid, || ed.doc.alloc_id())), new_owner.clone()));
+                    made.push(nid);
+                }
+                (changes, made)
+            };
+            let label = if outcome == crate::shapecut::Outcome::Hole { "Вырезать дыру" } else { "Оставить только форму" };
+            let (made, parts) = apply_hand_edit(world, label, changes, &made)?;
+            select(world, made.clone(), false, made.first().copied(), None);
+            let mut v = info(world)?;
+            v["pieces"] = json!(made);
+            Ok(with_release(v, parts))
         }
         "cutter_swap" => {
             // the next selected brush becomes the one cut out
@@ -3598,6 +3662,12 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::mark(ui.ctx(), "brush:cut", b.rect);
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Cutout);
+        }
+        let b = theme::chip(ui, set, Some(Icon::ShapeCut), "Вырезать форму…", None, false)
+            .on_hover_text("Круг, прямоугольник, арка, многоугольник или своя форма по точкам — на любой грани блока. Потом: дыра насквозь или оставить от блока только эту форму.");
+        theme::mark(ui.ctx(), "brush:shapecut", b.rect);
+        if crate::ui::cutout::taken(&b) {
+            actions.tool_req = Some(crate::actions::ToolReq::ShapeCut);
         }
     });
     if !v.cuts.is_empty() {

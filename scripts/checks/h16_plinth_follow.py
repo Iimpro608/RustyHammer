@@ -142,6 +142,7 @@ try:
     check(s and w and s['ent'] == w['ent'] and s['view'] == 'wall', f'the click picked the free wall: {s}')
     check(ed.rect('build:mat:stone') is not None, 'its card has the «Цоколь» row')
     check(ed.rect('build:unplinth') is not None, 'and the button «Отвязать цоколь»')
+    ed.shot('unplinth_card')
     ed.shot('1_picked')
 
     # 2. moved 64 south by its middle handle

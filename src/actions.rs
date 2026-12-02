@@ -903,6 +903,8 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Вырезать форму»: an outline on any face of a block, cut through it or kept.
+    ShapeCut,
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
     Decal,
@@ -2565,6 +2567,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "shapecut" | "shape" => Some(ToolReq::ShapeCut),
                 "ladder" => Some(ToolReq::Ladder),
                 "decal" => Some(ToolReq::Decal),
                 _ => None,

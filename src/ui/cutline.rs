@@ -452,9 +452,9 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             let mut t = u.cutl.tilt;
             let r = ui.add_sized([64.0, 24.0], egui::DragValue::new(&mut t).range(-freecut::MAX_TILT..=freecut::MAX_TILT).speed(1.0).max_decimals(0).suffix("°"));
             theme::mark(ui.ctx(), "cutl:tilt", r.rect);
-            for (txt, d) in [("−15°", -TILT_STEP), ("+15°", TILT_STEP), ("0", f64::NAN)] {
+            for (txt, key, d) in [("−15°", "minus", -TILT_STEP), ("+15°", "plus", TILT_STEP), ("прямо", "zero", f64::NAN)] {
                 let b = ui.small_button(txt);
-                theme::mark(ui.ctx(), format!("cutl:tilt:{txt}"), b.rect);
+                theme::mark(ui.ctx(), format!("cutl:tilt:{key}"), b.rect);
                 if taken(&b) {
                     t = if d.is_nan() { 0.0 } else { (t + d).clamp(-freecut::MAX_TILT, freecut::MAX_TILT) };
                 }

@@ -78,6 +78,21 @@ try:
     e.call(cmd='camera', pos=[192, -820, 220], ang=[6, 90])
     e.settle(8)
 
+    # 0. a hole put down and Esc: nothing cut; the «Отверстие» tile is the one lit
+    text_w1, text_w2 = text(e, W1), text(e, W2)
+    u0 = e.status()['undo']
+    hole_in(e, W1, (0, -32, 96), 32)
+    e.inp({'release': 'left'}, frames=8)
+    e.settle(6)
+    ui = e.call(cmd='ui')
+    check((ui.get('shape') or {}).get('preview', 0) > 0, f'a hole put down shows its pieces: {(ui.get("shape") or {}).get("preview")}')
+    check(ui.get('tool_row') == 'tool.hole', f'the tile lit is «Отверстие»: {ui.get("tool_row")}')
+    check((ui.get('keys_now') or {}).get('state') == 'hole', f'the key panel speaks of the hole: {ui.get("keys_now")}')
+    e.key('Escape', frames=6)
+    e.settle(4)
+    s = shape_ui(e)
+    check(s.get('preview', 0) == 0 and e.status()['undo'] == u0 and text(e, W1) == text_w1, f'Esc drops the hole, nothing cut: {s.get("preview")} undo {e.status()["undo"]}')
+
     # 1. a round hole 16 deep
     b = hole_in(e, W1, (0, -32, 96), 32)
     print(e.shot('1_drag'))
@@ -108,6 +123,7 @@ try:
     check(solid_at(texts, [0, -8, 96]) and solid_at(texts, [0, 20, 96]), 'and full behind it')
     check(solid_at(texts, [60, -24, 96]), 'and the wall round it is still there')
     check(e.status()['undo'] == u0 + 1, f'one step of undo: {u0} -> {e.status()["undo"]}')
+    check(text(e, W2) == text_w2, 'the wall beside it is untouched')
     # faces toward the front: on the wall's face (y -32) all drawn; at the depth (y -16) drawn only inside the
     # hole (its bottom), covered (nodraw) where the front slab lies on the back one
     front_faces = []
@@ -126,6 +142,7 @@ try:
     check(bottom and all(f[1] != 'TOOLS/TOOLSNODRAW' for f in bottom), f'the bottom of the hole is drawn: {bottom}')
     check(ring and all(f[1] == 'TOOLS/TOOLSNODRAW' for f in ring), f'the faces between the slabs are covered: {len(ring)}, {set(f[1] for f in ring)}')
     check(len(front_faces) == len(on_wall) + len(at_depth), f'no face toward the front anywhere else: {[f for f in front_faces if f[0] not in (-32, -16)]}')
+    e.key('Escape')
     e.key('Escape')
     e.call(cmd='camera', pos=[40, -300, 150], ang=[10, 90])
     e.settle(8)
@@ -154,6 +171,7 @@ try:
     check(abs((whole2 - got2) - 96 * 96 * 64) < 1.0, f'the volumes add up to the wall less a 96 square through it: {whole2 - got2}')
     check(not any(solid_at(texts2, [384 + dx, y, 96 + dz]) for dx in (-36, 0, 36) for dz in (-36, 0, 36) for y in (-30, 0, 30)), 'the square is empty from front to back')
     check(solid_at(texts2, [384 + 56, 0, 96]), 'the wall round it is still there')
+    e.key('Escape')
     e.key('Escape')
     e.call(cmd='camera', pos=[384, -300, 150], ang=[10, 90])
     e.settle(8)

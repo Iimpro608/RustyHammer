@@ -169,6 +169,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolClip => u.tool = Tool::Clip,
         Cmd::ToolBevel => u.tool = Tool::Bevel,
         Cmd::ToolHole => {
+            u.tg.mode_req = None;
             u.shape.reset();
             u.shape.hole = true;
             if !matches!(u.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
@@ -178,6 +179,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
         Cmd::ToolShapeCut => {
+            u.tg.mode_req = None;
             u.shape.hole = false;
             u.tool = Tool::ShapeCut;
         }

@@ -75,6 +75,22 @@ try:
     e.call(cmd='camera', pos=[192, -700, 520], ang=[34, 90])
     e.settle(8)
 
+    # 0. a drag let go of with Esc first: nothing cut
+    text_a, text_c = text(e, A), text(e, C)
+    u0 = e.status()['undo']
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    click3(e, (0, -64, 64))
+    e.click('brush:bevel', frames=8)
+    a, b = px(e, (0, -60, 128), (0, -32, 128))
+    e.inp({'move': [a[0] + 4, a[1] - 4]}, {'wait': 3}, {'move': a}, {'wait': 6}, {'press': 'left'}, {'drag': {'to': b, 'frames': 14}}, {'wait': 4}, frames=4)
+    e.settle(6)
+    check(bev(e).get('dragging') and bev(e).get('preview'), f'a drag shows the cut before it is made: {bev(e)}')
+    e.key('Escape', frames=6)
+    e.inp({'release': 'left'}, frames=8)
+    e.settle(6)
+    check(text(e, A) == text_a and e.status()['undo'] == u0, f'Esc during the drag: nothing cut, undo {e.status()["undo"]}')
+
     # 1. flat
     u0 = e.status()['undo']
     bevel_edge(e, A, 0, '1_flat')
@@ -92,6 +108,7 @@ try:
         if o:
             check(s['material'] == o['material'] and s['uaxis'] == o['uaxis'] and s['vaxis'] == o['vaxis'], f'flat: an old face keeps its texture: {s["n"]}')
     check(e.status()['undo'] == u0 + 1, f'flat: one step of undo: {u0} -> {e.status()["undo"]}')
+    check(text(e, C) == text_c, 'flat: the block beside it is untouched')
     print(e.shot('1_done'))
 
     # 2. round
@@ -115,9 +132,13 @@ try:
     check(len(smooth) >= 3, f'round: several faces in one smoothing group: {len(smooth)}')
     check(e.status()['undo'] == u0 + 1, f'round: one step of undo: {u0} -> {e.status()["undo"]}')
     e.key('Escape')
+    e.key('Escape')
     e.call(cmd='camera', pos=[192, -520, 260], ang=[18, 90])
     e.settle(8)
     print(e.shot('2_done'))
+    e.call(cmd='camera', pos=[460, -330, 230], ang=[22, 90])
+    e.settle(8)
+    print(e.shot('2_round_close'))
 
     # 3. saved, opened again, built
     vols = (G.volume(text(e, A)), G.volume(text(e, C)))

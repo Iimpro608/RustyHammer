@@ -42,6 +42,8 @@ const CLIP: &[(&str, &str)] = &[("щелчок по грани", "начало �
 const CLIP_LINE: &[(&str, &str)] = &[("щелчок", "конец линии"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "начать заново")];
 const CLIP_READY: &[(&str, &str)] = &[("Enter", "разрезать, оставить обе части"), ("щелчок по части", "убрать её"), ("тянуть вверх-вниз", "наклонить разрез"), ("Ctrl", "наклон без шага"), ("ПКМ или Esc", "начать заново")];
 const BEVEL: &[(&str, &str)] = &[("нажать на ребро и тянуть", "на сколько срезать"), ("Ctrl", "без сетки"), ("ПКМ", "отменить"), ("Esc", "хватит")];
+const HOLE: &[(&str, &str)] = &[("нажать на грани и тянуть", "середина и размер отверстия"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "сбросить"), ("Esc ещё раз", "хватит")];
+const SHAPE: &[(&str, &str)] = &[("нажать на грани и тянуть", "середина и размер формы"), ("щелчки", "углы формы «По точкам»"), ("Enter", "замкнуть точки"), ("Backspace", "убрать последнюю точку"), ("ПКМ или Esc", "сбросить")];
 const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
 const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
@@ -113,6 +115,8 @@ pub fn table(world: &World) -> Table {
         },
         Tool::Bevel => t("bevel", "Срезать угол", rows(BEVEL)),
         Tool::Cutout => t("cutout", "Проём", rows(CUTOUT)),
+        Tool::ShapeCut if u.shape.hole => t("hole", "Отверстие", rows(HOLE)),
+        Tool::ShapeCut => t("shapecut", "Вырезать форму", rows(SHAPE)),
         Tool::Build => t("build", "Строить", rows(BUILD)),
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {
             let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| matches!(d.need, cmds::Need::Sel | cmds::Need::SelProp)).map(|d| d.cmd));

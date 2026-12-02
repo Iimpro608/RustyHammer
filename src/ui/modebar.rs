@@ -156,7 +156,7 @@ pub fn apply(world: &mut World) {
     let (tool, row) = {
         let u = world.resource::<UiState>();
         let kind = world.get_resource::<crate::build::BuildUi>().map_or(crate::build::Kind::Wall, |b| b.kind);
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind, u.shape.hole);
         (u.tool.clone(), toolgroups::holding(&u.tool, mode).map(|d| d.id))
     };
     if !modes::holds_tool(cur, &tool, row) {

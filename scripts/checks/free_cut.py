@@ -70,6 +70,16 @@ try:
     check(picked(e) == [A], f'a click picks the block: {picked(e)}')
     e.click('brush:clip', frames=8)
     u0 = e.status()['undo']
+    text_b = text(e, B)
+    # a line drawn and then Esc: nothing is cut, the tool waits for a new line
+    click3(e, (-40, -48, 128))
+    click3(e, (-40, 48, 128))
+    check(cut_ui(e).get('stage') == 2, f'a line drawn for Esc: {cut_ui(e)}')
+    e.key('Escape', frames=6)
+    e.settle(4)
+    check(cut_ui(e).get('stage') == 0 and e.status()['undo'] == u0 and abs(G.volume(text(e, A)) - whole_a) < 0.01,
+          f'Esc drops the line, nothing cut: {cut_ui(e).get("stage")} undo {e.status()["undo"]}')
+    check(e.call(cmd='ui').get('tool_row') == 'tool.clip', f'the tool stays in hand after Esc: {e.call(cmd="ui").get("tool_row")}')
     click3(e, (8, -48, 128))
     check(cut_ui(e).get('stage') == 1, f'the first click starts the line: {cut_ui(e)}')
     q = px(e, (8, 48, 128))[0]
@@ -100,6 +110,7 @@ try:
             else:
                 check(s['material'] == next(iter(sides_a.values()))['material'], f'the new face takes the block material: {s["material"]}')
     check(e.status()['undo'] == u0 + 1, f'one step of undo: {u0} -> {e.status()["undo"]}')
+    check(text(e, B) == text_b, 'the block beside it is untouched')
     print(e.shot('1_cut'))
     ctrl(e, 'z')
     back = text(e, A)
@@ -153,6 +164,7 @@ try:
     check(e.status()['undo'] == u0 + 1, f'one step of undo for both: {u0} -> {e.status()["undo"]}')
     vols = [G.volume(t) for t in texts]
     check(all(0 < v < w for v, w in zip(sorted(vols), sorted([whole_a, whole_b]))), f'each kept part is smaller than its block: {vols}')
+    e.key('Escape')
     e.key('Escape')
     e.call(cmd='camera', pos=[160, -700, 300], ang=[14, 90])
     e.settle(8)

@@ -342,11 +342,13 @@ pub(crate) fn same_pieces(made: &[String], texts: &[&str], fit: f64) -> bool {
 }
 
 /// The recipe after the block moved rigidly by `m`. On the ground a level turn or an upside-down flip keeps
-/// the corners in world x, y; any other motion carries the plane along.
+/// the corners in world x, y; any other motion carries the plane along. So does a level mirror: the
+/// outline mirrored in world x, y would be cut into other pieces than the mirrored ones, in its own plane
+/// it is the same outline.
 pub fn moved(r: &Recipe, m: &crate::brushedit::Rigid) -> Option<Recipe> {
     let q = &m.r;
     let tilt = q[0][2].abs() + q[1][2].abs() + q[2][0].abs() + q[2][1].abs() + (q[2][2].abs() - 1.0).abs();
-    if r.frame.is_some() || tilt > 1e-6 {
+    if r.frame.is_some() || tilt > 1e-6 || (m.mirrors() && q[2][2] > 0.0) {
         return Some(Recipe { frame: Some(r.frame().moved(m)), ..r.clone() });
     }
     let pts = r.pts.iter().map(|p| {
@@ -536,6 +538,14 @@ mod tests {
         let rf = moved(&r, &flip).unwrap();
         assert_eq!((rf.pts.clone(), rf.z0, rf.z1), (l.clone(), 56.0, 184.0));
         assert!(fits(&rf, &fl), "{rf:?}");
+        // a level mirror keeps the outline in its own plane, so it is cut into the mirrored pieces
+        let star: Vec<V2> = (0..10).map(|k| { let f = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * k as f64 / 5.0; let r = if k % 2 == 0 { 128.0 } else { 56.0 }; [(r * f.cos()).round(), (r * f.sin()).round()] }).collect();
+        let rs = Recipe { pts: clean(&star).unwrap(), z0: 0.0, z1: 64.0, frame: None };
+        let s = rs.solids("X", ids()).unwrap();
+        let mirror = crate::arrange::mirror(0, 40.0);
+        let mirrored: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &mirror)).collect();
+        let rm = moved(&rs, &mirror).unwrap();
+        assert!(rm.frame.is_some() && fits(&rm, &mirrored.iter().map(String::as_str).collect::<Vec<_>>()), "{rm:?}");
     }
 
     /// Turned 30 degrees, the outline and its height still rebuild the very block, on the ground and on a wall.

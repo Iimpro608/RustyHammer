@@ -23,6 +23,7 @@ pub(crate) mod cutout;
 pub(crate) mod shapecut;
 pub(crate) mod cutline;
 pub(crate) mod blockpts;
+pub(crate) mod figdraw;
 pub(crate) mod ladder;
 mod decal;
 mod grips;
@@ -267,6 +268,7 @@ pub struct UiState {
     pub cutl: cutline::CutUi,
     /// «Блок» in the form «По точкам»: the corners clicked so far.
     pub outline: blockpts::OutlineUi,
+    pub fig: figdraw::FigUi,
     pub cutl_keep: Option<&'static str>,
     /// «Срезать угол»: the edge, flat or round, the size.
     pub bevel: cutline::BevelUi,
@@ -395,6 +397,7 @@ impl UiState {
             block_sides: 8,
             block_height: BLOCK_HEIGHT,
             round: RoundUi::default(),
+            fig: figdraw::FigUi::default(),
             block_seen: false,
             brush_card: None,
             block_level: false,
@@ -459,6 +462,8 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, cutline::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutline::draw.after(actions::run_actions))
         .add_systems(Update, blockpts::draw.after(actions::run_actions))
+        .add_systems(Update, figdraw::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, figdraw::report.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, blockpts::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, ladder::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, ladder::draw.after(actions::run_actions))
@@ -895,6 +900,7 @@ fn hotkeys(
         } else if ui.tool == Tool::ShapeCut && ui.shape.busy() {
             ui.shape.reset();
         } else if ui.tool == Tool::Block && ui.block_shape == "outline" && blockpts::escape(&mut ui) {
+        } else if ui.tool == Tool::Block && ui.block_shape == "figure" && figdraw::escape(&mut ui) {
         } else if ui.tool == Tool::Clip && ui.cutl.busy() {
             ui.cutl.reset();
         } else if ui.tool == Tool::Bevel && (ui.bevel.busy() || ui.bevel.edge.is_some()) {
@@ -1795,7 +1801,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let press = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a press from a flat view tips it instead: the block would come out somewhere else than meant
             // corners are clicked on walls too, which are seen best from a level view: «По точкам» keeps it
-            let outline = world.resource::<UiState>().block_shape == "outline";
+            let outline = matches!(world.resource::<UiState>().block_shape, "outline" | "figure");
             if (first || (press && !outline && world.resource::<UiState>().block.is_none())) && tilt_for_block(world) {
                 let why = if press { "Блок: вид наклонён сверху, чтобы основание легло куда надо — тяните ещё раз" } else { "Блок: вид наклонён сверху, чтобы основание легло куда надо" };
                 world.resource_mut::<Actions>().last_ui = Some(why.into());
@@ -1803,6 +1809,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             }
             if world.resource::<UiState>().block_shape == "outline" {
                 blockpts::viewport(world, ray, hit, over_ui, &buttons, ctrl);
+                return;
+            }
+            if world.resource::<UiState>().block_shape == "figure" {
+                figdraw::viewport(world, ray, hit, over_ui, &buttons, ctrl);
                 return;
             }
             if press {
@@ -4031,7 +4041,7 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
     prop::section(ui, "Форма");
     prop::row(ui, "Вид", "", |ui| {
         // the drawn shapes, then the outline clicked corner by corner
-        let shapes: Vec<(&'static str, &'static str)> = crate::reshape::SHAPES.iter().copied().chain([("pipe", "Труба"), ("dome", "Купол"), ("outline", "По точкам")]).collect();
+        let shapes: Vec<(&'static str, &'static str)> = crate::reshape::SHAPES.iter().copied().chain([("pipe", "Труба"), ("dome", "Купол"), ("figure", "Фигуры"), ("outline", "По точкам")]).collect();
         let cells: Vec<prop::Cell> = shapes.iter().map(|(code, label)| prop::Cell::new(*label, format!("block:shape:{code}"))).collect();
         // every shape in sight, never folded into a list: a lesson points at «Клин» by name
         let cur = shapes.iter().position(|(code, _)| *code == u.block_shape);
@@ -4042,12 +4052,15 @@ fn block_panel(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi,
     if u.block_shape == "outline" {
         prop::note(ui, "Щёлкайте углы контура по земле или по стене. Щёлкните по первому углу или нажмите Enter — блок встанет на высоту ниже; на стене он выйдет из неё на эту толщину. Вогнутый контур сам разделится на ровные куски, они выбираются вместе.");
     }
-    if u.block_shape == "pipe" || u.block_shape == "dome" {
+    if u.block_shape == "figure" {
+        prop::section(ui, "Фигура");
+        figdraw::panel(ui, u);
+    } else if u.block_shape == "pipe" || u.block_shape == "dome" {
         round_panel(ui, u);
         if u.mech.zone || u.mech.clip {
             return;
         }
-    } else {
+    } else if u.block_shape != "figure" {
         let wall = u.block_shape == "outline" && u.outline.plane.or(u.outline.face).is_some();
         let (name, tip) = if wall { ("Толщина", "Насколько блок выйдет из стены") } else { ("Высота", "Высота нового блока") };
         prop::row(ui, name, tip, |ui| {

@@ -397,6 +397,11 @@ pub fn system(
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_guide"))).unwrap_or(false) {
         u.help = true;
     }
+    // opened on one tool's card (from the end of a lesson)
+    if let Some(q) = ctx.data_mut(|d| d.remove_temp::<String>(egui::Id::new("wf_guide_query"))) {
+        g.query = q;
+        g.keys = false;
+    }
     if !u.help {
         g.was_open = false;
         if actions.ui_report.is_object() {
@@ -455,7 +460,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
                 if b.clicked() {
                     g.keys = !g.keys;
                 }
-                let b = ui.button("Обучение по шагам").on_hover_text("Построить дом, замок или поляну вместе с редактором");
+                let b = ui.button("Обучение по шагам").on_hover_text("Короткие уроки: каждый — одна вещь руками, на своей учебной карте");
                 theme::mark(ui.ctx(), "help:lessons", b.rect);
                 if b.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
@@ -476,6 +481,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
             if !g.query.trim().is_empty() {
                 ui.label(theme::faint(format!("Найдено: {}", all.len())));
             }
+            let links = crate::lessons::links(ui.ctx());
             let list = egui::ScrollArea::vertical().id_salt("guide_list").max_height(room).auto_shrink([false, false]).show(ui, |ui| {
                 let mut last: Option<Option<Group>> = None;
                 for it in &all {
@@ -483,8 +489,14 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
                         last = Some(it.group);
                         group_head(ui, u, it.group);
                     }
-                    if card(ui, u, it, s, ready) {
-                        take = Some(*it);
+                    let lesson = links.iter().find(|(t, _, _)| t == it.id).map(|(_, id, title)| (id.as_str(), title.as_str()));
+                    match card(ui, u, it, s, ready, lesson) {
+                        Some(Pick::Take) => take = Some(*it),
+                        Some(Pick::Lesson(id)) => {
+                            crate::lessons::ask(ui.ctx(), &id);
+                            lessons = true;
+                        }
+                        None => {}
                     }
                     listed.push(it.id);
                 }
@@ -524,10 +536,16 @@ fn group_head(ui: &mut egui::Ui, u: &UiState, g: Option<Group>) {
     ui.add_space(2.0);
 }
 
-/// One tool's card; true when «Показать» was pressed.
-fn card(ui: &mut egui::Ui, u: &UiState, it: &Item, s: &Settings, ready: bool) -> bool {
-    let Some(e) = entry(it.id) else { return false };
+enum Pick {
+    Take,
+    Lesson(String),
+}
+
+/// One tool's card: «Показать» takes the tool, «Урок» starts the lesson about it.
+fn card(ui: &mut egui::Ui, u: &UiState, it: &Item, s: &Settings, ready: bool, lesson: Option<(&str, &str)>) -> Option<Pick> {
+    let e = entry(it.id)?;
     let mut show = false;
+    let mut learn = None;
     let r = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -560,18 +578,30 @@ fn card(ui: &mut egui::Ui, u: &UiState, it: &Item, s: &Settings, ready: bool) ->
                     ui.add(egui::Label::new(theme::dim(e.keys.join(" · "))).wrap());
                 }
                 ui.add_space(4.0);
-                let b = ui
-                    .add_enabled(ready, egui::Button::new(egui::RichText::new("Показать").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)))
-                    .on_hover_text("Взять этот инструмент")
-                    .on_disabled_hover_text("Сначала откройте или создайте карту");
-                theme::mark(ui.ctx(), format!("guide:show:{}", it.id), b.rect);
-                show = b.clicked();
+                ui.horizontal(|ui| {
+                    let b = ui
+                        .add_enabled(ready, egui::Button::new(egui::RichText::new("Показать").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)))
+                        .on_hover_text("Взять этот инструмент")
+                        .on_disabled_hover_text("Сначала откройте или создайте карту");
+                    theme::mark(ui.ctx(), format!("guide:show:{}", it.id), b.rect);
+                    show = b.clicked();
+                    if let Some((id, title)) = lesson {
+                        let b = ui.button(format!("Урок: {title}")).on_hover_text("Пройти это руками за несколько минут, на своей учебной карте");
+                        theme::mark(ui.ctx(), format!("guide:lesson:{}", it.id), b.rect);
+                        if b.clicked() {
+                            learn = Some(id.to_string());
+                        }
+                    }
+                });
             });
         });
     });
     theme::mark(ui.ctx(), format!("guide:item:{}", it.id), r.response.rect);
     ui.add_space(4.0);
-    show
+    match learn {
+        Some(id) => Some(Pick::Lesson(id)),
+        None => show.then_some(Pick::Take),
+    }
 }
 
 #[cfg(test)]

@@ -59,13 +59,7 @@ class Ed:
         for _ in range(600):
             s = self.call(cmd='status')
             if s.get('loaded') or s.get('state') == 'ready':
-                # the guided tour opens by itself on a first start
-                for _ in range(20):
-                    self.settle(3)
-                    if self.ui().get('tour') is not None:
-                        self.call(cmd='ui', tour=-1)
-                        self.settle(3)
-                        break
+                self.settle(6)
                 return s
             time.sleep(0.5)
         raise RuntimeError('map did not load')
@@ -130,28 +124,6 @@ class Ed:
             if r2 is None or r2 == r or time.time() > end:
                 return r2
             r = r2
-        return None
-
-    def reach(self, name, area='build:view', tries=30):
-        """The rect of a control once it is whole inside the scrolling `area` (the rect the area shows) and the
-        window, scrolling the area with the wheel to bring it there; None when it cannot be brought into sight.
-        Marks are not clipped, so a control below the fold has a rect a click would miss."""
-        def inside(r, v):
-            return v[0] - 1 <= r[0] and r[2] <= v[2] + 1 and v[1] - 1 <= r[1] and r[3] <= v[3] + 1
-        for _ in range(tries):
-            u = self.ui() or {}
-            rs = u.get('rects') or {}
-            r, v = rs.get(name), rs.get(area)
-            if r is None:
-                return None
-            if v is None:
-                return r
-            win = u.get('window_size') or u.get('window')
-            if inside(r, v) and (not win or (r[2] <= win[0] and r[3] <= win[1])):
-                return self.mark(name)
-            # below the visible part: scroll down; above it: up
-            down = r[3] > v[3]
-            self.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, {'wheel': -2 if down else 2}, frames=4)
         return None
 
     def reach(self, name, area='build:view', tries=30):

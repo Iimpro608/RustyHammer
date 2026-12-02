@@ -1,5 +1,5 @@
 //! Context menus, the bar beside the selection, "where on the map", the command palette, the keys
-//! sheet, history and saved variants, problems, statistics and the guided tour.
+//! sheet, history and saved variants, problems and statistics.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -78,8 +78,7 @@ pub struct ExtraUi {
     pub ctx: Option<CtxMenu>,
     /// The exact things the «delete many» question is about.
     pub confirm_delete: Option<Vec<u64>>,
-    pub tour: Option<usize>,
-    /// Where the big parts of the window are, for the tour.
+    /// Where the big parts of the window are.
     pub marks: HashMap<&'static str, Rect>,
     pub rpress: Option<RightPress>,
     pub ortho: ortho::Views,
@@ -89,7 +88,6 @@ pub struct ExtraUi {
     pub finder_sites: Vec<(String, usize)>,
     pub scan_seen: Option<(u64, Instant)>,
     pub light_edit: Option<(u64, [u8; 3])>,
-    pub tour_checked: bool,
     /// Brushes selected last frame, to open the card when a brush selection starts.
     pub brush_seen: usize,
     /// The list under the «Скрыто» chip, outlines of hidden things, the last hide step seen and its plate.
@@ -188,7 +186,12 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.tab = Tab::Browser;
             u.browser.focus_search = true;
         }
-        Cmd::Tour => u.extra.tour = Some(0),
+        Cmd::Tour => {
+            drop(u);
+            let mut l = world.resource_mut::<crate::lessons::Lessons>();
+            l.picker = true;
+            l.ended = None;
+        }
         Cmd::GroupThings => u.tg.req = Some(super::toolgroups::Group::Things),
         Cmd::GroupBuild => u.tg.req = Some(super::toolgroups::Group::Build),
         Cmd::GroupGround => u.tg.req = Some(super::toolgroups::Group::Ground),
@@ -2112,93 +2115,5 @@ pub fn hint(u: &UiState, sel: usize, finder: bool, s: &Settings, mode: crate::mo
             if s.place_vary { "разброс включён" } else { "разброс поворота и размера — в настройках" }
         )),
         _ => None,
-    }
-}
-
-// ------------------------------------------------------------------------------------------ guided tour
-
-const TOUR: &[(&str, &str, &str)] = &[
-    ("view", "Карта в 3D", "Зажмите правую кнопку мыши и двигайте мышью — осмотреться. С зажатой правой кнопкой W A S D — лететь, колесо — скорость."),
-    ("view", "Выбрать и что-то сделать", "Щёлкните вещь — она выделится. Щелчок правой кнопкой (не двигая мышь) открывает меню именно для неё; над выбранным появляются кнопки."),
-    ("tools", "Инструменты", "Слева — что делает мышь: выбор, перемещение (W), поворот (E), свет, кисть «Рассыпать», линейка. Подсказка у каждой кнопки показывает её клавишу."),
-    ("side", "Вещи и свойства", "Справа — каталог моделей и то, что уже стоит на карте. Выберите модель и щёлкайте по земле. Когда что-то выбрано, здесь его карточка: числа, окраска, ключи."),
-    ("workmode", "Режимы работы", "Наверху — режим: «Всё», «Модели», «Блоки», «Земля», «Свет и мир», «Игровое», «Оптимизация» (Alt+1…Alt+7). В режиме слева только его инструменты (клавиши 1–9), а щелчок выбирает только его вещи — модель не схватится, пока строите стены."),
-    ("top", "Найти что угодно", "Ctrl+K или F3 — найти команду, место, закладку или модель словами: «на землю», «ночь», «хутор», «бочка»."),
-    ("status", "Ошибиться не страшно", "Ctrl+Z отменяет; «История» (Ctrl+H) возвращает к любому шагу, «Сохранить вариант» запоминает всю карту. «Проблемы» (Alt+P) покажут, что висит в воздухе или утонуло."),
-];
-
-/// The tour of the simple layout: place, move, turn and delete without reading anything else.
-const TOUR_SIMPLE: &[(&str, &str, &str)] = &[
-    ("view", "Осмотреться", "Зажмите правую кнопку мыши и двигайте мышью. С зажатой кнопкой W A S D — лететь, колесо — скорость."),
-    ("side", "Поставить вещь", "Найдите вещь поиском или по виду и щёлкайте по земле — она встанет туда."),
-    ("tools", "Двигать", "Щёлкните вещь и тяните её: она поедет по земле. Стрелки — точно по оси. Shift — по прямой, Alt — поднять."),
-    ("tools", "Повернуть и удалить", "«Вращать» — тяните одно из трёх колец: повернуть, наклонить или завалить на бок; Ctrl — без шага. «Удалить» убирает выбранное. Ctrl+Z отменяет."),
-    ("workmode", "Режимы", "Наверху можно выбрать режим: «Модели», «Блоки», «Земля»… Тогда слева только его инструменты, а щелчок берёт только его вещи. «Всё» — как сейчас."),
-    ("more", "Остальное", "Свет, кисти, линейка и проверки — в «Ещё». Звёздочка закрепляет инструмент на панели. Ctrl+K — найти любую команду."),
-];
-
-pub fn tour(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
-    let Some(k) = u.extra.tour else { return };
-    let list = if u.simple { TOUR_SIMPLE } else { TOUR };
-    let Some((mark, title, text)) = list.get(k) else {
-        u.extra.tour = None;
-        s.tour_done = true;
-        return;
-    };
-    let screen = ctx.content_rect();
-    let target = u.extra.marks.get(mark).copied().unwrap_or(screen.shrink(200.0));
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "tour_shade".into()));
-    let shade = Color32::from_black_alpha(140);
-    p.rect_filled(Rect::from_min_max(screen.min, egui::pos2(screen.max.x, target.min.y)), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.max.y), screen.max), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(screen.min.x, target.min.y), egui::pos2(target.min.x, target.max.y)), 0.0, shade);
-    p.rect_filled(Rect::from_min_max(egui::pos2(target.max.x, target.min.y), egui::pos2(screen.max.x, target.max.y)), 0.0, shade);
-    p.rect_stroke(target, 4.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Outside);
-    let pos = if target.width() > screen.width() * 0.5 { target.center() - vec2(180.0, 80.0) } else if target.center().x < screen.center().x { egui::pos2(target.max.x + 16.0, target.center().y - 60.0) } else { egui::pos2(target.min.x - 376.0, target.center().y - 60.0) };
-    let mut next = false;
-    let mut skip = false;
-    let mut back = false;
-    egui::Area::new(egui::Id::new("tour_card")).order(egui::Order::Foreground).fixed_pos(pos).constrain(true).show(ctx, |ui| {
-        egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(14).stroke(egui::Stroke::new(1.0, ACCENT)).show(ui, |ui| {
-            ui.set_width(340.0);
-            ui.label(theme::faint(format!("Знакомство · {} из {}", k + 1, list.len())));
-            ui.label(egui::RichText::new(*title).strong().size(16.0));
-            ui.add_space(4.0);
-            ui.label(*text);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if k + 1 < list.len() {
-                    if ui.button("Дальше").clicked() {
-                        next = true;
-                    }
-                } else if ui.button("Начать работу").clicked() {
-                    next = true;
-                }
-                if k > 0 && ui.button("Назад").clicked() {
-                    back = true;
-                }
-                if ui.button("Пропустить").clicked() {
-                    skip = true;
-                }
-            });
-            ui.label(theme::faint("Открыть снова: Ctrl+K → «знакомство»"));
-        });
-    });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        skip = true;
-    }
-    if next {
-        u.extra.tour = Some(k + 1);
-        if k + 1 >= list.len() {
-            u.extra.tour = None;
-            s.tour_done = true;
-        }
-    }
-    if back {
-        u.extra.tour = Some(k - 1);
-    }
-    if skip {
-        u.extra.tour = None;
-        s.tour_done = true;
     }
 }

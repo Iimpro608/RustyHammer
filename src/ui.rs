@@ -22,7 +22,7 @@ pub(crate) mod cutout;
 pub(crate) mod ladder;
 mod decal;
 mod grips;
-mod guide;
+pub mod guide;
 mod handles;
 mod lift;
 pub(crate) mod more;
@@ -534,12 +534,6 @@ fn ui_requests(sel: Res<Selection>, mut actions: ResMut<Actions>, mut u: ResMut<
             u.extra.history_open = b;
             u.extra.refresh_in = 2;
         }
-        if let Some(t) = r.tour {
-            u.extra.tour = (t >= 0).then_some(t as usize);
-            if t < 0 {
-                set.tour_done = true;
-            }
-        }
         if let Some(v) = &r.views {
             for a in ortho::Axis::ALL {
                 u.extra.ortho.set(a, v.iter().any(|c| c == a.code()));
@@ -826,8 +820,8 @@ fn hotkeys(
         } else if ui.tool == Tool::Faces && (face_sel.eyedrop || !face_sel.faces.is_empty()) {
             let op = if face_sel.eyedrop { "eyedrop" } else { "clear" };
             actions.push(Action::Face(crate::faces::FaceReq { op: op.into(), on: Some(false), ..Default::default() }));
-        } else if ui.extra.tour.is_some() || ui.extra.confirm_delete.is_some() {
-            // their windows answer Esc themselves
+        } else if ui.extra.confirm_delete.is_some() {
+            // its window answers Esc itself
         } else if ui.overlay.pick.is_some() {
             ui.overlay.pick = None;
         } else if ui.browser.replace_for {
@@ -2407,15 +2401,6 @@ fn ui_system(
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
     let terrain_on = tview.as_ref().is_some_and(|t| t.on);
 
-    // the tour opens by itself once, when the map is up
-    if ready && !u.extra.tour_checked {
-        u.extra.tour_checked = true;
-        if !settings.tour_done {
-            u.extra.tour = Some(0);
-            u.help = false;
-        }
-    }
-
     let brush_hidden = brush_view.as_ref().map(|b| b.hidden).unwrap_or(0);
     let brush_count = brush_view.map(|b| b.count).unwrap_or(0);
     if brush_count > 0 && u.extra.brush_seen == 0 && !matches!(u.tool, Tool::Place(_) | Tool::Light | Tool::Thing | Tool::Scatter | Tool::Foliage) {
@@ -2637,7 +2622,8 @@ fn ui_system(
             let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
             const B: f32 = 28.0;
             let gap = 2.0;
-            let help_w = 2.0 * (B + gap);
+            let learn_w = ui.painter().layout_no_wrap("Обучение".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
+            let help_w = 2.0 * (B + gap) + learn_w;
             let row_w = 7.0 * (B + gap) + 6.0;
             let more_w = ui.painter().layout_no_wrap("Ещё".into(), egui::TextStyle::Button.resolve(ui.style()), theme::TEXT).size().x + 2.0 * ui.spacing().button_padding.x + gap;
             let toggles_w = 6.0 * (B + gap) + step_w + 12.0;
@@ -2699,6 +2685,11 @@ fn ui_system(
                 let g = win(ui, "top:settings", Icon::Settings, &cmds::tip(Cmd::Settings, s), u.settings_open, true, Cmd::Settings);
                 if g.clicked() {
                     c = Some(Cmd::Settings);
+                }
+                let l = ui.button("Обучение").on_hover_text("Короткие уроки: осмотреться, поставить вещь, построить дом, земля, свет… Каждый — на своей учебной карте");
+                theme::mark(ui.ctx(), "top:lessons", l.rect);
+                if l.clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
                 }
                 if simple {
                 } else if !icons_row {
@@ -3572,7 +3563,6 @@ fn ui_system(
     }
     extra::keys_window(&ctx, u, &mut settings);
     browser::kit_window(&ctx, u, &mut actions, catalog.as_deref());
-    extra::tour(&ctx, u, &mut settings);
     if u.confirm_exit {
         egui::Modal::new(egui::Id::new("confirm_exit")).show(&ctx, |ui| {
             ui.set_max_width(420.0);
@@ -3659,7 +3649,6 @@ fn ui_system(
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
             "problems": problems.items.len(),
             "windows": {"keys": u.extra.keys_open, "stats": u.extra.stats_open, "problems": u.extra.problems_open, "history": u.extra.history_open, "confirm_delete": u.extra.confirm_delete.as_ref().map(|v| v.len())},
-            "tour": u.extra.tour,
             "views": views,
             "bookmarks": u.extra.bookmarks.iter().map(|b| b.name.clone()).collect::<Vec<_>>(),
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),

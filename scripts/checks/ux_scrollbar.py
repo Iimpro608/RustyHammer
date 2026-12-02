@@ -26,6 +26,9 @@ e.check(w0 > 0 and abs(w1 - w0) < 1 and w1 >= 1000, f'the side panel keeps its w
 g = until(lambda: e.mark('top:settings'), 10)
 if e.check(g is not None, f'the gear is on the top bar ({g})'):
     e.click(centre(g), frames=8)
+    pic = until(lambda: e.mark('settings:section:picture'), 5)
+    if pic:
+        e.click(centre(pic), frames=6)
     sp = until(lambda: e.mark('settings:speed'), 5)
     sc = e.mark('settings:scroll')
     e.shot('settings')

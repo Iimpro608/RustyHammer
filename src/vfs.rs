@@ -56,6 +56,14 @@ pub struct Vfs {
     /// Folders the editor reads although the map's project does not name them (the launch mount.cfg): players
     /// are not known to have them, so their files count as a package's.
     borrowed: std::sync::RwLock<Vec<PathBuf>>,
+    /// Enabled packs of the editor's library, after the project folder and before everything else.
+    library: std::sync::RwLock<Vec<LibPack>>,
+}
+
+struct LibPack {
+    id: String,
+    title: String,
+    files: HashMap<String, PathBuf>,
 }
 
 #[derive(Default)]
@@ -320,7 +328,7 @@ impl Vfs {
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default() }
+        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default(), library: Default::default() }
     }
 
     pub fn set_borrowed(&self, roots: Vec<PathBuf>) {
@@ -339,14 +347,71 @@ impl Vfs {
         self.set_project(root);
     }
 
-    /// Every path under a folder (`particles/`), from the project and from everything mounted.
+    /// Every path under a folder (`particles/`), from the project, the library and everything mounted.
     pub fn files_under(&self, prefix: &str) -> Vec<String> {
         let p = normalize(prefix);
         let mut v: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(&p)).cloned().collect();
+        for l in self.library.read().unwrap().iter() {
+            v.extend(l.files.keys().filter(|k| k.starts_with(&p)).cloned());
+        }
         v.extend(self.map.keys().filter(|k| k.starts_with(&p)).cloned());
         v.sort();
         v.dedup();
         v
+    }
+
+    /// The library's enabled packs (id, name, folder), read now.
+    pub fn set_library(&self, packs: Vec<(String, String, PathBuf)>) {
+        let v: Vec<LibPack> = packs.into_iter().map(|(id, title, root)| LibPack { id, title, files: index_root(&root).into_iter().collect() }).collect();
+        *self.library.write().unwrap() = v;
+    }
+
+    fn lib_file(&self, key: &str) -> Option<PathBuf> {
+        self.library.read().unwrap().iter().find_map(|p| p.files.get(key).cloned())
+    }
+
+    /// The file is read from a pack of the library (and not from the project folder).
+    pub fn is_library(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        !self.project.read().unwrap().files.contains_key(&key) && self.lib_file(&key).is_some()
+    }
+
+    /// The library pack a file is read from: its folder name and its name.
+    pub fn library_pack(&self, rel: &str) -> Option<(String, String)> {
+        let key = normalize(rel);
+        if self.project.read().unwrap().files.contains_key(&key) {
+            return None;
+        }
+        self.library.read().unwrap().iter().find(|p| p.files.contains_key(&key)).map(|p| (p.id.clone(), p.title.clone()))
+    }
+
+    /// Model files of the library's packs, with the pack's folder name and name.
+    /// Game paths of the enabled library packs' files that end with `ext` (".vmt").
+    pub fn library_files(&self, ext: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.library.read().unwrap().iter().flat_map(|p| p.files.keys().filter(|k| k.ends_with(ext)).cloned().collect::<Vec<_>>()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    pub fn library_models(&self) -> Vec<(String, String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in self.library.read().unwrap().iter() {
+            for k in p.files.keys().filter(|k| k.starts_with("models/") && k.ends_with(".mdl")) {
+                if seen.insert(k.clone()) {
+                    out.push((k.clone(), p.id.clone(), p.title.clone()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The loose file on disk a path is read from, when it is one of the project's or the library's.
+    pub fn own_file(&self, rel: &str) -> Option<PathBuf> {
+        let key = normalize(rel);
+        self.project.read().unwrap().files.get(&key).cloned().or_else(|| self.lib_file(&key))
     }
 
     pub fn project_root(&self) -> Option<PathBuf> {
@@ -376,12 +441,17 @@ impl Vfs {
 
     pub fn exists(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        self.project.read().unwrap().files.contains_key(&key) || self.map.contains_key(&key)
+        self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() || self.map.contains_key(&key)
     }
 
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
         let key = normalize(rel);
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
+        if let Some(p) = self.lib_file(&key) {
             if let Ok(b) = std::fs::read(p) {
                 return Some(b);
             }
@@ -405,7 +475,11 @@ impl Vfs {
         let mut v: Vec<String> = self.map.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
         let own: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(prefix) && !self.map.contains_key(*k)).cloned().collect();
         v.extend(own);
+        for p in self.library.read().unwrap().iter() {
+            v.extend(p.files.keys().filter(|k| k.starts_with(prefix) && !self.map.contains_key(*k)).cloned());
+        }
         v.sort();
+        v.dedup();
         v
     }
 
@@ -436,13 +510,13 @@ impl Vfs {
     /// The file is read from an addon package, which the compilers cannot open.
     pub fn in_package(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        !self.project.read().unwrap().files.contains_key(&key) && matches!(self.map.get(&key), Some(Src::Gma(..)))
+        !self.project.read().unwrap().files.contains_key(&key) && self.lib_file(&key).is_none() && matches!(self.map.get(&key), Some(Src::Gma(..)))
     }
 
     /// The title of the package a file is read from (an addon .gma or a borrowed folder), and the file's size.
     pub fn package_of(&self, rel: &str) -> Option<(String, u64)> {
         let key = normalize(rel);
-        if self.project.read().unwrap().files.contains_key(&key) {
+        if self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() {
             return None;
         }
         match self.map.get(&key)? {
@@ -467,6 +541,11 @@ impl Vfs {
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
             return Some(Origin::Own { from: "проект".into(), bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) });
         }
+        // a library file is what the editor reads and the build packs, even over a game file of the same path
+        if let Some((_, title)) = self.library_pack(&key) {
+            let bytes = self.lib_file(&key).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            return Some(Origin::Own { from: format!("набор «{title}»"), bytes });
+        }
         // an addon here may shadow a game file; the player still has the game's own
         if self.vpks.iter().any(|v| v.contains(&key)) {
             return Some(Origin::Base);
@@ -483,7 +562,7 @@ impl Vfs {
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {
-        if let Some(p) = self.project.read().unwrap().files.get(&normalize(rel)) {
+        if let Some(p) = self.own_file(rel) {
             return Some(p.display().to_string());
         }
         match self.map.get(&normalize(rel))? {

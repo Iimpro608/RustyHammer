@@ -149,7 +149,9 @@ tile = None
 side = e.ui()['rects']
 # the first catalogue tile: under the search row in the side panel
 v = view()
-tile = [v[2] + 62, 300 * (v[3] / 874)]
+# the first tile by its own mark: rows over the catalogue (filters, packs, notes) differ from sandbox to sandbox
+tiles = sorted((r for k, r in (e.ui().get('rects') or {}).items() if k.startswith('model:') and r[0] > v[2]), key=lambda r: (round(r[1]), r[0]))
+tile = centre(tiles[0]) if tiles else [v[2] + 62, 300 * (v[3] / 874)]
 e.rclick(tile)
 time.sleep(0.2)
 e.shot('13_tile_menu')
@@ -164,7 +166,12 @@ if r is None:
             break
 e.check(r is not None, '13 «Новый набор…» reachable from the tile menu')
 if r:
-    e.inp({'click_at': centre(r)}, frames=5)
+    # into the submenu along its row, so the pointer does not cross other rows and the submenu stays open
+    e.inp({'move': [r[0] + 4, (r[1] + r[3]) / 2]}, {'wait': 3}, {'move': centre(r)}, {'wait': 3}, frames=3)
+    e.inp({'click': 'left'}, frames=5)
+    t0 = time.time()
+    while e.ui().get('kit_for') is None and time.time() - t0 < 3:
+        time.sleep(0.2)
     e.check(e.ui().get('kit_for') is not None, '13 the naming window opened')
     e.inp({'text': 'проверка'}, frames=3)
     e.shot('13_kit_name')

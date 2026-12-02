@@ -3,7 +3,6 @@ stairwell through the ceiling (one undo step with the stair); «Проём» ove
 click and fills it in again with Delete; the holes survive saving and reopening.
 usage: h6b_hole.py [scale]   (leaves maps/h6b_<scale>.vmf for h_vbsp.py)"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

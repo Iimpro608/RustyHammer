@@ -1,7 +1,8 @@
 #!/bin/sh
 # UI regression checks through real input, at Windows scale 1.0 and 1.5.
 # usage: ux_run.sh <sandbox dir> <exe> [check.py[@arg] ...]   (UX_ARGS: more editor arguments, e.g. --start)
-# The sandbox holds base/, edit.orig/, owner_edits.orig.json, set_full.json, prefs.json and lad/wfedit
+# The sandbox holds base/, edit.orig/, owner_edits.orig.json, set_full.json, prefs.json (or prefs.orig.json,
+# copied over it before every check) and lad/wfedit
 # (catalog.json, tags.json, thumbs); every run starts from a fresh copy of it.
 SB=$1
 EXE=$2
@@ -24,6 +25,8 @@ for sc in ${UX_SCALES:-1.0 1.5}; do
     mkdir -p "$SB/autosave" "$SB/out" "$SB/shots"
     cp -r "$SB/edit.orig" "$SB/edit"
     cp "$SB/owner_edits.orig.json" "$SB/owner_edits.json"
+    # sets, recent models and favourites a check makes would show up as extra catalogue rows in the next one
+    [ -f "$SB/prefs.orig.json" ] && cp "$SB/prefs.orig.json" "$SB/prefs.json"
     cp "$SB/${UX_SET:-set_full.json}" "$SB/settings_run.json"
     WF_SCALE=$sc LOCALAPPDATA=$SB/lad WF_EDIT_BASE=$SB/base WF_AUTOSAVE_DIR=$SB/autosave WF_EDIT_DIR=$SB/edit \
       WF_OUT_DIR=$SB/out WF_OWNER_EDITS=$SB/owner_edits.json WF_SETTINGS=$SB/settings_run.json WF_PREFS=$SB/prefs.json WF_MAPS_DIR=$SB/maps \

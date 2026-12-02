@@ -83,6 +83,9 @@ pub struct Opening {
     pub arch: bool,
     /// A door, window or gate leaf model stands in it.
     pub leaf: bool,
+    /// The leaf stands turned round, hinge at the other side: what a mirror makes of it, since a model
+    /// cannot be mirrored.
+    pub flip: bool,
 }
 
 impl Opening {
@@ -342,7 +345,7 @@ pub struct Piece {
 }
 
 /// Keeps the part of a convex polygon with dot(p - q, m) <= 0; the new edge gets `lab`.
-pub fn clip_poly(poly: &[(V2, Lab)], q: V2, m: V2, lab: Lab) -> Vec<(V2, Lab)> {
+pub fn clip_poly<L: Copy>(poly: &[(V2, L)], q: V2, m: V2, lab: L) -> Vec<(V2, L)> {
     let f = |p: V2| dot2(sub2(p, q), m);
     let n = poly.len();
     let mut out = Vec::with_capacity(n + 1);
@@ -367,7 +370,7 @@ pub fn clip_poly(poly: &[(V2, Lab)], q: V2, m: V2, lab: Lab) -> Vec<(V2, Lab)> {
         }
     }
     // weld points the cut left on top of each other
-    let mut w: Vec<(V2, Lab)> = Vec::with_capacity(out.len());
+    let mut w: Vec<(V2, L)> = Vec::with_capacity(out.len());
     for (p, l) in out {
         if let Some(last) = w.last_mut() {
             if len2(sub2(last.0, p)) < 1e-6 {
@@ -400,10 +403,13 @@ pub struct SideSpec {
 
 /// Hammer's world alignment for a face facing `n`.
 pub fn world_axes(n: V3) -> (V3, V3) {
+    // a near tie goes the same way whatever the rounding, so faces of one plane built from different
+    // corners (a 45° wall's end) get the same axes
     let a = [n[0].abs(), n[1].abs(), n[2].abs()];
-    if a[2] >= a[0] && a[2] >= a[1] {
+    let ge = |x: f64, y: f64| x >= y - 1e-6;
+    if ge(a[2], a[0]) && ge(a[2], a[1]) {
         ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
-    } else if a[0] >= a[1] {
+    } else if ge(a[0], a[1]) {
         ([0.0, 1.0, 0.0], [0.0, 0.0, -1.0])
     } else {
         ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0])
@@ -494,7 +500,9 @@ pub fn fmt(v: f64) -> String {
 }
 
 fn axis_text(a: (V3, f64)) -> String {
-    format!("[{} {} {} {}] {}", fmt(a.0[0]), fmt(a.0[1]), fmt(a.0[2]), fmt(a.1), fmt(TEX_SCALE))
+    // an axis off by a thousandth moves the texture by a texel a few hundred units out: written as Hammer does
+    let ax = |x: f64| crate::brushedit::fmt(x, 6);
+    format!("[{} {} {} {}] {}", ax(a.0[0]), ax(a.0[1]), ax(a.0[2]), fmt(a.1), fmt(TEX_SCALE))
 }
 
 /// Brush text with ids from `fresh`, indented as the brushes of an entity.
@@ -555,8 +563,143 @@ fn footprint(w: &Wall, cuts: &[EndCut; 2]) -> Vec<(V2, Lab)> {
     p
 }
 
-/// Convex pieces of a wall with its openings cut out.
-pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
+/// What an edge of a wall piece is, seen in the wall's elevation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rim {
+    /// The wall's top.
+    Top,
+    /// The buried foot.
+    Foot,
+    /// A jamb, sill or head of an opening.
+    Reveal,
+    /// A chord of an arch. Its texture runs on along the curve: v in units = dot((u, z), ax) + off.
+    Chord { ax: V2, off: f64 },
+    /// Against another piece of the same wall.
+    Joint,
+    /// Past the wall's end, where the end cut closes the piece instead.
+    Beyond,
+}
+
+/// A convex piece of a wall drawn in the wall's elevation: (u along the wall from `a`, z), counter-clockwise,
+/// each corner with the edge leaving it. It runs through the thickness between `band` (from the wall's middle
+/// towards its inner side; ±t/2 are the faces). `back`: its inner side is seen above the wall top (the back of
+/// a merlon on a thick wall's outer band); below the top it lies against the inner band, where vbsp drops it.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub elev: Vec<(V2, Rim)>,
+    pub band: [f64; 2],
+    pub back: bool,
+}
+
+/// Merlons along the stretch ua..ub between a wall's joints, the first and the last carried on to its ends.
+fn merlon_spans(ua: f64, ub: f64) -> Vec<[f64; 2]> {
+    let l = ub - ua;
+    let k = (((l + CRENEL_GAP) / (MERLON_W + CRENEL_GAP)).round() as usize).max(1);
+    let mw = (l - (k - 1) as f64 * CRENEL_GAP) / k as f64;
+    (0..k)
+        .map(|i| {
+            let s = i as f64 * (mw + CRENEL_GAP);
+            let a = if i == 0 { f64::NEG_INFINITY } else { ua + s.round() };
+            let b = if i + 1 == k { f64::INFINITY } else { ua + (s + mw).round() };
+            [a, b]
+        })
+        .collect()
+}
+
+/// Strictly convex: a corner lying on the line of its two neighbours would sit on the next piece's edge.
+fn convex_elev(p: &[V2]) -> bool {
+    let n = p.len();
+    n >= 3 && (0..n).all(|i| cross2(sub2(p[(i + 1) % n], p[i]), sub2(p[(i + 2) % n], p[(i + 1) % n])) > 1e-6) && {
+        let a: f64 = (0..n).map(|i| cross2(p[i], p[(i + 1) % n])).sum();
+        a > 1e-6
+    }
+}
+
+/// A wall cut into pieces: the body and the merlons on its top.
+#[derive(Clone, Debug)]
+pub struct WallCut {
+    pub cells: Vec<Cell>,
+    pub merlons: Vec<Piece>,
+}
+
+/// One side of an opening as the pier beside it sees it.
+#[derive(Clone, Copy)]
+struct Jamb {
+    u: f64,
+    /// Sill top, None when the opening goes down to the foot.
+    f: Option<f64>,
+    /// Head (the springing of an arch), None when the opening goes up to the top.
+    s: Option<f64>,
+    /// Where the joint from the sill corner reaches the foot, and the one from the head corner the top.
+    foot_at: f64,
+    top_at: f64,
+}
+
+fn elev_area(p: &[(V2, Rim)]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| cross2(p[i].0, p[(i + 1) % n].0)).sum::<f64>() / 2.0
+}
+
+/// Drops repeated corners (the later edge stays) and corners in the middle of a straight run of one kind.
+fn tidy(mut p: Vec<(V2, Rim)>) -> Vec<(V2, Rim)> {
+    let mut i = 0;
+    while p.len() >= 3 && i < p.len() {
+        let n = p.len();
+        let (a, b, c) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
+        let (ab, bc) = (sub2(b.0, a.0), sub2(c.0, b.0));
+        let same = len2(ab) < 1e-9;
+        // one plane makes one side: the part that shows decides what it is
+        let straight = cross2(ab, bc).abs() < 1e-9 && dot2(ab, bc) > 0.0;
+        if same || straight {
+            let shows = |r: Rim| matches!(r, Rim::Top | Rim::Reveal | Rim::Chord { .. });
+            // the corner before goes on with the edge that left the dropped one
+            p[(i + n - 1) % n].1 = if same || shows(b.1) || !shows(a.1) { b.1 } else { a.1 };
+            p.remove(i);
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    p
+}
+
+/// Corners of an arch's curve from (u0, spring) to (u1, spring): whole units from the opening's middle,
+/// the same on both halves, the springings and the crown exact.
+pub fn arch_corners(o: &Opening, floor: f64) -> (f64, Vec<V2>) {
+    let ru = o.w / 2.0;
+    let rz = ru.min(o.h);
+    let head = floor + o.h;
+    let spring = head - rz;
+    let segs = 2 * arch_chords(ru);
+    let mut out: Vec<V2> = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        let p = if k == 0 {
+            [o.u0(), spring]
+        } else if k == segs {
+            [o.u1(), spring]
+        } else if 2 * k == segs {
+            [o.at, head]
+        } else {
+            let th = std::f64::consts::PI * (1.0 - k as f64 / segs as f64);
+            [o.at + (ru * th.cos()).round(), spring + (rz * th.sin()).round().min(rz).max(0.0)]
+        };
+        if out.last().is_none_or(|q: &V2| p[0] > q[0] + 0.5) {
+            out.push(p);
+        } else if k == segs {
+            // a rounded corner on top of the springing gives way to it
+            out.pop();
+            out.push(p);
+        }
+    }
+    (spring, out)
+}
+
+/// Convex pieces of a wall with its openings cut out. The pieces meet flush, every corner of one lies on
+/// corners of the pieces beside it (no t-junction for vbsp to patch) and they share the wall's own planes,
+/// so the wall reads as one surface: a joint goes at 45° from each corner of an opening to the top or the
+/// foot (steeper when the next opening or the wall's end is nearer), an arch is cut upright at its
+/// corners, and the piers between openings take what is left.
+pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<WallCut, String> {
     if w.len() < 1.0 {
         return Err("стена короче единицы".into());
     }
@@ -602,115 +745,357 @@ pub fn wall_pieces(w: &Wall, cuts: &[EndCut; 2]) -> Result<Vec<Piece>, String> {
     // 2·RECESS down, below it (see RECESS).
     let tee = cuts.iter().any(|c| c.butt) && cuts.iter().all(|c| c.butt || !c.contact);
     let shrink = if tee { RECESS } else { 0.0 };
-    let lo = ZPlane::flat(w.bottom + shrink);
-    let hi = ZPlane::flat(w.top - shrink);
-    let edge = w.mats.edge.clone();
-    let along_pt = |u: f64| add2(w.a, mul2(d, u));
-    // clip the footprint to a < u < b
-    let span = |u0: Option<(f64, bool)>, u1: Option<(f64, bool)>| {
-        let mut p = foot.clone();
-        if let Some((u, reveal)) = u0 {
-            p = clip_poly(&p, along_pt(u), mul2(d, -1.0), Lab::Cut { reveal });
-        }
-        if let Some((u, reveal)) = u1 {
-            p = clip_poly(&p, along_pt(u), d, Lab::Cut { reveal });
-        }
-        p
-    };
-    let mut out = Vec::new();
-    let mut from: Option<(f64, bool)> = None;
-    for o in &ops {
-        out.push(Piece { poly: span(from, Some((o.u0(), true))), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
-        let mid = recessed(w, span(Some((o.u0(), false)), Some((o.u1(), false))));
-        let floor = w.base + o.z0;
-        if floor - w.bottom >= 1.0 {
-            out.push(Piece { poly: mid.clone(), lo, hi: ZPlane::flat(floor), lo_mat: NODRAW.into(), hi_mat: edge.clone() });
-        }
-        let head = floor + o.h;
-        if o.arch {
-            let ru = o.w / 2.0;
-            let rz = ru.min(o.h);
-            let spring = head - rz;
-            let segs = 2 * arch_chords(ru);
-            let pt = |k: usize| {
-                let th = std::f64::consts::PI * (1.0 - k as f64 / segs as f64);
-                (o.at + ru * th.cos(), spring + rz * th.sin())
+    let (zb, zt) = (w.bottom + shrink, w.top - shrink);
+    let us: Vec<f64> = foot.iter().map(|(p, _)| dot2(sub2(*p, w.a), d)).collect();
+    let far_l = us.iter().copied().fold(f64::MAX, f64::min) - 1.0;
+    let far_r = us.iter().copied().fold(f64::MIN, f64::max) + 1.0;
+
+    struct Hole {
+        u0: f64,
+        u1: f64,
+        f: Option<f64>,
+        s: Option<f64>,
+        arch: Vec<V2>,
+    }
+    let holes: Vec<Hole> = ops
+        .iter()
+        .map(|o| {
+            let floor = w.base + o.z0;
+            let f = (floor - zb >= 1.0).then_some(floor);
+            let head = floor + o.h;
+            let (s, arch) = if o.arch {
+                let (spring, pts) = arch_corners(o, floor);
+                (Some(spring), pts)
+            } else {
+                ((zt - head >= 1.0).then_some(head), Vec::new())
             };
-            for k in 0..segs {
-                let (u_a, z_a) = pt(k);
-                let (u_b, z_b) = pt(k + 1);
-                let poly = recessed(w, span(Some((u_a, false)), Some((u_b, false))));
-                // the chord as a plane: z = z_a + s (u - u_a), u = d·(p - a)
-                let s = (z_b - z_a) / (u_b - u_a);
-                let g = mul2(d, s);
-                let c = z_a - s * (u_a + dot2(w.a, d));
-                out.push(Piece { poly, lo: ZPlane { c, g }, hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
-            }
-        } else if w.top - head >= 1.0 {
-            out.push(Piece { poly: mid, lo: ZPlane::flat(head), hi: ZPlane::flat(hi.c - RECESS), lo_mat: edge.clone(), hi_mat: edge.clone() });
+            Hole { u0: o.u0(), u1: o.u1(), f, s, arch }
+        })
+        .collect();
+    // Merlons stand on the top. A corner of the wall's top inside a merlon's foot would be a t-junction on
+    // the merlon's face, so the joints reaching the top move to a merlon's edge, and the wall is cut upright
+    // at every merlon edge, which puts a corner of the wall under each corner of a merlon.
+    let full = w.t <= 20.0;
+    let mut spans: Vec<[f64; 2]> = if w.crenel >= 1.0 { merlon_spans(ua, ub) } else { Vec::new() };
+    // nothing stands over an opening that goes up through the top
+    for h in holes.iter().filter(|h| h.s.is_none()) {
+        spans = spans
+            .into_iter()
+            .flat_map(|s| [[s[0], s[1].min(h.u0)], [s[0].max(h.u1), s[1]]])
+            .filter(|s| s[1] - s[0] >= MIN_PIECE)
+            .collect();
+    }
+    let under = |x: f64| spans.iter().find(|s| x > s[0] + 1e-6 && x < s[1] - 1e-6).copied();
+    let off_merlons = |x: f64, lo: f64, hi: f64| -> f64 {
+        let Some(s) = under(x) else { return x };
+        [s[0], s[1]].into_iter().filter(|c| c.is_finite() && *c >= lo - 1e-9 && *c <= hi + 1e-9).min_by(|a, b| (a - x).abs().total_cmp(&(b - x).abs())).unwrap_or(x)
+    };
+    // the stretch each opening's joints may use: to the middle of the pier beside it, or the wall's end
+    let mids: Vec<f64> = holes
+        .windows(2)
+        .map(|p| {
+            let m = (p[0].u1 + p[1].u0) / 2.0;
+            let r = m.round();
+            off_merlons(if r > p[0].u1 && r < p[1].u0 { r } else { m }, p[0].u1 + 0.5, p[1].u0 - 0.5)
+        })
+        .collect();
+    let jambs: Vec<[Jamb; 2]> = holes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let lo = if i == 0 { ua } else { mids[i - 1] };
+            let hi = if i + 1 == holes.len() { ub } else { mids[i] };
+            [
+                Jamb { u: h.u0, f: h.f, s: h.s, foot_at: h.f.map_or(h.u0, |f| (h.u0 - (f - zb)).max(lo)), top_at: h.s.map_or(h.u0, |s| off_merlons((h.u0 - (zt - s)).max(lo), lo, h.u0 - 0.5)) },
+                Jamb { u: h.u1, f: h.f, s: h.s, foot_at: h.f.map_or(h.u1, |f| (h.u1 + (f - zb)).min(hi)), top_at: h.s.map_or(h.u1, |s| off_merlons((h.u1 + (zt - s)).min(hi), h.u1 + 0.5, hi)) },
+            ]
+        })
+        .collect();
+
+    let mut cells: Vec<Vec<(V2, Rim)>> = Vec::new();
+    // piers: between the right jamb of one opening and the left jamb of the next (or the wall's ends)
+    for k in 0..=holes.len() {
+        let left = (k > 0).then(|| jambs[k - 1][1]);
+        let right = (k < holes.len()).then(|| jambs[k][0]);
+        let mut p: Vec<(V2, Rim)> = Vec::new();
+        match left {
+            Some(j) => match j.f {
+                Some(f) => {
+                    p.push(([j.u, f], Rim::Joint));
+                    p.push(([j.foot_at, zb], Rim::Foot));
+                }
+                None => p.push(([j.u, zb], Rim::Foot)),
+            },
+            None => p.push(([far_l, zb], Rim::Foot)),
         }
-        from = Some((o.u1(), true));
+        match right {
+            Some(j) => match j.f {
+                Some(f) => {
+                    p.push(([j.foot_at, zb], Rim::Joint));
+                    p.push(([j.u, f], Rim::Reveal));
+                }
+                None => p.push(([j.u, zb], Rim::Reveal)),
+            },
+            None => p.push(([far_r, zb], Rim::Beyond)),
+        }
+        match right {
+            Some(j) => match j.s {
+                Some(s) => {
+                    p.push(([j.u, s], Rim::Joint));
+                    p.push(([j.top_at, zt], Rim::Top));
+                }
+                None => p.push(([j.u, zt], Rim::Top)),
+            },
+            None => p.push(([far_r, zt], Rim::Top)),
+        }
+        match left {
+            Some(j) => match j.s {
+                Some(s) => {
+                    p.push(([j.top_at, zt], Rim::Joint));
+                    p.push(([j.u, s], Rim::Reveal));
+                }
+                None => p.push(([j.u, zt], Rim::Reveal)),
+            },
+            None => p.push(([far_l, zt], Rim::Beyond)),
+        }
+        cells.push(p);
     }
-    out.push(Piece { poly: span(from, None), lo, hi, lo_mat: NODRAW.into(), hi_mat: edge.clone() });
-    if w.crenel >= 1.0 {
-        out.extend(merlons(w, cuts, &foot, hi.c));
+    // over and under each opening
+    for (h, [jl, jr]) in holes.iter().zip(&jambs) {
+        if let Some(f) = h.f {
+            cells.push(vec![([jl.foot_at, zb], Rim::Foot), ([jr.foot_at, zb], Rim::Joint), ([h.u1, f], Rim::Reveal), ([h.u0, f], Rim::Joint)]);
+        }
+        let Some(s) = h.s else { continue };
+        if h.arch.is_empty() {
+            cells.push(vec![([h.u0, s], Rim::Reveal), ([h.u1, s], Rim::Joint), ([jr.top_at, zt], Rim::Top), ([jl.top_at, zt], Rim::Joint)]);
+            continue;
+        }
+        let c = &h.arch;
+        let n = c.len() - 1;
+        let mut run = vec![0.0; n + 1];
+        for k in 0..n {
+            run[k + 1] = run[k] + len2(sub2(c[k + 1], c[k]));
+        }
+        // where the joint from each corner of the curve reaches the top: straight up, or leaning out onto
+        // a merlon's edge as a voussoir's joint leans
+        let mut tops: Vec<f64> = c.iter().map(|p| p[0]).collect();
+        tops[0] = jl.top_at;
+        tops[n] = jr.top_at;
+        let piece = |k: usize, tops: &[f64]| {
+            let mut p = vec![c[k], c[k + 1], [tops[k + 1], zt], [tops[k], zt]];
+            p.dedup_by(|a, b| len2(sub2(*a, *b)) < 1e-9);
+            p
+        };
+        if !spans.is_empty() {
+            for k in 1..n {
+                let Some(sp) = under(c[k][0]) else { continue };
+                let tries = if 2 * k < n { [sp[0], sp[1]] } else { [sp[1], sp[0]] };
+                for x in tries.into_iter().filter(|x| x.is_finite() && *x >= tops[k - 1] && *x <= tops[n]) {
+                    let mut t = tops.clone();
+                    t[k] = x;
+                    if convex_elev(&piece(k - 1, &t)) {
+                        tops[k] = x;
+                        break;
+                    }
+                }
+            }
+            if !(0..n).all(|k| convex_elev(&piece(k, &tops))) {
+                tops = c.iter().map(|p| p[0]).collect();
+                (tops[0], tops[n]) = (jl.top_at, jr.top_at);
+            }
+        }
+        for k in 0..n {
+            let dir = unit2(sub2(c[k + 1], c[k]));
+            // texture down the jambs and up to the crown from both sides
+            let (sign, from) = if 2 * k < n { (1.0, run[k]) } else { (-1.0, run[n] - run[k]) };
+            let rim = Rim::Chord { ax: mul2(dir, -sign), off: -(s + from) + sign * dot2(c[k], dir) };
+            cells.push(vec![(c[k], rim), (c[k + 1], Rim::Joint), ([tops[k + 1], zt], Rim::Top), ([tops[k], zt], Rim::Joint)]);
+        }
     }
-    out.retain(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5);
-    Ok(out)
+    // a corner of the top no joint could move off stays under a merlon: the merlon is parted there instead,
+    // two merlons side by side with no gap
+    let mut parts: Vec<f64> = cells
+        .iter()
+        .flat_map(|p| p.iter())
+        .filter(|(q, _)| (q[1] - zt).abs() < 1e-6 && q[0] > ua - 1e-6 && q[0] < ub + 1e-6 && under(q[0]).is_some())
+        .map(|(q, _)| q[0])
+        .collect();
+    parts.sort_by(f64::total_cmp);
+    parts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let mut stones: Vec<[f64; 2]> = Vec::with_capacity(spans.len() + parts.len());
+    for s in &spans {
+        let mut from = s[0];
+        for &x in parts.iter().filter(|x| **x > s[0] + 1e-6 && **x < s[1] - 1e-6) {
+            stones.push([from, x]);
+            from = x;
+        }
+        stones.push([from, s[1]]);
+    }
+    // Every merlon edge needs a corner of the wall under it. The piece whose top runs under the edge is split
+    // there by one cut down to a corner it already has, or to a new one on the foot (never seen), so no other
+    // piece is touched. Under a merlon on plain wall the two cuts lean in and meet on the foot: the column
+    // narrows to a point and the gap beside it widens downwards, and the merlon then makes one convex piece
+    // with its column, its corners on the top being the column's own. A wall takes a piece per merlon and one
+    // per gap that way. On a turned wall the planes are written to a thousandth off whole units and a leaning
+    // cut would carry that into the corners on the top: there the cut is upright through the whole wall.
+    let square = d[0].abs() < 1e-9 || d[1].abs() < 1e-9;
+    let half = (MERLON_W / 2.0).round();
+    for s in &spans {
+        let m = match (s[0].is_finite(), s[1].is_finite()) {
+            (true, true) => ((s[0] + s[1]) / 2.0).round(),
+            (false, true) => s[1] - half,
+            (true, false) => s[0] + half,
+            (false, false) => continue,
+        };
+        for e in [s[0], s[1]].into_iter().filter(|e| e.is_finite() && *e > ua + 0.5 && *e < ub - 0.5) {
+            let p = [e, zt];
+            let under = (0..cells.len()).find(|&i| {
+                let c = &cells[i];
+                (0..c.len()).any(|k| {
+                    let (a, b) = (c[k], c[(k + 1) % c.len()].0);
+                    a.1 == Rim::Top && (a.0[1] - zt).abs() < 1e-6 && (b[1] - zt).abs() < 1e-6 && e > a.0[0].min(b[0]) + 1e-6 && e < a.0[0].max(b[0]) - 1e-6
+                })
+            });
+            if square {
+                let Some(i) = under else { continue };
+                let c = &cells[i];
+                let n = c.len();
+                let on_foot = (0..n).any(|k| c[k].1 == Rim::Foot && seg_dist([m, zb], c[k].0, c[(k + 1) % n].0).0 < 1e-6);
+                let q = if on_foot {
+                    [m, zb]
+                } else {
+                    let Some(v) = c.iter().map(|(v, _)| *v).filter(|v| v[1] < zt - 1e-6).min_by(|a, b| (a[0] - e).abs().total_cmp(&(b[0] - e).abs()).then(a[1].total_cmp(&b[1]))) else { continue };
+                    v
+                };
+                let c = cells.swap_remove(i);
+                let side = [q[1] - p[1], p[0] - q[0]];
+                for k in [1.0, -1.0] {
+                    let mut part = clip_poly(&c, p, mul2(side, k), Rim::Joint);
+                    for v in part.iter_mut() {
+                        for x in [p, q] {
+                            if len2(sub2(v.0, x)) < 1e-6 {
+                                v.0 = x;
+                            }
+                        }
+                    }
+                    cells.push(part);
+                }
+                continue;
+            }
+            cells = cells
+                .into_iter()
+                .flat_map(|p| {
+                    let (lo, hi) = p.iter().fold((f64::MAX, f64::MIN), |(lo, hi), (q, _)| (lo.min(q[0]), hi.max(q[0])));
+                    if lo < e - 1e-6 && hi > e + 1e-6 {
+                        vec![clip_poly(&p, [e, 0.0], [1.0, 0.0], Rim::Joint), clip_poly(&p, [e, 0.0], [-1.0, 0.0], Rim::Joint)]
+                    } else {
+                        vec![p]
+                    }
+                })
+                .collect();
+        }
+    }
+    let h2 = w.t / 2.0;
+    let depth = if full { w.t } else { (w.t * 0.35).clamp(8.0, 16.0) };
+    // on a thick wall the parapet's back stands on the top: the wall is cut along it too
+    let bands: Vec<[f64; 2]> = if spans.is_empty() || full { vec![[-h2, h2]] } else { vec![[-h2, depth - h2], [depth - h2, h2]] };
+    let elevs: Vec<Vec<(V2, Rim)>> = cells.into_iter().map(tidy).filter(|p| p.len() >= 3 && elev_area(p) > 0.5).collect();
+    // a side against the next merlon with no gap between is never seen
+    let open = |x: f64| stones.iter().filter(|o| (o[0] - x).abs() < 1e-6 || (o[1] - x).abs() < 1e-6).count() < 2;
+    let side = |x: f64| if !x.is_finite() { Rim::Beyond } else if open(x) { Rim::Reveal } else { Rim::Joint };
+    let mut topped: Vec<Option<Vec<(V2, Rim)>>> = vec![None; elevs.len()];
+    let mut alone = vec![true; stones.len()];
+    for (k, s) in stones.iter().enumerate() {
+        // At an end a corner of the top would lie on the edge of a face the merlon went down with: the inner
+        // band's on a thick wall's end, the next wall's top at a corner (its merlon there may stand alone).
+        let end_ok = |k: usize| if s[k].is_finite() { s[k] > ua + 0.5 && s[k] < ub - 0.5 } else { bands.len() == 1 && !cuts[k].contact };
+        if !(end_ok(0) && end_ok(1)) {
+            continue;
+        }
+        for (i, e) in elevs.iter().enumerate() {
+            if topped[i].is_none() {
+                if let Some(t) = with_merlon(e, *s, zt, zt + w.crenel, side(s[0]), side(s[1]), (ua, ub)) {
+                    topped[i] = Some(t);
+                    alone[k] = false;
+                    break;
+                }
+            }
+        }
+    }
+    let mut cells: Vec<Cell> = Vec::with_capacity(elevs.len() * bands.len());
+    for (elev, top) in elevs.into_iter().zip(topped) {
+        for (k, b) in bands.iter().enumerate() {
+            match (&top, k) {
+                // the merlon stands on the outer band; its back, over the walkway, is the band's inner side
+                (Some(t), 0) => cells.push(Cell { elev: t.clone(), band: *b, back: bands.len() > 1 }),
+                _ => cells.push(Cell { elev: elev.clone(), band: *b, back: false }),
+            }
+        }
+    }
+    let stones: Vec<[f64; 2]> = stones.iter().zip(&alone).filter(|(_, a)| **a).map(|(s, _)| *s).collect();
+    let merlons = merlons(w, &foot, zt, &stones, depth, &open);
+    Ok(WallCut { cells, merlons })
 }
 
-/// Merlons standing on the wall top along its outer face: the full thickness on a thin wall, an outer
-/// parapet on a thick one so the top stays a walkway. They stand RECESS back from the faces and from
-/// the joints with other walls, so none of their corners lands on an edge of the wall's top face.
-fn merlons(w: &Wall, cuts: &[EndCut; 2], foot: &[(V2, Lab)], z0: f64) -> Vec<Piece> {
-    let (d, n, h) = (w.dir(), w.normal(), w.t / 2.0);
-    let full = w.t <= 20.0;
-    let depth = if full { w.t } else { (w.t * 0.35).clamp(8.0, 16.0) };
-    let mut strip = clip_poly(foot, add2(w.a, mul2(n, -(h - RECESS))), mul2(n, -1.0), Lab::Outer);
-    strip = if full {
-        clip_poly(&strip, add2(w.a, mul2(n, h - RECESS)), n, Lab::Inner)
-    } else {
-        clip_poly(&strip, add2(w.a, mul2(n, depth - h)), n, Lab::Cut { reveal: true })
-    };
-    for c in cuts.iter().filter(|c| c.contact) {
-        strip = clip_poly(&strip, sub2(c.q, mul2(c.m, RECESS)), c.m, Lab::End { contact: false });
+/// The piece `elev` with the merlon over `s` on it, when the merlon's foot is exactly the piece's top edge and
+/// the two stay one convex piece with the merlon's corners on the top as corners of their own.
+fn with_merlon(elev: &[(V2, Rim)], s: [f64; 2], zt: f64, zm: f64, left: Rim, right: Rim, (ua, ub): (f64, f64)) -> Option<Vec<(V2, Rim)>> {
+    let n = elev.len();
+    let i = (0..n).find(|&i| {
+        let (a, b) = (elev[i], elev[(i + 1) % n]);
+        let at = |x: V2, end: f64, far: bool| (x[1] - zt).abs() < 1e-6 && if end.is_finite() { (x[0] - end).abs() < 1e-6 } else if far { x[0] > ub - 1e-6 } else { x[0] < ua + 1e-6 };
+        a.1 == Rim::Top && at(a.0, s[1], true) && at(b.0, s[0], false)
+    })?;
+    let (a, b) = (elev[i].0, elev[(i + 1) % n].0);
+    let mut p: Vec<(V2, Rim)> = Vec::with_capacity(n + 2);
+    for k in 0..n {
+        let (v, r) = elev[(i + 1 + k) % n];
+        if k + 1 == n {
+            p.push((v, right));
+            p.push(([a[0], zm], Rim::Top));
+            p.push(([b[0], zm], left));
+        } else {
+            p.push((v, r));
+        }
     }
+    let p = tidy(p);
+    let pts: Vec<V2> = p.iter().map(|(v, _)| *v).collect();
+    let kept = |x: f64| !x.is_finite() || pts.iter().any(|v| (v[0] - x).abs() < 1e-6 && (v[1] - zt).abs() < 1e-6);
+    (convex_elev(&pts) && kept(s[0]) && kept(s[1])).then_some(p)
+}
+
+/// Merlons standing on the wall top along its outer face over `spans`: the full thickness on a thin wall,
+/// an outer parapet `depth` deep on a thick one so the top stays a walkway. Their faces are the wall's own:
+/// flush with its faces and meeting the next wall's merlons on the joint.
+fn merlons(w: &Wall, foot: &[(V2, Lab)], z0: f64, spans: &[[f64; 2]], depth: f64, open: &dyn Fn(f64) -> bool) -> Vec<Piece> {
+    let (d, n, h) = (w.dir(), w.normal(), w.t / 2.0);
+    let strip = if depth >= w.t { foot.to_vec() } else { clip_poly(foot, add2(w.a, mul2(n, depth - h)), n, Lab::Cut { reveal: true }) };
     if strip.len() < 3 {
         return Vec::new();
     }
-    let us: Vec<f64> = strip.iter().map(|(p, _)| dot2(sub2(*p, w.a), d)).collect();
-    let (umin, umax) = (us.iter().copied().fold(f64::MAX, f64::min), us.iter().copied().fold(f64::MIN, f64::max));
-    let l = umax - umin;
-    let k = (((l + CRENEL_GAP) / (MERLON_W + CRENEL_GAP)).round() as usize).max(1);
-    let mw = (l - (k - 1) as f64 * CRENEL_GAP) / k as f64;
     let at = |u: f64| add2(w.a, mul2(d, u));
     let (lo, hi) = (ZPlane::flat(z0), ZPlane::flat(z0 + w.crenel));
-    (0..k)
-        .map(|i| {
-            let u0 = umin + i as f64 * (mw + CRENEL_GAP);
+    spans
+        .iter()
+        .map(|s| {
             let mut p = strip.clone();
-            if i > 0 {
-                p = clip_poly(&p, at(u0), mul2(d, -1.0), Lab::Cut { reveal: true });
+            if s[0].is_finite() {
+                p = clip_poly(&p, at(s[0]), mul2(d, -1.0), Lab::Cut { reveal: open(s[0]) });
             }
-            if i + 1 < k {
-                p = clip_poly(&p, at(u0 + mw), d, Lab::Cut { reveal: true });
+            if s[1].is_finite() {
+                p = clip_poly(&p, at(s[1]), d, Lab::Cut { reveal: open(s[1]) });
             }
             Piece { poly: p, lo, hi, lo_mat: NODRAW.into(), hi_mat: w.mats.edge.clone() }
         })
+        .filter(|p| p.poly.len() >= 3 && area(&p.poly) > 0.5)
         .collect()
 }
 
-/// Sills, lintels and arch wedges stand this far back from the piers' faces and top. A corner of theirs
-/// on the edge of a pier's face is a t-junction vbsp has to patch (BSP lump 39, nearly full on Widows
-/// Field); half a unit back it lies inside the pier's reveal instead.
+/// Floor and ceiling corners stand this far off the edges of the walls' faces, and a wall standing in a T at
+/// both ends is this much short at the top and the foot. A corner on the edge of a neighbour's face is a
+/// t-junction vbsp has to patch (BSP lump 39, nearly full on Widows Field); half a unit off it lies inside
+/// that face instead.
 pub const RECESS: f64 = 0.5;
-
-fn recessed(w: &Wall, poly: Vec<(V2, Lab)>) -> Vec<(V2, Lab)> {
-    let n = w.normal();
-    let h = w.t / 2.0 - RECESS;
-    let p = clip_poly(&poly, add2(w.a, mul2(n, -h)), mul2(n, -1.0), Lab::Outer);
-    clip_poly(&p, add2(w.a, mul2(n, h)), n, Lab::Inner)
-}
 
 /// A floor or ceiling polygon inside a wall loop with its corners cut back by `RECESS`: a slab corner
 /// on the edge where two walls' faces meet is a t-junction (see `RECESS`). Convex corners get a small
@@ -738,11 +1123,81 @@ pub fn arch_chords(ru: f64) -> usize {
     (2..=most).rev().find(|n| ru * (1.0 - (std::f64::consts::FRAC_PI_2 / *n as f64).cos()) >= 2.0).unwrap_or(2)
 }
 
-/// Sides of every piece of wall `w`; `uoff` is its texture offset along the chain.
+/// Plane of three points as Source reads them: outward normal and distance.
+pub fn plane_of(p: &[V3; 3]) -> (V3, f64) {
+    let n = unit3(cross3(sub3(p[2], p[0]), sub3(p[1], p[0])));
+    (n, dot3(n, p[0]))
+}
+
+fn add3(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn mul3(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+/// Keeps the part of a polygon with dot(x, m) <= e.
+fn clip3(poly: &[V3], m: V3, e: f64) -> Vec<V3> {
+    let n = poly.len();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let (p, q) = (poly[i], poly[(i + 1) % n]);
+        let (a, b) = (dot3(p, m) - e, dot3(q, m) - e);
+        if a <= 1e-7 {
+            out.push(p);
+        }
+        if (a <= 1e-7) != (b <= 1e-7) {
+            out.push(add3(p, mul3(sub3(q, p), a / (a - b))));
+        }
+    }
+    out
+}
+
+pub fn area3(p: &[V3]) -> f64 {
+    let mut s = [0.0; 3];
+    for i in 0..p.len() {
+        s = add3(s, cross3(p[i], p[(i + 1) % p.len()]));
+    }
+    dot3(s, s).sqrt() / 2.0
+}
+
+/// The face each plane makes on the convex solid the planes bound (dot(n, x) <= d for all), found from a
+/// square of half size `size` around `near`; empty where a plane makes no face.
+pub fn hull_faces(planes: &[(V3, f64)], near: V3, size: f64) -> Vec<Vec<V3>> {
+    planes
+        .iter()
+        .enumerate()
+        .map(|(i, &(n, dd))| {
+            let t = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+            let u = unit3(cross3(n, t));
+            let v = cross3(n, u);
+            let c = sub3(near, mul3(n, dot3(n, near) - dd));
+            let mut poly: Vec<V3> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|(a, b)| add3(c, add3(mul3(u, a * size), mul3(v, b * size)))).collect();
+            for (j, &(m, e)) in planes.iter().enumerate() {
+                if j != i {
+                    poly = clip3(&poly, m, e);
+                    if poly.len() < 3 {
+                        return Vec::new();
+                    }
+                }
+            }
+            poly
+        })
+        .collect()
+}
+
+/// Sides of every piece of wall `w`; `uoff` is its texture offset along the chain. Every piece takes the
+/// wall's faces, ends and joints as the same planes written the same way, and every face continues one
+/// texture projection: along the wall on its faces, the world's on its top and reveals, along the curve
+/// under an arch.
 pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<SideSpec>>, String> {
-    let pieces = wall_pieces(w, cuts)?;
+    let cut = wall_pieces(w, cuts)?;
     let d = w.dir();
+    let n = w.normal();
+    let h = w.t / 2.0;
     let d3 = [d[0], d[1], 0.0];
+    let n3 = [n[0], n[1], 0.0];
     let ad = dot2(w.a, d);
     let mats = w.mats.clone();
     let mat = move |l: Lab| match l {
@@ -757,7 +1212,143 @@ pub fn wall_sides(w: &Wall, cuts: &[EndCut; 2], uoff: f64) -> Result<Vec<Vec<Sid
         Lab::Inner => Some((([-d3[0], -d3[1], 0.0], (ad - uoff) / TEX_SCALE), down)),
         _ => None,
     };
-    Ok(pieces.iter().map(|p| piece_sides(p, &mat, &along)).collect())
+    let world = |nrm: V3| {
+        let (u, v) = if nrm[2].abs() > 1e-9 && nrm[2].abs() < 1.0 - 1e-9 { face_axes(nrm) } else { world_axes(nrm) };
+        ((u, 0.0), (v, 0.0))
+    };
+    let (zl, zh) = (w.bottom, w.top);
+    let up = |p: V2, z: f64| [p[0], p[1], z];
+    // the wall's faces, the planes it is cut along through its thickness, and its end cuts, written the same
+    // way for every piece
+    let lengthwise = |s: f64, sign: f64, seen: bool| {
+        let (p, q) = (add2(w.a, mul2(n, s)), add2(w.b, mul2(n, s)));
+        let out = mul3(n3, sign);
+        let pts = oriented([up(p, zh), up(q, zh), up(q, zl)], out);
+        if (s.abs() - h).abs() < 1e-9 && s.signum() == sign {
+            let lab = if sign < 0.0 { Lab::Outer } else { Lab::Inner };
+            let (u, v) = along(lab, out).unwrap();
+            SideSpec { pts, mat: mat(lab), u, v }
+        } else {
+            let (u, v) = world(out);
+            SideSpec { pts, mat: if seen { w.mats.edge.clone() } else { NODRAW.into() }, u, v }
+        }
+    };
+    let mut own: Vec<SideSpec> = Vec::new();
+    let foot = footprint(w, cuts);
+    for i in 0..foot.len() {
+        let (p, l) = foot[i];
+        if !matches!(l, Lab::End { .. }) {
+            continue;
+        }
+        let q = foot[(i + 1) % foot.len()].0;
+        let e = sub2(q, p);
+        let nn = unit2([e[1], -e[0]]);
+        let out = [nn[0], nn[1], 0.0];
+        let (u, v) = world(out);
+        own.push(SideSpec { pts: oriented([up(p, zh), up(q, zh), up(q, zl)], out), mat: mat(l), u, v });
+    }
+    let at3 = |e: V2| [w.a[0] + d[0] * e[0], w.a[1] + d[1] * e[0], e[1]];
+    let size = 2.0 * (w.len() + (w.top - w.bottom) + w.t) + 1024.0;
+    let jamb_u = world_axes(d3).0;
+    let mut out = Vec::with_capacity(cut.cells.len() + cut.merlons.len());
+    for c in &cut.cells {
+        let mut sides = own.clone();
+        sides.push(lengthwise(c.band[0], -1.0, false));
+        sides.push(lengthwise(c.band[1], 1.0, c.back));
+        let k = c.elev.len();
+        for i in 0..k {
+            let (p, rim) = c.elev[i];
+            let q = c.elev[(i + 1) % k].0;
+            if rim == Rim::Beyond {
+                continue;
+            }
+            // both pieces on a joint write it through the same three points
+            let (lo, hi) = if (p[0], p[1]) <= (q[0], q[1]) { (p, q) } else { (q, p) };
+            let en = if rim == Rim::Top { [0.0, 1.0] } else { unit2([q[1] - p[1], p[0] - q[0]]) };
+            let nrm = [d3[0] * en[0], d3[1] * en[0], en[1]];
+            let pts = oriented([at3(lo), at3(hi), add3(at3(lo), mul3(n3, 64.0))], nrm);
+            let m = match rim {
+                Rim::Top | Rim::Reveal | Rim::Chord { .. } => w.mats.edge.clone(),
+                _ => NODRAW.into(),
+            };
+            let (u, v) = match rim {
+                Rim::Chord { ax, off } => ((jamb_u, 0.0), ([d3[0] * ax[0], d3[1] * ax[0], ax[1]], (off - ax[0] * ad) / TEX_SCALE)),
+                _ => world(nrm),
+            };
+            sides.push(SideSpec { pts, mat: m, u, v });
+        }
+        let planes: Vec<(V3, f64)> = sides.iter().map(|s| plane_of(&s.pts)).collect();
+        let mid = c.elev.iter().fold([0.0, 0.0], |s, (p, _)| add2(s, *p));
+        let near = at3(mul2(mid, 1.0 / k as f64));
+        let faces = hull_faces(&planes, near, size);
+        let kept: Vec<SideSpec> = sides.into_iter().zip(&faces).filter(|(_, f)| f.len() >= 3 && area3(f) > 0.01).map(|(s, _)| s).collect();
+        if kept.len() < 4 {
+            return Err("стена вырождена".into());
+        }
+        out.push(kept);
+    }
+    out.extend(cut.merlons.iter().map(|p| piece_sides(p, &mat, &along)));
+    stagger(&mut out, size);
+    Ok(out)
+}
+
+/// A texture shift in texels that leaves any power-of-two texture up to 4096 looking the same.
+pub const SHIFT_PERIOD: f64 = 4096.0;
+
+/// vbsp merges coplanar faces of one texinfo across brushes and drops the corners where they met; a corner
+/// the next piece keeps there is a t-junction after all. Pieces whose faces of one material meet in one
+/// plane get texture shifts a whole number of periods apart: the texinfo differs and the face looks the same.
+fn stagger(pieces: &mut [Vec<SideSpec>], size: f64) {
+    let drawn: Vec<Vec<(V3, f64, String, Vec<V3>)>> = pieces
+        .iter()
+        .map(|sides| {
+            let planes: Vec<(V3, f64)> = sides.iter().map(|s| plane_of(&s.pts)).collect();
+            let all: Vec<V3> = sides.iter().flat_map(|s| s.pts).collect();
+            let near = mul3(all.iter().fold([0.0; 3], |a, p| add3(a, *p)), 1.0 / all.len().max(1) as f64);
+            sides
+                .iter()
+                .zip(planes.iter().zip(hull_faces(&planes, near, size)))
+                .filter(|(s, (_, f))| s.mat != NODRAW && f.len() >= 3)
+                .map(|(s, ((n, d), f))| (*n, *d, s.mat.clone(), f))
+                .collect()
+        })
+        .collect();
+    let meet = |a: &[(V3, f64, String, Vec<V3>)], b: &[(V3, f64, String, Vec<V3>)]| {
+        a.iter().any(|(na, da, ma, fa)| {
+            b.iter().any(|(nb, db, mb, fb)| ma == mb && dot3(*na, *nb) > 1.0 - 1e-9 && (da - db).abs() < 1e-4 && share_edge(fa, fb))
+        })
+    };
+    let mut colour = vec![0usize; pieces.len()];
+    for i in 0..pieces.len() {
+        let taken: Vec<usize> = (0..i).filter(|&j| meet(&drawn[i], &drawn[j])).map(|j| colour[j]).collect();
+        colour[i] = (0..).find(|c| !taken.contains(c)).unwrap();
+    }
+    for (sides, c) in pieces.iter_mut().zip(colour) {
+        for s in sides.iter_mut().filter(|s| s.mat != NODRAW) {
+            s.u.1 += c as f64 * SHIFT_PERIOD;
+            s.v.1 += c as f64 * SHIFT_PERIOD;
+        }
+    }
+}
+
+/// Two faces of one plane have a stretch of edge in common.
+pub fn share_edge(a: &[V3], b: &[V3]) -> bool {
+    let on = |p: V3, s: V3, e: V3| {
+        let se = sub3(e, s);
+        let l2 = dot3(se, se);
+        let t = if l2 < 1e-12 { 0.0 } else { (dot3(sub3(p, s), se) / l2).clamp(0.0, 1.0) };
+        let q = sub3(p, add3(s, mul3(se, t)));
+        dot3(q, q) < 1e-6
+    };
+    (0..a.len()).any(|i| {
+        let (p, q) = (a[i], a[(i + 1) % a.len()]);
+        (0..b.len()).any(|k| {
+            let (r, s) = (b[k], b[(k + 1) % b.len()]);
+            // collinear, and the overlap has length
+            let pts: Vec<V3> = [r, s].into_iter().filter(|x| on(*x, p, q)).chain([p, q].into_iter().filter(|x| on(*x, r, s))).collect();
+            pts.iter().any(|x| pts.iter().any(|y| dot3(sub3(*x, *y), sub3(*x, *y)) > 1e-4))
+        })
+    })
 }
 
 // ------------------------------------------------------------------------------------------ slabs
@@ -903,16 +1494,23 @@ mod tests {
             ];
             let cuts = joints(&ws);
             let p = wall_pieces(&ws[0], &cuts[0]).unwrap();
-            let m: Vec<&Piece> = p.iter().filter(|x| x.lo.c >= 128.0 - 1e-9).collect();
-            assert_eq!(m.len(), 6, "merlons on 200 units at t={t}");
-            for x in &m {
-                assert!((x.hi.c - 152.0).abs() < 1e-9);
+            // laid out between the free end and the inner corner, the last one carried on to the outer corner;
+            // on a plain wall each one is the top of the column under it: a piece per merlon and per gap; the
+            // one at the corner stays a block of its own, on a thick wall the one at the free end too
+            let topped: Vec<&Cell> = p.cells.iter().filter(|c| c.band[0] < -t / 2.0 + 1e-9 && c.elev.iter().any(|(q, _)| (q[1] - 152.0).abs() < 1e-9)).collect();
+            let alone = if t > 20.0 { 2 } else { 1 };
+            assert_eq!((topped.len(), p.merlons.len()), (5 - alone, alone), "merlons on 200 units at t={t}");
+            assert_eq!(p.cells.len(), if t > 20.0 { 18 } else { 9 }, "pieces at t={t}");
+            assert!(topped.iter().all(|c| c.back == (t > 20.0)));
+            for x in &p.merlons {
+                assert!((x.lo.c - 128.0).abs() < 1e-9 && (x.hi.c - 152.0).abs() < 1e-9);
                 for (q, _) in &x.poly {
-                    // on the outer side, inside the faces by RECESS
+                    // flush with the outer face, a parapet on the outer side of a thick wall
                     let off = q[1];
-                    assert!(off <= -RECESS + 1e-9 || t <= 20.0, "{off}");
-                    assert!(off >= -t / 2.0 + RECESS - 1e-9);
+                    assert!(off >= -t / 2.0 - 1e-9 && (off <= t / 2.0 + 1e-9), "{off}");
+                    assert!(t <= 20.0 || off <= -t / 2.0 + 16.0 + 1e-9, "{off}");
                 }
+                assert!(x.poly.iter().any(|(q, _)| (q[1] + t / 2.0).abs() < 1e-9));
             }
             let sides = wall_sides(&ws[0], &cuts[0], 0.0).unwrap();
             for s in &sides {
@@ -969,16 +1567,16 @@ mod tests {
     #[test]
     fn door_and_window_split_into_boxes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false });
-        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false });
+        w.openings.push(Opening { kind: "door".into(), at: 64.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false, flip: false });
+        w.openings.push(Opening { kind: "window".into(), at: 180.0, w: 40.0, z0: 48.0, h: 40.0, arch: false, leaf: false, flip: false });
         let j = joints(std::slice::from_ref(&w));
         let p = wall_pieces(&w, &j[0]).unwrap();
         // 3 piers, door: threshold + lintel, window: sill + lintel
-        assert_eq!(p.len(), 7);
+        assert_eq!(p.cells.len() + p.merlons.len(), 7);
         for s in wall_sides(&w, &j[0], 0.0).unwrap() {
             corners(&s);
         }
-        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false };
+        let bad = Opening { kind: "door".into(), at: 10.0, w: 48.0, z0: 0.0, h: 96.0, arch: false, leaf: false, flip: false };
         w.openings.push(bad);
         assert!(wall_pieces(&w, &j[0]).is_err());
     }
@@ -986,7 +1584,7 @@ mod tests {
     #[test]
     fn arch_wedges_are_valid_brushes() {
         let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false });
+        w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: 64.0, z0: 0.0, h: 100.0, arch: true, leaf: false, flip: false });
         let j = joints(std::slice::from_ref(&w));
         let sides = wall_sides(&w, &j[0], 0.0).unwrap();
         assert_eq!(sides.len(), 2 + 1 + 2 * arch_chords(32.0));
@@ -1003,7 +1601,7 @@ mod tests {
     fn arch_crown_is_closed() {
         for (ow, oh) in [(64.0, 100.0), (56.0, 112.0), (128.0, 112.0), (200.0, 120.0)] {
             let mut w = wall([0.0, 0.0], [256.0, 0.0]);
-            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false });
+            w.openings.push(Opening { kind: "arch".into(), at: 128.0, w: ow, z0: 0.0, h: oh, arch: true, leaf: false, flip: false });
             let j = joints(std::slice::from_ref(&w));
             let solids: Vec<Vec<crate::brush::Face>> = wall_sides(&w, &j[0], 0.0)
                 .unwrap()
@@ -1026,6 +1624,201 @@ mod tests {
                 for z in [curve + 1.5, (curve + w.top) / 2.0, w.top - 0.5] {
                     if z < w.top {
                         assert!(inside([u, 0.0, z]), "{ow}x{oh}: hole at u {u:.1} z {z:.1}");
+                    }
+                }
+            }
+        }
+    }
+
+    type Brush = Vec<(Vec<V3>, V3, SideSpec)>;
+
+    /// Every brush of the walls as written and read back: faces with their side.
+    fn brushes(ws: &[Wall]) -> Vec<(usize, Brush)> {
+        let cuts = joints(ws);
+        let offs = tex_offsets(ws);
+        let mut out = vec![];
+        for (i, w) in ws.iter().enumerate() {
+            for sides in wall_sides(w, &cuts[i], offs[i]).unwrap() {
+                let mut nl = 0;
+                let (_, t) = solid_text(&sides, "\n", &mut || {
+                    nl += 1;
+                    nl
+                });
+                let (faces, _) = crate::brush::solid_faces(&crate::brushedit::parse(&t).unwrap());
+                assert_eq!(faces.len(), sides.len(), "every side has a face: {t}");
+                out.push((i, faces.into_iter().map(|f| (f.verts.clone(), f.normal, sides[f.side_index].clone())).collect()));
+            }
+        }
+        out
+    }
+
+    fn texel(s: &SideSpec, p: V3) -> (f64, f64) {
+        (dot3(p, s.u.0) / TEX_SCALE + s.u.1, dot3(p, s.v.0) / TEX_SCALE + s.v.1)
+    }
+
+    fn seg_d3(p: V3, a: V3, b: V3) -> (f64, f64) {
+        let ab = sub3(b, a);
+        let l2 = dot3(ab, ab);
+        let t = if l2 < 1e-12 { 0.0 } else { (dot3(sub3(p, a), ab) / l2).clamp(0.0, 1.0) };
+        let q = add3(a, mul3(ab, t));
+        let e = sub3(p, q);
+        (dot3(e, e).sqrt(), t)
+    }
+
+    /// The opening's outline over `u`: from its sill (or the foot) to its head (or the top).
+    fn in_hole(w: &Wall, zb: f64, zt: f64, u: f64, z: f64) -> bool {
+        w.openings.iter().any(|o| {
+            let floor = w.base + o.z0;
+            let f = if floor - zb >= 1.0 { floor } else { f64::MIN };
+            if u <= o.u0() || u >= o.u1() || z <= f {
+                return false;
+            }
+            let top = if o.arch {
+                let (_, c) = arch_corners(o, floor);
+                let k = c.windows(2).position(|p| u >= p[0][0] && u <= p[1][0]).unwrap();
+                let (p, q) = (c[k], c[k + 1]);
+                p[1] + (q[1] - p[1]) * (u - p[0]) / (q[0] - p[0])
+            } else if zt - (floor + o.h) >= 1.0 {
+                floor + o.h
+            } else {
+                f64::MAX
+            };
+            z < top
+        })
+    }
+
+    /// What `walls_are_one_surface` asserts on a set of walls: the pieces of each wall fill it outside its
+    /// openings once and nothing inside them, no corner of a seen face lies on an edge of another seen face,
+    /// a wall's outer faces are one plane, and the texture runs on across every joint of faces at under 60°.
+    fn one_surface(ws: &[Wall], label: &str) -> usize {
+        let bs = brushes(ws);
+        let cuts = joints(ws);
+        // union = wall minus openings
+        for (i, w) in ws.iter().enumerate() {
+            let tee = cuts[i].iter().any(|c| c.butt) && cuts[i].iter().all(|c| c.butt || !c.contact);
+            let sh = if tee { RECESS } else { 0.0 };
+            let (zb, zt) = (w.bottom + sh, w.top - sh);
+            let (d, n, h) = (w.dir(), w.normal(), w.t / 2.0);
+            let mine: Vec<&Brush> = bs.iter().filter(|(k, _)| *k == i).map(|(_, b)| b).collect();
+            let mut u = -h - 8.0 + 0.137;
+            while u < w.len() + h + 8.0 {
+                for s in [-h + 0.31, 0.123, h - 0.29] {
+                    let xy = add2(add2(w.a, mul2(d, u)), mul2(n, s));
+                    if cuts[i].iter().any(|c| dot2(sub2(xy, c.q), c.m) >= -1e-3) {
+                        continue;
+                    }
+                    let mut z = zb + 0.21;
+                    while z < zt {
+                        let p = [xy[0], xy[1], z];
+                        let near = mine.iter().any(|b| b.iter().any(|(v, nn, _)| dot3(*nn, sub3(p, v[0])).abs() < 1e-3));
+                        if !near {
+                            let k = mine.iter().filter(|b| b.iter().all(|(v, nn, _)| dot3(*nn, sub3(p, v[0])) < 0.0)).count();
+                            let want = if in_hole(w, zb, zt, u, z) { 0 } else { 1 };
+                            assert_eq!(k, want, "{label}: wall {i} at u {u:.2} s {s:.2} z {z:.2}");
+                        }
+                        z += 2.7;
+                    }
+                }
+                u += 2.9;
+            }
+            // the outer faces are one plane
+            let outer: Vec<(V3, f64)> = mine.iter().flat_map(|b| b.iter()).filter(|(_, _, s)| s.mat == "O").map(|(_, _, s)| plane_of(&s.pts)).collect();
+            for p in &outer {
+                assert!((dot3(p.0, outer[0].0) - 1.0).abs() < 1e-9 && (p.1 - outer[0].1).abs() < 1e-3, "{label}: wall {i} outer faces off one plane");
+            }
+        }
+        // t-junctions between seen faces
+        let seen: Vec<(usize, &Vec<V3>, &SideSpec, V3)> = bs.iter().enumerate().flat_map(|(bi, (_, b))| b.iter().filter(|(_, _, s)| s.mat != NODRAW).map(move |(v, nn, s)| (bi, v, s, *nn))).collect();
+        let mut tj = 0;
+        for (fi, (_, fv, fs, _)) in seen.iter().enumerate() {
+            for e in 0..fv.len() {
+                let (a, b) = (fv[e], fv[(e + 1) % fv.len()]);
+                for (gi, (_, gv, _, _)) in seen.iter().enumerate() {
+                    if gi == fi {
+                        continue;
+                    }
+                    for v in gv.iter() {
+                        let (dd, _) = seg_d3(*v, a, b);
+                        let ends = seg_d3(*v, a, a).0.min(seg_d3(*v, b, b).0);
+                        if dd < 0.01 && ends > 0.01 {
+                            tj += 1;
+                            if tj <= 3 {
+                                eprintln!("{label}: corner {v:?} on an edge of a {} face {a:?}-{b:?}", fs.mat);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // texture runs on across joints
+        for (fi, (bf, fv, fs, fnrm)) in seen.iter().enumerate() {
+            for (bg, gv, gs, gnrm) in seen.iter().skip(fi + 1).filter(|(bg, _, gs, _)| bg != bf && gs.mat == fs.mat) {
+                if dot3(*fnrm, *gnrm) < 0.5 {
+                    continue;
+                }
+                for e in 0..fv.len() {
+                    let (a, b) = (fv[e], fv[(e + 1) % fv.len()]);
+                    for k in 0..gv.len() {
+                        let (c, dd) = (gv[k], gv[(k + 1) % gv.len()]);
+                        // a shared stretch: both ends of one edge on the other's line
+                        if seg_d3(c, a, b).0 < 0.01 && seg_d3(dd, a, b).0 < 0.01 && seg_d3(c, dd, dd).0 > 0.01 {
+                            // whole periods apart look the same
+                            let same = |a: f64, b: f64| {
+                                let k = (a - b) / SHIFT_PERIOD;
+                                (k - k.round()).abs() * SHIFT_PERIOD < 0.05
+                            };
+                            for p in [c, dd] {
+                                let (x, y) = (texel(fs, p), texel(gs, p));
+                                assert!(same(x.0, y.0) && same(x.1, y.1), "{label}: texture jumps at {p:?}: {x:?} vs {y:?} ({})", fs.mat);
+                            }
+                            // one wall's pieces meeting in a plane must not merge in vbsp
+                            let (pf, pg) = (plane_of(&fs.pts), plane_of(&gs.pts));
+                            if bs[*bf].0 == bs[*bg].0 &&dot3(pf.0, pg.0) > 1.0 - 1e-9 && (pf.1 - pg.1).abs() < 1e-4 {
+                                assert!(fs.u.1 != gs.u.1, "{label}: two pieces meet in one plane with one texinfo at {c:?}-{dd:?} ({})", fs.mat);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tj
+    }
+
+    #[test]
+    fn walls_are_one_surface() {
+        let op = |at: f64, w: f64, z0: f64, h: f64, arch: bool| Opening { kind: if arch { "arch" } else { "window" }.into(), at, w, z0, h, arch, leaf: false, flip: false };
+        let sets: Vec<(&str, Vec<Opening>)> = vec![
+            ("none", vec![]),
+            ("door", vec![op(100.0, 56.0, 0.0, 112.0, false)]),
+            ("window", vec![op(100.0, 40.0, 48.0, 48.0, false)]),
+            ("arch", vec![op(150.0, 64.0, 0.0, 120.0, true)]),
+            ("gate", vec![op(192.0, 128.0, 0.0, 128.0, true)]),
+            ("narrow arch", vec![op(150.5, 33.0, 0.0, 90.0, true)]),
+            ("three", vec![op(80.0, 56.0, 0.0, 112.0, false), op(190.0, 40.0, 48.0, 48.0, false), op(300.0, 56.0, 0.0, 112.0, true)]),
+            ("near the top", vec![op(100.0, 40.0, 48.0, 108.0, false)]),
+            ("full height", vec![op(100.0, 48.0, 0.0, 160.0, false)]),
+            ("close pair", vec![op(100.0, 48.0, 0.0, 120.0, true), op(156.0, 48.0, 0.0, 120.0, true)]),
+        ];
+        for t in [12.0, 64.0] {
+            for bottom in [-16.0, 0.0] {
+                for crenel in [0.0, 24.0] {
+                    for (name, ops) in &sets {
+                        let w0 = Wall { a: [0.0, 0.0], b: [384.0, 0.0], bottom, base: 0.0, top: 160.0, t, mats: mats(), openings: ops.clone(), crenel };
+                        let label = format!("{name} t {t} bottom {bottom} merlons {crenel}");
+                        let alone = one_surface(std::slice::from_ref(&w0), &format!("{label}, alone"));
+                        // a corner and a wall standing in a T between two others
+                        let w1 = Wall { a: [384.0, 0.0], b: [384.0, 320.0], openings: vec![], ..w0.clone() };
+                        let corner = one_surface(&[w0.clone(), w1], &format!("{label}, corner"));
+                        let tee = vec![
+                            Wall { a: [0.0, -200.0], b: [0.0, 200.0], openings: vec![], ..w0.clone() },
+                            Wall { a: [400.0, 200.0], b: [400.0, -200.0], openings: vec![], ..w0.clone() },
+                            Wall { b: [400.0, 0.0], ..w0.clone() },
+                        ];
+                        let between = one_surface(&tee, &format!("{label}, between"));
+                        // turned 45°
+                        let k = std::f64::consts::FRAC_1_SQRT_2;
+                        let turned = one_surface(&[Wall { b: [384.0 * k, 384.0 * k], ..w0.clone() }], &format!("{label}, 45°"));
+                        assert_eq!(alone + corner + between + turned, 0, "{label}: t-junctions alone {alone} corner {corner} between {between} turned {turned}");
                     }
                 }
             }

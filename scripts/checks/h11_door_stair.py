@@ -5,7 +5,6 @@ the wall's outer face inside the door's span, nothing rises into the opening; a 
 still rises by the card's «Подъём»; parts stand on the ground; save and reopen.
 usage: h11_door_stair.py [scale] [exe]"""
 import math, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

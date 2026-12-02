@@ -12,7 +12,6 @@ ground or the top of another part within 1 unit (relief.py knows the ground exac
 «gap» probe agrees where the build has it). Rooms and towers also keep their floor out of the slope.
 usage: h9_ground.py [scale] [exe]"""
 import os, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hlib import *
 import relief

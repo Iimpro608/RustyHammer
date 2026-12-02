@@ -59,7 +59,7 @@ pub const ITEMS: &[(&str, &[(Cmd, &str, &str)])] = &[
             (Cmd::History, "История", "Все шаги правки и сохранённые варианты"),
             (Cmd::Stats, "Статистика", "Сколько чего на карте"),
             (Cmd::Keys, "Клавиши", "Шпаргалка сочетаний"),
-            (Cmd::Tour, "Знакомство", "Короткий показ редактора заново"),
+            (Cmd::Tour, "Обучение", "Короткие уроки: каждый — одна вещь руками"),
             (Cmd::Palette, "Найти команду", "Любая команда словами — Ctrl+K"),
         ],
     ),
@@ -86,6 +86,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolVertex => Tool::Vertex,
         Cmd::ToolClip => Tool::Clip,
         Cmd::ToolCutout => Tool::Cutout,
+        Cmd::ToolShapeCut => Tool::ShapeCut,
         Cmd::ToolLadder => Tool::Ladder,
         Cmd::ToolDecal => Tool::Decal,
         Cmd::ToolMove => Tool::Move,
@@ -120,7 +121,15 @@ pub fn window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings, problems: 
                         let hover = resp.hovered();
                         ui.painter().rect_filled(r, theme::RADIUS, if hover { theme::SURFACE_HI } else { theme::SURFACE });
                         icons::paint(ui.painter(), Rect::from_center_size(r.left_center() + vec2(22.0, 0.0), vec2(24.0, 24.0)), d.icon, theme::TEXT, set);
-                        ui.painter().text(r.left_top() + vec2(44.0, 9.0), egui::Align2::LEFT_TOP, *name, egui::FontId::proportional(14.0), theme::TEXT);
+                        let nr = ui.painter().text(r.left_top() + vec2(44.0, 9.0), egui::Align2::LEFT_TOP, *name, egui::FontId::proportional(14.0), theme::TEXT);
+                        if let Some(k) = super::keycap::cmd(*c) {
+                            let s = super::keycap::size(ui.painter(), &k);
+                            // after the name, clear of the pin star
+                            if nr.right() + 6.0 + s.x < star.left() - 2.0 {
+                                super::keycap::paint_at(ui.painter(), egui::pos2(nr.right() + 6.0, nr.center().y - s.y / 2.0), &k, false);
+                                super::keycap::note(ui.ctx(), format!("more:{}", d.id), &k);
+                            }
+                        }
                         let line = if *c == Cmd::Problems && problems > 0 { format!("{line} · найдено {problems}") } else { line.to_string() };
                         let g = ui.painter().layout(line, egui::FontId::proportional(11.5), theme::TEXT_DIM, r.width() - 52.0);
                         ui.painter().galley(r.left_top() + vec2(44.0, 28.0), g, theme::TEXT_DIM);

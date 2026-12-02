@@ -554,9 +554,9 @@ pub fn report(world: &World) -> Value {
 
 /// The «Авто-краска» part of the tool card.
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize, bool)) {
-    use crate::ui::theme;
+    use crate::ui::{prop, theme};
     if t.swatches.is_empty() {
-        ui.label(theme::dim("У земли этой карты нет смесей текстур — красить нечем"));
+        prop::note(ui, "У земли этой карты нет смесей текстур — красить нечем");
         return;
     }
     if t.auto_roles.iter().all(|r| r.is_none()) {
@@ -564,79 +564,79 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
     }
     let ctx = ui.ctx().clone();
     for (i, role) in ROLES.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_sized([62.0, 40.0], egui::Label::new(theme::dim(*role)));
+        prop::row(ui, role, "", |ui| {
             let tex = t.auto_roles[i].clone();
-            let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+            let on = t.auto_pick == Some(i);
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+            let p = ui.painter();
+            if resp.hovered() || on {
+                p.rect_filled(r, 4.0, theme::SURFACE_HI);
+            }
+            let img = egui::Rect::from_min_size(r.min + egui::vec2(2.0, 2.0), egui::vec2(30.0, 30.0));
             match tex.as_deref().and_then(|x| t.thumbs.get(&ctx, x)) {
                 Some(id) => {
-                    ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    p.image(id, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }
                 None => {
-                    ui.painter().rect_filled(r, 4.0, theme::BG);
-                }
+                p.rect_filled(img, 4.0, theme::BG);
             }
-            let on = t.auto_pick == Some(i);
-            ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(if on { 3.0 } else { 1.0 }, if on || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+            }
+            p.rect_stroke(img, 4.0, egui::Stroke::new(if on { 2.0 } else { 1.0 }, if on || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
             let name = tex.as_ref().and_then(|x| t.swatches.iter().find(|(s, _)| s == x)).map_or(if i == 3 { "нет".to_string() } else { "не выбрано".to_string() }, |(_, n)| n.clone());
-            let l = ui.label(name);
-            theme::mark(&ctx, format!("auto:role:{i}"), r.union(l.rect));
-            if resp.on_hover_text("Выбрать другую текстуру").clicked() || l.clicked() {
+            p.text(egui::pos2(img.right() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), theme::TEXT);
+            theme::mark(&ctx, format!("auto:role:{i}"), r);
+            if resp.on_hover_text("Выбрать другую текстуру").clicked() {
                 t.auto_pick = if on { None } else { Some(i) };
+            }
+            if t.auto_pick == Some(i) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(prop::GAP, prop::GAP);
+                    if i == 3 {
+                        let r = ui.selectable_label(t.auto_roles[3].is_none(), "нет");
+                        theme::mark(&ctx, "auto:choose:none", r.rect);
+                        if r.clicked() {
+                            t.auto_roles[3] = None;
+                            t.auto_pick = None;
+                        }
+                    }
+                    for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                        if let Some(id) = t.thumbs.get(&ctx, tex) {
+                            ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                        }
+                        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+                        theme::mark(&ctx, format!("auto:choose:{k}"), r);
+                        if resp.on_hover_text(name.as_str()).clicked() {
+                            t.auto_roles[i] = Some(tex.clone());
+                            t.auto_pick = None;
+                        }
+                    }
+                });
             }
         });
         if i == 3 && t.auto_roles[3].is_some() {
-            ui.horizontal(|ui| {
-                ui.add_sized([62.0, 20.0], egui::Label::new(theme::dim("выше")));
+            prop::row(ui, "Выше чем", "Высота, с которой начинаются вершины; Alt+щелчок по земле — взять её", |ui| {
                 let mut h = t.auto_rules.high.unwrap_or(512.0);
-                let r = ui.add(egui::DragValue::new(&mut h).speed(4.0).suffix(" ед.")).on_hover_text("Высота, с которой начинаются вершины; Alt+щелчок по земле — взять её");
-                theme::mark(&ctx, "auto:high", r.rect);
+                let r = prop::field(ui, "auto:high", &mut h, -65536.0..=65536.0, 4.0, prop::Unit::Units, true);
                 if r.changed() || t.auto_rules.high.is_none() {
                     t.auto_rules.high = Some(h);
                 }
             });
         }
-        if t.auto_pick == Some(i) {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                if i == 3 {
-                    let r = ui.selectable_label(t.auto_roles[3].is_none(), "нет");
-                    theme::mark(&ctx, "auto:choose:none", r.rect);
-                    if r.clicked() {
-                        t.auto_roles[3] = None;
-                        t.auto_pick = None;
-                    }
-                }
-                for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
-                    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                    if let Some(id) = t.thumbs.get(&ctx, tex) {
-                        ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                    }
-                    ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
-                    theme::mark(&ctx, format!("auto:choose:{k}"), r);
-                    if resp.on_hover_text(name.as_str()).clicked() {
-                        t.auto_roles[i] = Some(tex.clone());
-                        t.auto_pick = None;
-                    }
-                }
-            });
-        }
     }
-    ui.horizontal(|ui| {
-        ui.add_sized([62.0, 20.0], egui::Label::new(theme::dim("Склон от")));
+    prop::row(ui, "Склон от", "Круче этого — текстура склонов", |ui| {
         let mut deg = t.auto_rules.slope as f32;
-        let r = ui.add(egui::Slider::new(&mut deg, SLOPE).step_by(1.0).suffix("°")).on_hover_text("Круче этого — текстура склонов");
-        theme::mark(&ctx, "auto:slope", r.rect);
+        let r = prop::slider(ui, "auto:slope", &mut deg, *SLOPE.start()..=*SLOPE.end(), 1.0, "°");
         if r.changed() {
             t.auto_rules.slope = deg as f64;
         }
     });
-    ui.add_space(4.0);
     let (n, for_sel) = planned;
     if for_sel {
         let what = if t.auto_whole { "Вся земля" } else { "Выделенная земля" };
+        ui.add_space(prop::GAP);
         ui.colored_label(theme::ACCENT, if n == 0 { format!("{what}: здесь уже так — менять нечего") } else { format!("{what}: перекрасится {n} кв.") });
-        ui.horizontal(|ui| {
+        prop::buttons(ui, |ui| {
             let r = ui.button("Применить");
             theme::mark(&ctx, "auto:apply", r.rect);
             if r.clicked() {
@@ -653,17 +653,19 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
             let r = ui.colored_label(theme::ACCENT, s.as_str());
             theme::mark(&ctx, "auto:said", r.rect);
         }
-        ui.label(theme::dim("Наведите — на земле видно, что получится; щелчок красит круг"));
-        let r = ui.button("Покрасить выделенную землю…").on_hover_text("Земля, выделенная в «Гранях»: сначала будет видно, что получится");
-        theme::mark(&ctx, "auto:selection", r.rect);
-        if r.clicked() {
-            t.auto_sel = true;
-        }
-        let r = ui.button("Покрасить всю землю…").on_hover_text("Все склоны, низины и вершины карты по этим правилам: сначала будет видно, что получится");
-        theme::mark(&ctx, "auto:all", r.rect);
-        if r.clicked() {
-            t.auto_all = true;
-        }
+        prop::note(ui, "Наведите — на земле видно, что получится; щелчок красит круг");
+        prop::buttons(ui, |ui| {
+            let r = ui.button("Покрасить выделенную землю…").on_hover_text("Земля, выделенная в «Гранях»: сначала будет видно, что получится");
+            theme::mark(&ctx, "auto:selection", r.rect);
+            if r.clicked() {
+                t.auto_sel = true;
+            }
+            let r = ui.button("Покрасить всю землю…").on_hover_text("Все склоны, низины и вершины карты по этим правилам: сначала будет видно, что получится");
+            theme::mark(&ctx, "auto:all", r.rect);
+            if r.clicked() {
+                t.auto_all = true;
+            }
+        });
     }
 }
 

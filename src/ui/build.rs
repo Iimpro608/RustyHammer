@@ -22,6 +22,32 @@ fn metres(u: f64) -> String {
     format!("{:.2} м", u / UNITS_PER_M).replace('.', ",")
 }
 
+/// The offer to rebuild walls an older version wrote, once after the map opens; «Не сейчас» leaves it in
+/// «Проблемы».
+pub fn heal_offer(ctx: &egui::Context, b: &mut BuildUi) {
+    let Some(text) = b.heal_offer.clone() else { return };
+    if b.heal_later {
+        return;
+    }
+    egui::Window::new("Стены от старой версии").id(egui::Id::new("heal_offer")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        ui.label(text);
+        ui.label(theme::faint("Стены пересоберутся по своим рецептам: куски вокруг проёмов встанут вровень, без щелей и ступенек. Ctrl+Z вернёт всё одним шагом."));
+        ui.horizontal(|ui| {
+            let r = ui.button("Выровнять все");
+            theme::mark(ui.ctx(), "heal:yes", r.rect);
+            if r.clicked() {
+                b.heal_now = true;
+            }
+            let r = ui.button("Не сейчас").on_hover_text("Предложение останется в «Проблемах»");
+            theme::mark(ui.ctx(), "heal:later", r.rect);
+            if r.clicked() {
+                b.heal_later = true;
+            }
+        });
+    });
+}
+
 fn metres_short(u: f64) -> String {
     let m = u / UNITS_PER_M;
     let t = if m.abs() < 1.0 { format!("{m:.2}") } else { format!("{m:.1}") };

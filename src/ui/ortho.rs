@@ -660,14 +660,14 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
     }
     if over_grip && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Тяните — сдвинуть эту грань блока по сетке");
+        resp.on_hover_text(crate::cmds::fill("{mouse:drag} — сдвинуть эту грань блока по сетке"));
     } else if over_brush && hovered_id.is_none() && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Выбранный блок: тяните — сдвинуть его; квадратики по краям — двигать грани");
+        resp.on_hover_text(crate::cmds::fill("Выбранный блок: {mouse:drag} — сдвинуть его; квадратики по краям — двигать грани"));
     } else if let (None, Some(_), true) = (hovered_id, brush_hover, u.extra.ortho.v[ai].drag.is_none()) {
-        resp.on_hover_text("Блок: щелчок — выбрать, Shift+щелчок — добавить; выбранный двигают мышью, грани — за квадратики");
+        resp.on_hover_text(crate::cmds::fill("Блок: {mouse:left} — выбрать, Shift + {mouse:left} — добавить; выбранный двигают мышью, грани — за квадратики"));
     } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
-            resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));
+            resp.on_hover_text(crate::cmds::fill(&format!("{}\n{{mouse:left}} — выбрать, {{mouse:drag}} — сдвинуть; {{mouse:wheel}} — масштаб; {{mouse:middle}} или {{mouse:rdrag}} — двигать вид; {{mouse:double}} — камеру сюда", super::overlay::title(cx.ed, cx.cat, id))));
         }
     }
     let v = &mut u.extra.ortho.v[ai];

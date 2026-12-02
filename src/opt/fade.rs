@@ -145,7 +145,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
     }
     if copies.is_empty() {
         return Err(match pick {
-            Pick::Selected => "среди выбранного нет моделей — выберите модели щелчком в 3D-виде".into(),
+            Pick::Selected => crate::cmds::fill("среди выбранного нет моделей — выберите модели в 3D-виде: {mouse:left} по модели"),
             _ => "мелких моделей без дальности нет — здесь всё в порядке".into(),
         });
     }
@@ -312,7 +312,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     ui.label(egui::RichText::new("Дальность моделей").strong());
     ui.label(theme::faint("Дальше этой дальности игра модель не рисует: мелочь вдали всё равно не разглядеть, а кадр рисуется быстрее. Вблизи всё как было."));
     ui.horizontal_wrapped(|ui| {
-        let b = ui.add_enabled(ready_ui && selected > 0, egui::Button::new(format!("Выбранные модели ({selected})"))).on_hover_text("Выберите модели щелчком в 3D-виде (Ctrl — несколько)");
+        let b = ui.add_enabled(ready_ui && selected > 0, egui::Button::new(format!("Выбранные модели ({selected})"))).on_hover_text(crate::cmds::fill("Выберите модели в 3D-виде: {mouse:left} по модели, Ctrl + {mouse:left} — несколько"));
         theme::mark(ui.ctx(), "opt:fade:pick", b.rect);
         if b.clicked() {
             send(actions, "fade_pick", None);

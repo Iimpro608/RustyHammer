@@ -329,7 +329,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
             ui.label(theme::faint(format!("материал (звук шагов и ударов): {}", surface_ru(&a.surfaceprop))));
         }
     }
-    ui.label(theme::faint(action));
+    ui.label(theme::faint(crate::cmds::fill(action)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,7 +467,7 @@ pub fn panel(
             for (name, list) in &cat.kits {
                 let code = format!("kit:{name}");
                 let on = u.browser.quick == code;
-                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — строить из него, рассыпать кистью или удалить");
+                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text(crate::cmds::fill("Мой набор; {mouse:right} — строить из него, рассыпать кистью или удалить"));
                 theme::mark(ui.ctx(), format!("kit:set:{name}"), r.rect);
                 if r.clicked() {
                     u.browser.quick = if on { String::new() } else { code.clone() };
@@ -557,7 +557,7 @@ pub fn panel(
             ui.horizontal(|ui| {
                 icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), Icon::Replace, ACCENT, set);
                 ui.add_space(20.0);
-                ui.add(egui::Label::new(format!("Щёлкните модель — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
+                ui.add(egui::Label::new(format!("Нажмите на модель в каталоге — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
             });
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
@@ -728,7 +728,7 @@ fn filter_summary(ui: &mut egui::Ui, u: &mut UiState) {
         ui.label(theme::faint("Фильтры:"));
         let simple = u.simple;
         for t in u.browser.filter.on.iter().filter(|t| !simple || !t.starts_with("kind_")) {
-            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Щелчок — убрать этот фильтр");
+            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Нажмите — убрать этот фильтр");
             theme::mark(ui.ctx(), format!("filter:off:{t}"), r.rect);
             if r.clicked() {
                 drop = Some(t.clone());
@@ -823,7 +823,7 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
         egui::Frame::new().fill(SURFACE).corner_radius(theme::RADIUS).inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
-            ui.add(egui::Label::new("Плитки открыты крупно на месте вида. Поиск, вид и фильтры здесь меняют их сразу; щелчок по плитке — поставить.").wrap());
+            ui.add(egui::Label::new("Плитки открыты крупно на месте вида. Поиск, вид и фильтры здесь меняют их сразу; нажмите на плитку — поставить.").wrap());
             let r = ui.button("Закрыть крупный каталог").on_hover_text("Esc");
             theme::mark(ui.ctx(), "browser:big_close", r.rect);
             if r.clicked() {
@@ -869,9 +869,9 @@ pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, 
                 });
             });
             let note = if s.big_stay_closed {
-                "Щелчок по плитке закроет каталог: ставьте вещь на карте. Открыть снова — кнопкой в панели справа."
+                "Нажатие на плитку закроет каталог: ставьте вещь на карте. Открыть снова — кнопкой в панели справа."
             } else {
-                "Щелчок по плитке — ставьте вещь на карте; поставили или отменили (Esc) — каталог вернётся сюда же, пока не нажмёте «Закрыть»."
+                "Нажмите на плитку и ставьте вещь на карте; поставили или отменили (Esc) — каталог вернётся сюда же, пока не нажмёте «Закрыть»."
             };
             let n = ui.label(theme::faint(note));
             theme::mark(ui.ctx(), "big:note", n.rect);
@@ -900,9 +900,9 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                 ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
             }
             if scatter {
-                ui.label(theme::faint("щелчок — в кисть или из неё"));
+                ui.label(theme::faint("нажатие — в кисть или из неё"));
             } else if foliage {
-                ui.label(theme::faint("щелчок — в кисть «Растения» или из неё"));
+                ui.label(theme::faint("нажатие — в кисть «Растения» или из неё"));
             }
         });
     }
@@ -954,7 +954,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                         super::resources::own_badge(ui.painter(), resp.rect);
                     }
                     theme::mark(ui.ctx(), if big { format!("big:{k}") } else { format!("model:{k}") }, resp.rect);
-                    let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter || foliage { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
+                    let what = if replace_for { "Нажмите — заменить выбранное" } else if scatter || foliage { "Нажмите — в кисть, {mouse:right} — ещё" } else { "Нажмите — поставить, {mouse:right} — ещё" };
                     let resp = resp.on_hover_ui(|ui| {
                         model_tip(ui, cat, path, set, what);
                         theme::mark(ui.ctx(), "tip:model", ui.min_rect());
@@ -1286,7 +1286,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                                 toggle = Some(g.key.clone());
                             }
                             let resp = row(ui, thumb, Some((g.icon, g.tint)), &g.title, &g.sub, Some(format!("×{}", g.ids.len())), all_sel, false, set, &[]);
-                            let resp = resp.on_hover_text("Щелчок — выбрать все такие, Shift — добавить к выбору; ПКМ — ещё");
+                            let resp = resp.on_hover_text(crate::cmds::fill("Нажмите — выбрать все такие, Shift — добавить к выбору; {mouse:right} — ещё"));
                             if resp.clicked() {
                                 let shift = ui.input(|i| i.modifiers.shift);
                                 select = Some((g.ids.clone(), shift));
@@ -1325,7 +1325,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                         if mine {
                             ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "правка", egui::FontId::proportional(11.0), ACCENT);
                         }
-                        let resp = resp.on_hover_text("Щелчок — выбрать и показать; ПКМ — ещё");
+                        let resp = resp.on_hover_text(crate::cmds::fill("Нажмите — выбрать и показать; {mouse:right} — ещё"));
                         if resp.clicked() {
                             select = Some((vec![id], false));
                         }
@@ -1371,7 +1371,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                         let resp = resp.on_hover_ui(|ui| {
                             ui.label(egui::RichText::new(&g.title).strong());
                             ui.label(theme::dim(&g.sub));
-                            ui.label(theme::faint(format!("{} на карте · щелчок — выбрать все, ПКМ — по одной", g.ids.len())));
+                            ui.label(theme::faint(crate::cmds::fill(&format!("{} на карте · нажмите — выбрать все, {{mouse:right}} — по одной", g.ids.len()))));
                         });
                         if resp.clicked() {
                             let shift = ui.input(|i| i.modifiers.shift);

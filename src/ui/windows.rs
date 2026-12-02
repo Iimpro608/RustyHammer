@@ -62,7 +62,7 @@ const ITEMS: &[Item] = &[
     it("picture", "daylight", "Править при ровном свете", "Ночная карта открывается светлой; в саму карту это не пишется", "свет день ночь темно освещение"),
     it("camera", "mouse_sens", "Чувствительность мыши", "", "мышь скорость поворота"),
     it("camera", "invert_y", "Обратный взгляд мышью", "Мышь вверх — взгляд вниз, как в самолёте", "инвертировать вертикаль"),
-    it("camera", "fly_speed", "Скорость полёта", "С чего начинать; колесо мыши меняет её на ходу", "полёт камера быстро"),
+    it("camera", "fly_speed", "Скорость полёта", "С чего начинать; {mouse:wheel} меняет её на ходу", "полёт камера быстро"),
     it("camera", "fly_accel", "Разгон", "0 — сразу на полной скорости", "плавно ускорение"),
     it("camera", "fov", "Поле зрения", "Шире — видно больше, но края растянуты", "угол обзора fov"),
     it("marks", "markers", "Значки на карте", "Свет, звук, точки появления и другие невидимые вещи — значком", "сущности иконки"),
@@ -101,7 +101,7 @@ fn find_words(find: &str) -> Vec<String> {
 }
 
 fn found(item: &Item, words: &[String]) -> bool {
-    !words.is_empty() && super::extra::words_match(&format!("{} {} {}", item.label, item.note, item.words), words)
+    !words.is_empty() && super::extra::words_match(&format!("{} {} {}", item.label, crate::mouse::words(item.note), item.words), words)
 }
 
 /// Every field of a section back to its first-start value.
@@ -623,7 +623,7 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
         let br = Rect::from_center_size(r.right_top() + vec2(-3.0, 4.0), vec2(14.0, 11.0));
         ui.painter().rect_filled(br, 6, ACCENT);
         ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, "9", egui::FontId::proportional(9.0), Color32::BLACK);
-        ui.label(egui::RichText::new("Много значков в одном месте: щелчок — список").size(13.0));
+        ui.label(egui::RichText::new(crate::cmds::fill("Много значков в одном месте: {mouse:left} — список")).size(13.0));
     });
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
@@ -654,7 +654,7 @@ pub fn keys_and_icons(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Edit
             ui.add_space(10.0);
         }
         ui.label(egui::RichText::new("Режимы").strong());
-        ui.label(theme::dim(crate::cmds::fill("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, щелчок и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд ({key:view.palette}) находит всё и сам переключит режим.")));
+        ui.label(theme::dim(crate::cmds::fill("Переключатель наверху (Alt+1…Alt+7): в режиме «Модели», «Блоки», «Земля», «Свет и мир», «Игровое» или «Оптимизация» слева только его инструменты на клавишах 1–9, {mouse:left} и рамка выбирают только его вещи. «Всё» — все инструменты сразу. Поиск команд ({key:view.palette}) находит всё и сам переключит режим.")));
         ui.add_space(10.0);
         ui.label(egui::RichText::new("Сохранность").strong());
         ui.label(theme::dim("Автокопия пишется сама (срок — в настройках); при сохранении остаётся копия прежнего файла."));

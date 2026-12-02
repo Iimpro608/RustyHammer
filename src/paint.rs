@@ -601,7 +601,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         }
         prop::note(ui, n);
     }
-    prop::note(ui, "Alt+щелчок по земле — взять её текстуру");
+    prop::note(ui, "Alt + {mouse:left} по земле — взять её текстуру");
 }
 
 fn name_of_in(t: &crate::sculpt::SculptUi, tex: &str) -> String {

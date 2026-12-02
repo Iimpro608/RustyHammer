@@ -395,7 +395,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         prop::title(ui, "Наклейка");
-        prop::note(ui, "Выберите картинку и щёлкните по стене, полу или земле. Потяните, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её.");
+        prop::note(ui, "Выберите картинку и щёлкните {mouse:left} по стене, полу или земле. Протяните {mouse:drag}, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её.");
         if let Some(s) = u.decal.sel.clone() {
             prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
             if s.lost {

@@ -139,7 +139,7 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
         icons::paint(ui.painter(), r, Icon::Select, theme::TEXT_FAINT, &u.icons);
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Ничего не выбрано").color(TEXT_DIM).size(15.0));
-        ui.label(theme::faint("щелчок по вещи или значку на карте"));
+        ui.label(theme::faint(crate::cmds::fill("{mouse:left} по вещи или значку на карте — выбрать")));
         if !clip.ents.is_empty() {
             ui.label(theme::faint(format!("в буфере {} — {} у курсора", clip.ents.len(), cmds::kt(Cmd::Paste))));
         }
@@ -168,7 +168,7 @@ pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
             let ir = egui::Rect::from_center_size(r.center_top() + vec2(0.0, 24.0), vec2(28.0, 28.0));
             icons::paint(p, ir, k.icon, Color32::from_rgb(col[0], col[1], col[2]), &u.icons);
             p.text(r.center_bottom() - vec2(0.0, 6.0), egui::Align2::CENTER_BOTTOM, k.label, egui::FontId::proportional(12.0), if on { theme::TEXT } else { TEXT_DIM });
-            let resp = resp.on_hover_text(k.hint);
+            let resp = resp.on_hover_text(crate::cmds::fill(k.hint));
             theme::mark(ui.ctx(), format!("lamp:kind:{}", k.key), resp.rect);
             if resp.clicked() {
                 u.lamp.pick(k.kind);
@@ -197,9 +197,9 @@ pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
         super::prop::slider(ui, "lamp:reach", &mut u.lamp.reach_m, 2.0..=30.0, 0.5, " м");
     });
     super::prop::note(ui, if u.lamp.kind == crate::lamp::Kind::Window {
-        "Щелчок по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
+        "Щёлкните {mouse:left} по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
     } else {
-        "Щелчок по земле или полу ставит источник. Шар у курсора — докуда достанет свет"
+        "Щёлкните {mouse:left} по земле или полу — там встанет источник. Шар у курсора — докуда достанет свет"
     });
 }
 

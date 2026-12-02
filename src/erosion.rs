@@ -266,7 +266,7 @@ pub fn card(ui: &mut bevy_egui::egui::Ui, t: &mut crate::sculpt::SculptUi) {
                 let r = ui.colored_label(theme::ACCENT, s.as_str());
                 theme::mark(ui.ctx(), "erode:said", r.rect);
             }
-            prop::note(ui, "Щелчок по склону · сила — как долго осыпается");
+            prop::note(ui, "{mouse:left} по склону · сила — как долго осыпается");
         }
     }
 }

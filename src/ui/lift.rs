@@ -208,8 +208,8 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         lines.push(("мышь вверх — выше, вниз — ниже · основание стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if hints {
         let line = match which {
-            Which::Block => format!("тяните — блок · зажмите Alt и ведите мышь вверх-вниз — высота блока ({}) · Esc — хватит", words(u.block_height)),
-            _ => "щелчок — поставить на землю · поднять выше — потом, стрелкой вверх · Esc — хватит".into(),
+            Which::Block => crate::cmds::fill(&format!("{{mouse:drag}} — блок · зажмите Alt и ведите мышь вверх-вниз — высота блока ({}) · Esc — хватит", words(u.block_height))),
+            _ => crate::cmds::fill("{mouse:left} — поставить на землю · поднять выше — потом, стрелкой вверх · Esc — хватит"),
         };
         lines.push((line, theme::OVER_VIEW_DIM, 12.0));
     }

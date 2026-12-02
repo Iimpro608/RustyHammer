@@ -680,7 +680,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(420.0);
             ui.label(egui::RichText::new("Создать воду").strong());
-            ui.label(theme::dim("Протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама."));
+            ui.label(theme::dim(crate::cmds::fill("Протяните {mouse:drag} прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.")));
             ui.horizontal(|ui| {
                 ui.label("Глубина");
                 let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));

@@ -321,7 +321,7 @@ pub fn hover_label(ctx: &egui::Context, u: &UiState, ed: &editor::Editor, cat: O
     };
     let mut text = title(ed, cat, first);
     if let Some(c) = cyc {
-        text = format!("{text}   ·   {} из {} — щелчок: следующее", c.cur + 1, c.ids.len());
+        text = crate::cmds::fill(&format!("{text}   ·   {} из {} — {{mouse:left}}: следующее", c.cur + 1, c.ids.len()));
     }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "hover_label".into()));
     let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), TEXT);

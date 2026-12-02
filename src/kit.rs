@@ -311,7 +311,7 @@ fn row_handles(
             p.circle_filled(r.center(), size * 0.5, if hot { accent } else { egui::Color32::from_rgba_unmultiplied(30, 26, 22, 230) });
             p.circle_stroke(r.center(), size * 0.5, egui::Stroke::new(2.0, accent));
             p.text(r.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(18.0), if hot { egui::Color32::BLACK } else { accent });
-            let resp = resp.on_hover_text("Потяните — продолжить ряд такими же");
+            let resp = resp.on_hover_text(crate::cmds::fill("{mouse:drag} — продолжить ряд такими же"));
             if resp.drag_started() {
                 *pull = Some(Pull { id, centre, dir: d, len, count: 0 });
             }

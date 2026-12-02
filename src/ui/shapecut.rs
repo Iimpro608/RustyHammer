@@ -399,7 +399,7 @@ fn size_text(s: &ShapeUi) -> Option<String> {
         let d = (p[0] - l[0]).hypot(p[1] - l[1]);
         let mut t = format!("точек {} · эта линия {} м · {d:.0} ед.", s.points.len(), metres(d));
         if s.points.len() >= 3 {
-            t += "\nщелчок по первой точке, Enter или двойной щелчок — замкнуть";
+            t += "\n{mouse:left} по первой точке, Enter или {mouse:double} — замкнуть";
         }
         return Some(t);
     }
@@ -431,11 +431,11 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         (Some(t), None) => (t, false),
         (None, Some(w)) => (w.clone(), true),
         (None, None) if s.outline.is_some() => ("Выберите на карточке, что сделать с формой".into(), false),
-        (None, None) => (if s.kind == Kind::Points { "Щёлкайте точки на грани блока".to_string() } else { format!("{}: нажмите в середине на грани и тяните", s.kind.label()) }, false),
+        (None, None) => (if s.kind == Kind::Points { "Щёлкайте {mouse:left} точки на грани блока".to_string() } else { format!("{}: протяните {{mouse:drag}} от середины формы на грани", s.kind.label()) }, false),
     };
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("shape_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
+    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);
@@ -495,10 +495,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         _ => {}
     }
     let how = match u.shape.kind {
-        Kind::Points => "Щёлкайте углы формы на грани блока — по сетке. Замкнуть: щелчок по первой точке, Enter или двойной щелчок. Backspace — убрать последнюю точку, Esc — сбросить.",
-        _ => "Нажмите в середине будущей формы на грани блока и тяните — размер идёт по сетке и виден у курсора. Ctrl — без сетки. Правая кнопка — сбросить.",
+        Kind::Points => "Щёлкайте {mouse:left} углы формы на грани блока — по сетке. Замкнуть: {mouse:left} по первой точке, Enter или {mouse:double}. Backspace — убрать последнюю точку, Esc — сбросить.",
+        _ => "Протяните {mouse:drag} от середины будущей формы на грани блока — размер идёт по сетке и виден у курсора. Ctrl — без сетки. {mouse:right} — сбросить.",
     };
-    ui.label(theme::faint(how));
+    ui.label(theme::faint(crate::cmds::fill(how)));
     let ready = u.shape.outline.is_some();
     if ready {
         ui.add_space(4.0);

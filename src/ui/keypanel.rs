@@ -28,23 +28,23 @@ pub struct Table {
 }
 
 /// What modifiers and keys do inside each tool state, as the tools read them.
-const FRAME: &[(&str, &str)] = &[("Shift", "добавить к выбранному"), ("Ctrl", "убрать из выбранного"), ("вправо / влево", "только целиком внутри / всё, что задето")];
-const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или ПКМ", "вернуть как было")];
-const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке"), ("Esc или ПКМ", "вернуть как было")];
-const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или ПКМ", "вернуть как было")];
-const BLOCK: &[(&str, &str)] = &[("тянуть по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
-const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить", "поставить блок")];
-const PLACE: &[(&str, &str)] = &[("щелчок", "поставить на землю"), ("колесо или Z / X", "повернуть"), ("Esc", "хватит")];
-const LIGHT: &[(&str, &str)] = &[("щелчок", "поставить свет"), ("Esc", "хватит")];
-const TERRAIN: &[(&str, &str)] = &[("тянуть по земле", "лепить"), ("колесо", "размер кисти"), ("Shift + колесо", "сила"), ("Esc", "хватит")];
-const FOLIAGE: &[(&str, &str)] = &[("тянуть по земле", "сажать"), ("Shift", "стирать"), ("Alt + щелчок", "взять модель с карты"), ("колесо", "размер кисти"), ("Esc", "хватит")];
-const CLIP: &[(&str, &str)] = &[("щелчок", "выбрать блок"), ("тянуть поперёк", "линия разреза"), ("Esc", "хватит")];
-const CUTOUT: &[(&str, &str)] = &[("тянуть по стене", "проём"), ("Ctrl", "без сетки"), ("ПКМ", "отменить проём"), ("Esc", "хватит")];
-const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("ПКМ", "отменить начатое"), ("Esc", "хватит")];
+const FRAME: &[(&str, &str)] = &[("Shift", "добавить к выбранному"), ("Ctrl", "убрать из выбранного"), ("{mouse:drag} вправо / влево", "только целиком внутри / всё, что задето")];
+const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или {mouse:right}", "вернуть как было")];
+const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке"), ("Esc или {mouse:right}", "вернуть как было")];
+const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или {mouse:right}", "вернуть как было")];
+const BLOCK: &[(&str, &str)] = &[("{mouse:drag} по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
+const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить кнопку", "поставить блок")];
+const PLACE: &[(&str, &str)] = &[("{mouse:left}", "поставить на землю"), ("{mouse:wheel} или Z / X", "повернуть"), ("Esc", "хватит")];
+const LIGHT: &[(&str, &str)] = &[("{mouse:left}", "поставить свет"), ("Esc", "хватит")];
+const TERRAIN: &[(&str, &str)] = &[("{mouse:drag} по земле", "лепить"), ("{mouse:wheel}", "размер кисти"), ("Shift + {mouse:wheel}", "сила"), ("Esc", "хватит")];
+const FOLIAGE: &[(&str, &str)] = &[("{mouse:drag} по земле", "сажать"), ("Shift", "стирать"), ("Alt + {mouse:left}", "взять модель с карты"), ("{mouse:wheel}", "размер кисти"), ("Esc", "хватит")];
+const CLIP: &[(&str, &str)] = &[("{mouse:left}", "выбрать блок"), ("{mouse:drag} поперёк", "линия разреза"), ("Esc", "хватит")];
+const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить проём"), ("Esc", "хватит")];
+const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
-const SELECT: &[(&str, &str)] = &[("щелчок", "выбрать"), ("тянуть по пустому", "рамка: выбрать много"), ("Shift + щелчок", "добавить или убрать"), ("ПКМ + W A S D", "лететь")];
-const SELECTED: &[(&str, &str)] = &[("Shift + щелчок", "добавить или убрать"), ("Alt + щелчок", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + щелчок", "добавить блок")];
+const SELECT: &[(&str, &str)] = &[("{mouse:left}", "выбрать"), ("{mouse:drag} по пустому", "рамка: выбрать много"), ("Shift + {mouse:left}", "добавить или убрать"), ("{mouse:rdrag} + W A S D", "лететь")];
+const SELECTED: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить или убрать"), ("Alt + {mouse:left}", "копия сюда")];
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок")];
 
 /// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
 /// «Настройки» shows them as they are and does not change them.
@@ -68,7 +68,7 @@ pub const FIXED: &[(&str, &[(&str, &str)])] = &[
 const IDLE_CMDS: &[Cmd] = &[Cmd::ToolMove, Cmd::ToolRotate, Cmd::ToolPlace, Cmd::Undo, Cmd::Save, Cmd::Palette];
 
 fn rows(fixed: &[(&str, &str)]) -> Vec<Row> {
-    fixed.iter().map(|(k, w)| Row { keys: k.to_string(), what: w.to_string() }).collect()
+    fixed.iter().map(|(k, w)| Row { keys: cmds::fill(k), what: cmds::fill(w) }).collect()
 }
 
 /// The command rows: each command's own key in the preset in use, when it has one and works now.

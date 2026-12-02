@@ -35,7 +35,7 @@ pub struct KindInfo {
 pub const KINDS: [KindInfo; 4] = [
     KindInfo { kind: Kind::Lantern, key: "lantern", label: "Фонарь", hint: "Тёплый огонёк у двери, на столе, у телеги", icon: Icon::LampLantern, brightness: 120.0, warmth: 0.75, reach_m: 6.0, lift: 40.0 },
     KindInfo { kind: Kind::Torch, key: "torch", label: "Факел", hint: "Рыжий огонь на стене или у костра, светит дальше фонаря", icon: Icon::LampTorch, brightness: 220.0, warmth: 0.9, reach_m: 9.0, lift: 64.0 },
-    KindInfo { kind: Kind::Window, key: "window", label: "Свет из окна", hint: "Холодный лунный свет в комнату: щёлкните по стене у окна изнутри", icon: Icon::LampWindow, brightness: 260.0, warmth: 0.2, reach_m: 8.0, lift: 0.0 },
+    KindInfo { kind: Kind::Window, key: "window", label: "Свет из окна", hint: "Холодный лунный свет в комнату: щёлкните {mouse:left} по стене у окна изнутри", icon: Icon::LampWindow, brightness: 260.0, warmth: 0.2, reach_m: 8.0, lift: 0.0 },
     KindInfo { kind: Kind::Street, key: "street", label: "Уличный фонарь", hint: "Высокий фонарь над дорогой или площадью, светит широко", icon: Icon::LampStreet, brightness: 380.0, warmth: 0.65, reach_m: 14.0, lift: 128.0 },
 ];
 

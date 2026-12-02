@@ -552,7 +552,8 @@ fn kt_in(b: &Binds, c: Cmd) -> String {
     b.keys(c).first().map(key_name).unwrap_or_else(|| format!("«{}»", def(c).label))
 }
 
-/// `{key:edit.undo}` in a text (lessons, the guide) becomes that command's key now.
+/// `{key:edit.undo}` in a text (lessons, the guide) becomes that command's key now, `{mouse:left}` the mouse
+/// emblem (`crate::mouse`).
 pub fn fill(text: &str) -> String {
     fill_in(&active(), text)
 }
@@ -581,7 +582,7 @@ fn fill_in(b: &Binds, text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    crate::mouse::fill(&out)
 }
 
 pub fn keys_of(c: Cmd, set: &Settings) -> Vec<Key> {

@@ -1027,12 +1027,12 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
         let mut u = world.resource_mut::<BuildUi>();
         u.readout = None;
         u.hint = match (&sel, hot) {
-            (None, _) if plain.is_some() => "простой брусок · щелчок мимо — снять выбор · Esc — выйти".into(),
-            (None, _) => "щелчок по постройке — править её · Esc — выйти".into(),
-            (Some(_), Some(Handle::Top)) => "тяните вверх или вниз — высота стены".into(),
-            (Some(_), Some(Handle::Mid)) => "тяните — сдвинуть целиком".into(),
-            (Some(_), Some(_)) => "тяните — переставить конец".into(),
-            (Some(_), None) => "тяните маркеры · Delete — убрать · щелчок мимо — снять выбор · Esc — выйти".into(),
+            (None, _) if plain.is_some() => "простой брусок · {mouse:left} мимо — снять выбор · Esc — выйти".into(),
+            (None, _) => "{mouse:left} по постройке — править её · Esc — выйти".into(),
+            (Some(_), Some(Handle::Top)) => "{mouse:drag} вверх или вниз — высота стены".into(),
+            (Some(_), Some(Handle::Mid)) => "{mouse:drag} — сдвинуть целиком".into(),
+            (Some(_), Some(_)) => "{mouse:drag} — переставить конец".into(),
+            (Some(_), None) => "{mouse:drag} маркеры · Delete — убрать · {mouse:left} мимо — снять выбор · Esc — выйти".into(),
         };
     }
     if f.left_down {
@@ -1165,5 +1165,5 @@ fn drag(world: &mut World, f: &Frame, mut g: EGrab, s: &Sel, p: &Part, release: 
     }
     let mut u = world.resource_mut::<BuildUi>();
     u.readout = readout;
-    u.hint = "отпустите — поставить · ПКМ — отмена · Ctrl — без привязки".into();
+    u.hint = "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки".into();
 }

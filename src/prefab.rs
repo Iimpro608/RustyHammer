@@ -24,6 +24,13 @@ pub enum PrefabReq {
         name: String,
         #[serde(default)]
         replace: Option<String>,
+        /// Save even with wires to things left out of it.
+        #[serde(default)]
+        keep_outside: bool,
+    },
+    /// Adds the named things to the selection: what the piece's wires reach and the piece lacks.
+    Include {
+        names: Vec<String>,
     },
     /// A copy standing with its bottom middle at `at` (Source), turned by `yaw` degrees.
     Place {
@@ -161,6 +168,16 @@ impl Parts {
             }
             p.solids.push((t.to_string(), owner));
         }
+        // a built part taken in part is a plain brush in the piece: its recipe would rebuild the whole of it
+        for (e, h) in p.owners.iter_mut() {
+            if h.get(crate::build::parts::KEY).is_some() {
+                let taken = p.solids.iter().filter(|(_, o)| *o == Some(*e)).count();
+                let all = doc.solids().filter(|(_, o)| o.entity() == Some(*e)).count();
+                if taken < all {
+                    h.remove(crate::build::parts::KEY);
+                }
+            }
+        }
         p
     }
 
@@ -200,14 +217,37 @@ impl Parts {
         (lo, hi)
     }
 
-    /// Everything moved and turned rigidly, as a move of the selection does it.
-    fn moved(&self, m: &Rigid) -> Parts {
+    /// Everything moved and turned rigidly, as a move of the selection does it; the recipes of built parts
+    /// with it. groups: the rooms get groups of their own (a copy), else they keep theirs.
+    fn moved(&self, m: &Rigid, mut groups: Option<(&mut HashMap<String, String>, &mut u64)>) -> Parts {
         let q = crate::brushes::src_m3_to_bevy_quat(&m.r);
+        let mut tags: HashMap<String, String> = HashMap::new();
+        let owners: BTreeMap<u64, Head> = self
+            .owners
+            .iter()
+            .map(|(id, h)| {
+                let mut h = h.clone();
+                crate::mech::carry_keys(&mut h, m);
+                if let Some(r) = h.get(crate::build::parts::KEY).map(str::to_string) {
+                    match crate::build::follow::carry_recipe(&r, m, groups.as_mut().map(|(a, b)| (&mut **a, &mut **b))) {
+                        Some((now, t)) => {
+                            h.set(crate::build::parts::KEY, now);
+                            tags.extend(t);
+                        }
+                        None => h.remove(crate::build::parts::KEY),
+                    }
+                }
+                (*id, h)
+            })
+            .collect();
         let points = self
             .points
             .iter()
             .map(|(id, e)| {
                 let mut e = e.clone();
+                if let Some(n) = e.get(crate::build::leaf::KEY).and_then(|t| tags.get(t)).cloned() {
+                    e.set(crate::build::leaf::KEY, n);
+                }
                 if e.class().eq_ignore_ascii_case("func_useableladder") {
                     for k in ["point0", "point1"] {
                         if let Some(v) = e.vec3(k) {
@@ -226,15 +266,6 @@ impl Parts {
             })
             .collect();
         let solids = self.solids.iter().map(|(t, o)| (brushedit::transform(t, m), *o)).collect();
-        let owners = self
-            .owners
-            .iter()
-            .map(|(id, h)| {
-                let mut h = h.clone();
-                crate::mech::carry_keys(&mut h, m);
-                (*id, h)
-            })
-            .collect();
         Parts { points, solids, owners }
     }
 
@@ -286,7 +317,8 @@ impl Parts {
 pub fn action(world: &mut World, r: PrefabReq) -> ActionResult {
     match r {
         PrefabReq::List => Ok(json!(items().iter().map(item_json).collect::<Vec<_>>())),
-        PrefabReq::Save { name, replace } => save(world, &name, replace.as_deref()),
+        PrefabReq::Save { name, replace, keep_outside } => save(world, &name, replace.as_deref(), keep_outside),
+        PrefabReq::Include { names } => include(world, &names),
         PrefabReq::Place { slug, at, yaw } => place(world, &slug, at, yaw),
         PrefabReq::Rename { slug, name } => {
             let name = name.trim().to_string();
@@ -369,7 +401,7 @@ fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
     (ids, brushes)
 }
 
-fn save(world: &mut World, name: &str, replace: Option<&str>) -> ActionResult {
+fn save(world: &mut World, name: &str, replace: Option<&str>, keep_outside: bool) -> ActionResult {
     let name = name.trim();
     if name.is_empty() {
         return Err("Назовите заготовку".into());
@@ -388,6 +420,12 @@ fn save(world: &mut World, name: &str, replace: Option<&str>) -> ActionResult {
     if let Some(s) = replace {
         file_of(s)?;
     }
+    let links = outside(&parts, &world.resource::<Editor>().doc);
+    if !links.is_empty() && !keep_outside {
+        let v = json!({"saved": false, "outside": links.iter().map(|l| json!({"from": l.from, "target": l.target, "shown": l.shown})).collect::<Vec<_>>()});
+        *OUTSIDE.lock().unwrap() = Some(Outside { name: name.to_string(), replace: replace.map(str::to_string), links });
+        return Ok(v);
+    }
     let slug = write(&parts, name, replace, &nl)?;
     let n = parts.things();
     world.resource_mut::<crate::actions::Actions>().last_ui = Some(format!("Заготовка «{name}» запомнена: она в каталоге, в «Моих заготовках»"));
@@ -398,7 +436,7 @@ fn save(world: &mut World, name: &str, replace: Option<&str>) -> ActionResult {
 fn write(parts: &Parts, name: &str, replace: Option<&str>, nl: &str) -> Result<String, String> {
     let (lo, hi) = parts.bounds();
     let anchor = [((lo[0] + hi[0]) / 2.0).round(), ((lo[1] + hi[1]) / 2.0).round(), lo[2].round()];
-    let at_zero = parts.moved(&Rigid::translate([-anchor[0], -anchor[1], -anchor[2]]));
+    let at_zero = parts.moved(&Rigid::translate([-anchor[0], -anchor[1], -anchor[2]]), None);
     let d = dir();
     std::fs::create_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
     let slug = replace.map(str::to_string).unwrap_or_else(|| slug_for(name));
@@ -426,13 +464,17 @@ fn place(world: &mut World, slug: &str, at: [f64; 3], yaw: f64) -> ActionResult 
     let name = items().iter().find(|i| i.slug == slug).map_or_else(|| slug.to_string(), |i| i.name.clone());
     let at = [at[0].round(), at[1].round(), at[2].round()];
     let m = Rigid { r: Rigid::rot_z(yaw, [0.0; 3]).r, t: at, lock: true };
-    let mut parts = Parts::whole(&src).moved(&m);
+    let mut groups = HashMap::new();
+    let mut next = crate::build::follow::free_group(world);
+    let mut parts = Parts::whole(&src).moved(&m, Some((&mut groups, &mut next)));
 
     let mut ents: Vec<(u64, Option<Ent>)> = Vec::new();
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
     let mut new_points = Vec::new();
     let mut new_solids = Vec::new();
-    let mut linked = false;
+    // a wire inside the copy now aimed at the copy: the words of its two ends
+    let mut inner: Option<(&'static str, &'static str)> = None;
+    let mut missing: Vec<String> = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         // names of their own, shared where the originals shared one, and the wiring between the copies
@@ -463,22 +505,37 @@ fn place(world: &mut World, slug: &str, at: [f64; 3], yaw: f64) -> ActionResult 
         }
         let map = crate::mech::copied_names(&src, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
         let (nl, sep) = (ed.doc.line_break().to_string(), ed.doc.output_sep());
+        let word_of_name = |n: &str| heads.iter().find(|(_, h)| h.get("targetname").is_some_and(|t| t.eq_ignore_ascii_case(n))).map(|(_, h)| crate::mech::word_of(h));
+        let mut note = |from: &'static str, conn: &str| {
+            if inner.is_none() {
+                inner = crate::outputs::rows(conn).iter().find_map(|r| map.values().any(|v| v.eq_ignore_ascii_case(&r.target)).then(|| word_of_name(&r.target)).flatten()).map(|to| (from, to));
+            }
+        };
         for (_, e) in parts.points.iter_mut() {
             let conn = e.conn();
-            if !conn.is_empty() {
-                linked = true;
-                if !map.is_empty() {
-                    e.set_conn(&crate::mech::retarget(&conn, &map, &nl, sep));
-                }
+            if !conn.is_empty() && !map.is_empty() {
+                let now = crate::mech::retarget(&conn, &map, &nl, sep);
+                note(crate::mech::word_of(&Head { kv: e.kv.clone(), conn: String::new() }), &now);
+                e.set_conn(&now);
             }
             crate::mech::retarget_keys(&mut e.kv, &map);
         }
         for h in parts.owners.values_mut() {
-            linked |= !h.conn.is_empty();
-            if !map.is_empty() {
+            if !h.conn.is_empty() && !map.is_empty() {
                 h.conn = crate::mech::retarget(&h.conn, &map, &nl, sep);
+                note(crate::mech::word_of(h), &h.conn);
             }
             crate::mech::retarget_keys(&mut h.kv, &map);
+        }
+        let inside = own_names(&parts);
+        let present: std::collections::HashSet<String> = ed.doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(str::to_ascii_lowercase)).collect();
+        for h in heads_of(&parts) {
+            for n in aims(&h) {
+                let l = n.to_ascii_lowercase();
+                if !inside.contains(&l) && !present.contains(&l) && !missing.iter().any(|m: &String| m.eq_ignore_ascii_case(&n)) {
+                    missing.push(n);
+                }
+            }
         }
         for (_, e) in &parts.points {
             let id = ed.doc.alloc_id();
@@ -514,12 +571,99 @@ fn place(world: &mut World, slug: &str, at: [f64; 3], yaw: f64) -> ActionResult 
         world.resource_mut::<Selection>().ids = new_points.iter().copied().collect();
     }
     let mut v = json!({"slug": slug, "things": new_points, "brushes": new_solids, "at": at, "yaw": yaw});
-    if linked {
-        v["notice"] = json!("Копия связана внутри себя, как заготовка: у её частей свои имена, остальную карту она не трогает");
+    let mut said: Vec<String> = Vec::new();
+    if let Some((from, to)) = inner {
+        said.push(match (from, to) {
+            ("Кнопка", "Дверь") => "Кнопка в копии открывает дверь в копии, а не в оригинале".to_string(),
+            (f, _) => format!("{f} в копии управляет частями копии, а не оригиналом"),
+        });
     }
+    if !missing.is_empty() {
+        let list = missing.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ");
+        said.push(format!("Связь копии с {list} пустая: на этой карте такого нет"));
+    }
+    if !said.is_empty() {
+        v["notice"] = json!(said.join(". "));
+    }
+    v["missing"] = json!(missing);
     Ok(v)
 }
 
+/// A wire from the piece to a thing on the map the piece does not take along.
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub from: &'static str,
+    pub target: String,
+    pub shown: String,
+}
+
+/// The piece about to be saved and the wires it would lose, for the window to ask about.
+pub struct Outside {
+    pub name: String,
+    pub replace: Option<String>,
+    pub links: Vec<Link>,
+}
+
+pub static OUTSIDE: Mutex<Option<Outside>> = Mutex::new(None);
+
+fn heads_of(parts: &Parts) -> Vec<Head> {
+    parts.points.iter().map(|(_, e)| Head { kv: e.kv.clone(), conn: e.conn() }).chain(parts.owners.values().cloned()).collect()
+}
+
+/// Names the piece's wires and name keys point at, with the word of the thing they start from.
+fn aims(h: &Head) -> Vec<String> {
+    let mut v: Vec<String> = crate::outputs::rows(&h.conn).into_iter().map(|r| r.target).collect();
+    v.extend(crate::mech::NAME_REFS.iter().filter_map(|k| h.get(k).map(str::to_string)));
+    v.retain(|n| !n.is_empty() && !n.starts_with('!') && !n.contains('*'));
+    v
+}
+
+fn own_names(parts: &Parts) -> std::collections::HashSet<String> {
+    heads_of(parts).iter().filter_map(|h| h.get("targetname").map(str::to_ascii_lowercase)).filter(|n| !n.is_empty()).collect()
+}
+
+/// What the piece's wires reach on this map that the piece does not hold.
+fn outside(parts: &Parts, doc: &Doc) -> Vec<Link> {
+    let inside = own_names(parts);
+    let mut out: Vec<Link> = Vec::new();
+    for h in heads_of(parts) {
+        for n in aims(&h) {
+            let low = n.to_ascii_lowercase();
+            if inside.contains(&low) || out.iter().any(|l| l.target.eq_ignore_ascii_case(&n)) {
+                continue;
+            }
+            // a wire that is already empty on this map is not lost by leaving the piece
+            let Some((_, t)) = doc.heads().into_iter().find(|(_, t)| t.get("targetname").is_some_and(|x| x.eq_ignore_ascii_case(&n))) else { continue };
+            out.push(Link { from: crate::mech::word_of(&h), target: n.clone(), shown: crate::mech::shown_name(&t) });
+        }
+    }
+    out
+}
+
+/// The plain sentence for a lost wire.
+pub fn link_text(l: &Link) -> String {
+    format!("{} в заготовке связана с «{}» — этого нет в заготовке. Добавьте в выделение, иначе на другой карте связь останется пустой.", l.from, l.shown)
+}
+
+fn include(world: &mut World, names: &[String]) -> ActionResult {
+    let (points, solids): (Vec<u64>, Vec<u64>) = {
+        let ed = world.resource::<Editor>();
+        let want = |h: &Head| h.get("targetname").is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)));
+        let points = ed.doc.points().filter(|(_, e)| want(&Head { kv: e.kv.clone(), conn: String::new() })).map(|(id, _)| id).collect();
+        let owners: Vec<u64> = ed.doc.heads().into_iter().filter(|(id, h)| !ed.doc.is_point(*id) && want(h)).map(|(id, _)| id).collect();
+        let solids = ed.doc.solids().filter(|(_, o)| o.entity().is_some_and(|e| owners.contains(&e))).map(|(id, _)| id).collect();
+        (points, solids)
+    };
+    let before = world.resource::<Selection>().ids.clone();
+    if !solids.is_empty() {
+        let first = solids.first().copied();
+        crate::brushes::select(world, solids.clone(), true, first, None);
+    }
+    let mut s = world.resource_mut::<Selection>();
+    s.ids = before;
+    s.ids.extend(points.iter().copied());
+    Ok(json!({"things": points, "brushes": solids}))
+}
 // ------------------------------------------------------------------------------------------ picture
 
 /// A small drawing of the prefab seen from above and aside: every block as a box, the things as dots.
@@ -627,18 +771,28 @@ mod tests {
     const ROOM: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n\tsolid\n\t{\n\t\t\"id\" \"2\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"3\"\n\t\t\t\"plane\" \"(100 200 16) (164 200 16) (164 136 16)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"4\"\n\t\t\t\"plane\" \"(100 136 0) (164 136 0) (164 200 0)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"5\"\n\t\t\t\"plane\" \"(100 200 16) (100 136 16) (100 136 0)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"6\"\n\t\t\t\"plane\" \"(164 200 0) (164 136 0) (164 136 16)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"7\"\n\t\t\t\"plane\" \"(164 200 16) (100 200 16) (100 200 0)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(164 136 0) (100 136 0) (100 136 16)\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}\n\t}\n}\nentity\n{\n\t\"id\" \"10\"\n\t\"classname\" \"info_player_start\"\n\t\"angles\" \"0 90 0\"\n\t\"origin\" \"132 168 16\"\n}\n";
 
     #[test]
+    fn wires_out_of_the_piece_are_found() {
+        let map = format!("{ROOM}entity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_door\"\n\t\"targetname\" \"vorota_1\"\n}}\nentity\n{{\n\t\"id\" \"21\"\n\t\"classname\" \"logic_relay\"\n\t\"targetname\" \"r1\"\n\tconnections\n\t{{\n\t\t\"OnTrigger\" \"vorota_1,Open,,0,-1\"\n\t\t\"OnTrigger\" \"r1,Kill,,0,-1\"\n\t\t\"OnTrigger\" \"nowhere,Open,,0,-1\"\n\t\t\"OnTrigger\" \"!activator,Use,,0,-1\"\n\t}}\n\t\"origin\" \"0 0 0\"\n}}\n");
+        let doc = Doc::from_text(PathBuf::from("m.vmf"), map).unwrap();
+        let p = Parts::of(&doc, &[21], &[]);
+        let out = outside(&p, &doc);
+        assert_eq!(out.iter().map(|l| l.target.as_str()).collect::<Vec<_>>(), vec!["vorota_1"]);
+        assert!(link_text(&out[0]).contains("«vorota_1»"));
+        assert!(outside(&Parts::of(&doc, &[20, 21], &[]), &doc).is_empty());
+    }
+    #[test]
     fn parts_stand_on_their_bottom_middle() {
         let doc = Doc::from_text(PathBuf::from("t.vmf"), ROOM.to_string()).unwrap();
         let p = Parts::whole(&doc);
         assert_eq!(p.bounds(), ([100.0, 136.0, 0.0], [164.0, 200.0, 16.0]));
-        let z = p.moved(&Rigid::translate([-132.0, -168.0, 0.0]));
+        let z = p.moved(&Rigid::translate([-132.0, -168.0, 0.0]), None);
         assert_eq!(z.bounds(), ([-32.0, -32.0, 0.0], [32.0, 32.0, 16.0]));
         let back = Doc::from_text(PathBuf::from("z.vmf"), z.text("\n")).unwrap();
         let again = Parts::whole(&back);
         assert_eq!(again.solids.len(), 1);
         assert_eq!(again.points[0].1.vec3("origin"), Some([0.0, 0.0, 16.0]));
         // a quarter turn about the vertical turns what the spawn faces too
-        let turned = again.moved(&Rigid { r: Rigid::rot_z(90.0, [0.0; 3]).r, t: [500.0, 0.0, 0.0], lock: true });
+        let turned = again.moved(&Rigid { r: Rigid::rot_z(90.0, [0.0; 3]).r, t: [500.0, 0.0, 0.0], lock: true }, None);
         assert_eq!(turned.points[0].1.vec3("origin"), Some([500.0, 0.0, 16.0]));
         let a: Vec<f32> = turned.points[0].1.get("angles").unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
         assert!((a[1].rem_euclid(360.0) - 180.0).abs() < 0.01, "{a:?}");

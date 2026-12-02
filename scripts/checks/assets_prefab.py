@@ -15,7 +15,8 @@ tag = f'prefab_{str(scale).replace(".", "")}'
 install_copy()
 PREF = W + '/lad/RustyHammer/prefabs'
 shutil.rmtree(PREF, ignore_errors=True)
-DOORM = 'METAL/METALDOOR001'
+DOORM = 'CONCRETE/CONCRETEFLOOR001A'
+TOPM = 'DEV/DEV_MEASUREGENERIC01B'
 
 
 def brush_ent(eid, cls, keys, solid, conn=''):
@@ -24,97 +25,10 @@ def brush_ent(eid, cls, keys, solid, conn=''):
     return f'entity\n{{\n\t"id" "{eid}"\n\t"classname" "{cls}"\n{k}{c}{solid}}}\n'
 
 
-EXTRA = (brush_ent(400, 'func_door', [('targetname', 'door_a'), ('speed', '100'), ('movedir', '0 0 0'), ('wait', '4'), ('spawnflags', '0')], box(200, 200, 0, 264, 216, 16, DOORM, 40))
+EXTRA = (brush_ent(400, 'func_door', [('targetname', 'door_a'), ('speed', '100'), ('movedir', '0 0 0'), ('wait', '4'), ('spawnflags', '0')], box(200, 200, 0, 264, 216, 16, DOORM, 40).replace(DOORM, TOPM, 1))
          + brush_ent(401, 'func_button', [('targetname', 'btn_a'), ('speed', '5'), ('wait', '3'), ('spawnflags', '256')], box(300, 200, 0, 332, 232, 16, WALL, 41),
                      '\t\t"OnPressed" "door_a,Open,,0,-1"\n\t\t"OnPressed" "lamp_a,Toggle,,0,-1"\n'))
 
-
-def ents_of(text):
-    out = []
-    for m in re.finditer(r'^entity\r?\n\{\r?\n(.*?)^\}\r?\n', text, re.S | re.M):
-        body = m.group(0)
-        keys = {}
-        depth = 0
-        for line in body.splitlines()[2:]:
-            s = line.strip()
-            if s == '{':
-                depth += 1
-            elif s == '}':
-                depth -= 1
-            elif depth == 0:
-                kv = re.match(r'^"([^"]*)" "([^"]*)"$', s)
-                if kv:
-                    keys.setdefault(kv.group(1), kv.group(2))
-        pts = [tuple(float(v) for v in p.split()) for p in re.findall(r'\(([-\d.e ]+)\)', ''.join(re.findall(r'"plane" "([^"]+)"', body)))]
-        bb = None
-        if pts:
-            bb = ([min(p[k] for p in pts) for k in range(3)], [max(p[k] for p in pts) for k in range(3)])
-        cm = re.search(r'connections\r?\n\t\{\r?\n(.*?)\t\}', body, re.S)
-        conn = re.findall(r'"([^"]+)" "([^"]+)"', cm.group(1)) if cm else []
-        out.append({'class': keys.get('classname', ''), 'keys': keys, 'box': bb, 'conn': conn, 'body': body})
-    return out
-
-
-def of(E, c):
-    return [e for e in E if e['class'] == c]
-
-
-def mid(bb):
-    return [(bb[0][k] + bb[1][k]) / 2 for k in range(3)]
-
-
-def size(bb):
-    return [bb[1][k] - bb[0][k] for k in range(3)]
-
-
-def wait(pred, what, timeout=30):
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if pred():
-            return True
-        time.sleep(0.2)
-    check(False, f'timed out: {what}')
-    return False
-
-
-def floor_map(ed):
-    """Window point of a floor point, from where the «Броня» ghost lands under two pointer positions."""
-    ed.click('seg:Вещи', frames=4)
-    ed.click('seg:Каталог', frames=6)
-    ed.click('cat:game', frames=6)
-    ed.click('thing:kind:armor', frames=4)
-    v = ed.view()
-    cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
-
-    def ghost_at(x, y):
-        ed.inp({'move': [x, y]}, frames=4)
-        return (ed.call(cmd='ui').get('thing') or {}).get('ghost')
-    # two pointer spots where the ghost lies on the floor itself, not on the light or a block
-    good = []
-    for dx, dy in ((-60, -60), (100, 50), (-120, 60), (140, -80), (40, 120), (-160, -120), (200, 100)):
-        g = ghost_at(cx + dx, cy + dy)
-        if g and abs(g[2]) < 1:
-            good.append((cx + dx, cy + dy, g))
-    good.sort(key=lambda s: s[0])
-    check(len(good) >= 2, f'the ghost lies on the floor where it is measured: {len(good)}')
-    (x0, y0, g0), (x1, y1, g1) = good[0], good[-1]
-    kx, ky = (g1[0] - g0[0]) / (x1 - x0), (g1[1] - g0[1]) / (y1 - y0)
-    ed.key('Escape', frames=3)
-    ed.key('Escape', frames=3)
-    return lambda x, y: [x0 + (x - g0[0]) / kx, y0 + (y - g0[1]) / ky]
-
-
-def hold_and_put(ed, screen, slug, x, y, turns):
-    ed.click('seg:Вещи', frames=4)
-    ed.click('seg:Каталог', frames=6)
-    ed.click('cat:prefabs', frames=6)
-    ed.click(f'prefab:item:{slug}', frames=4)
-    ed.inp({'move': screen(x, y)}, frames=6)
-    for _ in range(turns):
-        ed.key('r', frames=3)
-    rep = ed.call(cmd='ui').get('prefab') or {}
-    ed.inp({'click': 'left'}, frames=10)
-    return rep
 
 
 vmf = make_map('rhpref', EXTRA, roof=False)
@@ -185,6 +99,12 @@ try:
             if 'movedir' in o['keys']:
                 a0, a1 = [float(v) for v in o['keys']['movedir'].split()], [float(v) for v in c['keys']['movedir'].split()]
                 check(abs((a1[1] - a0[1]) % 360 - 90) < 0.01, f'the {what} opens the way it turned: movedir {a0} -> {a1}')
+            check(o['mats'] == c['mats'], f'the {what} copy has the same materials face by face: {c["mats"]}')
+            ed.call(cmd='brush', op='select', ids=o['solids'])
+            m0 = ed.call(cmd='brush', op='info').get('materials')
+            ed.call(cmd='brush', op='select', ids=c['solids'])
+            m1 = ed.call(cmd='brush', op='info').get('materials')
+            check(m0 == m1 and m0, f'the editor shows the {what} copy in the same materials: {m1} vs {m0}')
             check(c['keys'].get('targetname') not in (None, '', o['keys'].get('targetname')), f'the {what} copy has a name of its own: {c["keys"].get("targetname")}')
         tg = [i.split(',')[0] for e, i in cb['conn'] if e == 'OnPressed']
         check(cd['keys']['targetname'] in tg and 'door_a' not in tg, f'the copied button opens the copied door: {tg} door {cd["keys"]["targetname"]}')
@@ -195,6 +115,13 @@ try:
         k0 = ed.call(cmd='io', op='get', ent=400)['kv']
         check(dict(k0).get('speed') == '100', f'the copy is independent: the original speed stays {dict(k0).get("speed")}')
 
+    ed.try_call(cmd='brush', op='clear')
+    ed.key('Escape', frames=3)
+    ed.call(cmd='camera', pos=[at[0] if at else 380, (at[1] if at else 98) - 120, 160], ang=[45, 90])
+    ed.settle(12)
+    ed.shot('2b_copy_close')
+    ed.call(cmd='camera', pos=[256, 256, 1100], ang=[89.9, 90])
+    ed.settle(8)
     # a second copy: names of its own again; one undo takes it all
     n_before = len(ed.call(cmd='io', op='list') or [])
     hold_and_put(ed, screen, slug, 150, 380, 0)

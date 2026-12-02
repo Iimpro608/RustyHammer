@@ -259,6 +259,16 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
         }
+        Cmd::WaterPoints | Cmd::FlatPoints | Cmd::FencePoints | Cmd::RoadPoints => {
+            let what = match c {
+                Cmd::WaterPoints => crate::shape::What::Water,
+                Cmd::FlatPoints => crate::shape::What::Flat,
+                Cmd::RoadPoints => crate::shape::What::Road,
+                _ => crate::shape::What::Fence,
+            };
+            drop(u);
+            world.resource_mut::<Actions>().push(crate::actions::Action::Shape(crate::shape::ShapeReq { op: "arm".into(), what: Some(what), ..Default::default() }));
+        }
         Cmd::WaterCreate => {
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Water(crate::water::WaterReq { op: "draw".into(), on: Some(true), ..Default::default() }));

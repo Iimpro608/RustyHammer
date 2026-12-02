@@ -351,7 +351,10 @@ pub fn apply(world: &mut World, over: Over, a: Vec2, b: Vec2, op: Op) {
             Op::Take => Action::Select { ids: Some(ids), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: false },
         });
     } else if op == Op::Take {
-        let gone: HashSet<u64> = c.blocks.iter().copied().collect();
+        let mut gone: HashSet<u64> = c.blocks.iter().copied().collect();
+        // a road or river by points leaves the selection whole, as it came in
+        let caught: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
+        gone.extend(crate::shape::wholes(world.resource::<crate::editor::Editor>(), &caught).into_iter().flat_map(|(_, own)| own));
         let left: Vec<u64> = held_blocks.iter().copied().filter(|b| !gone.contains(b)).collect();
         if left.len() != held_blocks.len() {
             let op = if left.is_empty() { "clear" } else { "select" };

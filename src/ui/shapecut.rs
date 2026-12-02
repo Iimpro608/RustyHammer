@@ -237,7 +237,9 @@ fn refresh_preview(world: &mut World, face: &Face) {
             n += 1;
             n
         };
-        if depth > 0.0 && outcome == Outcome::Hole { sc::cut_to_depth(text, face.plane.n, &outline, depth, &mut fresh) } else { sc::cut(text, face.plane.n, &outline, outcome, &mut fresh) }
+        if let Some(w) = crate::shape::by_points(ed, [face.brush]) {
+            Err(w.to_string())
+        } else if depth > 0.0 && outcome == Outcome::Hole { sc::cut_to_depth(text, face.plane.n, &outline, depth, &mut fresh) } else { sc::cut(text, face.plane.n, &outline, outcome, &mut fresh) }
     };
     let mut u = world.resource_mut::<UiState>();
     match res {

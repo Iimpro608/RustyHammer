@@ -708,10 +708,14 @@ pub fn apply_mixed_stroke(
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
+                let mut at: HashMap<u64, usize> = g.solids.iter().enumerate().map(|(i, o)| (o.id, i)).collect();
                 for c in sch {
-                    match g.solids.iter_mut().find(|o| o.id == c.id) {
-                        Some(o) => o.after = c.after,
-                        None => g.solids.push(c),
+                    match at.get(&c.id) {
+                        Some(&i) => g.solids[i].after = c.after,
+                        None => {
+                            at.insert(c.id, g.solids.len());
+                            g.solids.push(c);
+                        }
                     }
                 }
             }

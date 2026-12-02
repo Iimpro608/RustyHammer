@@ -2917,7 +2917,7 @@ fn ui_system(
                 (Tool::Place(_), Tool::Place(_)) => true,
                 (a, b) => a == b,
             };
-            let mode = toolgroups::mode_now(&t, u.terrain.brush, build_ui.kind);
+            let mode = toolgroups::mode_now(&t, u.terrain.brush, build_ui.kind, u.shape.hole);
             u.tg.follow(&t, mode);
             if let Some(g) = u.tg.req.take() {
                 u.tg.press(g, &mut run);
@@ -2971,7 +2971,11 @@ fn ui_system(
                     for id in &st.pinned {
                         let Some(d) = cmds::by_id(id) else { continue };
                         let label = more::short(d.cmd).unwrap_or(d.label);
-                        let active = more::tool_of(d.cmd).is_some_and(|tl| same(&tl));
+                        // «Отверстие» and «Вырезать форму» are one tool in two modes: the row held tells them apart
+                        let active = match toolgroups::holding(&t, mode) {
+                            Some(h) => h.cmd == d.cmd,
+                            None => more::tool_of(d.cmd).is_some_and(|tl| same(&tl)),
+                        };
                         // dimmed, without its key, while it has nothing to work on
                         let n = if sel.ids.is_empty() && cmds::brush_verb(d.cmd) { brush_count } else { sel.ids.len() };
                         let props = ed.as_ref().map_or(0, |e| sel.ids.iter().filter(|id| e.doc.get(**id).and_then(crate::scene::prop_model).is_some()).count());
@@ -3034,7 +3038,7 @@ fn ui_system(
     theme::mark(&ctx, "strip", tools_r.response.rect);
     {
         let mut run = Vec::new();
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         let row = if view.mode == crate::modes::Mode::All {
             // the row stays over the 3D view: over the right panel it covered the card under it
             let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
@@ -3708,7 +3712,7 @@ fn ui_system(
         actions.ui_report["frame"] = u.frame.json();
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
         actions.ui_report["texts"] = textaudit::report();
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height});

@@ -180,6 +180,8 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolCutout => u.tool = Tool::Cutout,
         Cmd::ToolShapeCut => {
             u.tg.mode_req = None;
+            // a shape put down in the other mode is not carried over, as «Отверстие» does the other way
+            u.shape.reset();
             u.shape.hole = false;
             u.tool = Tool::ShapeCut;
         }

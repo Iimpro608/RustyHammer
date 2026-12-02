@@ -533,6 +533,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             }
             ToolReq::Cutout => Tool::Cutout,
             ToolReq::ShapeCut => {
+                ui.shape.reset();
                 ui.shape.hole = false;
                 Tool::ShapeCut
             }

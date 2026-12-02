@@ -106,6 +106,9 @@ pub struct BrowserUi {
     pub big: bool,
     /// The rows changed: the large catalogue starts again from its top.
     big_top: bool,
+    /// The large catalogue was closed by a model taken from it: it comes back, at the same place, once that model
+    /// is placed or placing is given up.
+    pub big_back: bool,
 }
 
 impl Default for BrowserUi {
@@ -138,6 +141,7 @@ impl Default for BrowserUi {
             kit_focus: false,
             big: false,
             big_top: false,
+            big_back: false,
         }
     }
 }
@@ -754,10 +758,11 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                 if *n > 1 { format!("{l} {n}") } else { l }
             })
             .collect();
+        // a placed model bumps the catalogue (its «Недавние»): the same rows keep their place
+        u.browser.big_top |= rows != u.browser.cat_rows;
         u.browser.cat_rows = rows;
         u.browser.counts = counts;
         u.browser.cat_key = Some(key);
-        u.browser.big_top = true;
     }
     if u.browser.big {
         ui.add_space(4.0);
@@ -779,13 +784,15 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
 /// The catalogue's large view over the 3D view: the same tiles and clicks as the panel's grid, bigger.
 /// A click that takes a model closes it.
 #[allow(clippy::too_many_arguments)]
-pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection, view: Rect) {
+#[allow(clippy::too_many_arguments)]
+pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection, view: Rect, s: &mut crate::settings::Settings) {
     let Some(cat) = cat.filter(|c| c.ready()) else { return };
     // nothing has filled the rows yet: the panel works them out from its search and filters
     if u.browser.cat_key.is_none() {
         return;
     }
     let mut close = false;
+    let mut took = false;
     egui::Area::new(egui::Id::new("big_catalog")).order(egui::Order::Foreground).fixed_pos(view.min).show(ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             let inner = view.shrink(12.0);
@@ -802,17 +809,28 @@ pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, 
                     let r = ui.button("Закрыть").on_hover_text("Вернуться к 3D-виду (Esc)");
                     theme::mark(ui.ctx(), "big:close", r.rect);
                     close |= r.clicked();
+                    let c = ui.checkbox(&mut s.big_stay_closed, "не возвращать");
+                    theme::mark(ui.ctx(), "big:stay", c.rect);
                     ui.label(theme::faint("поиск и фильтры — в панели справа"));
                 });
             });
+            let note = if s.big_stay_closed {
+                "Щелчок по плитке закроет каталог: ставьте вещь на карте. Открыть снова — кнопкой в панели справа."
+            } else {
+                "Щелчок по плитке — ставьте вещь на карте; поставили или отменили (Esc) — каталог вернётся сюда же, пока не нажмёте «Закрыть»."
+            };
+            let n = ui.label(theme::faint(note));
+            theme::mark(ui.ctx(), "big:note", n.rect);
             ui.add_space(6.0);
             if catalog_grid(ui, u, actions, cat, tex, sel, true) {
                 close = true;
+                took = true;
             }
         });
     });
     if close {
         u.browser.big = false;
+        u.browser.big_back = took && !s.big_stay_closed && matches!(u.tool, Tool::Place(_));
     }
 }
 

@@ -92,6 +92,8 @@ pub struct Settings {
     pub ground_grid: bool,
     /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
     pub keys_panel: bool,
+    /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
+    pub big_stay_closed: bool,
 }
 
 impl Default for Settings {
@@ -140,6 +142,7 @@ impl Default for Settings {
             game_view_hint_seen: false,
             ground_grid: false,
             keys_panel: true,
+            big_stay_closed: false,
         }
     }
 }

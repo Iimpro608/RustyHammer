@@ -18,9 +18,15 @@ Branch `free` from `integration` bfe6c34. Build: own target `freetarget` in the 
   A plain Ctrl+D of a named thing now renames the copy too. Module `src/repeat.rs`, command `repeat`
   (count, ring, pick, centre, info). Check `scripts/checks/free_repeat.py`.
 
+- #4 Paint faces. In «Грани» the card has «Кисть»: with it on, a click on a face paints it with the picked
+  material, a drag across faces paints each one it passes, one undo step per stroke; Alt+click takes a face's
+  material into the brush; with no material yet «Кисть» opens the catalogue first. On a face's card «Заменить
+  везде на карте…»: pick the new material, the card says how many faces of the map change, «Заменить» does it
+  in one undo step. Face ops `paint_mode`, `paint`, `replace_from`, `replace_all`, `count`; `info` reports
+  `paint` and `replace`. Check `scripts/checks/free_paint.py` (17 ok / 0 fail).
+
 ## Running the checks
 `WF_FIX_EXE=<rusty-hammer.exe> WF_FIX_SB=<sandbox> python scripts/checks/<check>.py` (fixlib.py).
 
 ## Next
-#4 paint faces and replace a material everywhere,
 #11 «Зеркально по высоте» and the turning point, #14 smoothing groups on round shapes.

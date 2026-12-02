@@ -290,7 +290,7 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             }
         }
         "hotkeys" => {
-            let cells = [Cell::new("Обычные", "settings:hotkeys:default"), Cell::new("Как в Hammer", "settings:hotkeys:hammer").tip("Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]")];
+            let cells = [Cell::new("Обычные", "settings:hotkeys:default"), Cell::new("Как в Hammer", "settings:hotkeys:hammer").tip("Клавиши Hammer: Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]")];
             if let Some(k) = prop::choice(ui, "settings_hotkeys", &cells, Some(if s.hotkeys == "hammer" { 1 } else { 0 })) {
                 s.hotkeys = if k == 1 { "hammer" } else { "default" }.into();
             }

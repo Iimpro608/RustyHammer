@@ -520,6 +520,84 @@ mod tests {
         }
         assert!(bad.is_empty(), "{bad:?}");
     }
+    /// The chords of commands that can be rebound, as their default keys are written: «Ctrl+Z», «Ctrl+D»…
+    /// A key with no modifier (R, M, Delete) and the tools' own keys (Alt, Ctrl, Enter, Backspace, Esc) are not
+    /// commands' and stay words.
+    fn default_chords() -> Vec<(String, &'static str)> {
+        let mut v = Vec::new();
+        for d in crate::cmds::DEFS {
+            for k in d.keys.iter().filter(|k| k.ctrl || k.alt || k.shift) {
+                v.push((crate::cmds::key_name(k), d.id));
+            }
+        }
+        v
+    }
+
+    /// `chord` standing on its own in `s`: «Ctrl+Z» but not «Ctrl+Z» inside «Ctrl+Shift+Z» or «Ctrl+ZX».
+    fn has_chord(s: &str, chord: &str) -> bool {
+        let edge = |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '+'));
+        s.match_indices(chord).any(|(i, _)| edge(s[..i].chars().next_back()) && edge(s[i + chord.len()..].chars().next()))
+    }
+
+    /// A hint names a command's key by its token (`{key:edit.undo}`), so it follows the keys set in «Настройки».
+    #[test]
+    fn hints_name_rebindable_keys_by_token() {
+        let chords = default_chords();
+        assert!(chords.iter().any(|(c, _)| c == "Ctrl+Z"), "{chords:?}");
+        assert!(has_chord("Ctrl+Z — назад", "Ctrl+Z") && !has_chord("Ctrl+Shift+Z", "Ctrl+Z") && !has_chord("{key:edit.undo}", "Ctrl+Z"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut bad = Vec::new();
+        let mut look = |p: &std::path::Path, found: Vec<(String, String)>| {
+            for (at, s) in found {
+                // a text about Hammer names Hammer's own keys («Как в Hammer», groups read from a Hammer map)
+                if s.contains("Hammer") {
+                    continue;
+                }
+                if let Some((c, id)) = chords.iter().find(|(c, _)| has_chord(&s, c)) {
+                    bad.push(format!("{}:{at}: {c} ({id}): {}", p.display(), s.chars().take(120).collect::<String>()));
+                }
+            }
+        };
+        fn walk(d: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, ext, out);
+                } else if p.extension().and_then(|x| x.to_str()) == Some(ext) {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&root.join("src"), "rs", &mut files);
+        for p in &files {
+            // the key table itself, its parser and this guard spell keys out on purpose
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if matches!(name, "cmds.rs" | "mouse.rs" | "keybind.rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(p) else { continue };
+            // unit tests spell keys out to test the key table
+            let text = text.split("#[cfg(test)]").next().unwrap_or_default();
+            look(p, literals(text).into_iter().map(|(l, s)| (l.to_string(), s)).collect());
+        }
+        let mut files = Vec::new();
+        walk(&root.join("assets/lessons"), "json", &mut files);
+        for p in &files {
+            let mut v = Vec::new();
+            if let Ok(j) = std::fs::read_to_string(p).map(|t| serde_json::from_str::<serde_json::Value>(&t)) {
+                if let Ok(j) = j {
+                    json_strings(&j, "", &mut v);
+                }
+            }
+            look(p, v);
+        }
+        for (title, rows) in crate::ui::keypanel::FIXED {
+            look(std::path::Path::new("keypanel::FIXED"), rows.iter().map(|(k, w)| (title.to_string(), format!("{k} {w}"))).collect());
+        }
+        assert!(bad.is_empty(), "keys of commands written out instead of {{key:…}} ({}):\n{}", bad.len(), bad.join("\n"));
+    }
+
     #[test]
     fn font_has_every_emblem() {
         assert!(FONT.starts_with(&[0, 1, 0, 0]), "a TrueType font");

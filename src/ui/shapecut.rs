@@ -610,7 +610,7 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            let r = theme::chip(ui, &u.icons, Some(Icon::Hole), "Вырезать отверстие", None, false).on_hover_text("Стена перестроится ровными кусками без швов. Ctrl+Z вернёт как было");
+            let r = theme::chip(ui, &u.icons, Some(Icon::Hole), "Вырезать отверстие", None, false).on_hover_text(crate::cmds::fill("Стена перестроится ровными кусками без швов. {key:edit.undo} вернёт как было"));
             theme::mark(ui.ctx(), "hole:go", r.rect);
             if taken(&r) && u.shape.why.is_none() {
                 u.shape.preview_for = Some(Outcome::Hole);

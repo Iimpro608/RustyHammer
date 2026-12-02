@@ -861,7 +861,7 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
         }
     }
     ui.add_space(6.0);
-    let del = ui.button("Удалить воду").on_hover_text("Вода уходит, выкопанное русло остаётся; Ctrl+Z — назад");
+    let del = ui.button("Удалить воду").on_hover_text(crate::cmds::fill("Вода уходит, выкопанное русло остаётся; {key:edit.undo} — назад"));
     theme::mark(ui.ctx(), "water:delete", del.rect);
     if del.clicked() {
         actions.push(Action::Brush(BrushReq { op: "delete".into(), ..Default::default() }));

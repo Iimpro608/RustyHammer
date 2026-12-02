@@ -1026,7 +1026,7 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
         let on = v.paint.is_some();
-        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text(crate::cmds::fill("Красить по граням: каждое нажатие {mouse:left} по грани или {mouse:drag} по граням кладёт материал кисти. Alt + {mouse:left} берёт материал с грани в кисть. Ctrl+Z отменяет весь мазок. Esc — выключить"));
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text(crate::cmds::fill("Красить по граням: каждое нажатие {mouse:left} по грани или {mouse:drag} по граням кладёт материал кисти. Alt + {mouse:left} берёт материал с грани в кисть. {key:edit.undo} отменяет весь мазок. Esc — выключить"));
         theme::mark(ui.ctx(), "face:paint", b.rect);
         if b.clicked() {
             if !on && v.material.is_none() && f.recent.is_empty() {

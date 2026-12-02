@@ -4136,8 +4136,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             }
         }
         Some(_) => {
-            let text = if v.outline_plain { "Блок по контуру стал обычной постройкой: его разрезали или поменяли форму, углы больше не правятся. Ctrl+Z вернёт его." } else { "Это обычная постройка из блоков: раньше её поставили по точкам, но потом резали или меняли, и углы больше не правятся." };
-            let r = ui.label(egui::RichText::new(text).color(theme::WARN));
+            let text = if v.outline_plain { "Блок по контуру стал обычной постройкой: его разрезали или поменяли форму, углы больше не правятся. {key:edit.undo} вернёт его." } else { "Это обычная постройка из блоков: раньше её поставили по точкам, но потом резали или меняли, и углы больше не правятся." };
+            let r = ui.label(egui::RichText::new(crate::cmds::fill(text)).color(theme::WARN));
             theme::mark(ui.ctx(), "brush:outline_plain", r.rect);
         }
         None => {}

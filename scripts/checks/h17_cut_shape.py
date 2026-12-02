@@ -26,7 +26,8 @@ install_copy()
 ed = Ed(tag, {'WF_SCALE': scale}, args=(MAP,))
 MAT = 'BRICK/BRICKWALL001A'
 # corners of the blocks: walls 256 along x, 16 thick, 192 high; a slab 256 x 256 x 16
-A, B, C = (200, 200, 0), (600, 200, 0), (1000, 200, 0)
+# C stands on a raised block's height: the ground there rises over 60
+A, B, C = (200, 200, 0), (600, 200, 0), (1000, 200, 128)
 D = (200, 600, 0)
 R = 48  # the circle's radius
 
@@ -158,6 +159,15 @@ def save():
 
 
 result = {}
+STAGES = []
+
+
+def stage(name):
+    ed.call(cmd='tool', name='select')
+    save()
+    p = f'{W}/maps/{tag}_after_{name}.vmf'
+    shutil.copy2(MAP, p)
+    STAGES.append((name, p))
 try:
     ed.wait_loaded()
     time.sleep(2)
@@ -205,6 +215,7 @@ try:
     ed.shot('a_front')
     cam([x0 - 60, y0 - 50, 140], [10, 30])
     ed.shot('a_graze')
+    stage('a')
 
     # 2. a rectangular hole through wall B
     x0, y0, z0 = B
@@ -221,29 +232,31 @@ try:
     ed.key('Escape')
     cam([x0 + 128, y0 - 300, 96], [0, 90])
     ed.shot('b_front')
+    stage('b')
 
     # 3. a hole by six points, an L, closed by a click on the first point
     x0, y0, z0 = C
-    cam([x0 + 128.37, y0 - 430.41, 96.73], [0.3, 90.2])
-    picked, ok = open_tool((x0 + 20, y0, 100))
+    cam([x0 + 128.37, y0 - 430.41, z0 + 96.73], [0.3, 90.2])
+    picked, ok = open_tool((x0 + 20, y0, z0 + 100))
     check(ok and len(picked) == 1, f'tool open on block C {picked}')
     press_chip('shape:kind:points')
     L = [(64, 32), (160, 32), (160, 64), (96, 64), (96, 144), (64, 144)]
     for u, v in L:
-        ed.inp({'move': px((x0 + u, y0 - 0.5, v))[0]}, {'wait': 3}, {'click': 'left'}, frames=6)
+        ed.inp({'move': px((x0 + u, y0 - 0.5, z0 + v))[0]}, {'wait': 3}, {'click': 'left'}, frames=6)
         time.sleep(0.5)
     s = shape()
     check(len(s.get('points') or []) == 6, f'six points on the face: {s.get("points")}')
     ed.shot('c_points')
-    ed.inp({'move': px((x0 + L[0][0], y0 - 0.5, L[0][1]))[0]}, {'wait': 3}, {'click': 'left'}, frames=8)
+    ed.inp({'move': px((x0 + L[0][0], y0 - 0.5, z0 + L[0][1]))[0]}, {'wait': 3}, {'click': 'left'}, frames=8)
     check(wait(lambda: shape().get('preview', 0) > 0), f'closed by a click on the first point: outline {shape().get("outline")} why {shape().get("why")}')
     ed.shot('c_preview')
     ed.click('shape:do:hole', frames=10)
     check(wait(lambda: len(sel()['ids']) > 1), 'cut')
     after_cut('L by points', picked)
     ed.key('Escape')
-    cam([x0 + 128, y0 - 300, 96], [0, 90])
+    cam([x0 + 128, y0 - 300, z0 + 96], [0, 90])
     ed.shot('c_front')
+    stage('c')
 
     # 4. «Оставить только это» with five points on the top of slab D, closed with Enter
     x0, y0, z0 = D
@@ -291,10 +304,10 @@ try:
         rect = lambda q: 1 if (x0 + 89 < q[0] < x0 + 167 and 65 < q[1] < 127) else 0 if not (x0 + 87 < q[0] < x0 + 169 and 63 < q[1] < 129) else None
         judge(f'{stage} rectangular hole', sols, [x0, y0, 0], [x0 + 256, y0 + 16, 192], lambda p: (p[0], p[2]), rect, False, [0, -1, 0])
         x0, y0, z0 = C
-        sols = [s for kv, s in pieces_in([x0, y0, 0], [x0 + 256, y0 + 16, 192])]
-        poly = [(x0 + u, v) for u, v in L]
+        sols = [s for kv, s in pieces_in([x0, y0, z0], [x0 + 256, y0 + 16, z0 + 192])]
+        poly = [(x0 + u, z0 + v) for u, v in L]
         lh = lambda q: None if near_line(q, poly, 1.0) else (1 if in_poly(q, poly) else 0)
-        judge(f'{stage} L hole', sols, [x0, y0, 0], [x0 + 256, y0 + 16, 192], lambda p: (p[0], p[2]), lh, False, [0, -1, 0])
+        judge(f'{stage} L hole', sols, [x0, y0, z0], [x0 + 256, y0 + 16, z0 + 192], lambda p: (p[0], p[2]), lh, False, [0, -1, 0])
         x0, y0, z0 = D
         sols = [s for kv, s in pieces_in([x0, y0, 0], [x0 + 256, y0 + 256, 16])]
         poly = [(x0 + u, y0 + v) for u, v in P]
@@ -332,6 +345,8 @@ print(r1.stdout[-1200:])
 check(r1.returncode == 0, 'vbsp++ on the saved map: no leak, no bad or tiny brush, no warning')
 if l0 and l1:
     d = l1['primindices'] - l0['primindices']
+    for name, p in STAGES:
+        print(f'info: primindices after case {name}:', (compile_(p)[1] or {}).get('primindices'))
     print(f'info: primindices before the cuts {l0["primindices"]}, after {l1["primindices"]}; brushes {l0["brushes"]} -> {l1["brushes"]}')
     check(d <= 0, f'no new t-junction patches in the BSP (lump 39): {d:+d}')
 else:

@@ -12,6 +12,7 @@ use crate::actions::{Action, Actions, ToolReq};
 use crate::brushes::{BrushReq, Brushes};
 use crate::build::geom::V2;
 use crate::editor::{Editor, ViewState};
+use crate::icons::Icon;
 use crate::scene::{to_bevy, to_source};
 use crate::shapecut::{self as sc, Kind, Outcome, Plane};
 
@@ -83,10 +84,36 @@ fn src(v: Vec3) -> [f64; 3] {
     [s[0] as f64, s[1] as f64, s[2] as f64]
 }
 
-/// The face of a block under the ray.
+/// Where the ray enters a convex brush, if it does.
+fn ray_into(text: &str, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let solid = crate::brushedit::parse(text)?;
+    let (faces, _) = crate::brush::solid_faces(&solid);
+    let (mut t0, mut t1) = (0.0_f64, f64::MAX);
+    for f in &faces {
+        let (dn, on) = (dot(f.normal, d), dot(f.normal, f.verts[0]) - dot(f.normal, o));
+        if dn.abs() < 1e-12 {
+            if on < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let t = on / dn;
+        if dn < 0.0 { t0 = t0.max(t) } else { t1 = t1.min(t) }
+    }
+    (t0 > 0.0 && t0 <= t1).then_some(t0)
+}
+
+/// The face of a block under the ray: of a selected block when blocks are selected (the tool was opened
+/// from that block's card), else of any.
 fn face_hit(world: &World, o: [f64; 3], d: [f64; 3]) -> Option<Result<(Face, [f64; 3]), &'static str>> {
     let (b, ed) = (world.get_resource::<Brushes>()?, world.get_resource::<Editor>()?);
-    let (id, t) = b.ray(o, d, &HashSet::new(), false)?;
+    let picked: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
+    let hit = if picked.is_empty() {
+        b.ray(o, d, &HashSet::new(), false)
+    } else {
+        picked.iter().filter_map(|i| Some((*i, ray_into(ed.doc.solid(*i)?, o, d)?))).min_by(|a, b| a.1.total_cmp(&b.1))
+    };
+    let (id, t) = hit?;
     let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     let text = ed.doc.solid(id)?;
     if crate::brushedit::has_disp(text) {
@@ -423,7 +450,14 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         for k in Kind::ALL {
-            let r = theme::chip(ui, &u.icons, None, k.label(), None, u.shape.kind == k);
+            let icon = match k {
+                Kind::Circle => Icon::ShapeCircle,
+                Kind::Rect => Icon::ShapeRect,
+                Kind::Arch => Icon::ShapeArch,
+                Kind::Polygon => Icon::ShapePolygon,
+                Kind::Points => Icon::ShapePoints,
+            };
+            let r = theme::chip(ui, &u.icons, Some(icon), k.label(), None, u.shape.kind == k);
             theme::mark(ui.ctx(), format!("shape:kind:{}", k.code()), r.rect);
             if taken(&r) && u.shape.kind != k {
                 u.shape.kind = k;

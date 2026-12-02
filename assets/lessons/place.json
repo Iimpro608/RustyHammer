@@ -1,0 +1,51 @@
+{
+  "id": "place",
+  "title": "Поставить и подвинуть вещь",
+  "about": "Бочка из каталога, её перенос и фонарь рядом",
+  "minutes": 4,
+  "picture": "tool_place",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "tools": ["tool.place", "tool.light"],
+  "steps": [
+    {
+      "say": "Откройте «Вещи» — плитка слева.",
+      "point": ["group:things"],
+      "done": { "group": "things" }
+    },
+    {
+      "say": "Возьмите «Поставить».",
+      "point": ["tool:Поставить"],
+      "done": { "row": "tool.place" }
+    },
+    {
+      "say": "В поиске каталога справа напишите «бочка», щёлкните её, потом щёлкните по земле.",
+      "point": ["browser:search", "view"],
+      "done": { "model": "barrel|drum|бочк", "n": 1, "ground": true },
+      "show": [{ "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [-224, 160, 0], "ground": true }]
+    },
+    {
+      "say": "Нажмите Esc, щёлкните бочку и тяните её мышью — она поедет по земле.",
+      "point": ["view"],
+      "done": { "moved": 96, "model": "barrel|drum|бочк" },
+      "show": [{ "cmd": "select", "model": "barrel|drum|бочк" }, { "cmd": "move", "delta": [192, 0, 0] }]
+    },
+    {
+      "say": "Откройте «Свет» и возьмите «Поставить».",
+      "point": ["tool:Поставить", "group:light"],
+      "done": { "row": "tool.light" }
+    },
+    {
+      "say": "Щёлкните по земле рядом с бочкой — встанет фонарь.",
+      "point": ["view"],
+      "done": { "class": "light", "n": 1 },
+      "show": [{ "cmd": "place", "class": "light", "pos": [-96, 256, 48] }]
+    }
+  ],
+  "learned": [
+    "«Поставить» и каталог — вещь на землю щелчком",
+    "щелчок и перетаскивание — подвинуть вещь",
+    "«Свет» → «Поставить» — фонарь"
+  ],
+  "guide": ["tool.place", "tool.light"],
+  "next": "build"
+}

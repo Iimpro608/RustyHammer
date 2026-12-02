@@ -65,7 +65,7 @@ fn lifted(z: ZPlane, d: f64) -> ZPlane {
     ZPlane { c: z.c + d, g: z.g }
 }
 
-pub const NOT_RECT: &str = "крыша встаёт на прямоугольную комнату или на дом буквой Г";
+pub const NOT_RECT: &str = "крыша встаёт на прямоугольную комнату или на дом из двух комнат буквой Г или Т";
 
 type Slope = (Vec<(V2, Lab)>, ZPlane);
 
@@ -171,6 +171,109 @@ fn l_slopes(r: &Roof, tan: f64) -> Result<Vec<Slope>, String> {
     Ok(out)
 }
 
+/// A T: the crossbar [x0, x1] × [y0, cy] and the stem [sx0, sx1] × [cy, y1] in local axes `ex`, `ey`, the
+/// stem standing towards +y off the middle of the crossbar's side.
+struct Tee {
+    ex: V2,
+    ey: V2,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    cy: f64,
+    y1: f64,
+    sx0: f64,
+    sx1: f64,
+}
+
+/// An eight-corner outline when it is a T: right angles, two reflex corners on one line with the stem's
+/// two far corners between them.
+fn tee(p: &[V2]) -> Option<Tee> {
+    let n = p.len();
+    if n != 8 {
+        return None;
+    }
+    for i in 0..n {
+        let a = unit2(sub2(p[(i + 1) % n], p[i]));
+        let b = unit2(sub2(p[(i + 2) % n], p[(i + 1) % n]));
+        if dot2(a, b).abs() > 0.01 {
+            return None;
+        }
+    }
+    let reflex: Vec<usize> = (0..n).filter(|&i| geom::cross2(sub2(p[i], p[(i + n - 1) % n]), sub2(p[(i + 1) % n], p[i])) < 0.0).collect();
+    let &[k1, k2] = reflex.as_slice() else { return None };
+    let (a, b) = match ((k2 + n - k1) % n, (k1 + n - k2) % n) {
+        (3, _) => (k1, k2),
+        (_, 3) => (k2, k1),
+        _ => return None,
+    };
+    let ey = unit2(sub2(p[(a + 1) % n], p[a]));
+    let ex = [ey[1], -ey[0]];
+    let loc: Vec<V2> = p.iter().map(|q| [dot2(*q, ex), dot2(*q, ey)]).collect();
+    let f = |k: usize, mx: bool| loc.iter().map(|q| q[k]).fold(if mx { f64::MIN } else { f64::MAX }, if mx { f64::max } else { f64::min });
+    let t = Tee { ex, ey, x0: f(0, false), x1: f(0, true), y0: f(1, false), cy: loc[a][1], y1: f(1, true), sx0: loc[b][0], sx1: loc[a][0] };
+    let ok = (loc[b][1] - t.cy).abs() < 0.01 && t.x0 < t.sx0 - 0.5 && t.sx1 < t.x1 - 0.5 && t.y0 < t.cy - 0.5 && t.cy < t.y1 - 0.5;
+    ok.then_some(t)
+}
+
+/// Whether one roof can stand on this outline: a rectangle, an L or a T.
+pub fn fits(p: &[V2]) -> bool {
+    match p.len() {
+        4 | 6 => true,
+        8 => tee(p).is_some(),
+        _ => false,
+    }
+}
+
+/// A T-shaped outline, as an L: the wing whose ridge stands higher runs its full length (the crossbar, or
+/// the stem carried on through it when the stem is the wider), the other wings run into its slopes and end
+/// along the valleys where their slopes go under its slope.
+fn t_slopes(r: &Roof, tan: f64) -> Result<Vec<Slope>, String> {
+    let t = tee(&r.rect).ok_or(NOT_RECT)?;
+    let (ex, ey) = (t.ex, t.ey);
+    let at = move |x: f64, y: f64| add2(mul2(ex, x), mul2(ey, y));
+    let world = |c: f64, gx: f64, gy: f64| ZPlane { c, g: add2(mul2(ex, gx), mul2(ey, gy)) };
+    let (h, o) = (r.wt / 2.0, r.over);
+    let (rim, cut) = (Lab::Rim, Lab::End { contact: true });
+    if r.shape == "flat" {
+        let f = ZPlane::flat(r.zb);
+        return Ok(vec![
+            (rect_poly(&at, t.x0 - h - o, t.x1 + h + o, t.y0 - h - o, t.cy + h + o, [rim, rim, rim, rim]), f),
+            (rect_poly(&at, t.sx0 - h - o, t.sx1 + h + o, t.cy + h + o, t.y1 + h + o, [cut, rim, rim, rim]), f),
+        ]);
+    }
+    if r.shape != "gable" {
+        return Err("на дом из двух комнат встаёт двускатная или плоская крыша".into());
+    }
+    let z = r.zb;
+    // one face of the wing that runs through, cut where it goes under a wing running into it (planes `w1`,
+    // `w2`, the wing's surface is the lower of them)
+    let face = |fp: Vec<(V2, Lab)>, fz: ZPlane, w1: ZPlane, w2: ZPlane| vec![(above(&fp, fz, w1), fz), (above(&above(&fp, w1, fz), fz, w2), fz)];
+    let mut out = Vec::new();
+    if t.sx1 - t.sx0 <= t.cy - t.y0 + 0.5 {
+        let (ym, xm) = ((t.y0 + t.cy) / 2.0, (t.sx0 + t.sx1) / 2.0);
+        let (yt, yb, xl, xr) = (t.cy + h, t.y0 - h, t.sx0 - h, t.sx1 + h);
+        let (s1, s2) = (world(z - xl * tan, tan, 0.0), world(z + xr * tan, -tan, 0.0));
+        let fz = world(z + yt * tan, 0.0, -tan);
+        out.push((rect_poly(&at, t.x0 - h - o, t.x1 + h + o, yb - o, ym, [rim, rim, cut, rim]), world(z - yb * tan, 0.0, tan)));
+        out.extend(face(rect_poly(&at, t.x0 - h - o, t.x1 + h + o, ym, yt + o, [cut, rim, rim, rim]), fz, s1, s2));
+        out.push((above(&rect_poly(&at, xl - o, xm, ym, t.y1 + h + o, [rim, cut, rim, rim]), s1, fz), s1));
+        out.push((above(&rect_poly(&at, xm, xr + o, ym, t.y1 + h + o, [rim, rim, rim, cut]), s2, fz), s2));
+    } else {
+        let (xm, ym) = ((t.sx0 + t.sx1) / 2.0, (t.y0 + t.cy) / 2.0);
+        let (xl, xr, yb, yt) = (t.sx0 - h, t.sx1 + h, t.y0 - h, t.cy + h);
+        let (lz, rz) = (world(z - xl * tan, tan, 0.0), world(z + xr * tan, -tan, 0.0));
+        let (bz, tz) = (world(z - yb * tan, 0.0, tan), world(z + yt * tan, 0.0, -tan));
+        let (ya, yz) = (yb - o, t.y1 + h + o);
+        out.extend(face(rect_poly(&at, xl - o, xm, ya, yz, [rim, cut, rim, rim]), lz, bz, tz));
+        out.extend(face(rect_poly(&at, xm, xr + o, ya, yz, [rim, rim, rim, cut]), rz, bz, tz));
+        for (xa, xb, fz) in [(t.x0 - h - o, xm, lz), (xm, t.x1 + h + o, rz)] {
+            out.push((above(&rect_poly(&at, xa, xb, yb - o, ym, [rim, rim, cut, rim]), bz, fz), bz));
+            out.push((above(&rect_poly(&at, xa, xb, ym, yt + o, [cut, rim, rim, rim]), tz, fz), tz));
+        }
+    }
+    Ok(out)
+}
+
 /// Each wall's band between its outer and inner faces, mitred at the corners, from corner `start` on.
 fn ring(p: &[V2], h: f64, start: usize) -> Vec<Vec<(V2, Lab)>> {
     let n = p.len();
@@ -198,6 +301,9 @@ pub fn roof_brushes(r: &Roof) -> Result<Vec<Vec<SideSpec>>, String> {
     let lift = r.thick / r.pitch.to_radians().cos();
     if r.rect.len() == 6 {
         return pieces(r, l_slopes(r, tan)?, lift, 0);
+    }
+    if r.rect.len() == 8 {
+        return pieces(r, t_slopes(r, tan)?, lift, 0);
     }
     let (c, ex, ey, lx, ly) = frame(r)?;
     // outer faces of the walls, and the eaves
@@ -477,6 +583,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn t_roof_covers_once_and_meets_at_seams() {
+        // a narrow stem into a long crossbar, the same turned round, a stem wider than the crossbar is deep,
+        // and one as wide as it is deep
+        let ts = [
+            vec![[0.0, 0.0], [640.0, 0.0], [640.0, 256.0], [416.0, 256.0], [416.0, 512.0], [224.0, 512.0], [224.0, 256.0], [0.0, 256.0]],
+            vec![[0.0, 0.0], [256.0, 0.0], [256.0, 224.0], [512.0, 224.0], [512.0, 416.0], [256.0, 416.0], [256.0, 640.0], [0.0, 640.0]],
+            vec![[0.0, 0.0], [640.0, 0.0], [640.0, 192.0], [480.0, 192.0], [480.0, 576.0], [160.0, 576.0], [160.0, 192.0], [0.0, 192.0]],
+            vec![[0.0, 0.0], [640.0, 0.0], [640.0, 256.0], [448.0, 256.0], [448.0, 512.0], [192.0, 512.0], [192.0, 256.0], [0.0, 256.0]],
+        ];
+        for (ti, l) in ts.iter().enumerate() {
+            for shape in ["gable", "flat"] {
+                let mut r = roof(shape);
+                r.rect = l.clone();
+                let tan = r.pitch.to_radians().tan();
+                let s = t_slopes(&r, tan).unwrap();
+                let b = roof_brushes(&r).unwrap();
+                parse_all(&b);
+                let eave: Vec<V2> = ring(l, r.wt / 2.0 + r.over, 0).iter().map(|q| q[0].0).collect();
+                let under = |q: V2| super::super::room::inside(&eave, q) && (0..8).all(|i| seg(q, eave[i], eave[(i + 1) % 8]).0 > 1.0);
+                let mut tops: Vec<(V2, f64)> = Vec::new();
+                for x in (-40..=680).step_by(7) {
+                    for y in (-40..=680).step_by(7) {
+                        let q = [x as f64 + 0.31, y as f64 + 0.17];
+                        let hit: Vec<f64> = s.iter().filter(|(p, _)| p.len() >= 3 && inside_convex(p, q).is_some_and(|m| m > 1e-3)).map(|(_, z)| z.at(q)).collect();
+                        if under(q) {
+                            assert!(hit.len() == 1, "T{ti} {shape}: {} slopes over {q:?}", hit.len());
+                            tops.push((q, hit[0]));
+                            // over a room the underside never comes down below the wall tops
+                            if super::super::room::inside(l, q) {
+                                assert!(hit[0] >= r.zb - 1e-6, "T{ti} {shape}: underside {} inside the room at {q:?}", hit[0]);
+                            }
+                        } else {
+                            assert!(hit.len() <= 1 && (hit.is_empty() || super::super::room::inside(&eave, q) || (0..8).any(|i| seg(q, eave[i], eave[(i + 1) % 8]).0 <= 1.0)), "T{ti} {shape}: a slope out past the eaves at {q:?}");
+                        }
+                    }
+                }
+                for (q, z) in &tops {
+                    for (q2, z2) in &tops {
+                        if len2(sub2(*q, *q2)) < 7.5 {
+                            assert!((z - z2).abs() < 7.5 * tan + 0.01, "T{ti} {shape}: step at {q:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // a step, two rooms offset along their shared wall, takes no one roof
+        assert!(!fits(&[[0.0, 0.0], [256.0, 0.0], [256.0, 128.0], [512.0, 128.0], [512.0, 384.0], [256.0, 384.0], [256.0, 256.0], [0.0, 256.0]]));
     }
 
     fn seg(q: V2, a: V2, b: V2) -> (f64, f64) {

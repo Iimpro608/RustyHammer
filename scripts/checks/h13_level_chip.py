@@ -2,7 +2,6 @@
 with «На землю» next to it; one click there takes the level off. Real input on the sbhouse test map.
 usage: h13_level_chip.py [scale] [exe]"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'

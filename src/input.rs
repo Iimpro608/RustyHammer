@@ -4,15 +4,26 @@
 //! same messages winit would (cursor, buttons, wheel, keys), one per frame, so the 3D view, egui and the
 //! handles all see it exactly as a real mouse. Nothing here touches the OS cursor: setting the window's
 //! cursor position would make winit move the real one.
+//!
+//! Under a check (`WF_CHECK_INPUT_ONLY=1`, set by the checks' launcher, and a control port open) the window
+//! takes input from the port alone. It is an ordinary window on a desktop someone works at: a stray click or
+//! key there opened windows and minimised it in the middle of a measurement. The flag alone, inherited by an
+//! editor started by hand, does nothing. The close button still works, the title and a strip in the window
+//! say what it is, and an editor its check left behind ends by itself.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 
+use bevy::ecs::message::Message;
 use bevy::input::ButtonState;
-use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::gestures::{DoubleTapGesture, PanGesture, PinchGesture, RotationGesture};
+use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWheel};
-use bevy::input::touch::TouchPhase;
+use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
-use bevy::window::{CursorLeft, CursorMoved, FileDragAndDrop, PrimaryWindow, WindowCloseRequested, WindowEvent};
+use bevy::window::{CursorEntered, CursorLeft, CursorMoved, FileDragAndDrop, Ime, PrimaryWindow, WindowCloseRequested, WindowEvent, WindowFocused};
 use serde::Deserialize;
 
 /// The cursor in the main window, logical pixels; none while it is outside.
@@ -85,9 +96,173 @@ impl Script {
     }
 }
 
+static PORT_ONLY: OnceLock<bool> = OnceLock::new();
+
+/// The window takes input only from the control port.
+pub fn port_only() -> bool {
+    PORT_ONLY.get().copied().unwrap_or(false)
+}
+
+/// Decides the mode once, before the window is made: `port` is whether the control port is open.
+pub fn arm(port: bool) {
+    let on = port_only_in(std::env::var("WF_CHECK_INPUT_ONLY").ok().as_deref(), port);
+    let _ = PORT_ONLY.set(on);
+    if on {
+        watch_orphan();
+    }
+}
+
+fn port_only_in(v: Option<&str>, port: bool) -> bool {
+    port && v.is_some_and(|v| v.trim() == "1")
+}
+
+/// Said in the window title and on the strip inside the window.
+pub const MARK: &str = "проверка, мышь и клавиатура отключены";
+
+/// With no port client for this long, after one was there, nobody drives the editor any more.
+const ORPHAN_AFTER: Duration = Duration::from_secs(60);
+
+/// A check editor whose check is gone ends itself: no client on its port for `ORPHAN_AFTER` after one was,
+/// or the process named by `WF_CHECK_PARENT` exited.
+fn watch_orphan() {
+    let parent = std::env::var("WF_CHECK_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    let _ = std::thread::Builder::new().name("wfedit-orphan".into()).spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let why = if parent.is_some_and(|p| !alive(p)) {
+                Some("запустившая проверка закончилась")
+            } else if crate::control::idle_for().is_some_and(|d| d >= ORPHAN_AFTER) {
+                Some("к порту управления давно никто не подключён")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                crate::wlog!("редактор проверки закрывается сам: {why}");
+                std::process::exit(3);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(h: isize, ms: u32) -> u32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x102;
+    // SAFETY: a handle opened here and closed here
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        running
+    }
+}
+
+#[cfg(not(windows))]
+fn alive(_pid: u32) -> bool {
+    true
+}
+
+/// Whether the window paces as the one in front. A check's window is started without taking focus and must
+/// not drop to the background frame rate for it.
+pub fn in_front(w: &Window) -> bool {
+    w.focused || port_only()
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<Pointer>().init_resource::<Script>().add_systems(First, feed).add_systems(PreUpdate, track);
+    if port_only() {
+        app.add_systems(First, drop_os.after(bevy::ecs::message::MessageUpdateSystems).before(feed))
+            .add_systems(PreUpdate, egui_focused.after(bevy_egui::EguiPreUpdateSet::ProcessInput).before(bevy_egui::EguiPreUpdateSet::BeginPass))
+            .add_systems(Last, stay_shown);
+    }
 }
+
+/// The window stays unfocused for the system, but egui sees it as the user's window in front: a text field
+/// typed into from the port gets its caret and handles keys as under a real hand.
+fn egui_focused(mut q: Query<&mut bevy_egui::EguiInput>) {
+    for mut i in q.iter_mut() {
+        i.0.focused = true;
+    }
+}
+
+/// Close requests the port wrote since the last `drop_os`; any others came from the system.
+static PORT_CLOSES: AtomicU32 = AtomicU32::new(0);
+
+fn clear<M: Message>(world: &mut World) {
+    if let Some(mut m) = world.get_resource_mut::<Messages<M>>() {
+        m.clear();
+    }
+}
+
+/// Everything the OS sent since the last frame, before the port's own steps are written: readers run after
+/// `First`, so the port's messages of the last frame have all been read by now.
+fn drop_os(world: &mut World) {
+    clear::<WindowEvent>(world);
+    clear::<CursorMoved>(world);
+    clear::<CursorEntered>(world);
+    clear::<CursorLeft>(world);
+    clear::<MouseMotion>(world);
+    clear::<MouseButtonInput>(world);
+    clear::<MouseWheel>(world);
+    clear::<KeyboardInput>(world);
+    clear::<KeyboardFocusLost>(world);
+    clear::<Ime>(world);
+    clear::<TouchInput>(world);
+    clear::<PinchGesture>(world);
+    clear::<RotationGesture>(world);
+    clear::<DoubleTapGesture>(world);
+    clear::<PanGesture>(world);
+    clear::<FileDragAndDrop>(world);
+    clear::<WindowFocused>(world);
+    // the close button always works: a check editor closed from outside just fails its check
+    let closes = world.get_resource::<Messages<WindowCloseRequested>>().map_or(0, |m| m.len());
+    if closes > PORT_CLOSES.swap(0, Ordering::Relaxed) as usize {
+        crate::wlog!("редактор проверки закрыт кнопкой окна");
+        world.write_message(AppExit::Success);
+    }
+    clear::<WindowCloseRequested>(world);
+}
+
+/// How many times the window found itself minimised and showed itself again.
+static RESTORED: AtomicU64 = AtomicU64::new(0);
+
+pub fn restored() -> u64 {
+    RESTORED.load(Ordering::Relaxed)
+}
+
+/// A minimised window draws nothing and its shot is 1×1: show it again, without taking focus.
+#[cfg(windows)]
+fn stay_shown(win: Query<&bevy::window::RawHandleWrapper, With<PrimaryWindow>>) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    let Ok(h) = win.single() else { return };
+    let raw_window_handle::RawWindowHandle::Win32(w) = h.get_window_handle() else { return };
+    let hwnd = w.hwnd.get();
+    // SAFETY: plain Win32 calls on this process's own live window
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            // posted, not sent: the window's own messages are handled inside this frame's update
+            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            RESTORED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn stay_shown() {}
 
 fn track(mut moved: MessageReader<CursorMoved>, mut left: MessageReader<CursorLeft>, mut p: ResMut<Pointer>, win: Query<Entity, With<PrimaryWindow>>) {
     let Ok(w) = win.single() else { return };
@@ -315,6 +490,40 @@ fn feed(
         Step::CloseWindow => {
             ev.write(WindowEvent::WindowCloseRequested(WindowCloseRequested { window }));
             close.write(WindowCloseRequested { window });
+            PORT_CLOSES.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_explicit_one_with_an_open_port_turns_the_port_only_input_on() {
+        assert!(port_only_in(Some("1"), true));
+        assert!(!port_only_in(None, true) && !port_only_in(Some("0"), true) && !port_only_in(Some(""), true) && !port_only_in(Some("yes"), true));
+        // inherited by an editor started by hand, without a port: the window stays the user's
+        assert!(!port_only_in(Some("1"), false));
+    }
+
+    #[test]
+    fn os_input_is_dropped_and_the_ports_own_steps_still_arrive() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, bevy::window::WindowPlugin { primary_window: None, ..default() }));
+        app.init_resource::<Script>().add_systems(First, (drop_os.after(bevy::ecs::message::MessageUpdateSystems), feed).chain());
+        let w = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        app.update();
+        // a key from the OS comes in before the frame; the port queues a click
+        let os = KeyboardInput { key_code: KeyCode::Escape, logical_key: Key::Escape, state: ButtonState::Pressed, text: None, repeat: false, window: w };
+        app.world_mut().write_message(os.clone());
+        app.world_mut().write_message(WindowEvent::KeyboardInput(os));
+        app.world_mut().write_message(MouseButtonInput { button: MouseButton::Right, state: ButtonState::Pressed, window: w });
+        app.world_mut().resource_mut::<Script>().queue(vec![Step::Press("left".into())]);
+        app.update();
+        let keys = app.world().resource::<ButtonInput<KeyCode>>();
+        let mouse = app.world().resource::<ButtonInput<MouseButton>>();
+        assert!(!keys.pressed(KeyCode::Escape) && !mouse.pressed(MouseButton::Right), "OS input got through");
+        assert!(mouse.pressed(MouseButton::Left), "the port's click was lost");
     }
 }

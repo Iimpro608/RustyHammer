@@ -4,7 +4,6 @@ same house again; «Копия дома» from «Править», turned by 90�
 its own, so «Править» on it leaves the original alone; save and reopen.
 usage: h8_house.py [scale]; leaves maps/h8h_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

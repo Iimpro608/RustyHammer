@@ -5,7 +5,7 @@
 use bevy::prelude::*;
 use bevy_egui::egui;
 
-use super::{Tab, Tool, UiState, browser, handles, theme, toolgroups};
+use super::{Tab, Tool, UiState, browser, handles, keycap, theme, toolgroups};
 use crate::actions::{Action, Actions};
 use crate::cmds::Cmd;
 use crate::editor::Selection;
@@ -43,8 +43,11 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     let resp = resp.on_hover_text(format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len()));
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, m) in MODES.iter().enumerate() {
-            let (r, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+        for m in MODES.iter() {
+            // the row is as tall as its wrapped line on what the mode is for
+            let w = ui.available_width();
+            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
+            let (r, row) = ui.allocate_exact_size(egui::vec2(w, (21.0 + about.size().y + 5.0).max(40.0)), egui::Sense::click());
             let here = m.mode == cur;
             if here {
                 ui.painter().rect_filled(r, theme::RADIUS, theme::ACCENT_BG);
@@ -54,8 +57,9 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
             let c = if here { theme::ACCENT } else { egui::Color32::from_gray(210) };
             icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(r.left() + 18.0, r.center().y), egui::vec2(20.0, 20.0)), m.icon, c, set);
             ui.painter().text(egui::pos2(r.left() + 36.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m.label, egui::FontId::proportional(14.0), if here { theme::TEXT } else { egui::Color32::from_gray(215) });
-            ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("Alt+{}", i + 1), egui::FontId::proportional(11.5), theme::TEXT_DIM);
-            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, r.width() - 44.0);
+            let key = keycap::mode(m.mode);
+            ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, &key, egui::FontId::proportional(11.5), theme::TEXT_DIM);
+            keycap::note_menu(ui.ctx(), format!("workmode:{}", m.code), &key);
             ui.painter().galley(egui::pos2(r.left() + 36.0, r.top() + 21.0), about, theme::TEXT_FAINT);
             theme::mark(ui.ctx(), format!("workmode:{}", m.code), r);
             if row.clicked() {
@@ -80,14 +84,24 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
     }
     for (i, d) in shown.iter().enumerate() {
         let on = row == Some(d.id);
+        let cap = keycap::mode_tool(i);
         let key = if i < 9 { format!(" ({})", i + 1) } else { String::new() };
         let tip = format!("{}{key}\n{}", d.label, d.hint);
         let before = ui.cursor().min;
-        if theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h) {
+        if theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, cap.as_deref()) {
             run.push(d.cmd);
             *mode_req = d.mode;
         }
-        theme::mark(ui.ctx(), format!("mode:tool:{}", d.id), egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
+        let mark = format!("mode:tool:{}", d.id);
+        let rect = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
+        theme::mark(ui.ctx(), mark.clone(), rect);
+        // a lesson step pointing at a tile below the column's fold brings it into sight
+        if !ui.clip_rect().contains_rect(rect) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)) {
+            ui.scroll_to_rect(rect, None);
+        }
+        if let Some(k) = cap.as_deref().filter(|_| keycap::drawn(ui.ctx(), &format!("tool:{}", d.label))) {
+            keycap::note(ui.ctx(), mark, k);
+        }
     }
     if simple && all.len() > shown.len() {
         let rest: Vec<&str> = all.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).map(|d| d.label).collect();

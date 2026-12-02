@@ -13,23 +13,34 @@ same LOCALAPPDATA writes there too).
 Connect only after launch() returns: a connection to a port nobody has proved is ours is already the mistake.
 
 GPU slots: at most WF_GPU_MAX (3) editors run on this machine at once, whoever starts them; more of them reset
-the video driver. A slot is a file gpu_slots/slot<N>.lock made with exclusive create before the editor starts
-and holding its pid and creation time once it has. The slot is free again when that process is gone; nothing
-has to release it. A build the editor starts (vbsp/vvis/vrad++) runs in the editor's slot. Libraries take one
-through launch() or start(); a shell launcher uses `python ownport.py start --err E --out O -- exe args...`,
-which prints the editor's pid.
+the video driver. Two nets count them:
+- lock files in LOCKS, one per editor started through this module, holding its pid and creation time; a file
+  is free again when that process is gone, nothing has to release it;
+- a scan of running processes: anything started with `--control <port>` (the checks copy the exe under any
+  name) or whose image is rusty-hammer*.exe (the owner's editor, a published build, a runner's own rig that
+  started an editor without this module).
+An editor seen by both nets counts once. The count and the new lock are made under one mutex, so two checks
+starting at the same moment cannot both take the last slot. A build the editor starts (vbsp/vvis/vrad++) runs
+in the editor's slot. Libraries take one through launch() or start(); a shell launcher uses
+`python ownport.py start --err E --out O -- exe args...`, which prints the editor's pid.
 """
 import ctypes
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
-SLOTS = os.environ.get('WF_GPU_SLOTS') or 'C:/rh_sandbox/gpu_slots'
+LOCKS = os.environ.get('WF_GPU_SLOTS') or 'C:/Users/user/Desktop/RustyHammer/qa_cmp/locks'
+SLOTS = LOCKS
+# branches that have not merged this file yet still write their slots here
+LEGACY = 'C:/rh_sandbox/gpu_slots'
 MAX = int(os.environ.get('WF_GPU_MAX') or 3)
-# a slot file whose holder has not written itself in yet; older than this it is a leftover
+# a lock whose holder has not written itself in yet; older than this it is a leftover
 FRESH_S = 15
+# a mutex older than this was left by a killed taker
+MUTEX_S = 20
 
 
 def _created(pid):
@@ -95,49 +106,207 @@ class Slot:
             pass
 
 
-def holders():
-    out = []
-    for i in range(1, MAX + 1):
-        p = f'{SLOTS}/slot{i}.lock'
-        if _holder_alive(p):
+EDITOR_IMAGE = re.compile(r'^rusty-hammer(?!-launcher)[^\\/]*\.exe$', re.I)
+# python3.13.exe is what the Store python runs as
+LAUNCHER = re.compile(r'(?i)^(python[\d.]*w?|py|powershell|pwsh|cmd|bash|sh|conhost)\.exe$')
+CONTROL_ARG = re.compile(r'(^|\s|")--control(\s|=|"|$)')
+
+
+class _Unread(Exception):
+    pass
+
+
+def _scan_psutil():
+    """Services of other accounts hide their command lines and are no editors of ours; a process of this
+    account that hides it makes the scan incomplete (_Unread)."""
+    import psutil
+    try:
+        me = psutil.Process().username()
+    except Exception:
+        me = None
+    out = {}
+    for p in psutil.process_iter(['pid', 'name']):
+        name = p.info['name'] or ''
+        if EDITOR_IMAGE.match(name):
+            out[p.pid] = name
+            continue
+        if LAUNCHER.match(name):
+            continue  # a launcher holding `--control` among its own arguments is not an editor
+        try:
+            cmd = p.cmdline()
+        except psutil.NoSuchProcess:
+            continue
+        except Exception:
             try:
-                out.append(json.load(open(p, encoding='utf-8')))
-            except (OSError, ValueError):
-                out.append({'slot': i, 'starting': True})
+                mine = me is not None and p.username() == me
+            except Exception:
+                mine = False
+            if mine:
+                raise _Unread(f'pid {p.pid} {name}')
+            continue
+        if '--control' in cmd or any(a.startswith('--control=') for a in cmd):
+            out[p.pid] = name
     return out
 
 
+def _scan_cim():
+    ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--control' -or "
+          "$_.Name -match '^rusty-hammer' } | ForEach-Object { \"$($_.ProcessId)`t$($_.Name)`t$($_.CommandLine)\" }")
+    r = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', timeout=60)
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split('\t', 2)
+        if len(parts) < 2 or not parts[0].strip().isdigit():
+            continue
+        pid, name, cmd = int(parts[0]), parts[1], parts[2] if len(parts) > 2 else ''
+        if EDITOR_IMAGE.match(name):
+            out[pid] = name
+        elif not LAUNCHER.match(name) \
+                and CONTROL_ARG.search(cmd):
+            out[pid] = name
+    return out
+
+
+def editors():
+    """pid -> image name of every editor running on this machine, however it was started."""
+    try:
+        return _scan_psutil()
+    except (ImportError, _Unread):
+        return _scan_cim()
+
+
+def _locks(d):
+    """Live lock files in d as (path, holder); dead ones are removed on the way."""
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith('.lock') or n == 'take.lock':
+            continue
+        p = os.path.join(d, n)
+        if not _holder_alive(p):
+            if d == LOCKS:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            continue
+        try:
+            with open(p, encoding='utf-8') as f:
+                out.append((p, json.load(f)))
+        except (OSError, ValueError):
+            out.append((p, {'pid': None, 'starting': True}))
+    return out
+
+
+def holders():
+    """Everything that holds a GPU slot now: running editors, plus locks whose process is not an editor yet
+    (a check between taking its slot and starting the editor, or a GPU job run under gpu())."""
+    eds = editors()
+    out = [{'pid': pid, 'editor': name} for pid, name in sorted(eds.items())]
+    for d in (LOCKS, LEGACY):
+        for p, h in _locks(d):
+            if h.get('pid') in eds:
+                for o in out:
+                    if o['pid'] == h['pid']:
+                        o['tag'] = h.get('tag', '')
+                continue
+            out.append({'pid': h.get('pid'), 'tag': h.get('tag', ''), 'lock': os.path.basename(p),
+                        'starting': True})
+    return out
+
+
+class _Mutex:
+    """take.lock holds its owner's pid and creation time: it is taken over only when that process is gone, however
+    long a live owner keeps it (a slow scan, a paused check), and an owner removes it only while it is still its own."""
+
+    def __init__(self):
+        self.path = os.path.join(LOCKS, 'take.lock')
+        self.me = json.dumps({'pid': os.getpid(), 'created': _created(os.getpid())})
+
+    def _dead_owner(self):
+        """The text of take.lock when its owner is gone, else None."""
+        try:
+            st = os.stat(self.path)
+            with open(self.path, encoding='utf-8') as f:
+                txt = f.read()
+        except OSError:
+            return None
+        try:
+            h = json.loads(txt)
+        except ValueError:
+            # created but not written yet; a file left half-written by a killed owner goes after a while
+            return txt if time.time() - st.st_mtime > MUTEX_S else None
+        return txt if _created(h['pid']) != h['created'] else None
+
+    def __enter__(self):
+        t0 = last = time.time()
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, self.me.encode())
+                os.close(fd)
+                return self
+            except FileExistsError:
+                old = self._dead_owner()
+                if old is not None:
+                    dead = f'{self.path}.dead.{os.getpid()}'
+                    try:
+                        os.rename(self.path, dead)
+                        with open(dead, encoding='utf-8') as f:
+                            got = f.read()
+                        # another taker cleared the dead file first and took the mutex in between: give it back
+                        if got != old:
+                            os.rename(dead, self.path)
+                        else:
+                            os.remove(dead)
+                    except OSError:
+                        pass
+                    continue
+            if time.time() - last > 60:
+                print(f'  {self.path} is held by a live process for {int(time.time() - t0)} s', flush=True)
+                last = time.time()
+            time.sleep(0.1)
+
+    def __exit__(self, *exc):
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                mine = f.read() == self.me
+            if mine:
+                os.remove(self.path)
+        except OSError:
+            pass
+
+
+_seq = 0
+
+
 def take(tag='', timeout=3 * 3600):
-    """Waits by wall clock until fewer than MAX editors run, then holds a slot for this process."""
-    os.makedirs(SLOTS, exist_ok=True)
+    """Waits by wall clock until fewer than MAX editors run machine-wide, then holds a slot for this process."""
+    global _seq
+    os.makedirs(LOCKS, exist_ok=True)
     t0 = last = time.time()
     said = False
     while True:
-        for i in range(1, MAX + 1):
-            p = f'{SLOTS}/slot{i}.lock'
-            if os.path.exists(p) and not _holder_alive(p):
-                # only one taker wins the rename of a dead holder's file
-                dead = f'{p}.dead.{os.getpid()}'
-                try:
-                    os.rename(p, dead)
-                    os.remove(dead)
-                except OSError:
-                    pass
-            try:
-                fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                continue
-            os.close(fd)
-            _write(p, os.getpid(), tag)
-            if said:
-                print(f'  got GPU slot {i} after {int(time.time() - t0)} s', flush=True)
-            return Slot(p, tag)
+        with _Mutex():
+            now = holders()
+            if len(now) < MAX:
+                _seq += 1
+                p = os.path.join(LOCKS, f'ed-{os.getpid()}-{_seq}.lock')
+                _write(p, os.getpid(), tag)
+                if said:
+                    print(f'  got a GPU slot after {int(time.time() - t0)} s', flush=True)
+                return Slot(p, tag)
         if not said or time.time() - last > 60:
-            print(f'  waiting for a GPU slot ({MAX} editors run: {holders()})', flush=True)
+            print(f'  waiting for a GPU slot: {len(now)} of {MAX} taken (WF_GPU_MAX), '
+                  f'editors on this machine: {now}', flush=True)
             said, last = True, time.time()
         if time.time() - t0 > timeout:
             raise RuntimeError(f'no GPU slot in {timeout} s')
-        time.sleep(1.0)
+        time.sleep(2.0)
 
 
 class gpu:
@@ -201,13 +370,25 @@ def clear_stale(env, since=None):
     return gone
 
 
-def _env_of(popen):
-    """Runs popen() and returns (proc, env it was given); stale copies are cleared just before the real start."""
+# the editor takes input only from its port: its window is an ordinary one on a desktop someone works at.
+# Only the child's own environment gets it, never this process's or the shell's.
+PORT_ONLY = {'WF_CHECK_INPUT_ONLY': '1'}
+
+
+def _env_of(popen, clear=True, watch=True):
+    """Runs popen() with the port-only input flag added to its env; unless not clear, stale copies are cleared
+    just before the real start. With watch, the editor ends itself once this process is gone."""
     import subprocess
     real = subprocess.Popen
 
     def spy(*a, **kw):
-        clear_stale(kw.get('env') or os.environ)
+        env = dict(kw.get('env') or os.environ)
+        env.update({k: v for k, v in PORT_ONLY.items() if k not in env})
+        if watch:
+            env.setdefault('WF_CHECK_PARENT', str(os.getpid()))
+        kw['env'] = env
+        if clear:
+            clear_stale(env)
         return real(*a, **kw)
 
     subprocess.Popen = spy
@@ -217,16 +398,23 @@ def _env_of(popen):
         subprocess.Popen = real
 
 
-def start(popen, tag='', keep_autosave=False):
+def start(popen, tag='', keep_autosave=False, watch=True):
     """popen() -> Popen of an editor, started only once a GPU slot is ours; the slot follows that process.
-    Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first."""
+    Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first. With watch,
+    the editor ends itself when this process does."""
     slot = take(tag)
     try:
-        proc = popen() if keep_autosave else _env_of(popen)
+        proc = _env_of(popen, clear=not keep_autosave, watch=watch)
     except BaseException:
         slot.release()
         raise
-    slot.bind(proc)
+    try:
+        slot.bind(proc)
+    except BaseException:
+        proc.kill()
+        proc.wait(90)
+        slot.release()
+        raise
     return proc
 
 
@@ -314,7 +502,7 @@ def _cli(argv):
     opts = [x for x in opts if x != '--keep-autosave']
     o = dict(zip(opts[::2], opts[1::2]))
     proc = start(lambda: subprocess.Popen(cmd, stdout=open(o['--out'], 'w'), stderr=open(o['--err'], 'w'),
-                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]), keep)  # below normal, own group
+                                          creationflags=0x4000 | 0x200), o.get('--tag', cmd[0]), keep, watch=False)  # below normal, own group; this process ends at once
     print(proc.pid, flush=True)
 
 

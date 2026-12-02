@@ -10,7 +10,7 @@ use crate::editor::Editor;
 
 pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Session>, ed: Option<Res<Editor>>, mut actions: ResMut<Actions>, mut b: ResMut<crate::buildjob::BuildUi>) -> Result {
     let Some(t) = crate::leak::get().filter(|t| t.shown) else { return Ok(()) };
-    let Some(ed) = ed.filter(|e| !s.start && u.extra.tour.is_none() && e.doc.path == t.map) else { return Ok(()) };
+    let Some(ed) = ed.filter(|e| !s.start && e.doc.path == t.map) else { return Ok(()) };
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
     // under the step strip that the move tool puts at the top of the view
     let top = u.extra.marks.get("step:snap").filter(|r| r.top() < view.top() + 80.0).map_or(view.top() + 12.0, |r| r.bottom() + 12.0);

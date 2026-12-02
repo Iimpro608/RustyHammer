@@ -5,7 +5,8 @@
      are the asphalt and the kerb;
   2. a click on the road takes all of it; its card switches the edge to «обочина»: one undo step, the shoulder's
      gravel appears;
-  3. on a block platform a two-point road lies 3 units over the block top;
+  3. on a block platform a two-point road lies 3 units over the block top; a straight road on the flat costs
+     a few pieces per 100 m, the hill road some tens (each under its budget);
   4. saved, reopened: the road shows its five points again, no bar of block tools over them; a point dragged
      rebuilds it as one undo step, the road is under the new place and gone from the old; saved, reopened, a
      second point dragged, saved, reopened: both moves kept, and between saves everything the moved road does
@@ -27,6 +28,14 @@ tag = 'shape_road'
 ASPHALT, KERB, GRAVEL = 'CONCRETE/CONCRETEFLOOR037A', 'CONCRETE/CONCRETEFLOOR011A', 'NATURE/GRAVELFLOOR004A'
 WIDTH = 192
 HALF = WIDTH / 2
+METRE = 52.49
+# pieces per 100 m at most: the hill road with its kerbs and with its shoulders, and a straight road on the
+# hill's gentle foot (15 units of fall over 26 m; on level ground the same road is one piece)
+HILL_BUDGET, FLAT_BUDGET = 150, 20
+
+
+def per_100m(rep):
+    return rep.get('made', 0) * 100 / max(1e-9, (rep.get('length') or 0) / METRE)
 
 
 def info(e):
@@ -87,7 +96,7 @@ def probe(e, pts):
     return out
 
 
-def lies(e, clicked, name, kerb_edge=16):
+def lies(e, clicked, name, kerb_edge=16, least=100):
     """The road over its ground: along the middle line its top within 1.25..4.75 units over the ground (it is laid
     3 over); across it, near both sides of the surface and on the edge pieces, the ground never comes up to the
     top, and the top stands no more than 7 over it: the middle's 4.75 and half the cross tilt the ground may keep
@@ -101,7 +110,7 @@ def lies(e, clicked, name, kerb_edge=16):
     if bad:
         print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not 1.25 <= p['top'] - p['ground'] <= 4.75])
     print(f'   {name}: {len(gap)} samples, top over ground {min(gap):.2f}..{max(gap):.2f}, missing {missing}')
-    check(missing == 0 and len(gap) > 100 and not bad, f'{name}: along the middle the top 1.25–4.75 units over the ground ({len(bad)} off, {missing} with no road)')
+    check(missing == 0 and len(gap) > least and not bad, f'{name}: along the middle the top 1.25–4.75 units over the ground ({len(bad)} off, {missing} with no road)')
     # the first and last stretch left out: there this script's own curve and the editor's part by a few units
     sec = list(range(14, len(c) - 14, 2))
     worst = {}
@@ -300,6 +309,7 @@ try:
     check(i['sel'] is not None and i['sel']['what'] == 'road' and rep.get('made', 0) > 20, f'road: made and selected ({rep.get("made")} pieces)')
     check(set(rep.get('mats') or []) == {ASPHALT, KERB}, f'road: asphalt with a kerb ({rep.get("mats")})')
     check((rep.get('moved') or 0) > 50, f'road: the ground under it was levelled ({rep.get("moved")} vertices)')
+    check(per_100m(rep) <= HILL_BUDGET, f'road: {per_100m(rep):.0f} pieces per 100 m over the hill with kerbs (at most {HILL_BUDGET}; {rep.get("made")} pieces, {rep.get("stations")} sections)')
     e.shot('road_top')
     c, r = lies(e, R, 'road')
     mid = r[len(r) // 2]
@@ -328,6 +338,7 @@ try:
     e.settle(8)
     rep = info(e)['report'] or {}
     check(set(rep.get('mats') or []) == {ASPHALT, GRAVEL} and (info(e).get('sel') or {}).get('edge') == 2, f'shoulder: gravel beside the asphalt ({rep.get("mats")}), kept {rep.get("kept")} of {rep.get("made")}')
+    check(per_100m(rep) <= HILL_BUDGET, f'shoulder: {per_100m(rep):.0f} pieces per 100 m over the hill (at most {HILL_BUDGET})')
     lies(e, R, 'road with shoulders', kerb_edge=48)
     low('road_shoulder', (-400, 330), yaw=95, back=320, h=50)
     e.call(cmd='select', clear=True)
@@ -353,6 +364,23 @@ try:
     check(all(t is not None and abs(t - ptop - 3) < 0.6 for t in ptops) and rep.get('on_blocks') == rep.get('samples'), f'platform road: 3 units over the block top {ptop} ({min(t for t in ptops if t is not None)}..{max(t for t in ptops if t is not None)}), on blocks {rep.get("on_blocks")}/{rep.get("samples")}')
     check((rep.get('moved') or 0) == 0, f'platform road: the terrain under the platform untouched ({rep.get("moved")})')
     low('platform_low', (1450, -1550), yaw=40, back=700, h=ptop - g0 + 60)
+    e.call(cmd='select', clear=True)
+
+    # 3a: a straight road on the hill's gentle foot
+    road_tool()
+    F = [(-1900, -1700), (-1200, -1700), (-500, -1700)]
+    s = top((-1200, -1700), 2400)
+    clicks(s, F)
+    n0 = steps(e)
+    e.key('Enter', frames=6)
+    check(wait_steps(e, n0) == 1, 'flat road: one undo step')
+    e.settle(8)
+    i = info(e)
+    rep = i['report'] or {}
+    check(per_100m(rep) <= FLAT_BUDGET, f'flat road: {per_100m(rep):.0f} pieces per 100 m (at most {FLAT_BUDGET}; {rep.get("made")} pieces over {(rep.get("length") or 0) / METRE:.1f} m)')
+    # the points as the editor took them from the clicks
+    lies(e, [tuple(q[:2]) for q in (i['sel'] or {}).get('pts') or F], "flat road", kerb_edge=0, least=60)
+    low('flat_low', (-1200, -1700), yaw=0, back=900, h=60)
     e.call(cmd='select', clear=True)
 
     # 3b: the road with a block beside it is an ordinary selection with the ordinary bars; one piece of the road
@@ -418,7 +446,7 @@ try:
     # 4: save, reopen, move a point; again; the rest of the file stays as it was
     save(e)
     text = open(vmf, encoding='utf-8', newline='').read()
-    check(text.count('"rh_shape" "road') == 2, f'saved: two road records ({text.count(chr(34) + "rh_shape" + chr(34) + " " + chr(34) + "road")})')
+    check(text.count('"rh_shape" "road') == 3, f'saved: three road records ({text.count(chr(34) + "rh_shape" + chr(34) + " " + chr(34) + "road")})')
     check(ASPHALT in text and GRAVEL in text, 'saved: the road materials are in the file')
     keep = platform_parts(text)
     check(len(keep) >= 3, f'saved: platform road record, its pieces and its block found ({len(keep)} chunks)')
@@ -482,6 +510,36 @@ try:
         diff = [x for x in chunks(open(copy, encoding='utf-8', newline='').read()) if x not in old]
         print('   copy differs in', len(diff), 'chunks, first:', [x[:160] for x in diff[:3]])
     check(same, 'reopened 3: a copy written at once is byte for byte the saved file')
+
+    # 6, not saved: a long road winding over the hill; its card says what share of the map's brush limit it
+    # takes once that is a hundredth or more (the limit as «Лимиты движка» counts it)
+    e.call(cmd='select', clear=True)
+    road_tool()
+    e.click('shape:edge:1', frames=4)
+    Z = [(-1800 if k % 2 == 0 else 1800, -1150 + 250 * k) for k in range(11)]
+    s = top((0, 240), 5200)
+    doc_bricks = lambda: (e.call(cmd='limits').get('doc') or {}).get('brushes')
+    b0 = doc_bricks()
+    clicks(s, Z)
+    n0 = steps(e)
+    e.key('Enter', frames=6)
+    check(wait_steps(e, n0, t=60) == 1, 'winding road: one undo step')
+    e.settle(10)
+    rep = info(e)['report'] or {}
+    made = rep.get('made', 0)
+    print('   winding road', {k: rep.get(k) for k in ('made', 'stations', 'length', 'ms', 'warn')}, f'{per_100m(rep):.0f} per 100 m')
+    b1 = doc_bricks()
+    check(b0 is not None and b1 - b0 == made, f'«Лимиты движка» counts the road: blocks in the map {b0} -> {b1}, the road made {made}')
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    mid = curve(Z)[40]
+    e.inp({'move': s(mid)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(8)
+    i = info(e)
+    u = e.ui().get('rects') or {}
+    heavy = made * 100 >= 65536
+    check(i['sel'] is not None and len(i['sel']['pts']) == 11 and ('road:heavy' in u) == heavy, f'winding road: {made} pieces, the card {"warns" if "road:heavy" in u else "says nothing"} (warns from 656)')
+    e.shot('road_heavy')
 finally:
     e.stop()
 

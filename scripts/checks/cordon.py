@@ -1,7 +1,7 @@
 """«Собрать только часть карты»: a cordon drawn in the view, resized by a handle, saved, reopened, built.
 
 Through real input on a small map of its own:
-- «Оптимизация» (Alt+7), «Нарисовать рамку» starts the cordon; a drag on the ground draws it around one marker and not the other;
+- «Оптимизация» (Alt+7), «Нарисовать область» starts the cordon; a drag on the ground draws it around one marker and not the other;
 - the handle on its east side drags that side out; Esc stops editing;
 - the panel's switch shows it on; Ctrl+S writes a `cordons` block with that box;
 - reopened, the same cordon is back; another change saved leaves that block byte for byte;
@@ -48,7 +48,7 @@ if ed_btn is None:
     if tools:
         e.inp({'move': centre(tools)}, *[{'wheel': -3.0} for _ in range(4)], frames=6)
     ed_btn = e.mark('cordon:edit', timeout=5)
-if e.check(ed_btn is not None, '«Оптимизация» has «Нарисовать рамку»'):
+if e.check(ed_btn is not None, '«Оптимизация» has «Нарисовать область»'):
     e.click(centre(ed_btn), frames=8)
 e.check(until(lambda: cord().get('edit'), 5), 'it starts drawing the cordon')
 vr = e.ui()['view_rect']
@@ -66,7 +66,7 @@ e.check(cord().get('active') is True, 'a new cordon is switched on')
 e.shot('cordon_drawn')
 
 # ---------------------------------------------------------------- resize by a handle
-gx = until(lambda: e.ui().get('rects', {}).get('cordon:grip:x+'), 5)
+gx = until(lambda: e.ui().get('rects', {}).get('cordon:grip:0:0:x+'), 5)
 if e.check(gx is not None, 'the handle on the east side is on show'):
     was = k['hi'][0]
     p = centre(gx)
@@ -80,7 +80,7 @@ e.check(not cord().get('edit'), 'Esc stops editing it')
 
 # ---------------------------------------------------------------- the panel and the save
 on = e.mark('cordon:on')
-e.check(on is not None, 'the panel shows «Собирать только внутри рамки»')
+e.check(on is not None, 'the panel shows «Собирать только отмеченные области»')
 e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=8)
 e.check(until(lambda: not e.call(cmd='status').get('unsaved'), 30), 'Ctrl+S saves')
 text = open(path, encoding='utf-8', errors='replace').read()

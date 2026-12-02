@@ -50,6 +50,9 @@ pub struct CompileReq {
     /// Area box in Source units: x0 y0 z0 x1 y1 z1.
     #[serde(default, rename = "box")]
     pub area: Option<[f32; 6]>,
+    /// Several boxes built together, sealed as one (build areas): x0 y0 z0 x1 y1 z1 each.
+    #[serde(default)]
+    pub areas: Option<Vec<[f32; 6]>>,
     /// Area around: "camera" (default) or "selection".
     #[serde(default)]
     pub around: Option<String>,
@@ -344,11 +347,15 @@ fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
 fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]), String> {
     let cam = crate::actions::main_cam_pub(world).map(|(_, t)| crate::scene::to_source(t.translation));
     if let Some(b) = req.area {
-        let inside = |p: &[f32; 3]| (0..3).all(|k| p[k] > b[k] + 16.0 && p[k] < b[k + 3] - 16.0);
-        // a spawn outside the box would stand in the void past its sky walls
+        let parts = req.areas.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| vec![b]);
+        let inside = |p: &[f32; 3]| parts.iter().any(|b| (0..3).all(|k| p[k] > b[k] + 16.0 && p[k] < b[k + 3] - 16.0));
+        // a spawn outside the boxes would stand in the void past their sky walls
         let spawn = match req.spawn.or(cam).filter(inside) {
             Some(s) => s,
-            None => spawn_on_ground(world, [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, b[5] - 32.0], &b),
+            None => {
+                let f = parts[0];
+                spawn_on_ground(world, [(f[0] + f[3]) / 2.0, (f[1] + f[4]) / 2.0, f[5] - 32.0], &f)
+            }
         };
         return Ok((b, spawn));
     }
@@ -432,16 +439,21 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if !MODES.iter().any(|m| m.0 == mode) {
         return Err(format!("mode: draft, area, full (not {mode})"));
     }
-    // cordons switched on: only what is inside them is built, sealed with sky as Hammer seals them
-    if let Some((lo, hi)) = world.get_resource::<crate::cordon::CordonUi>().and_then(|u| u.c.build_box()) {
-        if req.area.is_none() {
-            req.area = Some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
-            mode = "area".into();
-        }
+    // build areas switched on: only what is inside them is built, sealed with sky as Hammer seals cordons
+    let parts = world.get_resource::<crate::cordon::CordonUi>().map(|u| u.c.build_boxes()).unwrap_or_default();
+    if !parts.is_empty() && req.area.is_none() && req.areas.is_none() {
+        req.areas = Some(parts);
+        mode = "area".into();
+    }
+    if let Some(p) = req.areas.as_ref().filter(|p| !p.is_empty()) {
+        mode = "area".into();
+        let b = p.iter().skip(1).fold(p[0], |a, x| [a[0].min(x[0]), a[1].min(x[1]), a[2].min(x[2]), a[3].max(x[3]), a[4].max(x[4]), a[5].max(x[5])]);
+        req.area = Some(b);
     }
     if crate::app::is_plain(world) {
         let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
-        return crate::plainbuild::start(world, &req, area);
+        let parts = req.areas.clone().filter(|p| !p.is_empty());
+        return crate::plainbuild::start(world, &req, area.map(|(b, s)| (parts.unwrap_or_else(|| vec![b]), s)));
     }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
@@ -692,7 +704,7 @@ fn secs(s: f64) -> String {
     if s >= 90.0 { format!("{:.0} мин {:02.0} с", (s / 60.0).floor(), s % 60.0) } else { format!("{s:.0} с") }
 }
 
-fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>) -> Result {
+fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>, ed: Option<Res<Editor>>, sel: Res<Selection>, ui_state: Option<Res<crate::ui::UiState>>) -> Result {
     if !b.dialog && b.refused.is_some() {
         b.refused = None;
     }
@@ -701,7 +713,7 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
     }
     let ctx = contexts.ctx_mut()?.clone();
     if b.dialog {
-        dialog(&ctx, &mut b, &mut actions, ed.as_deref(), sel.ids.len());
+        dialog(&ctx, &mut b, &mut actions, ed.as_deref(), sel.ids.len(), ui_state.as_deref().map(|u| &u.icons));
     }
     if b.show_job {
         job_window(&ctx, &mut b, &mut actions, ed.as_deref());
@@ -712,7 +724,7 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
 /// Readiness rows shown at the top of the build dialog; the rest are in «Проверить карту».
 const READY_ROWS: usize = 4;
 
-fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize) {
+fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize, icons: Option<&crate::icons::IconSet>) {
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
     let mut go = false;
@@ -745,11 +757,26 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 theme::rule(ui);
             }
         }
-        if let Some((lo, hi)) = ed.and_then(|e| e.doc.cordons_text()).map(|t| crate::cordon::parse(&t)).and_then(|c| c.build_box()) {
-            let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
-            let text = format!("Включена рамка «Собрать только часть карты» ({} × {} м): соберётся только то, что внутри, закрытое небом. Выключить — в «Оптимизации».", m(hi[0] - lo[0]), m(hi[1] - lo[1]));
-            let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
-            theme::mark(ui.ctx(), "build:cordon", r.rect);
+        if let Some(c) = ed.and_then(|e| e.doc.cordons_text()).map(|t| crate::cordon::parse(&t)).filter(|c| !c.list.is_empty()) {
+            let on: Vec<&str> = if c.active { c.list.iter().filter(|k| k.active).map(|k| k.name.as_str()).collect() } else { Vec::new() };
+            if on.is_empty() {
+                let r = ui.add(egui::Label::new(theme::faint("Области сборки выключены — соберётся вся карта.")).wrap());
+                theme::mark(ui.ctx(), "build:cordon", r.rect);
+            } else {
+                let text = format!("Соберутся только области сборки: {}. Что вне их, в сборку не попадёт; каждая область закрыта небом.", on.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", "));
+                let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
+                theme::mark(ui.ctx(), "build:cordon", r.rect);
+                let tex = icons.and_then(|i| i.tex.get(crate::icons::Icon::OptAreaAll.id()));
+                let all = match tex {
+                    Some(t) => ui.add(egui::Button::image_and_text(egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::TEXT), "Собирать всю карту")),
+                    None => ui.button("Собирать всю карту"),
+                }
+                .on_hover_text("Области останутся на карте выключенными; включить снова — в «Оптимизации»");
+                theme::mark(ui.ctx(), "build:cordon:all", all.rect);
+                if all.clicked() {
+                    actions.push(Action::Cordon(crate::cordon::CordonReq { op: "off".into(), ..Default::default() }));
+                }
+            }
             ui.add_space(4.0);
         }
         for (id, label, about) in MODES {

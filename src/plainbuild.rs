@@ -562,13 +562,84 @@ fn solid_box(t: &str) -> Option<([f64; 3], [f64; 3])> {
 /// Entities that act on the whole map and stay in an area build wherever they stand.
 pub const GLOBAL: [&str; 7] = ["light_environment", "env_fog_controller", "shadow_control", "env_tonemap_controller", "env_sun", "env_skypaint", "color_correction"];
 
-/// The map cut to a box and sealed with sky: brushes and things that reach into the box, the whole-map
-/// entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the box.
-pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Result<(String, usize, usize), String> {
+/// The box around all `parts`.
+fn bound(parts: &[[f32; 6]]) -> [f32; 6] {
+    parts.iter().skip(1).fold(parts.first().copied().unwrap_or_default(), |a, x| [a[0].min(x[0]), a[1].min(x[1]), a[2].min(x[2]), a[3].max(x[3]), a[4].max(x[4]), a[5].max(x[5])])
+}
+
+/// Thickness of the sky walls around a cut, Source units.
+const SEAL: f64 = 16.0;
+
+/// Boxes that wrap the union of `parts` in a shell `t` thick and nothing else: the union grown by `t` less
+/// the union itself, on the grid of their faces, merged into as few boxes as that grid allows. Overlapping or
+/// touching parts make one room; parts apart make sealed rooms of their own.
+pub fn union_shell(parts: &[[f64; 6]], t: f64) -> Vec<([f64; 3], [f64; 3])> {
+    let mut cuts: [Vec<f64>; 3] = Default::default();
+    for p in parts {
+        for k in 0..3 {
+            cuts[k].extend([p[k] - t, p[k], p[k + 3], p[k + 3] + t]);
+        }
+    }
+    for c in &mut cuts {
+        c.sort_by(f64::total_cmp);
+        c.dedup();
+    }
+    let n = [cuts[0].len() - 1, cuts[1].len() - 1, cuts[2].len() - 1];
+    let mid = |k: usize, i: usize| (cuts[k][i] + cuts[k][i + 1]) / 2.0;
+    let within = |q: [f64; 3], grow: f64| parts.iter().any(|p| (0..3).all(|k| q[k] > p[k] - grow && q[k] < p[k + 3] + grow));
+    let idx = |i: usize, j: usize, l: usize| (l * n[1] + j) * n[0] + i;
+    let mut shell = vec![false; n[0] * n[1] * n[2]];
+    for l in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                let q = [mid(0, i), mid(1, j), mid(2, l)];
+                shell[idx(i, j, l)] = within(q, t) && !within(q, 0.0);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for l in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                if !shell[idx(i, j, l)] {
+                    continue;
+                }
+                // grow along x, then whole rows along y, then whole layers along z
+                let mut i1 = i + 1;
+                while i1 < n[0] && shell[idx(i1, j, l)] {
+                    i1 += 1;
+                }
+                let mut j1 = j + 1;
+                while j1 < n[1] && (i..i1).all(|x| shell[idx(x, j1, l)]) {
+                    j1 += 1;
+                }
+                let mut l1 = l + 1;
+                while l1 < n[2] && (j..j1).all(|y| (i..i1).all(|x| shell[idx(x, y, l1)])) {
+                    l1 += 1;
+                }
+                for z in l..l1 {
+                    for y in j..j1 {
+                        for x in i..i1 {
+                            shell[idx(x, y, z)] = false;
+                        }
+                    }
+                }
+                out.push(([cuts[0][i], cuts[1][j], cuts[2][l]], [cuts[0][i1], cuts[1][j1], cuts[2][l1]]));
+            }
+        }
+    }
+    out
+}
+
+/// The map cut to `parts` and sealed with sky: brushes and things that reach into any of them, the
+/// whole-map entities, a spawn at `spawn`. The 3D sky camera goes, its room is outside the parts.
+pub fn cut_area(path: &Path, text: String, parts: &[[f32; 6]], spawn: [f32; 3]) -> Result<(String, usize, usize), String> {
     let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
-    let lo = [b[0] as f64, b[1] as f64, b[2] as f64];
-    let hi = [b[3] as f64, b[4] as f64, b[5] as f64];
-    let inside = |a: [f64; 3], z: [f64; 3]| (0..3).all(|k| a[k] <= hi[k] && z[k] >= lo[k]);
+    let parts: Vec<[f64; 6]> = parts.iter().map(|b| b.map(|v| v as f64)).collect();
+    if parts.is_empty() {
+        return Err("no area to cut".into());
+    }
+    let inside = |a: [f64; 3], z: [f64; 3]| parts.iter().any(|b| (0..3).all(|k| a[k] <= b[k + 3] && z[k] >= b[k]));
     let solids: Vec<u64> = d.solids().map(|(id, _)| id).collect();
     let mut kept_solids = 0;
     for id in solids {
@@ -589,10 +660,14 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
             continue;
         }
         kept_points += 1;
-        // a whole-map entity left outside the sky box would leak the map
+        // a whole-map entity left outside the sky walls would leak the map: into the nearest part
         if let Some(o) = o {
-            let c = [0, 1, 2].map(|k| (o[k] as f64).clamp(lo[k] + 8.0, hi[k] - 8.0) as f32);
-            if c != o {
+            let into = |b: &[f64; 6]| [0, 1, 2].map(|k| (o[k] as f64).clamp(b[k] + 8.0, b[k + 3] - 8.0) as f32);
+            let c = parts.iter().map(into).min_by(|a, b| {
+                let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - o[k]).powi(2)).sum::<f32>();
+                d2(a).total_cmp(&d2(b))
+            });
+            if let Some(c) = c.filter(|c| *c != o) {
                 let mut e = d.get(id).cloned().ok_or("entity")?;
                 e.set("origin", crate::doc::fmt_vec3(c));
                 d.put(id, Some(e))?;
@@ -600,16 +675,7 @@ pub fn cut_area(path: &Path, text: String, b: [f32; 6], spawn: [f32; 3]) -> Resu
         }
     }
     let nl = d.line_break();
-    const T: f64 = 16.0;
-    let walls = [
-        ([lo[0] - T, lo[1] - T, lo[2] - T], [hi[0] + T, hi[1] + T, lo[2]]),
-        ([lo[0] - T, lo[1] - T, hi[2]], [hi[0] + T, hi[1] + T, hi[2] + T]),
-        ([lo[0] - T, lo[1] - T, lo[2]], [lo[0], hi[1] + T, hi[2]]),
-        ([hi[0], lo[1] - T, lo[2]], [hi[0] + T, hi[1] + T, hi[2]]),
-        ([lo[0], lo[1] - T, lo[2]], [hi[0], lo[1], hi[2]]),
-        ([lo[0], hi[1], lo[2]], [hi[0], hi[1] + T, hi[2]]),
-    ];
-    for (a, z) in walls {
+    for (a, z) in union_shell(&parts, SEAL) {
         let sid = d.alloc_id();
         let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
         let t = crate::water::box_text(sid, &sides, a, z, "TOOLS/TOOLSSKYBOX", nl).replace("TOOLS/TOOLSNODRAW", "TOOLS/TOOLSSKYBOX");
@@ -946,7 +1012,7 @@ pub(crate) fn replace_with_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Starts the build; the build window follows the returned job. `area` cuts the map to a box first.
-pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
+pub fn start(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     let r = begin(world, req, area);
     match &r {
@@ -956,7 +1022,7 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 
     r
 }
 
-fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>) -> Result<Value, String> {
+fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     // the game holds the built map while it takes reflections; a new build would race it for the same file
     if crate::cubemaps::busy() {
@@ -988,7 +1054,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
     let sky_room = crate::sky3d::room_box(world);
-    let cut = area.map(|(b, spawn)| json!({"box": b, "spawn": spawn}));
+    let cut = area.as_ref().map(|(b, spawn)| json!({"box": bound(b), "parts": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
     let prepared = unpack_addon_models(world, &work.join(".rh_addon_models"));
     match prepared {
@@ -1059,7 +1125,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<([f32; 6], [f32; 3])>
 
 /// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. False when the
 /// build was cancelled meanwhile: nothing is written then.
-fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<([f32; 6], [f32; 3])>, base: &Path) -> Result<bool, String> {
+fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<(Vec<[f32; 6]>, [f32; 3])>, base: &Path) -> Result<bool, String> {
     // no compiler runs yet, so a cancel is only this flag
     let cancelled = || st.lock().unwrap().cancelled;
     if cancelled() {
@@ -1078,9 +1144,9 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         return Ok(false);
     }
     if let Some((b, spawn)) = area {
-        let (t, ns, np) = cut_area(source, text, b, spawn)?;
+        let (t, ns, np) = cut_area(source, text, &b, spawn)?;
         text = t;
-        st.lock().unwrap().area = Some(json!({"ev": "area", "box": b, "spawn": spawn, "solids": ns, "entities": np}));
+        st.lock().unwrap().area = Some(json!({"ev": "area", "box": bound(&b), "parts": b, "spawn": spawn, "solids": ns, "entities": np}));
     }
     if cancelled() {
         return Ok(false);
@@ -1600,7 +1666,7 @@ mod tests {
         // cancelled while the floor is searched: the line about it may come, the copy does not
         let st = Arc::new(Mutex::new(JobState::default()));
         let (s2, t) = (st.clone(), dug());
-        let h = std::thread::spawn(move || prepare(&s2, Path::new("m.vmf"), t, Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &dir.join("m")));
+        let h = std::thread::spawn(move || prepare(&s2, Path::new("m.vmf"), t, Some((vec![[-512.0, -512.0, -512.0, 512.0, 512.0, 512.0]], [0.0, 0.0, 64.0])), &dir.join("m")));
         st.lock().unwrap().cancelled = true;
         let r = h.join().unwrap();
         assert!(r == Ok(false) || r == Ok(true), "{r:?}");
@@ -1609,7 +1675,7 @@ mod tests {
         }
         // not cancelled: the copy is written, the floor line is on the window, the area counts are under their names
         let st = Arc::new(Mutex::new(JobState::default()));
-        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some(([-512.0, -512.0, -512.0, 512.0, 512.0, 512.0], [0.0, 0.0, 64.0])), &base), Ok(true));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some((vec![[-512.0, -512.0, -512.0, 512.0, 512.0, 512.0]], [0.0, 0.0, 64.0])), &base), Ok(true));
         assert!(base.with_extension("vmf").exists());
         let s = st.lock().unwrap();
         assert!(s.note.as_ref().is_some_and(|(n, warn)| n.contains("опущено") && !warn), "{:?}", s.note);
@@ -1687,5 +1753,40 @@ mod tests {
         assert_eq!(saved_times(&out, "draft", &stages[..3]).len(), 3);
         assert!(saved_times(&out, "full", &stages).is_empty());
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn the_shell_of_areas_is_exactly_around_their_union() {
+        let t = 16.0;
+        for parts in [
+            vec![[0.0, 0.0, 0.0, 512.0, 256.0, 128.0]],
+            // apart: two rooms
+            vec![[0.0, 0.0, 0.0, 512.0, 512.0, 256.0], [1024.0, 0.0, 0.0, 1536.0, 512.0, 256.0]],
+            // overlapping into an L, one of them taller, and one closer than two walls to the other
+            vec![[0.0, 0.0, 0.0, 512.0, 512.0, 256.0], [256.0, 256.0, -64.0, 1024.0, 768.0, 512.0], [1040.0, 0.0, 0.0, 1200.0, 200.0, 100.0]],
+        ] {
+            let sh = union_shell(&parts, t);
+            let within = |q: [f64; 3], g: f64| parts.iter().any(|p| (0..3).all(|k| q[k] > p[k] - g && q[k] < p[k + 3] + g));
+            let covered = |q: [f64; 3]| sh.iter().any(|(a, z)| (0..3).all(|k| q[k] > a[k] && q[k] < z[k]));
+            let mut bad = 0;
+            // every point of the union grown by the wall is either inside an area or in a wall, never both
+            let mut q = [-40.0f64, -40.0, -100.0];
+            while q[2] < 560.0 {
+                q[1] = -40.0;
+                while q[1] < 820.0 {
+                    q[0] = -40.0;
+                    while q[0] < 1600.0 {
+                        if within(q, t) && !within(q, 0.0) != covered(q) || within(q, 0.0) && covered(q) {
+                            bad += 1;
+                        }
+                        q[0] += 7.3;
+                    }
+                    q[1] += 7.1;
+                }
+                q[2] += 6.9;
+            }
+            assert_eq!(bad, 0, "{parts:?}");
+            assert!(sh.len() <= 40 * parts.len(), "{} boxes", sh.len());
+        }
     }
 }

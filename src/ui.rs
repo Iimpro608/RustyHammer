@@ -216,7 +216,7 @@ pub struct UiState {
     hd: handles::Handles,
     last_sel: Vec<u64>,
     fonts_set: bool,
-    icons: IconSet,
+    pub(crate) icons: IconSet,
     pub scatter: ScatterUi,
     pub foliage: crate::foliage::Brush,
     pub foliage_presets: Vec<crate::foliage::Preset>,

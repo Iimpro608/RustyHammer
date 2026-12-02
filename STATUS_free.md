@@ -311,6 +311,20 @@ Each finding first got a unit test on 57f7a1a; 9 of the new tests failed there, 
 - Proof: cargo test 419 / 0 (2 ignored), free_pipe 79 / 0, free_dome 55 / 0, free_outline 179 / 0,
   free_bar 48 / 0, s6c15 19 / 0.
 
+## «Фигуры» (round of 03.12)
+- «Применить правку блока» (hand edit of a block's own size in the card) goes through the same step as the
+  other hand edits: a recipe block it touches becomes plain in the same undo step (9146036, check
+  `free_stale.py`: 5 fails on the old exe, 0 on the new).
+- «Блок» → «Фигуры»: a gallery of 13 shapes with pictures (треугольник, ромб, трапеция, клин, многоугольник,
+  звезда, стрелка, крест, сектор, арка, пирамида, усечённая пирамида, конус, шар). One drag draws the
+  footprint, Alt sets the height; on the ground, a block top, an upright wall or a slope. Flat shapes are
+  `rh_outline` recipes (polyblock), solid ones `rh_round` (roundblock: Cone / Ball with exact `fits`, a
+  minimum thickness and strict parse), the shape itself `rh_figure`. Module `src/figure.rs`, UI
+  `src/ui/figdraw.rs`. The card shows the shape's own numbers and rebuilds live (one undo step each);
+  «Сменить фигуру» keeps place and size; «Править углы» turns it into a free outline, one way, with a hint.
+  Pieces stay few: the arrow is 3 blocks, the star n + 1, a cone 1. Icon `act_block_figure` (variant b of three).
+- Check `scripts/checks/free_figure.py` (see Proof).
+
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.
 

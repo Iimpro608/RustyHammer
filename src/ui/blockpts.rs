@@ -130,7 +130,7 @@ fn finish(world: &mut World) {
 
 /// The plane of the block face under the pointer, exactly as the block has it, when that face does not
 /// face up (a wall, a slope, an underside).
-fn face_under(world: &World, ray: Ray3d, hit: (Vec3, Vec3)) -> Option<Frame> {
+pub(super) fn face_under(world: &World, ray: Ray3d, hit: (Vec3, Vec3)) -> Option<Frame> {
     // a top within about 18° of level is ground for the outline: the block stands up on it
     if hit.1.y > 0.95 {
         return None;
@@ -158,7 +158,7 @@ fn screen_of(world: &mut World, p: V3) -> Option<Vec2> {
     super::shapecut::screen_of(world, p)
 }
 
-fn step(world: &World, ctrl: bool) -> f64 {
+pub(super) fn step(world: &World, ctrl: bool) -> f64 {
     let v = world.resource::<ViewState>();
     if v.snap && !ctrl { (v.block_grid() as f64).max(1.0) } else { 1.0 }
 }
@@ -296,7 +296,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, hit: Option<(Vec3
 }
 
 /// Where the pointer's ray meets the plane of `f` lifted `z` off it, in the plane's coordinates, snapped.
-fn on_plane(ray: Ray3d, f: &Frame, z: f64, step: f64) -> Option<V2> {
+pub(super) fn on_plane(ray: Ray3d, f: &Frame, z: f64, step: f64) -> Option<V2> {
     let (o, d) = (to_source(ray.origin).map(f64::from), to_source(*ray.direction).map(f64::from));
     let at = f.at([0.0, 0.0], z);
     let den = f.n[0] * d[0] + f.n[1] * d[1] + f.n[2] * d[2];

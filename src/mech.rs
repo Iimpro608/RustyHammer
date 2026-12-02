@@ -614,6 +614,7 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) -> bool {
     }
     crate::polyblock::carry(h, m);
     crate::roundblock::carry(h, m);
+    crate::figure::carry(h, m);
     if let Some(o) = vec_of(h, "origin") {
         h.set("origin", fmt3(m.point(o)));
     }

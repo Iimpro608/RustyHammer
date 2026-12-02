@@ -13,6 +13,7 @@ mod openings;
 mod cutout;
 mod shapecut;
 mod freecut;
+mod figure;
 mod polyblock;
 mod roundblock;
 mod lightcheck;

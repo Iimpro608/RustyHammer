@@ -98,11 +98,21 @@ pub struct JobState {
 
 /// The area line of the window, as shown.
 fn area_words(a: &Value) -> String {
-    format!(
-        "В области блоков {}, вещей {}",
-        a.get("solids").and_then(|x| x.as_u64()).unwrap_or(0),
-        a.get("entities").and_then(|x| x.as_u64()).unwrap_or(0)
-    )
+    let n = |k: &str| a.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let mut s = format!("В области блоков {}, вещей {}", n("solids"), n("entities"));
+    if n("linked") > 0 {
+        s += &format!(", из них {} взято снаружи: на них ссылается то, что внутри", n("linked"));
+    }
+    s.push('.');
+    let left: Vec<String> = a.get("left_out").and_then(|x| x.as_array()).map(|l| l.iter().filter_map(|x| x.as_str()).map(|x| format!("«{x}»")).collect()).unwrap_or_default();
+    if !left.is_empty() {
+        let more = left.len().saturating_sub(5);
+        s += &format!(" Не вошли, хотя на них ссылается то, что внутри: {}{}.", left[..left.len().min(5)].join(", "), if more > 0 { format!(" и ещё {more}") } else { String::new() });
+    }
+    if a.get("fitted").and_then(|x| x.as_bool()) == Some(true) {
+        s += " Область выходила за край карты или была тоньше 64 — собрана подогнанная.";
+    }
+    s
 }
 
 pub struct Job {
@@ -445,6 +455,12 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
         req.areas = Some(parts);
         mode = "area".into();
     }
+    // an area from a file or from the port may reach past the engine's edge or be paper thin
+    if let Some(p) = req.areas.as_mut() {
+        for b in p.iter_mut() {
+            *b = crate::plainbuild::fit_part(b.map(|v| v as f64)).0.map(|v| v as f32);
+        }
+    }
     if let Some(p) = req.areas.as_ref().filter(|p| !p.is_empty()) {
         mode = "area".into();
         let b = p.iter().skip(1).fold(p[0], |a, x| [a[0].min(x[0]), a[1].min(x[1]), a[2].min(x[2]), a[3].max(x[3]), a[4].max(x[4]), a[5].max(x[5])]);
@@ -763,9 +779,14 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                 let r = ui.add(egui::Label::new(theme::faint("Области сборки выключены — соберётся вся карта.")).wrap());
                 theme::mark(ui.ctx(), "build:cordon", r.rect);
             } else {
-                let text = format!("Соберутся только области сборки: {}. Что вне их, в сборку не попадёт; каждая область закрыта небом.", on.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", "));
+                let text = format!("{} Что вне их, в сборку не попадёт; каждая область закрыта небом.", crate::cordon::say_names("Соберутся только области сборки", &on));
                 let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
                 theme::mark(ui.ctx(), "build:cordon", r.rect);
+                // the generator of this map cuts one box: the one around all the areas
+                if !b.plain && c.build_boxes().len() > 1 {
+                    let r = ui.add(egui::Label::new(theme::faint("Для этой карты сборка возьмёт и место между областями.")).wrap());
+                    theme::mark(ui.ctx(), "build:cordon:between", r.rect);
+                }
                 let tex = icons.and_then(|i| i.tex.get(crate::icons::Icon::OptAreaAll.id()));
                 let all = match tex {
                     Some(t) => ui.add(egui::Button::image_and_text(egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::TEXT), "Собирать всю карту")),

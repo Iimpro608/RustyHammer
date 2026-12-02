@@ -52,9 +52,10 @@ const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стен
 const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
+const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
 const SELECT: &[(&str, &str)] = &[("{mouse:left}", "выбрать"), ("{mouse:drag} по пустому", "рамка: выбрать много"), ("Shift + {mouse:left}", "добавить или убрать"), ("{mouse:rdrag} + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить или убрать"), ("Alt + {mouse:left}", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок")];
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
 
 /// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
 /// «Настройки» shows them as they are and does not change them.
@@ -134,6 +135,17 @@ pub fn table(world: &World) -> Table {
             Part::Ring | Part::Pitch | Part::Roll => t("turn", "Поворачиваете", rows(TURN)),
             _ => t("arrow", "Тянете стрелку", rows(ARROW)),
         };
+    }
+    if let Some(chosen) = &u.area_tool {
+        let mut r = rows(AREA);
+        // Delete goes to what was clicked last: the chosen area, else what is selected on the map
+        if let Some((_, name)) = chosen {
+            r.push(Row { keys: "Delete".into(), what: format!("убрать область «{name}»") });
+        } else if things + blocks > 0 {
+            r.push(Row { keys: "Delete".into(), what: "удалить выбранное на карте".into() });
+        }
+        r.push(Row { keys: "Esc".into(), what: "отменить начатое, ещё раз — хватит".into() });
+        return t("cordon", "Области сборки", r);
     }
     match &u.tool {
         Tool::Block if u.outline.edit.is_some() => t("outline_edit", "Правка углов", rows(OUTLINE_EDIT)),

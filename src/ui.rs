@@ -221,7 +221,7 @@ pub struct UiState {
     hd: handles::Handles,
     last_sel: Vec<u64>,
     fonts_set: bool,
-    icons: IconSet,
+    pub(crate) icons: IconSet,
     pub scatter: ScatterUi,
     pub foliage: crate::foliage::Brush,
     pub foliage_presets: Vec<crate::foliage::Preset>,
@@ -298,6 +298,11 @@ pub struct UiState {
     frame: frame::Live,
     /// The keys that work now, for the panel at the bottom left of the view.
     keys_now: keypanel::Table,
+    /// Drawing build areas is on, with the area chosen (its number and name): the keys table shows the area
+    /// keys and Delete takes the chosen one away.
+    pub area_tool: Option<Option<(usize, String)>>,
+    /// Delete was pressed for the chosen area; the areas' system takes it.
+    pub area_delete: bool,
     sel_radius: f32,
     rand_scale: [f32; 2],
     pub(crate) extra: extra::ExtraUi,
@@ -426,6 +431,8 @@ impl UiState {
             occl_cursor: 0,
             frame: Default::default(),
             keys_now: Default::default(),
+            area_tool: None,
+            area_delete: false,
             sel_radius: 512.0,
             rand_scale: [0.85, 1.15],
             extra: extra::ExtraUi { refresh_in: 2, ..Default::default() },
@@ -1052,7 +1059,18 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::Clip && u.cutl.stage() == 2 {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter]);
     }
+    // drawing build areas: Delete takes the chosen area, not what is selected on the map
+    if matches!(u.area_tool, Some(Some(_))) {
+        v.push(KeyCode::Delete);
+    }
     v
+}
+
+/// A short line over the view, as the commands show theirs.
+pub fn toast(world: &mut World, msg: &str) {
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        u.toast = Some((msg.to_string(), std::time::Instant::now()));
+    }
 }
 
 /// A key the tool in hand keeps. The build tool and the build strip read theirs themselves.
@@ -1071,6 +1089,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
+        KeyCode::Delete if matches!(u.area_tool, Some(Some(_))) => u.area_delete = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Clip => u.cutl.enter = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Block => u.outline.enter = true,
         KeyCode::Backspace | KeyCode::Delete if u.tool == Tool::Block => u.outline.back = true,
@@ -1634,6 +1653,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let pointer = ray.map(|r| r.0).filter(|_| !over_ui);
     let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
     if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
+        // the label of what is under the cursor would cover the handles; theirs is drawn with them
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
         return;
     }
     world.resource_mut::<UiState>().overlay.hover = hover;
@@ -3447,7 +3468,7 @@ fn ui_system(
         lift::overlay(&ctx, u, view_rect, settings.hints);
         crate::cordon::overlay(&ctx, &cordon_ui, view_rect, zoom);
         keypanel::paint(&ctx, u, &mut settings, view_rect);
-        if let Some(c) = u.cursor {
+        if let Some(c) = u.cursor.filter(|_| !cordon_ui.edit) {
             let cp = egui::pos2(c.x / zoom, c.y / zoom);
             if view_rect.contains(cp) {
                 overlay::hover_label(&ctx, u, ed, catalog.as_deref(), cp);

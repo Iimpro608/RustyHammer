@@ -24,6 +24,8 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(7) var lm_smp: sampler;
+// build areas (cordon.rs): [0].x = count, then lo and hi per box; outside all of them the map is dimmed
+@group(#{MATERIAL_BIND_GROUP}) @binding(8) var<storage, read> C: array<vec4<f32>>;
 
 const SUN: vec3<f32> = vec3<f32>(0.42, 0.78, 0.46);
 
@@ -349,6 +351,21 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         out = vec4<f32>(mix(out.rgb, to, f), out.a);
     }
 #endif
+    let n_areas = u32(C[0].x);
+    if (n_areas > 0u) {
+        let cw = in.world_position.xyz;
+        var inside = false;
+        for (var i = 0u; i < n_areas; i = i + 1u) {
+            if (all(cw >= C[1u + 2u * i].xyz) && all(cw <= C[2u + 2u * i].xyz)) {
+                inside = true;
+                break;
+            }
+        }
+        if (!inside) {
+            let grey = dot(out.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            out = vec4<f32>(mix(out.rgb, vec3<f32>(grey), 0.75) * 0.4, out.a);
+        }
+    }
     if (p.flags.x < -1.5) {
         // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
         out = vec4<f32>(out.rgb, 0.0);

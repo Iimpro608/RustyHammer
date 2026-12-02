@@ -196,6 +196,10 @@ pub fn gizmos(l: &Lift, g: &mut Gizmos) {
 /// Next to the cursor over the 3D view: the height while Alt is down, and the one line on what to press.
 pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bool) {
     let Some(which) = Which::of(&u.tool) else { return };
+    // corners clicked one by one have their own words by the pointer
+    if which == Which::Block && u.block_shape == "outline" {
+        return;
+    }
     let Some(c) = u.cursor else { return };
     let zoom = u.zoom.max(0.1);
     let cp = egui::pos2(c.x / zoom, c.y / zoom);

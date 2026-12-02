@@ -34,6 +34,7 @@ const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке
 const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или ПКМ", "вернуть как было")];
 const BLOCK: &[(&str, &str)] = &[("тянуть по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
 const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить", "поставить блок")];
+const BLOCK_POINTS: &[(&str, &str)] = &[("щелчок по земле", "угол контура"), ("щелчок по первому углу или Enter", "поставить блок"), ("Backspace", "убрать последний угол"), ("Ctrl", "без сетки"), ("ПКМ или Esc", "начать заново")];
 const PLACE: &[(&str, &str)] = &[("щелчок", "поставить на землю"), ("колесо или Z / X", "повернуть"), ("Esc", "хватит")];
 const LIGHT: &[(&str, &str)] = &[("щелчок", "поставить свет"), ("Esc", "хватит")];
 const TERRAIN: &[(&str, &str)] = &[("тянуть по земле", "лепить"), ("колесо", "размер кисти"), ("Shift + колесо", "сила"), ("Esc", "хватит")];
@@ -102,6 +103,7 @@ pub fn table(world: &World) -> Table {
         };
     }
     match &u.tool {
+        Tool::Block if u.block_shape == "outline" => t("block_points", "Блок по точкам", rows(BLOCK_POINTS)),
         Tool::Block if u.block.is_some() => t("block_drag", "Рисуете блок", rows(BLOCK_DRAG)),
         Tool::Block => t("block", "Блок", rows(BLOCK)),
         Tool::Place(_) => t("place", "Ставите вещь", rows(PLACE)),

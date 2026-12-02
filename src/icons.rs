@@ -84,6 +84,7 @@ icon_table! {
     Legend "view_legend" 18 "Легенда значков";
     Settings "view_settings" 18 "Настройки";
     Help "view_help" 18 "Справка";
+    Lessons "view_lessons" 16 "Обучение: уроки по шагам на учебных картах";
     SrcCatalog "src_catalog" 18 "Источник: каталог моделей";
     SrcMap "src_map" 18 "Источник: что стоит на карте";
     TilesLarge "view_tiles_large" 14 "Плитка крупная";

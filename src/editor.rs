@@ -113,6 +113,23 @@ pub struct SolidChange {
     pub before: Option<String>,
     pub after: Option<String>,
     pub owner: crate::doc::SolidOwner,
+    /// Keyvalues and outputs of the brush entity `owner` names, as they were before the step: a save drops
+    /// an entity whose last brush went, and undo brings it back with its own id from these.
+    pub head: Option<crate::doc::Head>,
+}
+
+impl SolidChange {
+    /// The owner to put the brush back under: its entity, or the same entity anew once a save dropped it.
+    fn owner_now(&self, doc: &crate::doc::Doc) -> Option<crate::doc::SolidOwner> {
+        match (&self.owner, &self.head) {
+            (crate::doc::SolidOwner::Entity(e), _) if doc.has_slot(*e) => Some(self.owner.clone()),
+            (crate::doc::SolidOwner::Entity(e), Some(h)) => {
+                Some(crate::doc::SolidOwner::New { id: *e, kv: h.kv.iter().filter(|(k, _)| k != "id").cloned().collect(), conn: h.conn.clone() })
+            }
+            (crate::doc::SolidOwner::Entity(_), None) => None,
+            _ => Some(self.owner.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -665,7 +682,8 @@ pub fn apply_mixed_stroke(
         for (id, after, owner) in solids {
             let before = ed.doc.solid(id).map(str::to_string);
             if before != after {
-                sch.push(SolidChange { id, before, after, owner });
+                let head = owner.entity().filter(|_| matches!(owner, crate::doc::SolidOwner::Entity(_))).and_then(|e| ed.doc.head(e));
+                sch.push(SolidChange { id, before, after, owner, head });
             }
         }
         for c in &changes {
@@ -789,15 +807,13 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         h.failed = None;
         if redo { h.redo.pop() } else { h.undo.pop() }
     }?;
-    // after a save the file is re-read: a brush gone from it comes back as a new one, inside its own entity
+    // after a save the file is re-read: a brush gone from it comes back as a new one, inside its own entity,
+    // which a save may have dropped too and which then comes back with its id and keyvalues
     let blocked = {
         let ed = world.resource::<Editor>();
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
-            match (&c.owner, state.is_some() && ed.doc.solid_owner(c.id).is_none()) {
-                (crate::doc::SolidOwner::Entity(e), true) if !ed.doc.has_slot(*e) => Some(format!("блок {}: его объект-владелец {e} уже убран из файла", c.id)),
-                _ => None,
-            }
+            (state.is_some() && ed.doc.solid_owner(c.id).is_none() && c.owner_now(&ed.doc).is_none()).then(|| "Этот шаг уже не отменить: часть, к которой он относится, убрана из файла при сохранении".to_string())
         })
     };
     // a save already dropped these records from the owner edits: nothing left to take back
@@ -833,8 +849,8 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             let state = if redo { c.after.clone() } else { c.before.clone() };
             if ed.doc.solid_owner(c.id).is_some() {
                 let _ = ed.doc.put_solid(c.id, state);
-            } else if let Some(t) = state {
-                let _ = ed.doc.add_solid(c.id, t, c.owner.clone());
+            } else if let (Some(t), Some(o)) = (state, c.owner_now(&ed.doc)) {
+                let _ = ed.doc.add_solid(c.id, t, o);
             }
         }
         // after the brushes: a new brush entity lives in its brushes

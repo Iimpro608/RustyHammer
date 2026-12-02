@@ -922,7 +922,40 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new() })
 }
 
-/// Writes a plan as one undo step. Returns the new entity ids.
+/// For each part a plan adds, the entity of a part it removes that it takes over, if any: of the same kind,
+/// the one whose recipe shares the most with it (a neighbour redrawn for its joints keeps its own).
+fn reused_entities(world: &World, p: &Plan) -> Vec<Option<u64>> {
+    let cache = world.resource::<BuiltCache>();
+    let gone: Vec<(u64, &Built)> = p.remove.iter().filter_map(|e| cache.parts.iter().find(|f| f.ent == *e).map(|f| (*e, &f.built))).collect();
+    pair_entities(&gone, &p.add.iter().map(|(b, _)| b).collect::<Vec<_>>())
+}
+
+fn pair_entities(gone: &[(u64, &Built)], add: &[&Built]) -> Vec<Option<u64>> {
+    let words = |b: &Built| parts::format(b).split(' ').map(str::to_string).collect::<HashSet<String>>();
+    let free: Vec<(u64, std::mem::Discriminant<Part>, HashSet<String>)> = gone.iter().map(|(e, b)| (*e, std::mem::discriminant(&b.part), words(b))).collect();
+    let want: Vec<(std::mem::Discriminant<Part>, HashSet<String>)> = add.iter().map(|b| (std::mem::discriminant(&b.part), words(b))).collect();
+    // best pairs first, so a part that is plainly the same one is never left without its entity
+    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, (k, w)) in want.iter().enumerate() {
+        for (j, f) in free.iter().enumerate() {
+            if f.1 == *k {
+                pairs.push((w.intersection(&f.2).count(), i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    let mut out = vec![None; add.len()];
+    let mut taken = vec![false; free.len()];
+    for (_, i, j) in pairs {
+        if out[i].is_none() && !taken[j] {
+            out[i] = Some(free[j].0);
+            taken[j] = true;
+        }
+    }
+    out
+}
+
+/// Writes a plan as one undo step. Returns the entity ids of the parts it adds.
 pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, String> {
     seam_check(world, &p)?;
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
@@ -944,23 +977,37 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
             }
         }
     }
+    // A part built anew keeps the entity of the part it replaces: the file
+    // keeps its block, only the recipe and the brushes change, and undo after a save finds it again.
+    let reuse = reused_entities(world, &p);
     let mut ents = Vec::new();
+    let mut heads = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
         let nl = ed.doc.line_break();
-        for (b, sides) in &p.add {
-            let eid = ed.doc.alloc_id();
+        for ((b, sides), old) in p.add.iter().zip(&reuse) {
+            let recipe = parts::format(b);
+            let eid = old.unwrap_or_else(|| ed.doc.alloc_id());
             ents.push(eid);
-            let kv = vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), parts::format(b))];
+            let owner = match old.and_then(|e| ed.doc.has_slot(e).then(|| ed.doc.head(e)).flatten()) {
+                Some(before) => {
+                    let mut after = before.clone();
+                    after.set(parts::KEY, recipe);
+                    heads.push((eid, before, after));
+                    SolidOwner::Entity(eid)
+                }
+                None => SolidOwner::New { id: eid, kv: vec![("classname".to_string(), "func_detail".to_string()), (parts::KEY.to_string(), recipe)], conn: String::new() },
+            };
             for s in sides {
                 let (sid, text) = geom::solid_text(s, nl, &mut || ed.doc.alloc_id());
-                solids.push((sid, Some(text), SolidOwner::New { id: eid, kv: kv.clone(), conn: String::new() }));
+                solids.push((sid, Some(text), owner.clone()));
             }
         }
     }
     let mut leaves = leaf_changes(world, &p);
     leaves.extend(hatch_changes(world, &p));
     editor::apply_mixed(world, label, leaves, solids)?;
+    editor::join_heads(world, heads)?;
     refresh(world);
     // the slope note was for a place still to be built on; once something stands there it would level under it
     world.resource_mut::<BuildUi>().steep = None;
@@ -4486,5 +4533,27 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
                 world.resource_mut::<BuildUi>().draw = Some(d);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(a: &str, b: &str) -> Built {
+        parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=STONE/STONEWALL006A mi=PLASTER/PLASTERWALL003A me=WOOD/WOODBEAM001A g=r1")).unwrap()
+    }
+
+    #[test]
+    fn rebuilt_parts_keep_their_entities() {
+        let (n, e, w) = (wall("-256,384", "192,384"), wall("192,384", "192,32"), wall("-256,32", "-256,384"));
+        let floor = parts::parse("slab1 k=floor p=-250,38;186,38;186,378;-250,378 z=16,20 mt=WOOD/WOODFLOOR005A mb=WOOD/MILBEAMS001 mr=WOOD/WOODBEAM001A g=r1").unwrap();
+        // the north wall goes; its neighbours are drawn again, the east one a little shorter
+        let e2 = wall("192,372", "192,32");
+        let got = pair_entities(&[(75, &n), (83, &e), (91, &w), (107, &floor)], &[&w, &e2, &floor]);
+        assert_eq!(got, vec![Some(91), Some(83), Some(107)]);
+        // a part of a kind nothing removed gets an entity of its own
+        let ceiling = parts::parse("slab1 k=ceiling p=0,0;8,0;8,8 z=160,164 mt=A mb=B mr=C g=r1").unwrap();
+        assert_eq!(pair_entities(&[(75, &n)], &[&ceiling]), vec![None]);
     }
 }

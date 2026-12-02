@@ -927,12 +927,8 @@ try:
                 ed.click('seg:Проём')
                 ed.click('build:op:roof_dormer')
                 cam([MID[0], MID[1] + 760, 600], [32, 270])
-            # after a save Ctrl+Z cannot take a rebuilt part back yet (the roof's entity is gone from the file);
-            # Delete over the dormer fills the slope in
-            hover(slope_point(MID[0], False, 70))
-            ed.key('Delete')
-            ed.settle(8)
-            check(holes() == [], f'{shape} dormer {k}: Delete over it fills the slope in')
+            ctrl('z')
+            check(holes() == [], f'{shape} dormer {k}: Ctrl+Z after the save takes it back ({ed.ui().get("toast")})')
 finally:
     if ed:
         ed.stop()

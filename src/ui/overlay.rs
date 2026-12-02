@@ -147,6 +147,7 @@ pub fn draw_markers(
     sel: &Selection,
     set: &Settings,
     lib: Option<&Lib>,
+    game_light: bool,
 ) {
     u.overlay.hits.clear();
     u.overlay.badges.clear();
@@ -188,6 +189,11 @@ pub fn draw_markers(
             }
         }
         if !set.markers || dist > range {
+            continue;
+        }
+        // the game's light is the view of how the map looks: a helper point behind a wall or a roof would
+        // show through it as a grey disc there
+        if game_light && u.occluded.contains(id) {
             continue;
         }
         ms.push(M { id: *id, pos, dist });

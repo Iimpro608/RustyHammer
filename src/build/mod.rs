@@ -3,6 +3,7 @@
 //! (parts.rs); its brushes are always regenerated from that, so an edit replaces the entity.
 
 pub mod geom;
+pub mod adopt;
 pub mod edit;
 pub mod follow;
 pub mod house;
@@ -290,6 +291,12 @@ pub struct BuildUi {
     /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
     pub plain: Option<(u64, Option<String>)>,
     pub adopt: bool,
+    /// The plain block under the pointer that no «Строить» part can stand for, and why.
+    pub plain_why: Option<(u64, String)>,
+    /// The plain block under the pointer, whether or not it stands in as a part.
+    pub plain_under: Option<u64>,
+    /// The cut a release puts through a block no wall can stand for.
+    pub place_cut: Option<crate::brushes::BrushReq>,
     /// The map the card's materials were last set for.
     pub preset_for: Option<std::path::PathBuf>,
     /// The picked line part's ends in map units, for the exact fields of «Полный».
@@ -443,6 +450,9 @@ impl Default for BuildUi {
             ehandles: Vec::new(),
             plain: None,
             adopt: false,
+            plain_why: None,
+            plain_under: None,
+            place_cut: None,
             ends: None,
             expert: false,
             sel_press: None,
@@ -749,9 +759,13 @@ pub fn refresh(world: &mut World) {
         v.sort_by_key(|f| f.ent);
         v
     };
-    let mut c = world.resource_mut::<BuiltCache>();
-    c.parts = parts;
-    c.rev = rev;
+    let had: Vec<u64> = world.resource::<BuiltCache>().parts.iter().filter(|f| adopt::is_plain(f.ent)).flat_map(|f| f.solids.clone()).collect();
+    {
+        let mut c = world.resource_mut::<BuiltCache>();
+        c.parts = parts;
+        c.rev = rev;
+    }
+    adopt::keep(world, had);
 }
 
 /// Once per opened map, whatever tool is on: walls an older version wrote, offered to be rebuilt flush.
@@ -880,6 +894,9 @@ fn shared_edge(a: (V2, V2), b: (V2, V2)) -> bool {
 /// walls touching them.
 pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, String> {
     let gone: HashSet<u64> = remove.iter().copied().collect();
+    // a block that only stands in as a part is a neighbour of nothing until a tool takes it
+    let parts: Vec<Found> = parts.iter().filter(|f| !adopt::is_plain(f.ent) || gone.contains(&f.ent)).cloned().collect();
+    let parts = &parts[..];
     let existing = walls_of(parts);
     let changed: Vec<Wall> = existing
         .iter()
@@ -957,6 +974,14 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
         let cache = world.resource::<BuiltCache>();
         let ed = world.resource::<Editor>();
         for e in &p.remove {
+            // a block standing in as a part goes whether or not the pointer still holds it in the cache
+            if adopt::is_plain(*e) {
+                let s = *e - adopt::PLAIN;
+                if let Some(o) = ed.doc.solid_owner(s) {
+                    solids.push((s, None, o.clone()));
+                }
+                continue;
+            }
             if let Some(f) = cache.parts.iter().find(|f| f.ent == *e) {
                 for s in &f.solids {
                     if let Some(o) = ed.doc.solid_owner(*s) {
@@ -1441,6 +1466,9 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
         ensure_mats(world);
     }
     refresh(world);
+    if let Some(e) = r.ent.filter(|e| adopt::is_plain(*e)) {
+        adopt::ensure(world, e);
+    }
     match r.op.as_str() {
         "info" => {
             let c = world.resource::<BuiltCache>();
@@ -1449,7 +1477,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "crenel": u.crenel_now(), "tower_shape": u.tower_shape, "tower_r": u.tower_r, "ramp_rise": u.ramp_rise, "ramp_w": u.ramp_w, "arch_pier": u.arch_pier, "fence_gate": u.fence_gate,
                 "house_size": u.house_size, "house_rooms": u.house_rooms, "house_turn": u.house_turn, "copy": u.copy.as_ref().map(|c| json!({"parts": c.0.len(), "turn": c.1}))});
             let mut v = json!({
-                "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
+                "parts": c.parts.iter().filter(|f| !adopt::is_plain(f.ent)).map(part_json).collect::<Vec<_>>(),
                 "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
                 "mats": [u.mats.out, u.mats.inn, u.mats.edge], "level": u.level,
                 "drawing": u.draw.as_ref().map(|d| json!({"start": d.start, "first": d.first, "base": d.base, "top": d.top, "segs": d.segs, "held": d.press.is_some()})),
@@ -1470,6 +1498,8 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "card": card,
             });
             v["alt"] = json!(u.alt_hold.is_some());
+            v["stand_in"] = json!(c.parts.iter().filter(|f| adopt::is_plain(f.ent)).map(part_json).collect::<Vec<_>>());
+            v["plain_why"] = json!(u.plain_why.as_ref().map(|(s, w)| json!({"solid": s, "why": w})));
             v["hatch_slide"] = json!(u.hatch_slide.map(|s| json!({"ent": s.0, "idx": s.1})));
             v["lift"] = json!(world.resource::<GhostLines>().lift.map(|(a, b)| [to_source(a), to_source(b)]));
             v["bad"] = json!(world.resource::<GhostLines>().bad.len());
@@ -2760,6 +2790,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         }
     }
     ensure_mats(world);
+    track_plain(world, ray, over_ui);
     if std::mem::take(&mut world.resource_mut::<BuildUi>().level_site) {
         world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "level_site".into(), ..Default::default() }));
     }
@@ -2888,6 +2919,27 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
             u.hint = format!("{} · над землёй {}", u.hint, fmt_len(h));
         }
     }
+}
+
+/// «Проём» and «Править» take a plain block under the pointer as the wall or floor it is in shape.
+fn track_plain(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool) {
+    let kind = world.resource::<BuildUi>().kind;
+    let on = matches!(kind, Kind::Opening | Kind::Edit) && world.resource::<BuildUi>().copy.is_none();
+    let under = match (ray, over_ui, on) {
+        (Some((_, r)), false, true) => {
+            let (o, d) = ray_src(&r);
+            adopt::block_under(world, o, d)
+        }
+        _ => None,
+    };
+    // a hatch goes in from above or below; «Править» picks a floor by its edge as well
+    let side_on = kind == Kind::Opening && under.is_some_and(|u| !u.1);
+    let why = adopt::track(world, &under.map(|u| u.0).into_iter().collect::<Vec<_>>(), side_on);
+    // the ground is no block to the pointer
+    let under = under.filter(|_| why.as_deref() != Some(edit::FLAT));
+    let mut u = world.resource_mut::<BuildUi>();
+    u.plain_why = under.map(|u| u.0).zip(why);
+    u.plain_under = under.map(|u| u.0);
 }
 
 // ------------------------------------------------------------------------------------------ openings
@@ -3256,6 +3308,7 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
     }
     {
         let mut u = world.resource_mut::<BuildUi>();
+        let plain = u.plain_under.is_some();
         u.hover_op = None;
         u.hover_roof = hover;
         u.readout = req.as_ref().filter(|r| r.op == "roof_hole").map(|_| match kind.0.as_str() {
@@ -3268,8 +3321,10 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
             "тяните — сдвинуть по крыше · Delete — заделать".into()
         } else if hit.is_some() {
             format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
+        } else if plain {
+            "окно в крыше ставится в скат крыши «Строить»; в простом блоке дыру сделает «Отверстие…» на его карточке · Esc — выйти".into()
         } else {
-            "наведите на скат построенной крыши · Esc — выйти".into()
+            "наведите на скат крыши · Esc — выйти".into()
         };
     }
     if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
@@ -3365,7 +3420,15 @@ fn opening_frame(world: &mut World, f: Frame) {
         },
         (None, None) => None,
     };
-    let key = format!("open|{req:?}|{hover:?}|{}", world.resource::<BuiltCache>().rev);
+    // a block no wall can stand for: the opening is cut through it as it is
+    let cut = match (&slide, &hit, world.resource::<BuildUi>().plain_why.clone(), f.ray.filter(|_| !f.over_ui)) {
+        (None, None, Some((sid, why)), Some((_, r))) => {
+            let (o, d) = ray_src(&r);
+            Some((adopt::cut_req(world, sid, o, d, ow, oh, oz, oarch), why))
+        }
+        _ => None,
+    };
+    let key = format!("open|{req:?}|{hover:?}|{}|{:?}", world.resource::<BuiltCache>().rev, cut.as_ref().map(|c| c.0.as_ref().map(|r| (r.lo, r.hi)).map_err(|e| e.clone())));
     if key != world.resource::<BuildUi>().ghost_key {
         world.resource_mut::<BuildUi>().ghost_key = key;
         let mut error = None;
@@ -3387,7 +3450,7 @@ fn opening_frame(world: &mut World, f: Frame) {
                 }
             }
         }
-        world.resource_mut::<BuildUi>().error = error;
+        world.resource_mut::<BuildUi>().error = error.or_else(|| cut.as_ref().and_then(|c| c.0.as_ref().err().cloned()));
     }
     {
         let mut u = world.resource_mut::<BuildUi>();
@@ -3407,8 +3470,12 @@ fn opening_frame(world: &mut World, f: Frame) {
             "{mouse:drag} — сдвинуть проём вдоль стены · Delete — заделать".into()
         } else if hit.is_some() {
             format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", okind.1.to_lowercase())
+        } else if let Some((Ok(_), why)) = &cut {
+            format!("{{mouse:left}} — {} здесь: дыра в блоке, без створки ({why}) · Esc — выйти", okind.1.to_lowercase())
+        } else if let Some((Err(_), why)) = &cut {
+            format!("стеной этот блок не станет: {why} · Esc — выйти")
         } else {
-            "наведите на построенную стену · Esc — выйти".into()
+            "наведите на стену или блок · Esc — выйти".into()
         };
     }
     if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
@@ -3423,6 +3490,7 @@ fn opening_frame(world: &mut World, f: Frame) {
             return;
         }
         world.resource_mut::<BuildUi>().place = req.clone().filter(|r| r.op == "opening");
+        world.resource_mut::<BuildUi>().place_cut = cut.as_ref().and_then(|c| c.0.clone().ok());
     }
     if f.left_up {
         let blocked = world.resource::<BuildUi>().error.is_some();
@@ -3433,8 +3501,11 @@ fn opening_frame(world: &mut World, f: Frame) {
             return;
         }
         let placed = world.resource_mut::<BuildUi>().place.take();
+        let placed_cut = world.resource_mut::<BuildUi>().place_cut.take();
         if let (Some(r), false) = (placed, blocked) {
             world.resource_mut::<Actions>().push(Action::House(r));
+        } else if let (Some(r), false) = (placed_cut, blocked) {
+            world.resource_mut::<Actions>().push(Action::Brush(r));
         }
     }
 }

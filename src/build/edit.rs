@@ -299,7 +299,7 @@ pub const FLAT: &str = "плоский";
 /// square free end its length. None for anything else (a reveal, a sill, a mitre, the foot, a part that is
 /// not a wall); the brush tool then releases the part.
 pub fn face_set(world: &World, solid: u64, side: usize, dist: f64) -> Option<(u64, EditSet)> {
-    let (ent, part) = world.resource::<BuiltCache>().parts.iter().find(|f| f.solids.contains(&solid)).map(|f| (f.ent, f.built.part.clone()))?;
+    let (ent, part) = world.resource::<BuiltCache>().parts.iter().find(|f| !super::adopt::is_plain(f.ent) && f.solids.contains(&solid)).map(|f| (f.ent, f.built.part.clone()))?;
     let Part::Wall(w) = &part else { return None };
     let text = world.resource::<crate::editor::Editor>().doc.solid(solid)?.to_string();
     let parsed = crate::brushedit::parse(&text)?;
@@ -1094,10 +1094,10 @@ pub(super) fn frame(world: &mut World, f: Frame, typing: bool) {
                 let (o, d) = super::ray_src(&ray);
                 let hit = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray(o, d)).map(|x| x.0);
                 let ent = hit.and_then(|sid| world.resource::<BuiltCache>().parts.iter().find(|p| p.solids.contains(&sid)).map(|p| p.ent));
-                // a plain brush: offered as a wall; the ground drops the pick
+                // a block no part can stand for says why; the ground drops the pick
                 let plain = match (ent, hit) {
                     (None, Some(sid)) => {
-                        let why = as_wall(world, sid).err();
+                        let why = super::adopt::part_of(world, sid).err();
                         (why.as_deref() != Some(FLAT)).then_some((sid, why))
                     }
                     _ => None,

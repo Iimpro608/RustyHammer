@@ -231,7 +231,7 @@ fn plain_kv() -> Vec<(String, String)> {
 pub fn plinths_along(world: &World, ids: &HashSet<u64>) -> Vec<(u64, Vec<u64>)> {
     let Some(cache) = world.get_resource::<BuiltCache>() else { return Vec::new() };
     let parts = &cache.parts;
-    let whole: HashSet<u64> = parts.iter().filter(|f| matches!(f.built.part, Part::Wall(_)) && !f.solids.is_empty() && f.solids.iter().all(|s| ids.contains(s))).map(|f| f.ent).collect();
+    let whole: HashSet<u64> = parts.iter().filter(|f| !super::adopt::is_plain(f.ent) && matches!(f.built.part, Part::Wall(_)) && !f.solids.is_empty() && f.solids.iter().all(|s| ids.contains(s))).map(|f| f.ent).collect();
     if whole.is_empty() {
         return Vec::new();
     }

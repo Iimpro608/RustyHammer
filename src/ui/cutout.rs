@@ -55,7 +55,14 @@ fn start(world: &mut World, o: [f64; 3], d: [f64; 3]) {
             let (faces, _) = crate::brush::solid_faces(&solid);
             let face = faces.iter().filter(|f| dot(f.normal, d) < 0.0).min_by(|a, b| (dot(a.normal, p) - dot(a.normal, a.verts[0])).abs().total_cmp(&(dot(b.normal, p) - dot(b.normal, b.verts[0])).abs()))?;
             let Some(frame) = cut::frame_of(text, face.normal) else {
-                return Some(Err(if face.normal[2].abs() > 1e-4 { "Проём режется сбоку: наведите на отвесную грань стены" } else { "Этот блок толще 256 ед. или это не простой блок" }));
+                let back = faces.iter().any(|g| dot(g.normal, face.normal) < -0.9999);
+                return Some(Err(if face.normal[2].abs() > 1e-4 {
+                    "Проём режется сбоку: наведите на отвесную грань блока"
+                } else if !back {
+                    "Напротив этой грани у блока нет грани вровень — сквозной проём вышел бы косым. Дыру на глубину сделает «Отверстие…»"
+                } else {
+                    "Этот блок толще 256 ед. или это не простой блок"
+                }));
             };
             let (lo, hi, _) = cut::extent(b, ed, id, &frame)?;
             Some(Ok(Drag { brush: id, frame, press: frame.uv(p), lo, hi, rect: None, poly: None, why: None }))
@@ -216,13 +223,13 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
             let floor = lo[1] - d.lo[1];
             let mut t = format!("{} · {} × {} м · {w:.0} × {h:.0} ед.", u.cut.shape.label(), metres(w), metres(h));
-            t += &if floor < 0.5 { "\nдо самого низа".to_string() } else { format!("\nот низа стены {} м", metres(floor)) };
+            t += &if floor < 0.5 { "\nдо самого низа".to_string() } else { format!("\nот низа блока {} м", metres(floor)) };
             match &d.why {
                 Some(why) => (format!("{t}\n{why}"), true),
                 None => (t, false),
             }
         }
-        None => (format!("{}: зажмите {{mouse:left}} на стене и тяните", u.cut.shape.label()), false),
+        None => (format!("{}: зажмите {{mouse:left}} на блоке и тяните", u.cut.shape.label()), false),
     };
     let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cut_hint")));
@@ -245,7 +252,7 @@ pub(crate) fn taken(r: &egui::Response) -> bool {
 /// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
-    prop::title(ui, "Проём в стене");
+    prop::title(ui, "Проём насквозь");
     prop::row(ui, "Форма", "", |ui| {
         let cells: Vec<prop::Cell> = Shape::ALL.iter().map(|s| prop::Cell::new(s.label(), format!("cut:shape:{}", s.code()))).collect();
         let cur = u.cut.shape;
@@ -263,7 +270,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             }
         });
     });
-    prop::note(ui, "Зажмите {mouse:left} на стене в одном углу проёма и тяните до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. {mouse:right} — отменить, Esc — хватит.");
+    prop::note(ui, "Зажмите {mouse:left} на стене или любом блоке в одном углу проёма и тяните до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. {mouse:right} — отменить, Esc — хватит.");
     if let Some(e) = &u.cut.last {
         prop::warn(ui, e.as_str());
     }
@@ -275,7 +282,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         }
     });
     prop::section(ui, "Своей формой");
-    prop::note(ui, "Поставьте блок нужной формы там, где нужна дыра. В «Выборе» нажмите {mouse:left} по стене, потом Shift + {mouse:left} по этому блоку и нажмите «Вычесть»: блок вырежется из стены и пропадёт.");
+    prop::note(ui, "Поставьте блок нужной формы там, где нужна дыра. В «Выборе» нажмите {mouse:left} по стене или блоку, где нужна дыра, потом Shift + {mouse:left} по блоку формы и нажмите «Вычесть»: он вырежется и пропадёт.");
     prop::buttons(ui, |ui| {
         let b = ui.button("Вычесть").on_hover_text("Из выбранных блоков вырезается красный — меньший или выбранный последним");
         theme::mark(ui.ctx(), "cut:subtract", b.rect);

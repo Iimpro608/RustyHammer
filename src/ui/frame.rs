@@ -232,7 +232,7 @@ fn pick_with(world: &mut World, proj: &dyn Fn(Vec3) -> Option<Vec2>, a: Vec2, b:
         })
     };
     let parts = &world.resource::<crate::build::BuiltCache>().parts;
-    let part_of: HashMap<u64, u64> = parts.iter().flat_map(|f| f.solids.iter().map(move |s| (*s, f.ent))).collect();
+    let part_of: HashMap<u64, u64> = parts.iter().filter(|f| !crate::build::adopt::is_plain(f.ent)).flat_map(|f| f.solids.iter().map(move |s| (*s, f.ent))).collect();
     let mut taken: HashSet<u64> = HashSet::new();
     let mut houses_seen: HashSet<u64> = HashSet::new();
     let mut ids: Vec<&u64> = passed.iter().collect();

@@ -1,7 +1,8 @@
-"""«Считать стеной» on the sandbox test map: two plain boxes are added to the map copy. In «Править» a click
-on the thin one offers it as a wall and the button turns it into one (length along its long side, its
-long faces as outer and inner, the ground as base); undo brings the box back. The thick one is refused
-with the reason, and a click on the ground picks nothing.
+"""A plain block in «Править», on the sandbox test map: two plain boxes are added to the map copy. A click on
+the thin one picks it as the wall it is in shape (length along its long side, its long faces as outer and
+inner, the ground as base) and the map does not change; the first edit, a drag of its top marker, makes it
+that wall in one undo step, and undo brings the box back. The thick one is refused with the reason, a click
+on the ground picks nothing; the «adopt» request still turns a box into a wall, saved with its recipe.
 usage: h6c_adopt.py [scale]"""
 import re, shutil, sys, time
 from hlib import *
@@ -75,37 +76,48 @@ try:
     ed.click('seg:Править')
     cam([0, -500, 200], [15, 90])
 
-    # 1. the thin box is offered as a wall
+    # 1. the thin box is picked as a wall; the map stays as it was until it is edited
     spot = px((0, 0, 60))[0]
+    u0 = ed.call(cmd='status')['undo']
     click(spot)
-    pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90001 and pl['refused'] is None, f'the thin box is picked and can be a wall: {pl}')
+    i = info()
+    si = i.get('stand_in') or []
+    check(i['sel'] is not None and len(si) == 1 and si[0]['ent'] == i['sel']['ent'] and si[0]['solids'] == [90001] and not walls(),
+          f'the thin box is picked as a wall, nothing written: sel {i["sel"]}, stand-in {[s["solids"] for s in si]}')
+    check(ed.call(cmd='status')['undo'] == u0, 'picking it is no undo step')
     ed.shot('1_plain')
-    ed.click('build:adopt', frames=10)
-    ed.settle(6)
-    w = walls()
-    check(len(w) == 1, f'it became one wall: {len(w)}')
-    if w:
-        w = w[0]
+    if si:
+        w = si[0]
         xs = sorted([w['a'][0], w['b'][0]])
         check(xs == [-128, 128] and w['a'][1] == 6 and w['b'][1] == 6, f'a–b along its long side, through the middle: {w["a"]} {w["b"]}')
         check(w['t'] == 12 and w['top'] == 120 and w['bottom'] == -16 and w['base'] == 0, f'thick 12, top 120, foot -16, base on the ground: t {w["t"]} {w["bottom"]}/{w["base"]}/{w["top"]}')
         out_y = -1 if w['b'][0] > w['a'][0] else 1
         want = [OUT, INN] if out_y < 0 else [INN, OUT]
         check(w['mats'][:2] == want and w['mats'][2] == TOP, f'faces kept: {w["mats"]}')
-        check(info()['sel'] is not None and info()['sel']['ent'] == w['ent'], 'the new wall is picked for editing')
+    # the top marker dragged up 32: now it is a wall of the map, in one step
+    hs = {h['h']: h['px'] for h in info().get('ehandles') or [] if h['px']}
+    hot = hs.get('Top')
+    if hot:
+        up = [hot[0], hot[1] - 60]
+        ed.inp({'move': hot}, {'wait': 3}, {'press': 'left'}, {'drag': {'to': up, 'frames': 14}}, {'wait': 3}, frames=6)
+        i = info()
+        print(f'   held: egrab {i.get("egrab")}, hint {i["hint"]!r}, error {i["error"]}')
+        ed.inp({'release': 'left'}, frames=10)
+        ed.settle(6)
+    print(f'   handles {hs}, error {info()["error"]}')
+    w = walls()
+    check(len(w) == 1 and w[0]['top'] > 120 and ed.call(cmd='status')['undo'] == u0 + 1, f'a drag of its top marker makes it a taller wall in one step: {[x["top"] for x in w]}')
     ed.shot('2_wall')
     ctrl('z')
     check(not walls(), f'undo takes the wall back: {len(walls())}')
-    click(spot)
-    pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90001, f'and the box is there again: {pl}')
+    ok, r = ed.try_call(cmd='brush', op='text', brush=90001)
+    check(ok, 'and the box is there again')
 
     # 2. the thick box is refused, with the reason on the card
     cam([500, -100, 300], [25, 90])
     click(px((500, 400, 120))[0])
     pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90101 and pl['refused'], f'the thick box is refused: {pl}')
+    check(pl is not None and pl['solid'] == 90101 and pl['refused'] and ed.rect('build:plain_note') is not None, f'the thick box is refused, the reason on the card: {pl}')
     ed.shot('3_refused')
 
     # 3. the ground is not a candidate
@@ -115,8 +127,7 @@ try:
 
     # 4. adopted and saved: the box is gone from the world, the wall is in the file
     cam([0, -500, 200], [15, 90])
-    click(spot)
-    ed.click('build:adopt', frames=10)
+    ed.house(op='adopt', ent=90001)
     ed.settle(6)
     stands(ed, check, 'before saving')
     ctrl('s')

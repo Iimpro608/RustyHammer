@@ -530,7 +530,7 @@ fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
         if s.unplaced > 0 {
             prop::note(ui, &format!("Не построено окон в крыше: {}. Они не помещаются в скат после смены уклона или размера. Верните уклон или уберите их.", s.unplaced));
             prop::bare(ui, |ui| {
-                let r = ui.button("Убрать непоместившиеся").on_hover_text("Остальные окна останутся; Ctrl+Z вернёт");
+                let r = ui.button("Убрать непоместившиеся").on_hover_text(crate::cmds::fill("Остальные окна останутся; {key:edit.undo} вернёт"));
                 theme::mark(ui.ctx(), "build:drop_holes", r.rect);
                 if r.clicked() {
                     if let Some(x) = b.sel.as_mut() {

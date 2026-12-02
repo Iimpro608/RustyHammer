@@ -2154,7 +2154,7 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
             if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {
                 s.hotkeys = "default".into();
             }
-            if ui.selectable_label(s.hotkeys == "hammer", "Как в Hammer").on_hover_text("Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]. Свои клавиши — в «Настройках», раздел «Клавиши»").clicked() {
+            if ui.selectable_label(s.hotkeys == "hammer", "Как в Hammer").on_hover_text("Клавиши Hammer: Shift+S, Shift+E, H / Ctrl+H / U, Ctrl+E, Ctrl+U, Alt+P, Alt+Enter, [ ]. Свои клавиши — в «Настройках», раздел «Клавиши»").clicked() {
                 s.hotkeys = "hammer".into();
             }
         });

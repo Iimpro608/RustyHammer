@@ -762,7 +762,7 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
                         continue;
                     }
                     let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), Some(n), on);
-                    let r = r.on_hover_text(Icon::from_id(t).map(|i| i.meaning()).unwrap_or(t));
+                    let r = r.on_hover_text(Icon::from_id(t).map(|i| crate::cmds::fill(i.meaning())).unwrap_or_else(|| t.to_string()));
                     if t.starts_with("kind_") {
                         theme::mark(ui.ctx(), format!("kind:{t}"), r.rect);
                     }

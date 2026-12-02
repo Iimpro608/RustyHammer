@@ -296,6 +296,23 @@ elif PHASE == 'proof':
         card = [t for t in lines() if 'найдёт любую команду' in t]
         e.check(card and 'F7' in card[0], f'and the card on screen says so ({card})')
         e.shot('proof_lesson')
+    # «Отменить» on F8 instead of Ctrl+Z: the card of «Срезать угол» says F8 brings the corner back
+    e.inp({'key': 'Escape'}, frames=6)
+    old = keys('edit.undo') or ''
+    e.check('Ctrl+Z' in old, f'«Отменить» starts on Ctrl+Z ({old})')
+    open_keys()
+    find('отменить')
+    e.check(click('keybind:key:edit.undo'), 'the key of «Отменить» is on the page')
+    until(lambda: bind().get('wait') == 'edit.undo', 2)
+    e.inp({'key': 'F8'}, frames=6)
+    e.check(until(lambda: keys('edit.undo') == 'F8', 2) and not bind().get('ask'), f'F8 is free: «Отменить» takes it ({keys("edit.undo")})')
+    e.inp({'key': 'Escape'}, frames=6)
+    until(lambda: e.mark('win:settings') is None, 3)
+    e.call(cmd='tool', name='bevel')
+    e.settle(10)
+    note = [t for t in lines() if 'вернёт как было' in t and 'ребро' in t]
+    e.check(note and 'F8' in note[0] and 'Ctrl+Z' not in note[0], f'the «Срезать угол» card names the new undo key ({note})')
+    e.shot('proof_undo_card')
 
 elif PHASE == 'broken':
     s = saved()

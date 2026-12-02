@@ -53,12 +53,12 @@ icon_table! {
     Focus "act_focus" 18 "Показать: подлететь к выбранному";
     Hide "act_hide" 18 "Скрыть в редакторе";
     Show "act_show" 18 "Показать скрытое";
-    Copy "act_copy" 18 "Копия рядом (Ctrl+D)";
+    Copy "act_copy" 18 "Копия рядом ({key:sel.duplicate})";
     RepeatAgain "act_repeat_again" 18 "Ещё так же: копии с тем же сдвигом и поворотом";
     RepeatRing "act_repeat_ring" 18 "Копии по кругу";
     ReplaceMat "act_replace_mat" 18 "Заменить материал везде на карте";
-    ClipCopy "act_clip_copy" 18 "Копировать в буфер (Ctrl+C)";
-    Paste "act_paste" 18 "Вставить у курсора (Ctrl+V)";
+    ClipCopy "act_clip_copy" 18 "Копировать в буфер ({key:sel.copy})";
+    Paste "act_paste" 18 "Вставить у курсора ({key:edit.paste})";
     Delete "act_delete" 18 "Удалить";
     Group "act_group" 18 "Сгруппировать";
     Ungroup "act_ungroup" 18 "Разгруппировать";
@@ -180,7 +180,7 @@ icon_table! {
     Skin "act_skin" 14 "Окраска модели";
     Fix "act_fix" 14 "Исправить одним нажатием";
     Checkpoint "act_checkpoint" 18 "Сохранить вариант карты";
-    Palette "view_palette" 18 "Найти команду (Ctrl+K)";
+    Palette "view_palette" 18 "Найти команду ({key:view.palette})";
     Stats "view_stats" 18 "Статистика карты";
     Problems "view_problems" 18 "Проблемы на карте";
     History "view_history" 18 "История шагов и варианты";
@@ -1136,7 +1136,7 @@ pub fn readme() -> String {
          и в списках (16); рисовать их надо так, чтобы читались и в 13 пикселях.\n\n",
     );
     for i in Icon::ALL {
-        s.push_str(&format!("{:<26} {:>3}  {}\n", i.id(), i.px(), i.meaning()));
+        s.push_str(&format!("{:<26} {:>3}  {}\n", i.id(), i.px(), crate::cmds::fill(i.meaning())));
     }
     s
 }

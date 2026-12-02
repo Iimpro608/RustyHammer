@@ -490,7 +490,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         });
         if n > 0 {
             let more = if u.cutl.missed > 0 { format!(" Через {} выбранных блоков линия не прошла — они не изменятся.", u.cutl.missed) } else { String::new() };
-            prop::note(ui, format!("Разрезается блоков: {n}.{more} Ctrl+Z вернёт как было."));
+            prop::note(ui, format!("Разрезается блоков: {n}.{more} {{key:edit.undo}} вернёт как было."));
         }
     }
     if let Some(e) = u.cutl.why.as_ref().or(u.cutl.last.as_ref()) {
@@ -763,7 +763,7 @@ fn draw_bevel(g: &mut Gizmos<OverBlocks>, b: &BevelUi) {
 pub fn bevel_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     use super::cutout::taken;
     prop::title(ui, "Срезать угол");
-    prop::note(ui, "Наведите на ребро выбранного блока — оно подсветится. Нажмите на него и тяните поперёк грани: на сколько срезать. Отпустите — готово. Ctrl+Z вернёт как было.");
+    prop::note(ui, "Наведите на ребро выбранного блока — оно подсветится. Нажмите на него и тяните поперёк грани: на сколько срезать. Отпустите — готово. {key:edit.undo} вернёт как было.");
     let cells = [prop::Cell::new("Ровно", "bevel:flat").tip("Угол срезается одной гранью"), prop::Cell::new("Скруглить", "bevel:round").tip("Угол скругляется несколькими гранями, в игре он выглядит гладким")];
     if let Some(k) = prop::choice(ui, "bevel_kind", &cells, Some(usize::from(u.bevel.round))) {
         u.bevel.round = k == 1;

@@ -2251,14 +2251,14 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
         set(actions, q);
     }
     ui.add_space(4.0);
-    ui.label(theme::dim(crate::cmds::fill("Тащите точки — дорога и земля под ней пересоберутся; {mouse:left} по линии — новая точка. Ctrl+Z — назад.")));
+    ui.label(theme::dim(crate::cmds::fill("Тащите точки — дорога и земля под ней пересоберутся; {mouse:left} по линии — новая точка. {key:edit.undo} — назад.")));
     let b = ui.button("Править точки").on_hover_text("Вид сверху на всю дорогу: точки можно тащить");
     theme::mark(ui.ctx(), "road:points", b.rect);
     if b.clicked() {
         actions.push(Action::Shape(ShapeReq { op: "look".into(), ..Default::default() }));
     }
     ui.add_space(6.0);
-    let del = ui.button("Удалить дорогу").on_hover_text("Дорога уходит, выровненная земля остаётся; Ctrl+Z — назад");
+    let del = ui.button("Удалить дорогу").on_hover_text(crate::cmds::fill("Дорога уходит, выровненная земля остаётся; {key:edit.undo} — назад"));
     theme::mark(ui.ctx(), "road:delete", del.rect);
     if del.clicked() {
         actions.push(Action::Shape(ShapeReq { op: "delete".into(), ..Default::default() }));
@@ -2279,9 +2279,9 @@ fn sel_panel(ctx: &egui::Context, d: &ShapeDraw, view: Option<egui::Rect>) {
             };
             ui.label(egui::RichText::new(title).strong());
             ui.label(theme::dim(format!(
-                "{}: тащите их — {what} пересоберутся; {}. Ctrl+Z — назад.",
+                "{}: тащите их — {what} пересоберутся; {}.",
                 crate::names::count(s.pts.len(), "точка", "точки", "точек"),
-                crate::cmds::fill("{mouse:left} по линии — новая точка")
+                crate::cmds::fill("{mouse:left} по линии — новая точка. {key:edit.undo} — назад")
             )));
             for w in &d.warn {
                 ui.label(egui::RichText::new(format!("⚠ {w}")).color(theme::WARN));

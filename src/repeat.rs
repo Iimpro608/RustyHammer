@@ -266,7 +266,9 @@ fn things_by(world: &mut World, ids: &[u64], steps: &[Transform], label: &str) -
     Ok((r, prev, last))
 }
 
-const NOT_READY: &str = "«Ещё так же» — после Ctrl+D: сдвиньте или поверните копию, потом повторите";
+fn not_ready() -> String {
+    crate::cmds::fill("«Ещё так же» — после {key:sel.duplicate}: сдвиньте или поверните копию, потом повторите")
+}
 
 /// The port and the cards: `pick` starts or drops choosing a ring's centre; `centre` sets it; `ring` makes the
 /// ring of `count` in all; otherwise `count` more copies «Ещё так же».
@@ -307,9 +309,9 @@ pub fn op(world: &mut World, count: Option<u32>, ring: bool, pick: Option<bool>,
         let chain = {
             let s = state();
             if !again_ready(world, &s) {
-                return Err(NOT_READY.into());
+                return Err(not_ready());
             }
-            s.brushes.clone().ok_or(NOT_READY)?
+            s.brushes.clone().ok_or_else(not_ready)?
         };
         let r = brushes_by(world, n, |k| chain.step(k), "Ещё так же")?;
         // the next press goes on from the last copy
@@ -322,11 +324,11 @@ pub fn op(world: &mut World, count: Option<u32>, ring: bool, pick: Option<bool>,
     let (orig, copies) = {
         let s = state();
         if !again_ready(world, &s) {
-            return Err(NOT_READY.into());
+            return Err(not_ready());
         }
-        s.things.clone().ok_or(NOT_READY)?
+        s.things.clone().ok_or_else(not_ready)?
     };
-    let steps = thing_steps(world, &orig, &copies, n).ok_or(NOT_READY)?;
+    let steps = thing_steps(world, &orig, &copies, n).ok_or_else(not_ready)?;
     let (r, prev, last) = things_by(world, &copies, &steps, "Ещё так же")?;
     copied_things(prev, last);
     Ok(r)
@@ -463,7 +465,7 @@ pub fn card_ui(ui: &mut bevy_egui::egui::Ui, set: &crate::icons::IconSet, action
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
             let b = theme::chip(ui, set, Some(crate::icons::Icon::RepeatAgain), "Ещё так же", None, false)
-                .on_hover_text("Ещё копии с тем же сдвигом и поворотом, что у этой копии от оригинала. Голубые контуры показывают, где они встанут. Ctrl+Z уберёт все разом");
+                .on_hover_text(crate::cmds::fill("Ещё копии с тем же сдвигом и поворотом, что у этой копии от оригинала. Голубые контуры показывают, где они встанут. {key:edit.undo} уберёт все разом"));
             theme::mark(ui.ctx(), "repeat:again", b.rect);
             if b.clicked() {
                 actions.push(crate::actions::Action::Repeat { count: None, ring: false, pick: None, centre: None, info: false });

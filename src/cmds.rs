@@ -29,6 +29,8 @@ pub enum Cmd {
     ToolBlock,
     ToolVertex,
     ToolClip,
+    ToolBevel,
+    ToolHole,
     ToolCutout,
     ToolShapeCut,
     ToolLadder,
@@ -47,6 +49,7 @@ pub enum Cmd {
     Align,
     MirrorX,
     MirrorY,
+    MirrorZ,
     AlignXMin,
     AlignXMid,
     AlignXMax,
@@ -196,7 +199,9 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolFigure, id: "tool.figure", label: "Фигура игрока", words: "рост человек масштаб", icon: Icon::Figure, need: Need::Map, keys: &[k(K::KeyP)], hammer: None },
     Def { cmd: Cmd::ToolBlock, id: "tool.block", label: "Новый блок", words: "блок браш коробка куб стена пол постройка box brush block cube", icon: Icon::KindBlock, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyB)]) },
     Def { cmd: Cmd::ToolVertex, id: "tool.vertex", label: "Вершины блока", words: "вершины углы рёбра ребро форма скос vertex vertices edge corner shape", icon: Icon::ToolVertex, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyV)]) },
-    Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать блок", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
+    Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Отрезать по линии: разрез блока под любым углом", words: "резать разрезать разрез отрезать обрезать пила нож линия наклон наискось скос угол clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
+    Def { cmd: Cmd::ToolBevel, id: "tool.bevel", label: "Срезать угол блока: ровно или скруглить", words: "срезать угол ребро фаска скос скруглить закруглить округлить кромка bevel chamfer round fillet edge corner", icon: Icon::ToolBevel, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolHole, id: "tool.hole", label: "Отверстие в блоке: круглое, квадратное, арка", words: "отверстие дыра дырка круглая круг квадратная арка люк окно насквозь глубина сверлить hole round circle drill", icon: Icon::Hole, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::BuildStairs, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolFaces, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolShapeCut, id: "tool.shapecut", label: "Вырезать форму: круглая дыра, по точкам, оставить только форму", words: "вырезать форму круг круглая дыра отверстие дырка люк по точкам контур многоугольник прямоугольник арка оставить только это обрезать shape cut hole circle round outline points", icon: Icon::ShapeCut, need: Need::Map, keys: &[], hammer: None },
@@ -217,6 +222,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Ground, id: "sel.ground", label: "Поставить на землю", words: "опустить уронить ground", icon: Icon::Ground, need: Need::Sel, keys: &[k(K::End)], hammer: None },
     Def { cmd: Cmd::Align, id: "sel.align", label: "По склону", words: "наклон рельеф align", icon: Icon::Align, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MirrorX, id: "sel.mirror_x", label: "Зеркально вдоль X (красной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::MirrorZ, id: "sel.mirror_z", label: "Зеркально по высоте: перевернуть вверх ногами на месте", words: "отразить зеркало зеркально перевернуть вверх ногами вниз головой подвесить потолок flip upside", icon: Icon::MirrorZ, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MirrorY, id: "sel.mirror_y", label: "Зеркально вдоль Y (зелёной стрелки)", words: "отразить зеркало зеркально симметрия перевернуть mirror flip", icon: Icon::Mirror, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::AlignXMin, id: "sel.align_x_min", label: "Выровнять вдоль X: к хвосту красной стрелки", words: "выровнять край ровно линия align left", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::AlignXMid, id: "sel.align_x_mid", label: "Выровнять вдоль X: по середине", words: "выровнять середина центр ровно линия align center", icon: Icon::LineUp, need: Need::Sel, keys: &[], hammer: None },
@@ -496,7 +502,7 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Focus => Action::Focus { ids: None },
         Cmd::Ground => Action::Ground { ids: None },
         Cmd::Align => Action::Align { ids: None },
-        Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY => {
+        Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY => {
             Action::Arrange { op: def(c).id.trim_start_matches("sel.").to_string() }
         }
         Cmd::Hide => Action::Hide { ids: None },
@@ -580,7 +586,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

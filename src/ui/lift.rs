@@ -66,6 +66,8 @@ pub struct Lift {
     pub line: Option<(Vec3, Vec3)>,
     /// The map the hold started on (`Loaded::at`).
     map: Option<Instant>,
+    /// Esc gave the hold up: Alt starts no new one until it is let go.
+    stopped: bool,
 }
 
 impl Lift {
@@ -78,6 +80,14 @@ impl Lift {
 
     pub fn holding(&self) -> bool {
         self.hold.is_some()
+    }
+
+    /// Esc during a hold: the height it started from, to put back.
+    pub fn cancel(&mut self) -> Option<f32> {
+        self.line = None;
+        let h = self.hold.take()?;
+        self.stopped = true;
+        Some(h.base)
     }
 
     pub fn json(&self, tool: &Tool, block_height: f32) -> serde_json::Value {
@@ -149,13 +159,16 @@ pub fn frame(world: &mut World, which: Which, hit: Option<(Vec3, Vec3)>, over_ui
         lift.hold = None;
     }
     let mut height = None;
+    if !alt {
+        lift.stopped = false;
+    }
     if let Some(h) = lift.hold.as_mut() {
         if !alt {
             lift.hold = None;
         } else if let Some(p) = pointer {
             height = Some(height_for(h.base, h.px0.y - p.y, h.unit, step));
         }
-    } else if alt && !over_ui {
+    } else if alt && !over_ui && !lift.stopped {
         if let (Some(h), Some(p)) = (hit, pointer) {
             let base = world.resource::<UiState>().block_height;
             // taken once: the camera may move during the hold, the feel of the mouse should not
@@ -201,6 +214,10 @@ pub fn mark<C: GizmoConfigGroup>(a: Vec3, b: Vec3, g: &mut Gizmos<C>) {
 /// Next to the cursor over the 3D view: the height while Alt is down, and the one line on what to press.
 pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bool) {
     let Some(which) = Which::of(&u.tool) else { return };
+    // corners clicked one by one have their own words by the pointer
+    if which == Which::Block && u.block_shape == "outline" && !u.lift.holding() {
+        return;
+    }
     let Some(c) = u.cursor else { return };
     let zoom = u.zoom.max(0.1);
     let cp = egui::pos2(c.x / zoom, c.y / zoom);

@@ -4,7 +4,8 @@ import glob, json, os, shutil, socket, subprocess, sys, time
 
 import ownport
 
-SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
+# WF_NM_SB: a sandbox of one's own
+SB = os.environ.get('WF_NM_SB', 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad')
 W = SB + '/sbnew'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'

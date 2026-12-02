@@ -218,7 +218,7 @@ try:
     i = drag_block(e, (-256, -128, gz), (256, 128, gz))
     floor = floor0 = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 16)
+    type_into(e, 'brush:height', f'{16 / 52.4934:.2f}')
     ft = gz + 16
     wt = ft + 128
     tool(e, 'block')
@@ -250,7 +250,7 @@ try:
     i = drag_block(e, (-160, -100, ft), (-112, -140, ft))
     door = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 96)
+    type_into(e, 'brush:height', f'{96 / 52.4934:.2f}')
     e.call(cmd='brush', op='transform', r=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t=[0, 0, -8])
     e.settle(4)
     db = box_of(e, door)
@@ -273,7 +273,7 @@ try:
     i = drag_block(e, (96, -100, ft), (160, -140, ft))
     win = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 48)
+    type_into(e, 'brush:height', f'{48 / 52.4934:.2f}')
     e.call(cmd='brush', op='transform', r=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t=[0, 0, 48])
     e.settle(4)
     e.call(cmd='brush', op='clear')
@@ -534,7 +534,7 @@ try:
     i = drag_block(e, (1400, -128, gz), (1800, 128, gz))
     roof = (i.get('ids') or [None])[0]
     tool(e, 'select')
-    type_into(e, 'brush:height', 80)
+    type_into(e, 'brush:height', f'{80 / 52.4934:.2f}')
     rb = box_of(e, roof)
     print('roof', rb)
     tool(e, 'block')

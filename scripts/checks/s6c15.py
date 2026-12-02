@@ -64,9 +64,9 @@ def bounds(i):
 
 
 def type_height(e, h):
-    """The number on the brush card, typed."""
+    """The number on the brush card, typed in metres (h in units)."""
     e.click('brush:height', frames=4)
-    e.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': str(h)}, {'key': 'Enter'}, frames=8)
+    e.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': f'{h / 52.4934:.2f}'}, {'key': 'Enter'}, frames=8)
     e.settle(6)
     return e.call(cmd='brush', op='info')
 

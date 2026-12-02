@@ -156,7 +156,7 @@ pub fn apply(world: &mut World) {
     let (tool, row) = {
         let u = world.resource::<UiState>();
         let kind = world.get_resource::<crate::build::BuildUi>().map_or(crate::build::Kind::Wall, |b| b.kind);
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind, u.shape.hole);
         (u.tool.clone(), toolgroups::holding(&u.tool, mode).map(|d| d.id))
     };
     if !modes::holds_tool(cur, &tool, row) {
@@ -195,8 +195,8 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
         u.grips.drag = None;
         u.block = None;
         u.block_box = None;
-        u.clip = None;
-        u.clip_line = None;
+        u.cutl.reset();
+        u.bevel.drag_off();
         u.press = None;
         u.cut.drag = None;
         u.stroke = None;

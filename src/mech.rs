@@ -612,6 +612,7 @@ pub fn carry_keys(h: &mut Head, m: &crate::brushedit::Rigid) -> bool {
     if !class.starts_with("func_") && !class.starts_with("trigger_") {
         return false;
     }
+    crate::polyblock::carry(h, m);
     if let Some(o) = vec_of(h, "origin") {
         h.set("origin", fmt3(m.point(o)));
     }

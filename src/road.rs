@@ -58,13 +58,13 @@ const TEX: f64 = 512.0;
 /// Units per texel for the other textures, as the game's floors are made.
 const SCALE: f64 = 0.25;
 /// A straight piece may leave the curve by this much in plan and in height, and be this long at most.
-const TOL_XY: f64 = 2.0;
+const TOL_XY: f64 = 3.0;
 const TOL_Z: f64 = 0.75;
 /// On terrain the ground is levelled to the road's straight pieces, so they may leave the smoothed ground
 /// further: a longer piece for a little more earth moved.
-pub const TOL_GROUND: f64 = 4.0;
+pub const TOL_GROUND: f64 = 8.0;
 /// How far a piece on terrain may lean from level across the road, at either side.
-const TOL_TILT: f64 = 1.5;
+const TOL_TILT: f64 = 3.0;
 const MAX_PIECE: f64 = 256.0;
 const MAX_TURN_DEG: f64 = 10.0;
 
@@ -240,7 +240,7 @@ struct Fit {
 /// The road: corners on quarter units, so a quarter is no step at all.
 const ROAD_FIT: Fit = Fit { flat: 0.25, sag: 1.0 };
 /// A kerb or shoulder: a narrow band, its texture with no direction.
-const EDGE_FIT: Fit = Fit { flat: 0.4, sag: 3.0 };
+const EDGE_FIT: Fit = Fit { flat: 0.4, sag: 6.0 };
 
 /// Three corners of a convex piece, in its own order, that span it best: its plane and mapping come from them.
 fn spine(p: &[V3]) -> [usize; 3] {
@@ -330,22 +330,24 @@ fn merged(corners: &[(V3, [f64; 2], bool)], mat: &'static str, bottom_off: f64, 
 
 /// The band between offsets `a` and `b` from the middle (each `f` half widths plus `k` units, left
 /// positive; `a` right of `b`), its top `rise` over the road's top: triangles, joined into longer pieces where
-/// they lie in one plane.
-fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static str, uv: &dyn Fn(f64, &Station, V3) -> [f64; 2], fit: Fit, out: &mut Vec<Piece>) {
+/// they lie in one plane. `uv` maps a corner from its offset, its cross-section, its place and how far its own
+/// line has run from the start.
+fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static str, uv: &dyn Fn(f64, &Station, V3, f64) -> [f64; 2], fit: Fit, out: &mut Vec<Piece>) {
     let n = st.len();
     if n < 2 {
         return;
     }
     // a line beside the middle; on the inside of a bend tighter than the offset it would run backwards, so
     // it stops there until the bend lets it go on
-    let line = |f: f64, k: f64| -> Vec<(V3, f64)> {
-        let mut out: Vec<(V3, f64)> = Vec::with_capacity(n);
+    let line = |f: f64, k: f64| -> Vec<(V3, f64, f64)> {
+        let mut out: Vec<(V3, f64, f64)> = Vec::with_capacity(n);
         for (i, x) in st.iter().enumerate() {
             let off = f * x.half + k;
             let p = [q(x.c[0] - x.t[1] * off), q(x.c[1] + x.t[0] * off), q(x.c[2] + LIFT + rise)];
             match out.last() {
-                Some(&(l, _)) if i > 0 && (p[0] - l[0]) * x.t[0] + (p[1] - l[1]) * x.t[1] <= 0.5 => out.push((l, off)),
-                _ => out.push((p, off)),
+                Some(&(l, _, run)) if i > 0 && (p[0] - l[0]) * x.t[0] + (p[1] - l[1]) * x.t[1] <= 0.5 => out.push((l, off, run)),
+                Some(&(l, _, run)) => out.push((p, off, run + ((p[0] - l[0]).powi(2) + (p[1] - l[1]).powi(2)).sqrt())),
+                None => out.push((p, off, x.s)),
             }
         }
         out
@@ -353,7 +355,7 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
     let (la, lb) = (line(a.0, a.1), line(b.0, b.1));
     let area = |t: [V3; 3]| cross2(t[0], t[1], t[2]) / 2.0;
     let bury = |i: usize| if st[i].soft || st[i + 1].soft { BURY } else { 0.0 };
-    let corner = |p: (V3, f64), x: &Station| (p.0, uv(p.1, x, p.0));
+    let corner = |p: (V3, f64, f64), x: &Station| (p.0, uv(p.1, x, p.0, p.2));
     // each segment's two triangles; None where the segment folds and is left out
     let mut segs: Vec<Option<Vec<Piece>>> = Vec::with_capacity(n - 1);
     for i in 0..n - 1 {
@@ -438,13 +440,16 @@ pub fn tris(st: &[Station], surface: usize, edge: usize) -> Vec<Piece> {
     let mean_half = st.iter().map(|x| x.half).sum::<f64>() / st.len().max(1) as f64;
     // a texture with no painted lines is laid on the map's grid: it shows no direction, and a mapping that is
     // the same for every piece lets a piece join its neighbours across a bend
-    let world = |_: f64, _: &Station, p: V3| [p[0] / SCALE, -p[1] / SCALE];
+    let world = |_: f64, _: &Station, p: V3, _: f64| [p[0] / SCALE, -p[1] / SCALE];
     if sf.fit {
         // the painted lines sit at the same place across the texture whatever the width: across is a share of
-        // the width; along keeps the tile square at the mean width
+        // the width; along keeps the tile square at the mean width. Along goes by each edge's own length, so in
+        // a bend the outer edge runs ahead of the inner one: a segment's two edges are then parallel and its four
+        // corners lie on one mapping, the segment is one piece and not two triangles, and every dash keeps its
+        // spacing along its own line
         let along = TEX / (2.0 * mean_half.max(1.0));
         out.reserve(st.len() * 2);
-        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &|off, x, _| [(off / x.half.max(1.0) + 1.0) / 2.0 * TEX, x.s * along], ROAD_FIT, &mut out);
+        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &|off, x, _, run| [(off / x.half.max(1.0) + 1.0) / 2.0 * TEX, run * along], ROAD_FIT, &mut out);
     } else {
         strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &world, ROAD_FIT, &mut out);
     }
@@ -637,7 +642,7 @@ mod tests {
         assert!(st.len() > 10 && st.len() < fine.len() / 2, "{} stations of {} samples", st.len(), fine.len());
         // the edges, corners and the middles of their straight pieces, are half the width from the middle line
         let mut tr = Vec::new();
-        strip(&st, (-1.0, 0.0), (1.0, 0.0), 0.0, "X", &|o, x, _| [o, x.s], ROAD_FIT, &mut tr);
+        strip(&st, (-1.0, 0.0), (1.0, 0.0), 0.0, "X", &|o, x, _, _| [o, x.s], ROAD_FIT, &mut tr);
         let mut worst: f64 = 0.0;
         for t in &tr {
             for (k, show) in t.shows.iter().enumerate() {
@@ -652,7 +657,8 @@ mod tests {
                 }
             }
         }
-        assert!(worst < 2.5, "the edge strays {worst} units from half the width");
+        // the middle line keeps within TOL_XY of the curve, the edge a little more where the bend turns it
+        assert!(worst < TOL_XY + 0.5, "the edge strays {worst} units from half the width");
     }
 
     #[test]
@@ -786,12 +792,13 @@ mod tests {
         let straight = [[0.0, 0.0, 0.0], [2600.0, 0.0, 0.0], [5249.0, 0.0, 0.0]];
         let bend = [[0.0, 0.0, 0.0], [1500.0, 300.0, 0.0], [2600.0, 1400.0, 0.0], [3000.0, 3000.0, 0.0]];
         // pieces per 100 m at most: the road alone, and with kerbs or shoulders. Laid as triangles at every
-        // cross-section the same roads took 44 / 132, 52 / 156, 62 / 186 and 120 / 360.
+        // cross-section the same roads took 44 / 132, 52 / 156, 62 / 186 and 120 / 360; with the asphalt as two
+        // triangles in every bend segment, 1 / 3, 7 / 19, 52 / 98 and 92 / 252.
         let cases: [(&str, &[V3], &dyn Fn(f64, f64) -> f64, [f64; 2]); 4] = [
             ("straight, flat", &straight, &|_, _| 0.0, [2.0, 4.0]),
-            ("straight, even slope", &straight, &|x, _| x * 0.15, [10.0, 30.0]),
-            ("bend, flat", &bend, &|_, _| 0.0, [60.0, 110.0]),
-            ("s-curve over a hill", &s_curve(), &hill, [100.0, 280.0]),
+            ("straight, even slope", &straight, &|x, _| x * 0.15, [6.0, 10.0]),
+            ("bend, flat", &bend, &|_, _| 0.0, [28.0, 60.0]),
+            ("s-curve over a hill", &s_curve(), &hill, [80.0, 220.0]),
         ];
         let mut over = Vec::new();
         for (name, pts, ground, budget) in cases {

@@ -32,7 +32,7 @@ HALF = WIDTH / 2
 METRE = 52.49
 # pieces per 100 m at most: the hill road with its kerbs and with its shoulders, and a straight road on the
 # hill's gentle foot (15 units of fall over 26 m; on level ground the same road is one piece)
-HILL_BUDGET, FLAT_BUDGET = 150, 20
+HILL_BUDGET, FLAT_BUDGET = 120, 20
 
 
 def ctrl_to(e, n, key):
@@ -108,20 +108,21 @@ def probe(e, pts):
 
 
 def lies(e, clicked, name, kerb_edge=16, least=100):
-    """The road over its ground: along the middle line its top within 1.25..4.75 units over the ground (it is laid
-    3 over); across it, near both sides of the surface and on the edge pieces, the ground never comes up to the
-    top, and the top stands no more than 7 over it: the middle's 4.75 and half the cross tilt the ground may keep
+    """The road over its ground: along the middle line its top within 1.25..5.25 units over the ground (it is laid
+    3 over; between the ground's own corners its triangles may sag a little under a bend in the road's slope);
+    across it, near both sides of the surface and on the edge pieces, the ground never comes up to the
+    top, and the top stands no more than 7 over it: the middle's 5.25 and half the cross tilt the ground may keep
     (a kerb, 16 wide, stands 6 higher still)."""
     c = curve(clicked)
     inner = c[6:-6]
     r = probe(e, inner)
     gap = [p['top'] - p['ground'] for p in r if p['top'] is not None and p['ground'] is not None]
     missing = sum(1 for p in r if p['top'] is None)
-    bad = [g for g in gap if not 1.25 <= g <= 4.75]
+    bad = [g for g in gap if not 1.25 <= g <= 5.25]
     if bad:
-        print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not 1.25 <= p['top'] - p['ground'] <= 4.75])
+        print('   off at', [(round(q[0]), round(q[1]), round(p['top'] - p['ground'], 2)) for q, p in zip(inner, r) if p['top'] is not None and p['ground'] is not None and not 1.25 <= p['top'] - p['ground'] <= 5.25])
     print(f'   {name}: {len(gap)} samples, top over ground {min(gap):.2f}..{max(gap):.2f}, missing {missing}')
-    check(missing == 0 and len(gap) > least and not bad, f'{name}: along the middle the top 1.25–4.75 units over the ground ({len(bad)} off, {missing} with no road)')
+    check(missing == 0 and len(gap) > least and not bad, f'{name}: along the middle the top 1.25–5.25 units over the ground ({len(bad)} off, {missing} with no road)')
     # the first and last stretch left out: there this script's own curve and the editor's part by a few units
     sec = list(range(14, len(c) - 14, 2))
     worst = {}
@@ -355,6 +356,11 @@ try:
     check(per_100m(rep) <= HILL_BUDGET, f'shoulder: {per_100m(rep):.0f} pieces per 100 m over the hill (at most {HILL_BUDGET})')
     lies(e, R, 'road with shoulders', kerb_edge=48)
     low('road_shoulder', (-400, 330), yaw=95, back=320, h=50)
+    # the markings in the hill road's bend close up from above
+    cm = c[len(c) // 2]
+    e.call(cmd='camera', pos=[cm[0], cm[1], (e.call(cmd='heightmap', op='sample', at=[list(cm)])['z'][0] or 0) + 650], ang=[89.9, 90])
+    e.settle(25)
+    e.shot('bend_marks_hill_top')
 
     # 2b: a point dragged away and back to its place leaves the ground under and beside the road as it was; the
     # road deleted from its card leaves the ground alone, and so do undo and redo of that
@@ -649,6 +655,16 @@ try:
     heavy = made * 100 >= 65536
     check(i['sel'] is not None and len(i['sel']['pts']) == 11 and ('road:heavy' in u) == heavy, f'winding road: {made} pieces, the card {"warns" if "road:heavy" in u else "says nothing"} (warns from 656)')
     e.shot('road_heavy')
+    # the markings in a bend close up: from above and along the road, at the turn of the sixth point
+    cz = curve(Z)
+    ka = min(range(len(cz)), key=lambda k: math.dist(cz[k], Z[5]))
+    gz = e.call(cmd='heightmap', op='sample', at=[list(cz[ka])])['z'][0] or 0
+    e.call(cmd='camera', pos=[cz[ka][0], cz[ka][1], gz + 700], ang=[89.9, 90])
+    e.settle(25)
+    e.shot('bend_marks_top')
+    kb = max(0, ka - 30)
+    yaw = math.degrees(math.atan2(cz[ka][1] - cz[kb][1], cz[ka][0] - cz[kb][0]))
+    low('bend_marks_along', cz[ka], yaw=yaw, back=math.dist(cz[ka], cz[kb]), h=110)
 finally:
     e.stop()
 

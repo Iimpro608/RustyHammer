@@ -307,22 +307,9 @@ impl Outline {
     pub fn area(&self) -> f64 {
         match self {
             Outline::Area { poly } => points::area(poly).abs(),
-            Outline::Strip { .. } => {
-                let b = self.bbox();
-                let g = 16.0;
-                let (mut n, mut y) = (0usize, b[1] + g / 2.0);
-                while y < b[3] {
-                    let mut x = b[0] + g / 2.0;
-                    while x < b[2] {
-                        if self.signed(x, y) > 0.0 {
-                            n += 1;
-                        }
-                        x += g;
-                    }
-                    y += g;
-                }
-                n as f64 * g * g
-            }
+            // the band's width along its middle line; a bend's inside, where the band folds over itself, is
+            // counted twice, a few square units on a river's gentle bends
+            Outline::Strip { s, half, .. } => s.windows(2).zip(half.windows(2)).map(|(p, h)| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]) * (h[0] + h[1])).sum(),
         }
     }
 
@@ -1110,7 +1097,8 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
 /// and it shows neither what any build left there nor what was there before (`orig`, which undo brings back).
 fn repainted(mat: &str, alpha: &[f64], orig: Option<&(String, Vec<f64>)>, wrote: Option<&Vec<(String, Vec<f64>)>>) -> bool {
     let Some(wrote) = wrote else { return false };
-    let shows = |s: &(String, Vec<f64>)| s.0 == mat && same_blend(&s.1, alpha);
+    // the map reads its materials back in its own case: a build writes the palette's spelling
+    let shows = |s: &(String, Vec<f64>)| s.0.eq_ignore_ascii_case(mat) && same_blend(&s.1, alpha);
     !(orig.is_some_and(shows) || wrote.iter().any(shows))
 }
 
@@ -1316,12 +1304,13 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
                 w.remove(0);
             }
         }
+        let t_keep = t0.elapsed().as_millis() as u64;
         d.warn = warn.clone();
         d.report = json!({
             "made": made.len(), "kept": kept.len(), "record": rid, "level": level, "margin": g.margin, "moved": g.moved, "painted": g.painted,
             "area": o.area(), "bottom": g.bottom, "warn": warn, "what": spec.what.code(), "closed": spec.closed,
             "ms": t0.elapsed().as_millis() as u64,
-            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces, "apply": t_apply},
+            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces, "apply": t_apply, "keep": t_keep},
         });
         d.sel_key = None;
     }
@@ -2316,8 +2305,30 @@ mod tests {
         // anything else was painted after it, by hand
         assert!(is(&("NATURE/BLENDGRASSDIRT".into(), vec![0.0, 0.0, 0.0, 255.0]), Some(&grass), Some(&wrote)));
         assert!(is(&("NATURE/BLENDROCKDIRT".into(), bank.1.clone()), Some(&grass), Some(&wrote)));
+        // the map reads the material back in lower case
+        assert!(!is(&("nature/blendgrassdirt".into(), bank.1.clone()), Some(&grass), Some(&wrote)));
         // a patch no build painted is never taken for a hand-painted one
         assert!(!is(&bank, None, None));
+    }
+
+    #[test]
+    fn a_river_area_is_its_band() {
+        let s = spec(vec![[0.0, 0.0, 0.0], [1000.0, 300.0, 0.0], [2000.0, -200.0, 0.0], [2600.0, 600.0, 0.0]], false);
+        let o = Outline::of(&s).unwrap();
+        let b = o.bbox();
+        let mut n = 0usize;
+        let mut y = b[1] + 8.0;
+        while y < b[3] {
+            let mut x = b[0] + 8.0;
+            while x < b[2] {
+                n += (o.signed(x, y) > 0.0) as usize;
+                x += 16.0;
+            }
+            y += 16.0;
+        }
+        assert!(n > 1000);
+        let grid = n as f64 * 256.0;
+        assert!((o.area() - grid).abs() < grid * 0.02, "{} vs {grid}", o.area());
     }
 
     #[test]

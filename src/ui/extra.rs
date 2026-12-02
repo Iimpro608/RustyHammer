@@ -2022,23 +2022,51 @@ const MOUSE: &[(&str, &str)] = &[
 
 /// Every key the editor has, by group, in the chosen set.
 pub fn sheet_grid(ui: &mut egui::Ui, s: &Settings, salt: &str) {
-    egui::Grid::new(salt).num_columns(2).spacing([16.0, 4.0]).striped(true).show(ui, |ui| {
-        let head = |ui: &mut egui::Ui, t: &str| {
-            ui.label(egui::RichText::new(t).strong().color(ACCENT));
+    key_grid(ui, salt, &key_matches(s, ""));
+}
+
+/// Groups of the key sheet: title, then keys and what they do.
+pub type KeyRows = Vec<(&'static str, Vec<(String, &'static str)>)>;
+
+/// The lines of the key sheet whose keys, action or its other words hold every word of `find`; groups
+/// left empty are dropped.
+pub fn key_matches(s: &Settings, find: &str) -> KeyRows {
+    let words: Vec<String> = find.split_whitespace().map(str::to_lowercase).collect();
+    let fits = |text: String| words_match(&text, &words);
+    let mut out: KeyRows = vec![("Мышь и особые", MOUSE.iter().filter(|(k, v)| fits(format!("{k} {v}"))).map(|(k, v)| (k.to_string(), *v)).collect())];
+    for (pre, title) in [("tool.", "Инструменты"), ("sel.", "Выбранное"), ("edit.", "Правка"), ("file.", "Файл"), ("where.", "Поиск по карте"), ("view.", "Вид и окна")] {
+        let rows = cmds::DEFS
+            .iter()
+            .filter(|d| d.id.starts_with(pre))
+            .map(|d| (cmds::keys_text(d.cmd, s), d))
+            .filter(|(k, d)| fits(format!("{k} {} {}", d.label, d.words)))
+            .map(|(k, d)| (k, d.label))
+            .collect();
+        out.push((title, rows));
+    }
+    out.retain(|g| !g.1.is_empty());
+    out
+}
+
+/// Every word of `words` (lower case) starts a word of `text`: «тени» finds «тени ламп», not «растения».
+/// A word with a sign in it, like «ctrl+s», is looked for anywhere.
+pub fn words_match(text: &str, words: &[String]) -> bool {
+    let t = text.to_lowercase();
+    let own: Vec<&str> = t.split_whitespace().map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric())).collect();
+    words.iter().all(|w| own.iter().any(|o| o.starts_with(w.as_str())) || (w.chars().any(|c| !c.is_alphanumeric()) && t.contains(w.as_str())))
+}
+
+pub fn key_grid(ui: &mut egui::Ui, salt: &str, rows: &KeyRows) {
+    // the key column takes what it needs; the words wrap in the rest instead of widening the window
+    let room = ui.available_width();
+    egui::Grid::new(salt).num_columns(2).spacing([16.0, 4.0]).max_col_width((room - 150.0).max(160.0)).striped(true).show(ui, |ui| {
+        for (title, lines) in rows {
+            ui.label(egui::RichText::new(*title).strong().color(ACCENT));
             ui.end_row();
-        };
-        head(ui, "Мышь и особые");
-        for (k, v) in MOUSE {
-            ui.label(egui::RichText::new(*k).strong().size(13.0));
-            ui.label(egui::RichText::new(*v).size(13.0));
-            ui.end_row();
-        }
-        for (pre, title) in [("tool.", "Инструменты"), ("sel.", "Выбранное"), ("edit.", "Правка"), ("file.", "Файл"), ("where.", "Поиск по карте"), ("view.", "Вид и окна")] {
-            head(ui, title);
-            for d in cmds::DEFS.iter().filter(|d| d.id.starts_with(pre)) {
-                let k = cmds::keys_text(d.cmd, s);
+            for (k, label) in lines {
                 ui.label(if k.is_empty() { theme::faint("—") } else { egui::RichText::new(k).strong().size(13.0) });
-                ui.label(egui::RichText::new(d.label).size(13.0));
+                let r = ui.add(egui::Label::new(egui::RichText::new(*label).size(13.0)).wrap());
+                theme::mark(ui.ctx(), format!("{salt}:key:{label}"), r.rect);
                 ui.end_row();
             }
         }

@@ -104,10 +104,10 @@ pub fn warn(ui: &mut Ui, text: impl Into<String>) -> Response {
 }
 
 /// The name of a row in its column; it wraps rather than run under the value, and its tooltip says more.
-fn name(ui: &mut Ui, label: &str, tip: &str) {
-    let g = ui.painter().layout(label.to_string(), FontId::proportional(NAME_SIZE), theme::TEXT_DIM, LABEL_W - 8.0);
+fn name(ui: &mut Ui, label: &str, tip: &str, w: f32) {
+    let g = ui.painter().layout(label.to_string(), FontId::proportional(NAME_SIZE), theme::TEXT_DIM, w - 8.0);
     let h = ROW_H.max(g.size().y + 8.0);
-    let (r, resp) = ui.allocate_exact_size(vec2(LABEL_W, h), Sense::hover());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     // one line sits in the middle of the first line of the value, two start at its top
     let y = if g.size().y + 8.0 <= ROW_H { r.top() + (ROW_H - g.size().y) / 2.0 } else { r.top() + 4.0 };
     let at = egui::pos2(r.left(), y);
@@ -120,10 +120,15 @@ fn name(ui: &mut Ui, label: &str, tip: &str) {
 
 /// One row of the grid: the name, then whatever `add` puts into the value column, top to bottom.
 pub fn row<R>(ui: &mut Ui, label: &str, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    row_w(ui, label, LABEL_W, tip, add)
+}
+
+/// A row whose name column is `w` wide: a window with longer names than the tool panels have.
+pub fn row_w<R>(ui: &mut Ui, label: &str, w: f32, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let out = ui
         .horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            name(ui, label, tip);
+            name(ui, label, tip, w);
             let r = ui.scope(|ui| value(ui, add));
             theme::mark(ui.ctx(), format!("prop:value:{label}"), r.response.rect);
             r.inner

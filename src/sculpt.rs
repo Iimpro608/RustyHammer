@@ -498,13 +498,14 @@ fn guard_stroke(world: &mut World) {
 }
 
 /// A visible brush (a floor, a roof, a wall) is nearer along the ray than the terrain hit at `d`: the terrain
-/// there is out of sight and not sculpted. Water does not hide the bed under it.
+/// there is out of sight and not sculpted. Water does not hide the bed under it, nor do the see-through zones
+/// and invisible walls.
 fn behind_brush(world: &World, r: Ray3d, d: f32) -> bool {
     let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
     let skip: std::collections::HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
     let o = to_source(r.origin);
     let dir = to_source(*r.direction);
-    b.ray([o[0] as f64, o[1] as f64, o[2] as f64], [dir[0] as f64, dir[1] as f64, dir[2] as f64], &skip, false)
+    b.cast([o[0] as f64, o[1] as f64, o[2] as f64], [dir[0] as f64, dir[1] as f64, dir[2] as f64], &skip, false, false)
         .is_some_and(|(_, t)| t < d as f64 - 1.0)
 }
 
@@ -1135,7 +1136,7 @@ fn value_noise(x: f64, y: f64) -> f64 {
 }
 
 /// The stroke is over: things on the changed ground follow it, in the same undo step.
-fn finish(world: &mut World) {
+pub(crate) fn finish(world: &mut World) {
     let (id, before) = {
         let mut s = world.resource_mut::<Stroke>();
         s.allow = HashMap::new();

@@ -8,7 +8,7 @@ use super::theme::{self, ACCENT, TEXT, TEXT_DIM};
 
 pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Session>, mut more: Local<bool>) -> Result {
     let Some((_, items)) = crate::foreign::note() else { return Ok(()) };
-    if s.start || u.extra.tour.is_some() {
+    if s.start {
         return Ok(());
     }
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };

@@ -1,4 +1,4 @@
-"""«Сцена на природе», the fog step, by real input on a fresh lesson map (sandbox sbworldls): the step names the
+"""«Свет и время суток», the fog step, by real input on a fresh lesson map (sandbox sbworldls): the step names the
 tile as it is called, and counts by the map's weather, whichever way it got there: the tile after «День»,
 and «Показать». usage: world_lesson_fog.py [scale]"""
 import os, shutil, sys, time
@@ -22,8 +22,8 @@ nmlib.install_copy(os.environ.get('WF_EXE', nmlib.SB + '/worldtarget/release/rus
 open(nmlib.W + '/settings.json', 'w').write('{"tour_done": true}')
 os.makedirs(nmlib.W + '/lad/RustyHammer', exist_ok=True)
 open(nmlib.W + '/lad/RustyHammer/help_seen', 'w').write('1')
-FOG = 8  # «Туман» is the ninth step of the lesson
-LESSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lessons', 'nature.json')
+FOG = 4  # «Туман» is the fifth step of the lesson
+LESSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lessons', 'light.json')
 
 
 def until(pred, timeout=10):
@@ -56,8 +56,8 @@ ed = Ed(tag, {'WF_SOUND_VOLUME': '0'}, args=('--start',), scale=scale)
 try:
     until(lambda: ed.rect('start:lessons') is not None, 60)
     ed.click('start:lessons', frames=10)
-    until(lambda: ed.rect('lesson:pick:nature') is not None, 20)
-    ed.click('lesson:pick:nature', frames=10)
+    until(lambda: ed.rect('lesson:pick:light') is not None, 20)
+    ed.click('lesson:pick:light', frames=10)
     until(lambda: ed.call(cmd='status').get('loaded') and step(ed) is not None, 300)
     ed.settle(20)
     check(step(ed) == 0, f'the lesson starts at step 1: {step(ed)}')

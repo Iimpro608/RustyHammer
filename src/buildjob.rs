@@ -89,6 +89,8 @@ pub struct JobState {
     pub stage_started: Option<Instant>,
     /// A line about the map itself shown on the window, not only in the details; true when it warns.
     pub note: Option<(String, bool)>,
+    /// Models the finished build could not load: its static copies are not in the map.
+    pub lost: Vec<String>,
 }
 
 /// The area line of the window, as shown.
@@ -254,7 +256,11 @@ fn spawn(python: &std::path::Path, script: &std::path::Path, args: &[String], ow
         let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
         let _ = t1.join();
         let _ = t2.join();
-        s3.lock().unwrap().exit = Some(code);
+        let out = s3.lock().unwrap().finished.as_ref().and_then(|f| f.get("out")?.as_str().map(std::path::PathBuf::from));
+        let lost = out.filter(|_| code == 0).map(|p| crate::opt::lost_of(&p)).unwrap_or_default();
+        let mut s = s3.lock().unwrap();
+        s.lost = lost;
+        s.exit = Some(code);
     });
     Ok((pid, state))
 }
@@ -338,7 +344,12 @@ fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
 fn area_box(world: &mut World, req: &CompileReq) -> Result<([f32; 6], [f32; 3]), String> {
     let cam = crate::actions::main_cam_pub(world).map(|(_, t)| crate::scene::to_source(t.translation));
     if let Some(b) = req.area {
-        let spawn = req.spawn.or(cam).unwrap_or([(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, (b[2] + b[5]) / 2.0]);
+        let inside = |p: &[f32; 3]| (0..3).all(|k| p[k] > b[k] + 16.0 && p[k] < b[k + 3] - 16.0);
+        // a spawn outside the box would stand in the void past its sky walls
+        let spawn = match req.spawn.or(cam).filter(inside) {
+            Some(s) => s,
+            None => spawn_on_ground(world, [(b[0] + b[3]) / 2.0, (b[1] + b[4]) / 2.0, b[5] - 32.0], &b),
+        };
         return Ok((b, spawn));
     }
     let r = req.radius.unwrap_or(1536.0).clamp(256.0, 8192.0);
@@ -410,16 +421,23 @@ fn spawn_on_ground(world: &World, p: [f32; 3], b: &[f32; 6]) -> [f32; 3] {
     }
 }
 
-fn start(world: &mut World, req: CompileReq) -> Result<Value, String> {
+fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if world.resource::<BuildUi>().job.as_ref().is_some_and(|j| j.running()) {
         return Err("a build is already running".into());
     }
     if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
         return Err("a build is already running".into());
     }
-    let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    let mut mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if !MODES.iter().any(|m| m.0 == mode) {
         return Err(format!("mode: draft, area, full (not {mode})"));
+    }
+    // cordons switched on: only what is inside them is built, sealed with sky as Hammer seals them
+    if let Some((lo, hi)) = world.get_resource::<crate::cordon::CordonUi>().and_then(|u| u.c.build_box()) {
+        if req.area.is_none() {
+            req.area = Some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]);
+            mode = "area".into();
+        }
     }
     if crate::app::is_plain(world) {
         let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
@@ -493,6 +511,8 @@ fn plan(world: &mut World) -> Result<Value, String> {
     let plain = crate::app::is_plain(world);
     world.resource_mut::<BuildUi>().plain = plain;
     if plain {
+        // the readiness list at the top of the dialog, without the hole test: the build itself finds holes
+        crate::ready::scan(world);
         let v = crate::plainbuild::plan(world);
         let mut b = world.resource_mut::<BuildUi>();
         // a map of its own goes into the game only when ticked for this build
@@ -559,6 +579,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_nav_line_says_an_old_one_stays_in_the_game() {
+        let said = |v: Value| nav_words(Some(&v)).unwrap();
+        assert!(!said(json!({"put": "x.nav"})).1);
+        assert!(said(json!({"old": true, "stale": true})).0.contains("остаётся старая"));
+        assert!(said(json!({"failed": "x.nav: занят", "stale": true})).0.contains("остаётся старая"));
+        assert!(!said(json!({"failed": "x.nav: занят", "stale": false})).0.contains("остаётся старая"));
+        assert!(nav_words(Some(&Value::Null)).is_none());
+    }
+
+    #[test]
     fn a_late_stage_shows_even_when_a_later_stage_has_no_time() {
         let mut st = JobState { stages: ["vbsp", "vvis", "vrad", "install"].map(String::from).to_vec(), ..Default::default() };
         st.estimate = [("vbsp", 1.0), ("vvis", 1.0), ("vrad", 2.0)].map(|(k, v)| (k.to_string(), v)).into();
@@ -596,7 +626,7 @@ fn status_json(b: &BuildUi) -> Value {
             "elapsed_s": (j.started.elapsed().as_secs_f32() * 10.0).round() / 10.0,
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
-            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "reused": s.reused,
+            "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "lost": s.lost, "reused": s.reused,
             "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
@@ -679,6 +709,9 @@ fn windows(mut contexts: EguiContexts, mut b: ResMut<BuildUi>, mut actions: ResM
     Ok(())
 }
 
+/// Readiness rows shown at the top of the build dialog; the rest are in «Проверить карту».
+const READY_ROWS: usize = 4;
+
 fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>, selected: usize) {
     let mut open = true;
     let plan = b.plan.as_ref().and_then(|p| p.lock().unwrap().result.clone());
@@ -691,6 +724,34 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     let mut over: Vec<String> = Vec::new();
     egui::Window::new("Собрать карту").constrain_to(work).open(&mut open).collapsible(false).resizable(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
         egui::ScrollArea::vertical().id_salt("build_dialog").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
+        if b.plain {
+            let rows = crate::ready::rows();
+            if !rows.is_empty() {
+                ui.label(egui::RichText::new("Перед сборкой").size(13.5).color(theme::TEXT));
+                for r in rows.iter().take(READY_ROWS) {
+                    if crate::ui::ready::row(ui, r, &format!("build:ready:{}", r.key)) {
+                        crate::ui::ready::run(actions, r);
+                        close_for_settings = true;
+                    }
+                    ui.add_space(3.0);
+                }
+                let more = rows.len().saturating_sub(READY_ROWS);
+                let r = ui.button(if more > 0 { format!("Ещё {more} — «Проверить карту»") } else { "Проверить карту…".to_string() }).on_hover_text("Весь список, и проверка на дыры наружу");
+                theme::mark(ui.ctx(), "build:ready_open", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                    close_for_settings = true;
+                }
+                theme::rule(ui);
+            }
+        }
+        if let Some((lo, hi)) = ed.and_then(|e| e.doc.cordons_text()).map(|t| crate::cordon::parse(&t)).and_then(|c| c.build_box()) {
+            let m = |v: f32| crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 0);
+            let text = format!("Включена рамка «Собрать только часть карты» ({} × {} м): соберётся только то, что внутри, закрытое небом. Выключить — в «Оптимизации».", m(hi[0] - lo[0]), m(hi[1] - lo[1]));
+            let r = ui.add(egui::Label::new(egui::RichText::new(text).size(13.0).color(theme::ACCENT)).wrap());
+            theme::mark(ui.ctx(), "build:cordon", r.rect);
+            ui.add_space(4.0);
+        }
         for (id, label, about) in MODES {
             let est = match &plan {
                 // before the map's first build the time is only a guess by its size, and often far off
@@ -860,6 +921,39 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
     }
 }
 
+/// The models a build could not load, as the build window says it.
+fn lost_words(lost: &[String]) -> String {
+    let names: Vec<&str> = lost.iter().take(3).map(|m| m.rsplit('/').next().unwrap_or(m).trim_end_matches(".mdl")).collect();
+    let more = if lost.len() > 3 { format!(" и ещё {}", lost.len() - 3) } else { String::new() };
+    format!(
+        "Программа сборки не нашла {} ({}{more}) — в игре {} на карте не будет. Обычно это модель, файлов которой нет ни в игре, ни в «Ресурсах».",
+        crate::names::count(lost.len(), "модель", "модели", "моделей"),
+        names.join(", "),
+        if lost.len() == 1 { "её" } else { "их" }
+    )
+}
+
+/// What happened to the map's .nav when the map was put into the game; true when it asks for a step.
+fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
+    let nav = nav.filter(|v| v.is_object())?;
+    const AGAIN: &str = "Соберите её заново: «Оптимизация» → «Собрать навигацию» — она сама ляжет в игру рядом с картой.";
+    let stale = nav.get("stale").and_then(|x| x.as_bool()).unwrap_or(false);
+    if nav.get("put").is_some() {
+        return Some(("Навигация для ботов положена в игру вместе с картой.".into(), false));
+    }
+    let mut s = if nav.get("old").is_some() {
+        format!("Навигация в игру не положена: она собрана по прошлой сборке карты. {AGAIN}")
+    } else if let Some(e) = nav.get("failed").and_then(|x| x.as_str()) {
+        format!("Навигация в игру не записалась: {e}.")
+    } else {
+        format!("В игре лежит навигация от прошлой сборки этой карты — боты будут ходить по ней. {AGAIN}")
+    };
+    if stale && (nav.get("old").is_some() || nav.get("failed").is_some()) {
+        s += " Пока в игре остаётся старая — боты ходят по ней.";
+    }
+    Some((s, true))
+}
+
 fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Option<&Editor>) {
     let Some(job) = b.job.as_ref() else {
         b.show_job = false;
@@ -884,7 +978,12 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut copy = None;
     let mut open_log = None;
     let mut launch_now = false;
-    egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)).show(ctx, |ui| {
+    let mut aside = false;
+    // «Что тяжёлое» opens at the left of the 3D view; this window keeps clear of it at the view's bottom right
+    // the anchor counts from the work area the window is kept in
+    let right = crate::ui::theme::view_rect().right() - crate::ui::theme::work_rect().right() - 16.0;
+    let (corner, off) = if crate::opt::shown() { (egui::Align2::RIGHT_BOTTOM, egui::vec2(if right.is_finite() { right.min(-16.0) } else { -16.0 }, -48.0)) } else { (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)) };
+    let win = egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(corner, off).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
         ui.horizontal(|ui| {
@@ -955,7 +1054,22 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
                     }
                 }
-                if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
+                if e.get("trail").is_some() && crate::leak::get().is_some() {
+                    let r = ui.button("Показать, где").on_hover_text("Яркая линия в виде пройдёт от вещи до дыры, вид встанет у дыры. Линия останется до следующей сборки или «Скрыть».");
+                    theme::mark(ui.ctx(), "job:leak_show", r.rect);
+                    if r.clicked() {
+                        jumps.push(json!({"cmd": "leak", "op": "show"}));
+                        // the window would hide the hole; the card over the view carries on
+                        aside = true;
+                    }
+                    if crate::leak::shown() {
+                        let r = ui.button("Скрыть линию");
+                        theme::mark(ui.ctx(), "job:leak_hide", r.rect);
+                        if r.clicked() {
+                            jumps.push(json!({"cmd": "leak", "op": "hide"}));
+                        }
+                    }
+                } else if let Some(p) = e.get("hole").and_then(|x| x.as_array()) {
                     let p: Vec<f64> = p.iter().filter_map(|x| x.as_f64()).collect();
                     if p.len() == 3 && ui.button("К дыре").clicked() {
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
@@ -1009,6 +1123,15 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let r = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN).size(12.5)).wrap());
                 theme::mark(ui.ctx(), format!("job:note:{k}"), r.rect);
             }
+            if !st.lost.is_empty() {
+                let r = ui.add(egui::Label::new(egui::RichText::new(lost_words(&st.lost)).color(theme::WARN).size(12.5)).wrap());
+                theme::mark(ui.ctx(), "job:lost", r.rect);
+                let b = ui.small_button("Какие модели и где они стоят");
+                theme::mark(ui.ctx(), "job:lost:show", b.rect);
+                if b.clicked() {
+                    crate::opt::open_models();
+                }
+            }
             if let Some(p) = &st.pak {
                 if p.get("cache").and_then(|x| x.as_str()) == Some("hit") {
                     ui.label(theme::faint("Файлы карты не менялись — упаковка взята из прошлой сборки."));
@@ -1021,6 +1144,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         copy = Some(format!("map {map}"));
                     }
                 });
+                if let Some((text, warn)) = nav_words(f.get("nav")) {
+                    let r = ui.add(egui::Label::new(if warn { egui::RichText::new(text).color(theme::WARN).size(12.5) } else { theme::dim(text) }).wrap());
+                    theme::mark(ui.ctx(), "job:nav", r.rect);
+                }
                 if job.launched.is_none() && !job.launch {
                     let r = ui.button("Открыть в игре");
                     theme::mark(ui.ctx(), "build:open_game", r.rect);
@@ -1072,6 +1199,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             }
         });
     });
+    if let Some(w) = &win {
+        theme::mark(ctx, "job:win", w.response.rect);
+    }
     // a finished build's window goes with Esc like the other windows; a running one stays, Esc does not cancel
     if !running && !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
@@ -1106,6 +1236,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 kill_tree(j.pid);
             }
         }
+    }
+    if aside {
+        b.show_job = false;
     }
     if close || !open {
         b.show_job = false;

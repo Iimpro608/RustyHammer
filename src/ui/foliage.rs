@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::theme;
+use super::{prop, theme};
 use super::{Tool, UiState};
 use crate::actions::{Action, Actions};
 use crate::catalog::Catalog;
@@ -18,12 +18,17 @@ fn kb(t: &str) -> egui::RichText {
     egui::RichText::new(t).size(12.0).color(theme::TEXT_DIM)
 }
 
-fn set_tile(label: &str, on: bool) -> egui::Button<'static> {
+fn set_tile(label: &str, on: bool, w: f32) -> egui::Button<'static> {
     let text = egui::RichText::new(label.to_string()).size(13.0).color(if on { theme::ACCENT } else { theme::TEXT });
     egui::Button::new(text)
-        .min_size(egui::vec2(104.0, 44.0))
+        .min_size(egui::vec2(w, 44.0))
         .fill(if on { theme::ACCENT_BG } else { theme::SURFACE })
         .stroke(egui::Stroke::new(1.0, if on { theme::ACCENT } else { theme::LINE }))
+}
+
+/// A set tile of exactly w across, its name wrapping inside.
+fn add_tile(ui: &mut egui::Ui, enabled: bool, b: egui::Button<'static>, w: f32) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([w, 44.0], b.wrap())).inner
 }
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut cat: Option<&mut Catalog>, tex: &HashMap<String, egui::TextureId>) {
@@ -32,12 +37,14 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
     if populate(ui, u, actions, &kits_all) {
         return;
     }
-    theme::section(ui, "Кисть «Растения»");
-    let r = ui.button("Заселить область…").on_hover_text("Расставить растения по правилам на целой области: лес с опушкой, луг, берег…");
-    theme::mark(ui.ctx(), "foliage:populate", r.rect);
-    if r.clicked() {
-        u.populate = Some(PopUi::new());
-    }
+    prop::title(ui, "Кисть «Растения»");
+    prop::buttons(ui, |ui| {
+        let r = ui.button("Заселить область…").on_hover_text("Расставить растения по правилам на целой области: лес с опушкой, луг, берег…");
+        theme::mark(ui.ctx(), "foliage:populate", r.rect);
+        if r.clicked() {
+            u.populate = Some(PopUi::new());
+        }
+    });
     let presets = u.foliage_presets.clone();
     // the owner's name, else the catalogue's Russian noun; the file name only while the catalogue has neither
     let name_of = |cat: &Option<&mut Catalog>, m: &str| {
@@ -46,6 +53,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             .unwrap_or_else(|| crate::names::short(m))
     };
     let kits: Vec<(String, Vec<String>)> = cat.as_ref().map(|c| c.kits.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    prop::section(ui, "Что сажать");
     // a grey tile says why and offers the catalogue, where any model can go into the brush with a click
     let empty: Vec<&crate::foliage::Preset> = presets.iter().filter(|p| p.models.is_empty()).collect();
     if let Some(first) = empty.first() {
@@ -56,7 +64,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             _ => "подходящих моделей нет ни на карте, ни в каталоге, ни среди стандартных моделей игры; модель из каталога можно взять в кисть щелчком".to_string(),
         };
         let verb = if empty.len() == 1 { "пуст" } else { "пусты" };
-        ui.label(egui::RichText::new(format!("{names} {verb}: {why}.")).size(12.0).color(theme::WARN));
+        prop::warn(ui, format!("{names} {verb}: {why}."));
         let r = ui.small_button("Выбрать в каталоге");
         theme::mark(ui.ctx(), "foliage:find", r.rect);
         if r.clicked() {
@@ -68,57 +76,82 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             u.browser.focus_search = true;
         }
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        for p in &presets {
-            let on = u.foliage.preset == Some(p.key);
-            let empty = p.models.is_empty();
-            let tip = if empty {
-                format!("{}\nПодходящих моделей не нашлось — причина под плитками", p.hint)
-            } else {
-                format!("{}\nМодели {}: {}", p.hint, p.from, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
-            };
-            let r = ui.add_enabled(!empty, set_tile(p.label, on)).on_hover_text(&tip).on_disabled_hover_text(&tip);
-            theme::mark(ui.ctx(), format!("foliage:preset:{}", p.key), r.rect);
-            if r.clicked() {
-                u.foliage.apply(p);
-            }
-        }
-        // the owner's own sets are the catalogue's kits, so they are the same lists as in «Мои наборы»
-        for (k, (name, list)) in kits.iter().enumerate() {
-            let on = u.foliage.own.as_deref() == Some(name.as_str());
-            let r = ui
-                .add_enabled(!list.is_empty(), set_tile(&crate::names::capital(name), on))
-                .on_hover_text(format!("Мой набор\n{}\nПКМ — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", ")));
-            theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
-            if r.clicked() {
-                u.foliage.models = list.clone();
-                u.foliage.preset = None;
-                u.foliage.own = Some(name.clone());
-            }
-            r.context_menu(|ui| {
-                if ui.button("Удалить набор").clicked() {
-                    actions.push(Action::Kit { name: Some(name.clone()), add: None, remove: None, delete: true });
-                    if on {
-                        u.foliage.own = None;
+    // the sets, the owner's kits and «+ свой набор» as one even grid of equal tiles
+    enum Set {
+        Preset(usize),
+        Own(usize),
+        New,
+    }
+    let mut tiles: Vec<Set> = (0..presets.len()).map(Set::Preset).collect();
+    tiles.extend((0..kits.len()).map(Set::Own));
+    if u.foliage_kit_name.is_none() {
+        tiles.push(Set::New);
+    }
+    let room = ui.available_width();
+    let cols = prop::kind_cols(room, 96.0, tiles.len());
+    let w = ((room - (cols - 1) as f32 * prop::GAP) / cols as f32).floor();
+    let mut first = 0;
+    for len in prop::rows(tiles.len(), cols) {
+        let line = &tiles[first..first + len];
+        first += len;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = prop::GAP;
+            for t in line {
+                match *t {
+                    Set::Preset(i) => {
+                        let p = &presets[i];
+                        let on = u.foliage.preset == Some(p.key);
+                        let empty = p.models.is_empty();
+                        let tip = if empty {
+                            format!("{}\nПодходящих моделей не нашлось — причина над плитками", p.hint)
+                        } else {
+                            format!("{}\nМодели {}: {}", p.hint, p.from, p.models.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", "))
+                        };
+                        let r = add_tile(ui, !empty, set_tile(p.label, on, w), w).on_hover_text(&tip).on_disabled_hover_text(&tip);
+                        theme::mark(ui.ctx(), format!("foliage:preset:{}", p.key), r.rect);
+                        if r.clicked() {
+                            u.foliage.apply(p);
+                        }
                     }
-                    ui.close();
+                    // the owner's own sets are the catalogue's kits, so they are the same lists as in «Мои наборы»
+                    Set::Own(k) => {
+                        let (name, list) = &kits[k];
+                        let on = u.foliage.own.as_deref() == Some(name.as_str());
+                        let r = ui
+                            .scope(|ui| add_tile(ui, !list.is_empty(), set_tile(&crate::names::capital(name), on, w), w)).inner
+                            .on_hover_text(format!("Мой набор\n{}\nПКМ — удалить", list.iter().map(|m| name_of(&cat, m)).collect::<Vec<_>>().join(", ")));
+                        theme::mark(ui.ctx(), format!("foliage:own:{k}"), r.rect);
+                        if r.clicked() {
+                            u.foliage.models = list.clone();
+                            u.foliage.preset = None;
+                            u.foliage.own = Some(name.clone());
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Удалить набор").clicked() {
+                                actions.push(Action::Kit { name: Some(name.clone()), add: None, remove: None, delete: true });
+                                if on {
+                                    u.foliage.own = None;
+                                }
+                                ui.close();
+                            }
+                        });
+                    }
+                    Set::New => {
+                        let r = ui
+                            .scope(|ui| add_tile(ui, !u.foliage.models.is_empty(), set_tile("+ свой набор", false, w), w)).inner
+                            .on_hover_text("Запомнить модели кисти плиткой")
+                            .on_disabled_hover_text("Сначала выберите модели: набор, щелчок в каталоге или Alt+щелчок по карте");
+                        theme::mark(ui.ctx(), "foliage:own_new", r.rect);
+                        if r.clicked() {
+                            u.foliage_kit_name = Some(String::new());
+                        }
+                    }
                 }
-            });
-        }
-        if u.foliage_kit_name.is_none() {
-            let r = ui
-                .add_enabled(!u.foliage.models.is_empty(), set_tile("+ свой набор", false))
-                .on_hover_text("Запомнить модели кисти плиткой")
-                .on_disabled_hover_text("Сначала выберите модели: набор, щелчок в каталоге или Alt+щелчок по карте");
-            theme::mark(ui.ctx(), "foliage:own_new", r.rect);
-            if r.clicked() {
-                u.foliage_kit_name = Some(String::new());
             }
-        }
-    });
+        });
+    }
     if let Some(p) = presets.iter().find(|p| u.foliage.preset == Some(p.key) && !p.models.is_empty()) {
-        ui.label(theme::faint(&format!("«{}»: модели {}", p.label, p.from)));
+        prop::note(ui, format!("«{}»: модели {}", p.label, p.from));
     }
     let shop = crate::foliage::workshop_count(cat.as_deref(), &u.foliage.models);
     if shop > 0 {
@@ -126,7 +159,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
         theme::mark(ui.ctx(), "foliage:workshop", r.rect);
     }
     if u.foliage.models.is_empty() {
-        let r = ui.add(egui::Label::new(egui::RichText::new("Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте").color(theme::WARN)).wrap());
+        let r = prop::warn(ui, "Выберите набор выше, щёлкните модель в каталоге ниже или Alt+щелчок по дереву на карте");
         theme::mark(ui.ctx(), "foliage:pick_hint", r.rect);
     }
     // the card scrolls in a short box: it grows to show at least the tiles and the lines under them
@@ -158,58 +191,12 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             u.foliage_kit_name = Some(name);
         }
     }
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(kb("Густота"));
-        for (k, d) in Density::ALL.into_iter().enumerate() {
-            let on = u.foliage.level == Some(d);
-            let r = ui.selectable_label(on, d.label());
-            theme::mark(ui.ctx(), format!("foliage:density:{k}"), r.rect);
-            if r.clicked() {
-                u.foliage.set_level(d, &presets);
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(kb("Размер кисти"));
-        ui.add(egui::DragValue::new(&mut u.foliage.radius).range(16.0..=4096.0).speed(4.0).suffix(" ед.")).on_hover_text("колесо над картой");
-    });
-    let fine = |ui: &mut egui::Ui, u: &mut UiState| {
-        egui::Grid::new("foliage_grid").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-            ui.label(kb("Плотность"));
-            let r = ui.add(egui::DragValue::new(&mut u.foliage.density).range(0.005..=20.0).speed(0.005).max_decimals(3)).on_hover_text("штук на квадрат 100×100 единиц (около 1,9 × 1,9 м)");
-            theme::mark(ui.ctx(), "foliage:density_value", r.rect);
-            if r.changed() {
-                u.foliage.level = None;
-            }
-            ui.end_row();
-            ui.label(kb("Не ближе"));
-            ui.add(egui::DragValue::new(&mut u.foliage.spacing).range(0.0..=1024.0).speed(1.0).suffix(" ед.")).on_hover_text("ни к своим, ни к тому, что уже стоит");
-            ui.end_row();
-            ui.label(kb("Величина"));
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut u.foliage.scale[0]).range(0.1..=10.0).speed(0.01));
-                ui.label("—");
-                ui.add(egui::DragValue::new(&mut u.foliage.scale[1]).range(0.1..=10.0).speed(0.01));
-            });
-            ui.end_row();
-        });
-    };
-    if u.simple {
-        let r = egui::CollapsingHeader::new(kb("Тонко…")).id_salt("foliage_fine").default_open(false).show(ui, |ui| fine(ui, u));
-        theme::mark(ui.ctx(), "foliage:fine", r.header_response.rect);
-    } else {
-        fine(ui, u);
-    }
-    let r = ui.checkbox(&mut u.foliage.lean, "наклон по склону");
-    theme::mark(ui.ctx(), "foliage:lean", r.rect);
-    let r = ui.checkbox(&mut u.foliage.erase_any, "Shift стирает любые вещи").on_hover_text("Иначе Shift убирает только модели этой кисти");
-    theme::mark(ui.ctx(), "foliage:erase_any", r.rect);
     if !u.foliage.models.is_empty() {
+        prop::section(ui, "В кисти");
         let mut drop = None;
         let mut want = Vec::new();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+            ui.spacing_mut().item_spacing = egui::vec2(prop::GAP, prop::GAP);
             for (k, m) in u.foliage.models.iter().enumerate() {
                 let name = name_of(&cat, m);
                 let text = egui::RichText::new(&name).size(12.0);
@@ -238,17 +225,50 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, mut ca
             u.foliage.own = None;
         }
     }
+    prop::section(ui, "Кисть");
+    prop::row(ui, "Густота", "", |ui| {
+        let cells: Vec<prop::Cell> = Density::ALL.iter().enumerate().map(|(k, d)| prop::Cell::new(d.label(), format!("foliage:density:{k}"))).collect();
+        if let Some(k) = prop::choice(ui, "foliage_density", &cells, Density::ALL.iter().position(|d| u.foliage.level == Some(*d))) {
+            u.foliage.set_level(Density::ALL[k], &presets);
+        }
+    });
+    prop::row(ui, "Размер", "Колесо над картой", |ui| {
+        prop::field(ui, "foliage:radius", &mut u.foliage.radius, 16.0..=4096.0, 4.0, prop::Unit::Units, true);
+    });
+    let fine = |ui: &mut egui::Ui, u: &mut UiState| {
+        prop::row(ui, "Плотность", "Штук на квадрат 100×100 единиц (около 1,9 × 1,9 м)", |ui| {
+            let r = prop::field(ui, "foliage:density_value", &mut u.foliage.density, 0.005..=20.0, 0.005, prop::Unit::Plain("", 3), false);
+            if r.changed() {
+                u.foliage.level = None;
+            }
+        });
+        prop::row(ui, "Не ближе", "Ни к своим, ни к тому, что уже стоит", |ui| {
+            prop::field(ui, "foliage:spacing", &mut u.foliage.spacing, 0.0..=1024.0, 1.0, prop::Unit::Units, true);
+        });
+        prop::row(ui, "Величина", "Во сколько раз меньше или больше модели: от — до", |ui| {
+            let [a, b] = &mut u.foliage.scale;
+            prop::pair(ui, ["foliage:scale_min", "foliage:scale_max"], [a, b], 0.1..=10.0, 0.01, 2, ["меньше всего", "больше всего"]);
+        });
+    };
+    if u.simple {
+        let r = egui::CollapsingHeader::new(theme::dim("Тонко…")).id_salt("foliage_fine").default_open(false).show(ui, |ui| fine(ui, u));
+        theme::mark(ui.ctx(), "foliage:fine", r.header_response.rect);
+    } else {
+        fine(ui, u);
+    }
+    prop::check(ui, "Наклон", "Растение встаёт поперёк склона, а не прямо вверх", "foliage:lean", &mut u.foliage.lean, "по склону");
+    prop::check(ui, "Shift стирает", "Иначе Shift убирает только модели этой кисти", "foliage:erase_any", &mut u.foliage.erase_any, "любые вещи");
     let (t, have) = (&u.foliage_live.0, u.foliage_live.1);
     let limit = static_limit();
     let share = have as f32 / limit as f32;
-    let line = format!("Статичных моделей на карте: {} из {} ({:.0}%)", crate::names::num(have as f64, 0), crate::names::num(limit as f64, 0), share * 100.0);
-    ui.label(if share > 0.9 { egui::RichText::new(line).color(theme::WARN) } else { theme::dim(line) });
     if t.placed > 0 || t.removed > 0 {
-        ui.label(theme::dim(stroke_words(t)));
+        prop::note(ui, stroke_words(t));
     }
     if let Some(w) = &t.refused {
-        ui.colored_label(theme::WARN, w);
+        prop::warn(ui, w.as_str());
     }
+    let line = format!("Моделей на карте: {} из {} ({:.0}%)", crate::names::num(have as f64, 0), crate::names::num(limit as f64, 0), share * 100.0);
+    prop::footnote(ui, "foliage:budget", &line, share > 0.9, "Сколько неподвижных моделей уже стоит на карте и сколько игра выдержит. Ближе к пределу карта может не собраться или тормозить.");
 }
 
 /// «Заселить» while it is open in the card.
@@ -349,13 +369,13 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
         for r in recipes() {
-            let b = ui.add(set_tile(r.label, p.recipe == r.key)).on_hover_text(r.hint);
+            let b = ui.add(set_tile(r.label, p.recipe == r.key, 104.0)).on_hover_text(r.hint);
             theme::mark(ui.ctx(), format!("populate:recipe:{}", r.key), b.rect);
             if b.clicked() {
                 p.recipe = r.key.to_string();
             }
         }
-        let b = ui.add(set_tile("свой рецепт", p.recipe == "own")).on_hover_text("Строки «что · где»: набор и правила");
+        let b = ui.add(set_tile("свой рецепт", p.recipe == "own", 104.0)).on_hover_text("Строки «что · где»: набор и правила");
         theme::mark(ui.ctx(), "populate:recipe:own", b.rect);
         if b.clicked() && p.recipe != "own" {
             // starts from the recipe that was on

@@ -104,7 +104,7 @@ pub fn system(
         st.empty = is_empty(&ed.doc);
     }
     let path = ed.doc.path.clone();
-    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || hm.open || lessons.active();
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || world.is_some_and(|w| w.open) || crate::bounds::is_open() || crate::leak::shown() || hm.open || lessons.active();
     if !st.empty || busy || st.closed.contains(&path) {
         return Ok(());
     }

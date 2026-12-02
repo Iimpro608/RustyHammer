@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::{Tool, UiState, theme};
+use super::{Tool, UiState, prop, theme};
 use crate::actions::{Action, Actions, ToolReq};
 use crate::brushes::{BrushReq, Brushes};
 use crate::cutout::{self as cut, Frame, Shape};
@@ -232,53 +232,55 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     painter.galley(at, g, theme::TEXT);
 }
 
-/// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
 /// A chip acts on the press itself: egui counts a click only when the button comes up within 0.8 s of its own
-/// clock, so one slow frame between press and release on a busy machine would drop it.
+/// clock, so one slow frame between press and release on a busy machine would drop it. The release that follows
+/// also reports a click, which would toggle a switch back or run a command twice: a pointer click counts only
+/// when its press came in the same frame (and so was not taken), a keyboard one always.
 pub(crate) fn taken(r: &egui::Response) -> bool {
-    r.clicked() || (r.is_pointer_button_down_on() && r.ctx.input(|i| i.pointer.primary_pressed()))
+    let pressed = r.ctx.input(|i| i.pointer.primary_pressed());
+    let down_on = r.is_pointer_button_down_on();
+    (down_on && pressed) || (r.clicked() && (!r.clicked_by(egui::PointerButton::Primary) || (pressed && !down_on)))
 }
 
+/// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
+
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
-    theme::section(ui, "Проём в стене");
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for s in Shape::ALL {
-            let r = theme::chip(ui, &u.icons, None, s.label(), None, u.cut.shape == s);
-            theme::mark(ui.ctx(), format!("cut:shape:{}", s.code()), r.rect);
-            if taken(&r) {
-                u.cut.shape = s;
-            }
+    prop::title(ui, "Проём в стене");
+    prop::row(ui, "Форма", "", |ui| {
+        let cells: Vec<prop::Cell> = Shape::ALL.iter().map(|s| prop::Cell::new(s.label(), format!("cut:shape:{}", s.code()))).collect();
+        let cur = u.cut.shape;
+        if let Some(k) = prop::grid(ui, "cut_shape", &cells, &|i| Shape::ALL[i] == cur) {
+            u.cut.shape = Shape::ALL[k];
         }
     });
-    if u.cut.shape.round() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            ui.label(theme::dim("Сторон")).on_hover_text("На сколько ровных граней разбита кривая. «Само» — по размеру: круг выглядит круглым, а блоков немного");
-            for n in [0u32, 8, 12, 16, 24] {
-                let r = ui.selectable_label(u.cut.sides == n, if n == 0 { "само".to_string() } else { n.to_string() });
-                theme::mark(ui.ctx(), format!("cut:sides:{n}"), r.rect);
-                if taken(&r) {
-                    u.cut.sides = n;
-                }
+    let round = u.cut.shape.round();
+    prop::row(ui, "Сторон", "На сколько ровных граней разбита кривая. «Само» — по размеру: круг выглядит круглым, а блоков немного", |ui| {
+        ui.add_enabled_ui(round, |ui| {
+            let sides = [0u32, 8, 12, 16, 24];
+            let cells: Vec<prop::Cell> = sides.iter().map(|n| prop::Cell::new(if *n == 0 { "само".to_string() } else { n.to_string() }, format!("cut:sides:{n}"))).collect();
+            if let Some(k) = prop::choice(ui, "cut_sides", &cells, sides.iter().position(|n| *n == u.cut.sides)) {
+                u.cut.sides = sides[k];
             }
         });
-    }
-    ui.label(theme::faint("Протяните по стене от одного угла проёма до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. Правая кнопка — отменить, Esc — хватит."));
+    });
+    prop::note(ui, "Протяните по стене от одного угла проёма до другого — он прорежется насквозь. Размер идёт по сетке; Ctrl — без сетки. Правая кнопка — отменить, Esc — хватит.");
     if let Some(e) = &u.cut.last {
-        ui.label(egui::RichText::new(e).color(theme::WARN));
+        prop::warn(ui, e.as_str());
     }
-    let b = ui.button("Готово");
-    theme::mark(ui.ctx(), "cut:done", b.rect);
-    if b.clicked() {
-        actions.tool_req = Some(ToolReq::Select);
-    }
-    ui.add_space(6.0);
-    theme::section(ui, "Своей формой");
-    ui.label(theme::faint("Поставьте блок нужной формы там, где нужна дыра. В «Выборе» щёлкните стену, потом с Shift этот блок и нажмите «Вычесть»: блок вырежется из стены и пропадёт."));
-    let b = ui.button("Вычесть").on_hover_text("Из выбранных блоков вырезается красный — меньший или выбранный последним");
-    theme::mark(ui.ctx(), "cut:subtract", b.rect);
-    if b.clicked() {
-        actions.push(Action::Brush(BrushReq { op: "subtract".into(), ..Default::default() }));
-    }
+    prop::buttons(ui, |ui| {
+        let b = ui.button("Готово");
+        theme::mark(ui.ctx(), "cut:done", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(ToolReq::Select);
+        }
+    });
+    prop::section(ui, "Своей формой");
+    prop::note(ui, "Поставьте блок нужной формы там, где нужна дыра. В «Выборе» щёлкните стену, потом с Shift этот блок и нажмите «Вычесть»: блок вырежется из стены и пропадёт.");
+    prop::buttons(ui, |ui| {
+        let b = ui.button("Вычесть").on_hover_text("Из выбранных блоков вырезается красный — меньший или выбранный последним");
+        theme::mark(ui.ctx(), "cut:subtract", b.rect);
+        if b.clicked() {
+            actions.push(Action::Brush(BrushReq { op: "subtract".into(), ..Default::default() }));
+        }
+    });
 }

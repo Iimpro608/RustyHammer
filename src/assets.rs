@@ -62,6 +62,9 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
     (p, mode)
 }
 
+/// Key suffix of a model's copy of a material blocks may use too (see [`Lib::model_mat`]).
+const MODEL_COPY: &str = "\u{1}model";
+
 impl Lib {
     pub fn new(vfs: Arc<Vfs>, images: &mut Assets<Image>, _meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) -> Lib {
         let white = images.add({
@@ -88,20 +91,45 @@ impl Lib {
             loose_mats: HashSet::new(),
         };
         let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
-        let h = lib.make_mat(&missing, mats);
+        let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
     }
 
-    fn make_mat(&self, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+    fn make_mat(&self, name: &str, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
         let (tex1, textured) = match &m.tex1 {
             TexRef::Path(p) => (self.tex.get(p).cloned().unwrap_or_else(|| self.checker.clone()), true),
             TexRef::Checker => (self.checker.clone(), true),
             TexRef::White => (self.white.clone(), false),
         };
         let tex2 = m.tex2.as_ref().and_then(|p| self.tex.get(p).cloned());
-        let (p, mode) = params(m, textured, tex2.is_some());
+        let (mut p, mode) = params(m, textured, tex2.is_some());
+        // models are lit per vertex in the game, with no lightmap: wf.wgsl reads this mark (xf1a.w)
+        if name == scene::MISSING_MODEL_MAT || name.starts_with("models/") {
+            p.xf1a.w = 1.0;
+        }
         mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, mode })
+    }
+
+    /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe
+    /// one blocks use too: it gets a marked copy of its own.
+    fn model_mat(&mut self, name: &str, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+        let Some(h) = self.mats.get(name).cloned() else { return self.mats[scene::MISSING_MODEL_MAT].clone() };
+        if name.starts_with("models/") {
+            return h;
+        }
+        let key = format!("{name}{MODEL_COPY}");
+        if let Some(c) = self.mats.get(&key) {
+            return c.clone();
+        }
+        let Some(mut m) = mats.get(&h).cloned() else { return h };
+        m.params.xf1a.w = 1.0;
+        let c = mats.add(m);
+        if self.loose_mats.contains(name) {
+            self.loose_mats.insert(key.clone());
+        }
+        self.mats.insert(key, c.clone());
+        c
     }
 
     pub fn have_mats(&self) -> HashSet<String> {
@@ -149,17 +177,14 @@ impl Lib {
             self.tex.insert(p, h);
         }
         for (name, m) in &batch.materials {
-            let h = self.make_mat(m, mats);
+            let h = self.make_mat(name, m, mats);
             self.mats.insert(name.clone(), h);
         }
         for (path, entry) in batch.models {
             let mut parts = Vec::new();
             for (mesh, mat_names) in entry.parts {
                 let (mesh, aabb) = render::make_mesh(mesh);
-                let handles: Vec<Handle<WfMaterial>> = mat_names
-                    .iter()
-                    .map(|n| self.mats.get(n).cloned().unwrap_or_else(|| self.mats[scene::MISSING_MODEL_MAT].clone()))
-                    .collect();
+                let handles: Vec<Handle<WfMaterial>> = mat_names.iter().map(|n| self.model_mat(n, mats)).collect();
                 parts.push((meshes.add(mesh), aabb, handles));
             }
             self.models.insert(path, ModelRt { parts, info: entry.info, bvh: entry.bvh });
@@ -175,5 +200,29 @@ impl Lib {
         let mut st = scene::Stats::default();
         let batch = scene::build_assets(&self.vfs, &need, &[], &self.have_mats(), &self.have_tex(), None, &mut st);
         self.upload(batch, images, meshes, mats);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_material_outside_models_gets_a_marked_copy() {
+        let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
+        let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+        let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;
+        let block = lib.mats["props/crate"].clone();
+        let model = lib.model_mat("props/crate", &mut mats);
+        assert_ne!(model.id(), block.id());
+        assert_eq!((mark(&block, &mats), mark(&model, &mats)), (0.0, 1.0));
+        assert_eq!(lib.model_mat("props/crate", &mut mats).id(), model.id());
+        let barrel = lib.mats["models/barrel"].clone();
+        assert_eq!(lib.model_mat("models/barrel", &mut mats).id(), barrel.id());
+        assert_eq!(mark(&barrel, &mats), 1.0);
     }
 }

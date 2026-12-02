@@ -104,7 +104,7 @@ fn loop_line(l: Option<Option<bool>>) -> Option<(&'static str, Color32)> {
 
 /// The tool's panel: tiles of the kinds, what the chosen one does, its settings.
 pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>) {
-    theme::section(ui, "Игровая вещь");
+    super::prop::title(ui, "Игровая вещь");
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     let set = &u.icons;
     let t = &mut u.thing;
@@ -131,11 +131,11 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
         }
     });
     let k = t.kind();
-    ui.add_space(2.0);
+    super::prop::section(ui, k.label);
     ui.add(egui::Label::new(egui::RichText::new(k.what).size(13.0).color(TEXT)).wrap());
     match k.key {
         "spawn" => {
-            ui.label(theme::faint("Щелчок по земле или полу. Колесо мыши или Z / X — повернуть, куда игрок будет смотреть."));
+            super::prop::note(ui, "Щелчок по земле или полу. Колесо мыши или Z / X — повернуть, куда игрок будет смотреть.");
         }
         "sound" => {
             ui.horizontal(|ui| {
@@ -154,11 +154,11 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             if let Some(s) = sound_picker(ui, t, set, actions, vfs, playing, "tool") {
                 t.sound = s;
             }
-            ui.label(theme::faint("Щелчок по месту ставит звук. Свои звуки — во вкладке «Ресурсы»: щелчок по звуку там берёт его сюда."));
+            super::prop::note(ui, "Щелчок по месту ставит звук. Свои звуки — во вкладке «Ресурсы»: щелчок по звуку там берёт его сюда.");
         }
         _ => {
             let on_wall = matches!(k.mount, Mount::Surface(_));
-            ui.label(theme::faint(if on_wall { "Щелчок по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щелчок по земле или полу ставит её." }));
+            super::prop::note(ui, if on_wall { "Щелчок по земле, стене или потолку: вещь смотрит от поверхности." } else { "Щелчок по земле или полу ставит её." });
         }
     }
 }

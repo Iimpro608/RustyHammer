@@ -39,7 +39,7 @@ pub struct Editor {
 
 impl Editor {
     /// Re-mark one entity after a change or an undo; `prev` is its state just before.
-    fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
+    pub(crate) fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
         let found = self.found.entry(id).or_insert_with(|| prev.clone());
         if self.doc.get(id) == found.as_ref() {
             self.touched.remove(&id);
@@ -50,6 +50,10 @@ impl Editor {
 
     /// Something is not yet durable: unwritten changes, or written but not recorded.
     pub fn needs_save(&self) -> bool {
+        // a shared map is saved by its server; this copy is only what this editor sees of it
+        if crate::collab::client::shared() {
+            return false;
+        }
         self.doc.is_dirty() || self.unrecorded.is_some() || !self.forget.is_empty()
     }
 }
@@ -87,6 +91,8 @@ pub struct Ents {
     pub mine: HashSet<u64>,
     /// Point entities without a model, drawn as icons.
     pub markers: HashSet<u64>,
+    /// The work-mode kind of each thing, see `modes::thing_of_ent`.
+    pub thing: HashMap<u64, crate::modes::Thing>,
 }
 
 #[derive(Resource, Default)]
@@ -181,11 +187,13 @@ pub struct ViewState {
     pub snap: bool,
     pub grid: f32,
     pub angle_snap: f32,
+    /// The work mode: what the strip offers and what a click picks; kept per map.
+    pub mode: crate::modes::Mode,
 }
 
 impl Default for ViewState {
     fn default() -> Self {
-        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0 }
+        Self { hidden: HashSet::new(), layers_off: HashSet::new(), only_mine: false, culled: HashSet::new(), foliage_distance: 0.0, snap: true, grid: 1.0, angle_snap: 5.0, mode: Default::default() }
     }
 }
 
@@ -379,18 +387,19 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     };
     let m = tf.to_matrix();
     let (lo, hi) = pick::transform_aabb(&m, lmin, lmax);
-    let (layer, mine) = {
+    let (layer, mine, thing) = {
         let ed = world.resource::<Editor>();
         let cat = world.get_resource::<crate::catalog::Catalog>().filter(|c| c.ready());
         match ed.doc.get(id) {
-            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id)),
-            None => (Layer::Other, false),
+            Some(e) => (layers::of(e, cat), e.get(crate::owner::MARK).is_some() || ed.touched.contains(&id) || ed.recorded.contains(&id), crate::modes::thing_of_ent(e)),
+            None => (Layer::Other, false, crate::modes::Thing::Game),
         }
     };
     let marker = model.is_none();
     let mut ents = world.resource_mut::<Ents>();
     ents.pick.insert(id, PickInfo { world_from_local: m, model, lo, hi, local_min: lmin, local_max: lmax });
     ents.layer.insert(id, layer);
+    ents.thing.insert(id, thing);
     if mine {
         ents.mine.insert(id);
     } else {
@@ -435,6 +444,7 @@ pub fn sync(world: &mut World, id: u64) {
             ents.roots.remove(&id);
             ents.pick.remove(&id);
             ents.layer.remove(&id);
+            ents.thing.remove(&id);
             ents.mine.remove(&id);
             ents.markers.remove(&id);
         }
@@ -795,6 +805,8 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         (!redo && !g.forget.is_empty() && !g.forget.iter().any(|k| ed.forget.contains(k))).then(|| "правки блоков уже удалены из файла правок при сохранении".to_string())
     });
+    // in shared editing a step goes back only over the things as it left them
+    let blocked = blocked.or_else(|| crate::collab::client::undo_refusal(world, &g, redo));
     if let Some(why) = blocked {
         let mut h = world.resource_mut::<History>();
         h.failed = Some(why);
@@ -931,7 +943,7 @@ pub fn ground_origin(world: &World, id: u64, skip: &HashSet<u64>) -> Option<Vec3
     let p = world.resource::<Ents>().pick.get(&id)?.clone();
     let g = crate::ground::under(world, id, skip)?;
     let origin = p.world_from_local.transform_point3(Vec3::ZERO);
-    Some(origin + Vec3::Y * (g.y - p.lo.y))
+    Some(origin + Vec3::Y * (g.y + crate::ground::lift_of(world, id) - p.lo.y))
 }
 
 pub fn snap_value(v: f32, step: f32) -> f32 {

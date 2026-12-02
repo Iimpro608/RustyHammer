@@ -112,11 +112,12 @@ try:
     ed.shot('2_scrolled')
 
     # plain words
-    for q, want in (('трава', 'tool.foliage'), ('стены', 'build.wall'), ('высота', 'tool.place'), ('озеро', 'water.create'), ('крышу', 'build.roof'), ('свет', 'tool.light')):
+    for q, want in (('трава', 'tool.foliage'), ('стены', 'build.wall'), ('высота', 'tool.block'), ('озеро', 'water.create'), ('крышу', 'build.roof'), ('свет', 'tool.light')):
         s = search(ed, q)
         check(want in s and len(s) < len(IDS), f'«{q}» finds {want} ({len(s)}: {s[:6]})')
+    # only a block is raised with Alt now; a placed thing is lifted by its arrow, so its card does not say «высота»
     s = search(ed, 'высота')
-    check({'tool.place', 'tool.block', 'tool.light'} <= set(s), f'«высота» finds the three placing tools: {s}')
+    check({'tool.block', 'build.room', 'tool.measure'} <= set(s), f'«высота» finds the block, the room and the ruler: {s}')
     ed.shot('3_search')
     s = search(ed, 'ыыыы')
     check(s == [], 'nonsense finds nothing and says so')

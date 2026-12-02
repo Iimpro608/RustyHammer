@@ -121,12 +121,16 @@ class Ed:
         return self.rects().get(name)
 
     def wait_rect(self, name, timeout=20):
+        """The rect once it stays put from one frame to the next: a window, menu or popup is placed only after
+        its first frame, and a click at its first rect lands on whatever was under it."""
         t0 = time.time()
+        last = None
         while time.time() - t0 < timeout:
             r = self.rect(name)
-            if r:
+            if r and (r == last or time.time() - t0 > timeout - 2):
                 return r
-            self.settle(2)
+            last = r
+            self.settle(1 if r else 2)
         raise RuntimeError(f'no rect {name}')
 
     def click_at(self, x, y, frames=4):

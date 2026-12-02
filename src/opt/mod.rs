@@ -2,10 +2,16 @@
 //! with the hot faces drawn over the 3D view.
 
 pub mod cost;
+pub mod detail;
 pub mod disp;
+pub mod fade;
 pub mod fix;
+pub mod hidden;
 pub mod lod;
+pub mod nav;
+pub mod portal;
 pub mod props;
+pub mod summary;
 pub mod heavy;
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -207,8 +213,68 @@ pub fn open_window() {
     *open_cell().lock().unwrap() = true;
 }
 
+static MODELS_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens the window on «Модели» (from the build window's line about models the build lost).
+pub fn open_models() {
+    MODELS_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+    open_window();
+}
+
+/// The window is on screen: the build window moves aside for it.
+pub fn shown() -> bool {
+    SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn add(app: &mut App) {
-    app.init_resource::<OptState>().add_systems(Update, drive).add_systems(EguiPrimaryContextPass, window_system);
+    app.init_resource::<OptState>().add_systems(Update, (forget_other_map, drive).chain()).add_systems(EguiPrimaryContextPass, window_system);
+    hidden::add(app);
+    detail::add(app);
+    portal::add(app);
+    fade::add(app);
+    nav::add(app);
+    summary::add(app);
+}
+
+/// On another map nothing read, measured or checked for the last one is shown or can be applied; the window stays
+/// as it was set (open, measure, view) and reads the new map's build.
+fn forget_other_map(world: &mut World, mut seen: Local<Option<u64>>) {
+    let Some(e) = world.get_resource::<Editor>().map(|e| e.doc.opened) else { return };
+    if *seen == Some(e) {
+        return;
+    }
+    let first = seen.is_none();
+    *seen = Some(e);
+    if first {
+        return;
+    }
+    hidden::forget();
+    detail::forget();
+    fade::forget();
+    portal::forget();
+    nav::forget();
+    summary::forget();
+    let old = {
+        let mut st = world.resource_mut::<OptState>();
+        let keep = OptState {
+            open: st.open,
+            measure: st.measure,
+            view: st.view,
+            heat: st.heat,
+            models: st.models,
+            heat_mat: st.heat_mat.take(),
+            lod_tex: std::mem::take(&mut st.lod_tex),
+            want: st.open,
+            ..Default::default()
+        };
+        std::mem::replace(&mut *st, keep).heat_ents
+    };
+    for ent in old {
+        if let Ok(em) = world.get_entity_mut(ent) {
+            em.despawn();
+        }
+    }
 }
 
 /// The newest build of any mode: draft and full compile into out/, the area build into out/area/.
@@ -304,6 +370,11 @@ fn vbsp_record(dir: &std::path::Path, raw: &std::path::Path) -> Option<String> {
     let k = recs.iter().rposition(|r| r.1)?;
     let end = recs.get(k + 1).map_or(all.len(), |r| r.0);
     Some(all[recs[k].0..end].to_string())
+}
+
+/// Models the finished build at `bsp` could not load, for the build window; read off the main thread.
+pub fn lost_of(bsp: &std::path::Path) -> Vec<String> {
+    crate::bsp::Bsp::read(bsp).map(|b| lost_models(bsp, &placed_models(bsp, &b))).unwrap_or_default()
 }
 
 /// Models the build that wrote `bsp` could not load: vbsp drops their static copies and still finishes. Only the
@@ -520,7 +591,11 @@ fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
 
 fn drive(world: &mut World) {
     if std::mem::take(&mut *open_cell().lock().unwrap()) {
-        world.resource_mut::<OptState>().open = true;
+        let mut st = world.resource_mut::<OptState>();
+        st.open = true;
+        if MODELS_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            st.models = true;
+        }
     }
     let (open, have, busy, mut want) = {
         let st = world.resource::<OptState>();
@@ -1138,6 +1213,21 @@ fn pct_ru(p: f64) -> String {
     if p < 0.1 { "меньше 0,1 %".into() } else { format!("{p:.1} %").replace('.', ",") }
 }
 
+/// The panel's first line from a build's report: (heavy, the answer). Heavy from half the engine limit on.
+pub fn plain_of(rep: &Report) -> (bool, String) {
+    let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
+    let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let pct = v / m.limit() * 100.0;
+    if pct < 50.0 {
+        return (false, format!("Карта лёгкая: швы {:.0} %, грани {:.0} % предела движка", rep.tj_lump as f64 / 655.36, rep.faces as f64 / 655.36));
+    }
+    let top = rep.pieces.iter().max_by(|a, b| m.of(a).total_cmp(&m.of(b)));
+    match top {
+        Some(p) => (true, format!("Тяжело вот здесь: «{}» — {} занято на {pct:.0} %", title(p), m.title().to_lowercase())),
+        None => (true, format!("Тяжело: {} занято на {pct:.0} % предела движка", m.title().to_lowercase())),
+    }
+}
+
 pub fn verdict_text(rep: &Report) -> String {
     let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
     let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -1324,6 +1414,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
 }
 
 fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actions: ResMut<crate::actions::Actions>, ed: Option<Res<Editor>>) -> Result {
+    SHOWN.store(st.open, std::sync::atomic::Ordering::Relaxed);
     if !st.open {
         return Ok(());
     }
@@ -1331,7 +1422,9 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let mut open = st.open;
     let brushes = ed.as_ref().map(|e| e.doc.solids().count()).unwrap_or(0);
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
-    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
+    // the left of the 3D view: the build window keeps its bottom right while this one is open
+    let at = theme::view_rect().left_top() + egui::vec2(16.0, 16.0);
+    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_pos(at).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal(|ui| {
             for (on, name, code) in [(false, "Блоки и швы", "brushes"), (true, "Модели", "models")] {
@@ -1521,6 +1614,14 @@ pub struct OptReq {
     /// Switch to «Модели» (true) or «Блоки и швы».
     #[serde(default)]
     pub models: Option<bool>,
+    /// hidden_show / hidden_toggle: which found face.
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub on: Option<bool>,
+    /// nav_path: where NavGen.exe is.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 fn lod_json(st: &OptState) -> Value {
@@ -1541,6 +1642,24 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 }
 
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
+    if req.op.starts_with("hidden") {
+        return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op == "summary" {
+        return summary::op(world, &req.op);
+    }
+    if req.op.starts_with("nav") {
+        return nav::op(world, &req.op, req.path, req.index);
+    }
+    if req.op.starts_with("fade") {
+        return fade::op(world, &req.op, req.index);
+    }
+    if req.op.starts_with("portal") {
+        return portal::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("detail") {
+        return detail::op(world, &req.op, req.index, req.on);
+    }
     {
         let mut st = world.resource_mut::<OptState>();
         if let Some(o) = req.open {

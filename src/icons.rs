@@ -84,6 +84,7 @@ icon_table! {
     Legend "view_legend" 18 "Легенда значков";
     Settings "view_settings" 18 "Настройки";
     Help "view_help" 18 "Справка";
+    Lessons "view_lessons" 16 "Обучение: уроки по шагам на учебных картах";
     SrcCatalog "src_catalog" 18 "Источник: каталог моделей";
     SrcMap "src_map" 18 "Источник: что стоит на карте";
     TilesLarge "view_tiles_large" 14 "Плитка крупная";
@@ -159,6 +160,10 @@ icon_table! {
     SetInterface "set_interface" 18 "Настройки: интерфейс и значки";
     SetAutosave "set_autosave" 18 "Настройки: автокопия";
     SetKeys "set_keys" 18 "Настройки: клавиши";
+    SetHints "set_hints" 18 "Настройки: подсказки и обучение";
+    SetWork "set_work" 18 "Настройки: работа с вещами";
+    SetMarks "set_marks" 18 "Настройки: значки и сетка на карте";
+    SetGame "set_game" 18 "Настройки: игра и папки";
     // commands added with the palette, menus and the problems list
     Isolate "act_isolate" 18 "Только выбранное, остальное спрятать";
     Natural "act_natural" 18 "Сделать естественно: поворот, размер, по земле";
@@ -252,6 +257,13 @@ icon_table! {
     Up "ui_up" 14 "Выше в списке";
     Down "ui_down" 14 "Ниже в списке";
     Locked "ui_locked" 14 "Нельзя выбрать или изменить";
+    // optimisation
+    OptHidden "opt_hidden" 24 "Невидимые грани закрасить «пустотой»";
+    OptDetail "opt_detail" 24 "Мелкие блоки в стенах сделать деталью";
+    OptPortal "opt_portal" 24 "Портал в двери: за закрытой дверью не рисовать";
+    OptFade "opt_fade" 24 "Дальность: мелкие вещи пропадают вдали";
+    OptCordon "opt_cordon" 24 "Кордон: собрать только то, что внутри рамки";
+    KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";
     KindWater "kind_water" 14 "Вода";

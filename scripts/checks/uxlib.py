@@ -59,13 +59,7 @@ class Ed:
         for _ in range(600):
             s = self.call(cmd='status')
             if s.get('loaded') or s.get('state') == 'ready':
-                # the guided tour opens by itself on a first start
-                for _ in range(20):
-                    self.settle(3)
-                    if self.ui().get('tour') is not None:
-                        self.call(cmd='ui', tour=-1)
-                        self.settle(3)
-                        break
+                self.settle(6)
                 return s
             time.sleep(0.5)
         raise RuntimeError('map did not load')
@@ -117,11 +111,20 @@ class Ed:
     def reset_input(self):
         self.inp({'key_up': 'Shift'}, {'key_up': 'Control'}, {'key_up': 'Alt'}, {'release': 'left'}, {'release': 'right'}, frames=2)
 
-    def mark(self, name):
-        """A named interface area laid out last frame, in window pixels: (x0, y0, x1, y1) or None."""
-        m = self.ui().get('rects', {})
-        r = m.get(name)
-        return r
+    def mark(self, name, timeout=2.0):
+        """A named interface area in window pixels, (x0, y0, x1, y1) or None, once it stays put from one frame to
+        the next. A window, menu or popup is placed only after its first frame (a menu near the edge is pushed
+        back inside), so a click at its first rect lands on whatever was under it. Something that keeps moving
+        past `timeout` s is returned where it was last."""
+        r = self.ui().get('rects', {}).get(name)
+        end = time.time() + timeout
+        while r is not None:
+            self.settle(1)
+            r2 = self.ui().get('rects', {}).get(name)
+            if r2 is None or r2 == r or time.time() > end:
+                return r2
+            r = r2
+        return None
 
     def reach(self, name, area='build:view', tries=30):
         """The rect of a control once it is whole inside the scrolling `area` (the rect the area shows) and the

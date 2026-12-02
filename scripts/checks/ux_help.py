@@ -1,9 +1,9 @@
-"""«Как пользоваться» never opens by itself: not on the first start of a clean profile, not after the tour
-is put away with Esc, not behind the build window after F9. It opens from F1 and from its button on the
-top bar, and closes the same way.
+"""«Как пользоваться» never opens by itself: not on the first start of a clean profile, not after the offer of
+the first lesson is put away, not behind the build window after F9. It opens from F1 and from its button on
+the top bar, and closes the same way.
 
 usage: ux_help.py first|again   (editor started with --start; `first` — settings without tour_done, so the
-tour must come up by itself; `again` — a profile that has seen the tour: nothing at all comes up)
+offer of the first lesson must come up by itself; `again` — a profile that has seen it: nothing comes up)
 """
 import shutil, sys, time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
@@ -38,17 +38,19 @@ def dialog():
 
 maps = new_map(e, 'help')
 if FIRST:
-    e.check(until(lambda: ui().get('tour') is not None, 20), 'first start: the tour comes up by itself')
+    e.check(until(lambda: ui().get('lesson_offer') == 'look', 20), 'first start: the first lesson is offered by itself')
     u = ui()
-    e.check(u.get('tour') == 0 and not is_open(), f'the tour is on its first card and the help window is not under it (tour {u.get("tour")}, help {u.get("help")})')
-    e.shot('help_tour')
-    e.key('Escape', frames=6)
-    e.check(until(lambda: ui().get('tour') is None, 5), 'Esc puts the tour away')
-    stays_closed(4, 'after Esc on the tour')
-    e.shot('help_after_tour_esc')
+    e.check(not is_open() and 'lesson:offer:yes' in (u.get('rects') or {}), f'the offer has «Начать урок» and the help window is not under it (help {u.get("help")})')
+    e.shot('help_offer')
+    b = (ui().get('rects') or {}).get('lesson:offer:no')
+    if e.check(b is not None, 'the offer has «Не сейчас»'):
+        e.click(centre(b), frames=6)
+    e.check(until(lambda: ui().get('lesson_offer') is None, 5), '«Не сейчас» puts the offer away')
+    stays_closed(4, 'after the offer')
+    e.shot('help_after_offer')
 else:
     stays_closed(8, 'a later start')
-    e.check(ui().get('tour') is None, 'a later start: no tour either')
+    e.check(ui().get('lesson_offer') is None, 'a later start: no lesson offer either')
     e.shot('help_later_start')
 
 e.key('F9', frames=6)

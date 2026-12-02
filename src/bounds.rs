@@ -92,7 +92,7 @@ fn parse(text: &str) -> Option<Info> {
     (i.lo[0] <= i.hi[0]).then_some(i)
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Shell {
     /// Inside of the shell: the playable box.
     pub lo: [f64; 3],
@@ -103,14 +103,14 @@ pub struct Shell {
     slabs: Vec<(usize, u64, Vec<u64>)>,
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Tile {
     pub id: u64,
     pub lo: [f64; 3],
     pub hi: [f64; 3],
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Found {
     pub shell: Option<Shell>,
     pub tiles: Vec<Tile>,

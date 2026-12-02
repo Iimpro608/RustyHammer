@@ -370,13 +370,22 @@ def clear_stale(env, since=None):
     return gone
 
 
-def _env_of(popen):
-    """Runs popen() and returns (proc, env it was given); stale copies are cleared just before the real start."""
+# the editor takes input only from its port: its window is an ordinary one on a desktop someone works at
+PORT_ONLY = {'WF_CHECK_INPUT_ONLY': '1'}
+
+
+def _env_of(popen, clear=True):
+    """Runs popen() with the port-only input flag added to its env; unless not clear, stale copies are cleared
+    just before the real start."""
     import subprocess
     real = subprocess.Popen
 
     def spy(*a, **kw):
-        clear_stale(kw.get('env') or os.environ)
+        env = dict(kw.get('env') or os.environ)
+        env.update({k: v for k, v in PORT_ONLY.items() if k not in env})
+        kw['env'] = env
+        if clear:
+            clear_stale(env)
         return real(*a, **kw)
 
     subprocess.Popen = spy
@@ -391,7 +400,7 @@ def start(popen, tag='', keep_autosave=False):
     Unless keep_autosave, copies left in the sandbox's autosave folder by an earlier check go first."""
     slot = take(tag)
     try:
-        proc = popen() if keep_autosave else _env_of(popen)
+        proc = _env_of(popen, clear=not keep_autosave)
     except BaseException:
         slot.release()
         raise

@@ -670,6 +670,7 @@ pub enum Action {
     House(crate::build::HouseReq),
     /// «Что тяжёлое»: what makes the map heavy (op heavy|wait; measure, view, top, open, refresh, heat).
     Opt(crate::opt::OptReq),
+    Cordon(crate::cordon::CordonReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -1510,6 +1511,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),
         Action::Opt(req) => crate::opt::op(world, req),
+        Action::Cordon(req) => crate::cordon::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))

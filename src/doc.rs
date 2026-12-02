@@ -279,6 +279,11 @@ pub struct Doc {
     net: Option<BTreeMap<NetKey, NetState>>,
     /// Texts kept beside the map rather than in it (the groups file), by name; shared like the map.
     asides: BTreeMap<String, String>,
+    /// The `cordons` block and old top-level `cordon` blocks as read.
+    cordon_ranges: Vec<Range<usize>>,
+    /// The cordons as edited here, the whole block; None while untouched, so the file's own text is kept.
+    cordon_set: Option<Option<String>>,
+    cordon_rev: u64,
 }
 
 /// One thing of the document as shared editing names it.
@@ -545,7 +550,11 @@ impl Doc {
         let mut solids = BTreeMap::new();
         let mut world_close = None;
         let mut world_head = None;
+        let mut cordon_ranges = Vec::new();
         for (name, r) in blocks {
+            if name.eq_ignore_ascii_case("cordons") || name.eq_ignore_ascii_case("cordon") {
+                cordon_ranges.push(r.clone());
+            }
             if r.start > pos {
                 segs.push(Seg::Raw(pos..r.start));
             }
@@ -617,6 +626,9 @@ impl Doc {
             lease_next: None,
             asides: BTreeMap::new(),
             net: None,
+            cordon_ranges,
+            cordon_set: None,
+            cordon_rev: 0,
         })
     }
 
@@ -1254,7 +1266,27 @@ impl Doc {
     }
 
     pub fn is_dirty(&self) -> bool {
-        !self.ch_ents.is_empty() || !self.ch_solids.is_empty() || !self.world_set.is_empty()
+        !self.ch_ents.is_empty() || !self.ch_solids.is_empty() || !self.world_set.is_empty() || self.cordon_set.is_some()
+    }
+
+    /// The cordon blocks' text: as edited here, else as the file has them.
+    pub fn cordons_text(&self) -> Option<String> {
+        match &self.cordon_set {
+            Some(t) => t.clone(),
+            None if self.cordon_ranges.is_empty() => None,
+            None => Some(self.cordon_ranges.iter().map(|r| &self.text[r.clone()]).collect()),
+        }
+    }
+
+    /// Replaces the cordon blocks with `text` (the whole `cordons` block), or takes them out with None.
+    pub fn set_cordons(&mut self, text: Option<String>) {
+        self.cordon_set = Some(text);
+        self.cordon_rev += 1;
+    }
+
+    /// Changes with every cordon edit.
+    pub fn cordons_rev(&self) -> u64 {
+        self.cordon_rev
     }
 
     pub fn changed_solid_count(&self) -> usize {
@@ -1502,6 +1534,14 @@ impl Doc {
         let added: Vec<&Ent> = added.into_iter().map(|(_, e)| e).collect();
         for (i, seg) in self.segs.iter().enumerate() {
             match seg {
+                Seg::Raw(r) if self.cordon_set.is_some() && self.cordon_ranges.contains(r) => {
+                    // the edited block goes where the first one was; the old ones go
+                    if self.cordon_ranges.first() == Some(r) {
+                        if let Some(Some(t)) = &self.cordon_set {
+                            out.push_str(t);
+                        }
+                    }
+                }
                 Seg::Raw(r) => self.copy_spliced(&mut out, r.clone(), &sp),
                 Seg::Entity { range, id } => {
                     let s = &self.slots[id];
@@ -1536,6 +1576,11 @@ impl Doc {
                 out.push_str(&self.ent_text(e));
             }
             out.push_str(&self.new_brush_entities());
+        }
+        if self.cordon_ranges.is_empty() {
+            if let Some(Some(t)) = &self.cordon_set {
+                out.push_str(t);
+            }
         }
         out
     }

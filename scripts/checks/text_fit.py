@@ -1,0 +1,118 @@
+"""No text runs out of its box and no two lines of a box lie over each other, in every menu, popup, card,
+panel and window a newcomer opens. Run at 1280×800 and at 1600×900 (WF_WINDOW).
+
+The editor reads the shapes it is about to paint (`ui` → `texts`): text past the side of its clip box is cut,
+two texts of one box crossing each other overlap. Everything is opened by real input — clicks on the top bar
+menus and the mode menu, Alt+1…9 for the modes with their strip and panel, the command search (Ctrl+K) for the
+windows, a click on a thing and on a block for their cards.
+
+usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW)
+"""
+import os, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from uxlib import Ed, centre, until
+
+e = Ed()
+e.wait_loaded()
+e.settle(30)
+e.call(cmd='settings', set={'simple': False})
+e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
+e.settle(10)
+SIZE = os.environ.get('WF_WINDOW', '1600x900')
+bad = []
+
+
+seen = []
+
+
+def rects():
+    return e.ui().get('rects') or {}
+
+
+def look(where, shot=False):
+    """Two frames painted, then what the audit found there."""
+    e.settle(4)
+    time.sleep(0.15)
+    t = e.ui().get('texts') or {}
+    cut, over = t.get('cut') or [], t.get('overlap') or []
+    for c in cut:
+        bad.append((where, 'cut', c['text'], c['rect'], c['box']))
+    for o in over:
+        bad.append((where, 'overlap', f"{o['a']} / {o['b']}", o['a_rect'], o['b_rect']))
+    if (cut or over or shot):
+        e.shot(f'fit_{where}')
+    seen.append((where, t.get('texts', 0)))
+    return t.get('texts', 0)
+
+
+def esc(n=2):
+    for _ in range(n):
+        e.inp({'key': 'Escape'}, frames=3)
+    e.settle(3)
+
+
+def click_mark(name):
+    r = until(lambda: rects().get(name), 3)
+    if r:
+        e.click(centre(r), frames=6)
+    return r
+
+
+n0 = look('start')
+e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
+
+# ---------------------------------------------------------------- top bar menus
+for m in ['menu:Файл', 'menu:Места', 'menu:Слои', 'menu:Вид', 'menu:2D']:
+    if click_mark(m):
+        look(m.replace(':', '_'))
+    esc()
+
+# ---------------------------------------------------------------- the mode menu
+if click_mark('top:workmode'):
+    look('workmode_menu', shot=True)
+esc()
+
+# ---------------------------------------------------------------- every mode, its strip, panel and «…»
+for i in range(1, 10):
+    e.inp({'key_down': 'Alt'}, {'key': str(i)}, {'key_up': 'Alt'}, frames=6)
+    e.settle(10)
+    look(f'mode{i}')
+    if click_mark('mode:more'):
+        look(f'mode{i}_more')
+        esc(1)
+e.inp({'key_down': 'Alt'}, {'key': '1'}, {'key_up': 'Alt'}, frames=6)
+
+# ---------------------------------------------------------------- cards
+ids = [x['id'] for x in e.call(cmd='list', query='prop_static', min=[-9400, 12100, -20000], max=[-6900, 14500, 20000], limit=20)['entities']]
+if ids:
+    e.call(cmd='select', ids=[ids[0]])
+    e.settle(10)
+    look('card_thing')
+    e.call(cmd='select', ids=[], clear=True)
+for tab in ['Вещи', 'Мир']:
+    r = rects().get(f'tab:{tab}') or next((v for k, v in rects().items() if k.endswith(tab) and k.startswith('tab')), None)
+    if r:
+        e.click(centre(r), frames=6)
+        look(f'tab_{tab}')
+
+# ---------------------------------------------------------------- windows through the command search
+WINDOWS = ['Настройки', 'Шпаргалка клавиш', 'Статистика карты', 'Что тяжёлое', 'Лимиты карты', 'Проблемы', 'История шагов', 'Справочник', 'Легенда значков', 'Мир: луна', 'Поиск вещей', 'Копии карты', 'О программе', 'Проект']
+for w in WINDOWS:
+    e.inp({'key_down': 'Control'}, {'key': 'K'}, {'key_up': 'Control'}, frames=6)
+    e.settle(4)
+    e.inp({'text': w}, {'wait': 4}, frames=4)
+    look(f'palette_{w[:8]}')
+    e.inp({'key': 'Enter'}, frames=8)
+    e.settle(12)
+    look(f'win_{w[:12]}')
+    esc(2)
+    e.settle(4)
+
+for b in bad:
+    print('  ', b)
+menus = [w for w, n in seen if w.startswith('menu_')]
+wins = [w for w, n in seen if w.startswith('win_')]
+e.check(len(menus) == 5 and len([w for w in seen if w[0].startswith('mode')]) >= 9 and len(wins) == len(WINDOWS), f'{SIZE}: walked {len(seen)} places: {len(menus)} menus, the modes, {len(wins)} windows')
+e.check(not [b for b in bad if b[1] == 'overlap'], f'{SIZE}: no lines over each other ({len([b for b in bad if b[1] == "overlap"])})')
+e.check(not [b for b in bad if b[1] == 'cut'], f'{SIZE}: no text cut at the side of its box ({len([b for b in bad if b[1] == "cut"])})')
+sys.exit(1 if e.done() else 0)

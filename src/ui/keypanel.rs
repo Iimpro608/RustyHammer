@@ -113,7 +113,11 @@ pub fn table(world: &World) -> Table {
         }
         Tool::Select | Tool::Move | Tool::Rotate if blocks > 0 => {
             let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd));
-            r.extend(rows(SELECTED_BLOCKS));
+            r.extend(rows(&SELECTED_BLOCKS[..1]));
+            // [ and ] grow and shrink a building only when it was taken from one of its blocks; else they change the grid
+            if world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) {
+                r.extend(rows(&SELECTED_BLOCKS[1..]));
+            }
             t("selected_blocks", "Выбраны блоки", r)
         }
         Tool::Select | Tool::Move | Tool::Rotate => {

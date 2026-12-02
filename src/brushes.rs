@@ -653,7 +653,13 @@ fn release_parts(world: &mut World, solids: Vec<SolidChange>) -> (Vec<SolidChang
 /// `apply_mixed` for a hand edit of brushes, with [`release_parts`]; the ids it returns are the brushes'
 /// ids after the step.
 pub(crate) fn apply_hand_edit(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64]) -> Result<(Vec<u64>, usize), String> {
-    let (solids, leaves, renames, parts) = release_parts(world, solids);
+    apply_hand_edit_ents(world, label, solids, ids, Vec::new())
+}
+
+/// [`apply_hand_edit`] with entity changes in the same step.
+pub(crate) fn apply_hand_edit_ents(world: &mut World, label: &str, solids: Vec<SolidChange>, ids: &[u64], ents: Vec<(u64, Option<Ent>)>) -> Result<(Vec<u64>, usize), String> {
+    let (solids, mut leaves, renames, parts) = release_parts(world, solids);
+    leaves.extend(ents);
     let mechs = crate::mech::owners_moving(world, &solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect());
     // an outline block cut or reshaped by hand is no longer the block its outline makes
     let outlines: BTreeSet<u64> = {
@@ -907,6 +913,13 @@ impl Brushes {
     pub fn pick_ray(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
         let off: HashSet<u64> = if self.off == (false, false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
         self.ray(o, d, &off, false)
+    }
+
+    /// The nearest brush under the pointer of any kind, the ones of tool textures too, without the layers
+    /// switched off.
+    pub fn pick_any(&self, o: [f64; 3], d: [f64; 3]) -> Option<(u64, f64)> {
+        let off: HashSet<u64> = if self.off == (false, false, false) { HashSet::new() } else { self.info.iter().filter(|(_, i)| !self.shown(i)).map(|(id, _)| *id).collect() };
+        self.ray(o, d, &off, true)
     }
 
     /// The nearest pickable brush on a Source ray.
@@ -1783,7 +1796,7 @@ fn refresh_view(world: &mut World) {
         v.own = world.resource::<Editor>().doc.solid(id).filter(|t| !brushedit::has_disp(t)).and_then(crate::reshape::own_frame).map(|(yaw, size, _)| (yaw, size));
     }
     if let Some(c) = world.get_resource::<crate::build::BuiltCache>() {
-        v.built = c.parts.iter().filter(|f| !crate::build::adopt::is_plain(f.ent) && f.solids.iter().any(|id| s.ids.contains(id))).count();
+        v.built = c.parts.iter().filter(|f| f.solids.iter().any(|id| s.ids.contains(id))).count();
     }
     if let Some((lo, hi)) = b.bounds(&s.ids) {
         v.lo = lo;
@@ -3341,6 +3354,43 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, made.clone(), false, None, None);
             let mut v = info(world)?;
             v["pieces"] = json!(made);
+            Ok(with_release(v, parts))
+        }
+        "tunnel" | "tunnel_move" => {
+            // the sides round the hole: the material new blocks get
+            let mat = r.material.clone().filter(|m| !m.trim().is_empty()).or_else(|| world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone())).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            ensure_material(world, &mat);
+            let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
+            let plan = {
+                let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+                let id = r.brush.ok_or(format!("{}: give brush", r.op))?;
+                if r.op == "tunnel" {
+                    let (Some(n), Some(at)) = (r.normal, r.t) else { return Err("tunnel: give brush, normal (the face's outward normal), t (a point on that face), class (door, window, arch, gate, hatch, roof), size [width, height, sill]".into()) };
+                    let kind = crate::tunnel::Kind::of(r.class.as_deref().unwrap_or("door")).ok_or("tunnel: class is door, window, arch, gate, hatch or roof")?;
+                    let sz = r.size.unwrap_or([56.0, 112.0, 0.0]);
+                    let req = crate::tunnel::Req { sid: id, n, at, kind, w: sz[0], h: sz[1], z0: sz[2], arch: r.shape.as_deref() == Some("arch"), leaf: r.on.unwrap_or(false) };
+                    crate::tunnel::plan(b, ed, vfs.as_deref(), &mat, &req)?
+                } else {
+                    let k = r.side.ok_or("tunnel_move: give side (the hole's number)")?;
+                    let d = r.delta.ok_or("tunnel_move: give delta [along, up, 0]")?;
+                    crate::tunnel::plan_move(b, ed, &mat, id, k, d[0], d[1])?
+                }
+            };
+            let (changes, made, ents) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let mut changes: Vec<SolidChange> = plan.remove.iter().map(|(id, o)| (*id, None, o.clone())).collect();
+                let mut made = Vec::new();
+                for (t, o) in &plan.add {
+                    let nid = ed.doc.alloc_id();
+                    changes.push((nid, Some(crate::reshape::with_new_ids(t, nid, || ed.doc.alloc_id())), o.clone()));
+                    made.push(nid);
+                }
+                let ents: Vec<(u64, Option<Ent>)> = plan.leaf.iter().map(|(id, e)| (id.unwrap_or_else(|| ed.doc.alloc_id()), Some(e.clone()))).collect();
+                (changes, made, ents)
+            };
+            let leaf = ents.first().map(|e| e.0);
+            let (made, parts) = apply_hand_edit_ents(world, plan.label, changes, &made, ents)?;
+            let v = json!({"pieces": made, "leaf": leaf, "removed": plan.remove.iter().map(|x| x.0).collect::<Vec<_>>()});
             Ok(with_release(v, parts))
         }
         "stretch" => {

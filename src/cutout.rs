@@ -23,8 +23,6 @@ pub const MARGIN: f64 = 4.0;
 pub const MIN_SIZE: f64 = 8.0;
 /// More pieces than this is not one wall.
 const MAX_PIECES: usize = 96;
-/// The thickest block a hole goes through.
-pub const MAX_THICK: f64 = 256.0;
 
 type Kv = Vec<(String, String)>;
 
@@ -340,7 +338,7 @@ fn faces(text: &str) -> Option<(Vec<brush::Face>, Vec<Option<brush::Plane>>)> {
 }
 
 /// The wall frame of a brush with `n` as the outward normal of one of its faces: it needs the face
-/// opposite too. None for a face that is not upright, or a block thicker than `MAX_THICK`.
+/// opposite too. None for a face that is not upright.
 pub fn frame_of(text: &str, n: V3) -> Option<Frame> {
     if n[2].abs() > 1e-4 || brushedit::has_disp(text) {
         return None;
@@ -351,7 +349,7 @@ pub fn frame_of(text: &str, n: V3) -> Option<Frame> {
     let f = Frame::new(front.normal, dot(front.normal, front.verts[0]), 0.0);
     let back = dot(f.n, back.verts[0]);
     let front = dot(f.n, front.verts[0]);
-    (front - back >= 1.0 && front - back <= MAX_THICK + EPS).then_some(Frame { front, back, ..f })
+    (front - back >= 1.0).then_some(Frame { front, back, ..f })
 }
 
 /// Whether the brush lies in the frame's slab with a face on each of its planes.
@@ -586,9 +584,9 @@ pub struct CutWall {
     /// The wall's middle section, counter-clockwise.
     pub outline: Vec<V2>,
     pub bottom: f64,
-    texts: Vec<String>,
+    pub(crate) texts: Vec<String>,
     /// The whole wall as one brush, holes filled.
-    hull: String,
+    pub(crate) hull: String,
 }
 
 /// The wall brush `id` belongs to and its holes, when it has any and every one of them is a convex hole
@@ -1162,8 +1160,7 @@ fn recut(w: &CutWall, holes: &[Vec<V2>], label: &'static str) -> Result<Plan, St
     let pieces = cut_all(&w.hull, &w.frame, holes, &edge, &mut fresh)?;
     let pieces = merged(pieces, &mut fresh);
     // the wall's own faces keep their look; the faces round the holes take the cut's
-    let outer: Vec<brush::Plane> = faces(&w.hull).map(|(_, p)| p.into_iter().flatten().collect()).unwrap_or_default();
-    let olds: Vec<OldFace> = old_faces(&w.texts).into_iter().filter(|o| outer.iter().any(|p| dot(p.n, o.n) > 0.9999 && (p.d - o.d).abs() < EPS)).collect();
+    let olds = outer_faces(w);
     let mut dressed = Vec::with_capacity(pieces.len());
     for p in pieces {
         dressed.push(dress(&p, &olds, &w.frame)?);
@@ -1172,6 +1169,12 @@ fn recut(w: &CutWall, holes: &[Vec<V2>], label: &'static str) -> Result<Plan, St
     let mut plan = Plan { remove: w.ids.iter().map(|i| (*i, w.owner.clone())).collect(), add: Vec::new(), keep: Vec::new(), label };
     plan.add.extend(dressed.into_iter().map(|p| (p, w.owner.clone())));
     Ok(plan)
+}
+
+/// The faces of the wall's pieces on its outline: the ones whose look its new pieces take.
+pub(crate) fn outer_faces(w: &CutWall) -> Vec<OldFace> {
+    let outer: Vec<brush::Plane> = faces(&w.hull).map(|(_, p)| p.into_iter().flatten().collect()).unwrap_or_default();
+    old_faces(&w.texts).into_iter().filter(|o| outer.iter().any(|p| dot(p.n, o.n) > 0.9999 && (p.d - o.d).abs() < EPS)).collect()
 }
 
 /// `hull` cut with every hole of `holes`. Holes side by side each get their stretch of the wall, parted by
@@ -1345,7 +1348,7 @@ fn merged(mut pieces: Vec<String>, fresh: &mut dyn FnMut() -> u64) -> Vec<String
     pieces
 }
 
-struct OldFace {
+pub(crate) struct OldFace {
     n: V3,
     d: f64,
     poly: Vec<V3>,
@@ -1382,7 +1385,7 @@ const LOOK: [&str; 6] = ["material", "uaxis", "vaxis", "rotation", "lightmapscal
 /// Every face of `text` on a plane where the old wall had faces takes the look of the old face there;
 /// any other (a reveal, a joint) keeps the look the cut gave it. Err when old faces with different looks
 /// lie under one new face: one would be painted over the other.
-fn dress(text: &str, olds: &[OldFace], f: &Frame) -> Result<String, String> {
+pub(crate) fn dress(text: &str, olds: &[OldFace], f: &Frame) -> Result<String, String> {
     let (fs, _) = faces(text).ok_or("Проём не вышел: кусок блока не сложился")?;
     let mut sides = brushedit::side_kvs(text);
     for x in &fs {

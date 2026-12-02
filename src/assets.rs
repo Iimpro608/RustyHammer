@@ -108,7 +108,7 @@ impl Lib {
         if name == scene::MISSING_MODEL_MAT || name.starts_with("models/") {
             p.xf1a.w = 1.0;
         }
-        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, mode })
+        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, dim: crate::cordon::DIM, mode })
     }
 
     /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe

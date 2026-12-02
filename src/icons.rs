@@ -275,7 +275,11 @@ icon_table! {
     OptDetail "opt_detail" 24 "Мелкие блоки в стенах сделать деталью";
     OptPortal "opt_portal" 24 "Портал в двери: за закрытой дверью не рисовать";
     OptFade "opt_fade" 24 "Дальность: мелкие вещи пропадают вдали";
-    OptCordon "opt_cordon" 24 "Кордон: собрать только то, что внутри рамки";
+    OptCordon "opt_cordon" 24 "Области сборки: собрать только часть карты";
+    OptAreaAdd "opt_area_add" 16 "Добавить область сборки: протянуть по земле";
+    OptAreaShow "opt_area_show" 16 "Показать область сборки в 3D-виде";
+    OptAreaRemove "opt_area_remove" 16 "Убрать область сборки (карта остаётся)";
+    OptAreaAll "opt_area_all" 16 "Собирать всю карту, а не только области";
     KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";

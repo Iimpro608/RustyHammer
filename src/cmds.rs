@@ -285,7 +285,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::OptHidden, id: "opt.hidden", label: "Невидимые грани", words: "оптимизация невидимые грани пустота nodraw закрасить облегчить", icon: Icon::OptHidden, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptDetail, id: "opt.detail", label: "Мелкие блоки — в детали", words: "оптимизация деталь func_detail мелкие блоки облегчить", icon: Icon::OptDetail, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptPortal, id: "opt.portal", label: "Порталы в дверях", words: "оптимизация портал areaportal двери облегчить", icon: Icon::OptPortal, need: Need::Map, keys: &[], hammer: None },
-    Def { cmd: Cmd::Cordon, id: "opt.cordon", label: "Собрать только часть карты", words: "кордон cordon часть карты область рамка собрать только кусок", icon: Icon::OptCordon, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Cordon, id: "opt.cordon", label: "Собрать только часть карты", words: "кордон cordon часть карты область сборки области рамка собрать только кусок", icon: Icon::OptCordon, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::OptFade, id: "opt.fade", label: "Дальность мелких вещей", words: "оптимизация дальность исчезновения fade мелкие модели облегчить", icon: Icon::OptFade, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Limits, id: "view.limits", label: "Лимиты карты", words: "оптимизация лимиты пределы движка грани свет сущности переполнение limits", icon: Icon::Problems, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Problems, id: "view.problems", label: "Проблемы", words: "ошибки проверка висит утонул check", icon: Icon::Problems, need: Need::Map, keys: &[alt(K::KeyP)], hammer: None },

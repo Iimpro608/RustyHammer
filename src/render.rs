@@ -42,6 +42,9 @@ pub struct WfMaterial {
     #[texture(6, dimension = "2d_array")]
     #[sampler(7)]
     pub lightmap: Handle<Image>,
+    /// The build areas the view dims around (cordon.rs), the same for every material.
+    #[storage(8, read_only)]
+    pub dim: Handle<bevy::render::storage::ShaderBuffer>,
     pub mode: AlphaMode,
 }
 

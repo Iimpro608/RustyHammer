@@ -227,10 +227,11 @@ fn inside(poly: &[V2], p: V2) -> bool {
     inside
 }
 
-/// The recipe after the block moved rigidly by `m`. A tilt leaves no outline on a level: then None.
+/// The recipe after the block moved rigidly by `m`. Upside down (z flipped) is still a prism on the two
+/// levels; a tilt leaves no outline on a level: then None.
 pub fn moved(r: &Recipe, m: &crate::brushedit::Rigid) -> Option<Recipe> {
     let q = &m.r;
-    let tilt = q[0][2].abs() + q[1][2].abs() + q[2][0].abs() + q[2][1].abs() + (q[2][2] - 1.0).abs();
+    let tilt = q[0][2].abs() + q[1][2].abs() + q[2][0].abs() + q[2][1].abs() + (q[2][2].abs() - 1.0).abs();
     if tilt > 1e-6 {
         return None;
     }
@@ -238,7 +239,8 @@ pub fn moved(r: &Recipe, m: &crate::brushedit::Rigid) -> Option<Recipe> {
         let w = m.point([p[0], p[1], 0.0]);
         [tidy(w[0]), tidy(w[1])]
     }).collect();
-    Some(Recipe { pts, z0: tidy(r.z0 + m.t[2]), z1: tidy(r.z1 + m.t[2]) })
+    let (a, b) = (tidy(q[2][2] * r.z0 + m.t[2]), tidy(q[2][2] * r.z1 + m.t[2]));
+    Some(Recipe { pts, z0: a.min(b), z1: a.max(b) })
 }
 
 /// A brush entity's keys after all its blocks moved by `m`: the outline goes along; a tilt makes it plain.
@@ -404,6 +406,14 @@ mod tests {
         let mut tilt = crate::brushedit::Rigid::translate([0.0; 3]);
         tilt.r = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
         assert!(moved(&r, &tilt).is_none());
+        // upside down about z = 100: the same outline between 56 and 184
+        let mut flip = crate::brushedit::Rigid::translate([0.0, 0.0, 200.0]);
+        flip.r = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]];
+        let flipped: Vec<String> = s.iter().map(|t| crate::brushedit::transform(t, &flip)).collect();
+        let fl: Vec<&str> = flipped.iter().map(String::as_str).collect();
+        let rf = moved(&r, &flip).unwrap();
+        assert_eq!((rf.pts.clone(), rf.z0, rf.z1), (l.clone(), 56.0, 184.0));
+        assert!(fits(&rf, &fl), "{rf:?}");
     }
 
     /// A rebuilt block keeps the look of its old sides: the same plane takes the old side's material and

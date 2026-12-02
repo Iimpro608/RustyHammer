@@ -381,12 +381,8 @@ fn edit_viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, b
             if moved && crate::polyblock::clean(&p).ok() != crate::polyblock::clean(&base).ok() {
                 commit(world, p);
             } else if let Some(e) = world.resource_mut::<UiState>().outline.edit.as_mut() {
-                // a new corner put on a straight side stays shown until it is dragged off it
-                if !moved {
-                    e.pts = p;
-                } else {
-                    e.pts = base;
-                }
+                // released where it was taken (a side pressed and let go): nothing changes
+                e.pts = base;
             }
         }
         return;
@@ -502,7 +498,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             (Some(_), _, _) => "Отпустите — угол встанет здесь".to_string(),
             (None, Some(_), _) => "Тяните угол · Backspace или Delete — убрать его".to_string(),
             (None, None, Some(_)) => "Щелчок — новый угол на этой стороне".to_string(),
-            _ => "Правка углов: тяните угол, щелчок по стороне — новый угол · Esc — готово".to_string(),
+            _ => "Правка углов: тяните угол; потяните сторону — появится новый угол · Esc — готово".to_string(),
         }
     } else {
         match (s.pts.len(), s.closing, s.armed) {

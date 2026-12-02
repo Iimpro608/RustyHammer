@@ -3466,7 +3466,33 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (solids, ents) = delete_plan(world, r.on != Some(false));
             let n = ids.len();
             let blocks = solids.len();
+            // an outline block that loses some of its pieces is no longer the block its outline makes
+            let outlines: BTreeSet<u64> = {
+                let ed = world.resource::<Editor>();
+                solids
+                    .iter()
+                    .filter(|s| s.1.is_none())
+                    .filter_map(|s| ed.doc.solid_owner(s.0))
+                    .filter_map(|o| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| crate::polyblock::recipe_of(&kv).is_some())))
+                    .collect()
+            };
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
+            let heads: Vec<_> = {
+                let ed = world.resource::<Editor>();
+                outlines
+                    .iter()
+                    .filter(|e| ed.doc.solids().any(|(_, o)| o.entity() == Some(**e)))
+                    .filter_map(|e| {
+                        let before = ed.doc.head(*e)?;
+                        let mut h = before.clone();
+                        h.set(crate::polyblock::KEY, crate::polyblock::PLAIN.to_string());
+                        Some((*e, before, h))
+                    })
+                    .collect()
+            };
+            if !heads.is_empty() {
+                editor::join_heads(world, heads)?;
+            }
             select(world, vec![], false, None, None);
             Ok(json!({"deleted": n, "carried_deleted": ents.len(), "carried_blocks_deleted": blocks.saturating_sub(n)}))
         }
@@ -4024,7 +4050,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     match &v.outline {
         Some(o) if o.editable => {
             let b = theme::chip(ui, set, Some(Icon::BlockOutline), "Править углы", None, false)
-                .on_hover_text("Тяните угол, щелчок по стороне — новый угол, Backspace или Delete — убрать угол под мышью, Esc — готово");
+                .on_hover_text("Тяните угол; потяните сторону — появится новый угол; Backspace или Delete — убрать угол под мышью, Esc — готово");
             theme::mark(ui.ctx(), "brush:outline_edit", b.rect);
             if b.clicked() {
                 actions.tool_req = Some(crate::actions::ToolReq::OutlineEdit);

@@ -3799,7 +3799,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             }
             let n = solids.len();
             let label = if st.op == "disp_edit" { "Наложить рельеф из правки" } else { "Применить правку блока" };
-            editor::apply_mixed(world, label, vec![], solids)?;
+            // as any hand edit: a piece of an outline or round block moved this way leaves its recipe behind
+            let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
+            apply_hand_edit(world, label, solids, &ids)?;
             // one step: undoing the move also takes back dropping the old record
             editor::queue_forget(world, label, forget, true);
             world.resource_mut::<Brushes>().rev += 1;

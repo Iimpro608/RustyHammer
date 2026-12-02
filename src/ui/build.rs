@@ -28,7 +28,7 @@ pub fn heal_offer(ctx: &egui::Context, b: &mut BuildUi) {
     egui::Window::new("Стены от старой версии").id(egui::Id::new("heal_offer")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]).show(ctx, |ui| {
         ui.set_max_width(420.0);
         ui.label(text);
-        ui.label(theme::faint("Стены пересоберутся по своим рецептам: куски вокруг проёмов встанут вровень, без щелей и ступенек. Ctrl+Z вернёт всё одним шагом."));
+        ui.label(theme::faint(crate::cmds::fill("Стены пересоберутся по своим рецептам: куски вокруг проёмов встанут вровень, без щелей и ступенек. {key:edit.undo} вернёт всё одним шагом.")));
         ui.horizontal(|ui| {
             let r = ui.button("Выровнять все");
             theme::mark(ui.ctx(), "heal:yes", r.rect);
@@ -244,7 +244,7 @@ fn house_card(ui: &mut egui::Ui, b: &mut BuildUi) {
     prop::section(ui, "Вид");
     chips(ui, "Крыша", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
     prop::toggle(ui, "Двери и ставни", "В проёмы встанут модели двери и ставней", "build:house_leaf", &mut b.house_leaf);
-    prop::note(ui, "Щелчок ставит дом целиком одним шагом, Ctrl+Z убирает его. R поворачивает дверь в другую сторону. Потом любую стену, проём или крышу меняет «Править».");
+    prop::note(ui, crate::cmds::fill("Щелчок ставит дом целиком одним шагом, {key:edit.undo} убирает его. R поворачивает дверь в другую сторону. Потом любую стену, проём или крышу меняет «Править»."));
 }
 
 /// The browser picked a material for the card.
@@ -352,7 +352,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         if !b.hint.is_empty() {
             prop::note(ui, &b.hint);
         }
-        prop::note(ui, "Ctrl — без привязки к сетке и углам · Ctrl+Z отменяет постройку целиком");
+        prop::note(ui, crate::cmds::fill("Ctrl — без привязки к сетке и углам · {key:edit.undo} отменяет постройку целиком"));
         if let Some((line, short)) = card_seams(b) {
             prop::footnote(ui, "build:seams", &line, short, SEAMS_TIP);
         }
@@ -370,7 +370,7 @@ fn site_rows(ui: &mut egui::Ui, b: &mut BuildUi, view: Kind) {
     prop::warn(ui, format!("Земля здесь падает на {m} м: снизу встанет высокий цоколь, к двери понадобится лестница"));
     ui.add_space(prop::GAP);
     let label = if view == Kind::House { "Выровнять площадку под дом" } else { "Выровнять площадку" };
-    let r = ui.button(label).on_hover_text("Срезает склон сверху и подсыпает снизу, пока под постройкой не станет ровно. Ctrl+Z возвращает землю");
+    let r = ui.button(label).on_hover_text(crate::cmds::fill("Срезает склон сверху и подсыпает снизу, пока под постройкой не станет ровно. {key:edit.undo} возвращает землю"));
     theme::mark(ui.ctx(), "build:level_site", r.rect);
     if r.clicked() {
         b.level_site = true;
@@ -476,7 +476,7 @@ fn kind_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
         }
         let Some(s) = b.sel.clone() else {
             prop::section(ui, "Править");
-            prop::note(ui, "Щёлкните по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, Ctrl+Z отменяет.");
+            prop::note(ui, crate::cmds::fill("Щёлкните по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет."));
             return;
         };
         prop::section(ui, &s.label);

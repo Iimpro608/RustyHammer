@@ -798,7 +798,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if theme::icon_button(ui, set, Icon::Copy, "Копия рядом (Ctrl+D)", false, true).clicked() {
+        if theme::icon_button(ui, set, Icon::Copy, &crate::cmds::fill("Копия рядом ({key:sel.duplicate})"), false, true).clicked() {
             actions.push(Action::Brush(BrushReq { op: "duplicate".into(), ..Default::default() }));
         }
         let del = theme::icon_button(ui, set, Icon::Delete, "Удалить воду", false, true);

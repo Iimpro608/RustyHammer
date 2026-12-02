@@ -1004,8 +1004,10 @@ fn lay(world: &mut World) {
     let Some(mut l) = world.resource_mut::<Populate>().laying.take() else { return };
     if world.resource::<Editor>().revision != l.rev {
         let why = format!(
-            "прервано: карта изменилась, пока клал. Положено {} из {}; Ctrl+Z уберёт положенное одним шагом",
-            l.done, l.total
+            "прервано: карта изменилась, пока клал. Положено {} из {}; {} уберёт положенное одним шагом",
+            l.done,
+            l.total,
+            crate::cmds::kt(crate::cmds::Cmd::Undo)
         );
         crate::wlog!("заселить: {why}");
         let mut st = world.resource_mut::<Populate>();

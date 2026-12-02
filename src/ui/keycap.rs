@@ -43,7 +43,7 @@ pub fn set_frame(kc: KeyCtx, show: bool) {
         if let Some(k) = cmds::live_key(&kc, d.cmd) {
             now.live.insert(d.cmd, cmds::key_name(&k));
         }
-        if let Some(w) = cmds::keys_in(d.cmd, kc.hammer).iter().map(cmds::key_name).max_by_key(|t| t.chars().count()) {
+        if let Some(w) = kc.binds.keys(d.cmd).iter().map(cmds::key_name).max_by_key(|t| t.chars().count()) {
             now.slot.insert(d.cmd, w);
         }
     }
@@ -217,7 +217,7 @@ mod tests {
         let place = KeyCtx { kept: vec![KeyCode::KeyR], ..Default::default() };
         assert_eq!(cmds::live_key(&place, Cmd::ToolMeasure), None);
         assert_eq!(cmds::mode_key(&all, Mode::Blocks).map(|k| cmds::key_name(&k)).as_deref(), Some("Alt+3"));
-        let hammer = KeyCtx { hammer: true, ..Default::default() };
+        let hammer = KeyCtx { binds: cmds::Binds::preset(true), ..Default::default() };
         assert_eq!(cmds::live_key(&hammer, Cmd::ToolSelect).map(|k| cmds::key_name(&k)).as_deref(), Some("Shift+S"));
         // the second key of a command counts when the first is dead
         assert_eq!(cmds::live_key(&KeyCtx { kept: vec![], ..Default::default() }, Cmd::Redo).map(|k| cmds::key_name(&k)).as_deref(), Some("Ctrl+Y"));

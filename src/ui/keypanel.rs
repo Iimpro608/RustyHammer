@@ -44,7 +44,25 @@ const BUILD: &[(&str, &str)] = &[("щелчок, щелчок", "стена от
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const SELECT: &[(&str, &str)] = &[("щелчок", "выбрать"), ("тянуть по пустому", "рамка: выбрать много"), ("Shift + щелчок", "добавить или убрать"), ("ПКМ + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + щелчок", "добавить или убрать"), ("Alt + щелчок", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + щелчок", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + щелчок", "добавить блок")];
+
+/// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
+/// «Настройки» shows them as they are and does not change them.
+pub const FIXED: &[(&str, &[(&str, &str)])] = &[
+    ("Выбор", SELECT),
+    ("Выбрано", SELECTED),
+    ("Рамка выбора", FRAME),
+    ("Переносите вещь", CARRY),
+    ("Тянете стрелку", ARROW),
+    ("Поворачиваете", TURN),
+    ("Рисуете блок", BLOCK_DRAG),
+    ("Ставите вещь", PLACE),
+    ("Лепите землю", TERRAIN),
+    ("Растения", FOLIAGE),
+    ("Резать", CLIP),
+    ("Проём", CUTOUT),
+    ("Строить", BUILD),
+];
 
 /// Tool keys offered with nothing selected, in this order.
 const IDLE_CMDS: &[Cmd] = &[Cmd::ToolMove, Cmd::ToolRotate, Cmd::ToolPlace, Cmd::Undo, Cmd::Save, Cmd::Palette];
@@ -113,10 +131,16 @@ pub fn table(world: &World) -> Table {
         }
         Tool::Select | Tool::Move | Tool::Rotate if blocks > 0 => {
             let mut r = cmd_rows(world, cmds::DEFS.iter().filter(|d| cmds::brush_verb(d.cmd)).map(|d| d.cmd));
-            r.extend(rows(&SELECTED_BLOCKS[..1]));
-            // [ and ] grow and shrink a building only when it was taken from one of its blocks; else they change the grid
+            r.extend(rows(SELECTED_BLOCKS));
+            // the grid keys grow and shrink a building only when it was taken from one of its blocks; else they
+            // change the grid
             if world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| s.seed.is_some()) {
-                r.extend(rows(&SELECTED_BLOCKS[1..]));
+                let set = world.resource::<Settings>();
+                let (a, b) = (cmds::keys_text(Cmd::GridSmaller, set), cmds::keys_text(Cmd::GridBigger, set));
+                if !a.is_empty() || !b.is_empty() {
+                    let keys = [a, b].into_iter().filter(|k| !k.is_empty()).collect::<Vec<_>>().join(" / ");
+                    r.push(Row { keys, what: "меньше или больше постройки".into() });
+                }
             }
             t("selected_blocks", "Выбраны блоки", r)
         }

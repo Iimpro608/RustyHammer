@@ -248,7 +248,7 @@ pub fn card(ui: &mut egui::Ui, u: &UiState, actions: &mut Actions, ed: &Editor, 
         }
         None => {}
     }
-    let r = ui.button("Убрать лестницу").on_hover_text("Вместе с местами, где с неё сходят; Ctrl+Z вернёт");
+    let r = ui.button("Убрать лестницу").on_hover_text(crate::cmds::fill("Вместе с местами, где с неё сходят; {key:edit.undo} вернёт"));
     theme::mark(ui.ctx(), "ladder:remove", r.rect);
     if r.clicked() {
         actions.push(Action::Delete { ids: Some(vec![id]) });

@@ -10,6 +10,7 @@ pub(crate) mod starter;
 mod heightmap;
 mod foreign;
 mod frame;
+mod keybind;
 mod keypanel;
 mod textaudit;
 mod leak;
@@ -796,6 +797,13 @@ fn hotkeys(
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     ui.flying = buttons.pressed(MouseButton::Right);
+    // the key list in «Настройки» waits for a new key: the first press goes there and runs nothing
+    if ui.extra.bind.wait.is_some() {
+        if let Some(code) = keys.get_just_pressed().copied().find(|c| !cmds::is_modifier(*c)) {
+            ui.extra.bind.got = Some(cmds::Key { code, ctrl, shift, alt });
+        }
+        return;
+    }
     let kc = key_ctx(&ui, &view, &set);
     // Alt and a number: the work modes, from anywhere and in the middle of a drag too (the switch drops it)
     if !ui.typing && alt && !ctrl && !shift {
@@ -996,7 +1004,7 @@ pub(crate) fn key_ctx(u: &UiState, view: &ViewState, set: &Settings) -> cmds::Ke
     let covered = u.browser.big && u.extra.ctx.is_none();
     let held = if u.hd.drag.is_some() { vec![KeyCode::KeyR] } else { Vec::new() };
     cmds::KeyCtx {
-        hammer: set.hotkeys == "hammer",
+        binds: cmds::binds_for(set),
         mode,
         mode_tools,
         kept: kept_keys(u),
@@ -2043,7 +2051,7 @@ fn surface_snap(world: &mut World, items: &mut [TfItem]) -> Option<String> {
     // drag showed it up at the old height, so a fall that big is said, not left to be found later
     (fell > BIG_FALL).then(|| {
         let m = format!("{:.1}", fell / crate::tools::UNITS_PER_M).replace('.', ",");
-        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — Ctrl+Z")
+        format!("Под вещью не было опоры — она опустилась на {fell:.0} ед. ({m} м) на то, что ниже. Вернуть — {}", crate::cmds::kt(crate::cmds::Cmd::Undo))
     })
 }
 
@@ -3037,7 +3045,7 @@ fn ui_system(
                 theme::rule(ui);
                 let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
                 let before = ui.cursor().min;
-                if theme::tool_tile_sized(ui, set, Icon::More, "Ещё", "Ещё инструменты: свет, кисти, линейка, проверки\nCtrl+K — найти любую команду словами", u.more_open, true, h) {
+                if theme::tool_tile_sized(ui, set, Icon::More, "Ещё", &crate::cmds::fill("Ещё инструменты: свет, кисти, линейка, проверки\n{key:view.palette} — найти любую команду словами"), u.more_open, true, h) {
                     more_click = true;
                 }
                 let tile = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
@@ -3578,6 +3586,7 @@ fn ui_system(
         if windows::settings(&ctx, u, &mut s) {
             u.settings_open = false;
         }
+        keybind::apply(&mut u.extra.bind, &mut s);
         if s != *settings {
             *settings = s.clamped();
         }
@@ -3737,6 +3746,7 @@ fn ui_system(
         actions.ui_report["menu_keys"] = serde_json::Value::Object(pairs(&u.extra.menu_keys));
         actions.ui_report["frame"] = u.frame.json();
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
+        actions.ui_report["bind"] = keybind::json(&u.extra.bind, &settings);
         actions.ui_report["texts"] = textaudit::report();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
@@ -3780,7 +3790,10 @@ fn ui_system(
         }
     }
     // a question on screen takes the keys: no hotkey reaches the map behind it
-    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some();
+    if !u.settings_open {
+        u.extra.bind.stop();
+    }
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some();
     u.popup_open = egui::Popup::is_any_open(&ctx);
     Ok(())
 }
@@ -4046,8 +4059,8 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
 }
 
 /// The tooltip of every «Скрыть» button, for the panels outside this module.
-pub fn hidden_tip() -> &'static str {
-    hidden_ui::HIDE_TIP
+pub fn hidden_tip() -> String {
+    hidden_ui::hide_tip()
 }
 
 /// «Растения»: paint while the button is held, Shift erases, Alt+click takes the model under the cursor.

@@ -82,11 +82,11 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
             };
             let (wx, wy) = (sh.hi[0] - sh.lo[0], sh.hi[1] - sh.lo[1]);
             ui.label(egui::RichText::new(format!("Игровое поле {} × {}, небо на высоте {}", fmt(wx), fmt(wy), fmt(sh.hi[2]))).size(16.0).color(TEXT));
-            let hint = if tight {
-                "Тяните жёлтые края. Отменить — Ctrl+Z."
+            let hint = crate::cmds::fill(if tight {
+                "Тяните жёлтые края. Отменить — {key:edit.undo}."
             } else {
-                "Тяните жёлтые края: карта растёт или сжимается квадратами земли по 512, небо идёт следом. Красная рамка — предел движка ±16 384. Отменить — Ctrl+Z."
-            };
+                "Тяните жёлтые края: карта растёт или сжимается квадратами земли по 512, небо идёт следом. Красная рамка — предел движка ±16 384. Отменить — {key:edit.undo}."
+            });
             ui.label(egui::RichText::new(hint).size(13.0).color(TEXT_DIM));
             ui.add_space(6.0);
 

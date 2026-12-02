@@ -525,7 +525,7 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
         ui.colored_label(theme::WARN, w);
     }
     if let Some(n) = v.get("applied").and_then(|x| x.as_u64()) {
-        let r = ui.label(theme::dim(format!("Положено: {} {}. Отменить — Ctrl+Z, одним шагом", crate::names::thousands(n as usize), crate::names::plural(n as usize, "вещь", "вещи", "вещей"))));
+        let r = ui.label(theme::dim(format!("Положено: {} {}. Отменить — {}, одним шагом", crate::names::thousands(n as usize), crate::names::plural(n as usize, "вещь", "вещи", "вещей"), crate::cmds::kt(crate::cmds::Cmd::Undo))));
         theme::mark(ui.ctx(), "populate:applied", r.rect);
     }
     ui.horizontal(|ui| {

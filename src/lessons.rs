@@ -971,13 +971,13 @@ pub fn check(world: &mut World) {
     let wrong = if ok {
         None
     } else if step.done.to_door && holds(world, &Done { to_door: false, ..step.done.clone() }) {
-        Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. Ctrl+Z и тяните от земли прямо к двери.")
+        Some("Лестница стоит, но не ведёт к двери: верх ступеней должен быть вровень с порогом, а верхний край — у двери. {key:edit.undo} и тяните от земли прямо к двери.")
     } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
         Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
-        Some("Сделано, но не на земле — висит в воздухе. Ctrl+Z и повторите на земле.")
+        Some("Сделано, но не на земле — висит в воздухе. {key:edit.undo} и повторите на земле.")
     } else {
         None
     };
@@ -1188,14 +1188,14 @@ pub fn system(
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
                 ui.set_max_width(380.0);
                 ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
-                ui.label(egui::RichText::new(&step.say).size(15.5));
+                ui.label(egui::RichText::new(crate::cmds::fill(&step.say)).size(15.5));
                 // why the step does not count yet, so a click that did nothing is never a dead end
                 let fix = if step.show.is_empty() { "" } else { " «Показать» сделает шаг за вас." };
                 if let Some(name) = empty_kit.as_ref() {
                     let b = ui.colored_label(theme::WARN, format!("В наборе «{name}» пока пусто: на этой карте нет таких растений. Найдите дерево в каталоге справа и щёлкните по нему — оно ляжет в кисть."));
                     theme::mark(ui.ctx(), "lesson:why", b.rect);
                 } else if let Some(w) = wrong {
-                    let b = ui.colored_label(theme::WARN, format!("{w}{fix}"));
+                    let b = ui.colored_label(theme::WARN, format!("{}{fix}", crate::cmds::fill(w)));
                     theme::mark(ui.ctx(), "lesson:why", b.rect);
                 } else if let Some(m) = refusal.as_ref() {
                     let b = ui.colored_label(theme::WARN, format!("Не вышло: {m}.{fix}"));
@@ -1209,7 +1209,7 @@ pub fn system(
                         ack = b.clicked();
                     }
                     if !step.show.is_empty() {
-                        let b = ui.button("Показать").on_hover_text("Сделать этот шаг за вас; Ctrl+Z отменит");
+                        let b = ui.button("Показать").on_hover_text(crate::cmds::fill("Сделать этот шаг за вас; {key:edit.undo} отменит"));
                         theme::mark(ui.ctx(), "lesson:show", b.rect);
                         show = b.clicked();
                     }
@@ -1304,7 +1304,7 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
             for line in &lesson.learned {
                 ui.horizontal_top(|ui| {
                     ui.label(egui::RichText::new("•").color(theme::ACCENT));
-                    ui.add(egui::Label::new(line.as_str()).wrap());
+                    ui.add(egui::Label::new(crate::cmds::fill(line)).wrap());
                 });
             }
         }
@@ -1314,7 +1314,7 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
             ui.horizontal_wrapped(|ui| {
                 ui.label(theme::dim("В справочнике:"));
                 for (id, label) in cards {
-                    let b = ui.link(label).on_hover_text("Открыть карточку этого инструмента в «Справочнике» (F1)");
+                    let b = ui.link(label).on_hover_text(crate::cmds::fill("Открыть карточку этого инструмента в «Справочнике» ({key:view.help})"));
                     theme::mark(ui.ctx(), format!("lesson:guide:{id}"), b.rect);
                     if b.clicked() {
                         guide = Some(label.to_string());

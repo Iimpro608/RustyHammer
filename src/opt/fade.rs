@@ -207,7 +207,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
     with(|s| {
         let m = s.copies.iter().map(|c| c.end * M).fold(0.0, f32::max);
         let tris = crate::limits::fmt_n(s.tris as f64);
-        let note = format!("Дальность поставлена у копий: {n} (до {m:.0} м). Дальше неё игра не рисует {tris} {}. Отменить — Ctrl+Z.", plural(s.tris, "треугольник", "треугольника", "треугольников"));
+        let note = format!("Дальность поставлена у копий: {n} (до {m:.0} м). Дальше неё игра не рисует {tris} {}. Отменить — {}.", plural(s.tris, "треугольник", "треугольника", "треугольников"), crate::cmds::kt(crate::cmds::Cmd::Undo));
         *s = Fade { rev: s.rev, note: Some(note), ..Default::default() };
     });
     Ok(n)
@@ -371,7 +371,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     }
     let a = ui
         .add_enabled(!stale, egui::Button::new(format!("Поставить дальность ({})", s.copies.len())).min_size(egui::vec2(ui.available_width(), 28.0)))
-        .on_hover_text("Одним шагом: Ctrl+Z отменит.");
+        .on_hover_text(crate::cmds::fill("Одним шагом: {key:edit.undo} отменит."));
     theme::mark(ui.ctx(), "opt:fade:apply", a.rect);
     if a.clicked() {
         send(actions, "fade_apply", None);

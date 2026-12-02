@@ -556,7 +556,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
             if let Some(a) = d.ask {
                 let r = ui.label(egui::RichText::new("Здесь уже есть земля (красное). Заменить её?").color(theme::WARN).strong());
                 theme::mark(ui.ctx(), "terrain_new:ask", r.rect);
-                ui.label(theme::dim("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — Ctrl+Z."));
+                ui.label(theme::dim(crate::cmds::fill("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — {key:edit.undo}.")));
                 if a.partly_empty {
                     let r = ui.label(theme::dim("Где земли нет, ничего не появится: там протяните прямоугольник отдельно."));
                     theme::mark(ui.ctx(), "terrain_new:partly_empty", r.rect);

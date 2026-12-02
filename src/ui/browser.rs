@@ -363,7 +363,7 @@ pub fn panel(
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
-        let hint = if u.browser.source == Source::Catalog { "Поиск: бочка, дерево, barrel… (Ctrl+F)" } else { "Модель, класс, имя или z<0 & class=prop_static" };
+        let hint = if u.browser.source == Source::Catalog { crate::cmds::fill("Поиск: бочка, дерево, barrel… ({key:view.search})") } else { "Модель, класс, имя или z<0 & class=prop_static".to_string() };
         let w = ui.available_width() - if u.simple { 34.0 } else { 66.0 };
         let r = ui.add(egui::TextEdit::singleline(&mut u.browser.search).hint_text(hint).desired_width(w).min_size(vec2(0.0, if u.simple { 28.0 } else { 0.0 })));
         theme::mark(ui.ctx(), "cat:search", r.rect);
@@ -991,7 +991,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                             ui.close();
                         }
                         let on_map = cat.item(path).map(|i| i.on_map).unwrap_or(false);
-                        if ui.add_enabled(on_map, egui::Button::new("Где на карте (Shift+F)")).on_disabled_hover_text("На карте её нет").clicked() {
+                        if ui.add_enabled(on_map, egui::Button::new(crate::cmds::fill("Где на карте ({key:sel.where})"))).on_disabled_hover_text("На карте её нет").clicked() {
                             where_model = Some(path.clone());
                             ui.close();
                         }
@@ -1330,11 +1330,11 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                             select = Some((vec![id], false));
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Показать (F)").clicked() {
+                            if ui.button(crate::cmds::fill("Показать ({key:sel.focus})")).clicked() {
                                 select = Some((vec![id], false));
                                 ui.close();
                             }
-                            if ui.button("Где ещё такие (Shift+F)").clicked() {
+                            if ui.button(crate::cmds::fill("Где ещё такие ({key:sel.where})")).clicked() {
                                 where_ids = Some(g.ids.clone());
                                 ui.close();
                             }

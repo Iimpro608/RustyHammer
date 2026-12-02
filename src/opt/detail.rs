@@ -484,7 +484,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
         d.cands.clear();
         d.scanned = false;
         d.checked = None;
-        d.note = Some(format!("Деталью стали блоков: {n}. Отменить — Ctrl+Z."));
+        d.note = Some(format!("Деталью стали блоков: {n}. Отменить — {}.", crate::cmds::kt(crate::cmds::Cmd::Undo)));
     });
     Ok(n)
 }
@@ -690,7 +690,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     let a = ui
         .add_enabled(r.is_ok(), egui::Button::new(if n > 0 { format!("Сделать деталью ({n})") } else { "Сделать деталью".into() }).min_size(egui::vec2(ui.available_width(), 28.0)))
         .on_hover_text(match &r {
-            Ok(_) => "Одним шагом: Ctrl+Z отменит.".to_string(),
+            Ok(_) => crate::cmds::fill("Одним шагом: {key:edit.undo} отменит."),
             Err(e) => e.clone(),
         });
     theme::mark(ui.ctx(), "opt:detail:apply", a.rect);

@@ -127,7 +127,7 @@ pub fn modal(ctx: &egui::Context, b: &Brushes, actions: &mut Actions) {
                 _ => format!("{n} участков земли"),
             }
         ));
-        ui.label("Отменить можно Ctrl+Z.");
+        ui.label(crate::cmds::fill("Отменить можно {key:edit.undo}."));
         ui.horizontal(|ui| {
             let y = ui.button(egui::RichText::new("Наложить").color(theme::WARN));
             theme::mark(ui.ctx(), "disp_stale:yes", y.rect);

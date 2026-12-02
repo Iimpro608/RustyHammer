@@ -137,6 +137,7 @@ try:
     ed.key('Escape')
     pick(XS[2])
     check(not R.picked(), f'many zones, mode «Всё»: the zone is not picked: {R.picked()}')
+    check(ed.rect('mech:zones:quiet') is not None, 'the view says where the zones are')
     print(ed.shot('5_many_quiet'))
     ed.click('top:workmode', frames=6)
     ed.click('workmode:game', frames=10)

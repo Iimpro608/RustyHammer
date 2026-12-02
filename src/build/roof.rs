@@ -1111,6 +1111,143 @@ mod tests {
         }
     }
 
+    /// Every face of the brushes: brush, material, corners, outward normal.
+    fn faces_of(b: &[Vec<SideSpec>]) -> Vec<(usize, String, Vec<[f64; 3]>, [f64; 3])> {
+        let mut out = Vec::new();
+        for (bi, s) in b.iter().enumerate() {
+            let mut n = 0;
+            let (_, t) = geom::solid_text(s, "\n", &mut || {
+                n += 1;
+                n
+            });
+            let solid = crate::brushedit::parse(&t).expect("parses");
+            for f in crate::brush::solid_faces(&solid).0 {
+                out.push((bi, s[f.side_index].mat.clone(), f.verts, f.normal));
+            }
+        }
+        out
+    }
+
+    fn centroid(v: &[[f64; 3]]) -> [f64; 3] {
+        let k = 1.0 / v.len() as f64;
+        v.iter().fold([0.0; 3], |a, p| [a[0] + p[0] * k, a[1] + p[1] * k, a[2] + p[2] * k])
+    }
+
+    /// A face's corners in the plane's own 2D axes, counter-clockwise seen from outside.
+    fn flat(v: &[[f64; 3]], n: [f64; 3]) -> Vec<V2> {
+        let k = (0..3).max_by(|a, b| n[*a].abs().total_cmp(&n[*b].abs())).unwrap();
+        let (i, j) = [(1, 2), (2, 0), (0, 1)][k];
+        let mut p: Vec<V2> = v.iter().map(|q| [q[i], q[j]]).collect();
+        let a: f64 = (0..p.len()).map(|m| geom::cross2(p[m], p[(m + 1) % p.len()])).sum();
+        if a < 0.0 {
+            p.reverse();
+        }
+        p
+    }
+
+    /// Roofs with openings where they are hardest to place: by the ridge, by the eave, two side by side, on a
+    /// hip and on an L.
+    fn opening_cases() -> Vec<(String, Roof)> {
+        let mut out = Vec::new();
+        let w = |fx: f64, fy: f64| ("window", fx, fy, 40.0, 48.0);
+        let d = |fx: f64, fy: f64| ("dormer", fx, fy, 72.0, 56.0);
+        for (label, shape, ks) in [
+            ("window by the ridge", "gable", vec![w(0.5, 0.52)]),
+            ("window by the eave", "gable", vec![w(0.5, 0.99)]),
+            ("dormer by the ridge", "gable", vec![d(0.5, 0.53)]),
+            ("dormer by the eave", "gable", vec![d(0.5, 0.99)]),
+            ("two windows side by side", "gable", vec![w(0.3, 0.75), w(0.45, 0.75)]),
+            ("window and dormer side by side", "gable", vec![w(0.25, 0.75), d(0.6, 0.75)]),
+            ("hip: window and dormer", "hip", vec![w(0.3, 0.75), d(0.6, 0.25)]),
+        ] {
+            let mut r = holed(shape, &ks);
+            r.rect = vec![[0.0, 0.0], [512.0, 0.0], [512.0, 384.0], [0.0, 384.0]];
+            out.push((label.to_string(), r));
+        }
+        let mut l = holed("gable", &[w(0.2, 0.2), d(0.7, 0.8)]);
+        l.rect = vec![[0.0, 0.0], [640.0, 0.0], [640.0, 256.0], [192.0, 256.0], [192.0, 576.0], [0.0, 576.0]];
+        out.push(("L: window and dormer".into(), l));
+        out
+    }
+
+    #[test]
+    fn roof_openings_leave_no_hidden_or_doubled_face() {
+        for (label, r) in opening_cases() {
+            let places = layout(&r);
+            let b = roof_brushes(&r).unwrap();
+            parse_all(&b);
+            let faces = faces_of(&b);
+            let glass = |bi: usize| b[bi].iter().all(|x| x.mat == roofhole::GLASS || x.mat == geom::NODRAW);
+            // a face left nodraw must have something against it: another brush, or the walls under the roof. The
+            // same roof without openings is the measure: an opening may not open up one more
+            let open_of = |b: &[Vec<SideSpec>]| -> Vec<String> {
+                faces_of(b)
+                    .iter()
+                    .filter(|(_, mat, _, _)| mat == geom::NODRAW)
+                    .filter_map(|(bi, _, v, n)| {
+                        let c = centroid(v);
+                        let out = [c[0] + n[0] * 0.5, c[1] + n[1] * 0.5, c[2] + n[2] * 0.5];
+                        let against = out[2] <= r.zb + 0.5 || b.iter().enumerate().any(|(k, s)| k != *bi && inside_brush(s, out, 1e-6));
+                        (!against).then(|| format!("{:?} normal {:?}", c.map(|x| x.round()), n.map(|x| (x * 100.0).round() / 100.0)))
+                    })
+                    .collect()
+            };
+            let mut bare = r.clone();
+            bare.holes.clear();
+            let before = open_of(&roof_brushes(&bare).unwrap());
+            let new: Vec<String> = open_of(&b).into_iter().filter(|x| !before.contains(x)).collect();
+            assert!(new.is_empty(), "{label}: nodraw faces an opening leaves looking out:\n{}", new.join("\n"));
+            // two visible faces of different brushes in one plane, the same way round, would flicker
+            for (i, (bi, mi, vi, ni)) in faces.iter().enumerate() {
+                if mi == geom::NODRAW {
+                    continue;
+                }
+                let di = ni[0] * vi[0][0] + ni[1] * vi[0][1] + ni[2] * vi[0][2];
+                for (bj, mj, vj, nj) in &faces[i + 1..] {
+                    if bj == bi || mj == geom::NODRAW || ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2] < 0.99999 {
+                        continue;
+                    }
+                    let dj = nj[0] * vj[0][0] + nj[1] * vj[0][1] + nj[2] * vj[0][2];
+                    if (di - dj).abs() > 0.01 {
+                        continue;
+                    }
+                    let o = geom::overlap_area(&flat(vi, *ni), &flat(vj, *nj));
+                    assert!(o < 1.0, "{label}: brushes {bi} and {bj} show the same face twice ({o:.1} square units, {mi} / {mj}) at {:?}", centroid(vi));
+                }
+            }
+            // under a dormer the slope is open into the attic: from under the slope up through its thickness
+            let (slopes, _) = slopes_of(&r).unwrap();
+            let cut = cut(&r, &slopes);
+            let lift = lift_of(&r);
+            for (p, h) in places.iter().zip(&r.holes) {
+                let p = p.as_ref().unwrap_or_else(|| panic!("{label}: {} not placed", h.kind));
+                if h.kind != "dormer" {
+                    continue;
+                }
+                let under = &cut.slopes[p.slope].1;
+                let (lo, hi) = p.hole.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+                let mut seen = 0;
+                for i in 0..24 {
+                    for j in 0..24 {
+                        let q = [lo[0] + (hi[0] - lo[0]) * (i as f64 + 0.5) / 24.0, lo[1] + (hi[1] - lo[1]) * (j as f64 + 0.5) / 24.0];
+                        if room_in(&p.hole, q, 2.0) != Some(true) {
+                            continue;
+                        }
+                        seen += 1;
+                        let z0 = under.at(q);
+                        for k in 0..=20 {
+                            let z = z0 - 1.0 + (lift + 6.0) * k as f64 / 20.0;
+                            let hit = b.iter().enumerate().find(|(bi, s)| !glass(*bi) && inside_brush(s, [q[0], q[1], z], -1e-4));
+                            assert!(hit.is_none(), "{label}: something closes the dormer from the attic at {q:?} z {z:.1} (brush {:?})", hit.map(|x| x.0));
+                        }
+                    }
+                }
+                assert!(seen > 20, "{label}: the dormer's opening sampled at {seen} points");
+            }
+            check_slopes(&r, &label);
+        }
+    }
+
     #[test]
     fn square_hip_is_a_pyramid() {
         let mut r = roof("hip");

@@ -2669,6 +2669,36 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["created"] = json!(sid);
             Ok(v)
         }
+        "outline" => {
+            let pts = r.from.filter(|p| p.len() >= 3).ok_or("outline: give from (three corners or more)")?;
+            let height = r.dist.ok_or("outline: give dist (the height)")?;
+            // on uneven ground the block stands from the lowest corner, so that no corner floats
+            let z = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            let mat = r.material.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            if !ensure_material(world, &mat) {
+                return Err(format!("outline: no material {mat}"));
+            }
+            let flat: Vec<crate::build::geom::V2> = pts.iter().map(|p| [p[0], p[1]]).collect();
+            let (texts, eid) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let t = crate::polyblock::solids(&flat, z, height, &mat, || ed.doc.alloc_id())?;
+                (t, ed.doc.alloc_id())
+            };
+            let mut ids = Vec::new();
+            let mut solids = Vec::new();
+            for t in texts {
+                let sid = brushedit::key_id(&t).ok_or("outline: no id")?;
+                ids.push(sid);
+                // `rh_cut`: a click takes all pieces of the outline, as it does the pieces of a cut shape
+                let kv = vec![("classname".into(), "func_detail".into()), ("rh_cut".into(), "1".into())];
+                solids.push((sid, Some(t), SolidOwner::New { id: eid, kv, conn: String::new() }));
+            }
+            editor::apply_mixed(world, "Новый блок: по точкам", Vec::new(), solids)?;
+            select(world, ids.clone(), false, ids.first().copied(), None);
+            let mut v = info(world)?;
+            v["created"] = json!(ids);
+            Ok(v)
+        }
         "text" => {
             let Some(id) = r.brush else { return Err("text: give brush".into()) };
             let ed = world.resource::<Editor>();

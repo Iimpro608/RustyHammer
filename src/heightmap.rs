@@ -516,7 +516,42 @@ pub fn create(world: &mut World) -> ActionResult {
     Ok(json!({ "tiles": a.tiles.len(), "plan": p }))
 }
 
+/// The queries that only read the ground: answered as they are, the panel left alone.
+    fn read(world: &World, r: &HeightmapReq) -> Option<ActionResult> {
+    match r.op.as_str() {
+        "sample" => {
+        let t = world.resource::<crate::terrain::Terrain>();
+        let pts: Vec<Value> = r.at.clone().unwrap_or_default().iter().map(|p| json!(t.height_at(p[0], p[1], 1.0e6))).collect();
+        Some(Ok(json!({ "z": pts })))
+    }
+    "paint" => {
+        // per point: the ground's material, the blend of its nearest vertex as the paint brush leaves it, and
+            // which square it is (brush and side)
+        let t = world.resource::<crate::terrain::Terrain>();
+        let pts: Vec<Value> = r
+            .at
+            .clone()
+            .unwrap_or_default()
+            .iter()
+            .map(|q| {
+                let hit = t.patches.iter().filter_map(|p| p.height_at(q[0], q[1], 1.0e6).map(|z| (p, z))).max_by(|a, b| a.1.total_cmp(&b.1));
+                hit.and_then(|(p, _)| {
+                    let k = (0..p.pos.len()).min_by(|a, b| ((p.pos[*a][0] - q[0]).hypot(p.pos[*a][1] - q[1])).total_cmp(&(p.pos[*b][0] - q[0]).hypot(p.pos[*b][1] - q[1])))?;
+                    Some(json!([p.material, p.alpha.get(k).copied().unwrap_or(0.0), format!("{}:{}", p.solid, p.side)]))
+                })
+                .unwrap_or(Value::Null)
+            })
+            .collect();
+        Some(Ok(json!({ "paint": pts })))
+    }
+        _ => None,
+    }
+}
+
 pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
+    if let Some(res) = read(world, &r) {
+        return res;
+    }
     if let Some(on) = r.on {
         world.resource_mut::<HeightmapState>().open = on;
     }
@@ -569,11 +604,6 @@ pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
             let mut v = state_json(world.resource::<HeightmapState>());
             v["export"] = json!({ "path": path, "w": w, "h": h, "range": range });
             return Ok(v);
-        }
-        "sample" => {
-            let t = world.resource::<crate::terrain::Terrain>();
-            let pts: Vec<Value> = r.at.clone().unwrap_or_default().iter().map(|p| json!(t.height_at(p[0], p[1], 1.0e6))).collect();
-            return Ok(json!({ "z": pts }));
         }
         "pick" => {
             let start = world.resource::<Editor>().doc.path.parent().map(Path::to_path_buf);

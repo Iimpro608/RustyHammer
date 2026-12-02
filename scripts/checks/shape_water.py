@@ -2,6 +2,9 @@
   1. a river: «Река по точкам», five clicks along an S, Enter. The water covers the band (area within a few
      percent), no water shows outside the banks, the bed is under the level all along the line, one undo step;
   2. the river selected: a point dragged, the river rebuilt as one more undo step, the old bed filled back;
+     its card's bank and the keys after it; a stretch of the bank painted by hand with «Красить» keeps that paint
+     when a point is dragged, with Ctrl+Z and Ctrl+Y, and after saving and reopening; the river's own bank
+     paint goes with the river;
   3. a lake: six clicks round, a click on the first point closes it; covered as the river;
   4. a level patch: five corners, Enter; the ground inside within 2 units of one height;
   5. saved, reopened: the same water and records, no bar of block tools over the points of the river or the
@@ -174,6 +177,9 @@ try:
 
     # 1: a river
     R = [(-1800, -300), (-900, 400), (0, -200), (900, 350), (1700, -100)]
+    # the ground's paint across the river's line at its fourth point, before there is a river
+    COL = [(R[3][0], y) for y in range(-1400, 1801, 20)]
+    PRE = e.call(cmd='heightmap', op='paint', at=[list(q) for q in COL])['paint']
     arm('water')
     s = top((0, 0))
     clicks(s, R + [(1500, 700)])
@@ -229,7 +235,96 @@ try:
     e.settle(6)
     # the keys right after a card button, the mouse still resting on it
     check(ctrl_to(e, n0, 'z') == n0 and (info(e).get('sel') or {}).get('bank') == bank0, f'river card: Ctrl+Z over «пологий» undoes it (bank {(info(e).get("sel") or {}).get("bank")}, was {bank0})')
-    check(ctrl_to(e, n0 + 1, 'y') == n0 + 1, 'river card: Ctrl+Y over «пологий» brings it back')
+    check(ctrl_to(e, n0 + 1, 'y') == n0 + 1 and (info(e).get('sel') or {}).get('bank') == 0, f'river card: Ctrl+Y over «пологий» brings it back (bank {(info(e).get("sel") or {}).get("bank")})')
+
+    # 2c: a stretch of the bank painted by hand keeps that paint when the river rebuilds; the river's own bank
+    # paint goes with the river
+    paint = lambda pts: e.call(cmd='heightmap', op='paint', at=[list(q[:2]) for q in pts])['paint']
+    same_p = lambda a, b: a is not None and b is not None and a[0].lower() == b[0].lower() and abs(a[1] - b[1]) <= 1.5
+    water_at = lambda pts: [x['water'] for x in e.call(cmd='shape', op='probe', at=[list(q[:2]) for q in pts])['at']]
+    X3 = info(e)['sel']['pts'][3][:2]
+
+    def bank_y(sign):
+        """Where the river's own paint ends beside the water on one side, across its fourth point: the farthest
+        spot whose blend is not what the ground had before the river (the river also swaps a whole square's
+        material, so only the blend tells where its bank is)."""
+        pc, wt = paint(COL), water_at(COL)
+        out = [COL[k][1] for k in range(len(COL)) if wt[k] is None and pc[k] and PRE[k] and abs(pc[k][1] - PRE[k][1]) > 1.5 and (COL[k][1] - X3[1]) * sign > 0]
+        return (max(out) if sign > 0 else min(out)) if out else None, len(out)
+
+    up0, n_up = bank_y(1)
+    dn0, n_dn = bank_y(-1)
+    check(up0 is not None and dn0 is not None, f'river: its own paint on both banks at point 3 ({n_up} and {n_dn} spots, out to {up0} / {dn0})')
+    hb = (X3[0], (up0 or X3[1] + 400) - 40)
+    G = [(hb[0] + dx, hb[1] + dy) for dx in range(-160, 161, 40) for dy in (-40, 0, 40)]
+    P0 = paint(G)
+    e.call(cmd='select', clear=True)
+    e.key('Escape', frames=4)
+    e.click('tool:Земля', frames=8)
+    if not e.rect('tool:Красить') and e.rect('group:more:ground'):
+        e.click('group:more:ground', frames=6)
+    e.click('tool:Красить', frames=8)
+    e.call(cmd='camera', pos=[0, 0, 4200], ang=[89.9, 90])
+    e.settle(12)
+    s = s0
+    hand = []
+    for sw in ('paint:swatch:1', 'paint:swatch:0', 'paint:swatch:2'):
+        if not e.rect(sw):
+            continue
+        e.click(sw, frames=4)
+        for k in range(3):
+            a, b = s0((hb[0] - 180, hb[1] + 30 * (k - 1))), s0((hb[0] + 180, hb[1] + 30 * (k - 1)))
+            e.inp({'move': a}, {'sleep': 120}, {'press': 'left'},
+                  *[x for j in range(1, 13) for x in ({'move': [a[0] + (b[0] - a[0]) * j / 12, a[1] + (b[1] - a[1]) * j / 12]}, {'sleep': 60})],
+                  {'release': 'left'}, {'sleep': 250}, frames=4)
+        e.settle(6)
+        HP = paint(G)
+        wt = water_at(G)
+        hand = [k for k in range(len(G)) if wt[k] is None and not same_p(HP[k], P0[k])]
+        if len(hand) >= 4:
+            break
+    check(len(hand) >= 4, f'bank painted by hand with «Красить»: {len(hand)} of {len(G)} spots changed')
+    e.shot('bank_hand_painted')
+    e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
+    e.call(cmd='select', clear=True)
+    e.settle(4)
+    # the river selected by a click on its water, then point 3 dragged away from the painted bank
+    e.inp({'move': s0(X3)}, {'sleep': 150}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    e.settle(8)
+    check(info(e)['sel'] is not None and len(info(e)['sel']['pts']) == 5, 'river selected again by a click on its water')
+
+    def hand_kept(name):
+        now = paint(G)
+        bad = [(G[k], HP[k], now[k]) for k in hand if not same_p(now[k], HP[k])]
+        check(hand and not bad, f'{name}: the bank painted by hand keeps its paint ({len(hand) - len(bad)} of {len(hand)}; {bad[:2]})')
+
+    # a square painted by hand is the user's as a whole: the river's own paint is looked at across it further
+    # downstream, in squares the brush did not reach
+    FCOL = [(X3[0] + 550, y) for y in range(-1400, 1801, 20)]
+
+    if info(e)['sel'] is not None:
+        p3 = info(e)['sel']['pts'][3]
+        q = (info(e).get('pts_px') or [None] * 5)[3] or s0(p3)
+        B, FB = paint(COL), paint(FCOL)
+        n0 = steps(e)
+        e.inp({'move': q}, {'sleep': 150}, {'press': 'left'}, {'drag': {'to': s0((p3[0], p3[1] - 250)), 'ms': 500}}, {'sleep': 150}, {'release': 'left'}, {'sleep': 300}, frames=6)
+        check(wait_steps(e, n0) == 1, 'painted bank: the dragged point rebuilds the river as one undo step')
+        e.settle(8)
+        hand_kept('river moved')
+        M, FM = paint(COL), paint(FCOL)
+        moved_p = [FCOL[k][1] for k in range(len(FCOL)) if not same_p(FB[k], FM[k])]
+        check(len(moved_p) >= 2, f'river moved: its own paint went with it downstream ({len(moved_p)} spots repainted, {moved_p[:6]})')
+        e.shot('bank_hand_moved')
+        ctrl_to(e, n0, 'z')
+        hand_kept('Ctrl+Z')
+        U = paint(COL) + paint(FCOL)
+        diff = [k for k in range(len(U)) if not same_p(U[k], (B + FB)[k])]
+        check(not diff, f'Ctrl+Z: the paint across the river is back as it was ({len(diff)} spots differ, {[((B + FB)[k], U[k]) for k in diff[:3]]})')
+        ctrl_to(e, n0 + 1, 'y')
+        hand_kept('Ctrl+Y')
+        Y = paint(COL) + paint(FCOL)
+        diff = [k for k in range(len(Y)) if not same_p(Y[k], (M + FM)[k])]
+        check(not diff, f'Ctrl+Y: the paint across the river is as after the move ({len(diff)} spots differ, {diff[:6]})')
     check((info(e).get('sel') or {}).get('bank') == 0, f'river card: the record keeps the bank ({(info(e).get("sel") or {}).get("bank")})')
     sel, level = cover(e, 'river gentle bank')
     e.shot('river_card')
@@ -392,6 +487,7 @@ try:
         e.settle(8)
         was = e.call(cmd='shape', op='probe', at=[[p1[0], p1[1]]])['at'][0]
         check(was['water'] is None and was['ground'] is not None and was['ground'] > -8, f'reopened: the old bed is filled where the point was ({was})')
+        hand_kept('reopened and dragged')
         u = e.ui().get('rects') or {}
         check(not any(k.startswith('bar:') for k in u), f'reopened river: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
         cover(e, 'river after reopening')

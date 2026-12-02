@@ -953,29 +953,33 @@ pub fn write_as(world: &mut World, touched: &BTreeSet<usize>, id: Option<u64>, l
     for m in &mats {
         crate::brushes::ensure_material(world, m);
     }
-    let mut solids = Vec::new();
-    {
+    let solids: Vec<_> = {
+        use rayon::prelude::*;
         let t = world.resource::<Terrain>();
         let ed = world.resource::<Editor>();
         let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
         let keep = |o: &str, n: &str| crate::paint::keep_factor(&vfs, o, n);
-        for (sid, list) in &by_solid {
-            let (Some(text), Some(owner)) = (ed.doc.solid(*sid), ed.doc.solid_owner(*sid)) else { continue };
-            let mut text = text.to_string();
-            for &pi in list {
-                let p = &t.patches[pi];
-                if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
-                    match crate::disp_make::rewrite_disp(&text, p) {
-                        Some(x) => text = x,
-                        None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+        // each brush text is rewritten whole per patch: a long river touches dozens of them
+        let jobs: Vec<(u64, &Vec<usize>, &str, &crate::doc::SolidOwner)> =
+            by_solid.iter().filter_map(|(sid, list)| Some((*sid, list, ed.doc.solid(*sid)?, ed.doc.solid_owner(*sid)?))).collect();
+        jobs.into_par_iter()
+            .map(|(sid, list, text, owner)| {
+                let mut text = text.to_string();
+                for &pi in list {
+                    let p = &t.patches[pi];
+                    if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
+                        match crate::disp_make::rewrite_disp(&text, p) {
+                            Some(x) => text = x,
+                            None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+                        }
                     }
+                    text = write_patch(&text, p);
+                    text = crate::paint::set_material_sized(&text, p.side, &p.material, keep);
                 }
-                text = write_patch(&text, p);
-                text = crate::paint::set_material_sized(&text, t.patches[pi].side, &t.patches[pi].material, keep);
-            }
-            solids.push((*sid, Some(text), owner.clone()));
-        }
-    }
+                (sid, Some(text), owner.clone())
+            })
+            .collect()
+    };
     if let Err(e) = crate::editor::apply_mixed_stroke(world, label, Vec::new(), solids, id) {
         crate::wlog!("рельеф: {e}");
     }

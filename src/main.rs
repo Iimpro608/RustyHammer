@@ -82,6 +82,7 @@ mod sculpt;
 mod water;
 mod points;
 mod shape;
+mod road;
 mod disp_stale;
 mod disp_make;
 mod disp_new;

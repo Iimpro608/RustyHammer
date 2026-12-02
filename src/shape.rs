@@ -1,0 +1,2419 @@
+//! Things placed by points ([`crate::points`]): water (a river along an open line, a lake inside a closed
+//! outline) and a level patch of ground inside an outline.
+//!
+//! Water: the bed is dug into the terrain along the shape, the banks get the bank texture, and the surface is
+//! made of convex water brushes (water on top, nodraw elsewhere) that follow the shape and reach `margin`
+//! under the banks, so their edge never shows. One level per body. The shape is kept on an `info_null`
+//! (vbsp drops it) with the ids of the brushes it made: selecting the water shows its points again, and moving
+//! one rebuilds the body as one undo step.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::actions::{Action, ActionResult};
+use crate::brush::V3;
+use crate::brushes::{BrushReq, BrushSel, Brushes};
+use crate::doc::{Ent, SolidOwner};
+use crate::editor::{self, Editor, ViewState};
+use crate::paint::{Palette, Plan};
+use crate::points::{self, Event, Points};
+use crate::scene::{to_bevy32, to_source};
+use crate::terrain::Terrain;
+use crate::ui::theme;
+
+pub const KEY: &str = "rh_shape";
+const PTS_KEY: &str = "rh_pts";
+const IDS_KEY: &str = "rh_ids";
+/// vbsp refuses longer values; longer lists go on in `<key>_2`, `<key>_3`…
+const VALUE_MAX: usize = 900;
+
+pub const WIDTH: std::ops::RangeInclusive<f64> = 64.0..=2048.0;
+pub const DEPTH: std::ops::RangeInclusive<f64> = 24.0..=1024.0;
+/// Spacing of the samples along the curve.
+const STEP: f64 = 16.0;
+/// Length of one water piece along a river.
+const PIECE: f64 = 128.0;
+/// The water's level when taken from the ground sits this far under the lowest point of the line.
+const SINK: f64 = 4.0;
+/// The ground at the edge of the water brushes stands this far over the water.
+const LIFT: f64 = 12.0;
+/// Ground further than this from the level in height is another layer (a cave, a cliff top) and is not touched.
+const BAND: f64 = 4096.0;
+const MAX_POINTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum What {
+    #[default]
+    Water,
+    Flat,
+    Fence,
+    /// An outline handed to «Заселить» (plants inside it).
+    Plants,
+    Road,
+}
+
+impl What {
+    pub fn code(self) -> &'static str {
+        match self {
+            What::Water => "water",
+            What::Flat => "flat",
+            What::Fence => "fence",
+            What::Plants => "plants",
+            What::Road => "road",
+        }
+    }
+
+    fn label(self, closed: bool) -> &'static str {
+        match (self, closed) {
+            (What::Water, false) => "Река",
+            (What::Water, true) => "Озеро",
+            (What::Flat, _) => "Ровная площадка",
+            (What::Fence, _) => "Ограда",
+            (What::Plants, _) => "Растения",
+            (What::Road, _) => "Дорога",
+        }
+    }
+}
+
+/// Bank steepness: how far from the water's edge the bed reaches its full depth, in depths.
+pub const BANKS: [(&str, f64); 3] = [("пологий", 4.0), ("обычный", 2.0), ("крутой", 1.0)];
+
+/// Everything that makes one thing: what is made of which points, and its settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub what: What,
+    pub pts: Vec<V3>,
+    pub widths: Vec<f64>,
+    pub closed: bool,
+    pub depth: f64,
+    pub bank: usize,
+    /// None: from the ground (water: under the lowest point of the line; level patch: the mean height).
+    pub level: Option<f64>,
+    /// A road's surface ([`crate::road::SURFACES`]) and edge ([`crate::road::EDGES`]).
+    pub mat: usize,
+    pub edge: usize,
+}
+
+#[derive(Resource)]
+pub struct ShapeDraw {
+    pub armed: bool,
+    pub what: What,
+    pub pts: Points,
+    pub width: f64,
+    pub road_width: f64,
+    pub depth: f64,
+    pub bank: usize,
+    pub level: Option<f64>,
+    pub mat: usize,
+    pub edge: usize,
+    pub cur: Option<V3>,
+    /// The selected thing made by points: its info_null, its spec and its brushes; `edit` are its points.
+    pub sel: Option<(u64, Spec, Vec<u64>)>,
+    pub edit: Points,
+    /// (first selected id, document revision, how many selected) the selection was last read at.
+    sel_key: Option<(u64, u64, usize)>,
+    /// Ground under the shape before the thing was first made, per record: a rebuild puts it back first.
+    /// Kept for the session only; after reopening, a rebuild fills the old bed back up to the height the old level was
+    /// taken from.
+    originals: HashMap<u64, Orig>,
+    pub warn: Vec<String>,
+    pub last: Option<String>,
+    pub report: serde_json::Value,
+    /// Segment lengths on screen (egui points) for the overlay.
+    pub labels: Vec<([f32; 2], String)>,
+    /// What the shape will make, for the preview: lines in Source units.
+    ghost: Vec<Vec<V3>>,
+    drape: Vec<Vec<V3>>,
+    pts_px: Vec<Option<[f32; 2]>>,
+    ghost_key: Option<(Points, u64)>,
+    clock: Option<std::time::Instant>,
+}
+
+impl Default for ShapeDraw {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            what: What::Water,
+            pts: Points::new(false),
+            width: 320.0,
+            road_width: crate::road::DEFAULT_WIDTH,
+            depth: 96.0,
+            bank: 1,
+            level: None,
+            mat: 0,
+            edge: 0,
+            cur: None,
+            sel: None,
+            edit: Points::default(),
+            sel_key: None,
+            originals: HashMap::new(),
+            warn: Vec::new(),
+            last: None,
+            report: serde_json::Value::Null,
+            labels: Vec::new(),
+            ghost: Vec::new(),
+            drape: Vec::new(),
+            pts_px: Vec::new(),
+            ghost_key: None,
+            clock: None,
+        }
+    }
+}
+
+impl ShapeDraw {
+    fn now(&mut self) -> f64 {
+        self.clock.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64()
+    }
+
+    fn spec(&self) -> Spec {
+        Spec {
+            what: self.what,
+            pts: self.pts.pts.clone(),
+            widths: self.pts.widths.clone(),
+            closed: self.pts.closed && self.what != What::Road,
+            depth: self.depth,
+            bank: self.bank,
+            level: if self.what == What::Road { None } else { self.level },
+            mat: self.mat,
+            edge: self.edge,
+        }
+    }
+
+    /// A road is a line: a click on its first point is a point there, not a closed ring.
+    fn closes(&self) -> bool {
+        self.what != What::Road
+    }
+
+    /// The width a new point gets.
+    fn new_width(&self) -> f64 {
+        if self.what == What::Road { self.road_width } else { self.width }
+    }
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct ShapeReq {
+    pub op: String,
+    #[serde(default)]
+    pub what: Option<What>,
+    /// make: the points (Source), each optionally with its width as a fourth number.
+    #[serde(default)]
+    pub pts: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub closed: Option<bool>,
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub depth: Option<f64>,
+    #[serde(default)]
+    pub bank: Option<usize>,
+    #[serde(default)]
+    pub level: Option<f64>,
+    /// A road's surface and edge, by their place in [`crate::road::SURFACES`] and [`crate::road::EDGES`].
+    #[serde(default)]
+    pub mat: Option<usize>,
+    #[serde(default)]
+    pub edge: Option<usize>,
+    /// probe: points (x, y) whose ground, water and inside-ness are wanted.
+    #[serde(default)]
+    pub at: Option<Vec<[f64; 2]>>,
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct ShapeLines;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(ShapeLines, GizmoConfig { depth_bias: -0.002, line: GizmoLineConfig { width: 2.5, ..default() }, ..default() });
+    app.init_resource::<ShapeDraw>().add_systems(Update, (selected, (ghost_plan, labels, draw).chain()));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the shape in plan
+
+/// The water or patch outline in plan: a band along a line, or a polygon.
+pub enum Outline {
+    /// `knot`: the sample is one of the clicked points.
+    Strip { s: Vec<V3>, half: Vec<f64>, knot: Vec<bool> },
+    Area { poly: Vec<[f64; 2]> },
+}
+
+impl Outline {
+    pub fn of(spec: &Spec) -> Option<Outline> {
+        if spec.closed {
+            if spec.pts.len() < 3 {
+                return None;
+            }
+            let c = points::curve(&spec.pts, &[], true, STEP * 4.0);
+            let mut poly: Vec<[f64; 2]> = c.iter().map(|(p, _)| [p[0], p[1]]).collect();
+            if points::area(&poly) < 0.0 {
+                poly.reverse();
+            }
+            (points::area(&poly) > 256.0).then_some(Outline::Area { poly })
+        } else {
+            if spec.pts.len() < 2 {
+                return None;
+            }
+            let c = points::curve(&spec.pts, &spec.widths, false, STEP);
+            let s: Vec<V3> = c.iter().map(|x| x.0).collect();
+            // a road's outline takes in its kerbs or shoulders: the ground is levelled under them too
+            let edge = if spec.what == What::Road { crate::road::edge_width(spec.edge) } else { 0.0 };
+            let half: Vec<f64> = c.iter().map(|x| x.1.max(16.0) / 2.0 + edge).collect();
+            let knot = s.iter().map(|p| spec.pts.iter().any(|q| (q[0] - p[0]).abs() < 1e-6 && (q[1] - p[1]).abs() < 1e-6)).collect();
+            Some(Outline::Strip { s, half, knot })
+        }
+    }
+
+    /// Distance from the outline's edge, positive inside. A river's ends are cut square.
+    pub fn signed(&self, x: f64, y: f64) -> f64 {
+        match self {
+            Outline::Area { poly } => points::signed_poly(poly, x, y),
+            Outline::Strip { s, half, .. } => {
+                let (d, i) = crate::trail::nearest(s, x, y);
+                let mut v = half[i] - d;
+                let n = s.len();
+                if n >= 2 {
+                    let along = |a: V3, b: V3| {
+                        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                        let l = (dx * dx + dy * dy).sqrt().max(1e-9);
+                        (x - a[0]) * dx / l + (y - a[1]) * dy / l
+                    };
+                    v = v.min(along(s[0], s[1])).min(along(s[n - 1], s[n - 2]));
+                }
+                v
+            }
+        }
+    }
+
+    pub fn bbox(&self) -> [f64; 4] {
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut add = |x: f64, y: f64, r: f64| {
+            b[0] = b[0].min(x - r);
+            b[1] = b[1].min(y - r);
+            b[2] = b[2].max(x + r);
+            b[3] = b[3].max(y + r);
+        };
+        match self {
+            Outline::Area { poly } => poly.iter().for_each(|p| add(p[0], p[1], 0.0)),
+            Outline::Strip { s, half, .. } => s.iter().zip(half).for_each(|(p, h)| add(p[0], p[1], *h)),
+        }
+        b
+    }
+
+    /// Plan area inside the outline.
+    pub fn area(&self) -> f64 {
+        match self {
+            Outline::Area { poly } => points::area(poly).abs(),
+            Outline::Strip { .. } => {
+                let b = self.bbox();
+                let g = 16.0;
+                let (mut n, mut y) = (0usize, b[1] + g / 2.0);
+                while y < b[3] {
+                    let mut x = b[0] + g / 2.0;
+                    while x < b[2] {
+                        if self.signed(x, y) > 0.0 {
+                            n += 1;
+                        }
+                        x += g;
+                    }
+                    y += g;
+                }
+                n as f64 * g * g
+            }
+        }
+    }
+
+    /// Where the ground is probed for the water's level: a river's middle line, a lake's shore.
+    fn probes(&self) -> Vec<[f64; 2]> {
+        match self {
+            Outline::Area { poly } => poly.clone(),
+            Outline::Strip { s, .. } => s.iter().map(|p| [p[0], p[1]]).collect(),
+        }
+    }
+
+    /// The edge `grow` units outside the outline, for the preview.
+    fn edges(&self, grow: f64) -> Vec<Vec<[f64; 2]>> {
+        match self {
+            Outline::Area { poly } => {
+                let mut p = grown(poly, grow);
+                p.push(p[0]);
+                vec![p]
+            }
+            Outline::Strip { s, half, .. } => {
+                let (l, r) = sides(s, half, grow);
+                let mut ring = l.clone();
+                ring.extend(r.iter().rev());
+                ring.push(l[0]);
+                vec![ring]
+            }
+        }
+    }
+
+    /// Convex pieces covering the outline grown by `grow`, corners on whole units.
+    pub fn pieces(&self, grow: f64) -> Vec<Vec<[f64; 2]>> {
+        let r = |p: [f64; 2]| [p[0].round(), p[1].round()];
+        match self {
+            Outline::Area { poly } => {
+                let g: Vec<[f64; 2]> = grown(poly, grow).into_iter().map(r).collect();
+                points::convex_pieces(&g)
+            }
+            Outline::Strip { s, half, knot } => {
+                // a piece every PIECE along, and one ends at every clicked point: moving a point then leaves
+                // the pieces of the far stretches as they were
+                let mut keep = vec![0usize];
+                let mut run = 0.0;
+                for i in 1..s.len() {
+                    run += ((s[i][0] - s[i - 1][0]).powi(2) + (s[i][1] - s[i - 1][1]).powi(2)).sqrt();
+                    if run >= PIECE || knot[i] || i + 1 == s.len() {
+                        keep.push(i);
+                        run = 0.0;
+                    }
+                }
+                let (l, rr) = sides(s, half, grow);
+                let mut out = Vec::new();
+                for w in keep.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let quad = vec![r(rr[a]), r(rr[b]), r(l[b]), r(l[a])];
+                    if points::convex(&quad) {
+                        out.push(quad);
+                        continue;
+                    }
+                    // a tight bend folds the inner side: the quad goes in as triangles of both diagonals, so the
+                    // water still covers it (overlapping water brushes are fine for the compiler)
+                    for t in [vec![quad[0], quad[1], quad[2]], vec![quad[0], quad[2], quad[3]], vec![quad[0], quad[1], quad[3]], vec![quad[1], quad[2], quad[3]]] {
+                        if points::convex(&t) && points::area(&t).abs() > 64.0 && out.len() < 4096 && !out.iter().any(|o: &Vec<[f64; 2]>| o == &t) {
+                            out.push(t);
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// The two edges of a band `grow` units wider than its half widths; the ends pushed out by `grow` too.
+fn sides(s: &[V3], half: &[f64], grow: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let n = s.len();
+    let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for i in 0..n {
+        let (a, b) = (s[i.saturating_sub(1)], s[(i + 1).min(n - 1)]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+        let (tx, ty) = (dx / len, dy / len);
+        let h = half[i] + grow;
+        let mut p = [s[i][0], s[i][1]];
+        if i == 0 {
+            p = [p[0] - tx * grow, p[1] - ty * grow];
+        } else if i + 1 == n {
+            p = [p[0] + tx * grow, p[1] + ty * grow];
+        }
+        l.push([p[0] - ty * h, p[1] + tx * h]);
+        r.push([p[0] + ty * h, p[1] - tx * h]);
+    }
+    (l, r)
+}
+
+/// A counter-clockwise polygon pushed out by `d` along its corners' bisectors; the polygon itself when that
+/// folds it.
+fn grown(poly: &[[f64; 2]], d: f64) -> Vec<[f64; 2]> {
+    let n = poly.len();
+    if d <= 0.0 || n < 3 {
+        return poly.to_vec();
+    }
+    let out: Vec<[f64; 2]> = (0..n)
+        .map(|i| {
+            let (a, b, c) = (poly[(i + n - 1) % n], poly[i], poly[(i + 1) % n]);
+            let e = |p: [f64; 2], q: [f64; 2]| {
+                let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                let l = (dx * dx + dy * dy).sqrt().max(1e-9);
+                [dy / l, -dx / l]
+            };
+            let (n1, n2) = (e(a, b), e(b, c));
+            let m = [n1[0] + n2[0], n1[1] + n2[1]];
+            let ml = (m[0] * m[0] + m[1] * m[1]).sqrt().max(1e-9);
+            let cos = ((m[0] * n1[0] + m[1] * n1[1]) / ml).max(0.5);
+            [b[0] + m[0] / ml * d / cos, b[1] + m[1] / ml * d / cos]
+        })
+        .collect();
+    // pushed out, a simple polygon only grows: a smaller one has folded somewhere
+    if points::area(&out) > points::area(poly) && simple(&out) { out } else { poly.to_vec() }
+}
+
+fn simple(p: &[[f64; 2]]) -> bool {
+    let n = p.len();
+    let x = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    for i in 0..n {
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            let (a, b, c, d) = (p[i], p[(i + 1) % n], p[j], p[(j + 1) % n]);
+            if x(a, b, c) * x(a, b, d) < 0.0 && x(c, d, a) * x(c, d, b) < 0.0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn smooth(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// the record on the info_null
+
+fn put_long(e: &mut Ent, key: &str, v: &str) {
+    let mut k = 1;
+    let mut rest = v;
+    loop {
+        let cut = if rest.len() <= VALUE_MAX { rest.len() } else { rest[..VALUE_MAX].rfind(';').map_or(VALUE_MAX, |c| c + 1) };
+        let name = if k == 1 { key.to_string() } else { format!("{key}_{k}") };
+        e.set(&name, &rest[..cut]);
+        rest = &rest[cut..];
+        k += 1;
+        if rest.is_empty() {
+            break;
+        }
+    }
+    // a shorter list leaves no tail from a longer one
+    while e.get(&format!("{key}_{k}")).is_some() {
+        e.remove(&format!("{key}_{k}"));
+        k += 1;
+    }
+}
+
+fn get_long(e: &Ent, key: &str) -> String {
+    let mut v = e.get(key).unwrap_or("").to_string();
+    let mut k = 2;
+    while let Some(x) = e.get(&format!("{key}_{k}")) {
+        v.push_str(x);
+        k += 1;
+    }
+    v
+}
+
+fn fmt(v: f64) -> String {
+    crate::doc::fmt_num((v * 10.0).round() as f32 / 10.0)
+}
+
+pub fn record(spec: &Spec, ids: &[u64], level: f64, margin: f64, origin: V3) -> Ent {
+    let mut e = Ent { kv: vec![("classname".into(), "info_null".into())], subs: String::new() };
+    e.set("origin", format!("{} {} {}", fmt(origin[0]), fmt(origin[1]), fmt(origin[2])));
+    let mut head = format!(
+        "{} closed={} depth={} bank={} level={} auto={} margin={}",
+        spec.what.code(),
+        spec.closed as u8,
+        fmt(spec.depth),
+        spec.bank,
+        fmt(level),
+        spec.level.is_none() as u8,
+        fmt(margin)
+    );
+    if spec.what == What::Road {
+        head.push_str(&format!(" mat={} edge={}", spec.mat, spec.edge));
+    }
+    e.set(KEY, head);
+    let pts: Vec<String> = spec.pts.iter().zip(&spec.widths).map(|(p, w)| format!("{} {} {} {};", fmt(p[0]), fmt(p[1]), fmt(p[2]), fmt(*w))).collect();
+    put_long(&mut e, PTS_KEY, &pts.concat());
+    let ids: Vec<String> = ids.iter().map(|i| format!("{i};")).collect();
+    put_long(&mut e, IDS_KEY, &ids.concat());
+    e
+}
+
+/// (spec, ids, level the thing was made at, margin) from a record.
+pub fn parse(e: &Ent) -> Option<(Spec, Vec<u64>, f64, f64)> {
+    let head = e.get(KEY)?;
+    let mut it = head.split_whitespace();
+    let what = match it.next()? {
+        "water" => What::Water,
+        "flat" => What::Flat,
+        "road" => What::Road,
+        _ => return None,
+    };
+    let kv: HashMap<&str, f64> = it.filter_map(|t| t.split_once('=')).filter_map(|(k, v)| Some((k, v.parse().ok()?))).collect();
+    let mut pts = Vec::new();
+    let mut widths = Vec::new();
+    for p in get_long(e, PTS_KEY).split(';').filter(|s| !s.trim().is_empty()) {
+        let v: Vec<f64> = p.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if v.len() < 3 {
+            return None;
+        }
+        pts.push([v[0], v[1], v[2]]);
+        widths.push(v.get(3).copied().unwrap_or(0.0));
+    }
+    let ids: Vec<u64> = get_long(e, IDS_KEY).split(';').filter_map(|x| x.trim().parse().ok()).collect();
+    let level = *kv.get("level")?;
+    let spec = Spec {
+        what,
+        pts,
+        widths,
+        closed: kv.get("closed").copied().unwrap_or(0.0) > 0.5,
+        depth: kv.get("depth").copied().unwrap_or(96.0),
+        bank: kv.get("bank").copied().unwrap_or(1.0) as usize,
+        level: (kv.get("auto").copied().unwrap_or(1.0) < 0.5).then_some(level),
+        mat: (kv.get("mat").copied().unwrap_or(0.0) as usize).min(crate::road::SURFACES.len() - 1),
+        edge: (kv.get("edge").copied().unwrap_or(0.0) as usize).min(crate::road::EDGES.len() - 1),
+    };
+    Some((spec, ids, level, kv.get("margin").copied().unwrap_or(64.0)))
+}
+
+/// The map text for the compilers: the records are the editor's own and stay out of the game.
+pub fn strip_records(text: &str) -> String {
+    if !text.contains(KEY) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut block = String::new();
+    let mut inside = false;
+    let mut depth = 0i32;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\r', '\n']);
+        if !inside && bare == "entity" {
+            inside = true;
+            depth = 0;
+            block.clear();
+        }
+        if inside {
+            block.push_str(line);
+            match bare.trim() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            if bare.trim() == "}" && depth == 0 {
+                inside = false;
+                if !block.contains(&format!("\"{KEY}\"")) {
+                    out.push_str(&block);
+                }
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if inside {
+        out.push_str(&block);
+    }
+    out
+}
+
+/// A body of water made by points, as the water card shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardInfo {
+    pub closed: bool,
+    pub points: usize,
+    /// Along the line for a river, round the shore for a lake.
+    pub length: f64,
+    pub width: f64,
+    pub depth: f64,
+    pub bank: usize,
+    pub level: f64,
+}
+
+pub fn card_info(ed: &Editor, id: u64) -> Option<CardInfo> {
+    let (rid, s, _) = record_of(ed, id)?;
+    let level = ed.doc.get(rid).and_then(parse).map(|(_, _, l, _)| l)?;
+    if s.what != What::Water {
+        return None;
+    }
+    let c = points::curve(&s.pts, &s.widths, s.closed, 32.0);
+    let mut length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
+    if s.closed && c.len() > 2 {
+        let (a, b) = (c[c.len() - 1].0, c[0].0);
+        length += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    }
+    let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
+    Some(CardInfo { closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level })
+}
+
+/// The record whose thing includes brush `id` or which is `id` itself.
+pub fn record_of(ed: &Editor, id: u64) -> Option<(u64, Spec, Vec<u64>)> {
+    if let Some(e) = ed.doc.get(id).filter(|e| e.get(KEY).is_some()) {
+        return parse(e).map(|(s, ids, _, _)| (id, s, ids));
+    }
+    let key = format!("{id};");
+    ed.doc.points().filter(|(_, e)| e.get(KEY).is_some()).find(|(_, e)| {
+        let v = get_long(e, IDS_KEY);
+        v.starts_with(&key) || v.contains(&format!(";{key}"))
+    }).and_then(|(rid, e)| parse(e).map(|(s, ids, _, _)| (rid, s, ids)))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// making it
+
+/// Horizontal distance between neighbouring vertices of a face.
+fn spacing(p: &crate::terrain::Patch) -> f64 {
+    let n = p.n.max(2);
+    let (a, b) = (p.pos[0], p.pos[n - 1]);
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / (n - 1) as f64
+}
+
+/// The level the water takes from the ground: under the lowest ground along the probes.
+fn ground_level(t: &Terrain, o: &Outline, near: f64) -> Option<f64> {
+    o.probes().iter().filter_map(|p| t.height_at(p[0], p[1], near)).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.min(z)))).map(|z| (z - SINK).round())
+}
+
+/// The mean ground height inside an outline (a level patch's default).
+fn mean_level(t: &Terrain, o: &Outline, near: f64) -> Option<f64> {
+    let b = o.bbox();
+    let g = ((b[2] - b[0]).max(b[3] - b[1]) / 24.0).max(16.0);
+    let (mut s, mut n) = (0.0, 0usize);
+    let mut y = b[1] + g / 2.0;
+    while y < b[3] {
+        let mut x = b[0] + g / 2.0;
+        while x < b[2] {
+            if o.signed(x, y) > 0.0 {
+                if let Some(z) = t.height_at(x, y, near) {
+                    s += z;
+                    n += 1;
+                }
+            }
+            x += g;
+        }
+        y += g;
+    }
+    (n > 0).then(|| (s / n as f64).round())
+}
+
+/// Things standing where the water or the levelled patch goes: they are left as they are and named. Blocks in
+/// `skip` and those whose top is no higher than `floor` (what a road lies on) do not count.
+fn crossing(world: &World, o: &Outline, reach: f64, z0: f64, z1: f64, skip: &[u64], floor: f64) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let b = o.bbox();
+    let near = |x: f64, y: f64| x > b[0] - reach && x < b[2] + reach && y > b[1] - reach && y < b[3] + reach && o.signed(x, y) > -reach;
+    let ed = world.resource::<Editor>();
+    for (_, e) in ed.doc.points() {
+        let c = e.class();
+        if e.get(KEY).is_some() || c.starts_with("light") || c == "info_null" || c.starts_with("env_") || c.starts_with("info_") {
+            continue;
+        }
+        let Some(o) = e.get("origin").map(|s| s.split_whitespace().filter_map(|v| v.parse::<f64>().ok()).collect::<Vec<_>>()).filter(|v| v.len() == 3) else { continue };
+        if o[2] > z0 - 64.0 && o[2] < z1 + 256.0 && near(o[0], o[1]) {
+            let n = e.get("model").map_or(c.to_string(), |m| m.rsplit('/').next().unwrap_or(m).trim_end_matches(".mdl").to_string());
+            names.push(n);
+        }
+    }
+    let br = world.resource::<Brushes>();
+    let mut blocks = 0;
+    for (id, i) in &br.info {
+        let g = &i.geo;
+        if g.water || g.disp || g.tools || br.hidden.contains(id) || g.hi[2] < z0 - 64.0 || g.lo[2] > z1 + 256.0 || g.hi[2] <= floor || skip.contains(id) {
+            continue;
+        }
+        let c = [(g.lo[0] + g.hi[0]) / 2.0, (g.lo[1] + g.hi[1]) / 2.0];
+        if [c, [g.lo[0], g.lo[1]], [g.hi[0], g.hi[1]], [g.lo[0], g.hi[1]], [g.hi[0], g.lo[1]]].iter().any(|p| near(p[0], p[1])) {
+            blocks += 1;
+        }
+    }
+    if blocks > 0 {
+        names.push(crate::names::count(blocks, "блок", "блока", "блоков"));
+    }
+    names
+}
+
+fn crossing_words(what: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut uniq: Vec<&String> = names.iter().collect();
+    uniq.sort();
+    uniq.dedup();
+    let list: Vec<&str> = uniq.iter().take(4).map(|s| s.as_str()).collect();
+    Some(format!(
+        "{what} проходит через {}: {}{}. Они остались на месте — передвиньте их или уберите сами.",
+        crate::names::count(names.len(), "вещь", "вещи", "вещей"),
+        list.join(", "),
+        if uniq.len() > 4 { "…" } else { "" }
+    ))
+}
+
+/// A convex prism from `z0` to `z1` over a counter-clockwise polygon: `top` on top, nodraw on the rest.
+pub fn prism_text(sid: u64, side_ids: &[u64], poly: &[[f64; 2]], z0: f64, z1: f64, top: &str, nl: &str) -> String {
+    let f = |v: f64| crate::doc::fmt_num(v as f32);
+    let n = poly.len();
+    let mut sides: Vec<(String, &str, &str, &str)> = Vec::new();
+    // the plane's normal is (p3 − p1) × (p2 − p1): the top's points go clockwise seen from above
+    let (a, b, c) = (poly[0], poly[1], poly[2]);
+    sides.push((format!("({} {} {}) ({} {} {}) ({} {} {})", f(a[0]), f(a[1]), f(z1), f(c[0]), f(c[1]), f(z1), f(b[0]), f(b[1]), f(z1)), top, "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"));
+    sides.push((format!("({} {} {}) ({} {} {}) ({} {} {})", f(a[0]), f(a[1]), f(z0), f(b[0]), f(b[1]), f(z0), f(c[0]), f(c[1]), f(z0)), "TOOLS/TOOLSNODRAW", "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"));
+    for i in 0..n {
+        let (p, q) = (poly[i], poly[(i + 1) % n]);
+        let along_x = (q[0] - p[0]).abs() >= (q[1] - p[1]).abs();
+        sides.push((
+            format!("({} {} {}) ({} {} {}) ({} {} {})", f(p[0]), f(p[1]), f(z1), f(q[0]), f(q[1]), f(z1), f(q[0]), f(q[1]), f(z0)),
+            "TOOLS/TOOLSNODRAW",
+            if along_x { "[1 0 0 0] 0.25" } else { "[0 1 0 0] 0.25" },
+            "[0 0 -1 0] 0.25",
+        ));
+    }
+    let mut t = format!("\tsolid{nl}\t{{{nl}\t\t\"id\" \"{sid}\"{nl}");
+    for ((plane, mat, u, v), id) in sides.iter().zip(side_ids) {
+        t.push_str(&format!(
+            "\t\tside{nl}\t\t{{{nl}\t\t\t\"id\" \"{id}\"{nl}\t\t\t\"plane\" \"{plane}\"{nl}\t\t\t\"material\" \"{mat}\"{nl}\t\t\t\"uaxis\" \"{u}\"{nl}\t\t\t\"vaxis\" \"{v}\"{nl}\t\t\t\"rotation\" \"0\"{nl}\t\t\t\"lightmapscale\" \"16\"{nl}\t\t\t\"smoothing_groups\" \"0\"{nl}\t\t}}{nl}"
+        ));
+    }
+    t.push_str(&format!("\t}}{nl}"));
+    t
+}
+
+/// The bank texture: the least green the ground's blends offer (mud, sand, gravel), the darkest on a tie.
+fn bank_swatch(pal: &Palette) -> Option<String> {
+    let green = |s: &crate::paint::Swatch| s.rgb[1] - (s.rgb[0] + s.rgb[2]) / 2.0;
+    let dark = |s: &crate::paint::Swatch| s.rgb.iter().sum::<f32>();
+    pal.swatches.iter().min_by(|a, b| green(a).total_cmp(&green(b)).then(dark(a).total_cmp(&dark(b)))).map(|s| s.tex.clone())
+}
+
+#[derive(Default)]
+struct Ground {
+    moved: usize,
+    painted: usize,
+    bottom: Option<f64>,
+    level: f64,
+    margin: f64,
+    note: Option<String>,
+    /// Heights the ground had before this build moved it, by (brush, side, vertex): the record keeps the
+    /// earliest of them, so a rebuild can put the ground back.
+    origin: Orig,
+    /// Milliseconds from the start at each stage, for the report.
+    times: Vec<(&'static str, u64)>,
+    /// A road: the ground's height under each sample of its middle line once levelled, and whether that
+    /// ground is terrain.
+    profile: Vec<Option<f64>>,
+    soft: Vec<bool>,
+    /// A road on terrain: the cross-sections the ground was levelled to.
+    stations: Vec<crate::road::Station>,
+}
+
+/// A terrain vertex: (brush, side, power, index).
+type Vkey = (u64, usize, u32, usize);
+
+/// The ground a record found before it was first built: heights per vertex, material and blend per patch.
+#[derive(Default, Clone)]
+pub struct Orig {
+    z: HashMap<Vkey, f64>,
+    paint: HashMap<(u64, usize, u32), (String, Vec<f64>)>,
+    /// Material and blend each build left on the patches it painted (undo can bring back any of them): a patch
+    /// showing none of them, nor its original, was repainted by hand, and a rebuild leaves it as it is.
+    wrote: HashMap<(u64, usize, u32), Vec<(String, Vec<f64>)>>,
+    /// Patches repainted by hand after a build: from then on the thing neither paints nor restores them.
+    theirs: BTreeSet<(u64, usize, u32)>,
+}
+
+/// Shapes (and for water paints) the ground for `spec` at `level`, first putting back what the record's last
+/// build changed (`restore`, or for a reopened map the old bed filled to the old bank), as part of undo step `id`.
+/// A road levels the terrain across its width along its middle line; `blocks` is the top of the blocks under
+/// each sample of that line (the road lies on them where they stand over the terrain).
+#[allow(clippy::too_many_arguments)]
+/// The segment of the sampled line `s` nearest (x, y) and how far along it.
+fn along(s: &[V3], x: f64, y: f64) -> (usize, f64) {
+    let mut best = (f64::MAX, 0, 0.0);
+    for i in 0..s.len().saturating_sub(1) {
+        let (a, b) = (s[i], s[i + 1]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let f = (((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy).max(1e-9)).clamp(0.0, 1.0);
+        let d = (a[0] + dx * f - x).powi(2) + (a[1] + dy * f - y).powi(2);
+        if d < best.0 {
+            best = (d, i, f);
+        }
+    }
+    (best.1, best.2)
+}
+
+fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>, near: f64, id: u64, label: &str, restore: Option<(u64, Option<(Outline, f64, f64)>)>, blocks: &[Option<f64>]) -> Ground {
+    let water = spec.what == What::Water;
+    let road = spec.what == What::Road;
+    let mut profile: Vec<Option<f64>> = Vec::new();
+    let mut soft: Vec<bool> = Vec::new();
+    let mut stations: Vec<crate::road::Station> = Vec::new();
+    // a road paints nothing, and the first palette of a session reads every blend material
+    if !road {
+        crate::paint::build(world);
+    }
+    let pairs = world.resource::<Palette>().pairs.clone();
+    let swatch = if water { bank_swatch(world.resource::<Palette>()) } else { None };
+    let run = spec.depth * BANKS[spec.bank.min(2)].1;
+    let b = o.bbox();
+    let known = restore.as_ref().and_then(|(rid, _)| world.resource::<ShapeDraw>().originals.get(rid).cloned());
+    let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
+    let mut origin = Orig { theirs: known.as_ref().map(|m| m.theirs.clone()).unwrap_or_default(), ..Default::default() };
+    // after reopening, the filled old bed stands for the ground that was there
+    let mut filled: HashMap<Vkey, f64> = HashMap::new();
+    let mut pre_paint: HashMap<usize, (String, Vec<f64>)> = HashMap::new();
+    let (mut moved, mut painted) = (0usize, 0usize);
+    let mut note = None;
+    let mut bottom: Option<f64> = None;
+    let mut margin = 32.0;
+    let mut found_level = 0.0;
+    let clock = std::time::Instant::now();
+    let mut times: Vec<(&'static str, u64)> = Vec::new();
+    let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
+        let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
+        // the ground the last build changed goes back first
+        if let Some((_, old)) = &restore {
+            match &known {
+                Some(map) => {
+                    // only patches the old build could have reached
+                    let ob = old.as_ref().map(|(oo, _, om)| {
+                        let b = oo.bbox();
+                        let r = om * 2.0 + 512.0;
+                        [b[0] - r, b[1] - r, b[2] + r, b[3] + r]
+                    });
+                    for (pi, p) in t.patches.iter_mut().enumerate() {
+                        if ob.is_some_and(|b| p.hi[0] < b[0] || p.lo[0] > b[2] || p.hi[1] < b[1] || p.lo[1] > b[3]) {
+                            continue;
+                        }
+                        let key = (p.solid, p.side, p.power);
+                        if origin.theirs.contains(&key) {
+                        } else if repainted(&p.material, &p.alpha, map.paint.get(&key), map.wrote.get(&key)) {
+                            origin.theirs.insert(key);
+                        } else if let Some((m, a)) = map.paint.get(&key) {
+                            if p.material != *m || p.alpha != *a {
+                                pre_paint.entry(pi).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
+                                origin.paint.insert((p.solid, p.side, p.power), (m.clone(), a.clone()));
+                                p.material = m.clone();
+                                p.alpha = a.clone();
+                                tinted.insert(pi);
+                            }
+                        }
+                        for k in 0..p.pos.len() {
+                            if let Some(z) = map.z.get(&(p.solid, p.side, p.power, k)) {
+                                if (p.pos[k][2] - z).abs() > 1e-6 {
+                                    before.entry(pi).or_insert_with(|| p.pos.clone());
+                                    p.set_z(k, *z);
+                                    shaped.insert(pi);
+                                }
+                            }
+                        }
+                    }
+                }
+                // a road's old ground is not known after reopening: what it levelled stays level
+                None if road => {}
+                None => {
+                    if let Some((oo, ol, om)) = old {
+                        let ob = oo.bbox();
+                        for (pi, p) in t.patches.iter_mut().enumerate() {
+                            if p.normal[2] < 0.5 || p.hi[0] < ob[0] - om || p.lo[0] > ob[2] + om || p.hi[1] < ob[1] - om || p.lo[1] > ob[3] + om {
+                                continue;
+                            }
+                            for k in 0..p.pos.len() {
+                                let v = p.pos[k];
+                                if (v[2] - ol).abs() < BAND && v[2] < ol + SINK && oo.signed(v[0], v[1]) > -om {
+                                    before.entry(pi).or_insert_with(|| p.pos.clone());
+                                    p.set_z(k, ol + SINK);
+                                    filled.insert((p.solid, p.side, p.power, k), ol + SINK);
+                                    shaped.insert(pi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let level = level.or_else(|| match spec.what {
+            What::Water => ground_level(&t, o, near),
+            What::Flat => mean_level(&t, o, near),
+            What::Fence | What::Plants | What::Road => None,
+        })
+        .or(restore.as_ref().and_then(|r| r.1.as_ref().map(|x| x.1)))
+        .unwrap_or(near.round());
+        found_level = level;
+        let sp = t.patches.iter().filter(|p| p.normal[2] >= 0.5 && p.hi[0] > b[0] && p.lo[0] < b[2] && p.hi[1] > b[1] && p.lo[1] < b[3]).map(spacing).fold(0.0, f64::max);
+        margin = (2.0 * sp).clamp(32.0, 256.0);
+        let levee = margin.max(64.0);
+        let blend = (2.0 * sp).max(64.0);
+        let reach = if water { margin + levee } else { blend };
+        if road {
+            if let Outline::Strip { s, half, knot } = o {
+                let n = s.len();
+                let width = spec.widths.iter().sum::<f64>() / spec.widths.len().max(1) as f64;
+                let terr: Vec<Option<f64>> = s.iter().map(|p| t.height_at(p[0], p[1], p[2])).collect();
+                // where blocks stand over the terrain (a bridge, a floor), the road lies on them
+                soft = (0..n).map(|i| match (terr[i], blocks.get(i).copied().flatten()) {
+                    (Some(h), Some(b)) => b <= h + 8.0,
+                    (Some(_), None) => true,
+                    _ => false,
+                }).collect();
+                let raw: Vec<Option<f64>> = (0..n).map(|i| if soft[i] { terr[i] } else { blocks.get(i).copied().flatten() }).collect();
+                let filled = fill_gaps(&raw).unwrap_or_else(|| vec![near; n]);
+                let even = crate::trail::even(&filled, width);
+                // the smoothed ground cut into the road's straight pieces, and the pieces laid: the ground is then
+                // levelled to them, so it lies flush under every piece however long, and tilted where a piece on
+                // a slope in a bend tilts
+                let fine: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], if soft[i] { even[i] } else { filled[i] }]).collect();
+                let edge_w = crate::road::edge_width(spec.edge);
+                let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
+                let cuts = crate::road::keep(&fine, &road_half, knot, &soft);
+                let goal = crate::road::profile_of(&fine, &cuts);
+                let laid: Vec<V3> = (0..n).map(|i| [s[i][0], s[i][1], goal[i]]).collect();
+                stations = crate::road::stations_at(&laid, &road_half, &soft, &cuts);
+                let pieces = crate::road::tris(&stations, spec.mat, spec.edge);
+                let under = crate::road::Under::new(&pieces);
+                profile = (0..n).map(|i| raw[i].map(|b| if soft[i] { goal[i] } else { b })).collect();
+                // flat across the road and one ground square beyond it, so no square that reaches under the
+                // road leans; then eased into the slope
+                let flat = sp;
+                let ease = (2.0 * sp).max(128.0);
+                let r = flat + ease;
+                for (pi, p) in t.patches.iter_mut().enumerate() {
+                    if p.normal[2] < 0.5 || p.hi[0] < b[0] - r || p.lo[0] > b[2] + r || p.hi[1] < b[1] - r || p.lo[1] > b[3] + r {
+                        continue;
+                    }
+                    let old = before.get(&pi).cloned().unwrap_or_else(|| p.pos.clone());
+                    for k in 0..p.pos.len() {
+                        let v = p.pos[k];
+                        let sg = o.signed(v[0], v[1]);
+                        if sg < -r {
+                            continue;
+                        }
+                        let (i, f) = along(s, v[0], v[1]);
+                        let j = (i + 1).min(n - 1);
+                        let gz = under.z(v[0], v[1], flat + 1.0).unwrap_or(goal[i] + (goal[j] - goal[i]) * f);
+                        // a cliff top or a cave floor far over or under the road is another layer
+                        if !soft[i] || !soft[j] || (v[2] - gz).abs() > 1024.0 {
+                            continue;
+                        }
+                        let w = if sg >= -flat { 1.0 } else { smooth(-r, -flat, sg) };
+                        let nz = v[2] + (gz - v[2]) * w;
+                        if (nz - v[2]).abs() > 1e-6 {
+                            before.entry(pi).or_insert_with(|| old.clone());
+                            p.set_z(k, nz);
+                            moved += 1;
+                            shaped.insert(pi);
+                        }
+                    }
+                }
+            }
+        }
+        for (pi, p) in t.patches.iter_mut().enumerate().filter(|_| !road) {
+            if p.normal[2] < 0.5 || p.hi[0] < b[0] - reach || p.lo[0] > b[2] + reach || p.hi[1] < b[1] - reach || p.lo[1] > b[3] + reach {
+                continue;
+            }
+            let old = before.get(&pi).cloned().unwrap_or_else(|| p.pos.clone());
+            let mut weights: Vec<(usize, f64)> = Vec::new();
+            for k in 0..p.pos.len() {
+                let v = p.pos[k];
+                if (v[2] - level).abs() > BAND {
+                    continue;
+                }
+                let s = o.signed(v[0], v[1]);
+                if s < -reach {
+                    continue;
+                }
+                let z = v[2];
+                let nz = if water {
+                    // the shore is the outline: the ground crosses the level at s = 0
+                    if s >= 0.0 {
+                        z.min(level - 1.0 - (spec.depth - 1.0) * smooth(0.0, run.max(1.0), s))
+                    } else if s >= -margin {
+                        level + LIFT * (-s / margin)
+                    } else {
+                        z + (level + LIFT - z).max(0.0) * smooth(-margin - levee, -margin, s)
+                    }
+                } else if s >= 0.0 {
+                    level
+                } else {
+                    z + (level - z) * smooth(-blend, 0.0, s)
+                };
+                if (nz - z).abs() > 1e-6 {
+                    before.entry(pi).or_insert_with(|| old.clone());
+                    p.set_z(k, nz);
+                    moved += 1;
+                    shaped.insert(pi);
+                }
+                if water && s > -margin {
+                    bottom = Some(bottom.map_or(nz, |m: f64| m.min(nz)));
+                }
+                if water {
+                    weights.push((k, smooth(-margin - levee, -margin, s)));
+                }
+            }
+            // a patch repainted by hand since the last build keeps that paint
+            let theirs = origin.theirs.contains(&(p.solid, p.side, p.power));
+            if let Some(sw) = swatch.as_deref().filter(|_| !theirs && weights.iter().any(|w| w.1 > 0.0)) {
+                origin.paint.entry((p.solid, p.side, p.power)).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
+                pre_paint.entry(pi).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
+                let to = match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &[]) {
+                    Plan::Alpha(to) => Some(to),
+                    Plan::Swap { mat, flip, to } => {
+                        p.material = mat;
+                        if flip {
+                            p.alpha.iter_mut().for_each(|a| *a = 255.0 - *a);
+                        }
+                        tinted.insert(pi);
+                        Some(to)
+                    }
+                    Plan::Ask { .. } => None,
+                    Plan::No(why) => {
+                        note.get_or_insert(why);
+                        None
+                    }
+                };
+                if let Some(to) = to {
+                    for (k, w) in weights {
+                        let a = p.alpha[k];
+                        let na = a + (to - a) * w;
+                        if (na - a).abs() > 1e-6 {
+                            p.alpha[k] = na;
+                            painted += 1;
+                            tinted.insert(pi);
+                        }
+                    }
+                }
+            }
+        }
+        // what the ground was before this thing ever touched it
+        for (pi, old) in &before {
+            let p = &t.patches[*pi];
+            for (k, v) in old.iter().enumerate() {
+                let key = (p.solid, p.side, p.power, k);
+                origin.z.insert(key, filled.get(&key).copied().unwrap_or(v[2]));
+            }
+        }
+        // a rebuild puts the old ground back and carves it again: only what ends up different is written
+        shaped.retain(|pi| before.get(pi).is_none_or(|b| b.iter().zip(&t.patches[*pi].pos).any(|(a, c)| (a[2] - c[2]).abs() > 1e-6)));
+        tinted.retain(|pi| pre_paint.get(pi).is_none_or(|(m, a)| *m != t.patches[*pi].material || *a != t.patches[*pi].alpha));
+        before.retain(|pi, _| shaped.contains(pi));
+        times.push(("shape", clock.elapsed().as_millis() as u64));
+        let mut all = if shaped.is_empty() { BTreeSet::new() } else { t.close_seams(&shaped) };
+        if !tinted.is_empty() {
+            let of = |m: &str| crate::paint::pair_of(&pairs, m).map(|q| (q.a.clone(), q.b.clone()));
+            all.extend(t.weld_alpha(&tinted, &of));
+        }
+        all.extend(tinted.iter().copied());
+        // what this build leaves on the patches it painted or put back, seams welded
+        for p in &t.patches {
+            let key = (p.solid, p.side, p.power);
+            if origin.paint.contains_key(&key) || known.as_ref().is_some_and(|m| m.paint.contains_key(&key) && !origin.theirs.contains(&key)) {
+                origin.wrote.insert(key, vec![(p.material.clone(), p.alpha.clone())]);
+            }
+        }
+        all
+    });
+    times.push(("seams", clock.elapsed().as_millis() as u64));
+    if !touched.is_empty() {
+        crate::sculpt::write_as(world, &touched, Some(id), label);
+        times.push(("write", clock.elapsed().as_millis() as u64));
+        if world.resource::<crate::ui::UiState>().terrain.follow && !before.is_empty() {
+            crate::sculpt::follow_ground(world, &before, Some(id), label);
+        }
+        times.push(("follow", clock.elapsed().as_millis() as u64));
+    }
+    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times, profile, soft, stations }
+}
+
+/// Whether a patch showing `mat`/`alpha` was painted by hand after a build: the build painted it (`wrote`)
+/// and it shows neither what any build left there nor what was there before (`orig`, which undo brings back).
+fn repainted(mat: &str, alpha: &[f64], orig: Option<&(String, Vec<f64>)>, wrote: Option<&Vec<(String, Vec<f64>)>>) -> bool {
+    let Some(wrote) = wrote else { return false };
+    let shows = |s: &(String, Vec<f64>)| s.0 == mat && same_blend(&s.1, alpha);
+    !(orig.is_some_and(shows) || wrote.iter().any(shows))
+}
+
+/// Two blends alike within what a save and the seam welding leave of them.
+fn same_blend(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5)
+}
+
+/// Heights with the missing ones taken from their neighbours (straight between, flat past the ends); None
+/// when none is known.
+fn fill_gaps(h: &[Option<f64>]) -> Option<Vec<f64>> {
+    let known: Vec<usize> = (0..h.len()).filter(|&i| h[i].is_some()).collect();
+    let (&first, &last) = (known.first()?, known.last()?);
+    let mut out = vec![0.0; h.len()];
+    for i in 0..h.len() {
+        out[i] = match h[i] {
+            Some(z) => z,
+            None if i < first => h[first].unwrap(),
+            None if i > last => h[last].unwrap(),
+            None => {
+                let a = known[known.partition_point(|&k| k < i) - 1];
+                let b = known[known.partition_point(|&k| k < i)];
+                let f = (i - a) as f64 / (b - a) as f64;
+                h[a].unwrap() + (h[b].unwrap() - h[a].unwrap()) * f
+            }
+        };
+    }
+    Some(out)
+}
+
+/// Makes `spec` as one undo step, or rebuilds the thing of record `rec` with it. Returns the record's id.
+pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, String> {
+    let t0 = std::time::Instant::now();
+    if !matches!(spec.what, What::Fence | What::Plants | What::Road) && (!world.contains_resource::<Terrain>() || world.resource::<Terrain>().patches.is_empty()) {
+        return Err("на этой карте нет рельефа: копать и ровнять нечего".into());
+    }
+    if spec.pts.len() > MAX_POINTS {
+        return Err(format!("не больше {MAX_POINTS} точек"));
+    }
+    if spec.what == What::Plants {
+        if spec.pts.len() < 3 {
+            return Err("для контура нужно три точки".into());
+        }
+        let poly: Vec<[f32; 2]> = spec.pts.iter().map(|p| [p[0] as f32, p[1] as f32]).collect();
+        let mut u = world.resource_mut::<crate::ui::UiState>();
+        let p = u.populate.as_mut().ok_or("откройте «Заселить» в карточке растений")?;
+        p.area = crate::populate::AreaKind::Outline;
+        p.poly = Some(poly);
+        let mut d = world.resource_mut::<ShapeDraw>();
+        d.warn.clear();
+        d.report = json!({"what": "plants", "made": 0});
+        return Ok(0);
+    }
+    if spec.what == What::Fence {
+        let mut line: Vec<[f64; 2]> = spec.pts.iter().map(|p| [p[0], p[1]]).collect();
+        if spec.closed {
+            line.push(line[0]);
+        }
+        let ents = crate::build::fence_line(world, &line)?;
+        let mut d = world.resource_mut::<ShapeDraw>();
+        d.warn.clear();
+        d.report = json!({"what": "fence", "parts": ents, "made": ents.len()});
+        return ents.first().copied().ok_or_else(|| "ограда не построилась".to_string());
+    }
+    if spec.what == What::Road {
+        return make_road(world, spec, rec);
+    }
+    let o = Outline::of(&spec).ok_or("мало точек: для линии нужно две, для контура — три")?;
+    let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len() as f64;
+    // a rebuild measures the ground once the old bed is back, inside shape_ground
+    let level = match (spec.level, rec) {
+        (Some(l), _) => Some(l),
+        (None, Some(_)) => None,
+        (None, None) => {
+            let t = world.resource::<Terrain>();
+            Some(
+                match spec.what {
+                    What::Water => ground_level(t, &o, near),
+                    What::Flat => mean_level(t, &o, near),
+                    What::Fence | What::Plants | What::Road => None,
+                }
+                .ok_or("под точками не нашлось земли")?,
+            )
+        }
+    };
+    let label = spec.what.label(spec.closed);
+    // the record's earlier build: its brushes go, its ground comes back
+    let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
+    let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
+    let id = crate::tools::seed_now();
+    let t_ground = t0.elapsed().as_millis() as u64;
+    let g = shape_ground(world, &spec, &o, level, near, id, label, restore, &[]);
+    let t_shaped = t0.elapsed().as_millis() as u64;
+    let level = g.level;
+    if spec.what == What::Flat && g.moved == 0 && rec.is_none() {
+        return Err("земля здесь уже ровная на этой высоте — менять нечего".into());
+    }
+    let things = crossing(world, &o, if spec.what == What::Water { g.margin } else { 0.0 }, level - spec.depth, level, &[], f64::MIN);
+    let t_cross = t0.elapsed().as_millis() as u64;
+    let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
+    if let Some(n) = g.note.clone() {
+        warn.push(n);
+    }
+    let mut ents: Vec<(u64, Option<Ent>)> = Vec::new();
+    let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
+    // the old build's pieces by their corners: a piece the change did not reach stays as it is
+    let mut reuse: HashMap<Vec<[i64; 2]>, u64> = HashMap::new();
+    let corners = |p: &Vec<[f64; 2]>| p.iter().map(|v| [v[0].round() as i64, v[1].round() as i64]).collect::<Vec<_>>();
+    if let Some((os, ids, ol, om)) = &old {
+        if spec.what == What::Water && *ol == level {
+            if let Some(oo) = Outline::of(os) {
+                let op = oo.pieces(*om);
+                if op.len() == ids.len() {
+                    reuse = op.iter().map(corners).zip(ids.iter().copied()).collect();
+                }
+            }
+        }
+    }
+    let mut made: Vec<u64> = Vec::new();
+    let mut kept: BTreeSet<u64> = BTreeSet::new();
+    if spec.what == What::Water {
+        let pieces = o.pieces(g.margin);
+        if pieces.is_empty() {
+            return Err("из этих точек вода не складывается".into());
+        }
+        let bottom = (g.bottom.unwrap_or(level - spec.depth).min(level - spec.depth) - 16.0).floor();
+        let mat = crate::water::water_material(world);
+        crate::brushes::ensure_material(world, &mat);
+        // a kept piece must also have the same bottom
+        let low: HashMap<u64, f64> = world.get_resource::<Brushes>().map(|b| reuse.values().filter_map(|id| b.info.get(id).map(|i| (*id, i.geo.lo[2]))).collect()).unwrap_or_default();
+        let mut ed = world.resource_mut::<Editor>();
+        let nl = ed.doc.line_break();
+        for poly in &pieces {
+            // same corners, bottom, top (the level checked above) and water material
+            if let Some(&sid) = reuse.get(&corners(poly)).filter(|id| !kept.contains(*id) && low.get(*id).is_some_and(|z| (z - bottom).abs() < 0.5) && ed.doc.solid(**id).is_some_and(|s| s.contains(mat.as_str()))) {
+                kept.insert(sid);
+                made.push(sid);
+                continue;
+            }
+            let sid = ed.doc.alloc_id();
+            let side_ids: Vec<u64> = (0..poly.len() + 2).map(|_| ed.doc.alloc_id()).collect();
+            solids.push((sid, Some(prism_text(sid, &side_ids, poly, bottom, level, &mat, nl)), SolidOwner::World));
+            made.push(sid);
+        }
+        let deep = (g.bottom.unwrap_or(level) - level).abs();
+        if deep > spec.depth * 2.5 {
+            warn.push(format!(
+                "Вода стоит на одном уровне, а земля вдоль неё поднимается: русло местами прорезано на {:.0} м. Разбейте реку на две или задайте уровень выше.",
+                deep / crate::populate::METRE as f64
+            ));
+        }
+    }
+    if let Some((_, ids, _, _)) = &old {
+        let ed = world.resource::<Editor>();
+        for sid in ids.iter().filter(|id| !kept.contains(*id)) {
+            if let Some(owner) = ed.doc.solid_owner(*sid).cloned() {
+                solids.push((*sid, None, owner));
+            }
+        }
+    }
+    let t_pieces = t0.elapsed().as_millis() as u64;
+    let first = spec.pts[0];
+    let rid = rec.unwrap_or_else(|| world.resource_mut::<Editor>().doc.alloc_id());
+    let fresh = record(&spec, &made, level, g.margin, [first[0], first[1], first[2] + 16.0]);
+    // a rebuilt record keeps whatever else was set on it (a name, a group)
+    let e = match rec.and_then(|r| world.resource::<Editor>().doc.get(r).cloned()) {
+        Some(mut kept) => {
+            for k in ["origin", KEY] {
+                kept.set(k, fresh.get(k).unwrap_or_default());
+            }
+            put_long(&mut kept, PTS_KEY, &get_long(&fresh, PTS_KEY));
+            put_long(&mut kept, IDS_KEY, &get_long(&fresh, IDS_KEY));
+            kept
+        }
+        None => fresh,
+    };
+    if spec.what == What::Water || rec.is_some() {
+        ents.push((rid, Some(e)));
+    }
+    if !ents.is_empty() || !solids.is_empty() {
+        editor::apply_mixed_stroke(world, label, ents, solids, Some(id))?;
+    }
+    let t_apply = t0.elapsed().as_millis() as u64;
+    {
+        let mut d = world.resource_mut::<ShapeDraw>();
+        let keep = d.originals.entry(rid).or_default();
+        for (k, z) in g.origin.z {
+            keep.z.entry(k).or_insert(z);
+        }
+        // a patch painted by hand since: its paint is the user's now, not this river's to put back
+        for k in &g.origin.theirs {
+            keep.paint.remove(k);
+            keep.wrote.remove(k);
+            keep.theirs.insert(*k);
+        }
+        for (k, v) in g.origin.paint {
+            keep.paint.entry(k).or_insert(v);
+        }
+        for (k, v) in g.origin.wrote {
+            let w = keep.wrote.entry(k).or_default();
+            w.extend(v);
+            if w.len() > 16 {
+                w.remove(0);
+            }
+        }
+        d.warn = warn.clone();
+        d.report = json!({
+            "made": made.len(), "kept": kept.len(), "record": rid, "level": level, "margin": g.margin, "moved": g.moved, "painted": g.painted,
+            "area": o.area(), "bottom": g.bottom, "warn": warn, "what": spec.what.code(), "closed": spec.closed,
+            "ms": t0.elapsed().as_millis() as u64,
+            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces, "apply": t_apply},
+        });
+        d.sel_key = None;
+    }
+    if spec.what == What::Water {
+        let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(made.clone()), ..Default::default() });
+    }
+    Ok(rid)
+}
+
+/// Lays the road of `spec`, or rebuilds the one of record `rec`, as one undo step: the terrain levelled under
+/// it, its pieces in one func_detail, its record. Returns the record's id.
+fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64, String> {
+    let t0 = std::time::Instant::now();
+    if spec.pts.len() < 2 {
+        return Err("для дороги нужно две точки".into());
+    }
+    spec.closed = false;
+    spec.level = None;
+    spec.mat = spec.mat.min(crate::road::SURFACES.len() - 1);
+    spec.edge = spec.edge.min(crate::road::EDGES.len() - 1);
+    let o = Outline::of(&spec).ok_or("для дороги нужно две точки")?;
+    let Outline::Strip { s, half, knot } = &o else { return Err("для дороги нужно две точки".into()) };
+    let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len() as f64;
+    let label = What::Road.label(false);
+    let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
+    let old_ids: Vec<u64> = old.as_ref().map(|x| x.1.clone()).unwrap_or_default();
+    // the top of the blocks under the line; the road's own old pieces and water are not ground
+    let blocks: Vec<Option<f64>> = match world.get_resource::<Brushes>() {
+        None => vec![None; s.len()],
+        Some(b) => {
+            let mut skip: std::collections::HashSet<u64> = old_ids.iter().copied().collect();
+            skip.extend(b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id));
+            s.iter().map(|p| b.cast([p[0], p[1], p[2] + 256.0], [0.0, 0.0, -1.0], &skip, false, false).map(|(_, t)| p[2] + 256.0 - t).filter(|z| *z > p[2] - 1024.0)).collect()
+        }
+    };
+    let id = crate::tools::seed_now();
+    let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
+    let t_blocks = t0.elapsed().as_millis() as u64;
+    let g = if world.contains_resource::<Terrain>() {
+        shape_ground(world, &spec, &o, Some(near.round()), near, id, label, restore, &blocks)
+    } else {
+        Ground { profile: blocks.clone(), soft: vec![false; s.len()], ..Default::default() }
+    };
+    let t_ground = t0.elapsed().as_millis() as u64;
+    let prof = fill_gaps(&g.profile).ok_or("под точками дороги нет ни земли, ни пола")?;
+    let fine: Vec<V3> = s.iter().zip(&prof).map(|(p, z)| [p[0], p[1], *z]).collect();
+    let edge_w = crate::road::edge_width(spec.edge);
+    let road_half: Vec<f64> = half.iter().map(|h| h - edge_w).collect();
+    let soft = if g.soft.len() == fine.len() { g.soft.clone() } else { vec![false; fine.len()] };
+    // on terrain the ground was levelled to these very pieces
+    let st = if g.stations.is_empty() { crate::road::stations(&fine, &road_half, knot, &soft) } else { g.stations.clone() };
+    let tris = crate::road::tris(&st, spec.mat, spec.edge);
+    if tris.is_empty() {
+        return Err("из этих точек дорога не складывается".into());
+    }
+    let mats: BTreeSet<&'static str> = tris.iter().map(|t| t.mat).collect();
+    for m in &mats {
+        crate::brushes::ensure_material(world, m);
+    }
+    let floor = if soft.iter().all(|x| *x) { f64::MIN } else { blocks.iter().flatten().fold(f64::MAX, |a, b| a.min(*b)) + 8.0 };
+    let (zlo, zhi) = prof.iter().fold((f64::MAX, f64::MIN), |(a, b), z| (a.min(*z), b.max(*z)));
+    let things = crossing(world, &o, 0.0, zlo, zhi, &old_ids, floor);
+    let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
+    let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
+    let mut made: Vec<u64> = Vec::new();
+    let mut kept: BTreeSet<u64> = BTreeSet::new();
+    {
+        let mut ed = world.resource_mut::<Editor>();
+        let nl = ed.doc.line_break();
+        // the old pieces by their shape: one that came out the same stays as it is
+        let mut reuse: HashMap<String, Vec<u64>> = HashMap::new();
+        for oid in &old_ids {
+            if let Some(t) = ed.doc.solid(*oid) {
+                reuse.entry(crate::road::shape_of(t)).or_default().push(*oid);
+            }
+        }
+        let owner = old_ids.iter().find_map(|i| ed.doc.solid_owner(*i).cloned()).unwrap_or_else(|| {
+            let eid = ed.doc.alloc_id();
+            SolidOwner::New { id: eid, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() }
+        });
+        for t in &tris {
+            let probe = crate::road::tri_text(0, &vec![0; t.p.len() + 2], t, nl);
+            if let Some(sid) = reuse.get_mut(&crate::road::shape_of(&probe)).and_then(|v| v.pop()) {
+                kept.insert(sid);
+                made.push(sid);
+                continue;
+            }
+            let sid = ed.doc.alloc_id();
+            let side_ids: Vec<u64> = (0..t.p.len() + 2).map(|_| ed.doc.alloc_id()).collect();
+            solids.push((sid, Some(crate::road::tri_text(sid, &side_ids, t, nl)), owner.clone()));
+            made.push(sid);
+        }
+        // new pieces go in before the old leave, so their entity is never empty
+        for oid in old_ids.iter().filter(|i| !kept.contains(*i)) {
+            if let Some(ow) = ed.doc.solid_owner(*oid).cloned() {
+                solids.push((*oid, None, ow));
+            }
+        }
+    }
+    let t_pieces = t0.elapsed().as_millis() as u64;
+    if let Some(n) = g.note.clone() {
+        warn.push(n);
+    }
+    let first = spec.pts[0];
+    let rid = rec.unwrap_or_else(|| world.resource_mut::<Editor>().doc.alloc_id());
+    let fresh = record(&spec, &made, 0.0, 0.0, [first[0], first[1], first[2] + 16.0]);
+    let e = match rec.and_then(|r| world.resource::<Editor>().doc.get(r).cloned()) {
+        Some(mut keep) => {
+            for k in ["origin", KEY] {
+                keep.set(k, fresh.get(k).unwrap_or_default());
+            }
+            put_long(&mut keep, PTS_KEY, &get_long(&fresh, PTS_KEY));
+            put_long(&mut keep, IDS_KEY, &get_long(&fresh, IDS_KEY));
+            keep
+        }
+        None => fresh,
+    };
+    editor::apply_mixed_stroke(world, label, vec![(rid, Some(e))], solids, Some(id))?;
+    let t_apply = t0.elapsed().as_millis() as u64;
+    let length = st.last().map_or(0.0, |x| x.s);
+    {
+        let mut d = world.resource_mut::<ShapeDraw>();
+        let keep = d.originals.entry(rid).or_default();
+        for (k, z) in g.origin.z {
+            keep.z.entry(k).or_insert(z);
+        }
+        d.warn = warn.clone();
+        d.report = json!({
+            "what": "road", "made": made.len(), "kept": kept.len(), "record": rid, "moved": g.moved, "stations": st.len(),
+            "length": length, "mats": mats.iter().collect::<Vec<_>>(), "on_blocks": soft.iter().filter(|x| !**x).count(), "samples": soft.len(),
+            "warn": warn, "ms": t0.elapsed().as_millis() as u64,
+            "ms_parts": {"blocks": t_blocks, "ground": t_ground, "inside_ground": g.times, "pieces": t_pieces, "apply": t_apply},
+        });
+        d.sel_key = None;
+    }
+    let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(made), ..Default::default() });
+    Ok(rid)
+}
+
+/// The road whose piece is `id`: what its card shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoadCard {
+    pub points: usize,
+    pub length: f64,
+    pub width: f64,
+    pub mat: usize,
+    pub edge: usize,
+    /// Its brushes in the map.
+    pub pieces: usize,
+}
+
+pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
+    let (_, s, ids) = record_of(ed, id)?;
+    if s.what != What::Road {
+        return None;
+    }
+    let c = points::curve(&s.pts, &s.widths, false, 32.0);
+    let length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
+    let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
+    let pieces = ids.iter().filter(|i| ed.doc.solid(**i).is_some()).count();
+    Some(RoadCard { points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, pieces })
+}
+
+/// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
+/// it, and only it, even where its water touches another body.
+pub fn body(ed: &Editor, id: u64) -> Option<Vec<u64>> {
+    let (_, s, mut ids) = record_of(ed, id)?;
+    ids.retain(|i| ed.doc.solid(*i).is_some());
+    matches!(s.what, What::Road | What::Water).then_some(ids).filter(|v| !v.is_empty())
+}
+
+/// The by-points things that own any of `ids`: each record's id and its pieces still in the map. Deleting one piece
+/// of a road or a river takes the whole thing with it: a part left alone has no points to rebuild from.
+pub fn owners(ed: &Editor, ids: &BTreeSet<u64>) -> Vec<(u64, Vec<u64>)> {
+    ed.doc
+        .points()
+        .filter(|(_, e)| e.get(KEY).is_some())
+        .filter_map(|(rid, e)| {
+            let own: Vec<u64> = get_long(e, IDS_KEY).split(';').filter_map(|x| x.parse().ok()).collect();
+            own.iter().any(|i| ids.contains(i)).then(|| (rid, own.into_iter().filter(|i| ed.doc.solid(*i).is_some()).collect()))
+        })
+        .collect()
+}
+
+/// The roads and rivers drawn by points that own any of `ids`: name, and every piece of each still in the map. A
+/// selection that catches one piece takes the whole thing, so what is highlighted is what a key acts on.
+pub fn wholes(ed: &Editor, ids: &BTreeSet<u64>) -> Vec<(&'static str, Vec<u64>)> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    ed.doc
+        .points()
+        .filter_map(|(_, e)| {
+            let (s, own, ..) = parse(e)?;
+            (matches!(s.what, What::Road | What::Water) && own.iter().any(|i| ids.contains(i))).then(|| (s.what.label(s.closed), own.into_iter().filter(|i| ed.doc.solid(*i).is_some()).collect()))
+        })
+        .collect()
+}
+
+/// Why `ids` cannot be cut by hand: one of them is a piece of a road or river drawn by points, and its pieces are
+/// built again from the points, so a hand cut would be lost or leave the record out of step.
+pub fn by_points(ed: &Editor, ids: impl IntoIterator<Item = u64>) -> Option<&'static str> {
+    let ids: BTreeSet<u64> = ids.into_iter().collect();
+    wholes(ed, &ids).first().map(|(label, _)| match *label {
+        "Река" => "Реку меняют её точками — выберите её и нажмите «Править точки»",
+        "Озеро" => "Озеро меняют его точками — выберите его и нажмите «Править точки»",
+        _ => "Дорогу меняют её точками — выберите её и нажмите «Править точки»",
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// requests
+
+fn info(world: &mut World) -> ActionResult {
+    let d = world.resource::<ShapeDraw>();
+    Ok(json!({
+        "armed": d.armed, "what": d.what.code(), "pts": d.pts.pts, "widths": d.pts.widths, "closed": d.pts.closed, "finished": d.pts.finished,
+        "width": d.width, "road_width": d.road_width, "depth": d.depth, "bank": d.bank, "level": d.level, "mat": d.mat, "edge": d.edge, "last": d.last, "warn": d.warn, "report": d.report,
+        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "ids": ids})),
+        "pts_px": d.pts_px,
+        "edit": d.edit.pts, "labels": d.labels, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
+    }))
+}
+
+pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
+    match r.op.as_str() {
+        "arm" => {
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.armed = true;
+            d.what = r.what.unwrap_or(d.what);
+            let closed = matches!(d.what, What::Flat | What::Plants);
+            d.pts = Points::new(closed);
+            d.last = None;
+            d.warn.clear();
+            if let Some(w) = r.width {
+                if d.what == What::Road {
+                    d.road_width = w.clamp(*crate::road::WIDTH.start(), *crate::road::WIDTH.end());
+                } else {
+                    d.width = w.clamp(*WIDTH.start(), *WIDTH.end());
+                }
+            }
+            if let Some(m) = r.mat {
+                d.mat = m.min(crate::road::SURFACES.len() - 1);
+            }
+            if let Some(e) = r.edge {
+                d.edge = e.min(crate::road::EDGES.len() - 1);
+            }
+            if let Some(x) = r.depth {
+                d.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
+            }
+            if let Some(b) = r.bank {
+                d.bank = b.min(2);
+            }
+            info(world)
+        }
+        "set" => {
+            // the selected body's own settings, rebuilt as one undo step
+            let (rec, mut s) = {
+                let d = world.resource::<ShapeDraw>();
+                let (r, s, _) = d.sel.clone().ok_or("ничего не выбрано")?;
+                (r, s)
+            };
+            if let Some(w) = r.width {
+                let range = if s.what == What::Road { crate::road::WIDTH } else { WIDTH };
+                let w = w.clamp(*range.start(), *range.end());
+                s.widths.iter_mut().for_each(|x| *x = w);
+            }
+            if let Some(m) = r.mat {
+                s.mat = m.min(crate::road::SURFACES.len() - 1);
+            }
+            if let Some(e) = r.edge {
+                s.edge = e.min(crate::road::EDGES.len() - 1);
+            }
+            if let Some(x) = r.depth {
+                s.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
+            }
+            if let Some(b) = r.bank {
+                s.bank = b.min(2);
+            }
+            if r.level.is_some() {
+                s.level = r.level;
+            }
+            make(world, s, Some(rec))?;
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.sel_key = None;
+            Ok(d.report.clone())
+        }
+        "look" => {
+            // from above over the whole body, so every point is in reach
+            let s = world.resource::<ShapeDraw>().sel.clone().ok_or("ничего не выбрано")?.1;
+            let o = Outline::of(&s).ok_or("мало точек")?;
+            let b = o.bbox();
+            let z = s.pts.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+            let span = (b[2] - b[0]).max((b[3] - b[1]) * 1.6);
+            let pos = [((b[0] + b[2]) / 2.0) as f32, ((b[1] + b[3]) / 2.0) as f32, (z + span * 0.9 + 400.0) as f32];
+            world.resource_mut::<crate::actions::Actions>().push(Action::Camera { pos: Some(pos), ang: Some([89.9, 90.0]) });
+            Ok(json!({"pos": pos}))
+        }
+        "cancel" => {
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.armed = false;
+            d.pts = Points::default();
+            info(world)
+        }
+        "make" => {
+            let (spec, rec) = {
+                let d = world.resource::<ShapeDraw>();
+                let mut s = d.spec();
+                if let Some(w) = r.what {
+                    s.what = w;
+                }
+                if let Some(p) = &r.pts {
+                    let w = r.width.unwrap_or(if s.what == What::Road { d.road_width } else { d.width });
+                    s.pts = p.iter().filter(|v| v.len() >= 3).map(|v| [v[0], v[1], v[2]]).collect();
+                    s.widths = p.iter().filter(|v| v.len() >= 3).map(|v| v.get(3).copied().unwrap_or(w)).collect();
+                }
+                if let Some(m) = r.mat {
+                    s.mat = m;
+                }
+                if let Some(e) = r.edge {
+                    s.edge = e;
+                }
+                if let Some(c) = r.closed {
+                    s.closed = c;
+                }
+                if s.what == What::Flat {
+                    s.closed = true;
+                }
+                if let Some(x) = r.depth {
+                    s.depth = x;
+                }
+                if let Some(b) = r.bank {
+                    s.bank = b.min(2);
+                }
+                if r.level.is_some() {
+                    s.level = r.level;
+                }
+                (s, None)
+            };
+            let rid = make(world, spec, rec)?;
+            {
+                let mut d = world.resource_mut::<ShapeDraw>();
+                d.armed = false;
+                d.pts = Points::default();
+            }
+            let mut v = info(world)?;
+            v["record"] = json!(rid);
+            Ok(v)
+        }
+        "enter" | "pop" => {
+            keys(world, r.op == "enter", r.op == "pop", false);
+            info(world)
+        }
+        "info" => info(world),
+        "delete" => {
+            // the selected thing's pieces and its record go as one step; the ground stays as it was shaped
+            let (rec, ids, what) = {
+                let d = world.resource::<ShapeDraw>();
+                let (r, s, ids) = d.sel.clone().ok_or("ничего не выбрано")?;
+                (r, ids, s.what)
+            };
+            let solids: Vec<(u64, Option<String>, SolidOwner)> = {
+                let ed = world.resource::<Editor>();
+                ids.iter().filter_map(|i| ed.doc.solid_owner(*i).cloned().map(|o| (*i, None, o))).collect()
+            };
+            editor::apply_mixed(world, &format!("Удалить: {}", what.label(false).to_lowercase()), vec![(rec, None)], solids)?;
+            let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(Vec::new()), ..Default::default() });
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.sel = None;
+            d.sel_key = None;
+            // the ground it found stays known: an undo brings the record back, and its next rebuild puts that
+            // ground back first
+            Ok(json!({"deleted": ids.len()}))
+        }
+        "probe" => {
+            // per point: ground height, inside the selected thing's outline (signed), water top over it
+            let at = r.at.ok_or("at")?;
+            let sel = world.resource::<ShapeDraw>().sel.clone();
+            let o = sel.as_ref().and_then(|(_, s, _)| Outline::of(s));
+            let t = world.resource::<Terrain>();
+            let br = world.resource::<Brushes>();
+            let out: Vec<serde_json::Value> = at
+                .iter()
+                .map(|p| {
+                    let g = t.height_at(p[0], p[1], 0.0).or_else(|| crate::shapes::ground_at(world, p[0], p[1]).map(|x| x.1[2]));
+                    let w = br.info.values().filter(|i| i.geo.water && !i.geo.disp && p[0] >= i.geo.lo[0] && p[0] <= i.geo.hi[0] && p[1] >= i.geo.lo[1] && p[1] <= i.geo.hi[1] && i.geo.planes.iter().all(|(n, d)| n[0] * p[0] + n[1] * p[1] + n[2] * ((i.geo.lo[2] + i.geo.hi[2]) / 2.0) <= d + 0.5)).map(|i| i.geo.hi[2]).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
+                    // the top of the selected thing's own pieces over the point (a road's surface)
+                    let own = sel.as_ref().map(|(_, _, ids)| ids.as_slice()).unwrap_or(&[]);
+                    let top = own.iter().filter_map(|id| br.info.get(id)).filter(|i| p[0] >= i.geo.lo[0] - 0.5 && p[0] <= i.geo.hi[0] + 0.5 && p[1] >= i.geo.lo[1] - 0.5 && p[1] <= i.geo.hi[1] + 0.5).filter_map(|i| {
+                        let walls = i.geo.planes.iter().filter(|(n, _)| n[2].abs() < 1e-3).all(|(n, d)| n[0] * p[0] + n[1] * p[1] <= d + 0.25);
+                        let z = i.geo.planes.iter().filter(|(n, _)| n[2] > 1e-3).map(|(n, d)| (d - n[0] * p[0] - n[1] * p[1]) / n[2]).fold(f64::MAX, f64::min);
+                        (walls && z < f64::MAX).then_some(z)
+                    }).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z))));
+                    json!({"ground": g, "water": w, "top": top, "s": o.as_ref().map(|o| o.signed(p[0], p[1]))})
+                })
+                .collect();
+            Ok(json!({"at": out, "area": o.as_ref().map(|o| o.area()), "bbox": o.as_ref().map(|o| o.bbox())}))
+        }
+        other => Err(format!("unknown shape op {other}")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// input
+
+fn grab_radius(ray: &Ray3d, hit: Vec3) -> f64 {
+    ((ray.origin - hit).length() as f64 * 0.03).clamp(24.0, 400.0)
+}
+
+fn snap_step(world: &World) -> f64 {
+    let v = world.resource::<ViewState>();
+    if v.snap { (v.block_grid() as f64).min(64.0) } else { 1.0 }
+}
+
+/// Input while drawing by points, or on the points of a selected thing; true when it took the input.
+pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: bool, just_pressed: bool) -> bool {
+    let armed = world.resource::<ShapeDraw>().armed;
+    let editing = !armed && world.resource::<ShapeDraw>().sel.is_some() && matches!(world.resource::<crate::ui::UiState>().tool, crate::ui::Tool::Select | crate::ui::Tool::Move);
+    if !armed && !editing {
+        return false;
+    }
+    let hit = match (ray, over_ui) {
+        (Some(r), false) => world.resource::<Editor>().world_bvh.ray(r.origin, *r.direction, 1e7).map(|h| r.origin + *r.direction * h.t),
+        _ => None,
+    };
+    let step = snap_step(world);
+    let at = hit.map(|p| {
+        let s = to_source(p);
+        points::snap([s[0] as f64, s[1] as f64, s[2] as f64], step)
+    });
+    let grab = match (ray, hit) {
+        (Some(r), Some(h)) => grab_radius(&r, h),
+        _ => 48.0,
+    };
+    // the snapped point's height comes from the ground there
+    let at = at.map(|p| {
+        let z = world.get_resource::<Terrain>().and_then(|t| t.height_at(p[0], p[1], p[2])).unwrap_or(p[2]);
+        [p[0], p[1], z.round()]
+    });
+    let mut d = world.resource_mut::<ShapeDraw>();
+    d.cur = at;
+    let now = d.now();
+    if armed {
+        let (w, close) = (d.new_width(), d.closes());
+        if just_pressed {
+            if let Some(p) = at {
+                if d.pts.press(p, grab, now, w, close) == Event::Finished {
+                    drop(d);
+                    finish(world);
+                }
+            }
+            return true;
+        }
+        if pressed {
+            if let Some(p) = at {
+                d.pts.drag_to(p);
+            }
+        } else {
+            d.pts.release();
+        }
+        return true;
+    }
+    // a selected thing: only presses on its points and lines are taken, the rest selects as usual
+    if just_pressed {
+        let Some(p) = at else { return false };
+        let ev = d.edit.press(p, grab, now, 0.0, false);
+        if d.edit.drag.is_none() && ev == Event::None {
+            return false;
+        }
+        if let Some(i) = d.edit.drag {
+            // a new point takes its neighbours' width
+            if d.edit.widths.get(i).is_some_and(|w| *w <= 0.0) {
+                let n = d.edit.widths.len();
+                let w = d.edit.widths[(i + n - 1) % n];
+                d.edit.widths[i] = w;
+            }
+        }
+        return true;
+    }
+    if d.edit.drag.is_none() {
+        return false;
+    }
+    if pressed {
+        if let Some(p) = at {
+            d.edit.drag_to(p);
+        }
+        return true;
+    }
+    if d.edit.release() {
+        let (rec, mut spec) = {
+            let (r, s, _) = d.sel.clone().unwrap();
+            (r, s)
+        };
+        spec.pts = d.edit.pts.clone();
+        spec.widths = d.edit.widths.clone();
+        drop(d);
+        rebuild(world, rec, spec);
+    }
+    true
+}
+
+fn rebuild(world: &mut World, rec: u64, spec: Spec) {
+    let r = make(world, spec, Some(rec));
+    let mut d = world.resource_mut::<ShapeDraw>();
+    d.sel_key = None;
+    if let Err(e) = r {
+        d.last = Some(e);
+    }
+}
+
+/// The drawing finished: the thing is made, or the card says why not.
+fn finish(world: &mut World) {
+    let spec = world.resource::<ShapeDraw>().spec();
+    match make(world, spec, None) {
+        Ok(_) => {
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.armed = false;
+            d.pts = Points::default();
+            d.last = None;
+        }
+        Err(e) => {
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.pts.finished = false;
+            d.last = Some(e);
+        }
+    }
+}
+
+/// Keys while drawing: Enter finishes, Backspace takes the last point back, Esc stops. True when taken.
+pub fn keys(world: &mut World, enter: bool, back: bool, esc: bool) -> bool {
+    let (armed, what) = {
+        let d = world.resource::<ShapeDraw>();
+        (d.armed, d.what)
+    };
+    if !armed {
+        return false;
+    }
+    if esc {
+        let mut d = world.resource_mut::<ShapeDraw>();
+        d.armed = false;
+        d.pts = Points::default();
+        return true;
+    }
+    if back {
+        world.resource_mut::<ShapeDraw>().pts.pop();
+        return true;
+    }
+    if enter {
+        let ev = world.resource_mut::<ShapeDraw>().pts.enter(what == What::Flat);
+        if ev == Event::Finished {
+            finish(world);
+        }
+        return true;
+    }
+    false
+}
+
+/// Which thing made by points is selected, and its points for editing.
+fn selected(world: &mut World) {
+    let (Some(ed), Some(bs), Some(sel)) = (world.get_resource::<Editor>(), world.get_resource::<BrushSel>(), world.get_resource::<editor::Selection>()) else { return };
+    let first = bs.ids.iter().next().copied().or_else(|| sel.ids.iter().next().copied());
+    let n = bs.ids.len() + sel.ids.len();
+    let key = first.map(|f| (f, ed.revision, n));
+    {
+        let d = world.resource::<ShapeDraw>();
+        if d.sel_key == key && key.is_some() {
+            return;
+        }
+        // the same thing still selected and it is not a by-points body: an edit (a sculpt dab) cannot make it one
+        if d.sel.is_none() && d.sel_key.map(|k| (k.0, k.2)) == first.map(|f| (f, n)) {
+            return;
+        }
+    }
+    if world.resource::<ShapeDraw>().edit.drag.is_some() {
+        return;
+    }
+    // only a selection of one such thing alone edits by points; mixed with other blocks or things it is an
+    // ordinary selection and keeps the ordinary tools
+    let found = first.and_then(|f| record_of(ed, f)).filter(|(rid, _, ids)| {
+        let own: HashSet<u64> = ids.iter().copied().collect();
+        bs.ids.iter().all(|i| own.contains(i)) && sel.ids.iter().all(|i| i == rid)
+    });
+    let mut d = world.resource_mut::<ShapeDraw>();
+    d.sel_key = key;
+    d.edit = match &found {
+        Some((_, s, _)) => Points::from(s.pts.clone(), s.widths.clone(), s.closed),
+        None => Points::default(),
+    };
+    d.sel = found;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// preview
+
+fn ghost_plan(mut d: ResMut<ShapeDraw>, t: Option<Res<Terrain>>) {
+    let Some(t) = t else {
+        // no terrain (a fence on blocks): the line as clicked
+        let src = if d.armed { d.pts.clone() } else { d.edit.clone() };
+        let n = src.pts.len();
+        let segs = if src.closed && src.finished { n } else { n.saturating_sub(1) };
+        d.drape = (0..segs).map(|i| vec![src.pts[i], src.pts[(i + 1) % n]]).collect();
+        d.ghost.clear();
+        return;
+    };
+    let src = if d.armed { d.pts.clone() } else if d.sel.is_some() { d.edit.clone() } else {
+        d.ghost.clear();
+        d.drape.clear();
+        d.ghost_key = None;
+        return;
+    };
+    let key = (src.clone(), (d.width * 7.0 + d.road_width * 3.0 + d.depth * 13.0 + d.bank as f64 + d.edge as f64 * 17.0) as u64 ^ d.armed as u64);
+    if d.ghost_key.as_ref() == Some(&key) {
+        return;
+    }
+    d.ghost_key = Some(key);
+    // the clicked line laid on the ground, worked out here once: a height lookup walks every patch
+    let n = src.pts.len();
+    let segs = if src.closed && src.finished { n } else { n.saturating_sub(1) };
+    d.drape = (0..segs)
+        .map(|i| {
+            let (a, b) = (src.pts[i], src.pts[(i + 1) % n]);
+            let k = ((((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt() / 32.0).ceil() as usize).clamp(1, 256);
+            (0..=k)
+                .map(|j| {
+                    let f = j as f64 / k as f64;
+                    let (x, y, z) = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f);
+                    [x, y, t.height_at(x, y, z).unwrap_or(z)]
+                })
+                .collect()
+        })
+        .collect();
+    let mut spec = if d.armed { d.spec() } else { d.sel.as_ref().unwrap().1.clone() };
+    if spec.what == What::Fence {
+        d.ghost.clear();
+        return;
+    }
+    spec.pts = src.pts.clone();
+    spec.widths = src.widths.clone();
+    // while drawing, the line shows as a band; an outline as one once it closes
+    spec.closed = src.closed && (src.finished || !d.armed);
+    let mut lines = Vec::new();
+    if let Some(o) = Outline::of(&spec) {
+        let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len().max(1) as f64;
+        let level = spec.level.or_else(|| match spec.what {
+            What::Water => ground_level(&t, &o, near),
+            What::Flat => mean_level(&t, &o, near),
+            What::Fence | What::Plants | What::Road => None,
+        });
+        if spec.what == What::Road {
+            // the road's edges laid on the ground, kerbs or shoulders included
+            for ring in o.edges(0.0) {
+                lines.push(ring.iter().map(|p| [p[0], p[1], t.height_at(p[0], p[1], near).unwrap_or(near)]).collect());
+            }
+        } else if let Some(z) = level {
+            for ring in o.edges(0.0) {
+                lines.push(ring.iter().map(|p| [p[0], p[1], z]).collect());
+            }
+        }
+    }
+    d.ghost = lines;
+}
+
+fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Query<(&Camera, &GlobalTransform), With<crate::MainCam>>) {
+    let (Ok((cam, gt)), Some(ui)) = (cams.single(), ui) else { return };
+    let src = if d.armed { d.pts.lengths() } else if d.sel.is_some() { d.edit.lengths() } else {
+        d.labels.clear();
+        return;
+    };
+    let zoom = ui.zoom.max(0.1);
+    let pts = if d.armed { d.pts.pts.clone() } else { d.edit.pts.clone() };
+    // where each point is on screen, for the control port's checks
+    d.pts_px = pts
+        .iter()
+        .map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).ok().map(|px| [px.x / zoom, px.y / zoom]))
+        .collect();
+    d.labels = src
+        .iter()
+        .filter_map(|(m, len)| {
+            let px = cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([m[0] as f32, m[1] as f32, m[2] as f32 + 24.0]))).ok()?;
+            Some(([px.x / zoom, px.y / zoom], format!("{:.1} м", len / crate::populate::METRE as f64)))
+        })
+        .collect();
+}
+
+fn draw(d: Res<ShapeDraw>, mut g: Gizmos<ShapeLines>) {
+    let pts = if d.armed { &d.pts } else if d.sel.is_some() { &d.edit } else { return };
+    let v = |x: f64, y: f64, z: f64| Vec3::from_array(to_bevy32([x as f32, y as f32, z as f32]));
+    let col = if d.what == What::Water || d.sel.as_ref().is_some_and(|s| s.1.what == What::Water) { Color::srgb(0.45, 0.72, 0.95) } else { Color::srgb(1.0, 0.82, 0.35) };
+    for line in &d.ghost {
+        g.linestrip(line.iter().map(|p| v(p[0], p[1], p[2] + 2.0)), col);
+    }
+    for seg in &d.drape {
+        g.linestrip(seg.iter().map(|p| v(p[0], p[1], p[2] + 4.0)), Color::WHITE.with_alpha(0.8));
+    }
+    // to the cursor while drawing
+    if let (true, false, Some(c), Some(l)) = (d.armed, pts.finished, d.cur, pts.pts.last()) {
+        g.line(v(l[0], l[1], l[2] + 4.0), v(c[0], c[1], c[2] + 4.0), Color::WHITE.with_alpha(0.4));
+    }
+    for (i, p) in pts.pts.iter().enumerate() {
+        let hot = pts.drag == Some(i) || d.cur.is_some_and(|c| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt() < 40.0);
+        let r = if hot { 30.0 } else if i == 0 { 24.0 } else { 18.0 };
+        let ring: Vec<Vec3> = (0..=24).map(|k| {
+            let a = k as f64 / 24.0 * std::f64::consts::TAU;
+            v(p[0] + r * a.cos(), p[1] + r * a.sin(), p[2] + 6.0)
+        }).collect();
+        g.linestrip(ring, if hot { Color::WHITE } else { col });
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// card
+
+/// The floating card while drawing by points, and the segment lengths over the view.
+pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::actions::Actions, view: Option<egui::Rect>) {
+    let shown = d.armed || d.sel.is_some();
+    if !shown {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "shape_lengths".into()));
+    for (k, (p, s)) in d.labels.iter().enumerate() {
+        if view.is_some_and(|v| !v.shrink(8.0).contains(egui::pos2(p[0], p[1]))) {
+            continue;
+        }
+        let g = painter.layout_no_wrap(s.clone(), egui::FontId::proportional(13.0), egui::Color32::WHITE);
+        let r = egui::Rect::from_center_size(egui::pos2(p[0], p[1]), g.size() + egui::vec2(10.0, 4.0));
+        painter.rect_filled(r, 4.0, theme::OVER_VIEW);
+        painter.galley(r.min + egui::vec2(5.0, 2.0), g, egui::Color32::WHITE);
+        theme::mark(ctx, format!("shape:len:{k}"), r);
+    }
+    if !d.armed {
+        return;
+    }
+    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 230.0, r.top() + 12.0));
+    egui::Area::new(egui::Id::new("shape_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
+            ui.set_width(460.0);
+            let water = d.what == What::Water;
+            let fence = d.what == What::Fence;
+            let road = d.what == What::Road;
+            ui.label(egui::RichText::new(match d.what {
+                What::Water => "Вода по точкам",
+                What::Flat => "Ровная площадка по точкам",
+                What::Fence => "Ограда по точкам",
+                What::Plants => "Растения внутри контура",
+                What::Road => "Дорога по точкам",
+            }).strong());
+            ui.label(theme::dim(match d.what {
+                What::Water => "Щёлкайте по земле вдоль будущей реки. Enter или двойной щелчок — река; щелчок по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
+                What::Flat => "Щёлкайте по земле углы площадки. Щелчок по первой точке или Enter — земля внутри станет ровной.",
+                What::Fence => "Щёлкайте по земле, где пойдёт ограда; углы сойдутся сами. Enter или двойной щелчок — построить, щелчок по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
+                What::Plants => "Щёлкайте по земле углы места, где расти растениям. Щелчок по первой точке или Enter — контур уйдёт в «Заселить», там видно точки до «Применить».",
+                What::Road => "Щёлкайте по земле, где пойдёт дорога; повороты скруглятся сами. Enter или двойной щелчок — проложить. Земля под дорогой выровняется поперёк, края плавно сойдут к склону.",
+            }));
+            ui.label(theme::faint("Точку можно тащить · щелчок по линии — новая точка · Backspace — убрать последнюю · Esc — отмена"));
+            if road {
+                ui.horizontal(|ui| {
+                    ui.label("Ширина");
+                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.road_width).range(crate::road::WIDTH).speed(4.0)));
+                    theme::mark(ui.ctx(), "shape:width", r.rect);
+                    if r.changed() {
+                        let w = d.road_width;
+                        d.pts.widths.iter_mut().for_each(|x| *x = w);
+                    }
+                });
+                surface_row(ui, d.mat, "shape:mat", |k| d.mat = k);
+                edge_row(ui, d.edge, "shape:edge", |k| d.edge = k);
+            }
+            if water {
+                ui.horizontal(|ui| {
+                    ui.label("Ширина");
+                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.width).range(WIDTH).speed(4.0)));
+                    theme::mark(ui.ctx(), "shape:width", r.rect);
+                    if r.changed() {
+                        let w = d.width;
+                        d.pts.widths.iter_mut().for_each(|x| *x = w);
+                    }
+                    ui.label("Глубина");
+                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.depth).range(DEPTH).speed(2.0)));
+                    theme::mark(ui.ctx(), "shape:depth", r.rect);
+                });
+                if let Some(i) = d.pts.active.filter(|&i| i < d.pts.widths.len()) {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Ширина у точки {}", i + 1));
+                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.pts.widths[i]).range(WIDTH).speed(4.0)));
+                        theme::mark(ui.ctx(), "shape:point_width", r.rect);
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Берег");
+                    for (k, (name, _)) in BANKS.iter().enumerate() {
+                        let b = ui.selectable_label(d.bank == k, *name);
+                        theme::mark(ui.ctx(), format!("shape:bank:{k}"), b.rect);
+                        if b.clicked() {
+                            d.bank = k;
+                        }
+                    }
+                });
+            }
+            if !fence && !road { ui.horizontal(|ui| {
+                ui.label("Уровень");
+                let mut auto = d.level.is_none();
+                let c = ui.checkbox(&mut auto, if water { "по самой низкой точке" } else { "средний по земле" });
+                theme::mark(ui.ctx(), "shape:level_auto", c.rect);
+                if c.changed() {
+                    d.level = if auto { None } else { Some(d.pts.pts.iter().map(|p| p[2]).fold(f64::MAX, f64::min).min(1e6).round()) };
+                }
+                if let Some(l) = d.level.as_mut() {
+                    ui.add(crate::water::in_metres(egui::DragValue::new(l).speed(2.0)));
+                }
+            }); }
+            if let Some(e) = &d.last {
+                ui.label(egui::RichText::new(e).color(theme::WARN));
+            }
+            ui.horizontal(|ui| {
+                let n = d.pts.pts.len();
+                let ok = ui.add_enabled(n >= if d.what == What::Flat { 3 } else { 2 }, egui::Button::new("Готово (Enter)"));
+                theme::mark(ui.ctx(), "shape:done", ok.rect);
+                if ok.clicked() {
+                    actions.push(Action::Shape(ShapeReq { op: "enter".into(), ..Default::default() }));
+                }
+                let b = ui.add_enabled(n > 0, egui::Button::new("Убрать точку"));
+                theme::mark(ui.ctx(), "shape:pop", b.rect);
+                if b.clicked() {
+                    d.pts.pop();
+                }
+                let c = ui.button("Отмена (Esc)");
+                theme::mark(ui.ctx(), "shape:cancel", c.rect);
+                if c.clicked() {
+                    actions.push(Action::Shape(ShapeReq { op: "cancel".into(), ..Default::default() }));
+                }
+            });
+        });
+    });
+}
+
+fn surface_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usize)) {
+    ui.horizontal(|ui| {
+        ui.label("Покрытие");
+        for (k, s) in crate::road::SURFACES.iter().enumerate() {
+            let b = ui.selectable_label(cur == k, s.name);
+            theme::mark(ui.ctx(), format!("{mark}:{k}"), b.rect);
+            if b.clicked() && cur != k {
+                pick(k);
+            }
+        }
+    });
+}
+
+fn edge_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usize)) {
+    ui.horizontal(|ui| {
+        ui.label("Края");
+        for (k, e) in crate::road::EDGES.iter().enumerate() {
+            let b = ui.selectable_label(cur == k, e.name).on_hover_text(e.hint);
+            theme::mark(ui.ctx(), format!("{mark}:{k}"), b.rect);
+            if b.clicked() && cur != k {
+                pick(k);
+            }
+        }
+    });
+}
+
+/// The card of a selected road: its width, surface and edges, each a rebuild; its points; delete.
+/// A road that takes a hundredth of the map's brush limit or more says so in its card.
+const HEAVY_SHARE: usize = 100;
+
+pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &RoadCard) {
+    let set = |actions: &mut crate::actions::Actions, q: ShapeReq| actions.push(Action::Shape(ShapeReq { op: "set".into(), ..q }));
+    ui.label(egui::RichText::new("Дорога").strong().size(16.0));
+    ui.label(theme::dim(format!(
+        "{} · длина {} · ширина {}",
+        crate::names::count(r.points, "точка", "точки", "точек"),
+        crate::water::metres(r.length),
+        crate::water::metres(r.width)
+    )));
+    // the same table «Лимиты движка» counts every brush against
+    let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(65_536) as usize;
+    if r.pieces * HEAVY_SHARE >= limit {
+        let l = ui.label(egui::RichText::new(format!(
+            "Эта дорога занимает {} из {} блоков карты ({} %). Меньше поворотов и точек — меньше блоков.",
+            r.pieces,
+            crate::limits::fmt_n(limit as f64),
+            format!("{:.1}", r.pieces as f64 * 100.0 / limit as f64).replace('.', ",")
+        )).color(theme::WARN));
+        theme::mark(ui.ctx(), "road:heavy", l.rect);
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Ширина");
+        let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("road_width").with("typed"))).unwrap_or(r.width);
+        let resp = ui.add(crate::water::in_metres(egui::DragValue::new(&mut v).range(crate::road::WIDTH).speed(4.0))).on_hover_text("Ширина дороги по всей длине");
+        theme::mark(ui.ctx(), "road:width", resp.rect);
+        if crate::water::settled(ui, "road_width", &resp, &mut v) {
+            set(actions, ShapeReq { width: Some(v), ..Default::default() });
+        }
+    });
+    let mut q = None;
+    surface_row(ui, r.mat, "road:mat", |k| q = Some(ShapeReq { mat: Some(k), ..Default::default() }));
+    edge_row(ui, r.edge, "road:edge", |k| q = Some(ShapeReq { edge: Some(k), ..Default::default() }));
+    if let Some(q) = q {
+        set(actions, q);
+    }
+    ui.add_space(4.0);
+    ui.label(theme::dim("Тащите точки — дорога и земля под ней пересоберутся; щелчок по линии — новая точка. Ctrl+Z — назад."));
+    let b = ui.button("Править точки").on_hover_text("Вид сверху на всю дорогу: точки можно тащить");
+    theme::mark(ui.ctx(), "road:points", b.rect);
+    if b.clicked() {
+        actions.push(Action::Shape(ShapeReq { op: "look".into(), ..Default::default() }));
+    }
+    ui.add_space(6.0);
+    let del = ui.button("Удалить дорогу").on_hover_text("Дорога уходит, выровненная земля остаётся; Ctrl+Z — назад");
+    theme::mark(ui.ctx(), "road:delete", del.rect);
+    if del.clicked() {
+        actions.push(Action::Shape(ShapeReq { op: "delete".into(), ..Default::default() }));
+    }
+}
+
+/// What a selected thing made by points says over the view: how to change it, and its warnings.
+fn sel_panel(ctx: &egui::Context, d: &ShapeDraw, view: Option<egui::Rect>) {
+    let Some((_, s, _)) = &d.sel else { return };
+    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 230.0, r.top() + 12.0));
+    egui::Area::new(egui::Id::new("shape_sel")).fixed_pos(pos).order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(8).show(ui, |ui| {
+            ui.set_max_width(460.0);
+            let (title, what) = match (s.what, s.closed) {
+                (What::Road, _) => ("Дорога по точкам", "дорога и земля под ней"),
+                (_, true) => ("Озеро по точкам", "русло и вода"),
+                _ => ("Река по точкам", "русло и вода"),
+            };
+            ui.label(egui::RichText::new(title).strong());
+            ui.label(theme::dim(format!(
+                "{}: тащите их — {what} пересоберутся; щелчок по линии — новая точка. Ctrl+Z — назад.",
+                crate::names::count(s.pts.len(), "точка", "точки", "точек")
+            )));
+            for w in &d.warn {
+                ui.label(egui::RichText::new(format!("⚠ {w}")).color(theme::WARN));
+            }
+            if let Some(e) = &d.last {
+                ui.label(egui::RichText::new(e).color(theme::WARN));
+            }
+        });
+    });
+}
+
+pub fn overlay_system(mut contexts: EguiContexts, mut d: ResMut<ShapeDraw>, mut actions: ResMut<crate::actions::Actions>, u: Option<Res<crate::ui::UiState>>) -> Result {
+    if !d.armed && d.sel.is_none() {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    let vr = u.as_ref().and_then(|u| u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2())));
+    overlay(&ctx, &mut d, &mut actions, vr);
+    if !d.armed {
+        sel_panel(&ctx, &d, vr);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(pts: Vec<V3>, closed: bool) -> Spec {
+        let n = pts.len();
+        Spec { what: What::Water, pts, widths: vec![200.0; n], closed, depth: 96.0, bank: 1, level: None, mat: 0, edge: 0 }
+    }
+
+    #[test]
+    fn a_road_record_reads_back() {
+        let mut s = spec(vec![[0.0, 0.0, 10.0], [500.0, 200.0, 40.0], [900.0, 0.0, 12.0]], false);
+        s.what = What::Road;
+        s.mat = 2;
+        s.edge = 1;
+        let e = record(&s, &[7, 8, 9], 0.0, 0.0, [0.0, 0.0, 26.0]);
+        let (b, ids, _, _) = parse(&e).unwrap();
+        assert_eq!((b.what, b.mat, b.edge, b.closed, ids), (What::Road, 2, 1, false, vec![7, 8, 9]));
+        // a river's record has no road keys and reads back as before
+        let w = record(&spec(vec![[0.0; 3], [100.0, 0.0, 0.0]], false), &[1], 4.0, 64.0, [0.0; 3]);
+        assert!(!w.get(KEY).unwrap().contains("mat="));
+        assert_eq!(parse(&w).unwrap().0.what, What::Water);
+        // the road's outline takes in its kerbs
+        let o = Outline::of(&b).unwrap();
+        assert!((o.signed(500.0, 200.0) - (100.0 + crate::road::edge_width(1))).abs() < 20.0);
+    }
+
+    #[test]
+    fn gaps_fill_from_neighbours() {
+        assert_eq!(fill_gaps(&[None, Some(2.0), None, None, Some(8.0), None]).unwrap(), vec![2.0, 2.0, 4.0, 6.0, 8.0, 8.0]);
+        assert!(fill_gaps(&[None, None]).is_none());
+    }
+
+    #[test]
+    fn a_bank_painted_by_hand_is_told_from_the_rivers_own() {
+        let grass = ("NATURE/BLENDGRASSDIRT".to_string(), vec![0.0, 0.0, 0.0, 0.0]);
+        let bank = ("NATURE/BLENDGRASSDIRT".to_string(), vec![0.0, 120.0, 255.0, 40.0]);
+        let rebuilt = ("NATURE/BLENDGRASSDIRT".to_string(), vec![0.0, 0.0, 255.0, 200.0]);
+        let wrote = vec![bank.clone(), rebuilt.clone()];
+        let is = |s: &(String, Vec<f64>), orig, wrote| repainted(&s.0, &s.1, orig, wrote);
+        // what the builds left, or the ground from before (an undo), is the river's
+        assert!(!is(&bank, Some(&grass), Some(&wrote)));
+        assert!(!is(&rebuilt, Some(&grass), Some(&wrote)));
+        assert!(!is(&grass, Some(&grass), Some(&wrote)));
+        // a save rounds the blend: still the same
+        assert!(!is(&("NATURE/BLENDGRASSDIRT".into(), vec![0.0, 120.2, 254.9, 40.0]), Some(&grass), Some(&wrote)));
+        // anything else was painted after it, by hand
+        assert!(is(&("NATURE/BLENDGRASSDIRT".into(), vec![0.0, 0.0, 0.0, 255.0]), Some(&grass), Some(&wrote)));
+        assert!(is(&("NATURE/BLENDROCKDIRT".into(), bank.1.clone()), Some(&grass), Some(&wrote)));
+        // a patch no build painted is never taken for a hand-painted one
+        assert!(!is(&bank, None, None));
+    }
+
+    #[test]
+    fn a_river_band_is_covered_by_its_pieces() {
+        let s = spec(vec![[0.0, 0.0, 0.0], [1000.0, 300.0, 0.0], [2000.0, -200.0, 0.0], [2600.0, 600.0, 0.0]], false);
+        let o = Outline::of(&s).unwrap();
+        let pieces = o.pieces(64.0);
+        assert!(pieces.iter().all(|p| points::convex(p)));
+        // every point of the band is under some piece, and pieces do not reach far outside
+        let b = o.bbox();
+        let (mut inside, mut covered, mut stray) = (0, 0, 0);
+        let mut y = b[1];
+        while y < b[3] {
+            let mut x = b[0];
+            while x < b[2] {
+                let s = o.signed(x, y);
+                let under = pieces.iter().any(|p| points::inside(p, x, y));
+                if s > 2.0 {
+                    inside += 1;
+                    covered += under as usize;
+                }
+                if under && s < -64.0 - 8.0 {
+                    stray += 1;
+                }
+                x += 20.0;
+            }
+            y += 20.0;
+        }
+        assert!(covered as f64 >= inside as f64 * 0.995, "{covered} of {inside}");
+        assert!(stray < inside / 100, "{stray} outside");
+    }
+
+    #[test]
+    fn a_lake_grows_and_splits() {
+        let pts: Vec<V3> = (0..7).map(|k| {
+            let a = k as f64 / 7.0 * std::f64::consts::TAU;
+            let r = 600.0 + 150.0 * (2.0 * a).cos();
+            [r * a.cos(), r * a.sin(), 0.0]
+        }).collect();
+        let o = Outline::of(&spec(pts, true)).unwrap();
+        let ps = o.pieces(64.0);
+        let sum: f64 = ps.iter().map(|p| points::area(p)).sum();
+        assert!(sum > o.area() * 1.05, "grown: {sum} vs {}", o.area());
+        assert!(ps.iter().all(|p| points::convex(p)));
+    }
+
+    #[test]
+    fn prism_planes_face_out() {
+        let poly = [[0.0, 0.0], [100.0, 0.0], [120.0, 80.0], [0.0, 100.0]];
+        let t = prism_text(1, &[2, 3, 4, 5, 6, 7], &poly, -50.0, 10.0, "WATER", "\n");
+        let g = crate::scene::solid_geo(&crate::brushedit::parse(&t).expect("parses"));
+        assert!((g.hi[2] - 10.0).abs() < 1e-3 && (g.lo[2] + 50.0).abs() < 1e-3, "{:?} {:?}", g.lo, g.hi);
+        assert!((g.hi[0] - 120.0).abs() < 1e-3 && (g.hi[1] - 100.0).abs() < 1e-3 && g.lo[0].abs() < 1e-3);
+        // every corner of the polygon is inside every plane: none of them faces in
+        for c in poly {
+            for (n, d) in &g.planes {
+                assert!(n[0] * c[0] + n[1] * c[1] + n[2] * 0.0 <= d + 1e-3, "{n:?} {d}");
+            }
+        }
+        assert_eq!(t.matches("TOOLS/TOOLSNODRAW").count(), 5);
+    }
+
+    #[test]
+    fn records_stay_out_of_the_build() {
+        let t = "world\r\n{\r\n}\r\nentity\r\n{\r\n\t\"id\" \"5\"\r\n\t\"classname\" \"info_null\"\r\n\t\"rh_shape\" \"water\"\r\n}\r\nentity\r\n{\r\n\t\"classname\" \"light\"\r\n}\r\n";
+        let s = strip_records(t);
+        let nested = "entity\n{\n\t\"classname\" \"info_null\"\n\t\"rh_shape\" \"w\"\n\teditor\n\t{\n\t}\n}\nentity\n{\n\t\"classname\" \"logic_relay\"\n\tconnections\n\t{\n\t\t\"OnTrigger\" \"a,b,,0,-1\"\n\t}\n\teditor\n\t{\n\t}\n}\n";
+        let ns = strip_records(nested);
+        assert!(!ns.contains("rh_shape") && ns.starts_with("entity\n{\n\t\"classname\" \"logic_relay\"") && ns.ends_with("\t}\n}\n"), "{ns}");
+        assert!(!s.contains("rh_shape") && s.contains("light") && s.starts_with("world\r\n{\r\n}\r\nentity"), "{s}");
+        assert_eq!(strip_records("world\n{\n}\n"), "world\n{\n}\n");
+    }
+
+    #[test]
+    fn the_record_reads_back() {
+        let mut s = spec((0..80).map(|k| [k as f64 * 100.5, 3.0, 7.0]).collect(), false);
+        s.level = Some(12.0);
+        let ids: Vec<u64> = (100000..100300).collect();
+        let e = record(&s, &ids, 12.0, 64.0, [0.0, 0.0, 0.0]);
+        assert!(e.kv.iter().all(|(_, v)| v.len() <= VALUE_MAX + 40));
+        let (b, ids2, level, margin) = parse(&e).unwrap();
+        assert_eq!(ids2, ids);
+        assert_eq!((level, margin), (12.0, 64.0));
+        assert_eq!(b.pts.len(), 80);
+        assert_eq!(b.level, Some(12.0));
+        assert!((b.pts[79][0] - 7939.5).abs() < 0.1);
+    }
+}

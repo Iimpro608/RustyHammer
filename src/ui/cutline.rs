@@ -137,7 +137,9 @@ fn refresh(world: &mut World) {
     let mut out = Vec::new();
     let mut missed = 0;
     let mut why = None;
-    if let Some(pl) = pl {
+    if let Some(w) = crate::shape::by_points(world.resource::<Editor>(), ids.iter().copied()) {
+        why = Some(w.to_string());
+    } else if let Some(pl) = pl {
         let ed = world.resource::<Editor>();
         let mut n = 1_000_000_000u64;
         for id in ids {
@@ -602,10 +604,13 @@ fn bevel_preview(world: &mut World) {
         let ed = world.resource::<Editor>();
         let Some(text) = ed.doc.solid(id) else { return };
         let mut n = 1_000_000_000u64;
-        freecut::bevel(text, a, b, size, faces, &mut || {
-            n += 1;
-            n
-        })
+        match crate::shape::by_points(ed, [id]) {
+            Some(w) => Err(w.to_string()),
+            None => freecut::bevel(text, a, b, size, faces, &mut || {
+                n += 1;
+                n
+            }),
+        }
     };
     let mut u = world.resource_mut::<UiState>();
     match res {
@@ -615,7 +620,7 @@ fn bevel_preview(world: &mut World) {
         }
         Err(e) => {
             u.bevel.preview = None;
-            u.bevel.why = Some(format!("Так не выйдет: {e}"));
+            u.bevel.why = Some(if e.contains("«Править точки»") { e } else { format!("Так не выйдет: {e}") });
         }
     }
 }

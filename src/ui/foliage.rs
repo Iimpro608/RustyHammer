@@ -277,6 +277,8 @@ pub struct PopUi {
     pub area: AreaKind,
     /// Source x0, y0, x1, y1 of the dragged rectangle.
     pub rect: Option<[f32; 4]>,
+    /// Source x, y corners of an outline clicked by points.
+    pub poly: Option<Vec<[f32; 2]>>,
     /// Ground points of a drag in progress.
     pub drag: Option<(Vec3, Vec3)>,
     pub recipe: String,
@@ -293,13 +295,17 @@ pub struct PopUi {
 
 impl PopUi {
     fn new() -> Self {
-        PopUi { area: AreaKind::Rect, rect: None, drag: None, recipe: "forest_edge".into(), rows: Vec::new(), density: 1.0, seed: 1, asked: None, applying: false, applied_rev: None }
+        PopUi { area: AreaKind::Rect, rect: None, poly: None, drag: None, recipe: "forest_edge".into(), rows: Vec::new(), density: 1.0, seed: 1, asked: None, applying: false, applied_rev: None }
     }
     fn rows(&self) -> Vec<Row> {
         if self.recipe == "own" { self.rows.clone() } else { recipe(&self.recipe).map(|r| r.rows).unwrap_or_default() }
     }
     fn ready(&self) -> bool {
-        self.area != AreaKind::Rect || self.rect.is_some()
+        match self.area {
+            AreaKind::Rect => self.rect.is_some(),
+            AreaKind::Outline => self.poly.as_ref().is_some_and(|p| p.len() >= 3),
+            _ => true,
+        }
     }
 }
 
@@ -350,14 +356,30 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     theme::section(ui, "Заселить");
     ui.label(theme::dim("Расставит вещи по правилам рецепта. Сначала показывает точки, кладёт только по «Применить»"));
     ui.horizontal(|ui| {
-        for (k, a, label) in [("rect", AreaKind::Rect, "Рамкой"), ("selected", AreaKind::Selected, "Выделенная земля"), ("map", AreaKind::Map, "Вся карта")] {
+        for (k, a, label) in [("rect", AreaKind::Rect, "Рамкой"), ("outline", AreaKind::Outline, "По точкам"), ("selected", AreaKind::Selected, "Выделенная земля"), ("map", AreaKind::Map, "Вся карта")] {
             let r = ui.selectable_label(p.area == a, label);
             theme::mark(ui.ctx(), format!("populate:area:{k}"), r.rect);
             if r.clicked() {
                 p.area = a;
+                if a == AreaKind::Outline {
+                    actions.push(Action::Shape(crate::shape::ShapeReq { op: "arm".into(), what: Some(crate::shape::What::Plants), ..Default::default() }));
+                }
             }
         }
     });
+    if p.area == AreaKind::Outline {
+        let n = p.poly.as_ref().map_or(0, |v| v.len());
+        let r = ui.horizontal_wrapped(|ui| {
+            ui.label(if n == 0 { egui::RichText::new("Щёлкайте углы по земле, щелчок по первому — замкнуть").color(theme::ACCENT) } else { theme::dim(format!("контур из {} — ", crate::names::count(n, "точки", "точек", "точек"))) });
+            let b = ui.small_button("обвести заново");
+            theme::mark(ui.ctx(), "populate:outline:again", b.rect);
+            b.clicked()
+        });
+        if r.inner {
+            p.poly = None;
+            actions.push(Action::Shape(crate::shape::ShapeReq { op: "arm".into(), what: Some(crate::shape::What::Plants), ..Default::default() }));
+        }
+    }
     if p.area == AreaKind::Rect {
         let t = match p.rect {
             Some(r) => format!("рамка {} × {} ед. — тяните по земле, чтобы задать другую", crate::names::num((r[2] - r[0]).abs() as f64, 0), crate::names::num((r[3] - r[1]).abs() as f64, 0)),
@@ -470,10 +492,10 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     // a change of what is asked plans again; the old plan is dropped
     let rows = p.rows();
     if p.ready() && !rows.is_empty() {
-        let sig = format!("{:?}{:?}{}{:?}{}{}", p.area, p.rect, p.recipe, rows, p.density, p.seed);
+        let sig = format!("{:?}{:?}{:?}{}{:?}{}{}", p.area, p.rect, p.poly, p.recipe, rows, p.density, p.seed);
         if p.asked.as_deref() != Some(sig.as_str()) {
             p.asked = Some(sig);
-            actions.push(Action::Populate { op: "plan".into(), area: Some(p.area), rect: p.rect, recipe: Some(p.recipe.clone()), rows: Some(rows.clone()), density: Some(p.density), seed: Some(p.seed) });
+            actions.push(Action::Populate { op: "plan".into(), area: Some(p.area), rect: p.rect, poly: p.poly.clone(), recipe: Some(p.recipe.clone()), rows: Some(rows.clone()), density: Some(p.density), seed: Some(p.seed) });
         }
     }
     let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("idle");
@@ -538,7 +560,7 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
         let r = ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Применить").strong()));
         theme::mark(ui.ctx(), "populate:apply", r.rect);
         if r.clicked() {
-            actions.push(Action::Populate { op: "apply".into(), area: None, rect: None, recipe: None, rows: None, density: None, seed: None });
+            actions.push(Action::Populate { op: "apply".into(), area: None, rect: None, poly: None, recipe: None, rows: None, density: None, seed: None });
             // the plan is used up; a new one once the map or the inputs change
             p.applying = true;
         }
@@ -551,7 +573,7 @@ fn populate(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, kits: &[(
     if keep {
         u.populate = Some(p);
     } else {
-        actions.push(Action::Populate { op: "cancel".into(), area: None, rect: None, recipe: None, rows: None, density: None, seed: None });
+        actions.push(Action::Populate { op: "cancel".into(), area: None, rect: None, poly: None, recipe: None, rows: None, density: None, seed: None });
     }
     true
 }

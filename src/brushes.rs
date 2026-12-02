@@ -299,6 +299,8 @@ impl BrushSel {
 #[derive(Resource, Default, Clone)]
 pub struct BrushView {
     pub count: usize,
+    /// Roads and rivers drawn by points taken whole into a selection with other things: name and pieces.
+    pub whole: Vec<(&'static str, usize)>,
     pub structure: bool,
     pub reach: Option<usize>,
     pub carried: usize,
@@ -308,6 +310,8 @@ pub struct BrushView {
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
     pub water: Option<crate::water::WaterView>,
+    /// The selection is a road made by points.
+    pub road: Option<crate::shape::RoadCard>,
     pub owners: String,
     pub height: Option<Height>,
     pub names: Vec<(String, usize, usize)>,
@@ -1125,19 +1129,21 @@ fn respawn(world: &mut World, id: u64) {
 
 /// Takes brushes out of their merged chunks and draws them on their own.
 fn detach(world: &mut World, ids: &[u64]) {
-    let fresh: Vec<u64> = {
-        let mut b = world.resource_mut::<Brushes>();
-        let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
-        for id in &fresh {
-            b.detached.insert(*id);
-            let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-            b.dirty_chunks.extend(keys);
-        }
-        fresh
-    };
-    for id in fresh {
+    for id in unchunk(&mut world.resource_mut::<Brushes>(), ids) {
         respawn(world, id);
     }
+}
+
+/// Marks brushes as drawn on their own and their chunks for a rebuild, without drawing them: for callers
+/// that respawn every one of them next anyway. The ones newly taken out.
+fn unchunk(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
+    let fresh: Vec<u64> = ids.iter().copied().filter(|id| !b.detached.contains(id)).collect();
+    for id in &fresh {
+        b.detached.insert(*id);
+        let keys: Vec<ChunkKey> = b.orig.get(id).map(|v| v.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+        b.dirty_chunks.extend(keys);
+    }
+    fresh
 }
 
 fn rebuild_chunks(world: &mut World) {
@@ -1277,12 +1283,15 @@ fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
     }
     let boxes: Vec<([f64; 3], [f64; 3])> = changed.iter().map(|id| (b.info[id].geo.lo, b.info[id].geo.hi)).collect();
     let touches = |lo: &[f64; 3], hi: &[f64; 3]| boxes.iter().any(|(l, h)| lo[0] <= h[0] + 1.0 && hi[0] >= l[0] - 1.0 && lo[1] <= h[1] + 1.0 && hi[1] >= l[1] - 1.0);
+    // sets: the loops below go over every brush of the map
+    let changed: std::collections::HashSet<u64> = changed.into_iter().collect();
     let near: Vec<u64> = b
         .info
         .iter()
         .filter(|(id, i)| i.geo.disp && !changed.contains(id) && touches(&i.geo.lo, &i.geo.hi))
         .map(|(id, _)| *id)
         .collect();
+    let near_set: std::collections::HashSet<u64> = near.iter().copied().collect();
     let Brushes { info, orig, .. } = b;
     for id in &near {
         if let Some(i) = info.get_mut(id) {
@@ -1295,7 +1304,7 @@ fn weld_around(b: &mut Brushes, ids: &[u64]) -> Vec<u64> {
     let mut only: Vec<usize> = Vec::new();
     for (id, i) in info.iter_mut() {
         let mine = changed.contains(id);
-        if !mine && !near.contains(id) {
+        if !mine && !near_set.contains(id) {
             continue;
         }
         for (k, a) in i.cur.iter_mut().flatten() {
@@ -1451,7 +1460,7 @@ pub fn changed(world: &mut World, ids: &[u64]) {
     }
     let mut live: Vec<u64> = ids.to_vec();
     live.extend(weld_around(&mut world.resource_mut::<Brushes>(), ids));
-    detach(world, &live);
+    unchunk(&mut world.resource_mut::<Brushes>(), &live);
     for id in &live {
         respawn(world, *id);
     }
@@ -1738,6 +1747,15 @@ fn refresh_view(world: &mut World) {
         v.hi = hi;
         v.height = b.height(&s.ids);
         v.water = crate::water::view(b, &s.ids);
+        // a thing drawn by points shows its card only when it is selected alone
+        let alone = s.ids.iter().next().and_then(|id| crate::shape::body(world.resource::<Editor>(), *id)).is_some_and(|own| s.ids.iter().all(|i| own.contains(i)));
+        if let Some(w) = v.water.as_mut() {
+            w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
+        }
+        v.road = s.ids.iter().next().filter(|_| alone && v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
+        if !alone {
+            v.whole = crate::shape::wholes(world.resource::<Editor>(), &s.ids).into_iter().map(|(label, own)| (label, own.len())).collect();
+        }
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
@@ -2376,6 +2394,12 @@ pub(crate) fn select(world: &mut World, ids: Vec<u64>, add: bool, seed: Option<u
         s.cutter = None;
     }
     s.ids.extend(ids);
+    // a piece of a road or river brings the rest of it: Delete or a move then acts on what is highlighted
+    let picked = s.ids.clone();
+    drop(s);
+    let more: Vec<u64> = crate::shape::wholes(world.resource::<Editor>(), &picked).into_iter().flat_map(|(_, own)| own).collect();
+    let mut s = world.resource_mut::<BrushSel>();
+    s.ids.extend(more);
     s.seed = seed;
     s.reach = reach;
     s.split_next = false;
@@ -2487,6 +2511,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         }
         "shape_cut" => {
             let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("shape_cut: give brush")?;
+            if let Some(w) = crate::shape::by_points(world.resource::<Editor>(), [id]) {
+                return Err(w.into());
+            }
             let (Some(n), Some(pts)) = (r.normal, r.from.clone()) else { return Err("shape_cut: give brush, normal (the face's outward normal) and from (the outline's corners on that face)".into()) };
             let outcome = crate::shapecut::Outcome::from_code(r.shape.as_deref().unwrap_or("hole")).ok_or("shape_cut: shape is hole or keep")?;
             let (text, owner, new_owner) = {
@@ -2848,6 +2875,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if ids.is_empty() {
                 return Err("Резать: сначала выберите блок".into());
             }
+            if let Some(w) = crate::shape::by_points(world.resource::<Editor>(), ids.iter().copied()) {
+                return Err(w.into());
+            }
             let (solids, pieces, cut) = clip_solids(world, &ids, &pl, keep)?;
             let label = if keep == "both" { "Разрезать блок" } else { "Отрезать часть блока" };
             let (pieces, parts) = apply_hand_edit(world, label, solids, &pieces)?;
@@ -2860,6 +2890,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
         "bevel" => {
             // from: the two ends of the edge; dist: how far back along both faces; sides: 1 flat, more rounded
             let id = r.brush.or_else(|| world.resource::<BrushSel>().ids.iter().next().copied()).ok_or("Срезать угол: сначала выберите блок")?;
+            if let Some(w) = crate::shape::by_points(world.resource::<Editor>(), [id]) {
+                return Err(w.into());
+            }
             let Some(e) = r.from.clone().filter(|e| e.len() == 2) else { return Err("bevel: give from, the two ends of the edge".into()) };
             let size = r.dist.ok_or("bevel: give dist")?;
             let segs = r.sides.unwrap_or(1);
@@ -3440,10 +3473,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             Ok(v)
         }
         "delete" => {
-            let ids = world.resource::<BrushSel>().ids.clone();
-            if ids.is_empty() {
+            if world.resource::<BrushSel>().ids.is_empty() {
                 return Err("no brushes selected".into());
             }
+            // a piece of a road or a river goes with the whole of it and its record
+            let owners = crate::shape::owners(world.resource::<Editor>(), &world.resource::<BrushSel>().ids);
+            if !owners.is_empty() {
+                let mut s = world.resource_mut::<BrushSel>();
+                for (_, own) in &owners {
+                    s.ids.extend(own.iter().copied());
+                }
+            }
+            let ids = world.resource::<BrushSel>().ids.clone();
             // from the interface, nothing beyond the selected blocks goes before the person is told how much
             if r.on.is_none() && r.ask == Some(true) {
                 let all = delete_plan(world, true);
@@ -3452,7 +3493,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let own: HashSet<u64> = ids.iter().copied().chain(plinths_of_sel(world)).collect();
                 let ed = world.resource::<Editor>();
                 // only what is removed counts: a built wall written again round a deleted part stays
-                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none()).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !own.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
+                let extra = |p: &DeletePlan| p.1.iter().filter(|e| e.1.is_none() && !owners.iter().any(|o| o.0 == e.0)).count() + things_of(ed, &p.0.iter().filter(|s| s.1.is_none() && !own.contains(&s.0)).map(|s| s.0).collect::<Vec<_>>());
                 let (a, o) = (extra(&all), extra(&only));
                 if a > 0 || o > 0 {
                     world.resource_mut::<BrushSel>().ask_delete = Some((ids.len(), a, o));
@@ -3463,7 +3504,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 }
             }
             world.resource_mut::<BrushSel>().ask_delete = None;
-            let (solids, ents) = delete_plan(world, r.on != Some(false));
+            let (solids, mut ents) = delete_plan(world, r.on != Some(false));
             let n = ids.len();
             let blocks = solids.len();
             // an outline block that loses some of its pieces is no longer the block its outline makes
@@ -3476,6 +3517,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     .filter_map(|o| o.entity().filter(|_| ed.doc.owner_kv(o).is_some_and(|kv| crate::polyblock::recipe_of(&kv).is_some())))
                     .collect()
             };
+            for (rid, _) in &owners {
+                if !ents.iter().any(|e| e.0 == *rid) {
+                    ents.push((*rid, None));
+                }
+            }
             editor::apply_mixed(world, "Удалить блоки", ents.clone(), solids)?;
             let heads: Vec<_> = {
                 let ed = world.resource::<Editor>();
@@ -3512,7 +3558,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 bvh_touch(&mut b, ids.iter().copied());
                 b.rev += 1;
             }
-            detach(world, &ids);
+            unchunk(&mut world.resource_mut::<Brushes>(), &ids);
             for id in &ids {
                 respawn(world, *id);
             }
@@ -3661,8 +3707,11 @@ pub fn info(world: &mut World) -> ActionResult {
     let s = world.resource::<BrushSel>();
     let b = world.resource::<Brushes>();
     let ids: Vec<u64> = s.ids.iter().copied().collect();
+    let rest = v.count.saturating_sub(v.whole.iter().map(|w| w.1).sum::<usize>());
     Ok(json!({
         "selected": v.count,
+        "whole": v.whole.iter().map(|(n, k)| json!({"what": n, "pieces": k})).collect::<Vec<_>>(),
+        "whole_title": (!v.whole.is_empty()).then(|| whole_title(&v.whole, rest)),
         "ids": if ids.len() <= 64 { json!(ids) } else { json!(ids[..64]) },
         "structure": v.structure,
         "reach": v.reach.map(|r| if REACH[r].is_finite() { json!(REACH[r]) } else { json!("all") }),
@@ -3753,7 +3802,8 @@ pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool, ctrl: bool) -> bo
     let split = world.resource::<BrushSel>().split_next;
     // water is taken as the whole body it belongs to
     if !split && !shift && !ctrl {
-        if let Some(ids) = crate::water::body(world.resource::<Brushes>(), id) {
+        // a thing drawn by points first: its pieces move by its points
+        if let Some(ids) = crate::shape::body(world.resource::<Editor>(), id).or_else(|| crate::water::body(world.resource::<Brushes>(), id)) {
             let _ = op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
             return true;
         }
@@ -3991,8 +4041,22 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
 
 /// The card of a brush selection. In the simple mode it speaks of blocks and of what they are, not of
 /// brushes and entity classes.
+/// «Дорога целиком + 1 блок»: the roads and rivers a selection holds whole, and how many other blocks.
+pub fn whole_title(whole: &[(&str, usize)], rest: usize) -> String {
+    let names: Vec<String> = whole.iter().map(|(n, _)| format!("{n} целиком")).collect();
+    let mut t = names.join(", ");
+    if rest > 0 {
+        t.push_str(&format!(" + {}", crate::names::count(rest, "блок", "блока", "блоков")));
+    }
+    t
+}
+
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
     if crate::water::card(ui, set, actions, v.water.as_ref()) {
+        return serde_json::Value::Null;
+    }
+    if let Some(r) = &v.road {
+        crate::shape::road_card(ui, actions, r);
         return serde_json::Value::Null;
     }
     let mut report = serde_json::Value::Null;
@@ -4004,7 +4068,9 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
         ui.vertical(|ui| {
             let (one, many, w) = if simple { ("Блок", "Блоки", ["блок", "блока", "блоков"]) } else { ("Блок", "Блоки", ["блок", "блока", "блоков"]) };
+            let rest = v.count.saturating_sub(v.whole.iter().map(|w| w.1).sum::<usize>());
             let title = match (&v.name, v.structure, v.count) {
+                _ if !v.whole.is_empty() => whole_title(&v.whole, rest),
                 (Some(n), _, _) => n.clone(),
                 (None, _, _) if v.outline.as_ref().is_some_and(|o| o.editable) => "Блок по контуру".into(),
                 (None, true, _) => "Постройка".into(),

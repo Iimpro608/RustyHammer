@@ -288,7 +288,7 @@ pub struct UiState {
     /// Interface scale being dragged in settings, applied on release.
     zoom_edit: Option<f32>,
     /// Interface zoom: window pixels per interface point.
-    zoom: f32,
+    pub(crate) zoom: f32,
     occluded: HashSet<u64>,
     occl_cursor: usize,
     /// A frame being dragged over the 3D view or the top view to select many things.
@@ -446,6 +446,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, terrain::hover.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
+        .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .add_systems(Update, (fresh_over_ui, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, close_requests, sound_tidy).after(actions::run_actions))
@@ -824,6 +825,7 @@ fn hotkeys(
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
     mut world_ui: ResMut<crate::world::WorldUi>,
+    shape: Option<Res<crate::shape::ShapeDraw>>,
 ) {
     let (mut face_ui, face_sel, mut build) = faces;
     ui.esc_done = false;
@@ -846,6 +848,23 @@ fn hotkeys(
     }
     let jp = |k| keys.just_pressed(k);
     let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
+    // drawing by points takes Enter, Backspace and Esc before anything else on the map
+    if shape.is_some_and(|s| s.armed) && !ctrl && !alt && !ui.popup_open && ui.extra.ctx.is_none() {
+        let op = if jp(KeyCode::Escape) {
+            ui.esc_done = true;
+            Some("cancel")
+        } else if jp(KeyCode::Enter) || jp(KeyCode::NumpadEnter) {
+            Some("enter")
+        } else if jp(KeyCode::Backspace) {
+            Some("pop")
+        } else {
+            None
+        };
+        if let Some(op) = op {
+            actions.push(Action::Shape(crate::shape::ShapeReq { op: op.into(), ..Default::default() }));
+            return;
+        }
+    }
     if jp(KeyCode::Escape) {
         ui.esc_done = true;
         // the topmost thing goes first: a menu or the command search over the large catalogue closes alone
@@ -1499,6 +1518,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     };
     world.resource_mut::<UiState>().hit = hit;
     if crate::water::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
+        return;
+    }
+    if crate::shape::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
     if crate::disp_new::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
@@ -2407,7 +2429,7 @@ fn ui_system(
     more: MoreRes,
     stage: StageRes,
     (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
-    (lit, tview, ggrid, cordon_ui): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>),
+    (lit, tview, ggrid, cordon_ui, shape_draw): (Res<crate::lit::Lit>, Option<Res<crate::terrain::TerrainView>>, Res<crate::groundgrid::GroundGrid>, Res<crate::cordon::CordonUi>, Option<Res<crate::shape::ShapeDraw>>),
 ) -> Result {
     let (ed, sel, hist, view, lib, ents) = world_res;
     let (loaded, loader, places, diag, autosave, cli) = status_res;
@@ -3326,8 +3348,11 @@ fn ui_system(
         if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
-        extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
-        extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        // a thing drawn by points is edited by its points and its card; the bars would sit on those points
+        if !shape_draw.as_ref().is_some_and(|d| d.sel.is_some()) {
+            extra::float_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+            extra::brush_bar(&ctx, u, &mut cx, cam, gt, view_rect);
+        }
         extra::brush_ask(&ctx, &mut cx, view_rect);
         extra::context_menu(&ctx, u, &mut cx);
         let s = &*cx.settings;

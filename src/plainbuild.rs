@@ -1065,7 +1065,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
     if cancelled() {
         return Ok(false);
     }
-    let (mut text, lowered) = seal_under(source, text)?;
+    let (mut text, lowered) = seal_under(source, crate::shape::strip_records(&text))?;
     if lowered != Under::Fine {
         crate::wlog!("дно карты для сборки: {lowered:?}");
     }

@@ -1864,6 +1864,32 @@ fn wall_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
     }
 }
 
+/// A fence along several points, one run per segment with the card's kind and height, written as one undo
+/// step. Returns the new parts.
+pub fn fence_line(world: &mut World, pts: &[V2]) -> Result<Vec<u64>, String> {
+    if pts.len() < 2 {
+        return Err("для ограды нужно хотя бы две точки".into());
+    }
+    if !world.contains_resource::<crate::brushes::Brushes>() {
+        return Err("the map is not loaded".into());
+    }
+    presets(world);
+    ensure_mats(world);
+    refresh(world);
+    let mut all = Plan { remove: Vec::new(), add: Vec::new(), neighbours: 0, drop_solids: Vec::new() };
+    for w in pts.windows(2) {
+        if len2(sub2(w[1], w[0])) < 16.0 {
+            continue;
+        }
+        let p = op_plan(world, &HouseReq { op: "fence".into(), a: Some(w[0]), b: Some(w[1]), ..Default::default() })?;
+        all.add.extend(p.add);
+    }
+    if all.add.is_empty() {
+        return Err("точки ограды слишком близко друг к другу".into());
+    }
+    commit(world, "Ограда", all)
+}
+
 /// The plan of a room, floor, ceiling or wall move asked for by `r`, from the card's settings where the
 /// request leaves them out.
 fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {

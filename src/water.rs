@@ -59,6 +59,8 @@ pub struct WaterView {
     pub warnings: Vec<String>,
     /// Points of the edge that hang in the air (a few), for the checks.
     pub open_at: Vec<[f64; 3]>,
+    /// Set when the water was made by points («Река по точкам»).
+    pub shape: Option<crate::shape::CardInfo>,
 }
 
 /// Drawing new water: armed by «Создать воду», a drag on the ground gives the rectangle.
@@ -227,6 +229,29 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
             pts.push((g.lo[0] - 4.0, y));
             pts.push((g.hi[0] + 4.0, y));
         }
+        if !is_box(g) {
+            // a slanted piece (water drawn by points): its box's ring lies off its edge, so each probe is pulled
+            // toward the middle until it stands just outside the piece's own sides
+            let c = ((g.lo[0] + g.hi[0]) / 2.0, (g.lo[1] + g.hi[1]) / 2.0);
+            // side planes are vertical, so the height drops out of n·p − d
+            let out = |x: f64, y: f64| g.planes.iter().filter(|(n, _)| n[2].abs() < 1e-6).map(|(n, d)| n[0] * x + n[1] * y - d).fold(f64::MIN, f64::max);
+            pts = pts
+                .into_iter()
+                .filter_map(|(x, y)| {
+                    let (mut a, mut b) = (0.0f64, 1.0f64);
+                    let at = |t: f64| (c.0 + (x - c.0) * t, c.1 + (y - c.1) * t);
+                    if out(at(1.0).0, at(1.0).1) < 4.0 {
+                        return Some((x, y));
+                    }
+                    for _ in 0..24 {
+                        let m = (a + b) / 2.0;
+                        let (px, py) = at(m);
+                        if out(px, py) < 4.0 { a = m } else { b = m }
+                    }
+                    Some(at(b))
+                })
+                .collect();
+        }
         for (x, y) in pts {
             if inside_body(x, y) && geos.iter().any(|o| !std::ptr::eq(*o, *g) && x >= o.lo[0] - TOUCH && x <= o.hi[0] + TOUCH && y >= o.lo[1] - TOUCH && y <= o.hi[1] + TOUCH) {
                 continue;
@@ -246,7 +271,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
             "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
         ));
     }
-    Some(WaterView { count: ids.len(), level, bottom, size, warnings, open_at })
+    Some(WaterView { count: ids.len(), level, bottom, size, warnings, open_at, shape: None })
 }
 
 /// Lowest ground along the edge of a rectangle (every 32 units), probing from `from` down.
@@ -351,7 +376,7 @@ fn select(world: &mut World, ids: Vec<u64>) {
 }
 
 /// The map's water material: the one most of its water brushes show on top.
-fn water_material(world: &World) -> String {
+pub(crate) fn water_material(world: &World) -> String {
     let b = world.resource::<Brushes>();
     let ed = world.resource::<Editor>();
     let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -411,7 +436,10 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
     match r.op.as_str() {
         "select" => {
             let id = r.brush.ok_or("brush")?;
-            let ids = body(world.resource::<Brushes>(), id).ok_or_else(|| format!("{id}: not water"))?;
+            if !is_water(world.resource::<Brushes>(), id) {
+                return Err(format!("{id}: not water"));
+            }
+            let ids = crate::shape::body(world.resource::<Editor>(), id).or_else(|| body(world.resource::<Brushes>(), id)).ok_or_else(|| format!("{id}: not water"))?;
             select(world, ids);
             info(world)
         }
@@ -740,6 +768,106 @@ fn edit_stroke(ui: &egui::Ui, name: &str, rs: &[&egui::Response]) -> Option<u64>
     if live { ui.ctx().data(|d| d.get_temp::<u64>(key)) } else { None }
 }
 
+/// Game units as metres, «2,1 м».
+pub fn metres(u: f64) -> String {
+    format!("{:.1} м", u / crate::tools::UNITS_PER_M as f64).replace('.', ",")
+}
+
+/// A number field that holds game units and shows and takes metres.
+pub(crate) fn in_metres(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    let k = crate::tools::UNITS_PER_M as f64;
+    d.custom_formatter(move |v, _| format!("{:.2}", v / k).replace('.', ","))
+        .custom_parser(move |s| s.trim().trim_end_matches('м').trim().replace(',', ".").parse::<f64>().ok().map(|m| m * k))
+        .suffix(" м")
+}
+
+/// A number that rebuilds the body: kept while dragged or typed, sent once on release or Enter.
+pub(crate) fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64) -> bool {
+    let key = egui::Id::new(name).with("typed");
+    if r.changed() && (r.dragged() || r.has_focus()) {
+        ui.ctx().data_mut(|d| d.insert_temp(key, *v));
+        return false;
+    }
+    if r.drag_stopped() || r.lost_focus() {
+        if let Some(t) = ui.ctx().data_mut(|d| d.remove_temp::<f64>(key)) {
+            *v = t;
+            return true;
+        }
+    }
+    false
+}
+
+/// The card's part for water made by points: its own width, depth, bank and level, each a rebuild.
+fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView, s: &crate::shape::CardInfo) {
+    let set = |actions: &mut crate::actions::Actions, r: crate::shape::ShapeReq| actions.push(Action::Shape(crate::shape::ShapeReq { op: "set".into(), ..r }));
+    egui::Grid::new("shape_card").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        if !s.closed {
+            ui.label("Ширина");
+            let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_width").with("typed"))).unwrap_or(s.width);
+            let r = ui.add(in_metres(egui::DragValue::new(&mut v).range(crate::shape::WIDTH).speed(4.0))).on_hover_text("Ширина реки по всей длине; у точки — тащите её край, когда рисуете");
+            theme::mark(ui.ctx(), "shape:width", r.rect);
+            if settled(ui, "shape_width", &r, &mut v) {
+                set(actions, crate::shape::ShapeReq { width: Some(v), ..Default::default() });
+            }
+            ui.end_row();
+        }
+        ui.label("Глубина");
+        let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_depth").with("typed"))).unwrap_or(s.depth);
+        let r = ui.add(in_metres(egui::DragValue::new(&mut v).range(crate::shape::DEPTH).speed(2.0))).on_hover_text("Как глубоко выкопано русло под водой");
+        theme::mark(ui.ctx(), "shape:depth", r.rect);
+        if settled(ui, "shape_depth", &r, &mut v) {
+            set(actions, crate::shape::ShapeReq { depth: Some(v), ..Default::default() });
+        }
+        ui.end_row();
+        ui.label("Берег");
+        ui.horizontal(|ui| {
+            for (k, (name, _)) in crate::shape::BANKS.iter().enumerate() {
+                let b = ui.selectable_label(s.bank == k, *name);
+                theme::mark(ui.ctx(), format!("shape:bank:{k}"), b.rect);
+                if b.clicked() && s.bank != k {
+                    set(actions, crate::shape::ShapeReq { bank: Some(k), ..Default::default() });
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Уровень воды");
+        ui.horizontal(|ui| {
+            let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_level").with("typed"))).unwrap_or(w.level);
+            let r = ui.add(in_metres(egui::DragValue::new(&mut v).speed(1.0))).on_hover_text("Высота глади; русло и берег пересоберутся под неё");
+            theme::mark(ui.ctx(), "shape:level", r.rect);
+            if settled(ui, "shape_level", &r, &mut v) {
+                set(actions, crate::shape::ShapeReq { level: Some(v), ..Default::default() });
+            }
+            for (txt, d, mark) in [("ниже", -16.0, "shape:down"), ("выше", 16.0, "shape:up")] {
+                let bt = ui.button(txt).on_hover_text(format!("на {}", metres(16.0)));
+                theme::mark(ui.ctx(), mark, bt.rect);
+                if bt.clicked() {
+                    set(actions, crate::shape::ShapeReq { level: Some(w.level + d), ..Default::default() });
+                }
+            }
+        });
+        ui.end_row();
+    });
+    ui.add_space(4.0);
+    let b = ui.button("Править точки").on_hover_text("Вид сверху на всю воду: точки можно тащить, щелчок по линии — новая точка");
+    theme::mark(ui.ctx(), "shape:points", b.rect);
+    if b.clicked() {
+        actions.push(Action::Shape(crate::shape::ShapeReq { op: "look".into(), ..Default::default() }));
+    }
+    if !w.warnings.is_empty() {
+        ui.add_space(6.0);
+        for t in &w.warnings {
+            ui.label(egui::RichText::new(format!("⚠ {t}")).color(theme::WARN));
+        }
+    }
+    ui.add_space(6.0);
+    let del = ui.button("Удалить воду").on_hover_text("Вода уходит, выкопанное русло остаётся; Ctrl+Z — назад");
+    theme::mark(ui.ctx(), "water:delete", del.rect);
+    if del.clicked() {
+        actions.push(Action::Brush(BrushReq { op: "delete".into(), ..Default::default() }));
+    }
+}
+
 /// The card of a selection that is all water; false when it is not water (the brush card is shown then).
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, w: Option<&WaterView>) -> bool {
     let Some(w) = w else { return false };
@@ -748,24 +876,42 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
         crate::icons::paint(ui.painter(), r, Icon::KindWater, egui::Color32::from_rgb(110, 170, 220), set);
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new("Вода").size(17.0).strong());
-            let sub = if w.count == 1 { "один кусок".to_string() } else { format!("{} кусков, связанных краями", w.count) };
-            ui.label(theme::dim(format!("{sub} · глубина до {:.0} ед.", w.level - w.bottom)));
+            match &w.shape {
+                Some(s) => {
+                    ui.label(egui::RichText::new(if s.closed { "Озеро" } else { "Река" }).size(17.0).strong());
+                    let what = if s.closed { "берег" } else { "длина" };
+                    ui.label(theme::dim(format!(
+                        "из {} · {what} {} · глубина до {}",
+                        crate::names::count(s.points, "точки", "точек", "точек"),
+                        metres(s.length),
+                        metres(w.level - w.bottom)
+                    )));
+                }
+                None => {
+                    ui.label(egui::RichText::new("Вода").size(17.0).strong());
+                    let sub = if w.count == 1 { "одним куском".to_string() } else { format!("из {} частей", w.count) };
+                    ui.label(theme::dim(format!("{sub} · глубина до {}", metres(w.level - w.bottom))));
+                }
+            }
         });
     });
     ui.add_space(6.0);
+    if let Some(s) = &w.shape {
+        shape_card(ui, actions, w, s);
+        return true;
+    }
     theme::section(ui, "Уровень воды");
     ui.horizontal(|ui| {
         // while typing, the field keeps the typed value: reset to the map's it would drop the edit text
         let mut level = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("water_level").with("typed"))).unwrap_or(w.level);
-        let r = ui.add(egui::DragValue::new(&mut level).speed(1.0).suffix(" ед.")).on_hover_text("Тяните мышью или впишите высоту. Дно остаётся на месте.");
+        let r = ui.add(in_metres(egui::DragValue::new(&mut level).speed(1.0))).on_hover_text("Тяните мышью или впишите высоту. Дно остаётся на месте.");
         theme::mark(ui.ctx(), "water:level", r.rect);
         let stroke = edit_stroke(ui, "water_level_stroke", &[&r]);
         if commit(ui, "water_level", &[&r], &mut level) {
             push(actions, WaterReq { op: "level".into(), level: Some(level), stroke, ..Default::default() });
         }
-        for (txt, d, mark) in [("−16", -16.0, "water:down"), ("+16", 16.0, "water:up")] {
-            let bt = ui.button(txt);
+        for (txt, d, mark) in [("ниже", -16.0, "water:down"), ("выше", 16.0, "water:up")] {
+            let bt = ui.button(txt).on_hover_text(format!("на {}", metres(16.0)));
             theme::mark(ui.ctx(), mark, bt.rect);
             if bt.clicked() {
                 push(actions, WaterReq { op: "level".into(), level: Some(w.level + d), ..Default::default() });
@@ -776,9 +922,9 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         theme::section(ui, "Размер");
         ui.horizontal(|ui| {
             let [mut a, mut b] = ui.ctx().data(|d| d.get_temp::<[f64; 2]>(egui::Id::new("water_size").with("typed"))).unwrap_or([sx, sy]);
-            let ra = ui.add(egui::DragValue::new(&mut a).range(MIN_SIDE..=32768.0).speed(4.0).suffix(" ед."));
+            let ra = ui.add(in_metres(egui::DragValue::new(&mut a).range(MIN_SIDE..=32768.0).speed(4.0)));
             ui.label("×");
-            let rb = ui.add(egui::DragValue::new(&mut b).range(MIN_SIDE..=32768.0).speed(4.0).suffix(" ед."));
+            let rb = ui.add(in_metres(egui::DragValue::new(&mut b).range(MIN_SIDE..=32768.0).speed(4.0)));
             theme::mark(ui.ctx(), "water:size_x", ra.rect);
             theme::mark(ui.ctx(), "water:size_y", rb.rect);
             let stroke = edit_stroke(ui, "water_size_stroke", &[&ra, &rb]);

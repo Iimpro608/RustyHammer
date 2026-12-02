@@ -153,6 +153,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "Щелчок по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Тяните от низа к верху — прямая лестница на этаж; к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "Тяните по земле — жерди или частокол", false, "fence"),
+    t("build.fence_points", Group::Build, Cmd::FencePoints, Icon::FencePoints, "Ограда по точкам", "Щёлкайте точки по земле — ограда пойдёт по ним, углы сойдутся сами", false, false),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Тяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
     tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Нажмите в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
     tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Арка", "Тяните поперёк прохода — арка на двух опорах", false, "arch"),
@@ -172,6 +173,9 @@ pub static TOOLS: &[ToolDef] = &[
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Тяните прямоугольник на земле — новая земля, которую можно лепить", true, false),
     t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::ToolTerrain, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Тяните прямоугольник на земле — озеро или пруд", true, false),
+    t("water.points", Group::Ground, Cmd::WaterPoints, Icon::WaterPoints, "Река по точкам", "Щёлкайте точки по земле — река по линии; замкните — озеро. Русло выкопается само", true, false),
+    t("ground.flat_points", Group::Ground, Cmd::FlatPoints, Icon::FlatPoints, "Площадка", "Щёлкайте углы по земле — земля внутри станет ровной", true, false),
+    t("ground.road_points", Group::Ground, Cmd::RoadPoints, Icon::RoadPoints, "Дорога", "Щёлкайте точки по земле — дорога пойдёт по ним, земля под ней выровняется сама", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "Щелчок ставит источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     // doors, buttons and links go here as Group::Game rows

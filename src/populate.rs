@@ -216,6 +216,8 @@ pub enum AreaKind {
     /// The selected ground (terrain patches and blocks).
     Selected,
     Map,
+    /// A closed outline clicked by points.
+    Outline,
 }
 
 /// What a plan is made from.
@@ -224,6 +226,8 @@ pub struct Spec {
     pub area: AreaKind,
     /// Source x0, y0, x1, y1 for Rect.
     pub rect: Option<[f32; 4]>,
+    /// Source x, y corners for Outline.
+    pub poly: Option<Vec<[f32; 2]>>,
     pub recipe: String,
     pub rows: Vec<Row>,
     pub density: f32,
@@ -318,6 +322,8 @@ struct Ground {
     houses: Vec<(Vec3, Vec3)>,
     /// Only these xz boxes count as the area (selected ground); empty = the whole rectangle.
     mask: Vec<(Vec2, Vec2)>,
+    /// Only inside this xz polygon (an outline by points); empty = no outline.
+    poly: Vec<Vec2>,
     lo: Vec2,
     hi: Vec2,
     top: f32,
@@ -461,8 +467,26 @@ impl Ground {
     }
 
     fn in_area(&self, x: f32, z: f32) -> bool {
-        x >= self.lo.x && x <= self.hi.x && z >= self.lo.y && z <= self.hi.y && (self.mask.is_empty() || self.mask.iter().any(|(a, b)| x >= a.x && x <= b.x && z >= a.y && z <= b.y))
+        x >= self.lo.x
+            && x <= self.hi.x
+            && z >= self.lo.y
+            && z <= self.hi.y
+            && (self.mask.is_empty() || self.mask.iter().any(|(a, b)| x >= a.x && x <= b.x && z >= a.y && z <= b.y))
+            && (self.poly.is_empty() || in_poly(&self.poly, x, z))
     }
+}
+
+fn in_poly(poly: &[Vec2], x: f32, z: f32) -> bool {
+    let mut c = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > z) != (b.y > z) && x < (b.x - a.x) * (z - a.y) / (b.y - a.y) + a.x {
+            c = !c;
+        }
+        j = i;
+    }
+    c
 }
 
 /// Points in a coarse hash, for «no closer than».
@@ -550,7 +574,17 @@ fn plan(g: Ground, rows: Vec<Row>, kinds: Vec<usize>, density: f32, seed: u64, p
     }
     let area = {
         let full = (g.hi.x - g.lo.x).max(0.0) * (g.hi.y - g.lo.y).max(0.0);
-        if g.mask.is_empty() {
+        if !g.poly.is_empty() {
+            // counted by the same rule as in_poly, so a crossed outline gets its real area
+            let k = 64;
+            let hits = (0..k * k)
+                .filter(|i| {
+                    let (fx, fz) = (((i % k) as f32 + 0.5) / k as f32, ((i / k) as f32 + 0.5) / k as f32);
+                    in_poly(&g.poly, g.lo.x + (g.hi.x - g.lo.x) * fx, g.lo.y + (g.hi.y - g.lo.y) * fz)
+                })
+                .count();
+            full * hits as f32 / (k * k) as f32
+        } else if g.mask.is_empty() {
             full
         } else {
             g.mask
@@ -737,6 +771,17 @@ fn area_of(world: &World, spec: &Spec) -> Result<([f32; 4], Vec<(Vec2, Vec2)>), 
             }
             Ok(([x0, y0, x1, y1], Vec::new()))
         }
+        AreaKind::Outline => {
+            let p = spec.poly.as_ref().filter(|p| p.len() >= 3).ok_or("щёлкните углы по земле — хотя бы три")?;
+            let x0 = p.iter().map(|v| v[0]).fold(f32::MAX, f32::min);
+            let y0 = p.iter().map(|v| v[1]).fold(f32::MAX, f32::min);
+            let x1 = p.iter().map(|v| v[0]).fold(f32::MIN, f32::max);
+            let y1 = p.iter().map(|v| v[1]).fold(f32::MIN, f32::max);
+            if x1 - x0 < 64.0 || y1 - y0 < 64.0 {
+                return Err("контур слишком мал: щёлкните углы шире".into());
+            }
+            Ok(([x0, y0, x1, y1], Vec::new()))
+        }
         AreaKind::Map => {
             let (lo, hi) = ed.world_bvh.bounds().ok_or("на карте нет земли")?;
             let a = to_source(lo);
@@ -783,6 +828,25 @@ fn outline(ed: &Editor, lo: Vec2, hi: Vec2, top: f32, bottom: f32) -> Vec<Vec3> 
         let n = ((w[1] - w[0]).length() / 128.0).ceil().clamp(1.0, 400.0) as usize;
         for k in 0..n {
             let p = w[0].lerp(w[1], k as f32 / n as f32);
+            let o = Vec3::new(p.x, top, p.y);
+            let y = ed.world_bvh.ray(o, Vec3::NEG_Y, top - bottom).map(|h| top - h.t).unwrap_or(bottom);
+            out.push(Vec3::new(p.x, y + 8.0, p.y));
+        }
+    }
+    if let Some(f) = out.first().copied() {
+        out.push(f);
+    }
+    out
+}
+
+/// An outline's border on the ground, every 128 units.
+fn ring(ed: &Editor, poly: &[Vec2], top: f32, bottom: f32) -> Vec<Vec3> {
+    let mut out = Vec::new();
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        let n = ((b - a).length() / 128.0).ceil().clamp(1.0, 400.0) as usize;
+        for k in 0..n {
+            let p = a.lerp(b, k as f32 / n as f32);
             let o = Vec3::new(p.x, top, p.y);
             let y = ed.world_bvh.ray(o, Vec3::NEG_Y, top - bottom).map(|h| top - h.t).unwrap_or(bottom);
             out.push(Vec3::new(p.x, y + 8.0, p.y));
@@ -899,9 +963,10 @@ pub fn start(world: &mut World, spec: Spec) -> ActionResult {
             }
         }
     }
-    let ground = Ground { world: ed.world_bvh.clone(), water: ed.water_bvh.clone(), tools, houses, mask: mask_src, lo, hi, top, bottom, props, trees, paths };
+    let poly: Vec<Vec2> = if spec.area == AreaKind::Outline { spec.poly.iter().flatten().map(|p| xz(*p)).collect() } else { Vec::new() };
+    let line = if poly.is_empty() { outline(ed, lo, hi, top, bottom) } else { ring(ed, &poly, top, bottom) };
+    let ground = Ground { world: ed.world_bvh.clone(), water: ed.water_bvh.clone(), tools, houses, mask: mask_src, poly, lo, hi, top, bottom, props, trees, paths };
     let rev = ed.revision;
-    let line = outline(ed, lo, hi, top, bottom);
     let progress = Arc::new(AtomicU32::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();

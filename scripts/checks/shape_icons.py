@@ -1,5 +1,5 @@
 """The by-points tool icons at real size beside their neighbours: for each variant letter given, the editor starts
-with an icon folder where tool_water_points / tool_flat_points are that variant, opens the «Земля» group and
+with an icon folder where the by-points icons (water, flat, fence, road) are that variant, opens the «Земля» group and
 shoots it. usage: shape_icons.py a b c   (variants assets/icons/<id>_<letter>.svg)"""
 import os, shutil, sys
 
@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from terlib import *  # noqa: F401,F403
 
 SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'assets', 'icons')
-IDS = ['tool_water_points', 'tool_flat_points', 'tool_fence_points']
+IDS = ['tool_water_points', 'tool_flat_points', 'tool_fence_points', 'tool_road_points']
 os.makedirs(SHOTS, exist_ok=True)
 for letter in sys.argv[1:]:
     d = f'{W}/icons_{letter}'

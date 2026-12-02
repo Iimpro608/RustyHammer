@@ -484,6 +484,10 @@ pub fn move_wall(parts: &[Found], ent: u64, by: f64) -> Result<(Vec<u64>, Vec<Bu
                     }
                 }
                 if hit {
+                    // openings in it keep their place in the world, as a wall's do
+                    for (i, h) in rf.holes.iter().enumerate() {
+                        t.put_hole(i, rf.hole_at(h));
+                    }
                     remove.push(g.ent);
                     add.push(Built { part: Part::Roof(t), group: g.built.group.clone() });
                 }

@@ -207,7 +207,11 @@ pub struct BuildUi {
     pub dormer: usize,
     /// An opening in a roof being dragged: roof, opening, and the cursor's offset from its middle in plan.
     pub roof_slide: Option<(u64, usize, V2)>,
+    /// A ceiling hatch being dragged: ceiling, hole, and the cursor's offset from its middle.
+    pub hatch_slide: Option<(u64, usize, V2)>,
     pub hover_roof: Option<(u64, usize)>,
+    /// A hatch in a floor or ceiling is under the cursor in «Проём».
+    pub hover_hatch: bool,
     /// Alt is held over the wall or room tool: the wall's height follows the mouse.
     pub alt_hold: Option<AltHold>,
     /// Esc gave the height back during an Alt hold: Alt does nothing more until it is let go.
@@ -383,9 +387,11 @@ impl Default for BuildUi {
             hover_op: None,
             dormer: 1,
             roof_slide: None,
+            hatch_slide: None,
             hover_roof: None,
             alt_hold: None,
             alt_off: false,
+            hover_hatch: false,
             op_leaf: false,
             seams: None,
             active_room: None,
@@ -463,7 +469,7 @@ impl BuildUi {
             self.alt_off = true;
             return true;
         }
-        if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() || self.roof_slide.take().is_some() || self.egrab.take().is_some() || self.copy.take().is_some() {
+        if self.picking.take().is_some() || self.grab.take().is_some() || self.slide.take().is_some() || self.roof_slide.take().is_some() || self.hatch_slide.take().is_some() || self.egrab.take().is_some() || self.copy.take().is_some() {
             self.ghost_key.clear();
             return true;
         }
@@ -544,6 +550,7 @@ impl BuildUi {
         self.grab = None;
         self.slide = None;
         self.roof_slide = None;
+        self.hatch_slide = None;
         self.sel = None;
         self.egrab = None;
         self.plain = None;
@@ -1349,13 +1356,13 @@ fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch, "leaf": o.leaf, "flip": o.flip})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
-        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "mats": [s.top, s.bottom], "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "ladders": s.ladders.iter().map(|l| json!({"hole": l.hole, "edge": l.edge, "z0": l.z0})).collect::<Vec<_>>(), "mats": [s.top, s.bottom], "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
-        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "fill": r.fill, "stop": r.stop, "attic": r.attic,
+        Part::Roof(r) => json!({"ent": f.ent, "kind": "roof", "shape": r.shape, "poly": r.rect, "side": r.side, "z": r.zb, "pitch": r.pitch, "over": r.over, "thick": r.thick, "mats": [&r.roof, &r.under, &r.edge, &r.out, &r.inn], "fill": r.fill, "stop": r.stop, "attic": r.attic,
             "holes": r.holes.iter().zip(roof::layout(r)).map(|(h, p)| json!({"kind": h.kind, "w": h.w, "l": h.l, "want": r.hole_at(h),
-                "placed": p.as_ref().map(|p| json!({"slope": p.slope, "c": p.c, "z": p.top.at(p.c), "hole": p.hole, "foot": p.foot}))})).collect::<Vec<_>>(),
+                "placed": p.as_ref().map(|p| json!({"slope": p.slope, "c": p.c, "z": p.top.at(p.c), "top": [p.top.c, p.top.g[0], p.top.g[1]], "hole": p.hole, "foot": p.foot}))})).collect::<Vec<_>>(),
             "brushes": f.solids.len(), "group": f.built.group}),
     }
 }
@@ -1399,7 +1406,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             let card = json!({"height": u.height, "thick": u.thick, "pitch": u.pitch, "over": u.over, "roof_shape": u.roof_shape, "stair_w": u.stair_w, "rise": u.rise, "fence_h": u.fence_h, "found_h": u.found_h, "ends": u.ends, "expert": u.expert,
                 "crenel": u.crenel_now(), "tower_shape": u.tower_shape, "tower_r": u.tower_r, "ramp_rise": u.ramp_rise, "ramp_w": u.ramp_w, "arch_pier": u.arch_pier, "fence_gate": u.fence_gate,
                 "house_size": u.house_size, "house_rooms": u.house_rooms, "house_turn": u.house_turn, "copy": u.copy.as_ref().map(|c| json!({"parts": c.0.len(), "turn": c.1}))});
-            Ok(json!({
+            let mut v = json!({
                 "parts": c.parts.iter().map(part_json).collect::<Vec<_>>(),
                 "kind": format!("{:?}", u.kind), "height": u.height, "thick": u.thick, "sink": u.sink, "plinth": u.plinth, "plinth_h": u.plinth_h,
                 "mats": [u.mats.out, u.mats.inn, u.mats.edge], "level": u.level,
@@ -1419,7 +1426,11 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
                 "card": card,
-            }))
+            });
+            v["alt"] = json!(u.alt_hold.is_some());
+            v["hatch_slide"] = json!(u.hatch_slide.map(|s| json!({"ent": s.0, "idx": s.1})));
+            v["lift"] = json!(world.resource::<GhostLines>().lift.map(|(a, b)| [to_source(a), to_source(b)]));
+            Ok(v)
         }
         "level_site" => {
             let poly = match (r.a, r.b) {
@@ -1498,7 +1509,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             }
             Ok(json!({"ent": ents.first(), "brushes": nb, "sides": ns, "neighbours": neighbours, "bottom": bottom, "base": base, "top": top}))
         }
-        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" | "ladder_hatch" | "roof_hole" | "move_roof_hole" | "remove_roof_hole" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" => {
+        "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" | "fence" | "hole" | "remove_hole" | "move_hole" | "ladder_hatch" | "roof_hole" | "move_roof_hole" | "remove_roof_hole" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" => {
             let p = op_plan(world, &r)?;
             let (nb, ns) = sides_count(&p);
             let (parts, neighbours) = (p.add.len() - p.neighbours, p.neighbours);
@@ -1521,6 +1532,7 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 ("remove_opening", _) => "Заделать проём",
                 ("hole", _) => "Люк",
                 ("remove_hole", _) => "Заделать люк",
+                ("move_hole", _) => "Сдвинуть люк",
                 ("ladder_hatch", _) => "Люк с лестницей",
                 ("roof_hole", Some("dormer")) => "Слуховое окно",
                 ("roof_hole", Some("hatch")) => "Люк в крыше",
@@ -2045,6 +2057,30 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 for l in sl.ladders.iter_mut().filter(|l| l.hole > i) {
                     l.hole -= 1;
                 }
+            }
+            plan(parts, &[e], vec![Built { part: Part::Slab(sl), group: f.built.group.clone() }])
+        }
+        "move_hole" => {
+            let e = r.ent.ok_or("ent")?;
+            let f = parts.iter().find(|f| f.ent == e).ok_or("нет такого пола")?;
+            let Part::Slab(sl) = &f.built.part else { return Err("это не пол и не потолок".into()) };
+            let mut sl = sl.clone();
+            let i = r.idx.ok_or("idx")?;
+            let old = sl.holes.get(i).ok_or("нет такого проёма")?.clone();
+            let by = sub2(r.at.ok_or("at")?, hole_mid(&old));
+            let h: Vec<V2> = old.iter().map(|p| add2(*p, by)).collect();
+            hole_fits_but(&sl, &h, Some(i))?;
+            sl.holes[i] = h;
+            // a ladder goes with its hatch and stands on whatever floor is under it there
+            for k in 0..sl.ladders.len() {
+                if sl.ladders[k].hole != i {
+                    continue;
+                }
+                let l = sl.ladders[k].clone();
+                let foot = hatch::climb(&sl, &l).map(|c| [c.0[0], c.0[1]]).unwrap_or(r.at.unwrap_or_default());
+                let z0 = floor_below(parts, foot, sl.z0).or_else(|| ground(world, foot, sl.z0 - 1.0)).ok_or("под люком нет пола")?;
+                sl.ladders[k].z0 = z0;
+                hatch::fits(&sl, &sl.ladders[k])?;
             }
             plan(parts, &[e], vec![Built { part: Part::Slab(sl), group: f.built.group.clone() }])
         }
@@ -2622,6 +2658,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         u.grab = None;
         u.slide = None;
         u.roof_slide = None;
+        u.hatch_slide = None;
     }
     // right button: a click drops the chain, a press during a drag drops the drag
     if buttons.just_pressed(MouseButton::Right) {
@@ -2761,6 +2798,11 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     } else {
         area_frame(world, f, kind, draw);
     }
+    let del = kind == Kind::Opening && {
+        let u = world.resource::<BuildUi>();
+        u.hover_op.is_some() || u.hover_roof.is_some() || u.hover_hatch
+    };
+    world.resource_mut::<crate::ui::UiState>().build_delete = del;
     if on_ground && !over_ui && ray.is_some() {
         let mut u = world.resource_mut::<BuildUi>();
         if hit.is_none() {
@@ -2853,14 +2895,23 @@ fn hatch(s: &parts::Slab, at: V2, w: f64, l: f64) -> Vec<V2> {
     [(-hu, -hv), (hu, -hv), (hu, hv), (-hu, hv)].iter().map(|(u, v)| add2(at, add2(mul2(e, *u), mul2(n, *v)))).collect()
 }
 
+/// The middle of a hatch: the mean of its corners, which for its rectangle is the centre.
+fn hole_mid(h: &[V2]) -> V2 {
+    mul2(h.iter().fold([0.0, 0.0], |s, p| add2(s, *p)), 1.0 / h.len().max(1) as f64)
+}
+
 /// A hatch must lie inside its slab, clear of its rim, and off the other holes.
 fn hole_fits(s: &parts::Slab, h: &[V2]) -> Result<(), String> {
+    hole_fits_but(s, h, None)
+}
+
+fn hole_fits_but(s: &parts::Slab, h: &[V2], skip: Option<usize>) -> Result<(), String> {
     let a = geom::overlap_area(h, h);
     let inner = geom::inset(&s.poly, 2.0).ok_or("пол слишком мал")?;
     if (geom::overlap_area(&inner, h) - a).abs() > 1.0 {
         return Err("люк выходит за край".into());
     }
-    if s.holes.iter().any(|o| geom::overlap_area(o, h) > 0.5) {
+    if s.holes.iter().enumerate().any(|(i, o)| Some(i) != skip && geom::overlap_area(o, h) > 0.5) {
         return Err("здесь уже есть проём".into());
     }
     Ok(())
@@ -3147,6 +3198,7 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
 }
 
 fn opening_frame(world: &mut World, f: Frame) {
+    world.resource_mut::<BuildUi>().hover_hatch = false;
     world.resource_mut::<GhostLines>().handles.clear();
     world.resource_mut::<GhostLines>().marker = None;
     world.resource_mut::<GhostLines>().drop = None;
@@ -3327,6 +3379,7 @@ fn hatch_frame(world: &mut World, f: &Frame) -> bool {
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.hover_op = None;
+        u.hover_hatch = hole.is_some();
         u.readout = req.as_ref().map(|_| format!("люк {} × {}", fmt_len(ow), fmt_len(oh)));
         u.hint = if hole.is_some() { "Delete — заделать люк".into() } else { "щелчок — люк здесь: «Ширина» поперёк, «Высота» вдоль · Esc — выйти".into() };
     }
@@ -3371,9 +3424,17 @@ fn ladder_hatch_frame(world: &mut World, f: &Frame) {
         let u = world.resource::<BuildUi>();
         (u.op_w, u.op_h)
     };
-    let hole = target.as_ref().and_then(|(_, s, p)| s.holes.iter().position(|h| room::inside(h, *p)));
-    let req = match (&target, hole) {
-        (Some((e, _, p)), None) => Some(HouseReq { op: "ladder_hatch".into(), ent: Some(*e), at: Some([snap_along(p[0], f.grid, f.free), snap_along(p[1], f.grid, f.free)]), w: Some(ow), h: Some(oh), ..Default::default() }),
+    let slide = world.resource::<BuildUi>().hatch_slide;
+    let hole = target.as_ref().and_then(|(_, s, p)| s.holes.iter().position(|h| room::inside(h, *p))).filter(|_| slide.is_none());
+    let snap = |p: V2| [snap_along(p[0], f.grid, f.free), snap_along(p[1], f.grid, f.free)];
+    let req = match (slide, &target, hole) {
+        (Some((e, i, off)), Some((te, s, p)), _) if *te == e => {
+            let at = snap(sub2(*p, off));
+            let now = s.holes.get(i).map(|h| hole_mid(h));
+            now.is_some_and(|q| len2(sub2(q, at)) >= 0.5).then(|| HouseReq { op: "move_hole".into(), ent: Some(e), idx: Some(i), at: Some(at), ..Default::default() })
+        }
+        (Some(_), _, _) => None,
+        (None, Some((e, _, p)), None) => Some(HouseReq { op: "ladder_hatch".into(), ent: Some(*e), at: Some(snap(*p)), w: Some(ow), h: Some(oh), ..Default::default() }),
         _ => None,
     };
     let key = format!("ladderhatch|{req:?}|{hole:?}|{:?}|{}", target.as_ref().map(|t| t.0), world.resource::<BuiltCache>().rev);
@@ -3408,9 +3469,12 @@ fn ladder_hatch_frame(world: &mut World, f: &Frame) {
     {
         let mut u = world.resource_mut::<BuildUi>();
         u.hover_op = None;
-        u.readout = req.as_ref().map(|_| format!("люк {} × {}, лестница у дальнего края", fmt_len(ow), fmt_len(oh)));
-        u.hint = if hole.is_some() {
-            "Delete — заделать люк и убрать лестницу".into()
+        u.hover_hatch = hole.is_some();
+        u.readout = req.as_ref().filter(|r| r.op == "ladder_hatch").map(|_| format!("люк {} × {}, лестница у дальнего края", fmt_len(ow), fmt_len(oh)));
+        u.hint = if slide.is_some() {
+            "отпустите — люк встанет здесь, лестница с ним · ПКМ — отмена".into()
+        } else if hole.is_some() {
+            "тяните — сдвинуть люк · Delete — заделать люк и убрать лестницу".into()
         } else if target.is_some() {
             "щелчок — люк и лестница к нему от пола · Ctrl — без привязки".into()
         } else {
@@ -3418,16 +3482,28 @@ fn ladder_hatch_frame(world: &mut World, f: &Frame) {
         };
     }
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
-    if keys.just_pressed(KeyCode::Delete) {
+    if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
         if let (Some((e, _, _)), Some(i)) = (&target, hole) {
             world.resource_mut::<Actions>().push(Action::House(HouseReq { op: "remove_hole".into(), ent: Some(*e), idx: Some(i), ..Default::default() }));
         }
     }
     if f.left_down {
+        if let (Some((e, s, p)), Some(i)) = (&target, hole) {
+            let off = sub2(*p, hole_mid(&s.holes[i]));
+            world.resource_mut::<BuildUi>().hatch_slide = Some((*e, i, off));
+            return;
+        }
         let ok = world.resource::<BuildUi>().error.is_none();
-        world.resource_mut::<BuildUi>().place = req.filter(|_| ok);
+        world.resource_mut::<BuildUi>().place = req.clone().filter(|r| ok && r.op == "ladder_hatch");
     }
     if f.left_up {
+        let blocked = world.resource::<BuildUi>().error.is_some();
+        if world.resource_mut::<BuildUi>().hatch_slide.take().is_some() {
+            if let Some(r) = req.filter(|r| r.op == "move_hole" && !blocked) {
+                world.resource_mut::<Actions>().push(Action::House(r));
+            }
+            return;
+        }
         if let Some(r) = world.resource_mut::<BuildUi>().place.take() {
             world.resource_mut::<Actions>().push(Action::House(r));
         }

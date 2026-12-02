@@ -218,6 +218,7 @@ kind_water                  14  Вода
 tool_water_points           22  Вода по точкам
 tool_flat_points            22  Ровная площадка по точкам
 tool_fence_points           22  Ограда по точкам
+tool_road_points            22  Дорога по точкам
 kind_block                  14  Часть постройки или стены
 view_terrain                18  Показать рельеф и его участки
 tool_terrain                22  Рельеф: кисть для земли

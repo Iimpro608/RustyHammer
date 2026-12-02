@@ -127,6 +127,11 @@ fn area_words(a: &Value) -> String {
         }
         s.push('.');
     }
+    let gone: Vec<&str> = a.get("dropped").and_then(|x| x.as_array()).map(|l| l.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    if !gone.is_empty() {
+        s += "\n";
+        s += &crate::cordon::say_names("Не вошли — ось или точка, вокруг которой они движутся, слишком далеко за областью", &gone);
+    }
     if n("portals") > 0 {
         s += &format!("\nРазделение видимости в проёмах ({}) в этой сборке выключено: у вырезанного куска карты с ним сборка не проходит. Сборка всей карты его сохранит.", n("portals"));
     }

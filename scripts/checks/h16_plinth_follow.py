@@ -304,23 +304,39 @@ try:
     ed.click('group:build') if ed.rect('tool:Стена') is None else None
     ed.click('tool:Стена')
     ed.click('seg:Комната')
-    cam([-300, -1100, 700], [38, 80])
+    # each wall of the room by its arrow, 64 out, then Ctrl+Z. From high up: seen low from the south, the
+    # north arrow stands under the tool strip over the view and a press there goes to the strip
     cx, cy = (RA[0] + RB[0]) / 2, (RA[1] + RB[1]) / 2
-    ed.inp({'move': px((cx, cy, 0))[0]}, {'wait': 4}, frames=4)
-    north = next((x for x in parts('wall') if x['group'] and x['a'][1] == RB[1] and x['b'][1] == RB[1]), None)
-    hp = next((x['px'] for x in info()['handles'] if north and x['ent'] == north['ent']), None)
-    rp = [p for p in parts('found') if p['group'] and p['poly'][0][1] > -500]
-    if north and hp and len(rp) == 1:
-        e = north['t'] / 2 + LEDGE
+    sides = (('south', 1, RA[1], -1), ('east', 0, RB[0], 1), ('north', 1, RB[1], 1), ('west', 0, RA[0], -1))
+    for name, k, at, sgn in sides:
+        cam([cx, cy - 420, 900], [62, 90])
+        ed.inp({'move': px((cx, cy, 0))[0]}, {'wait': 4}, frames=4)
+        w0 = next((x for x in parts('wall') if x['group'] and x['a'][k] == at and x['b'][k] == at), None)
+        hp = next((x['px'] for x in info()['handles'] if w0 and x['ent'] == w0['ent']), None)
+        rp = [p for p in parts('found') if p['group'] and p['poly'][0][1] > -500]
+        if not (w0 and hp and len(rp) == 1):
+            check(False, f'after reopening: the room, its {name} arrow and plinth: {w0 is not None} {hp} {len(rp)}')
+            continue
+        e = w0['t'] / 2 + LEDGE
         b0 = bbox(rp[0]['poly'])
-        drag(hp, px((cx, RB[1] + 64, north['top'] + 10))[0])
+        ed.inp({'move': hp}, {'wait': 3}, frames=4)
+        check('стрелку' in (info()['hint'] or ''), f'after reopening, over the {name} arrow: {info()["hint"]}')
+        far = [cx, cy]
+        far[k] = at + 64 * sgn
+        drag(hp, px((far[0], far[1], w0['top'] + 10))[0])
         rp = [p for p in parts('found') if p['group'] and p['poly'][0][1] > -500]
         b1 = bbox(rp[0]['poly']) if len(rp) == 1 else None
-        n2 = next((x for x in parts('wall') if x['group'] and x['a'][1] == x['b'][1] and x['a'][1] > RB[1]), None)
-        check(n2 is not None and b1 == [b0[0], b0[1], b0[2], n2['a'][1] + e], f'after reopening the north wall moved to y {n2 and n2["a"][1]} and the plinth with it: {b1}')
-        ed.shot('9_reopened_room')
-    else:
-        check(False, f'after reopening: the room, its north arrow and plinth: {north is not None} {hp} {len(rp)}')
+        w1 = next((x for x in parts('wall') if x['ent'] == w0['ent']), None)
+        moved = w1 and w1['a'][k] == w1['b'][k] == at + 64 * sgn
+        want = list(b0)
+        want[{(0, -1): 0, (1, -1): 1, (0, 1): 2, (1, 1): 3}[(k, sgn)]] = at + 64 * sgn + e * sgn
+        check(moved and b1 == want, f'after reopening the {name} wall moved 64 out ({w1 and (w1["a"], w1["b"])}) and the plinth with it: {b1} for {want}')
+        if name == 'north':
+            ed.shot('9_reopened_room')
+        ctrl('z')
+        ed.settle(6)
+        rp = [p for p in parts('found') if p['group'] and p['poly'][0][1] > -500]
+        check(len(rp) == 1 and bbox(rp[0]['poly']) == b0, f'Ctrl+Z puts the {name} wall and the plinth back')
     # the let-go block: a move of its wall by the port leaves it
     w = wall()
     blocks = [p for p in parts('found') if p['group'] and abs(p['poly'][0][1] - WY) < 64]

@@ -575,8 +575,15 @@ fn plan(g: Ground, rows: Vec<Row>, kinds: Vec<usize>, density: f32, seed: u64, p
     let area = {
         let full = (g.hi.x - g.lo.x).max(0.0) * (g.hi.y - g.lo.y).max(0.0);
         if !g.poly.is_empty() {
-            let n = g.poly.len();
-            ((0..n).map(|i| g.poly[i].x * g.poly[(i + 1) % n].y - g.poly[(i + 1) % n].x * g.poly[i].y).sum::<f32>() / 2.0).abs().min(full)
+            // counted by the same rule as in_poly, so a crossed outline gets its real area
+            let k = 64;
+            let hits = (0..k * k)
+                .filter(|i| {
+                    let (fx, fz) = (((i % k) as f32 + 0.5) / k as f32, ((i / k) as f32 + 0.5) / k as f32);
+                    in_poly(&g.poly, g.lo.x + (g.hi.x - g.lo.x) * fx, g.lo.y + (g.hi.y - g.lo.y) * fz)
+                })
+                .count();
+            full * hits as f32 / (k * k) as f32
         } else if g.mask.is_empty() {
             full
         } else {

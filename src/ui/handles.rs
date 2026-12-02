@@ -519,6 +519,13 @@ pub fn update(world: &mut World) {
     if world.resource::<crate::water::WaterDraw>().armed || world.get_resource::<crate::disp_new::TerrainDraw>().is_some_and(|d| d.armed) {
         return;
     }
+    // water made by points moves by its points: shifting its pieces would leave the bed behind
+    if world.get_resource::<crate::shape::ShapeDraw>().is_some_and(|d| d.armed || d.sel.is_some()) {
+        let mut u = world.resource_mut::<UiState>();
+        u.hd.hover = None;
+        u.hd.shape = None;
+        return;
+    }
     let tool = world.resource::<UiState>().tool.clone();
     let pointer = world.resource::<crate::input::Pointer>().pos;
     let over_ui = world.resource::<UiState>().over_ui;

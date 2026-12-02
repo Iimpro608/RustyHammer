@@ -558,6 +558,35 @@ pub fn strip_records(text: &str) -> String {
     out
 }
 
+/// A body of water made by points, as the water card shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardInfo {
+    pub closed: bool,
+    pub points: usize,
+    /// Along the line for a river, round the shore for a lake.
+    pub length: f64,
+    pub width: f64,
+    pub depth: f64,
+    pub bank: usize,
+    pub level: f64,
+}
+
+pub fn card_info(ed: &Editor, id: u64) -> Option<CardInfo> {
+    let (rid, s, _) = record_of(ed, id)?;
+    let level = ed.doc.get(rid).and_then(parse).map(|(_, _, l, _)| l)?;
+    if s.what != What::Water {
+        return None;
+    }
+    let c = points::curve(&s.pts, &s.widths, s.closed, 32.0);
+    let mut length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
+    if s.closed && c.len() > 2 {
+        let (a, b) = (c[c.len() - 1].0, c[0].0);
+        length += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    }
+    let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
+    Some(CardInfo { closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level })
+}
+
 /// The record whose thing includes brush `id` or which is `id` itself.
 pub fn record_of(ed: &Editor, id: u64) -> Option<(u64, Spec, Vec<u64>)> {
     if let Some(e) = ed.doc.get(id).filter(|e| e.get(KEY).is_some()) {
@@ -704,6 +733,8 @@ struct Ground {
     /// Heights the ground had before this build moved it, by (brush, side, vertex): the record keeps the
     /// earliest of them, so a rebuild can put the ground back.
     origin: Orig,
+    /// Milliseconds from the start at each stage, for the report.
+    times: Vec<(&'static str, u64)>,
 }
 
 /// A terrain vertex: (brush, side, power, index).
@@ -731,11 +762,14 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
     let mut origin = Orig::default();
     // after reopening, the filled old bed stands for the ground that was there
     let mut filled: HashMap<Vkey, f64> = HashMap::new();
+    let mut pre_paint: HashMap<usize, (String, Vec<f64>)> = HashMap::new();
     let (mut moved, mut painted) = (0usize, 0usize);
     let mut note = None;
     let mut bottom: Option<f64> = None;
     let mut margin = 32.0;
     let mut found_level = 0.0;
+    let clock = std::time::Instant::now();
+    let mut times: Vec<(&'static str, u64)> = Vec::new();
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         // the ground the last build changed goes back first
@@ -745,6 +779,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                     for (pi, p) in t.patches.iter_mut().enumerate() {
                         if let Some((m, a)) = map.paint.get(&(p.solid, p.side, p.power)) {
                             if p.material != *m || p.alpha != *a {
+                                pre_paint.entry(pi).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
                                 origin.paint.insert((p.solid, p.side, p.power), (m.clone(), a.clone()));
                                 p.material = m.clone();
                                 p.alpha = a.clone();
@@ -841,6 +876,7 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
             }
             if let Some(sw) = swatch.as_deref().filter(|_| weights.iter().any(|w| w.1 > 0.0)) {
                 origin.paint.entry((p.solid, p.side, p.power)).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
+                pre_paint.entry(pi).or_insert_with(|| (p.material.clone(), p.alpha.clone()));
                 let to = match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &[]) {
                     Plan::Alpha(to) => Some(to),
                     Plan::Swap { mat, flip, to } => {
@@ -878,6 +914,11 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                 origin.z.insert(key, filled.get(&key).copied().unwrap_or(v[2]));
             }
         }
+        // a rebuild puts the old ground back and carves it again: only what ends up different is written
+        shaped.retain(|pi| before.get(pi).is_none_or(|b| b.iter().zip(&t.patches[*pi].pos).any(|(a, c)| (a[2] - c[2]).abs() > 1e-6)));
+        tinted.retain(|pi| pre_paint.get(pi).is_none_or(|(m, a)| *m != t.patches[*pi].material || *a != t.patches[*pi].alpha));
+        before.retain(|pi, _| shaped.contains(pi));
+        times.push(("shape", clock.elapsed().as_millis() as u64));
         let mut all = if shaped.is_empty() { BTreeSet::new() } else { t.close_seams(&shaped) };
         if !tinted.is_empty() {
             let of = |m: &str| crate::paint::pair_of(&pairs, m).map(|q| (q.a.clone(), q.b.clone()));
@@ -886,17 +927,21 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         all.extend(tinted.iter().copied());
         all
     });
+    times.push(("seams", clock.elapsed().as_millis() as u64));
     if !touched.is_empty() {
         crate::sculpt::write_as(world, &touched, Some(id), label);
+        times.push(("write", clock.elapsed().as_millis() as u64));
         if world.resource::<crate::ui::UiState>().terrain.follow && !before.is_empty() {
             crate::sculpt::follow_ground(world, &before, Some(id), label);
         }
+        times.push(("follow", clock.elapsed().as_millis() as u64));
     }
-    Ground { moved, painted, bottom, margin, note, origin, level: found_level }
+    Ground { moved, painted, bottom, margin, note, origin, level: found_level, times }
 }
 
 /// Makes `spec` as one undo step, or rebuilds the thing of record `rec` with it. Returns the record's id.
 pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, String> {
+    let t0 = std::time::Instant::now();
     if !matches!(spec.what, What::Fence | What::Plants) && (!world.contains_resource::<Terrain>() || world.resource::<Terrain>().patches.is_empty()) {
         return Err("на этой карте нет рельефа: копать и ровнять нечего".into());
     }
@@ -951,27 +996,36 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
     let old = rec.and_then(|r| world.resource::<Editor>().doc.get(r).and_then(parse));
     let restore = rec.map(|r| (r, old.as_ref().and_then(|(os, _, ol, om)| Outline::of(os).map(|oo| (oo, *ol, *om)))));
     let id = crate::tools::seed_now();
+    let t_ground = t0.elapsed().as_millis() as u64;
     let g = shape_ground(world, &spec, &o, level, near, id, label, restore);
+    let t_shaped = t0.elapsed().as_millis() as u64;
     let level = g.level;
     if spec.what == What::Flat && g.moved == 0 && rec.is_none() {
         return Err("земля здесь уже ровная на этой высоте — менять нечего".into());
     }
     let things = crossing(world, &o, if spec.what == What::Water { g.margin } else { 0.0 }, level - spec.depth, level);
+    let t_cross = t0.elapsed().as_millis() as u64;
     let mut warn: Vec<String> = crossing_words(label, &things).into_iter().collect();
     if let Some(n) = g.note.clone() {
         warn.push(n);
     }
     let mut ents: Vec<(u64, Option<Ent>)> = Vec::new();
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
-    if let Some((_, ids, _, _)) = &old {
-        let ed = world.resource::<Editor>();
-        for sid in ids {
-            if let Some(owner) = ed.doc.solid_owner(*sid).cloned() {
-                solids.push((*sid, None, owner));
+    // the old build's pieces by their corners: a piece the change did not reach stays as it is
+    let mut reuse: HashMap<Vec<[i64; 2]>, u64> = HashMap::new();
+    let corners = |p: &Vec<[f64; 2]>| p.iter().map(|v| [v[0].round() as i64, v[1].round() as i64]).collect::<Vec<_>>();
+    if let Some((os, ids, ol, om)) = &old {
+        if spec.what == What::Water && *ol == level {
+            if let Some(oo) = Outline::of(os) {
+                let op = oo.pieces(*om);
+                if op.len() == ids.len() {
+                    reuse = op.iter().map(corners).zip(ids.iter().copied()).collect();
+                }
             }
         }
     }
     let mut made: Vec<u64> = Vec::new();
+    let mut kept: BTreeSet<u64> = BTreeSet::new();
     if spec.what == What::Water {
         let pieces = o.pieces(g.margin);
         if pieces.is_empty() {
@@ -980,9 +1034,17 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
         let bottom = (g.bottom.unwrap_or(level - spec.depth).min(level - spec.depth) - 16.0).floor();
         let mat = crate::water::water_material(world);
         crate::brushes::ensure_material(world, &mat);
+        // a kept piece must also have the same bottom
+        let low: HashMap<u64, f64> = world.get_resource::<Brushes>().map(|b| reuse.values().filter_map(|id| b.info.get(id).map(|i| (*id, i.geo.lo[2]))).collect()).unwrap_or_default();
         let mut ed = world.resource_mut::<Editor>();
         let nl = ed.doc.line_break();
         for poly in &pieces {
+            // same corners, bottom, top (the level checked above) and water material
+            if let Some(&sid) = reuse.get(&corners(poly)).filter(|id| !kept.contains(*id) && low.get(*id).is_some_and(|z| (z - bottom).abs() < 0.5) && ed.doc.solid(**id).is_some_and(|s| s.contains(mat.as_str()))) {
+                kept.insert(sid);
+                made.push(sid);
+                continue;
+            }
             let sid = ed.doc.alloc_id();
             let side_ids: Vec<u64> = (0..poly.len() + 2).map(|_| ed.doc.alloc_id()).collect();
             solids.push((sid, Some(prism_text(sid, &side_ids, poly, bottom, level, &mat, nl)), SolidOwner::World));
@@ -996,6 +1058,15 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
             ));
         }
     }
+    if let Some((_, ids, _, _)) = &old {
+        let ed = world.resource::<Editor>();
+        for sid in ids.iter().filter(|id| !kept.contains(*id)) {
+            if let Some(owner) = ed.doc.solid_owner(*sid).cloned() {
+                solids.push((*sid, None, owner));
+            }
+        }
+    }
+    let t_pieces = t0.elapsed().as_millis() as u64;
     let first = spec.pts[0];
     let rid = rec.unwrap_or_else(|| world.resource_mut::<Editor>().doc.alloc_id());
     let fresh = record(&spec, &made, level, g.margin, [first[0], first[1], first[2] + 16.0]);
@@ -1028,8 +1099,10 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
         }
         d.warn = warn.clone();
         d.report = json!({
-            "made": made.len(), "record": rid, "level": level, "margin": g.margin, "moved": g.moved, "painted": g.painted,
+            "made": made.len(), "kept": kept.len(), "record": rid, "level": level, "margin": g.margin, "moved": g.moved, "painted": g.painted,
             "area": o.area(), "bottom": g.bottom, "warn": warn, "what": spec.what.code(), "closed": spec.closed,
+            "ms": t0.elapsed().as_millis() as u64,
+            "ms_parts": {"before_ground": t_ground, "ground": t_shaped, "inside_ground": g.times, "crossing": t_cross, "pieces": t_pieces},
         });
         d.sel_key = None;
     }
@@ -1047,7 +1120,7 @@ fn info(world: &mut World) -> ActionResult {
     Ok(json!({
         "armed": d.armed, "what": d.what.code(), "pts": d.pts.pts, "widths": d.pts.widths, "closed": d.pts.closed, "finished": d.pts.finished,
         "width": d.width, "depth": d.depth, "bank": d.bank, "level": d.level, "last": d.last, "warn": d.warn, "report": d.report,
-        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "pts": s.pts, "widths": s.widths, "closed": s.closed, "ids": ids})),
+        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "ids": ids})),
         "edit": d.edit.pts, "labels": d.labels, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
     }))
 }
@@ -1072,6 +1145,42 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
                 d.bank = b.min(2);
             }
             info(world)
+        }
+        "set" => {
+            // the selected body's own settings, rebuilt as one undo step
+            let (rec, mut s) = {
+                let d = world.resource::<ShapeDraw>();
+                let (r, s, _) = d.sel.clone().ok_or("ничего не выбрано")?;
+                (r, s)
+            };
+            if let Some(w) = r.width {
+                let w = w.clamp(*WIDTH.start(), *WIDTH.end());
+                s.widths.iter_mut().for_each(|x| *x = w);
+            }
+            if let Some(x) = r.depth {
+                s.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
+            }
+            if let Some(b) = r.bank {
+                s.bank = b.min(2);
+            }
+            if r.level.is_some() {
+                s.level = r.level;
+            }
+            make(world, s, Some(rec))?;
+            let mut d = world.resource_mut::<ShapeDraw>();
+            d.sel_key = None;
+            Ok(d.report.clone())
+        }
+        "look" => {
+            // from above over the whole body, so every point is in reach
+            let s = world.resource::<ShapeDraw>().sel.clone().ok_or("ничего не выбрано")?.1;
+            let o = Outline::of(&s).ok_or("мало точек")?;
+            let b = o.bbox();
+            let z = s.pts.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+            let span = (b[2] - b[0]).max((b[3] - b[1]) * 1.6);
+            let pos = [((b[0] + b[2]) / 2.0) as f32, ((b[1] + b[3]) / 2.0) as f32, (z + span * 0.9 + 400.0) as f32];
+            world.resource_mut::<crate::actions::Actions>().push(Action::Camera { pos: Some(pos), ang: Some([89.9, 90.0]) });
+            Ok(json!({"pos": pos}))
         }
         "cancel" => {
             let mut d = world.resource_mut::<ShapeDraw>();
@@ -1471,20 +1580,20 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
             if water {
                 ui.horizontal(|ui| {
                     ui.label("Ширина");
-                    let r = ui.add(egui::DragValue::new(&mut d.width).range(WIDTH).speed(4.0).suffix(" ед."));
+                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.width).range(WIDTH).speed(4.0)));
                     theme::mark(ui.ctx(), "shape:width", r.rect);
                     if r.changed() {
                         let w = d.width;
                         d.pts.widths.iter_mut().for_each(|x| *x = w);
                     }
                     ui.label("Глубина");
-                    let r = ui.add(egui::DragValue::new(&mut d.depth).range(DEPTH).speed(2.0).suffix(" ед."));
+                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.depth).range(DEPTH).speed(2.0)));
                     theme::mark(ui.ctx(), "shape:depth", r.rect);
                 });
                 if let Some(i) = d.pts.active.filter(|&i| i < d.pts.widths.len()) {
                     ui.horizontal(|ui| {
                         ui.label(format!("Ширина у точки {}", i + 1));
-                        let r = ui.add(egui::DragValue::new(&mut d.pts.widths[i]).range(WIDTH).speed(4.0).suffix(" ед."));
+                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.pts.widths[i]).range(WIDTH).speed(4.0)));
                         theme::mark(ui.ctx(), "shape:point_width", r.rect);
                     });
                 }
@@ -1508,7 +1617,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                     d.level = if auto { None } else { Some(d.pts.pts.iter().map(|p| p[2]).fold(f64::MAX, f64::min).min(1e6).round()) };
                 }
                 if let Some(l) = d.level.as_mut() {
-                    ui.add(egui::DragValue::new(l).speed(2.0).suffix(" ед."));
+                    ui.add(crate::water::in_metres(egui::DragValue::new(l).speed(2.0)));
                 }
             }); }
             if let Some(e) = &d.last {

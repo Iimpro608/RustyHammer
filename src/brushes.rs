@@ -1621,6 +1621,9 @@ fn refresh_view(world: &mut World) {
         v.hi = hi;
         v.height = b.height(&s.ids);
         v.water = crate::water::view(b, &s.ids);
+        if let Some(w) = v.water.as_mut() {
+            w.shape = s.ids.iter().next().and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
+        }
     }
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();

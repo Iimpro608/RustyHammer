@@ -208,17 +208,21 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
 pub const WHAT: &str = "В игре лестница не видна: это путь, по которому лезут. Игрок подходит и лезет вверх (W) или нажимает E, глядя на неё; наверху сам сходит на пол. Чтобы её было видно, поставьте у стены модель лестницы — щелчок этим инструментом по модели подгонит путь под неё.";
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
-    theme::section(ui, "Приставная лестница");
-    ui.label(theme::faint("Нажмите на стену у самого низа и тяните вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, правая кнопка — отменить, Esc — хватит."));
-    ui.label(theme::faint(WHAT));
+    use super::prop;
+    prop::title(ui, "Приставная лестница");
+    prop::note(ui, "Нажмите на стену у самого низа и тяните вверх, до верха стены или площадки. Зелёная линия — путь игрока, розовые кольца — где он сходит. Ctrl — без сетки, правая кнопка — отменить, Esc — хватит.");
+    prop::section(ui, "Как она работает");
+    prop::note(ui, WHAT);
     if let Some(e) = &u.ladder.last {
-        ui.label(egui::RichText::new(e).color(theme::WARN));
+        prop::warn(ui, e.as_str());
     }
-    let b = ui.button("Готово");
-    theme::mark(ui.ctx(), "ladder:done", b.rect);
-    if b.clicked() {
-        actions.tool_req = Some(ToolReq::Select);
-    }
+    prop::buttons(ui, |ui| {
+        let b = ui.button("Готово");
+        theme::mark(ui.ctx(), "ladder:done", b.rect);
+        if b.clicked() {
+            actions.tool_req = Some(ToolReq::Select);
+        }
+    });
 }
 
 /// The card of a ladder on the map.

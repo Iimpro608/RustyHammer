@@ -1,0 +1,54 @@
+{
+  "id": "light",
+  "title": "Свет и время суток",
+  "about": "Факел у стены, вечер, ночь и туман на всей карте",
+  "minutes": 3,
+  "picture": "tool_light",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "setup": [
+    { "cmd": "house", "op": "wall", "a": [-256, 160], "b": [256, 160] }
+  ],
+  "tools": ["world.panel"],
+  "steps": [
+    {
+      "say": "Откройте «Свет» и возьмите «Поставить».",
+      "point": ["tool:Поставить", "group:light"],
+      "done": { "row": "tool.light" }
+    },
+    {
+      "say": "Выберите справа «Факел» и щёлкните по земле у стены.",
+      "point": ["lamp:kind:torch", "view"],
+      "done": { "class": "light", "n": 1 },
+      "show": [{ "cmd": "place", "class": "light", "pos": [0, 96, 64], "color": [255, 170, 90], "brightness": 220 }]
+    },
+    {
+      "say": "Откройте вкладку «Мир» справа вверху и щёлкните «Сумерки».",
+      "point": ["world:preset:dusk", "tab:world"],
+      "done": { "weather": "dusk" },
+      "show": [{ "cmd": "world", "op": "preset", "preset": "dusk" }]
+    },
+    {
+      "say": "Теперь «Ночь» — огонь факела станет виден лучше.",
+      "point": ["world:preset:moon_night"],
+      "done": { "weather": "moon_night" },
+      "show": [{ "cmd": "world", "op": "preset", "preset": "moon_night" }]
+    },
+    {
+      "say": "И «Туман» — дымка над землёй, даль скрывается.",
+      "point": ["world:preset:misty_morning"],
+      "done": { "weather": "misty_morning" },
+      "show": [{ "cmd": "world", "op": "preset", "preset": "misty_morning" }]
+    },
+    {
+      "say": "Плитки можно менять сколько угодно: погода сохраняется вместе с картой, а строить удобнее при «День».",
+      "point": ["world:preset:day"],
+      "done": { "ack": true }
+    }
+  ],
+  "learned": [
+    "«Свет» → «Поставить»: фонарь, факел, свет из окна, уличный фонарь",
+    "вкладка «Мир» — день, сумерки, ночь, туман одной плиткой"
+  ],
+  "guide": ["tool.light", "world.panel"],
+  "next": "mech"
+}

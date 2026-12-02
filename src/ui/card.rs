@@ -7,6 +7,7 @@ use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, WARN};
 use super::{NumEdit, Tab, Tool, UiState, light_reach};
 use crate::actions::{Action, Actions, TfItem};
+use crate::cmds::Cmd;
 use crate::assets::Lib;
 use crate::catalog::Catalog;
 use crate::doc::Ent;
@@ -149,7 +150,7 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
 /// The light tool's settings over the side panel: kind, brightness, warmth, reach.
 pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::lamp::{info, warmth_color, KINDS};
-    theme::section(ui, "Новый источник света");
+    super::prop::title(ui, "Новый источник света");
     // two by two, so the longest name fits on one line at any panel width
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     egui::Grid::new("lamp_kinds").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
@@ -175,26 +176,32 @@ pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
             }
         }
     });
-    ui.label(theme::faint(info(u.lamp.kind).hint));
-    let mut pct = (u.lamp.power * 100.0).round();
-    let r = ui.add(egui::Slider::new(&mut pct, 10.0..=300.0).step_by(5.0).suffix(" %").text("Яркость"));
-    theme::mark(ui.ctx(), "lamp:power", r.rect);
-    u.lamp.power = pct / 100.0;
-    ui.horizontal(|ui| {
-        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false).text("Теплота"));
-        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
-        let c = u.lamp.color();
-        let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
-        ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
-        ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+    super::prop::note(ui, info(u.lamp.kind).hint);
+    super::prop::section(ui, "Свет");
+    super::prop::row(ui, "Яркость", "", |ui| {
+        let mut pct = (u.lamp.power * 100.0).round();
+        super::prop::slider(ui, "lamp:power", &mut pct, 10.0..=300.0, 5.0, " %");
+        u.lamp.power = pct / 100.0;
     });
-    let r = ui.add(egui::Slider::new(&mut u.lamp.reach_m, 2.0..=30.0).step_by(0.5).suffix(" м").text("Дальность"));
-    theme::mark(ui.ctx(), "lamp:reach", r.rect);
-    ui.label(theme::faint(if u.lamp.kind == crate::lamp::Kind::Window {
+    super::prop::row(ui, "Теплота", "От холодного лунного до тёплого, как огонь", |ui| {
+        ui.spacing_mut().slider_width = ui.available_width();
+        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false));
+        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
+        ui.horizontal(|ui| {
+            let c = u.lamp.color();
+            let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+            ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+        });
+    });
+    super::prop::row(ui, "Дальность", "Докуда достаёт свет", |ui| {
+        super::prop::slider(ui, "lamp:reach", &mut u.lamp.reach_m, 2.0..=30.0, 0.5, " м");
+    });
+    super::prop::note(ui, if u.lamp.kind == crate::lamp::Kind::Window {
         "Щелчок по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
     } else {
         "Щелчок по земле или полу ставит источник. Шар у курсора — докуда достанет свет"
-    }));
+    });
 }
 
 /// Action buttons for any selection; rare ones sit under «Ещё».
@@ -205,30 +212,49 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
     let mut replace = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str| {
-            let r = theme::chip(ui, set, Some(icon), text, None, false).on_hover_text(tip);
+        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, c: Option<Cmd>| {
+            let cap = c.and_then(super::keycap::cap);
+            let r = theme::chip_key(ui, set, Some(icon), text, None, false, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)") {
+        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", Some(Cmd::Focus)) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)") {
+        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)") {
+        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)", Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место") {
+        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
             replace = true;
         }
-        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)") {
+        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)", Some(Cmd::Delete)) {
             actions.push(Action::Delete { ids: None });
         }
     });
     if replace {
         u.extra.cmds.push(crate::cmds::Cmd::Replace);
     }
+}
+
+/// The command a chip of the card does, for its key cap.
+fn chip_cmd(text: &str) -> Option<Cmd> {
+    Some(match text {
+        "Показать" => Cmd::Focus,
+        "На землю" => Cmd::Ground,
+        "По склону" => Cmd::Align,
+        "Копия" => Cmd::Duplicate,
+        "Скрыть" => Cmd::Hide,
+        "Разгруппировать" => Cmd::Ungroup,
+        "Сгруппировать" => Cmd::Group,
+        "Удалить" => Cmd::Delete,
+        _ => return None,
+    })
 }
 
 fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx) {
@@ -245,8 +271,13 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, on: bool, active: bool| {
             // a scope here would start its own row and stop the wrapping
-            let r = theme::chip(ui, set, Some(icon), text, None, active).on_hover_text(tip);
+            // a chip that does nothing when clicked keeps the room of its cap but shows no key
+            let cap = chip_cmd(text).and_then(super::keycap::cap).map(|c| if on { c } else { super::keycap::Cap { text: None, ..c } });
+            let r = theme::chip_key(ui, set, Some(icon), text, None, active, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             on && r.clicked()
         };
         if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", true, false) {
@@ -364,6 +395,10 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
             ui.label(theme::dim(tech));
             if let Some(m) = &model {
                 ui.label(theme::faint(m));
+                if let Some(p) = crate::content::library::holder(m) {
+                    let r = ui.label(theme::dim(format!("из набора «{p}»")));
+                    theme::mark(ui.ctx(), "card:pack", r.rect);
+                }
             }
         });
     });

@@ -10,7 +10,7 @@ import nmlib
 from nmlib import Ed, check, finish
 import bsp_moat
 import worldlib
-from lessonlib import Lesson
+from lessonlib import Lesson, install_lesson
 
 args = sys.argv[1:]
 src = None
@@ -27,6 +27,8 @@ nmlib.EXE = nmlib.W + '/bin/wfworldmt.exe'
 nmlib.PORTS = range(27930, 27940)
 shutil.rmtree(nmlib.W, ignore_errors=True)
 nmlib.install_copy(os.environ.get('WF_EXE', nmlib.SB + '/worldtarget/release/rusty-hammer.exe'))
+# «Мини-замок» left the editor's own lessons; its map is what this check stands on
+install_lesson(nmlib.EXE, 'castle')
 open(nmlib.W + '/settings.json', 'w').write('{"tour_done": true}')
 os.makedirs(nmlib.W + '/lad/RustyHammer', exist_ok=True)
 open(nmlib.W + '/lad/RustyHammer/help_seen', 'w').write('1')

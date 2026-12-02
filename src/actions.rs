@@ -676,6 +676,7 @@ pub enum Action {
     House(crate::build::HouseReq),
     /// «Что тяжёлое»: what makes the map heavy (op heavy|wait; measure, view, top, open, refresh, heat).
     Opt(crate::opt::OptReq),
+    Cordon(crate::cordon::CordonReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -740,6 +741,8 @@ pub enum Action {
     /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
     /// stroke), reattach (overlay), info, materials (query).
     Decal(crate::decal::DecalReq),
+    /// Shared editing: join (addr, code, name), leave, status, save, digest, save_copy (path), drop.
+    Collab(crate::collab::client::CollabReq),
     Quit,
 }
 
@@ -804,9 +807,6 @@ pub struct UiReq {
     pub problems: Option<bool>,
     #[serde(default)]
     pub history: Option<bool>,
-    /// Tour step to show; -1 closes it.
-    #[serde(default)]
-    pub tour: Option<i32>,
     /// The 2D views to have open: "top", "front", "side".
     #[serde(default)]
     pub views: Option<Vec<String>>,
@@ -847,7 +847,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "shape",
+        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
     ];
 
     fn needs_scene(&self) -> bool {
@@ -857,6 +857,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
+                | Action::Collab(_)
         )
     }
 }
@@ -909,6 +910,8 @@ pub enum ToolReq {
     Clip,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Вырезать форму»: an outline on any face of a block, cut through it or kept.
+    ShapeCut,
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
     Decal,
@@ -1213,6 +1216,8 @@ fn status(world: &mut World) -> Value {
         "busy": actions.busy(),
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
+        "port_only_input": crate::input::port_only(),
+        "pointer": world.resource::<crate::input::Pointer>().pos.map(|p| [p.x, p.y]),
     });
     {
         let s = world.resource::<crate::app::Session>();
@@ -1469,6 +1474,16 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
 }
 
+/// Actions that put another map in the editor's place.
+fn replaces_map(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::Open { .. } | Action::NewMap(_) => true,
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let mut action = p.action.clone();
     if let Some(mut r) = brush_route(world, &action) {
@@ -1480,6 +1495,16 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
+        finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        return None;
+    }
+    if let Some(what) = crate::collab::client::unshared_action(&action) {
+        let text = crate::collab::client::not_shared_text(what);
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
+        return None;
     }
     let hiding = crate::hidden::before(world, &action);
     if let Some(r) = crate::hidden::undo_redo(world, &action) {
@@ -1495,6 +1520,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),
         Action::Opt(req) => crate::opt::op(world, req),
+        Action::Cordon(req) => crate::cordon::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
@@ -1657,6 +1683,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
+        // a shared map is written by its server
+        Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
+        Action::Collab(r) => crate::collab::client::request(world, r),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
@@ -2549,6 +2578,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "shapecut" | "shape" => Some(ToolReq::ShapeCut),
                 "ladder" => Some(ToolReq::Ladder),
                 "decal" => Some(ToolReq::Decal),
                 _ => None,

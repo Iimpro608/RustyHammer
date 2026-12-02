@@ -4,7 +4,6 @@ stair on the ground; a too-steep stair refused; a rail fence by dragging and a p
 right click drops a drag; one undo per part; save and reopen.
 usage: h5_site.py [scale]; leaves maps/h5_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad/sbhouse')
 from hlib import *
 from onground import stands
 

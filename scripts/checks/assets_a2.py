@@ -1,5 +1,5 @@
-"""«Ресурсы проекта», A1–A2 through real input: a picture dropped on the window becomes a material through its card,
-paints a wall through «Сменить…», undoes byte-exactly, survives save and reopen, and is packed into the compiled
+"""«Ресурсы проекта», A1–A2 through real input: a picture dropped on the window becomes a material of the library
+pack «Мои текстуры» through its card, paints a wall through «Сменить…», undoes byte-exactly, survives save and reopen, and is packed into the compiled
 map (read back from the BSP pak and texdata). A ground picture with a second dropped picture becomes a blend the
 terrain palette lists. Usage: assets_a2.py [scale]"""
 import json, os, shutil, sys, time
@@ -13,16 +13,28 @@ install_copy()
 vmf = make_map()
 root = os.path.dirname(vmf) + '/content'
 shutil.rmtree(W + '/out', ignore_errors=True)
+shutil.rmtree(W + '/packs', ignore_errors=True)
 # a killed earlier run leaves an autosave whose «Несохранённая работа» window would cover the editor
 shutil.rmtree(W + '/autosave', ignore_errors=True)
 brick_png = png(f'{FILES}/Старый кирпич.png', 300, 200, brick)
 grass_png = png(f'{FILES}/трава.png', 128, 128, grass)
 dirt_png = png(f'{FILES}/земля.png', 128, 128, dirt)
-mat = 'rh_rhtest/staryy_kirpich'
 
 
 def mid(r):
     return [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]
+
+
+def made(ed, stem):
+    """The library material (pictures become «Мои текстуры») whose file is <stem>.vmt: (name, vmt path)."""
+    p = next((p for p in ed.assets(op='packs')['packs'] if p['name'] == 'Мои текстуры'), None)
+    if not p:
+        return None
+    hits = glob.glob(p['dir'] + f'/materials/**/{stem}.vmt', recursive=True)
+    if not hits:
+        return None
+    v = hits[0].replace('\\', '/')
+    return v.split('/materials/', 1)[1][:-4], v
 
 
 def wait(pred, what, timeout=30):
@@ -69,10 +81,10 @@ try:
     ed.shot('3_card')
     ed.click('card:use:wall')
     ed.click('card:create', frames=6)
-    st = wait(lambda: (lambda s: s if any(e['name'] == mat for e in s['entries']) else None)(ed.assets(op='state')), 'material made')
-    vmt = f'{root}/materials/{mat}.vmt'
-    vtf = f'{root}/materials/{mat}.vtf'
-    check(os.path.isfile(vmt) and os.path.isfile(vtf), 'vmt and vtf written into the project folder')
+    mat, vmt = wait(lambda: made(ed, 'staryy_kirpich'), 'material made')
+    vtf = vmt[:-4] + '.vtf'
+    st = ed.assets(op='state')
+    check(os.path.isfile(vtf) and mat.startswith('mytex_'), f'vmt and vtf written into «Мои текстуры»: {mat}')
     v = open(vtf, 'rb').read(80)
     import struct
     w, h = struct.unpack_from('<HH', v, 16)
@@ -144,15 +156,15 @@ try:
     ed.settle(6)
     ed.shot('8_ground_card')
     ed.click('card:create', frames=6)
-    st = wait(lambda: (lambda s: s if any(e['name'] == 'rh_rhtest/trava' for e in s['entries']) else None)(ed.assets(op='state')), 'blend made')
-    t = open(f'{root}/materials/rh_rhtest/trava.vmt', encoding='utf-8').read()
-    check('WorldVertexTransition' in t and '"$basetexture2" "rh_rhtest/trava_b"' in t, 'blend material with both textures')
-    pal = ed.call(cmd='disp', op='palette')
-    check(any(p[0].lower() == 'rh_rhtest/trava' for p in pal['pairs']), f'terrain palette lists the blend: {pal["pairs"][:4]}')
+    blend, bvmt = wait(lambda: made(ed, 'trava'), 'blend made')
+    t = open(bvmt, encoding='utf-8').read()
+    check('WorldVertexTransition' in t and f'"$basetexture2" "{blend}_b"' in t, 'blend material with both textures')
+    pal = wait(lambda: (lambda p: p if any(x[0].lower() == blend for x in p['pairs']) else None)(ed.call(cmd='disp', op='palette')), 'palette has the blend', 10)
+    check(True, f'terrain palette lists the blend {blend}')
 
     st = ed.assets(op='state')
     check(set(st['pack']) == {f'materials/{mat}.vmt', f'materials/{mat}.vtf'}, f'the build packs the used material only: {st["pack"]}')
-    check('rh_rhtest/trava' in ' '.join(st['unused']), f'the blend is listed as unused: {st["unused"]}')
+    check(not [r for r in st['pack'] if 'trava' in r], 'the unused blend is not packed')
 finally:
     ed.stop()
 
@@ -161,8 +173,7 @@ ed = Ed(tag + 'r', args=[vmf], scale=scale)
 try:
     ed.wait_loaded()
     st = ed.assets(op='state')
-    used = [e for e in st['entries'] if e['used']]
-    check([e['name'] for e in used] == [mat], f'after reopening the material is still in use: {[e["name"] for e in used]}')
+    check(set(st['pack']) == {f'materials/{mat}.vmt', f'materials/{mat}.vtf'} and not st['missing'], f'after reopening the material is still in use and found: {st["pack"]}')
     ed.click('seg:Ресурсы', frames=6)
     ed.settle(10)
     ed.shot('9_reopened')

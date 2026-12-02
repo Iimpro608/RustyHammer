@@ -223,13 +223,29 @@ def wall_solids(sol, x0):
     return out
 
 
+def one_period(axis):
+    """A texture axis with its shift brought into the first 4096 texels: pieces meeting in one plane are told
+    apart for vbsp by whole periods of shift, which do not show."""
+    m = re.match(r'\[\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*\]\s*(\S+)', axis or '')
+    if not m:
+        return axis
+    sh = round(float(m.group(4)) % 4096, 3) % 4096
+    return f'[{m.group(1)} {m.group(2)} {m.group(3)} {sh:.3f}] {m.group(5)}'
+
+
 def faces_on(ws, normal, dist):
     out = set()
     for sides in ws.values():
         for n, d, mat, u, v in sides:
             if sum(n[k] * normal[k] for k in range(3)) > 0.999 and abs(d - dist) < 0.01:
-                out.add((mat, u, v))
+                out.add((mat, one_period(u), one_period(v)))
     return out
+
+
+def covered(ws, sid, n, d):
+    """Whether another piece has a side on the same plane facing the other way: a joint, never seen."""
+    return any(o != sid and any(sum(n[k] * m[k] for k in range(3)) < -0.999 and abs(d + e) < 0.01 for m, e, *_ in sides)
+               for o, sides in ws.items())
 
 
 def judge(label, ws, shape, x0, lo, hi, looks, edge):
@@ -262,11 +278,12 @@ def judge(label, ws, shape, x0, lo, hi, looks, edge):
                 wrong.append((round(q[0]), round(q[1]), k))
     check(not wrong and n_out > 1500 and (shape is None or n_in > 20), f'{label}: points in the hole are in no brush ({n_in}), round it in one ({n_out}): wrong {wrong[:6]}')
     if looks:
+        want = tuple({(m, one_period(u), one_period(v)) for m, u, v in s} for s in looks)
         out1, in1 = faces_on(ws, [0, -1, 0], 0), faces_on(ws, [0, 1, 0], T)
-        check(out1 == looks[0] and in1 == looks[1], f'{label}: outside and inside keep material and texture axes: {looks} -> {out1} / {in1}')
+        check(out1 == want[0] and in1 == want[1], f'{label}: outside and inside keep material and texture axes: {want} -> {out1} / {in1}')
     if edge and shape is not None:
-        rev = set()
-        for sides in ws.values():
+        rev, open_joints = set(), []
+        for sid, sides in ws.items():
             pts, _ = corners(sides)
             for n, d, mat, *_ in sides:
                 if abs(n[1]) > 0.999:
@@ -274,8 +291,12 @@ def judge(label, ws, shape, x0, lo, hi, looks, edge):
                 on = [p for p in pts if abs(sum(n[k] * p[k] for k in range(3)) - d) < 1e-3]
                 c = [sum(p[k] for p in on) / len(on) for k in range(3)]
                 if x0 + 0.5 < c[0] < x0 + W - 0.5 and 0.5 < c[2] < H - 0.5:
-                    rev.add(mat)
-        check(rev == {edge}, f'{label}: faces in the hole and joints wear the edge material {edge}: {rev}')
+                    if covered(ws, sid, n, d):
+                        if mat not in (edge, 'TOOLS/TOOLSNODRAW'):
+                            open_joints.append((sid, mat))
+                    else:
+                        rev.add(mat)
+        check(rev == {edge} and not open_joints, f'{label}: faces in the hole wear the edge material {edge}, joints it or nodraw: {rev} {open_joints[:3]}')
 
 
 def set_look(e, ray, mats, shift):
@@ -395,6 +416,7 @@ def judge_turned(label, tw, ws, planes, own, shape, lo, hi, look_out):
     nout = tw.normal([0, -1, 0])
     face = tw.world((W / 2, 0, 0))
     got = faces_on(ws, nout, sum(nout[k] * face[k] for k in range(3)))
+    look_out = {(m, one_period(u), one_period(v)) for m, u, v in look_out}
     check(got == look_out, f'{label}: the outside keeps its material and texture axes: {look_out} -> {got}')
 
 

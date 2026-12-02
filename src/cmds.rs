@@ -30,6 +30,7 @@ pub enum Cmd {
     ToolVertex,
     ToolClip,
     ToolCutout,
+    ToolShapeCut,
     ToolLadder,
     ToolDecal,
     Hollow,
@@ -101,6 +102,11 @@ pub enum Cmd {
     Stats,
     Heavy,
     Limits,
+    OptHidden,
+    OptDetail,
+    OptPortal,
+    OptFade,
+    Cordon,
     Problems,
     History,
     Checkpoint,
@@ -197,6 +203,7 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolClip, id: "tool.clip", label: "Разрезать блок", words: "резать разрезать разрез отрезать пила нож clip cut split slice", icon: Icon::ToolClip, need: Need::Map, keys: &[], hammer: Some(&[shift(K::KeyX)]) },
     Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::BuildStairs, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolFaces, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolShapeCut, id: "tool.shapecut", label: "Вырезать форму: круглая дыра, по точкам, оставить только форму", words: "вырезать форму круг круглая дыра отверстие дырка люк по точкам контур многоугольник прямоугольник арка оставить только это обрезать shape cut hole circle round outline points", icon: Icon::ShapeCut, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolCutout, id: "tool.cutout", label: "Проём в стене: прямоугольник, арка, круг, овал", words: "проём дыра отверстие окно дверь арка круг круглое овал вырезать прорезать своя форма opening hole window door arch circle oval cut", icon: Icon::BuildOpening, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
@@ -269,13 +276,18 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Palette, id: "view.palette", label: "Найти команду…", words: "палитра поиск команд", icon: Icon::Palette, need: Need::Always, keys: &[ctrl(K::KeyK), k(K::F3)], hammer: Some(&[ctrl(K::KeyK), ctrl_shift(K::KeyF)]) },
     Def { cmd: Cmd::Stats, id: "view.stats", label: "Статистика карты", words: "сколько счёт количество", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Heavy, id: "view.heavy", label: "Что тяжёлое", words: "оптимизация нагрузка тяжёлое тяжело лимиты fps швы t-junction грани блоки облегчить optimize", icon: Icon::Stats, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptHidden, id: "opt.hidden", label: "Невидимые грани", words: "оптимизация невидимые грани пустота nodraw закрасить облегчить", icon: Icon::OptHidden, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptDetail, id: "opt.detail", label: "Мелкие блоки — в детали", words: "оптимизация деталь func_detail мелкие блоки облегчить", icon: Icon::OptDetail, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptPortal, id: "opt.portal", label: "Порталы в дверях", words: "оптимизация портал areaportal двери облегчить", icon: Icon::OptPortal, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::Cordon, id: "opt.cordon", label: "Собрать только часть карты", words: "кордон cordon часть карты область рамка собрать только кусок", icon: Icon::OptCordon, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::OptFade, id: "opt.fade", label: "Дальность мелких вещей", words: "оптимизация дальность исчезновения fade мелкие модели облегчить", icon: Icon::OptFade, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Limits, id: "view.limits", label: "Лимиты карты", words: "оптимизация лимиты пределы движка грани свет сущности переполнение limits", icon: Icon::Problems, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Problems, id: "view.problems", label: "Проблемы", words: "ошибки проверка висит утонул check", icon: Icon::Problems, need: Need::Map, keys: &[alt(K::KeyP)], hammer: None },
     Def { cmd: Cmd::History, id: "view.history", label: "История шагов и варианты", words: "отмена шаги вариант чекпоинт", icon: Icon::History, need: Need::Map, keys: &[ctrl(K::KeyH)], hammer: Some(&[]) },
     Def { cmd: Cmd::Checkpoint, id: "edit.checkpoint", label: "Сохранить вариант…", words: "чекпоинт снимок версия", icon: Icon::Checkpoint, need: Need::Map, keys: &[ctrl_shift(K::KeyS)], hammer: None },
     Def { cmd: Cmd::Bookmark, id: "view.bookmark", label: "Запомнить вид камеры", words: "закладка позиция камера", icon: Icon::Bookmark, need: Need::Map, keys: &[ctrl(K::KeyB)], hammer: None },
     Def { cmd: Cmd::Search, id: "view.search", label: "Поиск вещей", words: "найти каталог", icon: Icon::Search, need: Need::Always, keys: &[ctrl(K::KeyF)], hammer: None },
-    Def { cmd: Cmd::Tour, id: "view.tour", label: "Знакомство с редактором", words: "обучение тур новичок", icon: Icon::Tour, need: Need::Always, keys: &[], hammer: None },
+    Def { cmd: Cmd::Tour, id: "view.tour", label: "Обучение: короткие уроки", words: "обучение урок уроки тур новичок знакомство как пользоваться", icon: Icon::Tour, need: Need::Always, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewTop, id: "view.2d_top", label: "2D-вид сверху", words: "план орто hammer top", icon: Icon::View2dTop, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewFront, id: "view.2d_front", label: "2D-вид спереди", words: "орто front", icon: Icon::View2dFront, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ViewSide, id: "view.2d_side", label: "2D-вид сбоку", words: "орто side", icon: Icon::View2dSide, need: Need::Map, keys: &[], hammer: None },
@@ -306,12 +318,12 @@ pub fn by_id(id: &str) -> Option<&'static Def> {
 }
 
 pub fn keys_of(c: Cmd, set: &Settings) -> &'static [Key] {
+    keys_in(c, set.hotkeys == "hammer")
+}
+
+pub(crate) fn keys_in(c: Cmd, hammer: bool) -> &'static [Key] {
     let d = def(c);
-    if set.hotkeys == "hammer" {
-        d.hammer.unwrap_or(d.keys)
-    } else {
-        d.keys
-    }
+    if hammer { d.hammer.unwrap_or(d.keys) } else { d.keys }
 }
 
 pub fn key_name(key: &Key) -> String {
@@ -326,7 +338,12 @@ pub fn key_name(key: &Key) -> String {
         s.push_str("Shift+");
     }
     let name = match key.code {
-        K::Delete => "Delete".to_string(),
+        K::Delete => "Del".to_string(),
+        K::Space => "Пробел".to_string(),
+        K::Backspace => "Backspace".to_string(),
+        K::Insert => "Ins".to_string(),
+        K::PageUp => "PgUp".to_string(),
+        K::PageDown => "PgDn".to_string(),
         K::End => "End".to_string(),
         K::Enter => "Enter".to_string(),
         K::Comma => ",".to_string(),
@@ -367,10 +384,93 @@ pub fn enabled(c: Cmd, ready: bool, sel: usize, sel_props: usize) -> bool {
 
 /// Commands bound to this key press in the active preset.
 pub fn bound(set: &Settings, code: KeyCode, ctrl: bool, shift: bool, alt: bool) -> Option<Cmd> {
-    DEFS.iter().find_map(|d| {
-        let keys = if set.hotkeys == "hammer" { d.hammer.unwrap_or(d.keys) } else { d.keys };
-        keys.iter().any(|k| k.code == code && k.ctrl == ctrl && k.shift == shift && k.alt == alt).then_some(d.cmd)
-    })
+    bound_in(set.hotkeys == "hammer", &Key { code, ctrl, shift, alt })
+}
+
+fn bound_in(hammer: bool, key: &Key) -> Option<Cmd> {
+    DEFS.iter().find_map(|d| d.hammer.filter(|_| hammer).unwrap_or(d.keys).contains(key).then_some(d.cmd))
+}
+
+pub const DIGITS: [KeyCode; 9] = [K::Digit1, K::Digit2, K::Digit3, K::Digit4, K::Digit5, K::Digit6, K::Digit7, K::Digit8, K::Digit9];
+
+/// What the key presses reach in the editor's current state, besides the table itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KeyCtx {
+    pub hammer: bool,
+    pub mode: crate::modes::Mode,
+    /// How many tools the strip of a work mode shows: its number keys take them.
+    pub mode_tools: usize,
+    /// Keys without Ctrl and Alt that the tool in hand keeps for itself (R turns the model in hand…).
+    pub kept: Vec<KeyCode>,
+    /// Keys taken with any modifiers (R while a handle drag carries something).
+    pub held: Vec<KeyCode>,
+    /// A text field has the keyboard: no key runs anything.
+    pub typing: bool,
+    /// A drag or the right button is down (the keys fly the camera): only the work modes switch.
+    pub busy: bool,
+    /// The large catalogue covers the view: only the keys that do not touch the map behind it work.
+    pub covered: bool,
+}
+
+/// What still works over the large catalogue.
+const OVER_CATALOGUE: [Cmd; 6] = [Cmd::Palette, Cmd::Search, Cmd::Help, Cmd::Keys, Cmd::Save, Cmd::Settings];
+
+/// What one key press does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Press {
+    Cmd(Cmd),
+    /// Alt and a number: that work mode.
+    Mode(crate::modes::Mode),
+    /// A number in a work mode: the tool at this place of its strip.
+    ModeTool(usize),
+}
+
+/// The one answer to «what does this key do now», used by the key handler and by the key caps on buttons.
+/// Esc, Tab, the keys of the large catalogue and the fly keys under the right button are handled before it.
+pub fn resolve(kc: &KeyCtx, key: &Key) -> Option<Press> {
+    if kc.typing {
+        return None;
+    }
+    let digit = DIGITS.iter().position(|d| *d == key.code);
+    if key.alt && !key.ctrl && !key.shift {
+        if let Some(m) = digit.and_then(crate::modes::by_key) {
+            return Some(Press::Mode(m));
+        }
+    }
+    if kc.busy || kc.held.contains(&key.code) {
+        return None;
+    }
+    if kc.covered {
+        return bound_in(kc.hammer, key).filter(|c| OVER_CATALOGUE.contains(c)).map(Press::Cmd);
+    }
+    let plain = !key.ctrl && !key.alt;
+    if plain && kc.kept.contains(&key.code) {
+        return None;
+    }
+    // in a work mode the numbers belong to its strip, a number past its end does nothing
+    if kc.mode != crate::modes::Mode::All && plain && !key.shift {
+        if let Some(i) = digit {
+            return (i < kc.mode_tools).then_some(Press::ModeTool(i));
+        }
+    }
+    // a key of a tool of another mode does nothing here
+    bound_in(kc.hammer, key).filter(|c| crate::modes::allows_cmd(kc.mode, *c)).map(Press::Cmd)
+}
+
+/// The first key of the command that does run it now, if any.
+pub fn live_key(kc: &KeyCtx, c: Cmd) -> Option<Key> {
+    keys_in(c, kc.hammer).iter().copied().find(|k| resolve(kc, k) == Some(Press::Cmd(c)))
+}
+
+/// The number key that takes the tool at place `i` of a work mode's strip now.
+pub fn mode_tool_key(kc: &KeyCtx, i: usize) -> Option<Key> {
+    let k = k(*DIGITS.get(i)?);
+    (resolve(kc, &k) == Some(Press::ModeTool(i))).then_some(k)
+}
+
+/// Alt and the mode's number.
+pub fn mode_key(kc: &KeyCtx, m: crate::modes::Mode) -> Option<Key> {
+    DIGITS.iter().map(|d| alt(*d)).find(|k| resolve(kc, k) == Some(Press::Mode(m)))
 }
 
 /// Hammer preset clashes: the same key on two commands. Empty when the table is sound.
@@ -438,6 +538,12 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
             return None;
         }
         Cmd::Paste => {
+            // a picture copied after the editor's own last copy is what the hand means: it becomes a texture
+            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.ents.is_empty());
+            if !crate::collab::client::shared() && (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
+                let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
+                return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
+            }
             let at = world.get_resource::<crate::ui::UiState>().and_then(|u| u.hit.map(|h| h.0)).map(to_source);
             Action::Paste { pos: at }
         }

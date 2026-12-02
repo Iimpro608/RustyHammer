@@ -7,7 +7,8 @@
 - Its card is one «Купол»: «Толщина стенки» typed makes it hollow (12 × 4 curved tiles), «Колец» and
   «Высота» rebuild it, each one step; 24 sides and 8 rings make it heavy and the card says so by the
   editor's limits; Ctrl+Z goes back step by step.
-- A second dome with its own height by Alt and the mouse stands that tall.
+- Turned 30° and made lower on the card every corner stays on its half ball.
+- A second dome with its own height by Alt and the mouse stands that tall; it is turned 30° and kept so.
 - Saved and opened again its pieces (corners off the grid) read back
   byte for byte and it is still a dome; a draft build goes through the compilers clean with every brush in
   the BSP; in the baked light of that build it reads round. One piece deleted, the rest is an ordinary build and the card says so; Ctrl+Z brings it back.
@@ -18,6 +19,23 @@ import fixlib as F
 import freegeo as G
 from fixlib import check
 from free_pipe_lib import *  # noqa: F401,F403
+import math
+
+
+def on_dome(e, name, deg):
+    """Every corner of the picked dome on its outer or inner half ball, and its frame turned `deg`."""
+    rc = recipe(e)
+    along = rc.get('along') or [1, 0, 0]
+    check(abs(along[0] - math.cos(math.radians(deg))) < 1e-6 and abs(along[1] - math.sin(math.radians(deg))) < 1e-6, f"{name}: the frame of the dome turned {deg}°: {along}")
+    o, r, h, t = rc['centre'], rc['r'][0], rc['h'], rc['wall']
+    bad = []
+    for i in picked(e):
+        for c in G.corners(text(e, i))[0]:
+            rho, z = math.hypot(c[0] - o[0], c[1] - o[1]), c[2] - o[2]
+            ok = any(abs((rho / rr) ** 2 + (z / hh) ** 2 - 1) < 0.02 for rr, hh in ((r, h), (r - t, h - t)) if rr > 0) or z < 1e-3
+            if not ok:
+                bad.append([round(x, 2) for x in c])
+    check(not bad, f'{name}: every corner on the outer or inner half ball: {bad[:3]}')
 
 exe = F.setup()
 e = F.Ed(exe, 'free_dome')
@@ -108,6 +126,24 @@ try:
     type_into(e, 'brush:wall', 0.3)
     until(lambda: len(picked(e)) == 48)
     parts = sorted(picked(e))
+    on_dome(e, 'hollow', 0)
+    n0 = undo_n(e)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 1)
+    until(lambda: rnd(e).get('editable') is not None)
+    check(rnd(e).get('editable') is True and len(picked(e)) == 48, f'turned 30°: still a dome with its numbers: {rnd(e).get("editable")}')
+    on_dome(e, 'turned 30°', 30)
+    type_into(e, 'brush:height', 3)
+    until(lambda: undo_n(e) == n0 + 2)
+    until(lambda: recipe(e).get('h') == round(3 * M))
+    tt = [text(e, i) for i in picked(e)]
+    proper('turned, then 3 m', tt)
+    check(len(tt) == 48 and G.hidden_uncovered(tt) == [], 'turned 30°, then «Высота» 3 m: one step, the tiles meet face to face')
+    on_dome(e, 'turned 30°, then 3 m', 30)
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == n0 + k - 1)
+    parts = whole(e, TOP, 'turned back', 48)
 
     # 3. a second dome, its own height by Alt
     e.call(cmd='tool', name='block')
@@ -124,6 +160,18 @@ try:
     proper('second', st)
     check(abs(max(G.bounds(t)[1][2] for t in st) - round(hgt)) < 0.01 and round(hgt) != 128, f'it stands as tall as set: {max(G.bounds(t)[1][2] for t in st)} {hgt}')
     e.click('block:dome_tall', frames=2)
+    e.call(cmd='tool', name='select')
+    until(lambda: e.call(cmd='ui').get('tool') == 'Select')
+    e.call(cmd='brush', op='select', ids=second)
+    until(lambda: sorted(picked(e)) == second)
+    until(lambda: rnd(e).get('editable') is not None)
+    n0 = undo_n(e)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 1)
+    until(lambda: rnd(e).get('editable') is not None)
+    second = sorted(picked(e))
+    proper('second turned', [text(e, i) for i in second])
+    on_dome(e, 'the second dome turned 30°', 30)
 
     # 5. saved, opened again, built
     e.call(cmd='camera', pos=[0, -900, 560], ang=[30, 90])

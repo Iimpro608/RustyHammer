@@ -219,6 +219,47 @@ editor at a time through ownport.
   in the baked light of their build (the pipe's side shades evenly round, no facet steps). Not explained:
   black patches on the ground beside the dome in that baked frame (ground, not the dome).
 
+### After review of 6b2212f (02.12)
+- Pipe corners snap in the pipe's own frame (whole offsets from its middle along its own axes; a new
+  pipe's middle goes to a whole unit, so a square pipe is whole in the world). Each wedge is a prism over
+  four snapped corners, its faces flat at any turn; a rebuild after any rigid motion gives back the turned
+  pieces exactly. World snapping after a 30° turn grew a 12-sided pipe's volume by 4 % (outer corners round
+  out, inner in) and moved every corner. A pipe whose snapped outline would not be strictly convex keeps
+  exact corners. Unit tests: every combination of sides / cut / wall at radius 10…1000 gives closed convex
+  wedges whose corners are exactly the eight they were made from; turned 30° then taller and thicker,
+  every corner is the turned snapped corner and within a unit of the turned circle; the dome and the
+  outline block (ground and wall) after 30° still fit their recipes and rebuild.
+- A refused pipe or dome no longer raises a toast: the reason stays by the pointer for 4 s (`round.refused`).
+  Toasts in general rise above the keys panel, the light switch with its offers, the lesson cards and the
+  starter tiles (`ui::toast_bottom`, last frame's area rects). text_fit has the case.
+- The bar over a selection goes above the selection's whole box on screen (all eight corners) and its
+  handles, under it when there is no room, beside it when there is none below; never over the box
+  (`extra::bar_place`, both bars; mark `bar:area`). Check `free_bar.py`.
+- Black bands on the ground in «Как в игре (запечённый)» beside any block standing on the grass ground (not
+  the dome's doing: a plain block shows them, and so does `batch`'s build). The compiled lightmap is right:
+  only the luxels the block covers are black (163–169 of 1156 on each of the 4 tiles under it, the rest lit,
+  no black luxel without the block; `<scratchpad>/bsp_lux.py`), and the view's grid mapping of a
+  displacement's lightmap puts every black luxel under the block (`<scratchpad>/bsp_disp_map.py`). The
+  fault was the lookup: `litbake.rs` kept one displacement per vertex position, so a ground triangle with a
+  corner on the edge between two tiles found no displacement shared by its three corners and fell to the
+  plain-face path, whose lightmap axes on this ground run the other way along y: those triangles took the
+  luxels from the mirrored rows, the dark ones under the block, and drew black bands along the tile edges.
+  Now a vertex on an edge belongs to both displacements and the triangle takes the one all three share
+  (a few lines). Frames after: a block and two domes on the grass ground, baked, from the side and from
+  above — no bands, the soft shadows beside them stay. Shots `<scratchpad>/probe_sb_fix2_*/shots`.
+- Seen, not mine, not fixed: on a new map the keys panel («Выбор · клавиши») lies over the left of the
+  «С чего начать» tiles (`final_sb_text_fit_1600/shots/text_fit_fit_toast.png`).
+- Proof, all at 1.0 on the rebuilt exe: unit tests 410 / 0 (2 ignored); free_pipe 73 / 0 (new: turned 30°
+  and then «Высота» 3 m, every corner on its turned snapped place; a copy turned 30° with a 0.5 m wall,
+  corners off the grid, byte for byte after save → reopen, still a pipe, in the clean draft build; after a
+  refused drag the reason stays by the pointer and no toast), free_dome 53 / 0 (turned 30° and lower, every
+  corner on its half ball; a second dome kept turned through save → reopen and the build), free_outline
+  179 / 0 (the L turned 30° then 4 m; the sign turned 30° then 0.5 m thick, its plane turned; a turned copy
+  of the sign byte for byte through the file), free_bar 41 / 0 (block, house wall, pipe; above, front,
+  close: bar clear of the box and handles, the topmost grip dragged while the bar shows), text_fit
+  1600×900 5 / 0 and 1280×800 5 / 0 (new toast case: raised above the starter tiles), ux_lesson_blocks
+  20 / 0. Other free_* and s6c* not rerun after this round (they ran clean on 6b2212f).
+
 Next step: after the merge with `shape`, take `points::Points` for the corner input. Arches smoothing.
 
 ## Running the checks

@@ -1394,7 +1394,39 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
     }
 }
 
-/// Tips a flat camera down to [`BLOCK_PITCH`] around the point it looks at. True when it did.
+/// Panels at the bottom of the view a toast must not cover: the keys, the light switch with its offers, the
+/// lesson cards and the starter tiles.
+const TOAST_AVOIDS: [(&str, egui::Order); 6] = [
+    ("keys_now", egui::Order::Middle),
+    ("daylight", egui::Order::Middle),
+    ("starter_tiles", egui::Order::Middle),
+    ("lesson_card", egui::Order::Foreground),
+    ("lesson_offer", egui::Order::Foreground),
+    ("lesson_end", egui::Order::Foreground),
+];
+
+/// The bottom of the toast: near the bottom of the view, raised above every such panel it would lie over
+/// (sizes from the frame before).
+fn toast_bottom(ctx: &egui::Context, view: egui::Rect) -> f32 {
+    let size = ctx.memory(|m| m.area_rect(egui::Id::new("toast"))).map_or(egui::vec2(420.0, 34.0), |r| r.size());
+    let panels: Vec<egui::Rect> = TOAST_AVOIDS
+        .iter()
+        .filter_map(|(id, order)| {
+            let id = egui::Id::new(*id);
+            ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id))).0.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
+        })
+        .collect();
+    let mut bottom = view.bottom() - 18.0;
+    // each raise can bring it over a taller panel beside the first; a few rounds settle it
+    for _ in 0..panels.len() + 1 {
+        let me = egui::Rect::from_center_size(egui::pos2(view.center().x, bottom - size.y / 2.0), size).expand(4.0);
+        let Some(top) = panels.iter().filter(|p| p.intersects(me)).map(|p| p.top()).reduce(f32::min) else { break };
+        bottom = top - 8.0;
+    }
+    bottom.max(view.top() + size.y + 8.0)
+}
+
+/// The panel's choices for a pipe or a dome, and what is wrong with the one being drawn.
 #[derive(Clone, Debug)]
 pub struct RoundUi {
     pub sides: u32,
@@ -1405,13 +1437,15 @@ pub struct RoundUi {
     /// A dome as high as half its width; Alt and the mouse give it a height of its own.
     pub dome_tall: bool,
     pub why: Option<String>,
+    /// A release refused for that reason, and when: said by the pointer for a few seconds.
+    pub refused: Option<(String, std::time::Instant)>,
     /// The recipe last checked, so a drag does not rebuild the pieces every frame.
     checked: Option<(String, Option<String>)>,
 }
 
 impl Default for RoundUi {
     fn default() -> Self {
-        RoundUi { sides: crate::roundblock::DEFAULT_SIDES, pipe_wall: 16.0, dome_wall: 0.0, arc: 360, rings: crate::roundblock::DEFAULT_RINGS, dome_tall: true, why: None, checked: None }
+        RoundUi { sides: crate::roundblock::DEFAULT_SIDES, pipe_wall: 16.0, dome_wall: 0.0, arc: 360, rings: crate::roundblock::DEFAULT_RINGS, dome_tall: true, why: None, refused: None, checked: None }
     }
 }
 
@@ -1443,6 +1477,7 @@ impl RoundUi {
     }
 }
 
+/// Tips a flat camera down to [`BLOCK_PITCH`] around the point it looks at. True when it did.
 fn tilt_for_block(world: &mut World) -> bool {
     if world.resource::<crate::CamCtl>().pitch < -BLOCK_MIN_PITCH.to_radians() {
         return false;
@@ -1857,7 +1892,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 if let Some((r, why)) = round {
                     world.resource_mut::<UiState>().round.why = None;
                     if let Some(w) = why {
-                        world.resource_mut::<Actions>().last_ui = Some(format!("{}: {w}", r.kind.name()));
+                        world.resource_mut::<UiState>().round.refused = Some((format!("{}: {w}", r.kind.name()), std::time::Instant::now()));
                         return;
                     }
                     let req = crate::brushes::BrushReq { op: "round".into(), lo: Some(lo), hi: Some(hi), shape: Some(r.kind.code().into()), sides: Some(r.sides), rings: Some(r.rings), wall: Some(r.wall), arc: Some(r.arc), dist: Some(r.h), material: Some(material), ..Default::default() };
@@ -3284,7 +3319,8 @@ fn ui_system(
         } else {
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
-            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, view_rect.bottom() - 18.0)).show(&ctx, |ui| {
+            let bottom = toast_bottom(&ctx, view_rect);
+            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, bottom)).show(&ctx, |ui| {
                 egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     let r = ui.label(egui::RichText::new(m).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
@@ -3828,7 +3864,7 @@ fn ui_system(
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height, "shape": u.block_shape,
-            "round": {"why": u.round.why, "sides": u.round.sides, "arc": u.round.arc, "rings": u.round.rings, "pipe_wall": u.round.pipe_wall, "dome_wall": u.round.dome_wall, "dome_tall": u.round.dome_tall}});
+            "round": {"why": u.round.why, "refused": u.round.refused.as_ref().filter(|r| r.1.elapsed().as_secs_f32() < crate::ui::lift::REFUSED_SECS).map(|r| r.0.clone()), "sides": u.round.sides, "arc": u.round.arc, "rings": u.round.rings, "pipe_wall": u.round.pipe_wall, "dome_wall": u.round.dome_wall, "dome_tall": u.round.dome_tall}});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);

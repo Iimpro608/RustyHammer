@@ -4268,7 +4268,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             let r = ui.label(egui::RichText::new(&title).size(17.0).strong());
             theme::mark(ui.ctx(), "brush:title", r.rect);
             report = serde_json::json!({"title": title, "kinds": v.kinds.iter().map(|(k, _)| if simple { plain_kind(k).0 } else { k.as_str() }).collect::<Vec<_>>(), "hollowed": v.hollowed, "outline": v.outline.as_ref().map(|o| serde_json::json!({"editable": o.editable, "points": o.pts, "z": [o.z0, o.z1], "normal": o.frame.map(|f| f.n)})),
-                "round": v.round.as_ref().map(|r| serde_json::json!({"editable": r.editable, "recipe": r.recipe.as_ref().map(|x| serde_json::json!({"kind": x.kind.code(), "r": x.r, "h": x.h, "sides": x.sides, "rings": x.rings, "wall": x.wall, "arc": x.arc, "centre": x.frame.o, "up": x.frame.n, "pieces": x.count(), "volume": x.true_volume(), "heavy": x.heavy()}))}))});
+                "round": v.round.as_ref().map(|r| serde_json::json!({"editable": r.editable, "recipe": r.recipe.as_ref().map(|x| serde_json::json!({"kind": x.kind.code(), "r": x.r, "h": x.h, "sides": x.sides, "rings": x.rings, "wall": x.wall, "arc": x.arc, "centre": x.frame.o, "up": x.frame.n, "along": x.frame.u, "pieces": x.count(), "volume": x.true_volume(), "heavy": x.heavy()}))}))});
             let size = [v.hi[0] - v.lo[0], v.hi[1] - v.lo[1], v.hi[2] - v.lo[2]];
             let count = crate::names::count(v.count, w[0], w[1], w[2]);
             if let Some(rd) = v.round.as_ref().and_then(|r| r.live()) {

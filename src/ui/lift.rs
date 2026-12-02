@@ -206,6 +206,9 @@ pub fn gizmos(l: &Lift, g: &mut Gizmos) {
     g.line(b - Vec3::Z * 10.0, b + Vec3::Z * 10.0, c);
 }
 
+/// How long a refused shape keeps its reason by the pointer.
+pub const REFUSED_SECS: f32 = 4.0;
+
 /// Next to the cursor over the 3D view: the height while Alt is down, and the one line on what to press.
 pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bool) {
     let Some(which) = Which::of(&u.tool) else { return };
@@ -236,8 +239,10 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         };
         lines.push((line, theme::OVER_VIEW_DIM, 12.0));
     }
-    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()) {
+    let refused = u.round.refused.as_ref().filter(|r| which == Which::Block && u.block.is_none() && r.1.elapsed().as_secs_f32() < REFUSED_SECS).map(|r| r.0.clone());
+    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()).cloned().or(refused) {
         lines.insert(0, (format!("Так нельзя: {w}"), egui::Color32::from_rgb(255, 120, 110), 14.0));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     if lines.is_empty() {
         return;

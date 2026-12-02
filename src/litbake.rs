@@ -86,8 +86,9 @@ pub struct Baked {
     pub pages: Vec<Vec<u32>>,
     pub faces: Vec<LmFace>,
     by_mat: HashMap<String, Vec<usize>>,
-    /// Displacement vertex positions (rounded) → (displacement, u, v).
-    disp_at: HashMap<[i32; 3], (u32, u16, u16)>,
+    /// Displacement vertex positions (rounded) → (displacement, u, v); a point on the edge between two
+    /// displacements is a vertex of both.
+    disp_at: HashMap<[i32; 3], Vec<(u32, u16, u16)>>,
     /// Per displacement: its lightmapped face and the vertex count per side.
     disps: Vec<(usize, usize)>,
     pub static_props: HashSet<(String, [i32; 3])>,
@@ -231,7 +232,7 @@ impl Baked {
                     let flat = c[0].lerp(c[1], fv).lerp(c[3].lerp(c[2], fv), fu);
                     let Some(dv) = bsp.disp_verts.get(dinfo.vert_start as usize + v * n + u) else { continue };
                     let p = flat + sv(dv.vec) * dv.dist;
-                    disp_at.insert(key3(p), (di as u32, u as u16, v as u16));
+                    disp_at.entry(key3(p)).or_insert_with(Vec::new).push((di as u32, u as u16, v as u16));
                 }
             }
             disps.push((lf, n));
@@ -245,21 +246,21 @@ impl Baked {
         self.bsp.set(false).expect("checked on load")
     }
 
-    fn disp_lookup(&self, p: Vec3) -> Option<(u32, u16, u16)> {
+    fn disp_lookup(&self, p: Vec3) -> &[(u32, u16, u16)] {
         let k = key3(p);
         if let Some(v) = self.disp_at.get(&k) {
-            return Some(*v);
+            return v;
         }
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if let Some(v) = self.disp_at.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
-                        return Some(*v);
+                        return v;
                     }
                 }
             }
         }
-        None
+        &[]
     }
 }
 
@@ -372,9 +373,15 @@ impl Baked {
                 }
             };
             // displacement: all three corners on the same compiled displacement
+            // the one all three share: corners on a border between two belong to both
             let dl = [self.disp_lookup(p[0]), self.disp_lookup(p[1]), self.disp_lookup(p[2])];
-            if let [Some(a), Some(b), Some(c)] = dl {
-                if a.0 == b.0 && b.0 == c.0 && self.disps[a.0 as usize].0 != usize::MAX {
+            let shared = dl[0].iter().find_map(|a| {
+                let b = dl[1].iter().find(|b| b.0 == a.0)?;
+                let c = dl[2].iter().find(|c| c.0 == a.0)?;
+                Some((*a, *b, *c))
+            });
+            if let Some((a, b, c)) = shared {
+                if self.disps[a.0 as usize].0 != usize::MAX {
                     let (fi, n) = self.disps[a.0 as usize];
                     let f = &self.faces[fi];
                     let luv = |d: (u32, u16, u16)| {

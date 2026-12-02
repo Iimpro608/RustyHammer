@@ -7,10 +7,11 @@
 - A wall too thick for the circle draws the ghost red with the reason by the pointer and makes nothing.
 - Its card is one «Труба»: «Толщина стенки» typed rebuilds it in one step and the painted outside keeps its
   paint, «Сторон» 16 and «Отрезок» half rebuild it (an open pipe shows its ends), each one step.
-- Turned, mirrored and moved it stays a pipe with its numbers; Ctrl+D copies it as one thing, Del takes the
+- Turned 30° every corner is where the turned pipe puts it, and so after «Высота» on the card;
+  mirrored and moved it stays a pipe with its numbers; Ctrl+D copies it as one thing, Del takes the
   copy away whole.
 - A quarter pipe with the height set by Alt and the mouse stands that tall.
-- Saved and opened again the pieces read back byte for
+- A copy turned 30° with a thicker wall keeps its turned corners; saved and opened again all pieces read back byte for
   byte and are still pipes; a draft build goes through the compilers clean with every brush in the BSP; in the baked light of that build the curved faces read round.
 - «Отрезать по линии» across the pipe makes it an ordinary build, the card says so; Ctrl+Z brings the pipe back.
 
@@ -81,6 +82,10 @@ try:
     release(e)
     F.until(lambda: undo_n(e) != u1, 1.0, 0.05)
     check(undo_n(e) == u1, 'and nothing is made')
+    until(lambda: (block(e).get('round') or {}).get('refused'))
+    refused = (block(e).get('round') or {}).get('refused') or ''
+    check('Стенка' in refused and e.rect('lift:hint') is not None and e.rect('toast') is None, f'after the release the reason stays by the pointer, no toast across the panels: {refused!r} toast {e.rect("toast")}')
+    print(e.shot('1b_refused'))
     type_into(e, 'block:wall', 16)
     until(lambda: (block(e).get('round') or {}).get('pipe_wall') == 16)
 
@@ -134,8 +139,17 @@ try:
     until(lambda: rnd(e).get('editable') is not None)
     check(rnd(e).get('editable') is True and len(picked(e)) == 12, f'turned 30°: still a pipe with its numbers: {rnd(e).get("editable")}')
     proper('turned', [text(e, i) for i in picked(e)])
-    keys(e, 'z', ctrl=True)
-    until(lambda: undo_n(e) == n0)
+    turned_right(e, 'turned 30°', 30)
+    type_into(e, 'brush:height', 3)
+    until(lambda: undo_n(e) == n0 + 2)
+    until(lambda: recipe(e).get('h') == round(3 * M))
+    tt = [text(e, i) for i in picked(e)]
+    proper('turned, then 3 m', tt)
+    check(rnd(e).get('editable') is True and abs(max(G.bounds(t)[1][2] for t in tt) - round(3 * M)) < 0.01, f'turned 30°, then «Высота» 3 m: one step, as tall: {recipe(e).get("h")}')
+    turned_right(e, 'turned 30°, then 3 m', 30)
+    for k in (2, 1):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == n0 + k - 1)
     parts = whole(e, FRONT, 'turned back', 12)
     n0 = undo_n(e)
     e.click('bar:arrange', frames=6)
@@ -184,9 +198,26 @@ try:
     check(len(quarter) == 3 and abs(top - round(hgt)) < 0.5 and recipe(e).get('arc') == 90, f'a quarter pipe, as tall as set: {len(quarter)} {top} {hgt}')
     e.click('block:arc:360', frames=2)
 
-    # 6. saved, opened again, built
+    # 6. a copy turned 30° and made taller, then all saved, opened again, built
     e.call(cmd='camera', pos=[0, -700, 520], ang=[36, 90])
-    keep = {i: text(e, i) for i in parts + quarter}
+    parts = whole(e, FRONT, 'before the copy', 12)
+    n0 = undo_n(e)
+    keys(e, 'd', ctrl=True)
+    until(lambda: undo_n(e) == n0 + 1 and set(picked(e)).isdisjoint(parts))
+    odd = sorted(picked(e))
+    type_into(e, 'brush:place_x', -6)
+    until(lambda: undo_n(e) == n0 + 2)
+    type_into(e, 'brush:turn', 30)
+    until(lambda: undo_n(e) == n0 + 3)
+    type_into(e, 'brush:wall', 0.5)
+    until(lambda: undo_n(e) == n0 + 4)
+    until(lambda: recipe(e).get('wall') == 26)
+    proper('the turned copy', [text(e, i) for i in odd])
+    turned_right(e, 'the copy turned 30°, wall 0.5 m', 30)
+    check(sorted(picked(e)) == odd and rnd(e).get('editable') is True, f'the turned copy rebuilt is still one pipe: {len(picked(e))}')
+    odd = sorted(picked(e))
+    keep = {i: text(e, i) for i in parts + quarter + odd}
+    check(any(abs(x - round(x)) > 1e-3 for i in odd for c in G.corners(keep[i])[0] for x in c), 'the turned copy has corners off the grid')
     r = e.call(cmd='save')
     path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
     e.call(cmd='open', path=path)
@@ -194,6 +225,11 @@ try:
     check(all(text(e, i) == t for i, t in keep.items()), 'opened again: every piece reads back byte for byte')
     parts = whole(e, FRONT, 'opened again', 12)
     check(rnd(e).get('editable') is True and recipe(e).get('sides') == 12, f'and is still a pipe: {rnd(e)}')
+    e.call(cmd='brush', op='select', ids=odd)
+    until(lambda: sorted(picked(e)) == odd)
+    until(lambda: rnd(e).get('editable') is not None)
+    check(rnd(e).get('editable') is True and recipe(e).get('wall') == 26, f'the turned copy opened again is still a pipe: {rnd(e)}')
+    turned_right(e, 'the turned copy opened again', 30)
     bsp = G.draft_build(e, F, check)
     if bsp:
         # displacements go into the BSP as terrain, not as brushes

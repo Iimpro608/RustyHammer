@@ -952,7 +952,7 @@ pub fn system(
             "caret": ctx.text_edit_focused(),
         });
         if crate::input::port_only() {
-            crate::ui::check_strip(&ctx);
+            crate::ui::check_strip(&ctx, ctx.content_rect());
         }
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));

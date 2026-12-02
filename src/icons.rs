@@ -254,6 +254,9 @@ icon_table! {
     MechLever "mech_lever" 14 "Рычаг: включили — выключили";
     MechSwap "mech_swap" 14 "Сменяемое: видно или спрятано по кнопке";
     MechRestore "mech_restore" 14 "Ломается и восстанавливается";
+    MechZoneHurt "mech_zone_hurt" 14 "Зона наносит урон";
+    MechZonePush "mech_zone_push" 14 "Зона выталкивает";
+    MechZoneCarry "mech_zone_carry" 14 "Зона переносит в другое место";
 }
 
 impl Icon {

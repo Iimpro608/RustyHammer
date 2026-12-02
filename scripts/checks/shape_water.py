@@ -116,8 +116,7 @@ e = Ed(tag, extra_env={'WF_MAPS_DIR': maps}, args=('--start',))
 try:
     e.settle(5)
     e.call(cmd='new_map', name='реки', size='small', ground='grass', time='day', dir=maps, force=True)
-    e.wait_loaded()
-    e.settle(20)
+    e.opened()
     t0 = time.time()
     while time.time() - t0 < 6:
         if e.ui().get('tour') is not None:
@@ -344,8 +343,7 @@ try:
     text = open(vmf, encoding='utf-8').read()
     check(text.count('"rh_shape"') == 2, f'saved: two records in the file ({text.count(chr(34) + "rh_shape" + chr(34))})')
     e.call(cmd='open', path=vmf, force=True)
-    e.wait_loaded()
-    e.settle(30)
+    e.opened()
     # select the river again by its first piece and check it reads back
     rid = [int(x) for x in re.findall(r'"rh_ids" "(\d+);', text)]
     # as a click on the water does: the whole body

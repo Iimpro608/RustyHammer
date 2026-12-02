@@ -79,6 +79,18 @@ class Ed:
             time.sleep(0.5)
         raise RuntimeError('not loaded')
 
+    def opened(self, timeout=180, calm=1.0):
+        """A map just opened or made is in: loaded, nothing running, a fresh history (an earlier map stays
+        `loaded` until the new one replaces it), then `calm` seconds of wall clock for the first frames."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            ok, s = self.try_call(cmd='status')
+            if ok and s.get('loaded') and not s.get('busy') and not s.get('undo') and not s.get('input_pending'):
+                time.sleep(calm)
+                return s
+            time.sleep(0.25)
+        raise RuntimeError('the map did not open')
+
     def settle(self, frames=3):
         self.call(cmd='input', steps=[{'wait': frames}])
         while self.call(cmd='status')['input_pending']:

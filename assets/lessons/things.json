@@ -228,5 +228,5 @@
   "guide": [
     "tool.thing"
   ],
-  "next": "mech"
+  "next": "prefab"
 }

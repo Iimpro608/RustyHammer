@@ -8,7 +8,7 @@ of edits losing no accepted change, a clean stop saving the map, a server with n
 import json, os, socket, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from srvlib import (Client, Folder, check, finish, lamp, origin_of, read_frame, tls_socket, until, vmf, write_frame)  # noqa: E402
+from srvlib import (PROTO, Client, Folder, check, finish, lamp, origin_of, read_frame, tls_socket, until, vmf, write_frame)  # noqa: E402
 
 PW_OWNER = 'хозяйка-пароль-1'
 PW_PETYA = 'петин пароль'
@@ -28,7 +28,7 @@ users_json = F.dir + '/data/users.json'
 
 # ---------------------------------------------------------------- TLS only
 s = socket.create_connection(('127.0.0.1', F.port), timeout=10)
-body = json.dumps({'t': 'hello', 'proto': 3, 'build': 'x', 'name': 'plain', 'proof': '', 'session': 'abcdefgh12', 'resume': None}).encode()
+body = json.dumps({'t': 'hello', 'proto': PROTO, 'build': 'x', 'name': 'plain', 'proof': '', 'session': 'abcdefgh12', 'resume': None}).encode()
 s.sendall(len(body + b'x').to_bytes(4, 'little') + b'\x00' + body)
 got = b''
 try:
@@ -45,11 +45,11 @@ ts, fp = tls_socket(F.port)
 kind, ch = read_frame(ts)
 ts.close()
 check(fp == F.fingerprint(), 'the certificate the client sees is the one in data/tls/fingerprint.txt')
-check(ch.get('mode') == 'accounts' and ch.get('server_name') == 'Проверка' and ch.get('proto') == 3, f'challenge says accounts mode and the name ({ch})')
+check(ch.get('mode') == 'accounts' and ch.get('server_name') == 'Проверка' and ch.get('proto') == PROTO, f'challenge says accounts mode and the name ({ch})')
 
 # ---------------------------------------------------------------- version
 old = Client(F.port, 'кто-то', 'whatever1', proto=999)
-check(old.first and old.first['t'] == 'refuse' and old.first['why'] == 'version' and 'протокол 3' in old.first['text'], f'another protocol is refused with the version needed ({old.first})')
+check(old.first and old.first['t'] == 'refuse' and old.first['why'] == 'version' and f'протокол {PROTO}' in old.first['text'], f'another protocol is refused with the version needed ({old.first})')
 
 # ---------------------------------------------------------------- first owner
 own = Client(F.port, 'Хозяйка', PW_OWNER, invite=code.lower())

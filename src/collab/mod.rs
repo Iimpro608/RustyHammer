@@ -2,6 +2,7 @@
 //! over TCP for rooms and TLS for accounts. See `STATUS_collab.md` and `STATUS_server.md`.
 
 pub mod client;
+pub mod content;
 pub mod headless;
 pub mod history;
 pub mod proto;

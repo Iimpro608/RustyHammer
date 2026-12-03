@@ -400,6 +400,20 @@ impl Collab {
         }
     }
 
+    /// The way to the server for `content.rs`: frames go out after everything queued before them.
+    pub(super) fn outbox(&self) -> Option<Sender<Vec<u8>>> {
+        self.link.as_ref().map(|l| l.tx.clone())
+    }
+
+    /// Which server this is, the same across reconnects and restarts: a standing server's certificate, or
+    /// the history line of a room's map.
+    pub(super) fn content_key(&self) -> Option<String> {
+        match self.mode {
+            Mode::Accounts => self.fingerprint.as_ref().map(|f| f.chars().filter(char::is_ascii_hexdigit).take(16).collect::<String>().to_ascii_lowercase()).filter(|k| k.len() == 16),
+            Mode::Code => Some(self.line.chars().filter(char::is_ascii_alphanumeric).take(16).collect::<String>()).filter(|l| !l.is_empty()).map(|l| format!("room-{l}")),
+        }
+    }
+
     pub fn note(&mut self, s: impl Into<String>) {
         let s = sanitize(&s.into(), 300);
         crate::wlog!("общая правка: {s}");
@@ -749,6 +763,7 @@ fn link(reader: impl Read + Send + 'static, mut writer: impl Write + Send + 'sta
                             return;
                         }
                     }
+                    Ok(Frame::Part(b)) => super::content::part_in(b),
                     Err(e) => {
                         let _ = in_tx.send(In::Lost(e.to_string()));
                         crate::idle::wake();
@@ -1713,6 +1728,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 }
             }
         }
+        m @ (ToClient::Contents { .. } | ToClient::Unshared { .. } | ToClient::Wanted { .. } | ToClient::Got { .. } | ToClient::Stored { .. } | ToClient::NoPart { .. }) => super::content::on_msg(world, m),
     }
 }
 

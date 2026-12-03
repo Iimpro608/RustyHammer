@@ -403,7 +403,9 @@ fn roof_side(n: [f64; 3], r: &super::roof::Roof, side: &BrushSide) -> Option<(&'
     let up = n[2];
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let glazed = r.holes.iter().any(|h| h.kind == "window" || h.kind == "dormer");
-    if glazed && same(&side.mat, r.glass_mat()) {
+    // glass in the roofing's own material: only a pane is all glass, a slope also has its underside and edge
+    let pane = !same(r.glass_mat(), &r.roof) || side.all.iter().all(|m| same(m, r.glass_mat()) || m.to_ascii_uppercase().starts_with("TOOLS/"));
+    if glazed && pane && same(&side.mat, r.glass_mat()) {
         return Some(("glass", "стекло окна"));
     }
     // the walls of a dormer carry no roofing; its own roof does, with the roof's edge on its rim

@@ -38,7 +38,7 @@ pub const KIND_MAP: u8 = 1;
 
 /// This build, as the version check names it.
 pub fn build() -> String {
-    format!("{} {}", env!("CARGO_PKG_VERSION"), option_env!("WF_BUILD_STAMP").unwrap_or("dev"))
+    format!("{} {}", env!("CARGO_PKG_VERSION"), crate::app::version::ID)
 }
 
 /// One change of one thing: its state before (as the sender saw it) and after.

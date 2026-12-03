@@ -1303,7 +1303,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     if let Some(stage) = open_log {
         push(actions, json!({"cmd": "compile", "op": "status"}));
         let dir = std::env::var_os("WF_OUT_DIR").map(PathBuf::from);
-        if let Some(d) = dir.or_else(|| Some(PathBuf::from("C:/Users/user/Desktop/gmod-server/maps_src/widows_field/build_hammer/out"))) {
+        if let Some(d) = dir.or_else(|| Some(crate::scene::default_paths().wf.join("build_hammer/out"))).filter(|d| d.is_dir()) {
             let d = if b.job.as_ref().is_some_and(|j| j.mode == "area") { d.join("area") } else { d };
             let _ = Command::new("notepad").arg(d.join(format!("{stage}.log"))).spawn();
         }

@@ -352,7 +352,9 @@ pub fn icon_dir() -> Option<PathBuf> {
             c.push(d.join("assets/icons"));
         }
     }
-    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons"));
+    if !crate::app::version::published() {
+        c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons"));
+    }
     // a folder with the README is the full set; a bare folder only when nothing better is found
     c.iter().find(|d| d.join("README").is_file()).or_else(|| c.iter().find(|d| d.is_dir())).cloned()
 }

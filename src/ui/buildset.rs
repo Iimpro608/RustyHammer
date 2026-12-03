@@ -114,7 +114,8 @@ pub fn system(mut contexts: EguiContexts, st: Res<ProjectState>, ed: Option<Res<
                     (Some(_), false) => "из папки игры",
                     (None, false) => "",
                 };
-                line(ui, &mut actions, title, p.map(|p| p.display().to_string()), note, problem(k).as_deref(), &format!("tool:{k}"), &format!("buildset:{k}"));
+                let why = problem(k).or_else(|| if k == "vbsp" { problem("tools") } else { None });
+                line(ui, &mut actions, title, p.map(|p| p.display().to_string()), note, why.as_deref(), &format!("tool:{k}"), &format!("buildset:{k}"));
             }
             theme::section(ui, "Подключённый контент");
             if l.proj.mounts.is_empty() {

@@ -74,6 +74,7 @@ mod owner;
 mod perf;
 mod pick;
 mod plainbuild;
+mod gameview;
 mod bounds;
 mod heightmap;
 mod visgroups;

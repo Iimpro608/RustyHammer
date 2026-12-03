@@ -153,8 +153,7 @@ fn kind_matches(k: &Kind, words: &[String]) -> bool {
 
 fn hay_matches(hay: &str, words: &[String]) -> bool {
     let hay = hay.to_lowercase();
-    // a Russian word typed in another case form: «аптечку», «двери», «зоны» find «аптечка», «дверь», «зона»
-    words.iter().all(|w| hay.contains(w.as_str()) || (w.chars().count() > 3 && hay.contains(&w.chars().take(w.chars().count() - 1).collect::<String>())))
+    words.iter().all(|w| crate::gameobj::word_in(&hay, w))
 }
 
 /// A tile of the catalogue that is not a thing of this tool: it takes the tool that places it.

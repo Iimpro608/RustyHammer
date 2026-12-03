@@ -1935,9 +1935,20 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         let z = world.get_resource::<Terrain>().and_then(|t| t.height_at(p[0], p[1], p[2])).unwrap_or(p[2]);
         [p[0], p[1], z.round()]
     });
+    let viewer = crate::collab::client::viewer(world);
     let mut d = world.resource_mut::<ShapeDraw>();
     d.cur = at;
     let now = d.now();
+    if viewer {
+        let hit = just_pressed && at.is_some_and(|p| {
+            let mut points = d.edit.clone();
+            armed || points.press(p, grab, now, 0.0, false) != Event::None || points.drag.is_some()
+        });
+        if hit {
+            crate::collab::client::viewer_refusal(world);
+        }
+        return hit;
+    }
     if armed {
         let (w, close) = (d.new_width(), d.closes());
         if just_pressed {

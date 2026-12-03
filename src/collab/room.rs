@@ -18,6 +18,7 @@ use super::proto::{Mode, Role};
 use super::srvui;
 use crate::actions::{Action, Actions};
 use crate::editor::Editor;
+use crate::icons::Icon;
 use crate::ui::theme;
 
 const OPEN_NET: &str = "по открытой сети без Hamachi и подобных карту могут подсмотреть";
@@ -1042,8 +1043,8 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
     let mut open = true;
     let mut stop = false;
     let mut leave = false;
-    {
-        let mut room = world.resource_mut::<Room>();
+    world.resource_scope(|world, mut room: Mut<Room>| {
+        let icons = &world.resource::<crate::ui::UiState>().icons;
         let room = &mut *room;
         let host = room.host.as_ref().map(|h| (h.port, h.code.clone()));
         egui::Window::new(title)
@@ -1111,7 +1112,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if server && role == Role::Owner && matches!(phase, Phase::Live | Phase::NoMap) {
-                        let b = ui.button("Пригласить…");
+                        let b = theme::chip(ui, icons, Some(Icon::Invite), "Пригласить…", None, false);
                         theme::mark(ui.ctx(), "together:panel:invite", b.rect);
                         if b.clicked() { ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Admin))); }
                     }
@@ -1130,7 +1131,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                     }
                 });
             });
-    }
+    });
     let mut r = world.resource_mut::<Room>();
     if !open {
         r.panel = false;

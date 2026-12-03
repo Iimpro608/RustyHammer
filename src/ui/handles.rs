@@ -417,7 +417,8 @@ fn clear_z(world: &World, s: &mut Shape, cam: &Camera, gt: &GlobalTransform, k: 
     let room = {
         let u = world.resource::<UiState>();
         u.view_rect.map(|r| {
-            let (min, max) = (Vec2::new(r.min.x, r.min.y) * u.zoom, Vec2::new(r.max.x, r.max.y) * u.zoom);
+            // view_rect is kept in window pixels already
+            let (min, max) = (Vec2::new(r.min.x, r.min.y), Vec2::new(r.max.x, r.max.y));
             let along = |c: f32, d: f32, lo: f32, hi: f32| if d > 1e-4 { (hi - c) / d } else if d < -1e-4 { (lo - c) / d } else { f32::MAX };
             along(s.centre.x, dir.x, min.x, max.x).min(along(s.centre.y, dir.y, min.y, max.y)) - 24.0 * u.zoom
         })

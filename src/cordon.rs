@@ -939,7 +939,9 @@ pub fn input(world: &mut World, pointer: Option<Vec2>, hit: Option<Vec3>, presse
     // the handle under the pointer; the move handle wins where handles fall on one point
     let mut hover = None;
     if let Some(p) = pointer {
-        let mut best = GRIP * 1.6;
+        // handles are drawn GRIP points wide, the pointer is in window pixels
+        let zoom = world.get_resource::<crate::ui::UiState>().map_or(1.0, |u| u.zoom.max(0.1));
+        let mut best = GRIP * 1.6 * zoom;
         for (h, at) in &pts {
             let d = at.distance(p);
             if d < best - 0.5 {

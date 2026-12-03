@@ -147,6 +147,13 @@ pub fn work_rect() -> Rect {
     WORK.lock().ok().and_then(|w| *w).unwrap_or(Rect::EVERYTHING)
 }
 
+/// A scroll height of `want` points, lowered so a window with `chrome` points of title, header and buttons
+/// around it still fits the work area (a large interface on a small screen).
+pub fn fit_h(want: f32, chrome: f32) -> f32 {
+    let w = work_rect();
+    if w.is_finite() { want.min((w.height() - chrome).max(120.0)) } else { want }
+}
+
 static VIEW: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
 
 /// The 3D view between the tool column and the side panel, as the last frame laid it out.

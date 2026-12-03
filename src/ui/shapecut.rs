@@ -310,7 +310,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             };
             let f = face.as_ref().unwrap();
             let first_px = screen_of(world, f.plane.at(pts[0], f.plane.w));
-            let near_first = first_px.is_some_and(|p| p.distance(screen) <= CLOSE_PX) || (pts[0][0] - q[0]).abs() < 0.5 && (pts[0][1] - q[1]).abs() < 0.5;
+            let zoom = world.resource::<UiState>().zoom.max(0.1);
+            let near_first = first_px.is_some_and(|p| p.distance(screen) / zoom <= CLOSE_PX) || (pts[0][0] - q[0]).abs() < 0.5 && (pts[0][1] - q[1]).abs() < 0.5;
             let double = last.is_some_and(|(at, p)| at.elapsed().as_secs_f32() < 0.4 && (p[0] - q[0]).abs() < 0.5 && (p[1] - q[1]).abs() < 0.5);
             if (near_first || double) && pts.len() >= 3 {
                 finish(world, pts);

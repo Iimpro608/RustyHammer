@@ -81,6 +81,8 @@ def compare(a, b):
             # the view in window pixels, the shot in screen pixels: at 100 % they are one
             v = [round(x) for x in sa['view']]
             d.paste(0, (v[0] + 2, v[1] + 2, v[2] - 2, v[3] - 2))
+            # the status line under the view holds live values: the busy spinner, the speed, the share of limits
+            d.paste(0, (0, v[3] + 2, ia.size[0], ia.size[1]))
         n = sum(1 for p in d.getdata() if p)
         share = n / (ia.size[0] * ia.size[1])
         ok = share <= SHARE

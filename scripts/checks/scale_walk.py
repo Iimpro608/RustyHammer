@@ -537,7 +537,12 @@ for w in WINDOWS:
     audit(f'win {w}', before, ab)
     if w.startswith('Обучение'):
         # the first lesson of the list, started by a click: its card over the view
-        r = next((v for k, v in sorted(rects().items()) if k.startswith('lesson:pick:')), None)
+        # one in sight: the list scrolls, and a row past its edge keeps its rect unclipped
+        picks = [v for k, v in rects().items() if k.startswith('lesson:pick:') and inside(v)]
+        # the first row may sit half under the window's header: the row after it, when there is one
+        ys = sorted({round(v[1]) for v in picks})
+        row = [v for v in picks if round(v[1]) == ys[min(1, len(ys) - 1)]] if ys else []
+        r = min(row, key=lambda v: v[0]) if row else None
         e.check(r is not None, f'{TAG} the lesson list has lessons to pick')
         if r:
             b2, a2 = state()

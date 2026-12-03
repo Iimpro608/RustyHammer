@@ -249,10 +249,10 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     let day = egui::Id::new("daylight");
     let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
     let w = mine.map_or(316.0, |r| r.width());
-    // the height it had open, when it was: its rows grow with the interface and wrap in a narrow view, and a
+    // the height it had open in a view this wide: its rows grow with the interface and wrap in a narrow view, and a
     // switch pushed above a panel taller than guessed is held down by the view's top, onto the panel
     let open_h = egui::Id::new("keys_now_open_h");
-    let full_h = (24.0 + t.rows.len().min(MAX_ROWS) as f32 * 16.0).max(ctx.data(|d| d.get_temp::<(usize, f32)>(open_h)).filter(|(n, _)| *n == t.rows.len()).map_or(0.0, |(_, h)| h));
+    let full_h = (24.0 + t.rows.len().min(MAX_ROWS) as f32 * 16.0).max(ctx.data(|d| d.get_temp::<(usize, i32, f32)>(open_h)).filter(|(n, vw, _)| *n == t.rows.len() && *vw == view.width() as i32).map_or(0.0, |(_, _, h)| h));
     let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
     let open = s.keys_panel && !crowded;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
@@ -286,7 +286,7 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
         });
     });
     if open {
-        ctx.data_mut(|d| d.insert_temp(open_h, (t.rows.len(), r.response.rect.height())));
+        ctx.data_mut(|d| d.insert_temp(open_h, (t.rows.len(), view.width() as i32, r.response.rect.height())));
     }
     theme::mark(ctx, "keys:panel", r.response.rect);
 }

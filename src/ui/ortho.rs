@@ -447,7 +447,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, tip, egui::FontId::proportional(11.5), theme::TEXT_DIM);
     painter.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("сетка {step:.0} · 1 px = {:.0} ед.", 1.0 / s), egui::FontId::proportional(11.0), theme::TEXT_FAINT);
     if a != Axis::Top {
-        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+        let font = egui::FontId::proportional(10.5);
+        let long = format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется");
+        let fits = painter.layout_no_wrap(long.clone(), font.clone(), theme::TEXT_FAINT).size().x + 12.0 <= rect.width();
+        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, if fits { long } else { format!("блоки — рамками, {nb} в виде") }, font, theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);
     // a block of another mode is not there for the pointer, as in the 3D view

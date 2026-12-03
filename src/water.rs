@@ -385,13 +385,14 @@ fn select(world: &mut World, ids: Vec<u64>) {
     let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
 }
 
-/// Every side of a water brush that is not a tool texture in material `m`.
+/// Every water side of a water brush in material `m`.
 fn recolour(t: &str, m: &str) -> String {
     let mut out = String::with_capacity(t.len());
     for l in t.split_inclusive('\n') {
         let body = l.trim_start();
         match body.strip_prefix("\"material\" \"").and_then(|r| r.split_once('"')) {
-            Some((old, rest)) if !old.to_ascii_uppercase().starts_with("TOOLS/") => {
+            // a water brush may carry other faces too: only its water changes
+            Some((old, rest)) if crate::layers::of_world(old) == crate::layers::Layer::Water => {
                 out.push_str(&l[..l.len() - body.len()]);
                 out.push_str(&format!("\"material\" \"{m}\"{rest}"));
             }
@@ -416,7 +417,7 @@ pub(crate) fn material_of(b: &Brushes, ed: &Editor, first: Option<&str>) -> Stri
         let Some(t) = ed.doc.solid(*id) else { continue };
         for l in t.lines() {
             if let Some(m) = l.trim().strip_prefix("\"material\" \"").and_then(|r| r.strip_suffix('"')) {
-                if !m.to_ascii_uppercase().starts_with("TOOLS/") {
+                if crate::layers::of_world(m) == crate::layers::Layer::Water {
                     *n.entry(m.to_string()).or_default() += 1;
                 }
             }
@@ -585,6 +586,10 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
             let m = crate::vfs::normalize(r.material.as_deref().ok_or("material")?.trim().trim_end_matches(".vmt")).to_ascii_lowercase();
             if m.is_empty() || m.contains(['"', '\n']) {
                 return Err("нет такого материала".into());
+            }
+            // the editor tells water by its material's name, as the rest of the map is read
+            if crate::layers::of_world(&m) != crate::layers::Layer::Water {
+                return Err("это не вода: выберите материал воды (в его имени есть water)".into());
             }
             crate::brushes::ensure_material(world, &m);
             let solids = {

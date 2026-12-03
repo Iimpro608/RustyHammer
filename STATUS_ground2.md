@@ -48,7 +48,7 @@ ground cannot be clicked, selected or deleted.
 - «Положить землю…»: fills the map's sky shell floor with flat squares (material chips as above), only where
   no ground lies. A map without a recognised shell is told to use «Новый рельеф».
 
-## Done
+## Done (commit 401678a)
 - `src/groundsel.rs`: selection, click rule, card, delete question, «Положить землю», tint + outline.
   Hooks: actions (`ground_sel` port command, Delete/Select routing), ui click, hotkeys (Esc), card, right-click
   menu, command search (4 commands), collab (laying is not shared), explain text.

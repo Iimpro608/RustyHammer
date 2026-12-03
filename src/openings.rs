@@ -29,8 +29,6 @@ pub struct Wall {
 pub const MAX_PIECES: usize = 64;
 const MAX_CELLS: usize = 20_000;
 const EPS: f64 = 0.01;
-/// The thickest wall, Source units.
-const MAX_THICK: f64 = 64.0;
 
 fn is_box(text: &str, lo: [f64; 3], hi: [f64; 3]) -> bool {
     let cs = crate::reshape::corners(text);
@@ -61,9 +59,6 @@ fn pieces_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Vec<(u64, Aabb)>> {
     };
     let mut best: Option<Vec<(u64, Aabb)>> = None;
     for across in [0usize, 1] {
-        if me.1[across] - me.0[across] > MAX_THICK {
-            continue;
-        }
         let slab: Vec<&(u64, Aabb)> = all.iter().filter(|(_, x)| (x.0[across] - me.0[across]).abs() < EPS && (x.1[across] - me.1[across]).abs() < EPS).collect();
         let grow = |joins: &dyn Fn(&Aabb, &Aabb) -> bool| -> Option<Vec<(u64, Aabb)>> {
             let mut group: Vec<(u64, Aabb)> = vec![(id, me)];
@@ -128,12 +123,9 @@ pub fn wall_of(b: &Brushes, ed: &Editor, id: u64) -> Option<Wall> {
     let boxes: Vec<Aabb> = pieces.iter().map(|p| p.1).collect();
     let lo = [0, 1, 2].map(|k| boxes.iter().map(|b| b.0[k]).fold(f64::MAX, f64::min));
     let hi = [0, 1, 2].map(|k| boxes.iter().map(|b| b.1[k]).fold(f64::MIN, f64::max));
-    // a wall is thin across, and its openings go right through it; a room's inside is not an opening
+    // the openings go right through the wall across its shorter side; a room's inside is not an opening
     let axis = if hi[0] - lo[0] >= hi[1] - lo[1] { 0 } else { 1 };
     let across = 1 - axis;
-    if hi[across] - lo[across] > MAX_THICK {
-        return None;
-    }
     let holes = holes(&boxes, lo, hi)?;
     if holes.is_empty() || holes.iter().any(|h| !is_opening(h, lo, hi, axis) || (h.0[across] - lo[across]).abs() > EPS || (h.1[across] - hi[across]).abs() > EPS) {
         return None;

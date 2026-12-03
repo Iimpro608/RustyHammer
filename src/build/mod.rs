@@ -3,6 +3,7 @@
 //! (parts.rs); its brushes are always regenerated from that, so an edit replaces the entity.
 
 pub mod geom;
+pub mod plain;
 pub mod edit;
 pub mod follow;
 pub mod house;
@@ -287,9 +288,8 @@ pub struct BuildUi {
     pub sel: Option<edit::Sel>,
     pub egrab: Option<edit::EGrab>,
     pub ehandles: Vec<(String, Option<[f32; 2]>)>,
-    /// A plain brush picked in «Править», and why it cannot be a wall; the card asked to make it one.
-    pub plain: Option<(u64, Option<String>)>,
-    pub adopt: bool,
+    /// «Проём» over a block that is no part of «Строить»: what the pointer is on, and a hole being slid.
+    pub plain: plain::State,
     /// The map the card's materials were last set for.
     pub preset_for: Option<std::path::PathBuf>,
     /// The picked line part's ends in map units, for the exact fields of «Полный».
@@ -441,8 +441,7 @@ impl Default for BuildUi {
             sel: None,
             egrab: None,
             ehandles: Vec::new(),
-            plain: None,
-            adopt: false,
+            plain: plain::State::default(),
             ends: None,
             expert: false,
             sel_press: None,
@@ -473,7 +472,7 @@ impl BuildUi {
             self.ghost_key.clear();
             return true;
         }
-        self.draw.take().is_some() || self.sel.take().is_some() || self.plain.take().is_some()
+        self.draw.take().is_some() || self.sel.take().is_some() || self.plain.slide.take().is_some()
     }
 
     /// Battlement height for new walls, 0 when off.
@@ -553,7 +552,7 @@ impl BuildUi {
         self.hatch_slide = None;
         self.sel = None;
         self.egrab = None;
-        self.plain = None;
+        self.plain = plain::State::default();
         self.copy = None;
     }
 
@@ -663,7 +662,7 @@ fn tidy(world: &mut World) {
         u.egrab = None;
         u.ghost_key.clear();
     }
-    u.plain = None;
+    u.plain = plain::State::default();
 }
 
 fn draw_lines(mut g: Gizmos<GhostGizmos>, l: Res<GhostLines>, u: Option<Res<crate::ui::UiState>>) {
@@ -1151,11 +1150,6 @@ pub fn commit(world: &mut World, label: &str, p: Plan) -> Result<Vec<u64>, Strin
                         solids.push((*s, None, o.clone()));
                     }
                 }
-            }
-        }
-        for s in &p.drop_solids {
-            if let Some(o) = ed.doc.solid_owner(*s) {
-                solids.push((*s, None, o.clone()));
             }
         }
     }
@@ -1692,12 +1686,12 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "leaves": world.resource::<Editor>().doc.points().filter_map(|(id, e)| e.get(leaf::KEY).map(|t| json!({"id": id, "tag": t, "model": e.get("model"), "origin": e.get("origin"), "angles": e.get("angles")}))).collect::<Vec<_>>(),
                 "fill": u.fill_ok, "steep": u.steep.as_ref().map(|s| json!({"poly": s.0, "drop": s.1})), "floor_mat": u.fm, "ceil_mat": u.cm, "room_floor": u.room_floor, "room_ceiling": u.room_ceiling, "attic": u.attic,
                 "sel": u.sel.as_ref().map(|s| json!({"ent": s.ent, "room": s.room, "view": s.view.code(), "label": s.label})),
-                "plain": u.plain.as_ref().map(|p| json!({"solid": p.0, "refused": p.1})),
                 "ehandles": u.ehandles.iter().map(|(h, p)| json!({"h": h, "px": p})).collect::<Vec<_>>(),
                 "egrab": u.egrab.as_ref().map(|g| format!("{:?}", g.h)),
                 "card": card,
             });
             v["alt"] = json!(u.alt_hold.is_some());
+            v["plain"] = plain::info(&u.plain);
             v["hatch_slide"] = json!(u.hatch_slide.map(|s| json!({"ent": s.0, "idx": s.1})));
             v["lift"] = json!(world.resource::<GhostLines>().lift.map(|(a, b)| [to_source(a), to_source(b)]));
             v["bad"] = json!(world.resource::<GhostLines>().bad.len());
@@ -1979,18 +1973,6 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 let _ = edit::select(world, e, room);
             }
             Ok(json!({"ents": ents}))
-        }
-        "adopt" => {
-            let sid = r.ent.ok_or("ent")?;
-            let w = edit::as_wall(world, sid)?;
-            let mut p = plan(&world.resource::<BuiltCache>().parts, &[], vec![Built { part: Part::Wall(w), group: None }])?;
-            p.drop_solids = vec![sid];
-            let ents = commit(world, "Считать стеной", p)?;
-            world.resource_mut::<BuildUi>().plain = None;
-            if let Some(e) = ents.first() {
-                edit::select(world, *e, false)?;
-            }
-            Ok(json!({"ent": ents.first()}))
         }
         "select" => {
             match r.ent {
@@ -3269,7 +3251,7 @@ fn hole_fits_but(s: &parts::Slab, h: &[V2], skip: Option<usize>) -> Result<(), S
     Ok(())
 }
 
-/// The built floor or ceiling under the cursor, with the point where the ray meets its face (its top
+/// The built floor, ceiling or plinth under the cursor, with the point where the ray meets its face (its top
 /// seen from above, its underside from below). Holes count as the slab, so one can be picked.
 fn slab_under(world: &World, ray: &Ray3d) -> Option<(u64, parts::Slab, V2, f64)> {
     let (o, d) = ray_src(ray);
@@ -3280,7 +3262,7 @@ fn slab_under(world: &World, ray: &Ray3d) -> Option<(u64, parts::Slab, V2, f64)>
     let mut best: Option<(f64, &Found, &parts::Slab, V2)> = None;
     for f in &world.resource::<BuiltCache>().parts {
         let Part::Slab(s) = &f.built.part else { continue };
-        if s.kind == "found" || brushes.is_some_and(|b| f.solids.iter().all(|x| b.hidden.contains(x))) {
+        if brushes.is_some_and(|b| f.solids.iter().all(|x| b.hidden.contains(x))) {
             continue;
         }
         let t = ((if d[2] < 0.0 { s.z1 } else { s.z0 }) - o[2]) / d[2];
@@ -3473,6 +3455,13 @@ fn refused_hole(rf: &roof::Roof, req: &HouseReq, p: V2, ray: Option<Ray3d>) -> V
 fn roof_hole_frame(world: &mut World, f: &Frame) {
     let keys = world.resource::<ButtonInput<KeyCode>>().clone();
     let hit = f.ray.filter(|_| !f.over_ui).and_then(|(_, r)| roof_under(world, &r));
+    if hit.is_none() && world.resource::<BuildUi>().roof_slide.is_none() {
+        let k = world.resource::<BuildUi>().op_kind;
+        let code = roofhole::KINDS[(k - OP_ROOF).min(roofhole::KINDS.len() - 1)].0;
+        if plain::frame(world, f, plain::Want::Roof(code)) {
+            return;
+        }
+    }
     let (kind, ow, oh) = {
         let u = world.resource::<BuildUi>();
         let k = roofhole::KINDS[(u.op_kind - OP_ROOF).min(roofhole::KINDS.len() - 1)];
@@ -3546,7 +3535,7 @@ fn roof_hole_frame(world: &mut World, f: &Frame) {
         } else if hit.is_some() {
             format!("{{mouse:left}} по скату — {} здесь · Ctrl — без привязки", kind.1.to_lowercase())
         } else {
-            "наведите мышь на скат построенной крыши · Esc — выйти".into()
+            "наведите на скат крыши или наклонную грань блока · Esc — выйти".into()
         };
     }
     if keys.just_pressed(KeyCode::Delete) && slide.is_none() {
@@ -3609,6 +3598,10 @@ fn opening_frame(world: &mut World, f: Frame) {
             _ => false,
         };
     if slab_first && hatch_frame(world, &f) {
+        return;
+    }
+    // over a block that is no part of «Строить», or a hole in one being slid: the hole goes through the block
+    if (world.resource::<BuildUi>().plain.slide.is_some() || (slide.is_none() && hit.is_none())) && plain::frame(world, &f, plain::Want::Wall) {
         return;
     }
     let (ow, oh, oz, oarch, oleaf, okind) = {
@@ -3685,7 +3678,7 @@ fn opening_frame(world: &mut World, f: Frame) {
         } else if hit.is_some() {
             format!("{{mouse:left}} — {} здесь · Ctrl — без привязки", okind.1.to_lowercase())
         } else {
-            "наведите на построенную стену · Esc — выйти".into()
+            "наведите на стену или блок · Esc — выйти".into()
         };
     }
     if keys.just_pressed(KeyCode::Delete) && slide.is_none() {

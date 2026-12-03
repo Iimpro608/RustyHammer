@@ -41,6 +41,8 @@ pub struct RopeUi {
     pub slack_drag: Option<(u64, f32)>,
     pub width_edit: Option<(u64, f32)>,
     pub last: Option<String>,
+    /// An own material for the next rope, over its kind's; empty for the kind's.
+    pub own: String,
 }
 
 impl RopeUi {
@@ -168,9 +170,10 @@ fn finish(world: &mut World) {
     let pts = std::mem::take(&mut u.rope.pts);
     let on = std::mem::take(&mut u.rope.on);
     let kind = u.rope.kind().key.to_string();
+    let material = (!u.rope.own.is_empty()).then(|| u.rope.own.clone());
     u.rope.last_click = None;
     if pts.len() >= 2 {
-        world.resource_mut::<Actions>().push(Action::Mech(MechReq::Rope { pts, kind, on }));
+        world.resource_mut::<Actions>().push(Action::Mech(MechReq::Rope { pts, kind, on, material }));
     }
 }
 
@@ -354,12 +357,16 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         for k in rope::KINDS {
-            let on = u.rope.kind().key == k.key;
+            let on = u.rope.kind().key == k.key && u.rope.own.is_empty();
             let r = theme::chip(ui, &u.icons, None, k.label, None, on).on_hover_text(k.what);
             theme::mark(ui.ctx(), format!("rope:kind:{}", k.key), r.rect);
             if r.clicked() {
                 u.rope.kind = Some(k.key);
+                u.rope.own.clear();
             }
+        }
+        if own_chip(ui, &u.icons, &u.rope.own) {
+            super::matrow::ask("rope:kind:own", |n| Action::Mech(MechReq::RopeDraft { material: n }));
         }
     });
     let r = ui.checkbox(&mut u.rope.many, "Через несколько точек");
@@ -377,6 +384,18 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     if let Some(l) = &u.rope.last {
         ui.label(egui::RichText::new(l).color(theme::WARN));
     }
+}
+
+/// «Свой…» after the kinds: lit with the own material's name when there is one. True when clicked.
+fn own_chip(ui: &mut egui::Ui, icons: &crate::icons::IconSet, own: &str) -> bool {
+    let (text, tip) = if own.is_empty() {
+        ("Свой…".to_string(), "Свой материал: любой из окна материалов".to_string())
+    } else {
+        (format!("Свой: {}", super::matrow::short(own)), format!("{own}\nНажмите — выбрать другой в окне материалов"))
+    };
+    let r = theme::chip(ui, icons, None, &text, None, !own.is_empty()).on_hover_text(tip);
+    theme::mark(ui.ctx(), "rope:kind:own", r.rect);
+    r.clicked()
 }
 
 /// The card of a selected rope.
@@ -402,13 +421,14 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
             let b = theme::chip(ui, &u.icons, None, kk.label, None, on).on_hover_text(kk.what);
             theme::mark(ui.ctx(), format!("rope:kind:{}", kk.key), b.rect);
             if b.clicked() && !on {
-                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: Some(kk.key.into()), wind: None }));
+                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: Some(kk.key.into()), wind: None, material: None }));
             }
         }
+        let own = if k.is_none() { r.material.trim_end_matches(".vmt").to_string() } else { String::new() };
+        if own_chip(ui, &u.icons, &own) {
+            super::matrow::ask("rope:kind:own", move |n| Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: None, wind: None, material: Some(n) }));
+        }
     });
-    if k.is_none() {
-        ui.label(theme::faint(format!("Материал из карты: {}", r.material)));
-    }
     super::prop::section(ui, "Размеры");
     egui::Grid::new("rope_nums").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         ui.label(super::kb("Провис"));
@@ -430,7 +450,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
         if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
             u.rope.slack_drag = None;
             if (s as f64 - r.slack()).abs() > 0.01 {
-                actions.push(Action::Mech(MechReq::RopeSet { id, slack: Some(s.round() as f64), width: None, kind: None, wind: None }));
+                actions.push(Action::Mech(MechReq::RopeSet { id, slack: Some(s.round() as f64), width: None, kind: None, wind: None, material: None }));
             }
         }
         ui.end_row();
@@ -443,7 +463,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
         let cur = r.width;
         let dv = egui::DragValue::new(&mut w).range(0.5..=64.0).speed(0.1).custom_formatter(|n, _| super::prop::metres(n)).custom_parser(super::prop::parse_len);
         let t = super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("rope:typed", id)), dv, || super::prop::metres(cur), super::prop::parse_len, move |x| {
-            Some(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(x.clamp(0.5, 64.0)), kind: None, wind: None }))
+            Some(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(x.clamp(0.5, 64.0)), kind: None, wind: None, material: None }))
         });
         let resp = t.resp.on_hover_text("Толщина верёвки; потяните мышью или введите число в метрах");
         theme::mark(ui.ctx(), "rope:width", resp.rect);
@@ -453,7 +473,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
         } else if !t.typing && (resp.drag_stopped() || (resp.changed() && !resp.dragged() && !resp.has_focus())) {
             u.rope.width_edit = None;
             if (w as f64 - r.width).abs() > 0.01 {
-                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(w as f64), kind: None, wind: None }));
+                actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: Some(w as f64), kind: None, wind: None, material: None }));
             }
         }
         ui.end_row();
@@ -462,7 +482,7 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
     let resp = ui.checkbox(&mut wind, "Качается на ветру").on_hover_text("В игре верёвка слегка колышется; снимите галочку для натянутого троса");
     theme::mark(ui.ctx(), "rope:wind", resp.rect);
     if wind != r.wind {
-        actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: None, wind: Some(wind) }));
+        actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: None, wind: Some(wind), material: None }));
     }
     let on = r.on.iter().filter(|o| o.is_some()).count();
     if on > 0 {

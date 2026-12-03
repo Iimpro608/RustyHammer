@@ -1,5 +1,30 @@
 # Пачка 26: batch-next2 = batch + free + shape + ux, ворота — 2026-12-02 ночь
 
+## 2026-12-03 утро: опубликовано 20261203-061322-955b738 (prev 20261203-055944-78b5408)
+
+`integration` = 955b738. Push не было, install.ps1 не запускался. Пробная сборка и `Rusty Hammer (trial).bat` убраны.
+- В сборке: c8bdd9c (hist, free efe5863) + история части дома, переписанной на месте (647287f) + уроки c7a7050 +
+  free 4fe8c7a + undofix 5591a25 + замок запуска ownport 36c1dd9 + mat 8ef2fe2 + проверка prefab2 638a0fd.
+- Руками при слиянии: поля таблички надписи — на общий `metre_field` с буфером ввода; `status.file` читал
+  `Editor` до открытия карты и ронял редактор на стартовом экране — теперь `get_resource`.
+- Ворота 78b5408: cargo test 617/0; все 13 ux_lesson_* + offer зелёные; text_fit 1280×800 и 1600×900 8/0;
+  free_text 97, free_figure 189, free_pipe 79, objhist_more 28, objhist_check 47, undo_after_save 46,
+  part_identity 45, typing_fields 30, h_follow 14, mech_double 50, free_stale 12, h6_edit 26, assets_prefab 40,
+  h16_plinth_follow 50; cordon_edge 44, cordon 20. ux_mousehints и ux_keybind proof падали из-за нового текста
+  урока «Осмотреться» — проверки поправлены.
+- Ворота mat (955b738): road_mats 27, shape_road 98, shape_water 72, road_fit 11 (1280×800), ux_lesson_ground 16,
+  text_fit 1280×800 8, cargo test 617. Смоук опубликованного exe 6/0.
+- «Править вместе» (collab 54ae26c) в сборке: срезы 1, 2, 4 готовы, 3 (лепка, краска земли, наклейки, наборы) нет;
+  связь не шифруется. Проверки collab на этой сборке не запускались.
+
+## Не опубликовано, на batch-next2 после 955b738
+- same 82baa3b: «Убрать» части дома оставлен из этой ветки (место части в истории, цоколь режется под оставшиеся
+  комнаты); «Убрать цоколь» из same со стенами, опущенными до его низа, не взят. Ширина/глубина/высота
+  нескольких блоков — через буфер ввода. cargo test 621/0. Проверки same не запускались.
+- mat до 6d1cb10: `as_wall` не возвращён (у same его нет), `face_slot` взят.
+- together 5ea402d (ownport оставлен свой) и scale 8cf2dd7 — слиты без конфликтов в коде; cargo test 625/0.
+  Проверки этих веток на слитом exe не запускались.
+
 `batch` (worktree `wfedit-merge`) на d331256, `batch-next2` (worktree `wfedit-next2`) на dfdad2c (+ этот файл). Ничего не
 опубликовано, `integration` не двигался, push не было, Python вне git не трогался.
 

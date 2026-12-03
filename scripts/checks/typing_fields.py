@@ -6,7 +6,8 @@ Three fields of three parts of the editor, each typed into without Enter:
 - the name of an area in «Области» (the map itself: build areas).
 For each: typed, then Ctrl+S — the file has the value, and it is there after the map is opened again; typed,
 then a click on another thing in the view — the first takes the value in one undo step, the click picks the
-other thing, which keeps its own value.
+other thing, which keeps its own value. The width of two blocks picked together goes to those two when the pick
+moves on before it is written.
 Usage: typing_fields.py [scale]."""
 import os, sys
 
@@ -41,6 +42,15 @@ def width(b):
     return hi[0] - lo[0]
 
 
+def span(*ids):
+    xs = []
+    for b in ids:
+        ed.call(cmd='brush', op='select', ids=[b])
+        lo, hi = ed.call(cmd='brush', op='info')['bounds']
+        xs += [lo[0], hi[0]]
+    return max(xs) - min(xs)
+
+
 def thing(i):
     return ed.call(cmd='list', expr=f'id={i}', limit=1)['entities'][0]
 
@@ -71,6 +81,7 @@ try:
     g = round(max(R.ground_z(x, y) for x in (0, 64, 200, 264) for y in (0, 64)))
     A = R.new_box([0, 0, g], [64, 64, g + 64])
     B = R.new_box([200, 0, g], [264, 64, g + 64])
+    C = R.new_box([100, 120, g], [164, 184, g + 64])
     L1 = R.place('light', [32, 260, g + 48])
     L2 = R.place('light', [232, 260, g + 48])
     ed.call(cmd='cordon', op='add', lo=[-300, -300, g - 64], hi=[600, 600, g + 512])
@@ -99,6 +110,20 @@ try:
     check(undo_n() == n + 1, f'one undo step ({undo_n() - n})')
     check(abs(width(B) - 64) <= 0.01, f'the other block keeps its width: {width(B)}')
     check(abs(width(A) - round(2 * M)) <= 1.01, f'the first block took 2 m: {width(A)}')
+    ed.key('Escape')
+    # two blocks picked together: their common width goes to those two, though the pick changed before the write
+    both = span(A, B)
+    ed.call(cmd='brush', op='select', ids=[A, B])
+    ed.settle(6)
+    typed('brush:width', '6')
+    n = undo_n()
+    ed.call(cmd='brush', op='select', ids=[C])
+    R.wait(lambda: not ed.ui().get('typing'), 5)
+    check(undo_n() == n + 1, f'two blocks: one undo step ({undo_n() - n})')
+    check(abs(width(C) - 64) <= 0.01, f'two blocks: the block picked after keeps its width: {width(C)}')
+    now = span(A, B)
+    check(abs(now - round(6 * M)) <= 2.01 and abs(now - both) > 1, f'two blocks: together 6 m wide: {both} -> {now}')
+    wa = width(A)
     ed.key('Escape')
 
     # 2. a lamp's reach: typed, Ctrl+S, opened again
@@ -148,7 +173,7 @@ try:
         check(R.wait(lambda: areas()[0]['name'] == 'Сад', 5), f'a click in the view: the area took «Сад»: {[a["name"] for a in areas()]}')
         check(undo_n() == n + 1, f'one undo step ({undo_n() - n})')
         check(R.picked() == [A], f'the same click picks the block: {R.picked()}')
-        check(abs(width(A) - round(2 * M)) <= 1.01, f'the block is as it was: {width(A)}')
+        check(abs(width(A) - wa) <= 0.01, f'the block is as it was: {width(A)} (was {wa})')
         print(ed.shot('3_name_away'))
 finally:
     R.done()

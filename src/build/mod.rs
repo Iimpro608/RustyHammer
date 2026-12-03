@@ -2676,7 +2676,7 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
                 out: wl[0].mats.out.clone(),
                 inn: wl[0].mats.inn.clone(),
                 attic: attic::ATTICS[u.attic.min(attic::ATTICS.len() - 1)].0.to_string(),
-                holes: Vec::new(),
+                holes: Vec::new(), glass: String::new(), frame: String::new(),
             };
             if attic::needs_gables(&roof.attic) {
                 roof.fill = true;

@@ -13,6 +13,10 @@ pub const KINDS: [(&str, &str); 3] = [("window", "Окно в крыше"), ("ha
 pub const DORMERS: [(&str, f64, f64); 3] = [("маленькое", 56.0, 40.0), ("среднее", 72.0, 56.0), ("большое", 96.0, 64.0)];
 
 pub const GLASS: &str = "GLASS/GLASSWINDOW007A";
+/// Ready glass for windows in a roof, the first is the one a roof has of itself: (card name, material).
+pub const GLASSES: [(&str, &str); 4] = [("Обычное", GLASS), ("Мутное", "GLASS/GLASSWINDOW001B"), ("В раме", "GLASS/GLASSWINDOW028A"), ("Зеркальное", "GLASS/REFLECTIVEGLASS001")];
+/// Ready faces for a dormer's front besides the gables' outside.
+pub const FRAMES: [(&str, &str); 3] = [("Брус", "WOOD/WOODBEAM001A"), ("Тёмный брус", "WOOD/MILBEAMS002"), ("Металл", "METAL/METALWALL001A")];
 /// Walls of a dormer.
 const DORMER_T: f64 = 8.0;
 /// Frame round a dormer's window, sides and top; the sill under it is the same.
@@ -350,8 +354,8 @@ pub fn place(slope: usize, poly: &[(V2, Lab)], under: ZPlane, lift: f64, flat_ax
 }
 
 /// The pane in a roof window: the whole hole from the underside to the top, so its corners are the hole's.
-pub fn pane(hole: &[V2], under: ZPlane, top: ZPlane) -> Vec<SideSpec> {
-    let pc = Piece { poly: hole.iter().map(|p| (*p, JOINT)).collect(), lo: under, hi: top, lo_mat: GLASS.into(), hi_mat: GLASS.into() };
+pub fn pane(hole: &[V2], under: ZPlane, top: ZPlane, glass: &str) -> Vec<SideSpec> {
+    let pc = Piece { poly: hole.iter().map(|p| (*p, JOINT)).collect(), lo: under, hi: top, lo_mat: glass.into(), hi_mat: glass.into() };
     geom::piece_sides(&pc, &|_| geom::NODRAW.into(), &|_, _| None)
 }
 
@@ -362,6 +366,9 @@ pub struct DormerMats<'a> {
     pub edge: &'a str,
     pub out: &'a str,
     pub inn: &'a str,
+    pub glass: &'a str,
+    /// The face of its front round the window.
+    pub frame: &'a str,
 }
 
 /// The brushes of a dormer at `p` on a slope with underside `under` and slab height `lift`: its two roof
@@ -480,18 +487,18 @@ pub fn dormer(p: &Place, h: &RoofHole, under: ZPlane, lift: f64, pitch: f64, m: 
         vec![([hw - t, zs], JOINT), ([hw, zs], ot), ([hw, ze], JOINT), ([hw - t, zi], JOINT)],
     ];
     for e in &ends {
-        fronts.push(upright(e, c, u, v, bf, bf + t, &front_mat, m.out, geom::NODRAW));
+        fronts.push(upright(e, c, u, v, bf, bf + t, &front_mat, m.frame, geom::NODRAW));
     }
     let ring: Vec<(V2, Lab)> = vec![([-hw + t, zs], JOINT), ([hw - t, zs], JOINT), ([hw - t, zi], JOINT), ([0.0, zr], JOINT), ([-hw + t, zi], JOINT)];
     let ww = (h.w - 2.0 * t - 2.0 * FRAME).max(8.0);
     let (w0, w1) = (zs + FRAME, (ze - FRAME).max(zs + FRAME + 8.0));
     let win = vec![[-ww / 2.0, w0], [ww / 2.0, w0], [ww / 2.0, w1], [-ww / 2.0, w1]];
     let pieces = split(&ring, &win, Lab::Cut { reveal: true }).ok_or("слуховое окно: окно не помещается в стенку")?;
-    fronts.extend(pieces.iter().map(|p| upright(p, c, u, v, bf, bf + t, &front_mat, m.out, m.inn)));
+    fronts.extend(pieces.iter().map(|p| upright(p, c, u, v, bf, bf + t, &front_mat, m.frame, m.inn)));
     out.extend(fronts);
     // faces of one material in one plane meeting across pieces would be merged by vbsp and lose the corners
     geom::stagger(&mut out, 4096.0);
-    out.push(upright(&win.iter().map(|p| (*p, JOINT)).collect::<Vec<_>>(), c, u, v, bf, bf + t, &|_| geom::NODRAW.into(), GLASS, GLASS));
+    out.push(upright(&win.iter().map(|p| (*p, JOINT)).collect::<Vec<_>>(), c, u, v, bf, bf + t, &|_| geom::NODRAW.into(), m.glass, m.glass));
     Ok(out)
 }
 

@@ -514,6 +514,11 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         theme::rule(ui);
         prop_block(ui, u, actions, m, info, &mut c, skin);
     }
+    // a house's door keeps its paint when its wall is built again: the one look of it a beginner can change
+    if let (Some(m), Some(info), true, true) = (&model, &info, u.simple, door && e.get(crate::build::leaf::KEY).is_some()) {
+        theme::rule(ui);
+        skin_block(ui, actions, m, info, &mut c, skin);
+    }
     match lc.as_str() {
         "light" | "light_spot" | "light_dynamic" => {
             theme::rule(ui);
@@ -604,6 +609,11 @@ fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str
             u.browser.tag_edit = Some(m.to_string());
         }
     });
+    skin_block(ui, actions, m, info, c, skin);
+}
+
+/// The model's paints, when it has more than one.
+fn skin_block(ui: &mut egui::Ui, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
     if info.skins > 1 {
         theme::section(ui, &format!("Окраска · {}", info.skins));
         ui.horizontal_wrapped(|ui| {

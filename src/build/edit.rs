@@ -360,11 +360,14 @@ pub fn face_set(world: &World, solid: u64, side: usize, dist: f64) -> Option<(u6
 /// and the words for it: (part entity, slot as `EditSet::mats` names it, words). None for a side no slot
 /// paints for sure: the hidden undersides, and the upright sides of a roof with gables, where the edge and
 /// the gable fill both stand.
-pub fn face_slot(parts: &[Found], solid: u64, n: [f64; 3]) -> Option<(u64, &'static str, &'static str)> {
+///
+/// `side` is the material of that side and of all sides of the brush, and the brush's middle: a roof's glass
+/// and a dormer's frame are told by them.
+pub fn face_slot(parts: &[Found], solid: u64, n: [f64; 3], side: &BrushSide) -> Option<(u64, &'static str, &'static str)> {
     let f = parts.iter().find(|f| f.solids.contains(&solid))?;
     let up = n[2];
     let (slot, words) = match &f.built.part {
-        Part::Roof(_) => roof_side(up, &f.built.part)?,
+        Part::Roof(r) => roof_side(n, r, side)?,
         Part::Slab(s) if up < -0.7 && s.kind != "found" && (s.kind == "ceiling" || s.bottom != geom::NODRAW) => ("ceil", "потолок"),
         _ if up < -0.7 => return None,
         Part::Wall(w) => {
@@ -389,13 +392,40 @@ pub fn face_slot(parts: &[Found], solid: u64, n: [f64; 3]) -> Option<(u64, &'sta
     Some((f.ent, slot, words))
 }
 
-fn roof_side(up: f64, p: &Part) -> Option<(&'static str, &'static str)> {
-    match p {
+/// A brush side under the pointer, as [face_slot] reads it.
+pub struct BrushSide {
+    pub mat: String,
+    pub all: Vec<String>,
+    pub at: [f64; 3],
+}
+
+fn roof_side(n: [f64; 3], r: &super::roof::Roof, side: &BrushSide) -> Option<(&'static str, &'static str)> {
+    let up = n[2];
+    let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+    let glazed = r.holes.iter().any(|h| h.kind == "window" || h.kind == "dormer");
+    if glazed && same(&side.mat, r.glass_mat()) {
+        return Some(("glass", "стекло окна"));
+    }
+    // the walls of a dormer carry no roofing; its own roof does, with the roof's edge on its rim
+    let dormer = (!side.all.iter().any(|m| same(m, &r.roof)))
+        .then(|| super::roof::layout(r).into_iter().zip(&r.holes).find_map(|(p, h)| p.filter(|p| h.kind == "dormer" && super::room::inside(&p.foot, [side.at[0], side.at[1]]))))
+        .flatten();
+    if let Some(p) = dormer {
+        // its front faces down the slope; the cheeks and the corners of the front are the gables' outside
+        let front = -(n[0] * p.v[0] + n[1] * p.v[1]) > 0.7;
+        return match () {
+            _ if front && same(&side.mat, r.frame_mat()) => Some(("frame", "стенка слухового окна")),
+            _ if up.abs() < 0.7 && same(&side.mat, &r.out) => Some(("out", "бока слуховых окон и фронтоны")),
+            _ if up.abs() < 0.7 && same(&side.mat, &r.inn) => Some(("in", "фронтоны и слуховые окна изнутри")),
+            _ => None,
+        };
+    }
+    match () {
         _ if up > 0.2 => Some(("roof", "крыша")),
         // a shut attic leaves the underside undrawn
-        Part::Roof(r) if up < -0.2 && r.attic != "shut" => Some(("under", "низ крыши")),
+        _ if up < -0.2 && r.attic != "shut" => Some(("under", "низ крыши")),
         _ if up < -0.2 => None,
-        Part::Roof(r) if !r.fill => Some(("edge", "край крыши")),
+        _ if !r.fill => Some(("edge", "край крыши")),
         _ => None,
     }
 }
@@ -760,6 +790,14 @@ fn apply(world: &World, p: &mut Part, s: &EditSet, room: bool, sel_top: f64, dz:
             set(&mut r.edge, "edge");
             set(&mut r.out, "out");
             set(&mut r.inn, "in");
+            // the ready glass, or a dormer front like the gables, is kept as no own choice: the recipe stays as it
+            // was, and the front goes on following the gables
+            if let Some(v) = s.mats.as_ref().and_then(|m| m.get("glass")) {
+                r.glass = if v.eq_ignore_ascii_case(super::roofhole::GLASS) { String::new() } else { v.clone() };
+            }
+            if let Some(v) = s.mats.as_ref().and_then(|m| m.get("frame")) {
+                r.frame = if v.eq_ignore_ascii_case(&r.out) { String::new() } else { v.clone() };
+            }
             if let Some(k) = &s.shape {
                 r.shape = k.clone();
             }

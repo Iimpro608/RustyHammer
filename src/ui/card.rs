@@ -112,6 +112,9 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         ui.label(theme::faint("Свойства выбранной вещи — после Esc или в «Выбор»."));
         return;
     }
+    if sel.ids.is_empty() && crate::groundsel::card(ui, &u.icons, actions, &mut u.extra.cmds) {
+        return;
+    }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());

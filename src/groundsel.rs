@@ -1,0 +1,1084 @@
+//! The ground as one thing. A click on it takes it: all of the map's ground when it is one sheet of squares (what
+//! «Новая карта» and «Новый рельеф» make), else the piece under the cursor, with «вся земля» one step further.
+//! Its card sets one material on all of it, Delete takes it away after a question, «Положить землю» lays flat
+//! ground inside the map's sky box where there is none.
+//!
+//! The selection lives here, apart from the brush selection: ground squares carry nothing along, have no move
+//! handles and are never caught by a frame.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use bevy::gizmos::config::{GizmoConfig, GizmoConfigGroup, GizmoLineConfig};
+use bevy::prelude::*;
+use bevy_egui::{EguiContexts, egui};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::actions::{Action, ActionResult, Actions};
+use crate::brush::V3;
+use crate::brushes::Brushes;
+use crate::cmds::Cmd;
+use crate::doc::SolidOwner;
+use crate::editor::{Editor, Selection};
+use crate::icons::{Icon, IconSet};
+use crate::scene::{to_bevy, to_source};
+use crate::terrain::Terrain;
+use crate::ui::theme;
+
+/// Ground squares laid by «Положить землю» run this deep under the surface, as «Новая карта» makes them.
+const DEPTH: f64 = 64.0;
+/// Density of laid squares: 9×9 points, as «Новая карта».
+const POWER: u32 = 3;
+/// A vertex of the base material this far from the base blend counts as painted by the brush.
+const PAINTED: f64 = 8.0;
+
+/// The ready materials of the card: the stock grounds of «Новая карта». Its sand and snow are blends written into
+/// the map's own project folder, so they are not offered for a map that may have none.
+pub const READY: [(&str, &str); 4] = [("Трава", "NATURE/BLENDDIRTGRASS001A"), ("Земля", "NATURE/BLENDDIRTDIRT001A"), ("Грязь", "NATURE/BLENDMUDMUD001A"), ("Камень", "NATURE/BLENDROCKDIRT008C")];
+
+/// Which of a ready blend's two textures is the ground (0 the first, 255 the second), from «Новая карта».
+fn ready_alpha(material: &str) -> Option<f64> {
+    crate::app::newmap::GROUNDS.iter().find(|g| !g.material.is_empty() && g.material.eq_ignore_ascii_case(material)).map(|g| g.alpha)
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct GroundReq {
+    /// info, select (brush; all; add), clear, material (material, painted), ask_delete (on), delete, lay_open (on),
+    /// lay (material).
+    pub op: String,
+    #[serde(default)]
+    pub brush: Option<u64>,
+    #[serde(default)]
+    pub all: bool,
+    #[serde(default)]
+    pub add: bool,
+    #[serde(default)]
+    pub material: Option<String>,
+    /// material: also the squares the brush put on another blend, and the brush's paint wiped.
+    #[serde(default)]
+    pub painted: Option<bool>,
+    #[serde(default)]
+    pub on: Option<bool>,
+}
+
+/// What the card shows about the selected ground.
+#[derive(Clone, Debug, Default)]
+pub struct GroundView {
+    pub count: usize,
+    /// Ground squares of the whole map.
+    pub all: usize,
+    pub whole: bool,
+    /// The map's ground is one sheet: a click takes all of it.
+    pub sheet: bool,
+    pub lo: V3,
+    pub hi: V3,
+    /// The most common material of the selected squares (normalised), the base layer.
+    pub base: String,
+    /// Selected squares in another material: put there by the brush.
+    pub other: usize,
+    /// Points of base squares the brush painted away from the base.
+    pub dabs: usize,
+    /// A sky box floor closes the map under the ground.
+    pub sealed: bool,
+    /// Squares «Положить землю» would lay now.
+    pub can_lay: usize,
+}
+
+#[derive(Resource, Default)]
+pub struct GroundSel {
+    pub ids: BTreeSet<u64>,
+    /// The square the click took it at.
+    pub seed: Option<u64>,
+    /// Delete waits for an answer.
+    pub ask: bool,
+    /// «и закрашенное тоже» on the card.
+    pub painted_too: bool,
+    /// «Положить землю» is open, with the chosen ready material.
+    pub lay: Option<usize>,
+    /// What the last change said (the card shows it until the selection changes).
+    pub note: Option<String>,
+    pub view: GroundView,
+    last_click: Option<(Instant, u64)>,
+    seen: Option<(u64, u64, u64)>,
+    drawn: Option<(u64, u64, u64)>,
+    outline: Vec<Vec<Vec3>>,
+    tint: Vec<Entity>,
+    tint_mat: Option<Handle<StandardMaterial>>,
+    sheet_cache: Option<(u64, bool, usize)>,
+    loads: u64,
+    /// The brushes' revision the note speaks of: an undo or another change takes the note away.
+    note_rev: u64,
+    /// The brushes' revision the selection was last checked against.
+    pruned: u64,
+}
+
+impl GroundSel {
+    fn key(&self) -> u64 {
+        self.ids.iter().fold(self.ids.len() as u64, |h, id| h.wrapping_mul(1_000_003).wrapping_add(*id))
+    }
+}
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Outline;
+
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct OutlineDark;
+
+#[derive(Component)]
+struct GroundTint;
+
+pub fn add(app: &mut App) {
+    app.insert_gizmo_config(OutlineDark, GizmoConfig { depth_bias: -0.0004, line: GizmoLineConfig { width: 6.0, ..default() }, ..default() })
+        .insert_gizmo_config(Outline, GizmoConfig { depth_bias: -0.0006, line: GizmoLineConfig { width: 2.5, ..default() }, ..default() })
+        .init_resource::<GroundSel>()
+        .add_systems(Update, (refresh.after(crate::actions::run_actions), draw.after(refresh), draw_lines.after(draw), publish.after(refresh)))
+        .add_systems(bevy_egui::EguiPrimaryContextPass, windows.run_if(|s: Res<crate::app::Session>| !s.start));
+}
+
+fn src(o: Vec3, d: Vec3) -> (V3, V3) {
+    let (a, b) = (to_source(o), to_source(d));
+    ([a[0] as f64, a[1] as f64, a[2] as f64], [b[0] as f64, b[1] as f64, b[2] as f64])
+}
+
+/// The ground squares of the map: world brushes with a displaced side, not hidden.
+pub fn all_ground(world: &World) -> BTreeSet<u64> {
+    let (Some(t), Some(ed)) = (world.get_resource::<Terrain>(), world.get_resource::<Editor>()) else { return BTreeSet::new() };
+    let hidden = world.get_resource::<Brushes>().map(|b| &b.hidden);
+    t.by_solid.keys().copied().filter(|id| matches!(ed.doc.solid_owner(*id), Some(SolidOwner::World)) && ed.doc.solid(*id).is_some() && !hidden.is_some_and(|h| h.contains(id))).collect()
+}
+
+/// The ground square a Bevy-space ray meets first, and how far along it.
+pub fn hit(world: &World, o: Vec3, d: Vec3) -> Option<(u64, f64)> {
+    let t = world.get_resource::<Terrain>()?;
+    let ed = world.get_resource::<Editor>()?;
+    let b = world.get_resource::<Brushes>();
+    let (os, ds) = src(o, d);
+    let mut best: Option<(u64, f64)> = None;
+    for p in &t.patches {
+        if b.is_some_and(|b| b.hidden.contains(&p.solid)) || !matches!(ed.doc.solid_owner(p.solid), Some(SolidOwner::World)) {
+            continue;
+        }
+        if let Some(h) = p.ray(os, ds, best.map_or(1e7, |b| b.1)) {
+            best = Some((p.solid, h));
+        }
+    }
+    best
+}
+
+/// Whether the map's ground is one sheet: every square a world brush with one displaced side facing up, their
+/// boxes joined into one piece. Cached per brush revision.
+fn sheet(world: &mut World) -> (bool, usize) {
+    let rev = world.get_resource::<Editor>().map_or(0, |e| e.doc.solids_rev()) ^ crate::terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9);
+    if let Some((r, s, n)) = world.resource::<GroundSel>().sheet_cache {
+        if r == rev {
+            return (s, n);
+        }
+    }
+    let all = all_ground(world);
+    let s = is_sheet(world, &all);
+    world.resource_mut::<GroundSel>().sheet_cache = Some((rev, s, all.len()));
+    (s, all.len())
+}
+
+fn is_sheet(world: &World, all: &BTreeSet<u64>) -> bool {
+    let (Some(t), Some(b)) = (world.get_resource::<Terrain>(), world.get_resource::<Brushes>()) else { return false };
+    if all.is_empty() {
+        return false;
+    }
+    for id in all {
+        let ps = &t.by_solid[id];
+        if ps.len() != 1 || t.patches[ps[0]].normal[2] < 0.7 {
+            return false;
+        }
+    }
+    let boxes: Vec<(V3, V3)> = all.iter().filter_map(|id| b.info.get(id).map(|i| (i.geo.lo, i.geo.hi))).collect();
+    if boxes.len() != all.len() {
+        return false;
+    }
+    // joined through boxes that touch, found cell by cell
+    let cell = |x: f64| (x / crate::disp_make::TILE).floor() as i64;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (k, (lo, hi)) in boxes.iter().enumerate() {
+        for x in cell(lo[0] - 1.0)..=cell(hi[0] + 1.0) {
+            for y in cell(lo[1] - 1.0)..=cell(hi[1] + 1.0) {
+                grid.entry((x, y)).or_default().push(k);
+            }
+        }
+    }
+    let touch = |a: usize, c: usize| (0..3).all(|k| boxes[a].0[k] <= boxes[c].1[k] + 1.0 && boxes[c].0[k] <= boxes[a].1[k] + 1.0);
+    let mut seen = vec![false; boxes.len()];
+    let mut todo = vec![0usize];
+    seen[0] = true;
+    let mut n = 1;
+    while let Some(a) = todo.pop() {
+        let (lo, hi) = boxes[a];
+        for x in cell(lo[0] - 1.0)..=cell(hi[0] + 1.0) {
+            for y in cell(lo[1] - 1.0)..=cell(hi[1] + 1.0) {
+                for &c in grid.get(&(x, y)).into_iter().flatten() {
+                    if !seen[c] && touch(a, c) {
+                        seen[c] = true;
+                        n += 1;
+                        todo.push(c);
+                    }
+                }
+            }
+        }
+    }
+    n == boxes.len()
+}
+
+/// Takes `ids` as the selection; the thing and block selections are let go.
+fn take(world: &mut World, ids: BTreeSet<u64>, seed: Option<u64>) {
+    if world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
+        let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    if !world.resource::<Selection>().ids.is_empty() {
+        world.resource_mut::<Selection>().ids.clear();
+    }
+    let mut g = world.resource_mut::<GroundSel>();
+    if g.ids != ids {
+        g.note = None;
+        g.ask = false;
+    }
+    g.ids = ids;
+    g.seed = seed;
+    crate::ui::open_card(world);
+}
+
+pub fn clear(world: &mut World) {
+    if let Some(mut g) = world.get_resource_mut::<GroundSel>() {
+        if !g.ids.is_empty() || g.ask {
+            g.ids.clear();
+            g.seed = None;
+            g.ask = false;
+            g.note = None;
+        }
+    }
+}
+
+pub fn selected(world: &World) -> bool {
+    world.get_resource::<GroundSel>().is_some_and(|g| !g.ids.is_empty())
+}
+
+/// What a click on square `id` takes: the whole ground of a one-sheet map, else that square; a second click on the
+/// same square within half a second, the whole ground.
+fn select_at(world: &mut World, id: u64, add: bool) {
+    let now = Instant::now();
+    let double = world.resource::<GroundSel>().last_click.is_some_and(|(at, last)| last == id && now.duration_since(at).as_secs_f32() < 0.5);
+    world.resource_mut::<GroundSel>().last_click = Some((now, id));
+    let (sheet, _) = sheet(world);
+    let cur = world.resource::<GroundSel>().ids.clone();
+    let ids = if add && !cur.is_empty() {
+        let mut s = cur;
+        if !s.remove(&id) {
+            s.insert(id);
+        }
+        s
+    } else if sheet || double {
+        all_ground(world)
+    } else {
+        BTreeSet::from([id])
+    };
+    if ids.is_empty() {
+        clear(world);
+    } else {
+        take(world, ids, Some(id));
+    }
+}
+
+/// A click with «Выбор» that found no thing and no block: the ground under it, when nothing pickable stands in
+/// front of it and the work mode picks ground.
+pub fn click(world: &mut World, o: Vec3, d: Vec3, shift: bool) -> bool {
+    let tool_ok = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate));
+    if !tool_ok || !crate::modes::current(world).picks(crate::modes::Thing::Ground) {
+        return false;
+    }
+    let Some((id, t)) = hit(world, o, d) else { return false };
+    let (os, ds) = src(o, d);
+    if world.get_resource::<Brushes>().and_then(|b| b.pick_ray(os, ds)).is_some_and(|(_, tb)| tb + 1.0 < t) {
+        return false;
+    }
+    // other solid scenery in front (a cliff of another entity, a static model) hides the ground
+    if world.resource::<Editor>().world_bvh.ray(o, d, 1e7).is_some_and(|h| (h.t as f64) + 4.0 < t) {
+        return false;
+    }
+    select_at(world, id, shift);
+    true
+}
+
+/// Generic actions meant for the selected ground: Delete asks (or deletes, from the control port), any selection
+/// change lets the ground go.
+pub fn route(world: &mut World, action: &Action, from_ui: bool) -> Option<Action> {
+    if !selected(world) {
+        return None;
+    }
+    match action {
+        Action::Delete { ids: None } if world.resource::<Selection>().ids.is_empty() && world.get_resource::<crate::brushes::BrushSel>().is_none_or(|s| s.ids.is_empty()) => {
+            Some(Action::GroundSel(GroundReq { op: if from_ui { "ask_delete" } else { "delete" }.into(), ..Default::default() }))
+        }
+        Action::Select { .. } => {
+            clear(world);
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Commands of the ground, and the generic ones that mean the selected ground. True when handled here.
+pub fn command(world: &mut World, c: Cmd) -> bool {
+    let only_ground = selected(world) && world.resource::<Selection>().ids.is_empty() && world.get_resource::<crate::brushes::BrushSel>().is_none_or(|s| s.ids.is_empty());
+    let push = |world: &mut World, op: &str| world.resource_mut::<Actions>().push(Action::GroundSel(GroundReq { op: op.into(), ..Default::default() }));
+    match c {
+        Cmd::GroundSelect | Cmd::GroundMaterial => {
+            world.resource_mut::<Actions>().push(Action::GroundSel(GroundReq { op: "select".into(), all: true, ..Default::default() }));
+            crate::ui::open_card(world);
+        }
+        Cmd::GroundDelete => {
+            world.resource_mut::<Actions>().push(Action::GroundSel(GroundReq { op: "select".into(), all: true, ..Default::default() }));
+            push(world, "ask_delete");
+        }
+        Cmd::GroundLay => push(world, "lay_open"),
+        Cmd::Delete if only_ground => push(world, "ask_delete"),
+        Cmd::Deselect if only_ground => clear(world),
+        _ => return false,
+    }
+    true
+}
+
+pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
+    if !world.contains_resource::<Editor>() || !world.contains_resource::<Terrain>() {
+        return Err("карта ещё не открыта".into());
+    }
+    match r.op.as_str() {
+        "" | "info" => {}
+        "select" => {
+            if r.all {
+                let all = all_ground(world);
+                if all.is_empty() {
+                    return Err("на карте нет земли".into());
+                }
+                take(world, all, None);
+            } else {
+                let id = r.brush.ok_or("brush или all")?;
+                if !all_ground(world).contains(&id) {
+                    return Err(format!("{id}: это не земля"));
+                }
+                select_at(world, id, r.add);
+            }
+        }
+        "clear" => clear(world),
+        "material" => {
+            let m = r.material.clone().filter(|m| !m.trim().is_empty()).ok_or("material")?;
+            let painted = r.painted.unwrap_or(world.resource::<GroundSel>().painted_too);
+            set_material(world, m.trim(), painted)?;
+        }
+        "painted" => world.resource_mut::<GroundSel>().painted_too = r.on.unwrap_or(true),
+        "ask_delete" => {
+            let on = r.on.unwrap_or(true);
+            if on && !selected(world) {
+                return Err("выберите землю".into());
+            }
+            world.resource_mut::<GroundSel>().ask = on;
+        }
+        "delete" => delete(world)?,
+        "lay_open" => {
+            let on = r.on.unwrap_or(true);
+            world.resource_mut::<GroundSel>().lay = on.then_some(0);
+        }
+        "lay" => {
+            let m = r.material.clone().unwrap_or_else(|| READY[0].1.to_string());
+            lay(world, &m)?;
+        }
+        o => return Err(format!("unknown ground op {o}")),
+    }
+    refresh_view(world, true);
+    Ok(info(world))
+}
+
+fn say(world: &mut World, text: String) {
+    let rev = world.resource::<Editor>().doc.solids_rev();
+    let mut g = world.resource_mut::<GroundSel>();
+    g.note = Some(text);
+    g.note_rev = rev;
+}
+
+fn info(world: &World) -> Value {
+    let g = world.resource::<GroundSel>();
+    let v = &g.view;
+    json!({
+        "ids": g.ids.iter().collect::<Vec<_>>(), "count": g.ids.len(), "seed": g.seed, "whole": v.whole, "sheet": v.sheet, "all": v.all,
+        "base": v.base, "other": v.other, "dabs": v.dabs, "sealed": v.sealed, "can_lay": v.can_lay,
+        "lo": v.lo, "hi": v.hi, "ask": g.ask, "lay": g.lay, "painted_too": g.painted_too, "note": g.note,
+        "outline": g.outline.iter().map(|l| l.len()).sum::<usize>(), "tint": !g.tint.is_empty(),
+    })
+}
+
+/// One material on the selected ground, one undo step. The base layer (squares in the most common material)
+/// takes it; the brush's paint on them is kept: the blend is mapped so the base shows the new ground and a fully
+/// painted point the new material's other texture. Squares the brush put on another blend keep it unless
+/// `painted`, which also wipes the paint: one even ground.
+fn set_material(world: &mut World, material: &str, painted: bool) -> Result<(), String> {
+    let ids = world.resource::<GroundSel>().ids.clone();
+    if ids.is_empty() {
+        return Err("выберите землю".into());
+    }
+    let want = crate::vfs::normalize(material);
+    let (list, base, a0) = {
+        let t = world.resource::<Terrain>();
+        let list: Vec<usize> = ids.iter().flat_map(|id| t.by_solid.get(id).cloned().unwrap_or_default()).collect();
+        let (base, a0) = base_of(t, &list);
+        (list, base, a0)
+    };
+    let a1 = ready_alpha(material).unwrap_or(a0);
+    // the base blend goes to the new ground's, a point painted all the way to the other end goes to the other end
+    let k = if (255.0 - 2.0 * a0).abs() < 1e-6 { 1.0 } else { (255.0 - 2.0 * a1) / (255.0 - 2.0 * a0) };
+    let mut touched = BTreeSet::new();
+    world.resource_scope(|_, mut t: Mut<Terrain>| {
+        for &i in &list {
+            let p = &mut t.patches[i];
+            if !painted && p.material != base {
+                continue;
+            }
+            let alpha: Vec<f64> = p.alpha.iter().map(|a| if painted { a1 } else { (a1 + (a - a0) * k).clamp(0.0, 255.0) }).collect();
+            let same = p.material == want && alpha.iter().zip(&p.alpha).all(|(x, y)| (x - y).abs() < 0.005);
+            if same {
+                continue;
+            }
+            p.material = material.to_string();
+            p.alpha = alpha;
+            touched.insert(i);
+        }
+    });
+    if touched.is_empty() {
+        say(world, "Земля уже такая: ничего не изменилось".into());
+        return Ok(());
+    }
+    let n = touched.len();
+    crate::sculpt::write_as(world, &touched, None, "Материал земли");
+    let name = READY.iter().find(|r| r.1.eq_ignore_ascii_case(material)).map_or_else(|| crate::ui::matrow::short(material), |r| r.0.to_string());
+    say(world, format!("Материал «{name}»: {}", crate::names::count(n, "кусок", "куска", "кусков")));
+    Ok(())
+}
+
+/// The most common material of the patches and the most common blend on them.
+fn base_of(t: &Terrain, list: &[usize]) -> (String, f64) {
+    let mut mats: HashMap<&str, usize> = HashMap::new();
+    for &i in list {
+        *mats.entry(t.patches[i].material.as_str()).or_default() += 1;
+    }
+    let base = mats.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|(m, _)| m.to_string()).unwrap_or_default();
+    let mut alphas: HashMap<i64, usize> = HashMap::new();
+    for &i in list {
+        if t.patches[i].material == base {
+            for a in &t.patches[i].alpha {
+                *alphas.entry(a.round() as i64).or_default() += 1;
+            }
+        }
+    }
+    let a0 = alphas.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(0.0, |(a, _)| a as f64);
+    (base, a0)
+}
+
+fn delete(world: &mut World) -> Result<(), String> {
+    let ids = world.resource::<GroundSel>().ids.clone();
+    if ids.is_empty() {
+        return Err("выберите землю".into());
+    }
+    let solids: Vec<(u64, Option<String>, SolidOwner)> = {
+        let ed = world.resource::<Editor>();
+        ids.iter().filter_map(|id| ed.doc.solid(*id).and(ed.doc.solid_owner(*id)).map(|o| (*id, None, o.clone()))).collect()
+    };
+    crate::editor::apply_mixed(world, "Удалить землю", vec![], solids)?;
+    clear(world);
+    Ok(())
+}
+
+/// The inside of the map's sky box, the box «Новая карта» puts round it: its floor slab and four walls, each
+/// spanning the whole map. (x0, y0, x1, y1) and the height of the ground's top: the floor's top plus the ground's
+/// depth.
+fn shell(world: &World) -> Option<([f64; 4], f64)> {
+    let b = world.get_resource::<Brushes>()?;
+    let ed = world.get_resource::<Editor>()?;
+    let boxes: Vec<(V3, V3)> = b.info.iter().filter(|(id, i)| !i.geo.disp && matches!(ed.doc.solid_owner(**id), Some(SolidOwner::World))).map(|(_, i)| (i.geo.lo, i.geo.hi)).collect();
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for (a, c) in &boxes {
+        for k in 0..3 {
+            lo[k] = lo[k].min(a[k]);
+            hi[k] = hi[k].max(c[k]);
+        }
+    }
+    let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    if ext.iter().any(|e| *e < 256.0) {
+        return None;
+    }
+    let spans = |a: &V3, c: &V3, k: usize| c[k] - a[k] >= ext[k] * 0.95;
+    let floor = boxes.iter().filter(|(a, c)| a[2] <= lo[2] + 1.0 && spans(a, c, 0) && spans(a, c, 1) && c[2] - a[2] < ext[2] * 0.25).map(|(_, c)| c[2]).fold(f64::MIN, f64::max);
+    if floor == f64::MIN {
+        return None;
+    }
+    // a wall: thin across, spanning along and up
+    let wall = |side: usize, low: bool| -> Option<f64> {
+        let along = 1 - side;
+        let v: Vec<f64> = boxes
+            .iter()
+            .filter(|(a, c)| spans(a, c, along) && c[2] - a[2] >= ext[2] * 0.5 && c[side] - a[side] < ext[side] * 0.25 && if low { a[side] <= lo[side] + 1.0 } else { c[side] >= hi[side] - 1.0 })
+            .map(|(a, c)| if low { c[side] } else { a[side] })
+            .collect();
+        if v.is_empty() { None } else if low { Some(v.iter().copied().fold(f64::MIN, f64::max)) } else { Some(v.iter().copied().fold(f64::MAX, f64::min)) }
+    };
+    let r = [wall(0, true)?, wall(1, true)?, wall(0, false)?, wall(1, false)?];
+    (r[2] - r[0] >= 256.0 && r[3] - r[1] >= 256.0).then_some((r, floor + DEPTH))
+}
+
+/// The squares «Положить землю» lays inside the sky box: cut as «Новая карта» cuts them, the ones where no ground
+/// square lies already.
+fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
+    let (r, top) = shell(world)?;
+    let t = world.get_resource::<Terrain>()?;
+    let cut = |a: f64, b: f64| -> Vec<f64> {
+        let n = ((b - a) / crate::disp_make::TILE).ceil().max(1.0) as usize;
+        (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect()
+    };
+    let (xs, ys) = (cut(r[0], r[2]), cut(r[1], r[3]));
+    let all = all_ground(world);
+    let have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    let cell = |v: f64| (v / crate::disp_make::TILE).floor() as i64;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for (k, (a, c)) in have.iter().enumerate() {
+        for gx in cell(a[0])..=cell(c[0]) {
+            for gy in cell(a[1])..=cell(c[1]) {
+                grid.entry((gx, gy)).or_default().push(k);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for x in xs.windows(2) {
+        for y in ys.windows(2) {
+            let near = (cell(x[0])..=cell(x[1])).flat_map(|gx| (cell(y[0])..=cell(y[1])).map(move |gy| (gx, gy)));
+            let taken = near.flat_map(|g| grid.get(&g).into_iter().flatten()).any(|&k| {
+                let (a, c) = &have[k];
+                a[0] < x[1] - 1.0 && c[0] > x[0] + 1.0 && a[1] < y[1] - 1.0 && c[1] > y[0] + 1.0
+            });
+            if !taken {
+                out.push([x[0], y[0], x[1], y[1]]);
+            }
+        }
+    }
+    Some((out, top))
+}
+
+/// Flat ground in `material` where the plan finds none, one undo step; the new ground is selected.
+fn lay(world: &mut World, material: &str) -> Result<(), String> {
+    let Some((tiles, top)) = lay_plan(world) else {
+        return Err("Не нашёл, где у этой карты края: землю целиком кладут на карте из «Новой карты». Здесь нарисуйте её — «Новый рельеф».".into());
+    };
+    if tiles.is_empty() {
+        return Err("Земля уже лежит по всей карте".into());
+    }
+    crate::disp_new::budget(world.get_resource::<Terrain>().map_or(0, |t| t.patches.len()), tiles.len())?;
+    let alpha = ready_alpha(material).unwrap_or(0.0);
+    let mut solids = Vec::new();
+    for r in &tiles {
+        let (sid, text) = {
+            let mut ed = world.resource_mut::<Editor>();
+            let sid = ed.doc.alloc_id();
+            let sides: Vec<u64> = (0..6).map(|_| ed.doc.alloc_id()).collect();
+            let nl = ed.doc.line_break();
+            (sid, crate::water::box_text(sid, &sides, [r[0], r[1], top - DEPTH], [r[2], r[3], top], material, nl))
+        };
+        let d = crate::disp_make::with_disp_rows(&text, 0, POWER, None)?;
+        let d = if alpha != 0.0 { crate::disp_make::set_alphas(&d, alpha) } else { d };
+        solids.push((sid, Some(d), SolidOwner::World));
+    }
+    let ids: BTreeSet<u64> = solids.iter().map(|s| s.0).collect();
+    crate::brushes::ensure_material(world, material);
+    crate::editor::apply_mixed(world, "Положить землю", vec![], solids)?;
+    let mut g = world.resource_mut::<GroundSel>();
+    g.lay = None;
+    g.sheet_cache = None;
+    drop(g);
+    let (sheet, _) = sheet(world);
+    let take_ids = if sheet { all_ground(world) } else { ids };
+    take(world, take_ids, None);
+    let n = tiles.len();
+    say(world, format!("Положено {}", crate::names::count(n, "кусок земли", "куска земли", "кусков земли")));
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------ keeping it current
+
+fn refresh(world: &mut World) {
+    if !world.contains_resource::<GroundSel>() {
+        return;
+    }
+    let loads = crate::terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed);
+    if world.get_resource::<Terrain>().is_none() || world.get_resource::<Editor>().is_none() {
+        clear(world);
+        return;
+    }
+    // another map came in: the ids meant the old one's squares
+    if world.resource::<GroundSel>().loads != loads {
+        clear(world);
+        world.resource_mut::<GroundSel>().loads = loads;
+    }
+    let rev = world.resource::<Editor>().doc.solids_rev();
+    if world.resource::<GroundSel>().note.is_some() && world.resource::<GroundSel>().note_rev != rev {
+        world.resource_mut::<GroundSel>().note = None;
+    }
+    // another selection takes over; squares that went away (deleted, undone) leave it
+    if selected(world) {
+        let other = !world.resource::<Selection>().ids.is_empty() || world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty());
+        if other {
+            clear(world);
+        } else if world.resource::<GroundSel>().pruned != rev {
+            world.resource_mut::<GroundSel>().pruned = rev;
+            let all = all_ground(world);
+            let mut g = world.resource_mut::<GroundSel>();
+            if g.ids.iter().any(|id| !all.contains(id)) {
+                g.ids.retain(|id| all.contains(id));
+                if g.ids.is_empty() {
+                    g.ask = false;
+                    g.seed = None;
+                }
+            }
+        }
+    }
+    refresh_view(world, false);
+}
+
+fn refresh_view(world: &mut World, force: bool) {
+    let loads = crate::terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed);
+    let rev = world.get_resource::<Editor>().map_or(0, |e| e.doc.solids_rev());
+    let key = (rev, world.resource::<GroundSel>().key(), loads);
+    let lay_open = world.resource::<GroundSel>().lay.is_some();
+    // while a sculpt or paint tool is in hand every stroke is a new revision: the card is not on screen, so it waits
+    let selecting = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate));
+    let seen = world.resource::<GroundSel>().seen;
+    if !force && (seen == Some(key) || !selecting && !lay_open && seen.is_some_and(|s| s.1 == key.1 && s.2 == key.2)) {
+        return;
+    }
+    let ids = world.resource::<GroundSel>().ids.clone();
+    if ids.is_empty() && !lay_open {
+        let mut g = world.resource_mut::<GroundSel>();
+        g.view = GroundView::default();
+        g.seen = Some(key);
+        return;
+    }
+    let (sheet, all) = sheet(world);
+    let mut v = GroundView { count: ids.len(), all, sheet, whole: !ids.is_empty() && ids.len() == all, ..Default::default() };
+    if let Some(t) = world.get_resource::<Terrain>() {
+        let list: Vec<usize> = ids.iter().flat_map(|id| t.by_solid.get(id).cloned().unwrap_or_default()).collect();
+        let (base, a0) = base_of(t, &list);
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for &i in &list {
+            let p = &t.patches[i];
+            for k in 0..3 {
+                lo[k] = lo[k].min(p.lo[k]);
+                hi[k] = hi[k].max(p.hi[k]);
+            }
+            if p.material != base {
+                v.other += 1;
+            } else {
+                v.dabs += p.alpha.iter().filter(|a| (*a - a0).abs() > PAINTED).count();
+            }
+        }
+        if !list.is_empty() {
+            v.lo = lo;
+            v.hi = hi;
+        }
+        v.base = base;
+    }
+    let plan = lay_plan(world);
+    v.sealed = plan.is_some();
+    v.can_lay = plan.map_or(0, |p| p.0.len());
+    let mut g = world.resource_mut::<GroundSel>();
+    g.view = v;
+    g.seen = Some(key);
+}
+
+/// The outer border of the selected squares: the parts of their edges no other selected square shares.
+fn outline(t: &Terrain, ids: &BTreeSet<u64>) -> Vec<Vec<Vec3>> {
+    let list: Vec<usize> = ids.iter().flat_map(|id| t.by_solid.get(id).cloned().unwrap_or_default()).collect();
+    let cell = |x: f64| (x / 256.0).floor() as i64;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    for &i in &list {
+        let p = &t.patches[i];
+        for x in cell(p.lo[0] - 1.0)..=cell(p.hi[0] + 1.0) {
+            for y in cell(p.lo[1] - 1.0)..=cell(p.hi[1] + 1.0) {
+                grid.entry((x, y)).or_default().push(i);
+            }
+        }
+    }
+    // a point lies on another square's edge (in plan): that stretch is inside the selection
+    let on_edge = |j: usize, m: V3| -> bool {
+        let q = &t.patches[j];
+        q.edges().iter().any(|e| {
+            e.windows(2).any(|w| {
+                let (a, b) = (q.pos[w[0]], q.pos[w[1]]);
+                let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                let l2 = dx * dx + dy * dy;
+                if l2 < 1e-9 {
+                    return false;
+                }
+                let s = (((m[0] - a[0]) * dx + (m[1] - a[1]) * dy) / l2).clamp(0.0, 1.0);
+                let (fx, fy) = (a[0] + dx * s - m[0], a[1] + dy * s - m[1]);
+                fx * fx + fy * fy < 0.25 && (a[2] + (b[2] - a[2]) * s - m[2]).abs() < 32.0
+            })
+        })
+    };
+    let mut out = Vec::new();
+    for &i in &list {
+        let p = &t.patches[i];
+        for e in p.edges() {
+            let mut run: Vec<Vec3> = Vec::new();
+            for w in e.windows(2) {
+                let (a, b) = (p.pos[w[0]], p.pos[w[1]]);
+                let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+                let shared = grid.get(&(cell(m[0]), cell(m[1]))).into_iter().flatten().any(|&j| j != i && on_edge(j, m));
+                let lift = |v: V3| Vec3::from_array(to_bevy([v[0], v[1], v[2] + 2.0]));
+                if shared {
+                    if run.len() > 1 {
+                        out.push(std::mem::take(&mut run));
+                    }
+                    run.clear();
+                    continue;
+                }
+                if run.is_empty() {
+                    run.push(lift(a));
+                }
+                run.push(lift(b));
+            }
+            if run.len() > 1 {
+                out.push(run);
+            }
+        }
+    }
+    out
+}
+
+/// A light tint over the selected squares and their outer border, two-tone so it reads on any ground; only
+/// while a selecting tool is in hand (the brushes have their own rings).
+fn draw(world: &mut World) {
+    let show = selected(world) && world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Select | crate::ui::Tool::Move | crate::ui::Tool::Rotate));
+    let key = if show {
+        let rev = world.get_resource::<Terrain>().map_or(0, |t| t.rev);
+        Some((rev, world.resource::<GroundSel>().key(), crate::terrain::LOADS.load(std::sync::atomic::Ordering::Relaxed)))
+    } else {
+        None
+    };
+    if world.resource::<GroundSel>().drawn != key {
+        let old = std::mem::take(&mut world.resource_mut::<GroundSel>().tint);
+        for e in old {
+            if let Ok(e) = world.get_entity_mut(e) {
+                e.despawn();
+            }
+        }
+        world.resource_mut::<GroundSel>().outline.clear();
+        if key.is_some() {
+            build_tint(world);
+        }
+        world.resource_mut::<GroundSel>().drawn = key;
+    }
+}
+
+fn build_tint(world: &mut World) {
+    let (lines, cells) = {
+        let g = world.resource::<GroundSel>();
+        let t = world.resource::<Terrain>();
+        let lines = outline(t, &g.ids);
+        let mut cells: HashMap<(i32, i32), crate::scene::Acc> = HashMap::new();
+        for id in &g.ids {
+            for &i in t.by_solid.get(id).into_iter().flatten() {
+                let p = &t.patches[i];
+                let acc = cells.entry(crate::scene::cell_of(p.flat[p.flat.len() / 2])).or_default();
+                let base = acc.pos.len() as u32;
+                let mut nrm = vec![[0.0f64; 3]; p.pos.len()];
+                for tr in &p.tris {
+                    let nn = crate::brush::tri_normal(p.pos[tr[0] as usize], p.pos[tr[1] as usize], p.pos[tr[2] as usize]);
+                    for &k in tr {
+                        for a in 0..3 {
+                            nrm[k as usize][a] += nn[a];
+                        }
+                    }
+                }
+                for (k, v) in p.pos.iter().enumerate() {
+                    let nn = crate::brush::normalize3(nrm[k]);
+                    acc.pos.push(to_bevy([v[0] + nn[0] * 1.5, v[1] + nn[1] * 1.5, v[2] + nn[2] * 1.5]));
+                    acc.nrm.push(to_bevy(nn));
+                    acc.uv.push([0.0, 0.0]);
+                    acc.col.push([1.0, 0.78, 0.42, 0.22]);
+                }
+                for tr in &p.tris {
+                    acc.idx.extend_from_slice(&[base + tr[0], base + tr[1], base + tr[2]]);
+                }
+            }
+        }
+        (lines, cells)
+    };
+    let mat = match world.resource::<GroundSel>().tint_mat.clone() {
+        Some(m) => m,
+        None => {
+            let m = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+                base_color: Color::WHITE,
+                unlit: true,
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                cull_mode: None,
+                ..default()
+            });
+            world.resource_mut::<GroundSel>().tint_mat = Some(m.clone());
+            m
+        }
+    };
+    let mut ents = Vec::new();
+    for (_, acc) in cells {
+        let (mesh, aabb) = crate::render::make_world_mesh(acc.into_mesh(true));
+        let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        ents.push(world.spawn((Mesh3d(h), MeshMaterial3d(mat.clone()), Transform::IDENTITY, aabb, GroundTint)).id());
+    }
+    let mut g = world.resource_mut::<GroundSel>();
+    g.tint = ents;
+    g.outline = lines;
+}
+
+fn draw_lines(g: Res<GroundSel>, mut dark: Gizmos<OutlineDark>, mut bright: Gizmos<Outline>) {
+    if g.drawn.is_none() {
+        return;
+    }
+    for l in &g.outline {
+        dark.linestrip(l.iter().copied(), Color::srgba(0.08, 0.06, 0.03, 0.85));
+        bright.linestrip(l.iter().copied(), Color::srgb(1.0, 0.8, 0.42));
+    }
+}
+
+fn publish(mut contexts: EguiContexts, g: Res<GroundSel>) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    let shown = (!g.ids.is_empty()).then(|| Shown { view: g.view.clone(), painted_too: g.painted_too, note: g.note.clone() });
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(VIEW), shown));
+    Ok(())
+}
+
+const VIEW: &str = "groundsel_view";
+
+/// Ground is selected (as the interface saw it this frame).
+pub fn shown(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Option<Shown>>(egui::Id::new(VIEW))).is_some_and(|s| s.is_some())
+}
+
+#[derive(Clone, Default)]
+struct Shown {
+    view: GroundView,
+    painted_too: bool,
+    note: Option<String>,
+}
+
+// ------------------------------------------------------------------------------------------ card
+
+fn metres(u: f64) -> String {
+    format!("{} м", crate::names::num(u / crate::tools::UNITS_PER_M as f64, 0))
+}
+
+/// The card of the selected ground; false when no ground is selected.
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut Vec<Cmd>) -> bool {
+    let Some(Some(s)) = ui.ctx().data(|d| d.get_temp::<Option<Shown>>(egui::Id::new(VIEW))) else { return false };
+    let v = &s.view;
+    let push = |actions: &mut Actions, r: GroundReq| actions.push(Action::GroundSel(r));
+    egui::ScrollArea::vertical().id_salt("ground_card").auto_shrink([false, false]).show(ui, |ui| {
+        theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+            crate::icons::paint(ui.painter(), r, Icon::KindTerrain, theme::ACCENT, set);
+            ui.vertical(|ui| {
+                let title = if v.whole { "Вся земля карты" } else if v.count == 1 { "Кусок земли" } else { "Часть земли" };
+                let r = ui.label(egui::RichText::new(title).size(17.0).strong());
+                theme::mark(ui.ctx(), "ground:title", r.rect);
+                let size = format!("{} × {}", metres(v.hi[0] - v.lo[0]), metres(v.hi[1] - v.lo[1]));
+                let r = ui.label(theme::dim(format!("{} · {size}", crate::names::count(v.count, "кусок", "куска", "кусков"))));
+                theme::mark(ui.ctx(), "ground:size", r.rect);
+            });
+        });
+        if !v.whole {
+            ui.add_space(4.0);
+            let why = if v.sheet {
+                "Выбрана не вся земля."
+            } else {
+                "Земля этой карты — не одно поле (скалы, пещеры, отдельные куски), поэтому {mouse:left} берёт один кусок, а {mouse:double} — всю землю."
+            };
+            ui.label(theme::faint(crate::cmds::fill(why)));
+            let b = theme::chip(ui, set, Some(Icon::GroundAll), &format!("Вся земля карты ({})", crate::names::count(v.all, "кусок", "куска", "кусков")), None, false);
+            theme::mark(ui.ctx(), "ground:all", b.rect);
+            if b.clicked() {
+                push(actions, GroundReq { op: "select".into(), all: true, ..Default::default() });
+            }
+        }
+        ui.add_space(8.0);
+        theme::section(ui, if v.whole { "Материал всей земли" } else { "Материал этой земли" });
+        let painted = s.painted_too;
+        let tip = crate::cmds::fill("Меняется вся выбранная земля разом, одним шагом; {key:edit.undo} — назад");
+        let then = move |m: String| Action::GroundSel(GroundReq { op: "material".into(), material: Some(m), painted: Some(painted), ..Default::default() });
+        let cur = v.base.clone();
+        if let Some(k) = crate::ui::matrow::row(ui, "", "ground:look", &READY, &cur, &tip, then) {
+            push(actions, GroundReq { op: "material".into(), material: Some(READY[k].1.into()), painted: Some(painted), ..Default::default() });
+        }
+        if v.other > 0 || v.dabs > 0 {
+            let squares = if v.other > 0 { format!(", а {} в другой краске останутся как есть", crate::names::count(v.other, "кусок", "куска", "кусков")) } else { String::new() };
+            let r = ui.label(theme::faint(format!("Где вы красили кистью, краска останется: на этой земле она станет второй краской нового материала{squares}.")));
+            theme::mark(ui.ctx(), "ground:painted_note", r.rect);
+            let mut on = painted;
+            let c = ui.checkbox(&mut on, "и закрашенное тоже").on_hover_text("Вся выбранная земля станет одного вида: краска кисти сотрётся");
+            theme::mark(ui.ctx(), "ground:painted_too", c.rect);
+            if c.changed() {
+                push(actions, GroundReq { op: "painted".into(), on: Some(on), ..Default::default() });
+            }
+        } else {
+            let r = ui.label(theme::faint("Кистью здесь ничего не закрашено: сменится вся земля."));
+            theme::mark(ui.ctx(), "ground:painted_note", r.rect);
+        }
+        if let Some(n) = &s.note {
+            let r = ui.label(theme::dim(n.as_str()));
+            theme::mark(ui.ctx(), "ground:note", r.rect);
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            let b = theme::chip(ui, set, Some(Icon::ToolTerrain), "Лепить", None, false).on_hover_text("Холмы, ямы и краска кистью: инструмент «Лепить»");
+            theme::mark(ui.ctx(), "ground:sculpt", b.rect);
+            if b.clicked() {
+                cmds.push(Cmd::ToolTerrain);
+            }
+            let b = theme::chip(ui, set, Some(Icon::Delete), "Удалить землю…", None, false).on_hover_text(crate::cmds::fill("Спросит, прежде чем удалить ({key:sel.delete})"));
+            theme::mark(ui.ctx(), "ground:delete", b.rect);
+            if b.clicked() {
+                push(actions, GroundReq { op: "ask_delete".into(), ..Default::default() });
+            }
+            if v.can_lay > 0 {
+                let b = theme::chip(ui, set, Some(Icon::GroundLay), "Положить землю…", None, false).on_hover_text("Ровная земля туда, где её нет");
+                theme::mark(ui.ctx(), "ground:lay", b.rect);
+                if b.clicked() {
+                    push(actions, GroundReq { op: "lay_open".into(), ..Default::default() });
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(theme::faint(crate::cmds::fill("Вещь или блок на земле выбираются как прежде: {mouse:left} по ним. Рамка землю не берёт.")));
+    });
+    true
+}
+
+// ------------------------------------------------------------------------------------------ questions
+
+fn windows(mut contexts: EguiContexts, mut g: ResMut<GroundSel>, mut actions: ResMut<Actions>) -> Result {
+    let ctx = contexts.ctx_mut()?.clone();
+    if g.ask && !g.ids.is_empty() {
+        let v = g.view.clone();
+        let mut answer: Option<bool> = None;
+        egui::Modal::new(egui::Id::new("ground_delete")).show(&ctx, |ui| {
+            ui.set_max_width(440.0);
+            let title = if v.whole { "Удалить всю землю?" } else if v.count == 1 { "Удалить этот кусок земли?" } else { "Удалить эту землю?" };
+            let r = ui.label(egui::RichText::new(title).strong().size(16.0));
+            theme::mark(ui.ctx(), "ground:ask:title", r.rect);
+            let size = format!("{} × {}", metres(v.hi[0] - v.lo[0]), metres(v.hi[1] - v.lo[1]));
+            ui.label(format!("Это {} земли, {size}.", crate::names::count(v.count, "кусок", "куска", "кусков")));
+            let below = if v.sealed && v.whole {
+                "Снизу карту закрывает невидимое дно, так что сборка пройдёт, но земли в игре не будет: игрок встанет на пустое дно."
+            } else {
+                "Если эта земля закрывала карту снизу, в карте будет дыра, и сборка остановится на утечке, пока земли там нет."
+            };
+            ui.label(egui::RichText::new(below).color(theme::WARN));
+            ui.label("Вещи и блоки на земле останутся висеть в воздухе.");
+            let back = if v.sealed {
+                "Вернуть: {key:edit.undo} сразу после удаления, или потом «Положить землю» в поиске команд ({key:view.palette})."
+            } else {
+                "Вернуть: {key:edit.undo} сразу после удаления, или нарисовать землю заново — «Новый рельеф»."
+            };
+            ui.label(theme::dim(crate::cmds::fill(back)));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.button(egui::RichText::new("Удалить землю").color(theme::ERROR));
+                theme::mark(ui.ctx(), "ground:ask:yes", b.rect);
+                if b.clicked() {
+                    answer = Some(true);
+                }
+                let c = ui.button("Не удалять");
+                theme::mark(ui.ctx(), "ground:ask:no", c.rect);
+                if c.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    answer = Some(false);
+                }
+            });
+            theme::mark(ui.ctx(), "ground:ask:box", ui.min_rect());
+        });
+        match answer {
+            Some(true) => {
+                g.ask = false;
+                actions.push(Action::GroundSel(GroundReq { op: "delete".into(), ..Default::default() }));
+            }
+            Some(false) => g.ask = false,
+            None => {}
+        }
+    }
+    if let Some(k) = g.lay {
+        let v = g.view.clone();
+        let mut close = false;
+        let mut pick = k;
+        egui::Modal::new(egui::Id::new("ground_lay")).show(&ctx, |ui| {
+            ui.set_max_width(440.0);
+            let r = ui.label(egui::RichText::new("Положить землю").strong().size(16.0));
+            theme::mark(ui.ctx(), "ground:lay:title", r.rect);
+            if v.can_lay == 0 {
+                let text = if v.sealed { "Земля уже лежит по всей карте." } else { "Не нашёл, где у этой карты края: землю целиком кладут на карте из «Новой карты». Здесь нарисуйте её прямоугольником — «Новый рельеф»." };
+                let r = ui.label(text);
+                theme::mark(ui.ctx(), "ground:lay:none", r.rect);
+                ui.horizontal(|ui| {
+                    if !v.sealed {
+                        let b = ui.button("Новый рельеф");
+                        theme::mark(ui.ctx(), "ground:lay:draw", b.rect);
+                        if b.clicked() {
+                            actions.push(Action::Disp(crate::disp_make::DispReq { op: "draw".into(), on: Some(true), ..Default::default() }));
+                            close = true;
+                        }
+                    }
+                    let c = ui.button("Закрыть");
+                    theme::mark(ui.ctx(), "ground:lay:no", c.rect);
+                    if c.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close = true;
+                    }
+                });
+                return;
+            }
+            ui.label(format!("Ровная земля ляжет по карте везде, где её сейчас нет: {}.", crate::names::count(v.can_lay, "кусок", "куска", "кусков")));
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Вид:");
+                for (i, (name, _)) in READY.iter().enumerate() {
+                    let b = ui.selectable_label(pick == i, *name);
+                    theme::mark(ui.ctx(), format!("ground:lay:{i}"), b.rect);
+                    if b.clicked() {
+                        pick = i;
+                    }
+                }
+            });
+            ui.label(theme::faint("Ровная, как в «Новой карте». Холмы потом — «Лепить» или «Рельеф из картинки высот…»."));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.button(egui::RichText::new("Положить").strong());
+                theme::mark(ui.ctx(), "ground:lay:yes", b.rect);
+                if b.clicked() {
+                    actions.push(Action::GroundSel(GroundReq { op: "lay".into(), material: Some(READY[pick].1.into()), ..Default::default() }));
+                    close = true;
+                }
+                let c = ui.button("Отмена");
+                theme::mark(ui.ctx(), "ground:lay:no", c.rect);
+                if c.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+            theme::mark(ui.ctx(), "ground:lay:box", ui.min_rect());
+        });
+        if close {
+            g.lay = None;
+        } else {
+            g.lay = Some(pick);
+        }
+    }
+    Ok(())
+}

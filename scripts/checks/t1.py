@@ -50,11 +50,13 @@ try:
     check(u.get('surface_label') is True, 'the label is drawn')
     print(e.shot('terrain'))
     e.inp({'sleep': 600}, frames=4)
+    # the map's ground is taken by a click: no refusal on the status line, and the click selects it
     note = (e.call(cmd='explain') or {}).get('note') or {}
-    check('Рельеф' in ((note.get('why') or {}).get('text') or ''), f'status line after resting: {note}')
+    check('Рельеф' not in ((note.get('why') or {}).get('text') or ''), f'no «cannot be selected» after resting: {note}')
     e.inp({'click': 'left'}, frames=6)
-    note = (e.call(cmd='explain') or {}).get('note') or {}
-    check('Рельеф' in ((note.get('why') or {}).get('text') or '') and note.get('after_click'), f'status line after a click: {note}')
+    g = e.call(cmd='ground_sel', op='info')
+    check(g.get('count', 0) > 0 and g.get('seed') == s.get('solid'), f'a click takes the ground under the cursor: {g.get("count")} squares, seed {g.get("seed")}')
+    e.key('Escape', frames=4)
 
     # a rock model: its own name, no surface label
     rocks = e.call(cmd='list', expr='class=prop_static & model~rock', limit=400)['entities']

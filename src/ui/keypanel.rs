@@ -290,7 +290,8 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
             });
         });
     });
-    if open {
+    // not from the first frame an area shows: egui lays it out once unseen at no width, every word on a line
+    if open && mine.is_some() {
         ctx.data_mut(|d| d.insert_temp(open_h, (key, r.response.rect.size())));
     }
     theme::mark(ctx, "keys:panel", r.response.rect);

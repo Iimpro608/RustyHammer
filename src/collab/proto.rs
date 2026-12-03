@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::doc::{NetKey, NetState};
 
 /// Bumped whenever a message changes meaning; both sides must have the same.
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 /// Port the editor offers unless told another; far from the game's 27015/27016.
 pub const DEFAULT_PORT: u16 = 41414;
 /// Before the room code is checked.

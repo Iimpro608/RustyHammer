@@ -24,6 +24,9 @@ L.write_map(
     'entity\n{\n\t"id" "1100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "-600 -600 8"\n}\n'
     'entity\n{\n\t"id" "1101"\n\t"classname" "light"\n\t"_light" "255 240 220 400"\n\t"origin" "-200 0 96"\n}\n')
 
+# the room may autosave the drag before the close: the file is compared with what it was at the start
+ORIG = open(L.MAP, encoding='utf-8').read()
+
 A = B = None
 
 
@@ -152,7 +155,6 @@ try:
     check(until('Боря gone from A', lambda: not [p for p in A.st()['peers'] if p['name'] == 'Боря'], 20) is not None, 'A sees Боря leave')
 
     # ---------------------------------------------------------------- A closes the window: asked, saved, ended
-    before = open(L.MAP, encoding='utf-8').read()
     A.inp('close_window', frames=6)
     check(room(A).get('dialog') == 'stop', f'closing asks about the room: {room(A).get("dialog")}')
     A.shot('10_close_ask')
@@ -164,7 +166,18 @@ try:
     srv = until('server gone', lambda: subprocess.run(['tasklist', '/FI', f'PID eq {pid}', '/NH'], capture_output=True, text=True).stdout.find(str(pid)) < 0, 30)
     check(srv is not None, 'the room\'s server ended with A')
     after = open(L.MAP, encoding='utf-8').read()
-    check(after != before, 'the map file has the drag')
+    check(after != ORIG and '"id" "20"' in after, 'the map file has the drag')
+    # the host's log goes along with a bug report: the room's code is shown in the window only
+    leaks = []
+    for root, _, files in os.walk(L.W):
+        for fn in files:
+            if fn.endswith(('.log', '.err', '.json', '.txt')):
+                try:
+                    if code in open(os.path.join(root, fn), encoding='utf-8', errors='replace').read():
+                        leaks.append(os.path.relpath(os.path.join(root, fn), L.W))
+                except OSError:
+                    pass
+    check(not leaks, f'the room code is in no log or settings file: {leaks}')
 finally:
     for e in (A, B):
         if e:

@@ -1261,6 +1261,12 @@ fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
             }
             Ok(())
         }
+        (NetKey::Cordons, NetState::Cordons(Some(t))) => {
+            if t.len() > 1 << 20 || !closed(t) || !t.trim_start().to_ascii_lowercase().starts_with("cordon") {
+                return Err("области сборки составлены с ошибкой".into());
+            }
+            Ok(())
+        }
         (NetKey::World(k), NetState::World(v)) => {
             if k.is_empty() || !plain(k) || v.as_deref().is_some_and(|v| !plain(v)) {
                 return Err("настройка мира составлена с ошибкой".into());
@@ -1289,7 +1295,7 @@ pub fn apply(doc: &mut Doc, items: &[Item]) -> Result<Vec<u64>, String> {
         NetKey::Solid(_) => 0,
         NetKey::Ent(_) => 1,
         NetKey::Head(_) => 2,
-        NetKey::World(_) | NetKey::Aside(_) => 3,
+        NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => 3,
     });
     let mut done: Vec<&Item> = Vec::new();
     let mut touched = Vec::new();

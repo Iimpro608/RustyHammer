@@ -1737,8 +1737,14 @@ const MARK: &str = ".rh_job";
 /// into the game; the removal never goes through a link.
 type Work = crate::gameview::Owned;
 
+/// Names a build tries for its work folder: `<stamp>-<pid>-0` … `-99`.
+const WORK_NAMES: u32 = 100;
+
+/// `<ms since 1970>-<pid>-<k>`, exactly as `new_work` writes it.
 fn work_name(n: &str) -> bool {
-    crate::gameview::digits_name(n, "", 3)
+    use crate::gameview::field;
+    let p: Vec<&str> = n.split('-').collect();
+    matches!(p[..], [stamp, pid, k] if field(stamp, u64::MAX.into()) && field(pid, u32::MAX.into()) && field(k, (WORK_NAMES - 1).into()))
 }
 
 /// The work folders' root, refused when it is a link or lies in the game's own folder: builds make and remove
@@ -1762,7 +1768,7 @@ fn new_work(out: &Path, game: &Path) -> Result<Work, String> {
     // leftovers of builds cut short by a crash or a power loss: our name, a day old, the mark held by nobody
     crate::gameview::sweep_named(&root, MARK, work_name);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    for k in 0..100 {
+    for k in 0..WORK_NAMES {
         match Work::create(&root, &format!("{stamp}-{}-{k}", std::process::id()), MARK) {
             Ok(w) => return Ok(w),
             // the folder must not have existed
@@ -2283,15 +2289,30 @@ fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
         for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
             let rel = format!("{stem}{ext}");
             let Some(b) = lib.vfs.read(&rel) else { continue };
-            let f = dir.join(&rel);
-            if let Some(p) = f.parent() {
-                std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
-            }
-            std::fs::write(&f, b).map_err(|e| format!("{}: {e}", f.display()))?;
+            write_unpacked(dir, &rel, &b)?;
         }
         n += 1;
     }
     Ok(n)
+}
+
+/// One file of a package's model into `dir`: only a plain name under models/, and only a file that is not there yet,
+/// so a package's names cannot reach outside the work folder or over anything in it.
+fn write_unpacked(dir: &Path, rel: &str, b: &[u8]) -> Result<(), String> {
+    let rel = crate::vfs::normalize(rel);
+    if !rel.starts_with("models/") || !crate::vfs::safe_rel(&rel) {
+        return Err(format!("модель пакета с недопустимым именем «{rel}» не выгружена"));
+    }
+    let f = dir.join(&rel);
+    if let Some(p) = f.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&f) {
+        Ok(mut o) => std::io::Write::write_all(&mut o, b).map_err(|e| format!("{}: {e}", f.display())),
+        // the same file under a name differing only in case: written once
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(format!("{}: {e}", f.display())),
+    }
 }
 
 /// Seconds of each stage of the last good build per mode, beside the map's output.
@@ -2780,6 +2801,44 @@ mod tests {
     }
 
     #[test]
+    fn a_packages_model_names_stay_in_the_work_folder() {
+        let root = std::env::temp_dir().join(format!("pb_unpack_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_unpacked(&dir, "models/props/Box.mdl", b"one").unwrap();
+        assert_eq!(std::fs::read(dir.join("models/props/box.mdl")).unwrap(), b"one");
+        // written once: a second name for the same file does not overwrite it
+        write_unpacked(&dir, "MODELS\\props\\box.mdl", b"two").unwrap();
+        assert_eq!(std::fs::read(dir.join("models/props/box.mdl")).unwrap(), b"one");
+        for bad in [
+            "models/../../escape.mdl",
+            "models/props/../../../escape.mdl",
+            "../models/x.mdl",
+            "materials/x.vmt",
+            "models/./x.mdl",
+            "models/c:/x.mdl",
+            "c:/models/x.mdl",
+            "models/x.mdl:stream",
+            "models/nul.mdl",
+            "models/CON",
+            "models/com1.vvd",
+            "models/lpt9/x.mdl",
+            "models/conout$.mdl",
+            "models/x.mdl.",
+            "models/x /y.mdl",
+            "models/a|b.mdl",
+            "models/a\u{1}.mdl",
+            "models/",
+        ] {
+            assert!(write_unpacked(&dir, bad, b"x").is_err(), "{bad}");
+        }
+        assert!(!root.join("escape.mdl").exists() && !std::env::temp_dir().join("escape.mdl").exists());
+        assert!(crate::vfs::safe_rel("models/console/con_box.mdl") && crate::vfs::safe_rel("models/comet/com10.mdl"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_work_folder_is_new_and_leaves_only_logs() {
         let out = std::env::temp_dir().join(format!("pb_work_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
@@ -2791,6 +2850,9 @@ mod tests {
         let (pa, pb) = (a.to_path_buf(), b.to_path_buf());
         assert_ne!(pa, pb);
         assert!(pa.file_name().unwrap().to_str().is_some_and(work_name));
+        for n in ["1-2", "1-2-3-4", "01-2-3", "1-02-3", "1-2-03", "1-2-100", "+1-2-3", "1-4294967296-3", "1-2-3 ", "a-2-3"] {
+            assert!(!work_name(n), "{n}");
+        }
         // a build that runs is never swept, however old its mark
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
         a.mark().unwrap().set_modified(old).unwrap();

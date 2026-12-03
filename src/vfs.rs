@@ -76,7 +76,27 @@ struct Overlay {
 const INDEXED: [&str; 5] = ["materials", "models", "sound", "scripts", "particles"];
 
 fn indexed(n: &str) -> bool {
-    INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/')
+    INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/') && safe_rel(n)
+}
+
+/// A name that, joined to a folder, stays in it on Windows: plain parts split by `/`, none of them `.`/`..`, no
+/// root, drive or stream (`:`), no device name such as `nul.mdl` or `COM1`, no trailing dot or space. Names in a
+/// workshop package are the author's and get written to disk.
+pub fn safe_rel(n: &str) -> bool {
+    !n.is_empty() && n.split('/').all(safe_part)
+}
+
+fn safe_part(p: &str) -> bool {
+    const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+    if p.is_empty() || p == "." || p == ".." || p.ends_with(['.', ' ']) {
+        return false;
+    }
+    if p.chars().any(|c| c < ' ' || "<>:\"\\|?*".contains(c)) {
+        return false;
+    }
+    let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    let numbered = (stem.starts_with("com") || stem.starts_with("lpt")) && stem.chars().count() == 4 && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c));
+    !DEVICES.contains(&stem.as_str()) && !numbered
 }
 
 /// What the game itself shows: garrysmod/, its addon folders, then the game's and sourceengine's VPKs.

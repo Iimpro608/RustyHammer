@@ -43,7 +43,16 @@
 - Map content takes the first free `rh_NN` when the game already has an addon of that name.
 - BSP header is 1036 bytes (with the map revision); versions 19–21 only.
 
+## Review fixes (fourth commit)
+- Names in a workshop package are the author's: `vfs::safe_rel` lets only plain relative parts through (no `.`/`..`,
+  root, drive, `:` stream, device name such as `nul.mdl`/`COM1`, trailing dot or space). Unsafe names are not
+  indexed; models unpacked for the compilers must also lie under models/ and are written with create_new.
+- Sweep names: each number parsed and written back the same (no sign, no leading zero), the pid a u32, the slot
+  within what the generator tries (stand-ins 0–49, work folders 0–99).
+
 ## Known limits
+- Races that need a hostile local process (another program swapping folders under a running build) are outside
+  what this protects against.
 - The compilers get writable links to game files (junctions to its folders, hard links to its VPKs). Read-only is
   not enforced; the protection is that vbsp/vvis/vrad only read from the game folder, checked by the fingerprints of
   garrysmod_000.vpk and an addon file in newmap_gamefolder.
@@ -51,6 +60,8 @@
   map is published by a rename on the same disk.
 
 ## Checks (WF_TOOLSPP=none, own sandbox, ports 27960-27969)
+- After the fourth commit: cargo test --release 650 passed; newmap_gamefolder all ok (A light 1 185 392 bytes, B
+  refused, fingerprints unchanged, nothing left). The .gma unpacking is covered by a unit test only.
 - After the third commit: cargo test --release 649 passed; newmap_gamefolder (A light 1 185 392 bytes, B refused
   with «Свет не посчитан…», fingerprints unchanged, nothing left), newmap_sizes (medium 1 184 768, large 4 739 072),
   newmap_buildsafe all ok.

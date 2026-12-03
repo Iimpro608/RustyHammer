@@ -559,9 +559,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                     let b = ui.add(egui::Button::new(RichText::new("Сбросить").color(theme::ACCENT)));
                     theme::mark(ui.ctx(), "settings:reset_yes", b.rect);
                     if b.clicked() {
-                        let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone());
+                        let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone(), s.lang.clone());
                         *s = Settings::default();
-                        (s.tour_done, s.problems_ignored_kinds, s.problems_ignored) = keep;
+                        (s.tour_done, s.problems_ignored_kinds, s.problems_ignored, s.lang) = keep;
                         zoom = 1.0;
                         crate::wlog!("настройки сброшены");
                         ui.data_mut(|d| d.insert_temp(ask, false));

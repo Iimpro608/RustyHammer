@@ -109,8 +109,13 @@ pub struct Settings {
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
+}
+
+/// A hand-edited `lang` that is not a string is dropped alone instead of failing the whole file.
+fn lang_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_str().map(str::to_string))
 }
 
 impl Default for Settings {
@@ -209,7 +214,8 @@ impl Settings {
         let text = std::fs::read_to_string(file()).ok();
         let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
-        let (lang, picked) = crate::lang::initial(s.lang.as_deref(), text.is_some());
+        // a file that is there but unreadable is still an existing user's: no first-start language pick
+        let (lang, picked) = crate::lang::initial(s.lang.as_deref(), std::fs::metadata(file()).is_ok());
         crate::lang::set(lang);
         if picked {
             s.lang = Some(lang.code().into());
@@ -255,6 +261,9 @@ impl Settings {
         for (k, x) in patch {
             if !obj.contains_key(k) && k != "lang" {
                 return Err(format!("нет настройки {k}"));
+            }
+            if k == "lang" && !x.is_null() && x.as_str().and_then(crate::lang::Lang::parse).is_none() {
+                return Err(format!("язык {x}: ru или en"));
             }
             obj.insert(k.clone(), x.clone());
         }
@@ -306,9 +315,9 @@ pub fn apply(
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
     if !first && prev.lang != set.lang {
-        if let Some(l) = set.lang.as_deref().and_then(crate::lang::Lang::parse) {
-            crate::lang::set(l);
-        }
+        // cleared: the language the next start would pick for an existing settings file
+        let l = set.lang.as_deref().and_then(crate::lang::Lang::parse).unwrap_or_else(|| crate::lang::initial(None, true).0);
+        crate::lang::set(l);
     }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {

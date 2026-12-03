@@ -287,6 +287,8 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
 
 /// One line of text cut with «…» to fit `w` points, by measured width.
 fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync::Arc<egui::Galley> {
+    // cut the words that will be shown: a cut Russian name no longer matches its English entry
+    let s = &*crate::lang::tr(s);
     let font = egui::FontId::proportional(size);
     let g = ui.painter().layout_no_wrap(s.to_string(), font.clone(), col);
     if g.size().x <= w {

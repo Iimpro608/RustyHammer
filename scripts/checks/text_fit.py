@@ -30,6 +30,8 @@ EN = os.environ.get('WF_LANG', '').lower() == 'en'
 CYR = re.compile('[\u0400-\u04FF]')
 # the language's own name on its button, the sandbox project's own name, and whatever a check types into a field
 ALLOW = {'Русский', 'Language / Язык', 'Вдовье поле'}
+typed = set()
+EN_TEXT = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lang', 'en.json'), encoding='utf-8'))['text'] if EN else {}
 russian = {}
 if EN:
     e.call(cmd='ui', lines=True)
@@ -56,7 +58,10 @@ def look(where, shot=False):
         e.shot(f'fit_{where}')
     seen.append((where, t.get('texts', 0)))
     if EN:
-        left = [s for s in t.get('lines') or [] if CYR.search(s) and s.strip() not in ALLOW]
+        if 'lines' not in t:
+            russian[where] = ['(the editor sent no painted lines)']
+            return t.get('texts', 0)
+        left = [s for s in t['lines'] if CYR.search(s) and s.strip() not in ALLOW | typed]
         if left:
             russian[where] = sorted(set(left))
     return t.get('texts', 0)
@@ -181,9 +186,12 @@ WINDOWS = ['Настройки', 'Шпаргалка клавиш', 'Стати�
 for w in WINDOWS:
     e.inp({'key_down': 'Control'}, {'key': 'K'}, {'key_up': 'Control'}, frames=6)
     e.settle(4)
-    ALLOW.add(w)
-    e.inp({'text': w}, {'wait': 4}, frames=4)
+    # in English the search is typed in English; what is typed is allowed only while the field shows it
+    q = (EN_TEXT.get(w) or w) if EN else w
+    e.inp({'text': q}, {'wait': 4}, frames=4)
+    typed.add(q)
     look(f'palette_{w[:8]}')
+    typed.discard(q)
     e.inp({'key': 'Enter'}, frames=8)
     e.settle(12)
     look(f'win_{w[:12]}')

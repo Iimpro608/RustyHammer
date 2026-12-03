@@ -143,11 +143,8 @@ fn parse(text: &str) -> Dict {
         let v = v.as_str().map(str::to_string);
         if k.contains("{}") {
             let Some(en) = v else { continue };
-            let pieces: Vec<String> = k.split("{}").map(str::to_string).collect();
-            // two blanks side by side cannot be told apart; a key of blanks only would match anything
-            if pieces[1..pieces.len() - 1].iter().any(|p| p.is_empty()) || !has_cyrillic(&k) {
-                continue;
-            }
+            // a key of blanks only would match anything
+            let Some((pieces, en)) = has_cyrillic(&k).then(|| side_by_side(&k, &en)).flatten() else { continue };
             let weight = pieces.iter().map(|p| p.chars().count()).sum();
             let cyr = k.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count();
             d.pats.push(Pat { pieces, en, weight, cyr });
@@ -155,8 +152,47 @@ fn parse(text: &str) -> Dict {
             d.exact.insert(k, v);
         }
     }
+    // a key written with its joiner, «яркость как в игре · », also answers for its bare words when the English
+    // carries the same joiner: the line it is glued into is split at that joiner
+    let bare: Vec<(String, String)> = d
+        .exact
+        .iter()
+        .filter_map(|(k, v)| {
+            let (pre, core, post) = split_decor(k);
+            let v = v.as_ref()?;
+            let en = v.strip_prefix(pre)?.strip_suffix(post)?;
+            (!core.is_empty() && core.len() < k.len() && !en.is_empty()).then(|| (core.to_string(), en.to_string()))
+        })
+        .collect();
+    for (k, v) in bare {
+        d.exact.entry(k).or_insert(Some(v));
+    }
     d.pats.sort_by(|a, b| b.weight.cmp(&a.weight));
     d
+}
+
+/// The pieces of a pattern key around its blanks. Two blanks side by side cannot be told apart in the text,
+/// so they become one when the English also keeps them together, `{1}{2}`; the blanks after it move down.
+fn side_by_side(key: &str, en: &str) -> Option<(Vec<String>, String)> {
+    let mut pieces: Vec<String> = key.split("{}").map(str::to_string).collect();
+    let mut en = en.to_string();
+    while let Some(m) = (1..pieces.len() - 1).rev().find(|&m| pieces[m].is_empty()) {
+        let blanks = pieces.len() - 1;
+        let (a, b) = (m - 1, m);
+        let pair = format!("{{{a}}}{{{b}}}");
+        if en.contains("{}") || en.matches(&pair).count() != 1 {
+            return None;
+        }
+        en = en.replace(&pair, &format!("{{{a}}}"));
+        if en.contains(&format!("{{{b}}}")) || en.contains(&format!("{{{b}|")) {
+            return None;
+        }
+        for j in b + 1..blanks {
+            en = en.replace(&format!("{{{j}}}"), &format!("{{{}}}", j - 1)).replace(&format!("{{{j}|"), &format!("{{{}|", j - 1));
+        }
+        pieces.remove(m);
+    }
+    Some((pieces, en))
 }
 
 pub fn has_cyrillic(s: &str) -> bool {
@@ -176,6 +212,18 @@ pub fn tr(s: &str) -> Cow<'_, str> {
     match lookup(s) {
         Some(t) => Cow::Owned(t),
         None => Cow::Borrowed(s),
+    }
+}
+
+/// [`tr`] for a word that means something else here than elsewhere: «Отменить» is “Undo” on the toolbar and
+/// “Cancel” on a running build. The dictionary holds it as «Отменить@сборка»; without that entry, plain [`tr`].
+pub fn tr_in<'a>(s: &'a str, place: &str) -> Cow<'a, str> {
+    if !en() {
+        return Cow::Borrowed(s);
+    }
+    match dict().exact.get(&format!("{s}@{place}")) {
+        Some(Some(t)) => Cow::Owned(t.clone()),
+        _ => tr(s),
     }
 }
 
@@ -234,7 +282,8 @@ fn exact(d: &Dict, s: &str) -> Option<Option<String>> {
     let first = s.chars().next()?;
     let letters = || s.chars().filter(|c| c.is_alphabetic());
     if letters().count() > 1 && letters().all(|c| c.is_uppercase()) {
-        return d.exact.get(&upper_first(&s.to_lowercase())).map(|v| v.as_ref().map(|t| t.to_uppercase()));
+        let low = s.to_lowercase();
+        return d.exact.get(&upper_first(&low)).or_else(|| d.exact.get(&low)).map(|v| v.as_ref().map(|t| t.to_uppercase()));
     }
     if first.is_lowercase() {
         return d.exact.get(&upper_first(s)).map(|v| v.as_ref().map(|t| lower_first(t)));
@@ -257,6 +306,10 @@ fn translate(s: &str, depth: u8) -> Option<String> {
     if let Some(tokens) = crate::mouse::unfill(s) {
         return translate(&tokens, depth + 1).map(|t| crate::mouse::fill(&t));
     }
+    // a pattern of the whole text first: it may span lines, and its own words outrank a bare word inside it
+    if let Some(t) = by_pattern(d, s, depth) {
+        return Some(t);
+    }
     if s.contains('\n') {
         let mut any = false;
         let lines: Vec<String> = s
@@ -277,9 +330,6 @@ fn translate(s: &str, depth: u8) -> Option<String> {
         if let Some(t) = exact(d, core) {
             return t.map(|t| format!("{pre}{t}{post}"));
         }
-    }
-    if let Some(t) = by_pattern(d, s, depth) {
-        return Some(t);
     }
     if !core.is_empty() && core.len() < s.len() {
         if let Some(t) = by_pattern(d, core, depth) {
@@ -322,14 +372,16 @@ fn translate(s: &str, depth: u8) -> Option<String> {
 /// `s` cut at every `sep` that is not inside «…» or “…”; empty pieces stay with their neighbour.
 fn split_outside_quotes<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
     let mut out = Vec::new();
-    let (mut level, mut from) = (0i32, 0usize);
+    let (mut level, mut from) = (0u32, 0usize);
+    // past this nothing but spaces: no part may start there
+    let end = s.trim_end().len();
     for (i, c) in s.char_indices() {
         match c {
-            '«' | '“' => level += 1,
-            '»' | '”' => level -= 1,
+            '«' | '“' => level = level.saturating_add(1),
+            '»' | '”' => level = level.saturating_sub(1),
             _ => {}
         }
-        if level <= 0 && i >= from && s[i..].starts_with(sep) && !s[from..i].trim().is_empty() && !s[i + sep.len()..].trim().is_empty() {
+        if level == 0 && i >= from && i + sep.len() < end && s[i..].starts_with(sep) && !s[from..i].trim().is_empty() {
             out.push(&s[from..i]);
             from = i + sep.len();
         }
@@ -468,7 +520,13 @@ fn fill_en(en: &str, caps: &[&str], depth: u8) -> String {
 }
 
 fn number_is_one(s: &str) -> bool {
-    let digits: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    // thousands are grouped with a space or a narrow no-break space: «1 000» is not one
+    let digits: String = s
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit())
+        .take_while(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | ' ' | '\u{a0}' | '\u{202f}'))
+        .filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}'))
+        .collect();
     digits == "1"
 }
 
@@ -488,12 +546,17 @@ pub fn hook(job: &LayoutJob) -> Option<LayoutJob> {
     if !en() || job.keep_trailing_whitespace || !has_cyrillic(&job.text) {
         return None;
     }
-    if job.sections.len() <= 1 {
-        let t = lookup(&job.text)?;
+    // sections that do not cover the text in order, end to end, on letter boundaries: the text is laid out
+    // whole in the format of its first section
+    let whole = |t: String| {
         let mut j = job.clone();
-        j.sections = job.sections.iter().map(|s| LayoutSection { byte_range: span(0, t.len()), ..s.clone() }).collect();
+        let first = visible_section(job).cloned().unwrap_or(LayoutSection { leading_space: 0.0, byte_range: span(0, 0), format: Default::default() });
+        j.sections = vec![LayoutSection { byte_range: span(0, t.len()), ..first }];
         j.text = t;
-        return Some(j);
+        Some(j)
+    };
+    if job.sections.len() <= 1 || !partition(job) {
+        return whole(lookup(&job.text)?);
     }
     // several formats in one text: each part alone when every part is known, else the whole sentence in the
     // first part's format
@@ -501,11 +564,7 @@ pub fn hook(job: &LayoutJob) -> Option<LayoutJob> {
     let all = job.sections.iter().zip(&parts).all(|(s, p)| p.is_some() || !has_cyrillic(job.text.get(bytes(s)).unwrap_or("")));
     if !all {
         if let Some(t) = lookup(&job.text) {
-            let mut j = job.clone();
-            let first = job.sections[0].clone();
-            j.sections = vec![LayoutSection { byte_range: span(0, t.len()), ..first }];
-            j.text = t;
-            return Some(j);
+            return whole(t);
         }
         if parts.iter().all(Option::is_none) {
             return None;
@@ -521,6 +580,27 @@ pub fn hook(job: &LayoutJob) -> Option<LayoutJob> {
         j.sections.push(LayoutSection { byte_range: span(start, j.text.len()), ..s.clone() });
     }
     Some(j)
+}
+
+/// Whether the sections run over the whole text one after another, each starting where the last ended.
+fn partition(job: &LayoutJob) -> bool {
+    let mut at = 0;
+    for s in &job.sections {
+        let r = bytes(s);
+        if r.start != at || r.end < r.start || !job.text.is_char_boundary(r.end) {
+            return false;
+        }
+        at = r.end;
+    }
+    at == job.text.len()
+}
+
+/// The first section that shows something: an empty or see-through one would hide the whole translation.
+fn visible_section(job: &LayoutJob) -> Option<&LayoutSection> {
+    job.sections
+        .iter()
+        .find(|s| bytes(s).end > bytes(s).start && s.format.color.a() > 0)
+        .or_else(|| job.sections.first())
 }
 
 pub fn install() {
@@ -549,6 +629,20 @@ mod tests {
         assert_eq!(match_pieces(&d.pats.iter().find(|p| p.en.starts_with("Group")).unwrap().pieces, "Группа «Дом»", false).unwrap(), vec!["Дом"]);
         let d = with(r#"{"text": {"Лимиты: {} {}%": "Limits: {0} {1}%", "Размер карты": "Map size"}}"#);
         assert_eq!(by_pattern(&d, "Лимиты: размер карты 97%", 0).unwrap(), "Limits: map size 97%");
+    }
+
+    #[test]
+    fn blanks_side_by_side_become_one() {
+        let d = with(r#"{"text": {"найдено: {}{}": "found: {0}{1}", "{} ступ. по {} · длина {}{}": "{0} {0|step|steps} of {1} · length {2}{3}"}}"#);
+        assert_eq!(by_pattern(&d, "найдено: 12 (+3)", 0).unwrap(), "found: 12 (+3)");
+        assert_eq!(by_pattern(&d, "1 ступ. по 20 · длина 350", 0).unwrap(), "1 step of 20 · length 350");
+        assert!(side_by_side("{}{} ед.", "{1}{0} units").is_none());
+    }
+
+    #[test]
+    fn a_key_with_its_joiner_answers_for_the_bare_words() {
+        let d = with(r#"{"text": {"яркость как в игре · ": "brightness as in game · ", "Тени": "Shadows"}}"#);
+        assert_eq!(d.exact.get("яркость как в игре"), Some(&Some("brightness as in game".to_string())));
     }
 
     #[test]

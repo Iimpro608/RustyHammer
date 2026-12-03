@@ -2004,8 +2004,32 @@ fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option
     }
 }
 
-/// Bytes of baked light in a BSP: LDR (lump 8) and HDR (lump 53) together, each lump checked to lie in the file.
-fn light_bytes(bsp: &Path) -> Result<u64, String> {
+/// What vrad had to light in a BSP and what it wrote.
+#[derive(Debug, PartialEq)]
+struct Light {
+    /// Bytes of baked light: LDR (lump 8) and HDR (lump 53) together.
+    bytes: u64,
+    /// Faces that take a lightmap: not sky, nodraw or nolight; every displacement.
+    faces: u64,
+}
+
+/// Faces (lump 7, else the HDR set in lump 58, 56 bytes each) whose texinfo (lump 6, 72 bytes, flags at 64) takes
+/// light. A map of only the sky shell and nodraw has none, and vrad rightly writes no light for it.
+fn lit_faces(faces: &[u8], texinfo: &[u8]) -> u64 {
+    const SURF_NO_LIGHTMAP: i32 = 0x2 | 0x4 | 0x80 | 0x400;
+    let at = |b: &[u8], i: usize| [b[i], b[i + 1]];
+    let flags: Vec<i32> = texinfo.chunks_exact(72).map(|t| i32::from_le_bytes(t[64..68].try_into().unwrap())).collect();
+    faces
+        .chunks_exact(56)
+        .filter(|f| {
+            let (tex, disp) = (i16::from_le_bytes(at(f, 10)), i16::from_le_bytes(at(f, 12)));
+            disp >= 0 || usize::try_from(tex).ok().and_then(|t| flags.get(t)).is_some_and(|fl| fl & SURF_NO_LIGHTMAP == 0)
+        })
+        .count() as u64
+}
+
+/// The light vrad wrote into a BSP and the faces it had to light, each lump checked to lie in the file.
+fn light_of(bsp: &Path) -> Result<Light, String> {
     // ident, version, 64 lumps of 16 bytes, map revision
     const HEAD: usize = 8 + 64 * 16 + 4;
     let mut f = std::fs::File::open(bsp).map_err(|e| e.to_string())?;
@@ -2020,15 +2044,27 @@ fn light_bytes(bsp: &Path) -> Result<u64, String> {
     if !(19..=21).contains(&word(4)) {
         return Err(format!("версия файла карты {} не та", word(4)));
     }
-    let mut sum = 0;
-    for i in [8, 53] {
+    let place = |i: usize| -> Result<(u64, u64), String> {
         let (ofs, len) = (word(8 + i * 16), word(12 + i * 16));
         if len > 0 && (ofs < HEAD as u64 || ofs + len > size) {
             return Err(format!("раздел {i} выходит за файл"));
         }
-        sum += len;
-    }
-    Ok(sum)
+        Ok((ofs, len))
+    };
+    let mut read = |i: usize| -> Result<Vec<u8>, String> {
+        let (ofs, len) = place(i)?;
+        let mut b = vec![0u8; len as usize];
+        std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(ofs)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut b).map_err(|e| e.to_string())?;
+        Ok(b)
+    };
+    let bytes = place(8)?.1 + place(53)?.1;
+    let texinfo = read(6)?;
+    let faces = match read(7)? {
+        f if f.is_empty() => read(58)?,
+        f => f,
+    };
+    Ok(Light { bytes, faces: lit_faces(&faces, &texinfo) })
 }
 
 /// A light vrad bakes: the sun or a lamp of the map.
@@ -2063,8 +2099,8 @@ fn missing_materials(vbsp: &[String]) -> Vec<String> {
 
 /// vrad ran to the end and wrote no light although the map has some: the sentence for the build window. vrad (the game's
 /// and tools++ alike) does that, without a word, when vbsp did not find a material that takes light.
-fn unlit(vmf: &str, light: u64, vbsp: &[String]) -> Option<String> {
-    if light != 0 || !has_lights(vmf) {
+fn unlit(vmf: &str, light: &Light, vbsp: &[String]) -> Option<String> {
+    if light.bytes != 0 || light.faces == 0 || !has_lights(vmf) {
         return None;
     }
     let miss = missing_materials(vbsp);
@@ -2151,15 +2187,15 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     }
     let bsp = base.with_extension("bsp");
     let vmf = std::fs::read_to_string(base.with_extension("vmf")).unwrap_or_default();
-    let light = match light_bytes(&bsp) {
-        Ok(n) => n,
+    let light = match light_of(&bsp) {
+        Ok(l) => l,
         Err(e) => {
             crate::wlog!("свет не проверить: {}: {e}", bsp.display());
             st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собралась, но её файл не читается ({e}), и свет в ней не проверить. Соберите снова; если повторится, откройте журнал сборки (vrad.log)."), "line": ""}));
             return 1;
         }
     };
-    if let Some(ru) = unlit(&vmf, light, &vbsp_lines) {
+    if let Some(ru) = unlit(&vmf, &light, &vbsp_lines) {
         let line = vbsp_lines.iter().find(|l| missing_material(l).is_some()).cloned().unwrap_or_default();
         crate::wlog!("свет не посчитан: {ru}");
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
@@ -3575,19 +3611,29 @@ mod tests {
     }
 
     /// A BSP header with the light lumps pointing at real payload behind it; `cut` bytes short of whole.
+    /// One plain lit face.
     fn bsp_with_light(tag: &str, ldr: u32, hdr: u32, cut: usize) -> PathBuf {
         bsp_of(tag, 20, 8 + 64 * 16 + 4, ldr, hdr, cut)
     }
 
     fn bsp_of(tag: &str, version: u32, head: usize, ldr: u32, hdr: u32, cut: usize) -> PathBuf {
+        bsp_faces(tag, version, head, ldr, hdr, cut, &[0], &[(0, -1)])
+    }
+
+    /// Texinfos of `flags`, faces of (texinfo, dispinfo), then the light lumps.
+    #[allow(clippy::too_many_arguments)]
+    fn bsp_faces(tag: &str, version: u32, head: usize, ldr: u32, hdr: u32, cut: usize, flags: &[i32], faces: &[(i16, i16)]) -> PathBuf {
         let mut b = vec![0u8; head];
         b[..4].copy_from_slice(b"VBSP");
         b[4..8].copy_from_slice(&version.to_le_bytes());
-        for (lump, len) in [(8usize, ldr), (53, hdr)] {
-            let ofs = b.len() as u32;
+        let texinfo: Vec<u8> = flags.iter().flat_map(|f| [vec![0u8; 64], f.to_le_bytes().to_vec(), vec![0u8; 4]].concat()).collect();
+        let face: Vec<u8> = faces.iter().flat_map(|(t, d)| [vec![0u8; 10], t.to_le_bytes().to_vec(), d.to_le_bytes().to_vec(), vec![0u8; 42]].concat()).collect();
+        let light = |len: u32| (0..len).map(|k| (k % 251) as u8).collect::<Vec<u8>>();
+        for (lump, body) in [(6usize, texinfo), (7, face), (8, light(ldr)), (53, light(hdr))] {
+            let (ofs, len) = (b.len() as u32, body.len() as u32);
             b[8 + lump * 16..12 + lump * 16].copy_from_slice(&ofs.to_le_bytes());
             b[12 + lump * 16..16 + lump * 16].copy_from_slice(&len.to_le_bytes());
-            b.extend((0..len).map(|k| (k % 251) as u8));
+            b.extend(body);
         }
         b.truncate(b.len() - cut);
         let p = std::env::temp_dir().join(format!("rh_light_{tag}_{}.bsp", std::process::id()));
@@ -3600,36 +3646,49 @@ mod tests {
         let vmf = "entity\n{\n\t\"id\" \"7\"\n\t\"classname\" \"light_environment\"\n}\n";
         let vbsp: Vec<String> = ["materialPath: c:/game/materials", "material \"rh_map/ground_snow\" not found.", "material \"RH_MAP/GROUND_SNOW\" not found.", "material \"rh_map/wall\" not found.", "Failed to find material on disk: rh_map/roof"].map(String::from).to_vec();
         let (none, ldr, hdr) = (bsp_with_light("none", 0, 0, 0), bsp_with_light("ldr", 40_960, 0, 0), bsp_with_light("hdr", 0, 1024, 0));
-        assert_eq!(light_bytes(&none), Ok(0));
-        assert_eq!(light_bytes(&ldr), Ok(40_960));
-        assert_eq!(light_bytes(&hdr), Ok(1024));
+        let bytes = |p: &Path| light_of(p).map(|l| l.bytes);
+        assert_eq!(light_of(&none), Ok(Light { bytes: 0, faces: 1 }));
+        assert_eq!(bytes(&ldr), Ok(40_960));
+        assert_eq!(bytes(&hdr), Ok(1024));
         // a lump past the end, a file that is no map, a short one, none at all: an error, never a pass
         let short = bsp_with_light("short", 40_960, 0, 1);
-        assert!(light_bytes(&short).unwrap_err().contains("выходит за файл"));
+        assert!(light_of(&short).unwrap_err().contains("выходит за файл"));
         // a lump laid over the map revision, and a version Garry's Mod does not write
         let (over, v29, v19) = (bsp_of("over", 20, 8 + 64 * 16, 4096, 0, 0), bsp_of("v29", 29, 8 + 64 * 16 + 4, 4096, 0, 0), bsp_of("v19", 19, 8 + 64 * 16 + 4, 4096, 0, 0));
-        assert!(light_bytes(&over).unwrap_err().contains("выходит за файл"));
-        assert!(light_bytes(&v29).unwrap_err().contains("версия"));
-        assert_eq!(light_bytes(&v19), Ok(4096));
-        for p in [over, v29, v19] {
+        assert!(light_of(&over).unwrap_err().contains("выходит за файл"));
+        assert!(light_of(&v29).unwrap_err().contains("версия"));
+        assert_eq!(bytes(&v19), Ok(4096));
+        // only the sky shell and nodraw (sky, 2D sky, nodraw, nolight, a face with no texinfo): nothing to light
+        let head = 8 + 64 * 16 + 4;
+        let bare = bsp_faces("bare", 20, head, 0, 0, 0, &[0x4, 0x2, 0x80, 0x400, 0x4 | 0x200], &[(0, -1), (1, -1), (2, -1), (3, -1), (4, -1), (-1, -1), (9, -1)]);
+        assert_eq!(light_of(&bare), Ok(Light { bytes: 0, faces: 0 }));
+        assert_eq!(unlit(vmf, &light_of(&bare).unwrap(), &vbsp), None, "a map with nothing to light is not refused");
+        // one ground face among them, or a displacement on a sky texinfo: there is something to light
+        let ground = bsp_faces("ground", 20, head, 0, 0, 0, &[0x4, 0x80, 0x1], &[(0, -1), (1, -1), (2, -1)]);
+        let disp = bsp_faces("disp", 20, head, 0, 0, 0, &[0x80], &[(0, 0)]);
+        assert_eq!(light_of(&ground).map(|l| l.faces), Ok(1));
+        assert_eq!(light_of(&disp).map(|l| l.faces), Ok(1));
+        assert!(unlit(vmf, &light_of(&ground).unwrap(), &vbsp).is_some());
+        for p in [over, v29, v19, bare, ground, disp] {
             let _ = std::fs::remove_file(p);
         }
         let junk = std::env::temp_dir().join(format!("rh_light_junk_{}.bsp", std::process::id()));
         std::fs::write(&junk, vec![b'x'; 2000]).unwrap();
-        assert!(light_bytes(&junk).is_err());
+        assert!(light_of(&junk).is_err());
         std::fs::write(&junk, b"VBSP").unwrap();
-        assert!(light_bytes(&junk).is_err());
-        assert!(light_bytes(Path::new("no_such.bsp")).is_err());
-        let ru = unlit(vmf, light_bytes(&none).unwrap(), &vbsp).expect("no light is said");
+        assert!(light_of(&junk).is_err());
+        assert!(light_of(Path::new("no_such.bsp")).is_err());
+        let ru = unlit(vmf, &light_of(&none).unwrap(), &vbsp).expect("no light is said");
         assert!(ru.starts_with("Свет не посчитан"), "{ru}");
         assert!(ru.contains("«rh_map/ground_snow» и ещё 2 материала:"), "{ru}");
         // the reason unknown: said so, pointing at the log
-        assert!(unlit(vmf, 0, &[]).unwrap().contains("vrad.log"));
+        let dark = Light { bytes: 0, faces: 3 };
+        assert!(unlit(vmf, &dark, &[]).unwrap().contains("vrad.log"));
         // light there, or nothing to light: no word
-        assert_eq!(unlit(vmf, light_bytes(&ldr).unwrap(), &vbsp), None);
-        assert_eq!(unlit(vmf, light_bytes(&hdr).unwrap(), &vbsp), None);
-        assert_eq!(unlit("entity\n{\n\t\"classname\" \"info_player_start\"\n}\n", 0, &vbsp), None);
-        assert_eq!(unlit("// \"classname\" \"light_environment\"\n", 0, &vbsp), None);
+        assert_eq!(unlit(vmf, &light_of(&ldr).unwrap(), &vbsp), None);
+        assert_eq!(unlit(vmf, &light_of(&hdr).unwrap(), &vbsp), None);
+        assert_eq!(unlit("entity\n{\n\t\"classname\" \"info_player_start\"\n}\n", &dark, &vbsp), None);
+        assert_eq!(unlit("// \"classname\" \"light_environment\"\n", &dark, &vbsp), None);
         assert!(say_line("material \"rh_map/wall\" not found.", "").unwrap().contains("«rh_map/wall»: на поверхностях с ним не будет света"));
         assert!(say_line("Failed to find material on disk: rh_map/roof", "").unwrap().contains("«rh_map/roof»"));
         assert_eq!(missing_material("material \"x\" not found in the list"), None);

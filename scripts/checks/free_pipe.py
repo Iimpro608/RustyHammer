@@ -76,7 +76,7 @@ try:
     # 1b. a wall too thick: red with the reason, nothing made
     e.call(cmd='tool', name='block')
     until(lambda: e.call(cmd='ui').get('tool') == 'Block')
-    type_into(e, 'block:wall', 120)
+    type_into(e, 'block:wall', '120 ед.')
     until(lambda: (block(e).get('round') or {}).get('pipe_wall') == 120)
     u1 = undo_n(e)
     drag(e, (256, -96, 0), (448, 96, 0))
@@ -91,7 +91,7 @@ try:
     check('Стенка' in refused and e.rect('lift:hint') is not None and e.rect('toast') is None, f'after the release the reason stays by the pointer, no toast across the panels: {refused!r} toast {e.rect("toast")}')
     print(e.shot('1b_refused'))
     t_refused = time.monotonic()
-    type_into(e, 'block:wall', 16)
+    type_into(e, 'block:wall', '16 ед.')
     until(lambda: (block(e).get('round') or {}).get('pipe_wall') == 16)
     # a good pipe straight after: the old reason must not come back by the pointer
     u2 = undo_n(e)

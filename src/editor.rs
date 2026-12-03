@@ -1067,7 +1067,15 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
     // redo of an addition picks what came back, as the addition itself did
     if redo {
         let ents: BTreeSet<u64> = g.changes.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
-        let solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        let mut solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
+        // a brush entity that grew (a text with more letters) is picked whole
+        {
+            let ed = world.resource::<Editor>();
+            let grown: BTreeSet<u64> = solids.iter().filter_map(|id| ed.doc.solid_owner(*id).and_then(|o| o.entity())).collect();
+            if !grown.is_empty() {
+                solids.extend(ed.doc.solids().filter(|(_, o)| o.entity().is_some_and(|e| grown.contains(&e))).map(|(s, _)| s));
+            }
+        }
         if !ents.is_empty() || !solids.is_empty() {
             world.resource_mut::<Selection>().ids = ents;
             let mut bs = world.resource_mut::<crate::brushes::BrushSel>();

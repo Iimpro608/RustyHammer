@@ -15,6 +15,7 @@ every block a brush in the BSP.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> python free_text.py
 """
+import glob
 import re
 
 from free_pipe_lib import *  # noqa: F401,F403
@@ -189,10 +190,8 @@ try:
     check(tcard(e).get('txt') == txt0, 'card: three Ctrl+Z give the first text back exactly')
     keys(e, 'y', ctrl=True)
     until(lambda: undo_n(e) == n0 + 1)
-    # the new words lie differently, so the text is looked up by its pieces rather than clicked
-    e.call(cmd='brush', op='select', ids=new_words)
     until(lambda: tcard(e).get('s') is not None)
-    check(tcard(e).get('s') == 'ВЫХОД 25' and undo_n(e) == n0 + 1, f'card: Ctrl+Y brings the new words back: {tcard(e).get("s")!r}')
+    check(tcard(e).get('s') == 'ВЫХОД 25' and sorted(picked(e)) == new_words, f'card: Ctrl+Y brings the new words back, the whole text picked: {tcard(e).get("s")!r} {len(picked(e))} of {len(new_words)}')
     keys(e, 'z', ctrl=True)
     until(lambda: undo_n(e) == n0)
     pick(e, (-250, -1, 128))
@@ -215,6 +214,47 @@ try:
     check(all('cvet_krasnyi' in m for m in red), f'card: red paint on all the letters: {red}')
     print(e.shot('card_red'))
     keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    # «фон»: a plate under the letters, its margin and thickness of its own
+    pick(e, (-250, -1, 128))
+    until(lambda: tcard(e).get('txt') == txt0)
+    n0 = undo_n(e)
+    tap(e, 'brush:text_back:cvet_seryi')
+    until(lambda: undo_n(e) == n0 + 1 and tcard(e).get('back'))
+    check('cvet_seryi' in (tcard(e).get('back') or ''), f'card: «Фон» grey: a plate under the letters: {tcard(e).get("back")}')
+    type_into(e, 'brush:text_pad', 0.5)
+    until(lambda: undo_n(e) == n0 + 2)
+    type_into(e, 'brush:text_plate', 0.1)
+    until(lambda: undo_n(e) == n0 + 3)
+    tp = tcard(e)
+    pad, plate = tp.get('pad'), tp.get('plate')
+    check(pad == round(0.5 * UPM) and plate == round(0.1 * UPM), f'card: «Поля таблички» 0.5 m and «Толщина таблички» 0.1 m, one step each: {pad} {plate}')
+    pts = [text(e, i) for i in picked(e)]
+    grey = [x for x in pts if 'cvet_seryi' in x]
+    letters = [x for x in pts if 'cvet_seryi' not in x]
+    check(len(grey) == 1 and len(letters) == tp['pieces'] - 1, f'the plate is one block, the letters the rest: {len(grey)} {len(letters)}')
+    plo, phi = G.bounds(grey[0])
+    llo, lhi = box_of(letters)
+    check(abs(plo[1] + plate) < 0.6 and abs(phi[1]) < 0.6 and abs(llo[1] + plate + tp['d']) < 0.6 and abs(lhi[1] + plate) < 0.6,
+          f'the plate stands {plate} out of the wall, the letters stand on it: plate {plo[1]}..{phi[1]}, letters {llo[1]}..{lhi[1]}')
+    check(abs((llo[0] - plo[0]) - pad) < 1.5 and abs((phi[0] - lhi[0]) - pad) < 1.5, f'the plate reaches {pad} past the letters: {llo[0] - plo[0]:.1f} {phi[0] - lhi[0]:.1f}')
+    print(e.shot('card_plate'))
+    # a colour of one's own: picked in the picker and taken
+    m0 = undo_n(e)
+    tap(e, 'brush:text_mat:own')
+    seen(e, 'brush:text_mat:take')
+    r = e.wait_rect('brush:text_mat:picker')
+    send(e, {'move': [r[0] + (r[2] - r[0]) * 0.8, r[1] + (r[3] - r[1]) * 0.25]}, {'wait': 2}, {'click': 'left'}, {'wait': 3})
+    print(e.shot('own_colour'))
+    tap(e, 'brush:text_mat:take')
+    until(lambda: undo_n(e) == m0 + 1)
+    own = mats([text(e, i) for i in picked(e) if 'cvet_seryi' not in text(e, i)])
+    hexed = all(re.search(r'/cvet_[0-9a-f]{6}$', m) for m in own)
+    vmt_ok = hexed and all(glob.glob(F.SB + '/**/materials/' + m.lower() + '.vmt', recursive=True) for m in own)
+    check(len(own) == 1 and hexed and vmt_ok, f'own colour: the letters get a flat colour of their own, made into «Мои текстуры»: {own}')
+    for k in range(4):
+        keys(e, 'z', ctrl=True)
+        until(lambda: undo_n(e) == m0 - k)
     until(lambda: undo_n(e) == n0)
 
     # ---- cut into the wall
@@ -294,6 +334,46 @@ try:
     keys(e, 'z', ctrl=True)
     until(lambda: undo_n(e) == n0)
     check(all(text(e, i) for i in B) and text(e, wall) == wt, 'Delete, Ctrl+Z: the cut text and its back wall are back')
+
+    # ---- the wall deleted together with the text cut into it: both go, nothing comes back
+    e.call(cmd='brush', op='select', ids=sorted(B) + [wall])
+    until(lambda: sorted(picked(e)) == sorted(B + [wall]))
+    n0 = undo_n(e)
+    keys(e, 'Delete')
+    until(lambda: undo_n(e) == n0 + 1 or e.rect('ask:blocks') is not None)
+    if e.rect('ask:blocks'):
+        e.click('ask:blocks', frames=4)
+    until(lambda: undo_n(e) == n0 + 1)
+    check(text(e, wall) is None and all(text(e, i) is None for i in B), f'the wall and its cut text deleted together: both gone, no block put back: {text(e, wall) is None}')
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    check(text(e, wall) == wt and all(text(e, i) for i in B), 'Ctrl+Z: the wall and the cut text are back')
+
+    # ---- a text on another block standing against the wall stays when the wall moves
+    box = e.call(cmd='brush', op='box', lo=[-480, -64, 0], hi=[-416, 0, 64])['created']
+    keys(e, 'Escape')
+    T, tt = place(e, 'on_box_top', 'raised', 'Б', (-448, -32, 64), CAM_SLAB, 0.5, 0.05)
+    keys(e, 'Escape')
+    e.call(cmd='brush', op='select', ids=[wall])
+    until(lambda: sorted(picked(e)) == [wall])
+    t_before = [text(e, i) for i in T]
+    n0 = undo_n(e)
+    e.call(cmd='camera', **CAM_WALL)
+    move_x(e, 128)
+    until(lambda: undo_n(e) == n0 + 1)
+    check([text(e, i) for i in T] == t_before and abs(G.bounds(text(e, wall))[0][0] - wlo[0] - 128) < 0.6,
+          'the wall moved: the text lying on the top of a block in front of it stays where it is')
+    keys(e, 'Escape')
+    keys(e, 'z', ctrl=True)
+    until(lambda: undo_n(e) == n0)
+    e.call(cmd='brush', op='select', ids=sorted(T) + [box])
+    until(lambda: len(picked(e)) == len(T) + 1)
+    n0 = undo_n(e)
+    keys(e, 'Delete')
+    until(lambda: undo_n(e) == n0 + 1 or e.rect('ask:blocks') is not None)
+    if e.rect('ask:blocks'):
+        e.click('ask:blocks', frames=4)
+    until(lambda: undo_n(e) == n0 + 1)
 
     # ---- on the slab lying on the ground
     keys(e, 'Escape')

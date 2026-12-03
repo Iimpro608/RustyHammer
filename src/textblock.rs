@@ -26,8 +26,10 @@ pub const MAX_D: f64 = 512.0;
 pub const MAX_CHARS: usize = 60;
 /// From this many blocks on the card offers «Проще».
 pub const MANY: usize = 400;
-/// A plate under raised letters is this thick.
-const PLATE: f64 = 2.0;
+/// A plate under raised letters is this thick unless told otherwise.
+pub const PLATE: f64 = 2.0;
+pub const MAX_PAD: f64 = 1024.0;
+pub const MAX_PLATE: f64 = 256.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
@@ -155,6 +157,10 @@ pub struct Text {
     /// «Фон»: the face around cut letters, a plate under raised ones. None: cut text keeps the block's face,
     /// raised text has no plate.
     pub back: Option<String>,
+    /// The plate under raised letters: how far it reaches past them and how thick it is (units); None: the
+    /// usual ones.
+    pub pad: Option<f64>,
+    pub plate: Option<f64>,
     pub host: Option<Host>,
 }
 
@@ -769,8 +775,37 @@ impl Text {
         if self.mode == Mode::Cut && self.host.is_none() {
             return Some(crate::cmds::fill("Вырезать можно только в блоке — {mouse:left} по его грани"));
         }
+        let odd: Vec<String> = self.s.chars().filter(|c| unwritable(*c)).map(|c| if c.is_control() { format!("U+{:04X}", c as u32) } else { format!("«{c}»") }).collect();
+        if !odd.is_empty() {
+            return Some(format!("В шрифте нет {} — уберите их из надписи", odd.join(", ")));
+        }
+        if !self.gap.is_finite() || !self.turn.is_finite() || !(0.0..=200.0).contains(&self.gap) || self.turn.abs() > 360.0 {
+            return Some("Промежуток или поворот надписи испорчены".into());
+        }
+        if !self.frame.sound() {
+            return Some("Место надписи испорчено".into());
+        }
+        if self.pad.is_some_and(|m| !(0.0..=MAX_PAD).contains(&m)) || self.plate.is_some_and(|z| !(1.0..=MAX_PLATE).contains(&z)) {
+            return Some("Поля таблички — до 20 м, толщина — от единицы до 5 м".into());
+        }
         None
     }
+
+    /// How far the plate under raised letters reaches past them.
+    pub fn plate_pad(&self) -> f64 {
+        self.pad.unwrap_or_else(|| (self.h * 0.15).round().max(2.0))
+    }
+
+    pub fn plate_depth(&self) -> f64 {
+        self.plate.unwrap_or(PLATE)
+    }
+}
+
+/// Characters a line of blocks cannot show: control characters (a tab, a new line), marks that sit on another
+/// letter, and right-to-left scripts, which would come out mirrored.
+fn unwritable(c: char) -> bool {
+    let u = c as u32;
+    c.is_control() || matches!(u, 0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x08FF | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x200B..=0x200F | 0x202A..=0x202E | 0x20D0..=0x20FF | 0xFB1D..=0xFDFF | 0xFE20..=0xFE2F | 0xFE70..=0xFEFF)
 }
 
 /// The convex outlines of the pieces in the face's plane, and how far off it each runs.
@@ -820,11 +855,11 @@ pub fn shape(t: &Text) -> Result<Shape, String> {
     let mut out = Shape { missing: laid.missing.clone(), ..Default::default() };
     match t.mode {
         Mode::Raised | Mode::Apart => {
-            let base = if t.mode == Mode::Raised && t.back.is_some() { PLATE } else { 0.0 };
+            let base = if t.mode == Mode::Raised && t.back.is_some() { t.plate_depth() } else { 0.0 };
             out.letters = laid.letters.iter().flat_map(|l| l.1.iter().map(|p| t.spun(p))).collect();
             out.z = if t.mode == Mode::Apart { (-(d / 2.0).floor(), d - (d / 2.0).floor()) } else { (base, base + d) };
             if base > 0.0 {
-                let m = (t.h * 0.15).round().max(2.0);
+                let m = t.plate_pad();
                 let r = rect([laid.lo[0] - m, laid.lo[1] - m], [laid.hi[0] + m, laid.hi[1] + m]);
                 out.plate = Some((t.spun(&r), 0.0, base));
             }
@@ -1118,6 +1153,12 @@ pub fn format(t: &Text) -> String {
     if let Some(b) = &t.back {
         s += &format!(" b={}", escape(b));
     }
+    if let Some(m) = t.pad {
+        s += &format!(" bm={}", num(m));
+    }
+    if let Some(z) = t.plate {
+        s += &format!(" bt={}", num(z));
+    }
     if let Some(h) = &t.host {
         let p: Vec<String> = h.pts.iter().map(|q| format!("{},{}", num(q[0]), num(q[1]))).collect();
         s += &format!(" w={} e={} p={}", num(h.t), escape(&h.mat), p.join(";"));
@@ -1142,6 +1183,7 @@ fn read(s: &str) -> Option<Text> {
     let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<Vec<f64>>>();
     let (mut mode, mut font, mut h, mut d, mut gap, mut align, mut turn, mut q, mut frame, mut back, mut text) = (None, None, None, None, None, None, None, None, None, None, None);
     let (mut w, mut e, mut p, mut mat) = (None, None, None, None);
+    let (mut pad, mut plate) = (None, None);
     for tok in it {
         let (k, v) = tok.split_once('=')?;
         match k {
@@ -1161,6 +1203,8 @@ fn read(s: &str) -> Option<Text> {
                 frame = Some(Frame { o: a[0], u: a[1], v: a[2], n: a[3] });
             }
             "b" => back = Some(unescape(v)?),
+            "bm" => pad = Some(v.parse::<f64>().ok().filter(|x| (0.0..=MAX_PAD).contains(x))?),
+            "bt" => plate = Some(v.parse::<f64>().ok().filter(|x| (1.0..=MAX_PLATE).contains(x))?),
             "l" => mat = Some(unescape(v)?),
             "w" => w = v.parse::<f64>().ok(),
             "e" => e = Some(unescape(v)?),
@@ -1178,7 +1222,7 @@ fn read(s: &str) -> Option<Text> {
         (None, None, None) => None,
         _ => return None,
     };
-    Some(Text { s: text?, mode: mode?, font: font?, h: h?, d: d?, gap: gap?.clamp(0.0, 200.0), align: align?, turn: turn?, q: q?, frame, mat: mat.filter(|m: &String| !m.is_empty())?, back, host })
+    Some(Text { s: text?, mode: mode?, font: font?, h: h?, d: d?, gap: gap?.clamp(0.0, 200.0), align: align?, turn: turn?, q: q?, frame, mat: mat.filter(|m: &String| !m.is_empty())?, back, pad, plate, host })
 }
 
 /// The text in a brush entity's keys, if its pieces still are what it makes.
@@ -1217,7 +1261,7 @@ mod tests {
     }
 
     fn wall_text(s: &str, mode: Mode) -> Text {
-        Text { s: s.into(), mode, font: Font::Sans, h: 48.0, d: 8.0, gap: 0.0, align: Align::Center, turn: 0.0, q: 0, frame: Frame::on_face([0.0, -1.0, 0.0], 0.0), mat: "M".into(), back: None, host: None }
+        Text { s: s.into(), mode, font: Font::Sans, h: 48.0, d: 8.0, gap: 0.0, align: Align::Center, turn: 0.0, q: 0, frame: Frame::on_face([0.0, -1.0, 0.0], 0.0), mat: "M".into(), back: None, pad: None, plate: None, host: None }
     }
 
     fn vol(ts: &[String]) -> f64 {
@@ -1364,6 +1408,36 @@ mod tests {
         // the longest text still fits a keyvalue
         let long = Text { s: "Ж\"".repeat(MAX_CHARS / 2), ..t };
         assert!(format(&long).len() < 1024);
+    }
+
+    #[test]
+    fn damaged_numbers_frames_and_odd_characters_are_refused() {
+        let t = wall_text("ВХОД", Mode::Raised);
+        let s = format(&t);
+        for bad in [s.replace("g=0", "g=NaN"), s.replace("t=0", "t=inf")] {
+            assert!(parse(&bad).is_none(), "{bad}");
+        }
+        // a frame whose axes are unit but not square to each other, or far off the map
+        let mut skew = t.clone();
+        skew.frame.v = [0.6, 0.0, 0.8];
+        assert!(parse(&format(&skew)).is_none());
+        let mut far = t.clone();
+        far.frame.o = [1e9, 0.0, 0.0];
+        assert!(parse(&format(&far)).is_none());
+        for odd in ["А\tБ", "А\nБ", "е\u{301}", "שלום", "\u{202E}abc"] {
+            let x = Text { s: odd.into(), ..t.clone() };
+            assert!(x.why_not().is_some_and(|w| w.starts_with("В шрифте нет")), "{odd:?}");
+        }
+        // the plate keeps its own margin and thickness through the recipe
+        let p = Text { back: Some("M".into()), pad: Some(20.0), plate: Some(6.0), ..t.clone() };
+        assert_eq!(parse(&format(&p)), Some(p.clone()));
+        let sh = shape(&p).unwrap();
+        let (r, z0, z1) = sh.plate.clone().unwrap();
+        assert_eq!((z0, z1, sh.z.0), (0.0, 6.0, 6.0));
+        let lo = shape(&Text { pad: Some(0.0), ..p.clone() }).unwrap().plate.unwrap().0;
+        let wide = |q: &[V2]| q.iter().map(|v| v[0]).fold(f64::MIN, f64::max) - q.iter().map(|v| v[0]).fold(f64::MAX, f64::min);
+        assert!((wide(&r) - wide(&lo) - 40.0).abs() < 1e-6);
+        assert!(parse(&format(&p).replace("bt=6", "bt=0")).is_none());
     }
 
     #[test]

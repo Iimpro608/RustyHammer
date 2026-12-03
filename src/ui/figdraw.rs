@@ -329,7 +329,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState) {
         _ => ("Высота", "Высота фигуры"),
     };
     prop::row(ui, name, tip, |ui| {
-        prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+        prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Metres, false);
     });
     match (&u.fig.shown, u.fig.pieces) {
         (Some(_), Some(n)) => {

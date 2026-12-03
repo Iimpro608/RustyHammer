@@ -588,9 +588,11 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
     let mut changes = Vec::new();
     let mut brushes = Vec::new();
     let mut states = states;
+    let wait = crate::collab::client::waiting_for_ids(world);
     {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut states);
+        if wait { check_existing(&ed.doc, &states, &[])?; }
         for (id, after) in states {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -712,6 +714,9 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
         return Ok(());
     }
     crate::collab::client::allow_edit(world)?;
+    if crate::collab::client::waiting_for_ids(world) {
+        check_existing(&world.resource::<Editor>().doc, &states, &[])?;
+    }
     let mut changes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -757,6 +762,22 @@ pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>
     apply_mixed_stroke(world, label, ents, solids, None)
 }
 
+fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
+    let wait = crate::collab::client::WAIT_IDS;
+    if ents.iter().any(|(id, e)| e.is_some() && !doc.has_slot(*id)) {
+        return Err(wait.into());
+    }
+    let existing: HashSet<_> = solids.iter().filter_map(|(id, _, _)| doc.solid(*id).or_else(|| doc.solid_orig(*id)))
+        .flat_map(crate::doc::text_ids).collect();
+    for (id, text, _) in solids {
+        let Some(text) = text else { continue };
+        if doc.solid_owner(*id).is_none() || crate::doc::text_ids(text).iter().any(|i| !existing.contains(i)) {
+            return Err(wait.into());
+        }
+    }
+    Ok(())
+}
+
 /// Like apply_mixed; changes with the same `stroke` as the last step join it (a dragged number is one undo).
 pub fn apply_mixed_stroke(
     world: &mut World,
@@ -773,9 +794,11 @@ pub fn apply_mixed_stroke(
     let mut sch = Vec::new();
     let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
+    let wait = crate::collab::client::waiting_for_ids(world);
     {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
+        if wait { check_existing(&ed.doc, &ents, &solids)?; }
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -1380,7 +1403,6 @@ mod tests {
         let ed = w.resource::<Editor>();
         assert!(ed.doc.solid(51).is_none());
         assert!(!ed.doc.render().contains("\"door\""), "{}", ed.doc.render());
-        drop(ed);
         // and redo brings it back named
         undo(&mut w, true);
         assert_eq!(w.resource::<History>().failed, None);
@@ -1413,7 +1435,6 @@ mod tests {
         let h = w.resource::<History>();
         assert!(h.redo.is_empty(), "redo would put «a» back over «b»");
         assert!(h.branch > b0);
-        drop(h);
         undo(&mut w, false);
         let mut e = w.resource::<Editor>().doc.get(9).cloned().unwrap();
         assert_eq!(e.get("targetname"), Some("mine"));

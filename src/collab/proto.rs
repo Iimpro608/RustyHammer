@@ -471,6 +471,11 @@ const PROOF_ROUNDS: u32 = 100_000;
 
 /// Codes are read out loud and typed by hand: case, spaces and dashes do not count, and letters that look
 /// like digits are the digits.
+/// Account names are one person whatever the letter case, Cyrillic included.
+pub fn same_user(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
+}
+
 pub fn norm_code(code: &str) -> String {
     code.chars()
         .filter(|c| c.is_alphanumeric())

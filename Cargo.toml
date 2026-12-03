@@ -7,6 +7,10 @@ description = "Rusty Hammer: a map editor for Source engine maps (VMF)"
 homepage = "https://github.com/Iimpro608"
 build = "build.rs"
 
+[workspace]
+# the standing server: shares the map and protocol code, links no graphics
+members = [".", "server"]
+
 [features]
 # frame trace for finding slow systems: writes trace-*.json (chrome://tracing / Perfetto)
 trace = ["bevy/trace_chrome"]

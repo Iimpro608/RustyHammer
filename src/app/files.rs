@@ -2,7 +2,6 @@
 //! the file itself, losslessly, with the previous version kept in the data folder.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use bevy::prelude::*;
 use serde_json::{Value, json};
@@ -87,35 +86,7 @@ pub fn backups_dir(map: &Path) -> PathBuf {
 
 /// Copies the file as it is now into `dir` as <stem>.<stamp>.vmf and keeps the newest `keep` copies.
 pub fn backup(path: &Path, dir: &Path, keep: usize) -> Result<Option<PathBuf>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let mut b = dir.join(format!("{stem}.{}.vmf", doc::chrono_stamp()));
-    let mut k = 1;
-    while b.exists() {
-        k += 1;
-        b = dir.join(format!("{stem}.{}-{k}.vmf", doc::chrono_stamp()));
-    }
-    std::fs::copy(path, &b).map_err(|e| format!("backup {}: {e}", b.display()))?;
-    prune(dir, &stem, keep.max(1));
-    Ok(Some(b))
-}
-
-fn prune(dir: &Path, stem: &str, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let prefix = format!("{stem}.");
-    let mut v: Vec<(SystemTime, PathBuf)> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&prefix)).unwrap_or(false) && p.extension().is_some_and(|e| e == "vmf"))
-        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH), p))
-        .collect();
-    v.sort();
-    while v.len() > keep {
-        let _ = std::fs::remove_file(v.remove(0).1);
-    }
+    doc::backup_file(path, dir, keep)
 }
 
 /// Writes the open map to `target` (its own file or a new one), with a backup of what was there, and

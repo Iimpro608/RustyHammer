@@ -2,6 +2,8 @@
 //! over plain TCP (LAN, Hamachi and the like, or a forwarded port). See `STATUS_collab.md` for the design.
 
 pub mod client;
+pub mod headless;
+pub mod history;
 pub mod proto;
 pub mod room;
 pub mod server;

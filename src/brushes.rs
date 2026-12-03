@@ -930,6 +930,23 @@ impl Brushes {
         self.cast(o, d, skip, any_kind, true)
     }
 
+    /// The outward normal of the side of brush `id` a ray from `o` along `d` comes in through.
+    pub fn entry_normal(&self, id: u64, o: [f64; 3], d: [f64; 3]) -> Option<[f64; 3]> {
+        let i = self.info.get(&id)?;
+        let mut best: Option<(f64, [f64; 3])> = None;
+        for (n, dist) in &i.geo.planes {
+            let den = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+            if den >= -1e-12 {
+                continue;
+            }
+            let t = (dist - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2])) / den;
+            if best.is_none_or(|b| t > b.0) {
+                best = Some((t, *n));
+            }
+        }
+        best.map(|b| b.1)
+    }
+
     /// [Self::ray]; without helpers zones and invisible walls are passed through: nothing stands on them.
     pub(crate) fn cast(&self, o: [f64; 3], d: [f64; 3], skip: &HashSet<u64>, any_kind: bool, helpers: bool) -> Option<(u64, f64)> {
         let mut best: Option<(u64, f64)> = None;

@@ -8,42 +8,42 @@
   "tools": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"],
   "steps": [
     {
-      "say": "Откройте «Строить» — плитка слева.",
+      "say": "Нажмите плитку «Строить» слева.\nОткроются готовые части для постройки дома.",
       "point": ["group:build"],
       "done": { "group": "build" }
     },
     {
-      "say": "Возьмите «Стену», зажмите {mouse:left} и протяните по земле — встанет стена.",
+      "say": "Возьмите «Стену», зажмите {mouse:left} и протяните линию по земле.\nВдоль линии вырастет ровная стена.",
       "point": ["tool:Стена", "view"],
-      "done": { "house": "wall", "n": 1, "ground": true },
+      "done": { "house": "wall", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "wall", "a": [-320, -520], "b": [320, -520] }]
     },
     {
       "say": "Возьмите «Комнату» и протяните {mouse:drag} прямоугольник по земле.\nВстанут четыре стены сразу.",
       "point": ["tool:Комната", "view"],
-      "done": { "house": "wall", "n": 5, "ground": true },
+      "done": { "house": "wall", "n": 4, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "room", "a": [-320, -160], "b": [-32, 128] }]
     },
     {
-      "say": "Возьмите «Проём», справа «Дверь», и нажмите {mouse:left} по стене комнаты.",
+      "say": "Возьмите «Проём», выберите справа «Дверь» и нажмите {mouse:left} по стене.\nВ комнате появится дверной проём.",
       "point": ["build:op:door", "tool:Проём"],
-      "done": { "opening": "door", "n": 1, "ground": true },
+      "done": { "opening": "door", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "opening", "kind": "door", "near": [-176, -160] }]
     },
     {
-      "say": "Выберите «Окно» и нажмите {mouse:left} по стене в стороне от двери.",
+      "say": "Выберите справа «Окно» и нажмите {mouse:left} по стене сбоку от двери.\nРядом со входом появится оконный проём.",
       "point": ["build:op:window"],
-      "done": { "opening": "window", "n": 1, "ground": true },
+      "done": { "opening": "window", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "opening", "kind": "window", "near": [-80, -160] }]
     },
     {
-      "say": "Возьмите «Крышу» и нажмите {mouse:left} по комнате.",
+      "say": "Возьмите «Крышу» и нажмите {mouse:left} по комнате.\nДом сразу накроется крышей.",
       "point": ["tool:Крыша", "view"],
       "done": { "house": "roof", "n": 1, "ground": true },
       "show": [{ "cmd": "house", "op": "roof", "at": [-176, -16] }]
     },
     {
-      "say": "Возьмите «Лестницу», зажмите {mouse:left} на земле и тяните к двери, снизу вверх.",
+      "say": "Возьмите «Лестницу», зажмите {mouse:left} на земле и тяните к двери.\nСтупеньки пойдут снизу вверх.",
       "point": ["tool:Лестница", "view"],
       "done": { "house": "stair", "n": 1, "ground": true, "to_door": true },
       "show": [{ "cmd": "house", "op": "stair", "a": [-176, -260], "b": [-176, -170], "door": true }]

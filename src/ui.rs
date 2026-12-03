@@ -3367,7 +3367,9 @@ fn ui_system(
     if actions.last_ui != u.toast_src {
         u.toast_src = actions.last_ui.clone();
         // plain confirmations stay in the status line; a refusal is easy to miss there
-        if let Some(m) = actions.last_ui.as_ref().filter(|m| *m != "Готово" && !m.starts_with("Снимок сохранён")) {
+        // nor said twice: once by the pointer is enough
+        let by_pointer = |m: &String| u.mode_note.as_ref().is_some_and(|n| m.ends_with(&n.text));
+        if let Some(m) = actions.last_ui.as_ref().filter(|m| *m != "Готово" && !m.starts_with("Снимок сохранён") && !by_pointer(m)) {
             u.toast = Some((m.clone(), std::time::Instant::now()));
         }
     }
@@ -3962,7 +3964,7 @@ fn ui_system(
         actions.ui_report["build_kind"] = serde_json::json!(build_ui.kind.code());
         actions.ui_report["work_mode"] = serde_json::json!(view.mode.def().code);
         actions.ui_report["mode_tools"] = serde_json::json!(if view.mode == crate::modes::Mode::All { Vec::new() } else { crate::modes::tools(view.mode, simple && !u.mode_more).iter().map(|d| d.id).collect::<Vec<_>>() });
-        actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code)})));
+        actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
         actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
     }
 

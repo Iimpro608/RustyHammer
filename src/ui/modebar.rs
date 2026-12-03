@@ -271,6 +271,13 @@ const NOTE_FOR: f32 = 6.0;
 /// that lands on a note that just appeared there goes through to the view.
 const REST_S: f32 = 0.25;
 
+impl Note {
+    /// Where it was put, once drawn.
+    pub fn at(&self) -> Option<egui::Pos2> {
+        self.at
+    }
+}
+
 pub fn say(world: &mut World, text: String, go: Option<Mode>) {
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
         say_ui(&mut u, text, go);
@@ -286,7 +293,8 @@ pub fn say_ui(u: &mut UiState, text: String, go: Option<Mode>) {
 pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
     let Some(n) = u.mode_note.as_mut() else { return };
     let pointer = ctx.pointer_latest_pos();
-    let at = *n.at.get_or_insert_with(|| pointer.filter(|p| view.contains(*p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
+    // a pointer over a panel puts the note at the view's edge next to it
+    let at = *n.at.get_or_insert_with(|| pointer.map(|p| view.clamp(p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
     let over = egui::Id::new("mode_note");
     if ctx.memory(|m| m.area_rect(over.with("go"))).is_some_and(|r| pointer.is_some_and(|p| r.contains(p))) {
         n.since = std::time::Instant::now();

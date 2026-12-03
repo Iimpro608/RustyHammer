@@ -58,6 +58,7 @@ enum Pick {
     Server,
     People,
     Journal,
+    Content,
     Admin,
     Upload,
     Password,
@@ -207,6 +208,7 @@ pub fn menu(ui: &mut egui::Ui) {
             item(ui, "server", "Подключиться к серверу…", true, "К постоянному серверу: адрес, имя и пароль", Pick::Server);
         } else {
             item(ui, "people", "Люди и адрес", true, "Кто подключён и по какому адресу", Pick::People);
+            item(ui, "content", "Общее содержимое…", v.online, "Модели, материалы и звуки, которые люди поставили на карту и которые приходят всем: размер и кто добавил", Pick::Content);
             if v.server {
                 item(ui, "journal", "Кто что сделал", v.online, "Посмотреть историю изменений карты", Pick::Journal);
                 if v.owner {
@@ -266,6 +268,7 @@ fn on_pick(world: &mut World, ctx: &egui::Context, p: Pick) {
             r.dlg = Some(Dlg::Join);
         }),
         Pick::People => world.resource_mut::<Room>().panel = true,
+        Pick::Content => crate::collab::content::open_list(world),
         Pick::Journal => { ctx.data_mut(|d| d.insert_temp(egui::Id::new("srvwin_open_journal"), true)); }
         Pick::Admin => { ctx.data_mut(|d| d.insert_temp(egui::Id::new("srvwin_open_admin"), true)); }
         Pick::Server => world.resource_scope(|world, mut r: Mut<Room>| srvui::open_server(world, &mut r)),

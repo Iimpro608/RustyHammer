@@ -604,6 +604,7 @@ fn main() {
     input::add(&mut app);
     collab::client::add(&mut app);
     collab::room::add(&mut app);
+    collab::content::add(&mut app);
     collab::srvwin::add(&mut app);
     perf::add(&mut app);
     if !offscreen {

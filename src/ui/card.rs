@@ -112,7 +112,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         ui.label(theme::faint("Свойства выбранной вещи — после Esc или в «Выбор»."));
         return;
     }
-    if sel.ids.is_empty() && crate::groundsel::card(ui, &u.icons, actions, &mut u.extra.cmds) {
+    if sel.ids.is_empty() && crate::groundsel::card(ui, &u.icons, actions, &mut u.extra.cmds, c.lib.map(|l| &l.vfs)) {
         return;
     }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {

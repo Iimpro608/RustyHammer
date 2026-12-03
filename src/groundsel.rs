@@ -33,19 +33,58 @@ const POWER: u32 = 3;
 /// A vertex of the base material this far from the base blend counts as painted by the brush.
 const PAINTED: f64 = 8.0;
 
-/// The ready materials of the card: the stock grounds of «Новая карта». Its sand and snow are blends written into
-/// the map's own project folder, so they are not offered for a map that may have none.
-pub const READY: [(&str, &str); 4] = [("Трава", "NATURE/BLENDDIRTGRASS001A"), ("Земля", "NATURE/BLENDDIRTDIRT001A"), ("Грязь", "NATURE/BLENDMUDMUD001A"), ("Камень", "NATURE/BLENDROCKDIRT008C")];
+use crate::app::newmap::{GROUNDS, GroundPreset};
 
 /// Which of a ready blend's two textures is the ground (0 the first, 255 the second), from «Новая карта».
 fn ready_alpha(material: &str) -> Option<f64> {
-    crate::app::newmap::GROUNDS.iter().find(|g| !g.material.is_empty() && g.material.eq_ignore_ascii_case(material)).map(|g| g.alpha)
+    crate::app::newmap::preset_of(material).map(|g| g.alpha)
+}
+
+/// The material of ready ground `key` for the open map. Sand and snow are the map's own blends, as «Новая карта»
+/// makes them: the file goes into the map's resources folder (beside the map when it has no project) unless it is
+/// there already, under any name a new map gives it.
+fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static GroundPreset), String> {
+    let g = GROUNDS.iter().find(|g| g.key == key).ok_or_else(|| format!("ground: {} (not {key})", GROUNDS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")))?;
+    if g.own.is_none() {
+        return Ok((g.material.to_string(), g));
+    }
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
+    let Some(root) = vfs.project_root() else {
+        return Err(format!("«{}» — это свой материал карты, его файл кладётся в папку ресурсов карты, а у этой карты её нет. Сохраните карту в файл и выберите снова.", g.label));
+    };
+    let map = world.resource::<Editor>().doc.path.clone();
+    let own = match world.get_resource::<crate::app::project::ProjectState>().and_then(|p| p.cur.clone()) {
+        Some(l) => crate::content::own_name(&l, &map),
+        None => format!("rh_{}", crate::content::import::slug(&map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())),
+    };
+    let want = format!("{own}/ground_{key}");
+    let tail = format!("/ground_{key}.vmt");
+    let have = vfs.project_files().into_iter().map(|(rel, _)| rel).filter(|r| r.starts_with("materials/rh_") && r.ends_with(&tail)).map(|r| r["materials/".len()..r.len() - 4].to_string()).filter(|m| crate::app::newmap::preset_of(m).is_some_and(|p| p.key == key)).collect::<Vec<_>>();
+    if have.iter().any(|m| *m == want) {
+        return Ok((want, g));
+    }
+    if let Some(m) = have.into_iter().next() {
+        return Ok((m, g));
+    }
+    if crate::app::newmap::ensure_own(&root, &want, g)? {
+        crate::wlog!("земля: свой материал {want} в {}", root.display());
+        crate::content::rescan(world);
+    }
+    Ok((want, g))
+}
+
+/// The material a request names: a ready ground by its key, or any material.
+fn wanted(world: &mut World, r: &GroundReq) -> Result<String, String> {
+    match r.ground.as_deref().filter(|k| !k.is_empty()) {
+        Some(k) => ground_material(world, k).map(|(m, _)| m),
+        None => r.material.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).ok_or_else(|| "material или ground".into()),
+    }
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
 pub struct GroundReq {
-    /// info, select (brush; all; add), clear, material (material, painted), ask_delete (on), delete, lay_open (on),
-    /// lay (material).
+    /// info, select (brush; all; add), clear, material (ground or material, painted), ask_delete (on), delete,
+    /// lay_open (on), lay (ground or material).
     pub op: String,
     #[serde(default)]
     pub brush: Option<u64>,
@@ -55,6 +94,9 @@ pub struct GroundReq {
     pub add: bool,
     #[serde(default)]
     pub material: Option<String>,
+    /// A ready ground of «Новая карта» by key: grass, dirt, mud, sand, rock, snow.
+    #[serde(default)]
+    pub ground: Option<String>,
     /// material: also the squares the brush put on another blend, and the brush's paint wiped.
     #[serde(default)]
     pub painted: Option<bool>,
@@ -94,7 +136,7 @@ pub struct GroundSel {
     pub ask: bool,
     /// «и закрашенное тоже» on the card.
     pub painted_too: bool,
-    /// «Положить землю» is open, with the chosen ready material.
+    /// «Положить землю» is open, with the chosen ready ground (index into GROUNDS).
     pub lay: Option<usize>,
     /// What the last change said (the card shows it until the selection changes).
     pub note: Option<String>,
@@ -111,6 +153,13 @@ pub struct GroundSel {
     note_rev: u64,
     /// The brushes' revision the selection was last checked against.
     pruned: u64,
+}
+
+impl GroundReq {
+    /// The ready ground asked for is one of the map's own blends.
+    pub fn own_blend(&self) -> bool {
+        self.ground.as_deref().is_some_and(|k| GROUNDS.iter().any(|g| g.key == k && g.own.is_some()))
+    }
 }
 
 impl GroundSel {
@@ -369,9 +418,12 @@ pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
         }
         "clear" => clear(world),
         "material" => {
-            let m = r.material.clone().filter(|m| !m.trim().is_empty()).ok_or("material")?;
+            if !selected(world) {
+                return Err("выберите землю".into());
+            }
+            let m = wanted(world, &r)?;
             let painted = r.painted.unwrap_or(world.resource::<GroundSel>().painted_too);
-            set_material(world, m.trim(), painted)?;
+            set_material(world, &m, painted)?;
         }
         "painted" => world.resource_mut::<GroundSel>().painted_too = r.on.unwrap_or(true),
         "ask_delete" => {
@@ -387,8 +439,8 @@ pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
             world.resource_mut::<GroundSel>().lay = on.then_some(0);
         }
         "lay" => {
-            let m = r.material.clone().unwrap_or_else(|| READY[0].1.to_string());
-            lay(world, &m)?;
+            let r = if r.ground.is_none() && r.material.is_none() { GroundReq { ground: Some(GROUNDS[0].key.into()), ..r } } else { r };
+            lay(world, &r)?;
         }
         o => return Err(format!("unknown ground op {o}")),
     }
@@ -456,7 +508,7 @@ fn set_material(world: &mut World, material: &str, painted: bool) -> Result<(), 
     }
     let n = touched.len();
     crate::sculpt::write_as(world, &touched, None, "Материал земли");
-    let name = READY.iter().find(|r| r.1.eq_ignore_ascii_case(material)).map_or_else(|| crate::ui::matrow::short(material), |r| r.0.to_string());
+    let name = crate::app::newmap::preset_of(material).map_or_else(|| crate::ui::matrow::short(material), |g| g.label.to_string());
     say(world, format!("Материал «{name}»: {}", crate::names::count(n, "кусок", "куска", "кусков")));
     Ok(())
 }
@@ -568,8 +620,8 @@ fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
     Some((out, top))
 }
 
-/// Flat ground in `material` where the plan finds none, one undo step; the new ground is selected.
-fn lay(world: &mut World, material: &str) -> Result<(), String> {
+/// Flat ground of the asked material where the plan finds none, one undo step; the new ground is selected.
+fn lay(world: &mut World, r: &GroundReq) -> Result<(), String> {
     let Some((tiles, top)) = lay_plan(world) else {
         return Err("Не нашёл, где у этой карты края: землю целиком кладут на карте из «Новой карты». Здесь нарисуйте её — «Новый рельеф».".into());
     };
@@ -577,6 +629,8 @@ fn lay(world: &mut World, material: &str) -> Result<(), String> {
         return Err("Земля уже лежит по всей карте".into());
     }
     crate::disp_new::budget(world.get_resource::<Terrain>().map_or(0, |t| t.patches.len()), tiles.len())?;
+    let material = wanted(world, r)?;
+    let material = material.as_str();
     let alpha = ready_alpha(material).unwrap_or(0.0);
     let mut solids = Vec::new();
     for r in &tiles {
@@ -875,12 +929,25 @@ struct Shown {
 
 // ------------------------------------------------------------------------------------------ card
 
+/// Ground tiles in the card and in «Положить землю»: the height of «Новая карта»'s.
+const TILE_H: f32 = 88.0;
+const SWATCH_H: f32 = 44.0;
+
+/// The lit tile of the ground row for material `base`: a ready ground's, else the own one with its name.
+fn lit_tile(base: &str) -> (Option<usize>, Option<&str>) {
+    match crate::app::newmap::preset_of(base) {
+        Some(g) => (GROUNDS.iter().position(|x| x.key == g.key), None),
+        None if base.is_empty() => (None, None),
+        None => (Some(GROUNDS.len()), Some(base)),
+    }
+}
+
 fn metres(u: f64) -> String {
     format!("{} м", crate::names::num(u / crate::tools::UNITS_PER_M as f64, 0))
 }
 
 /// The card of the selected ground; false when no ground is selected.
-pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut Vec<Cmd>) -> bool {
+pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut Vec<Cmd>, vfs: Option<&std::sync::Arc<crate::vfs::Vfs>>) -> bool {
     let Some(Some(s)) = ui.ctx().data(|d| d.get_temp::<Option<Shown>>(egui::Id::new(VIEW))) else { return false };
     let v = &s.view;
     let push = |actions: &mut Actions, r: GroundReq| actions.push(Action::GroundSel(r));
@@ -917,10 +984,25 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
         let painted = s.painted_too;
         let tip = crate::cmds::fill("Меняется вся выбранная земля разом, одним шагом; {key:edit.undo} — назад");
         let then = move |m: String| Action::GroundSel(GroundReq { op: "material".into(), material: Some(m), painted: Some(painted), ..Default::default() });
-        let cur = v.base.clone();
-        if let Some(k) = crate::ui::matrow::row(ui, "", "ground:look", &READY, &cur, &tip, then) {
-            push(actions, GroundReq { op: "material".into(), material: Some(READY[k].1.into()), painted: Some(painted), ..Default::default() });
+        let (lit, own) = lit_tile(&v.base);
+        let w = ui.available_width() - 12.0;
+        let (clicked, own_resp) = crate::ui::newmap::ground_row(ui, "ground:look", w, TILE_H, SWATCH_H, false, lit, own, vfs);
+        if let Some(resp) = own_resp {
+            resp.on_hover_text(match own {
+                Some(m) => format!("{m}
+Нажмите — выбрать другой в окне материалов"),
+                None => "Свой материал: любой из окна материалов — игры, наборов или свой".to_string(),
+            });
         }
+        match clicked {
+            // a lit own blend is asked again: a copied map may carry another map's blend name with no file of its own
+            Some(crate::ui::newmap::GroundClick::Ready(k)) if lit != Some(k) || GROUNDS[k].own.is_some() => {
+                push(actions, GroundReq { op: "material".into(), ground: Some(GROUNDS[k].key.into()), painted: Some(painted), ..Default::default() });
+            }
+            Some(crate::ui::newmap::GroundClick::Own) => crate::ui::matrow::ask("ground:look", then),
+            _ => {}
+        }
+        ui.label(theme::faint(tip.as_str()));
         if v.other > 0 || v.dabs > 0 {
             let squares = if v.other > 0 { format!(", а {} в другой краске останутся как есть", crate::names::count(v.other, "кусок", "куска", "кусков")) } else { String::new() };
             let r = ui.label(theme::faint(format!("Где вы красили кистью, краска останется: на этой земле она станет второй краской нового материала{squares}.")));
@@ -968,7 +1050,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
 
 // ------------------------------------------------------------------------------------------ questions
 
-fn windows(mut contexts: EguiContexts, mut g: ResMut<GroundSel>, mut actions: ResMut<Actions>) -> Result {
+fn windows(mut contexts: EguiContexts, mut g: ResMut<GroundSel>, mut actions: ResMut<Actions>, lib: Option<Res<crate::assets::Lib>>) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if g.ask && !g.ids.is_empty() {
         let v = g.view.clone();
@@ -1047,23 +1129,27 @@ fn windows(mut contexts: EguiContexts, mut g: ResMut<GroundSel>, mut actions: Re
                 return;
             }
             ui.label(format!("Ровная земля ляжет по карте везде, где её сейчас нет: {}.", crate::names::count(v.can_lay, "кусок", "куска", "кусков")));
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Вид:");
-                for (i, (name, _)) in READY.iter().enumerate() {
-                    let b = ui.selectable_label(pick == i, *name);
-                    theme::mark(ui.ctx(), format!("ground:lay:{i}"), b.rect);
-                    if b.clicked() {
-                        pick = i;
-                    }
+            ui.label("Какая земля:");
+            let (clicked, own) = crate::ui::newmap::ground_row(ui, "ground:lay", 440.0, TILE_H, SWATCH_H, false, Some(pick), None, lib.as_ref().map(|l| &l.vfs));
+            if let Some(resp) = own {
+                resp.on_hover_text("Свой материал: любой из окна материалов — игры, наборов или свой");
+            }
+            match clicked {
+                Some(crate::ui::newmap::GroundClick::Ready(k)) => pick = k,
+                Some(crate::ui::newmap::GroundClick::Own) => {
+                    // the material window cannot open over this question: it closes, the pick lays the ground
+                    crate::ui::matrow::ask("ground:lay", |m| Action::GroundSel(GroundReq { op: "lay".into(), material: Some(m), ..Default::default() }));
+                    close = true;
                 }
-            });
+                None => {}
+            }
             ui.label(theme::faint("Ровная, как в «Новой карте». Холмы потом — «Лепить» или «Рельеф из картинки высот…»."));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let b = ui.button(egui::RichText::new("Положить").strong());
                 theme::mark(ui.ctx(), "ground:lay:yes", b.rect);
                 if b.clicked() {
-                    actions.push(Action::GroundSel(GroundReq { op: "lay".into(), material: Some(READY[pick].1.into()), ..Default::default() }));
+                    actions.push(Action::GroundSel(GroundReq { op: "lay".into(), ground: GROUNDS.get(pick).map(|g| g.key.into()), ..Default::default() }));
                     close = true;
                 }
                 let c = ui.button("Отмена");
@@ -1081,4 +1167,29 @@ fn windows(mut contexts: EguiContexts, mut g: ResMut<GroundSel>, mut actions: Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::newmap::{CUSTOM, own_material};
+
+    /// The card and «Положить землю» offer the grounds of «Новая карта», in its order, and a ground set from a
+    /// tile lights that same tile again, whatever map name its own blend carries.
+    #[test]
+    fn ground_choices_are_the_new_maps() {
+        let keys: Vec<&str> = GROUNDS.iter().map(|g| g.key).collect();
+        assert_eq!(keys, ["grass", "dirt", "mud", "sand", "rock", "snow"]);
+        for (k, g) in GROUNDS.iter().enumerate() {
+            let req = GroundReq { op: "material".into(), ground: Some(g.key.into()), ..Default::default() };
+            assert_eq!(req.own_blend(), g.own.is_some(), "{}", g.key);
+            let m = if g.own.is_some() { own_material("Старое поле", g.key) } else { g.material.to_string() };
+            assert_eq!(lit_tile(&m), (Some(k), None), "{}", g.key);
+            assert_eq!(lit_tile(&m.to_ascii_uppercase()), (Some(k), None), "{}", g.key);
+            assert_eq!(ready_alpha(&m), Some(g.alpha), "{}", g.key);
+        }
+        assert_eq!(lit_tile("nature/grassfloor002a"), (Some(GROUNDS.len()), Some("nature/grassfloor002a")));
+        assert_eq!(lit_tile(""), (None, None));
+        assert_eq!(CUSTOM, "custom");
+    }
 }

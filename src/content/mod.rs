@@ -232,7 +232,7 @@ pub fn add(app: &mut App) {
     app.add_systems(bevy_egui::EguiPrimaryContextPass, crate::ui::resources::windows);
 }
 
-fn own_name(l: &crate::app::project::Located, map: &Path) -> String {
+pub(crate) fn own_name(l: &crate::app::project::Located, map: &Path) -> String {
     let n = if l.proj.name.trim().is_empty() { map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { l.proj.name.clone() };
     format!("rh_{}", import::slug(&n))
 }
@@ -327,7 +327,7 @@ fn library_items(vfs: &Vfs) -> Vec<crate::catalog::Item> {
 }
 
 /// Reads the folder again and tells everything that lists content.
-fn rescan(world: &mut World) {
+pub(crate) fn rescan(world: &mut World) {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return };
     vfs.rescan_project();
     vfs.set_library(library::mounted());

@@ -35,7 +35,7 @@ pub mod guide;
 pub(crate) mod handles;
 pub(crate) mod lift;
 pub(crate) mod more;
-mod newmap;
+pub(crate) mod newmap;
 mod nogame;
 mod ortho;
 pub(crate) mod overlay;

@@ -38,6 +38,8 @@ rodio = { version = "0.22", default-features = false }
 lzma-rs = "0.3"
 # TLS for a standing shared-editing server: ring provider, no C toolchain beyond what ring builds
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# SHA-256 of shared content files (the same ring rustls uses)
+ring = "0.17"
 rfd = { version = "0.15", default-features = false }
 winit = { version = "0.30", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }

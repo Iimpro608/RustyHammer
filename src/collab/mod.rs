@@ -11,6 +11,7 @@ pub mod server;
 pub mod srvwin;
 mod srvui;
 pub mod sha;
+pub mod store;
 pub mod tls;
 
 pub use client::active;

@@ -57,7 +57,7 @@ pub fn run_headless(args: &[String]) -> i32 {
     };
     let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 6).unwrap_or_else(proto::new_code);
     let backups = crate::app::files::backups_dir(&std::path::absolute(&map).unwrap_or(map.clone()));
-    let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, keep_backups: crate::app::files::DEFAULT_BACKUPS, any_port, save_every: 0, access: Access::Code, server_name: String::new() }) {
+    let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, keep_backups: crate::app::files::DEFAULT_BACKUPS, any_port, save_every: 0, access: Access::Code, server_name: String::new(), content: Default::default() }) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("общая правка не началась: {e}");

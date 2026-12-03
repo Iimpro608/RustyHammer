@@ -1640,13 +1640,32 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 let room_gone = gone.len() > 1;
                 let mut gone = plinth::deleted(&c.parts, &gone);
                 let mut add = Vec::new();
+                // the plinth picked itself goes although walls stand on it: they reach down to where it reached
+                let mut lowered = Vec::new();
+                let mut plinth_gone = false;
+                if let Part::Slab(s) = &f.built.part {
+                    if s.kind == "found" && !room_gone && !gone.contains(&e) {
+                        plinth_gone = true;
+                        gone.push(e);
+                        for w in plinth::riders(&c.parts, e) {
+                            let Some(x) = c.parts.iter().find(|x| x.ent == w) else { continue };
+                            let Part::Wall(mut wall) = x.built.part.clone() else { continue };
+                            wall.bottom = wall.bottom.min(s.z0);
+                            lowered.push((w, Built { part: Part::Wall(wall), group: x.built.group.clone() }));
+                        }
+                    }
+                }
                 for (e, b) in plinth::kept_alone(&c.parts, &gone) {
                     gone.push(e);
                     add.push(b);
                 }
                 // `gone` already holds the shared wall: it is written again in the room it still closes
                 add.extend(room::kept_shared(&c.parts, &gone).into_iter().map(|x| x.1));
-                let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
+                for (w, b) in lowered {
+                    gone.push(w);
+                    add.push(b);
+                }
+                let label = if room_gone { "Убрать комнату" } else if plinth_gone { "Убрать цоколь" } else { "Убрать постройку" };
                 (plan(&c.parts, &gone, add)?, label)
             };
             let n = p.neighbours;
@@ -2972,7 +2991,7 @@ fn hole_fits_but(s: &parts::Slab, h: &[V2], skip: Option<usize>) -> Result<(), S
     Ok(())
 }
 
-/// The built floor or ceiling under the cursor, with the point where the ray meets its face (its top
+/// The built floor, ceiling or plinth under the cursor, with the point where the ray meets its face (its top
 /// seen from above, its underside from below). Holes count as the slab, so one can be picked.
 fn slab_under(world: &World, ray: &Ray3d) -> Option<(u64, parts::Slab, V2, f64)> {
     let (o, d) = ray_src(ray);
@@ -2983,7 +3002,7 @@ fn slab_under(world: &World, ray: &Ray3d) -> Option<(u64, parts::Slab, V2, f64)>
     let mut best: Option<(f64, &Found, &parts::Slab, V2)> = None;
     for f in &world.resource::<BuiltCache>().parts {
         let Part::Slab(s) = &f.built.part else { continue };
-        if s.kind == "found" || brushes.is_some_and(|b| f.solids.iter().all(|x| b.hidden.contains(x))) {
+        if brushes.is_some_and(|b| f.solids.iter().all(|x| b.hidden.contains(x))) {
             continue;
         }
         let t = ((if d[2] < 0.0 { s.z1 } else { s.z0 }) - o[2]) / d[2];

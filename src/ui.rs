@@ -132,7 +132,7 @@ impl Tool {
             Tool::Rotate => ("Повернуть", "{mouse:drag} за кольцо — повернуть; Ctrl — без шага"),
             Tool::Place(_) => ("Поставить", "{mouse:left} по земле, {mouse:wheel} — поворот, выше — потом стрелкой вверх, Esc — хватит"),
             Tool::Light => ("Свет", "{mouse:left} — поставить источник, выше или ниже — потом стрелкой, Esc — хватит"),
-            Tool::Thing => ("Игровые", "{mouse:left} по месту — поставить выбранную вещь, R — повернуть, Esc — хватит"),
+            Tool::Thing => ("Объекты", "{mouse:left} по месту — поставить выбранный объект, R — повернуть, Esc — хватит"),
             Tool::Prefab(_) => ("Заготовка", "{mouse:left} по земле или стене — поставить копию, R — повернуть, Esc — хватит"),
             Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле — рассыпать; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "{mouse:drag} по земле — стереть; мазок — один шаг отмены"),
@@ -2590,6 +2590,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             match k.key {
                 _ if matches!(mount, crate::things::Mount::Zone(_)) => {
                     let crate::things::Mount::Zone(s) = mount else { unreachable!() };
+                    let s = if !other && crate::things::mech_of(k).is_some() { crate::things::turned(s, a[1]) } else { s };
                     things::draw_zone_ghost(&mut gizmos, o, s, a[1], if other { "" } else { k.key }, c);
                 }
                 _ if other => {

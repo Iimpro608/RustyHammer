@@ -574,10 +574,11 @@ pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
                 _ => None,
             };
             if chip_icon(ui, u, icon, &format!("make:{}", m.key), &label, false, m.what) {
-                actions.push(Action::Mech(MechReq::Make { kind: m.key.into(), ids: None }));
+                actions.push(Action::Mech(MechReq::Make { kind: m.key.into(), ids: None, lo: None, hi: None }));
             }
         }
     });
+    super::things::any_class_block(ui, u, actions);
     let r = theme::chip(ui, &u.icons, None, "Приставить лестницу…", None, false);
     named(ui, "mech:ladder", &r);
     if super::cutout::taken(&r.on_hover_text(crate::cmds::fill("Лестница, по которой лезут вверх по этой стене: зажмите {mouse:left} у низа стены и тяните вверх"))) {

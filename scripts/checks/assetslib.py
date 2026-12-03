@@ -14,7 +14,7 @@ W = os.environ.get('RH_ASSETS_SB') or SB + '/sbassets'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
 FILES = W + '/files'
-BUILT = SB + '/assetstarget/release/rusty-hammer.exe'
+BUILT = os.environ.get('WF_EXE') or SB + '/assetstarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfassets.exe'
 PORTS = range(27980, 28000)
 

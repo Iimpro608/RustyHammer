@@ -108,7 +108,7 @@ try:
     rep = ed.call(cmd='ui')
     check(rep.get('tool') in ('Thing', 'thing') or (rep.get('thing') or {}).get('kind') is not None, f'«Игровые объекты» from the catalogue chip takes the tool: {rep.get("tool")}')
     wait(lambda: ((ed.call(cmd='ui').get('thing') or {}).get('fgd') or 0) > 300, 'the game\'s FGD read', 60)
-    for g in ('player', 'weapons', 'health', 'npc', 'zones', 'text'):
+    for g in ('player', 'weapons', 'npc', 'zones', 'doors', 'text', 'other'):
         check(ed.rect(f'thing:group:{g}') is not None, f'section {g} is shown')
     ed.shot('1_panel')
 
@@ -245,7 +245,7 @@ try:
     # «Другие объекты»: find a class by name and put it down
     ed.click('seg:Вещи', frames=4)
     ed.click('cat:game', frames=6)
-    ed.click('thing:kind:other', frames=6)
+    ed.click('thing:link:other', frames=6)
     ed.click('thing:find', frames=3)
     ed.inp({'text': 'env_shooter'}, frames=8)
     ok_o = ed.rect('thing:other:env_shooter') is not None

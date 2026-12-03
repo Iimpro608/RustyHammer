@@ -1208,9 +1208,63 @@ impl Conn {
     }
 }
 
+/// Positions further out than this are no map's: the compilers and the game work well inside it.
+pub const COORD_LIMIT: f64 = 32768.0;
+
+/// One keyvalue's numbers: none may be NaN or infinite (a transform built from it breaks the view), and a
+/// position, a plane point or a box corner stays within [`COORD_LIMIT`].
+fn numbers_ok(k: &str, v: &str) -> Result<(), String> {
+    let spaced: String = v.chars().map(|c| if matches!(c, '(' | ')' | '[' | ']' | '{' | '}') { ' ' } else { c }).collect();
+    let far = matches!(k.to_ascii_lowercase().as_str(), "origin" | "plane" | "mins" | "maxs" | "startposition");
+    for n in spaced.split_whitespace().filter_map(|s| s.parse::<f64>().ok()) {
+        if !n.is_finite() {
+            return Err(format!("«{k}»: число без значения ({v})"));
+        }
+        if far && n.abs() > COORD_LIMIT {
+            return Err(format!("«{k}»: место далеко за краем карты ({v})"));
+        }
+    }
+    Ok(())
+}
+
+/// [`numbers_ok`] for every `"key" "value"` line of a block's text.
+fn text_numbers_ok(t: &str) -> Result<(), String> {
+    for line in t.lines() {
+        let parts: Vec<&str> = line.trim().split('"').collect();
+        if parts.len() >= 5 && parts[0].is_empty() {
+            numbers_ok(parts[1], parts[3])?;
+        }
+    }
+    Ok(())
+}
+
+/// What an editor sends, checked before it goes into a map: the shape of the text ([`valid_shape`]) and the
+/// numbers in it. The server refuses a change that fails; an editor receiving one leaves it out.
+pub fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
+    valid_shape(key, st)?;
+    let kv_ok = |kv: &[(String, String)]| kv.iter().try_for_each(|(k, v)| numbers_ok(k, v));
+    match st {
+        NetState::Ent(Some(e)) => kv_ok(&e.kv).and_then(|_| text_numbers_ok(&e.subs)),
+        NetState::Head(Some(h)) => kv_ok(&h.kv),
+        NetState::Solid(Some(t), owner) => {
+            text_numbers_ok(t)?;
+            match owner {
+                crate::doc::SolidOwner::New { kv, .. } => kv_ok(kv),
+                _ => Ok(()),
+            }
+        }
+        NetState::World(Some(v)) => match key {
+            NetKey::World(k) => numbers_ok(k, v),
+            _ => Ok(()),
+        },
+        NetState::Cordons(Some(t)) => text_numbers_ok(t),
+        _ => Ok(()),
+    }
+}
+
 /// Text an editor sends must leave a map every program can read: a brush is one closed `solid` block with
 /// its own id, an entity's child text closes every block it opens.
-fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
+fn valid_shape(key: &NetKey, st: &NetState) -> Result<(), String> {
     let closed = |t: &str| {
         let mut d = 0i32;
         for line in t.lines() {
@@ -1505,5 +1559,61 @@ y".into()))).is_err());
         assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid.clone()), owner)).is_err());
         let owner = crate::doc::SolidOwner::New { id: 10, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() };
         assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid), owner)).is_ok());
+    }
+
+    #[test]
+    fn numbers_without_a_value_or_far_off_the_map_are_refused() {
+        let lamp = |o: &str| {
+            let mut e = crate::doc::Ent { kv: Vec::new(), subs: String::new() };
+            e.set("classname", "light");
+            e.set("origin", o);
+            e
+        };
+        for bad in ["NaN 0 0", "0 inf 0", "0 0 1e400", "40000 0 0", "0 -99999 0"] {
+            assert!(valid_state(&NetKey::Ent(7), &NetState::Ent(Some(lamp(bad)))).is_err(), "{bad}");
+        }
+        assert!(valid_state(&NetKey::Ent(7), &NetState::Ent(Some(lamp("-16000 12000.5 64")))).is_ok());
+        let mut turned = lamp("0 0 0");
+        turned.set("angles", "0 nan 0");
+        assert!(valid_state(&NetKey::Ent(7), &NetState::Ent(Some(turned))).is_err());
+        let solid = |plane: &str, dist: &str| {
+            format!("solid
+{{
+	\"id\" \"9\"
+	side
+	{{
+		\"id\" \"10\"
+		\"plane\" \"{plane}\"
+		dispinfo
+		{{
+			distances
+			{{
+				\"row0\" \"{dist}\"
+			}}
+		}}
+	}}
+}}
+")
+        };
+        let owner = crate::doc::SolidOwner::World;
+        let ok = "(0 0 0) (64 0 0) (64 64 0)";
+        assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid(ok, "0 4.5 8")), owner.clone())).is_ok());
+        assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid(ok, "0 NaN 8")), owner.clone())).is_err());
+        assert!(valid_state(&NetKey::Solid(9), &NetState::Solid(Some(solid("(0 0 0) (99999 0 0) (64 64 0)", "0")), owner)).is_err());
+        let area = |maxs: &str| format!("cordons
+{{
+	cordon
+	{{
+		box
+		{{
+			\"mins\" \"(0 0 0)\"
+			\"maxs\" \"{maxs}\"
+		}}
+	}}
+}}
+");
+        assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(64 64 64)")))).is_ok());
+        assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(inf 64 64)")))).is_err());
+        assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(64 64 50000)")))).is_err());
     }
 }

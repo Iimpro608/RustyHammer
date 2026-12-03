@@ -143,6 +143,12 @@ fn window<'a>(ctx: &egui::Context, title: &'a str, id: &str, width: f32) -> egui
         .constrain_to(area)
 }
 
+// A non-resizable window sizes to last frame's content, so a list that grows after a reply
+// would stay squeezed into the old height without a floor here.
+fn list_floor(ctx: &egui::Context) -> f32 {
+    (theme::work_rect().intersect(ctx.viewport_rect()).height() - 200.0).clamp(120.0, 600.0)
+}
+
 fn mark(ui: &egui::Ui, name: &str, r: egui::Response) -> egui::Response {
     let rect = r.rect.intersect(ui.clip_rect());
     if rect.is_positive() {
@@ -429,7 +435,7 @@ impl Journal {
                 if changed { self.reload(); }
             });
             if let Some(s) = &self.note { ui.label(theme::dim(s)); }
-            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).min_scrolled_height(list_floor(ui.ctx())).show(ui, |ui| {
                 if self.waiting.is_some() || self.next.is_some() { loading(ui); }
                 else if self.rows.is_empty() && self.note.is_none() {
                     ui.label(match (self.who.is_some(), self.thing.is_some()) {
@@ -545,7 +551,7 @@ impl Admin {
                 open = !button(ui, "admin:close", "Закрыть").clicked();
             });
             let page = if self.code.is_some() { "code" } else if self.confirm.is_some() { "confirm" } else { "people" };
-            egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, true]).min_scrolled_height(list_floor(ui.ctx())).show(ui, |ui| {
                 if let Some((ok, text)) = &self.note {
                     let line = egui::RichText::new(text);
                     ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).wrap());

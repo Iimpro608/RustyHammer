@@ -183,6 +183,8 @@ try:
     check(not any(len(w) == 12 and w.isupper() for w in str(A.st()).replace('"', ' ').replace("'", ' ').split()), 'the code is not in the status')
     fit(A, '8_invite_code')
     A.click('admin:invite:done')
+    until('people list back', lambda: A.rect('admin:role:1'), 10)
+    fit(A, '8b_after_done')
     users = (A.st().get('people') or {}).get('users') or []
     k = next((i for i, u in enumerate(users) if u['name'] == 'Боря'), None)
     check(k is not None, f'Боря is in the list: {[u["name"] for u in users]}')

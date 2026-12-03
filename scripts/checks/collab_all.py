@@ -1,4 +1,4 @@
-"""«Править вместе»: the rows of the shared-editing matrix in one run, a headless server and two editors on a small
+"""«Онлайн»: the rows of the shared-editing matrix in one run, a headless server and two editors on a small
 map with ground, everything on 127.0.0.1 and ports above 42000.
 
 Real input in both editors; every row is asserted in the other editor's document (by fingerprint and by what the

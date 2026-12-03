@@ -1563,7 +1563,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     if matches!(&action, Action::App(crate::app::AppReq::OpenShared { .. })) {
         if !client::is_shared_copy(world, &action) { return None; }
     } else if crate::collab::active(world) && replaces_map(&action) {
-        finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+        finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
         return None;
     }
     if let Some(text) = crate::drop::refuses(world, &action) {

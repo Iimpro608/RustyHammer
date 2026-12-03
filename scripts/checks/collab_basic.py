@@ -1,4 +1,4 @@
-"""«Править вместе», срез 1: a headless server and two editors on one map, real input in editor A.
+"""«Онлайн», срез 1: a headless server and two editors on one map, real input in editor A.
 
 Asserts in B's document and in the server's file, not in A's word: a lamp placed, moved, taken back and deleted
 in A shows in B; what A holds B cannot take; A's undo is refused once B changed the thing after A; a save

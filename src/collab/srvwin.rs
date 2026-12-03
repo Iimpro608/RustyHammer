@@ -679,7 +679,7 @@ impl Admin {
             let fixed = egui::FontFamily::Name("fingerprint".into());
             let family = if ui.fonts(|f| f.definitions().families.contains_key(&fixed)) { fixed } else { egui::FontFamily::Monospace };
             ui.label(egui::RichText::new(code).font(egui::FontId::new(22.0, family)).strong());
-            ui.add(egui::Label::new("Скажите этот код человеку. В Rusty Hammer: «Править вместе» → «Подключиться к серверу…» → «У меня код приглашения». Код действует 7 дней и только один раз. Здесь он показан только сейчас.").wrap());
+            ui.add(egui::Label::new("Скажите этот код человеку. В Rusty Hammer: «Онлайн» → «Подключиться к серверу…» → «У меня код приглашения». Код действует 7 дней и только один раз. Здесь он показан только сейчас.").wrap());
             ui.horizontal_wrapped(|ui| {
                 if button(ui, "admin:invite:copy", if self.copied { "Скопировано" } else { "Копировать" }).clicked() {
                     ui.ctx().copy_text(code.clone());

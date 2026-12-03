@@ -456,7 +456,7 @@ impl Collab {
 
     pub fn note(&mut self, s: impl Into<String>) {
         let s = sanitize(&s.into(), 300);
-        crate::wlog!("общая правка: {s}");
+        crate::wlog!("Онлайн: {s}");
         self.notes.push_back((Instant::now(), s));
         while self.notes.len() > 6 {
             self.notes.pop_front();
@@ -649,7 +649,7 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
 }
 
 pub fn not_shared_text(what: &str) -> String {
-    format!("«{what}» в общей правке пока не работает: у остальных карта разошлась бы с вашей")
+    format!("В режиме «Онлайн» действие «{what}» пока недоступно. Другие участники не увидели бы ваши изменения")
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -767,7 +767,7 @@ fn connect(addr: &str, mode: Mode, known: Option<&str>) -> Result<Connected, Str
                         Ok(s) if known.is_none() => Ok(Connected::Trust { fingerprint: s.fingerprint, changed_from: None }),
                         Ok(s) => link(s.reader, s.writer, s.raw),
                         Err(tls::ConnectError::Changed { was, now }) => Ok(Connected::Trust { fingerprint: now, changed_from: Some(was) }),
-                        Err(tls::ConnectError::NotTls(_)) => Err(format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…».")),
+                        Err(tls::ConnectError::NotTls(_)) => Err(format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Онлайн» → «Войти в комнату друга…».")),
                         Err(tls::ConnectError::Net(e)) => Err(tls_net_error(addr, &e)),
                     };
                 }
@@ -778,7 +778,7 @@ fn connect(addr: &str, mode: Mode, known: Option<&str>) -> Result<Connected, Str
     }
     let sa = parse_addr(addr)?;
     let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(6)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::ConnectionRefused => format!("По адресу {sa} никто не ждёт: общая правка там не начата или указан другой порт"),
+        std::io::ErrorKind::ConnectionRefused => format!("По адресу {sa} никто не ждёт: комната там не открыта или указан другой порт"),
         std::io::ErrorKind::TimedOut => format!("{sa} не отвечает: проверьте адрес, сеть (Hamachi, ZeroTier) и что брандмауэр у хозяина пропускает Rusty Hammer"),
         _ => format!("Не подключиться к {sa}: {e}"),
     })?;
@@ -1079,7 +1079,7 @@ pub fn request_save(world: &mut World) -> Result<Value, String> {
     allow_edit(world)?;
     let c = world.resource::<Collab>();
     if c.phase != Phase::Live {
-        return Err("Нет связи с сервером общей правки: сохранить сейчас нельзя. Изменения не пропадут — они уйдут на сервер, когда связь вернётся".into());
+        return Err("Нет связи с сервером: сохранить сейчас нельзя. Изменения не пропадут — они уйдут на сервер, когда связь вернётся".into());
     }
     c.send(&ToServer::Save);
     Ok(json!({"requested": true}))
@@ -1489,8 +1489,8 @@ fn on_msg(world: &mut World, m: ToClient) {
             }
             if mode != c.mode {
                 let text = match mode {
-                    Mode::Code => "Это комната с кодом: подключайтесь через «Подключиться к комнате…»",
-                    Mode::Accounts => "Это сервер с именами и паролями: подключайтесь через «Подключиться к серверу…»",
+                    Mode::Code => "Это комната с кодом. Выберите «Онлайн» → «Войти в комнату друга…»",
+                    Mode::Accounts => "Это сервер с именами и паролями. Выберите «Онлайн» → «Подключиться к серверу…»",
                 };
                 c.refuse(text.into());
                 return;
@@ -1503,7 +1503,7 @@ fn on_msg(world: &mut World, m: ToClient) {
             let proof = if mode == Mode::Code { proto::proof(&nonce, &c.code) } else { String::new() };
             let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof, session: c.session.clone(), resume, login: c.login.clone() };
             c.send(&hello);
-            crate::wlog!("общая правка: карта {}", c.map_name);
+            crate::wlog!("Онлайн: карта {}", c.map_name);
         }
         ToClient::Refuse { why, text } => {
             let mut c = world.resource_mut::<Collab>();
@@ -2057,7 +2057,7 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
                 };
                 let _ = tx.send(g.and_then(|_| super::server::write_durable(&path, &bytes)));
                 drop(bytes);
-                crate::wlog!("общая правка: карта получена ({size} байт)");
+                crate::wlog!("Онлайн: карта получена ({size} байт)");
                 crate::idle::wake();
             })
             .ok();
@@ -2203,7 +2203,7 @@ fn after_load(world: &mut World) {
             c.note("ваши изменения за время без связи отправлены");
         }
     }
-    crate::wlog!("общая правка: карта открыта, изменение {}", world.resource::<Collab>().seq);
+    crate::wlog!("Онлайн: карта открыта, изменение {}", world.resource::<Collab>().seq);
 }
 
 fn rollback_items(world: &mut World, items: Vec<Item>, same_map: bool) {
@@ -2998,7 +2998,7 @@ mod tests {
     fn wrong_mode_and_protocol_stop_before_login() {
         let mut world = World::new();
         for (wanted, received, version, reason) in [
-            (Mode::Accounts, Mode::Code, proto::PROTO, "Подключиться к комнате"),
+            (Mode::Accounts, Mode::Code, proto::PROTO, "Войти в комнату друга"),
             (Mode::Code, Mode::Accounts, proto::PROTO, "Подключиться к серверу"),
             (Mode::Accounts, Mode::Accounts, proto::PROTO + 1, "На сервере версия другая"),
         ] {
@@ -3019,7 +3019,7 @@ mod tests {
             proto::write_json(&mut s, &ToClient::Ping).unwrap();
         });
         let err = connect(&addr, Mode::Accounts, None).err().unwrap();
-        assert_eq!(err, format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…»."));
+        assert_eq!(err, format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Онлайн» → «Войти в комнату друга…»."));
         room.join().unwrap();
         assert_eq!(tls_net_error(&addr, "connection refused"), server_net_error(&addr, ErrorKind::ConnectionRefused));
         assert_eq!(tls_net_error(&addr, "рукопожатие TLS не закончилось вовремя"), server_net_error(&addr, ErrorKind::TimedOut));

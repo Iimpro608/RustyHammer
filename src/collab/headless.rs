@@ -1,5 +1,5 @@
 //! `rusty-hammer --serve`: a room's server alone, no window and no graphics; the editor starts one for
-//! «Начать общую правку».
+//! «Комната на моём компьютере…».
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -60,12 +60,12 @@ pub fn run_headless(args: &[String]) -> i32 {
     let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, keep_backups: crate::app::files::DEFAULT_BACKUPS, any_port, save_every: 0, access: Access::Code, server_name: String::new() }) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!("общая правка не началась: {e}");
+            eprintln!("Не удалось открыть комнату: {e}");
             return 1;
         }
     };
     eprintln!("код комнаты: {code}");
-    eprintln!("общая правка: слушаю {bind}:{}", h.port);
+    eprintln!("Онлайн: слушаю {bind}:{}", h.port);
     // a line `stop` on the input saves and ends; without an input this waits for the process to be killed
     let mut line = String::new();
     loop {

@@ -1,0 +1,39 @@
+{
+  "id": "copy",
+  "title": "Копия и удаление вещи",
+  "about": "Выбрать бочку, сделать копию рядом и убрать лишнее",
+  "minutes": 2,
+  "picture": "act_copy",
+  "map": { "size": "small", "ground": "grass", "time": "day" },
+  "setup": [
+    { "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [192, 96, 0], "ground": true },
+    { "cmd": "select", "clear": true }
+  ],
+  "tools": [],
+  "steps": [
+    {
+      "say": "Нажмите {mouse:left} по бочке — она выделится.",
+      "point": ["view"],
+      "done": { "picked": "oildrum" },
+      "show": [{ "cmd": "select", "model": "oildrum" }],
+      "ghost": [{ "cmd": "ring", "at": [192, 96, 24], "ground": true }]
+    },
+    {
+      "say": "Нажмите {key:sel.duplicate} — рядом встанет копия.\nТак же копируются блоки и постройки.",
+      "point": ["view"],
+      "done": { "model": "oildrum", "n": 2 },
+      "ghost": [{ "cmd": "ring", "at": [192, 96, 24], "ground": true }]
+    },
+    {
+      "say": "Нажмите {key:sel.delete} — выбранная копия пропадёт.",
+      "point": ["view"],
+      "done": { "label": "Удаление", "n": 1 }
+    }
+  ],
+  "learned": [
+    "{key:sel.duplicate} — копия выбранного рядом",
+    "{key:sel.delete} — убрать выбранное; {key:edit.undo} вернёт"
+  ],
+  "guide": [],
+  "next": "build"
+}

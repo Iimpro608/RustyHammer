@@ -21,6 +21,7 @@ use crate::ui::{UiState, theme};
 const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/look.json"),
     include_str!("../assets/lessons/place.json"),
+    include_str!("../assets/lessons/copy.json"),
     include_str!("../assets/lessons/build.json"),
     include_str!("../assets/lessons/blocks.json"),
     include_str!("../assets/lessons/shapes.json"),

@@ -48,5 +48,5 @@
     "«Свет» → «Поставить» — фонарь"
   ],
   "guide": ["tool.place", "tool.light"],
-  "next": "build"
+  "next": "copy"
 }

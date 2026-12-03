@@ -5,7 +5,7 @@
   B) the ground's material switched to one that exists nowhere: vrad writes no light, the build fails and says
      «Свет не посчитан» naming the material.
 Needs a build without tools++ beside it (the vrad log says «Garry's Mod Edition»). Usage: newmap_gamefolder.py"""
-import glob, os, re, shutil, sys, tempfile, time
+import glob, hashlib, os, re, shutil, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 # the game's own compilers even where tools++ lies beside the tree
@@ -19,15 +19,16 @@ GM_VPK = 'phoenix_storms/trains/track_plate'
 
 
 def addon_pick():
-    """An addon's material and model, the first found."""
-    mat = mdl = None
+    """An addon's material (and the addon it is in) and model, the first found."""
+    mat = mdl = home = None
     for a in sorted(os.listdir(GM + r'\addons')):
         root = os.path.join(GM, 'addons', a)
         for f in glob.glob(root + r'\materials\**\*.vmt', recursive=True):
-            mat = mat or os.path.relpath(f, root + r'\materials')[:-4].replace('\\', '/')
+            if not mat:
+                mat, home = os.path.relpath(f, root + r'\materials')[:-4].replace('\\', '/'), a
         for f in glob.glob(root + r'\models\**\*.mdl', recursive=True):
             mdl = mdl or os.path.relpath(f, root).replace('\\', '/')
-    return mat, mdl
+    return mat, mdl, home
 
 
 def box(i, lo, hi, mat):
@@ -68,9 +69,33 @@ def logs(name):
 shutil.rmtree(MAPS, ignore_errors=True)
 shutil.rmtree(W + '/out', ignore_errors=True)
 install_copy()
-addon_mat, addon_mdl = addon_pick()
+addon_mat, addon_mdl, addon_root = addon_pick()
 print('addon material', addon_mat, 'model', addon_mdl)
 addons_before = sorted(os.listdir(GM + r'\addons'))
+
+
+def fingerprint(path):
+    """Size, modified time and a hash of the first and last MB: a write through a hard link or a junction shows."""
+    st = os.stat(path)
+    with open(path, 'rb') as f:
+        head = f.read(1 << 20)
+        f.seek(max(0, st.st_size - (1 << 20)))
+        tail = f.read()
+    return st.st_size, st.st_mtime_ns, hashlib.sha256(head + tail).hexdigest()
+
+
+# a VPK the stand-in hard-links and a file of an addon it reaches through a junction
+WATCH = [os.path.join(GM, 'garrysmod_000.vpk'), os.path.join(GM, 'addons', addon_root, 'materials', *addon_mat.split('/')) + '.vmt']
+prints = {w: fingerprint(w) for w in WATCH}
+
+
+def game_whole(tag):
+    check(sorted(os.listdir(GM + r'\addons')) == addons_before, f"{tag}: the game's addons are all there")
+    for w in WATCH:
+        check(fingerprint(w) == prints[w], f'{tag}: {os.path.basename(w)} unchanged (size, time, first and last MB)')
+    left = glob.glob(os.path.join(tempfile.gettempdir(), 'rh_gameview', f'g{e.proc.pid}-*'))
+    check(not left, f'{tag}: the stand-in game folder is gone: {left}')
+    check(not glob.glob(f'{W}/out/*/.rh_build/*'), f'{tag}: no work folder left')
 e = Ed('nmgf')
 try:
     e.settle(5)
@@ -105,9 +130,7 @@ try:
     b = B.read(f'{out}/{name}.bsp')
     check(b['lighting_ldr'] > 100_000, f'A: light data {b["lighting_ldr"]}')
     check(not glob.glob(f'{out}/.rh_build/*/.rh_game') and not glob.glob(f'{out}/.rh_build/*'), f'A: no work folder left: {glob.glob(out + "/.rh_build/*")}')
-    left = glob.glob(os.path.join(tempfile.gettempdir(), f'rhg{e.proc.pid}-*'))
-    check(not left, f'A: the stand-in game folder is gone: {left}')
-    check(sorted(os.listdir(GM + r'\addons')) == addons_before and os.path.isfile(os.path.join(GM, 'garrysmod_dir.vpk')), 'A: the game folder is whole')
+    game_whole('A')
 
     # the bare new map: only the ground takes light
     t = orig.replace(own, 'rh_nowhere/ground')
@@ -121,6 +144,7 @@ try:
     ru = (job['error'] or {}).get('ru', '')
     check(job['exit'] not in (0, None) and ru.startswith('Свет не посчитан') and 'rh_nowhere/ground' in ru, f'B: exit {job["exit"]}, said: {ru}')
     check(not (job.get('finished') or {}), 'B: not «Карта собрана»')
+    game_whole('B')
 finally:
     e.stop()
 finish()

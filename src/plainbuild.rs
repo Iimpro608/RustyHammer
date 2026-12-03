@@ -401,9 +401,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                     secs: t0.elapsed().as_secs_f64(),
                 })
             })();
-            if work.join(MARK).is_file() && work.parent().is_some_and(|p| p.ends_with(WORK)) {
-                let _ = std::fs::remove_dir_all(&work);
-            }
+            work.finish();
             *out.lock().unwrap() = Some(r);
         })
         .map_err(|e| e.to_string())?;
@@ -478,10 +476,11 @@ fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log:
         use std::os::windows::process::CommandExt;
         c.creation_flags(NO_WINDOW | if gentle { IDLE } else { BELOW_NORMAL });
     }
+    // the log first: a compiler is never left running with nobody reading it
+    let mut file = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
     CURRENT.store(child.id(), Ordering::Relaxed);
     let mut out = child.stdout.take().unwrap();
-    let mut file = std::fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let (mut line, mut lines, mut buf) = (String::new(), Vec::new(), [0u8; 4096]);
     loop {
         let n = out.read(&mut buf).unwrap_or(0);
@@ -1733,17 +1732,47 @@ const WORK: &str = ".rh_build";
 /// Marks a work folder as made by a build: only such folders are ever removed.
 const MARK: &str = ".rh_job";
 
-fn new_work(out: &Path) -> Result<PathBuf, String> {
+/// A build's work folder; its mark is held open while the build runs, so no other build sweeps it.
+struct Work {
+    dir: PathBuf,
+    mark: std::fs::File,
+}
+
+impl std::ops::Deref for Work {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Work {
+    /// The mark let go, then the folder away.
+    fn finish(self) {
+        let Work { dir, mark } = self;
+        drop(mark);
+        remove_work_dir(&dir);
+    }
+}
+
+/// Removes a work folder made by a build (a plain mark file in it, directly in a `.rh_build`), never going through
+/// a link: a stand-in game folder in it points into the game.
+fn remove_work_dir(dir: &Path) {
+    let ours = std::fs::symlink_metadata(dir.join(MARK)).is_ok_and(|m| m.is_file());
+    let Some(root) = dir.parent().filter(|p| p.ends_with(WORK)) else { return };
+    if ours {
+        if let Err(e) = crate::gameview::remove_tree(dir, root) {
+            crate::wlog!("папка сборки не убрана: {e}");
+        }
+    }
+}
+
+fn new_work(out: &Path) -> Result<Work, String> {
     let root = out.join(WORK);
     std::fs::create_dir_all(&root).map_err(|e| no_room(out, &e))?;
-    // leftovers of builds cut short by a crash or a power loss, a day old and marked as ours
+    // leftovers of builds cut short by a crash or a power loss: a day old, marked as ours, the mark held by nobody
     if let Ok(rd) = std::fs::read_dir(&root) {
-        for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
-            let old = std::fs::metadata(d.join(MARK)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
-            if old {
-                crate::gameview::remove(&d.join(crate::gameview::DIR));
-                let _ = std::fs::remove_dir_all(&d);
-            }
+        for d in rd.flatten().map(|e| e.path()).filter(|d| crate::gameview::abandoned(&d.join(MARK))) {
+            remove_work_dir(&d);
         }
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -1752,8 +1781,8 @@ fn new_work(out: &Path) -> Result<PathBuf, String> {
         // create_dir, not create_dir_all: the folder must not have existed
         match std::fs::create_dir(&d) {
             Ok(()) => {
-                std::fs::write(d.join(MARK), b"").map_err(|e| format!("{}: {e}", d.display()))?;
-                return Ok(d);
+                let mark = crate::gameview::hold(&d.join(MARK)).map_err(|e| format!("{}: {e}", d.display()))?;
+                return Ok(Work { dir: d, mark });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(no_room(out, &e)),
@@ -1781,17 +1810,14 @@ pub fn vbsp_log_name(name: &str) -> String {
 }
 
 /// The compilers' logs into the output folder, then the work folder away.
-fn close_work(work: &Path, out: &Path, name: &str) {
+fn close_work(work: Work, out: &Path, name: &str) {
     for f in ["vbsp.log", "vvis.log", "vrad.log", &format!("{name}.log"), &format!("{name}.lin")] {
         let p = work.join(f);
         if p.is_file() {
             let _ = std::fs::rename(&p, out.join(f));
         }
     }
-    if work.join(MARK).is_file() && work.parent().is_some_and(|p| p.ends_with(WORK)) {
-        crate::gameview::remove(&work.join(crate::gameview::DIR));
-        let _ = std::fs::remove_dir_all(work);
-    }
+    work.finish();
 }
 
 /// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
@@ -1848,7 +1874,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     let work = new_work(&setup.out)?;
     let base = work.join(&setup.name);
     if parts(&base.with_extension("vmf")) == parts(&source) {
-        close_work(&work, &setup.out, &setup.name);
+        close_work(work, &setup.out, &setup.name);
         return Err("сборка писала бы в файл карты".into());
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
@@ -1861,7 +1887,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         Ok(n) if n > 0 => setup.search.push(work.join(".rh_addon_models")),
         Ok(_) => {}
         Err(e) => {
-            close_work(&work, &setup.out, &setup.name);
+            close_work(work, &setup.out, &setup.name);
             return Err(e);
         }
     }
@@ -1869,7 +1895,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     let workshop = match crate::content::workshop_files(world) {
         Ok(w) => w,
         Err(e) => {
-            close_work(&work, &setup.out, &setup.name);
+            close_work(work, &setup.out, &setup.name);
             return Err(e);
         }
     };
@@ -1904,18 +1930,18 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
                 Ok(true) => {
-                    stand_in(&st, &mut setup, &work);
-                    build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref())
+                    // removed when dropped, also if the build panics
+                    let view = stand_in(&st, &mut setup, &work);
+                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
+                    drop(view);
+                    code
                 }
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
                 }
             };
-            if let Some(v) = &setup.view {
-                crate::gameview::remove(v);
-            }
-            close_work(&work, &setup.out, &setup.name);
+            close_work(work, &setup.out, &setup.name);
             let mut s = st.lock().unwrap();
             let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
             crate::wlog!("сборка «{m}» {how}{}", s.error.as_ref().and_then(|e| e.get("ru")).and_then(|x| x.as_str()).map(|e| format!(": {e}")).unwrap_or_default());
@@ -1974,41 +2000,47 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
 
 /// The game's own compilers see only their game folder: when the map brings content of its own (or the project
 /// mounts more), they get the stand-in of `gameview` instead. tools++ takes the folders as search paths.
-fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) {
+fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option<crate::gameview::StandIn> {
     if setup.search.is_empty() || setup.tools.iter().all(|t| is_pp(t)) {
-        return;
-    }
-    crate::gameview::sweep();
-    let mut why = String::new();
-    for at in crate::gameview::places(work) {
-        match crate::gameview::make(&setup.game, &setup.search, &at) {
-            Ok(()) => {
-                setup.view = Some(at);
-                return;
-            }
-            Err(e) => {
-                crate::wlog!("папка игры для сборки: {e}");
-                why = e;
-            }
-        }
-    }
-    st.lock().unwrap().lines.push(format!("программы игры не увидят свои материалы и модели карты: {why}"));
-}
-
-/// Bytes of baked light in a BSP: LDR (lump 8) and HDR (lump 53) together.
-fn light_bytes(bsp: &Path) -> Option<u64> {
-    let mut head = [0u8; 8 + 64 * 16];
-    std::fs::File::open(bsp).and_then(|mut f| f.read_exact(&mut head)).ok()?;
-    if &head[..4] != b"VBSP" {
         return None;
     }
-    let len = |i: usize| u32::from_le_bytes(head[12 + i * 16..16 + i * 16].try_into().unwrap()) as u64;
-    Some(len(8) + len(53))
+    match crate::gameview::make(&setup.game, &setup.search, work) {
+        Ok(s) => {
+            setup.view = Some(s.path().to_path_buf());
+            Some(s)
+        }
+        Err(e) => {
+            st.lock().unwrap().lines.push(format!("программы игры не увидят свои материалы и модели карты: {e}"));
+            None
+        }
+    }
+}
+
+/// Bytes of baked light in a BSP: LDR (lump 8) and HDR (lump 53) together, each lump checked to lie in the file.
+fn light_bytes(bsp: &Path) -> Result<u64, String> {
+    const HEAD: usize = 8 + 64 * 16;
+    let mut f = std::fs::File::open(bsp).map_err(|e| e.to_string())?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut head = [0u8; HEAD];
+    f.read_exact(&mut head).map_err(|_| "файл короче заголовка".to_string())?;
+    if &head[..4] != b"VBSP" {
+        return Err("это не файл карты".into());
+    }
+    let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap()) as u64;
+    let mut sum = 0;
+    for i in [8, 53] {
+        let (ofs, len) = (word(8 + i * 16), word(12 + i * 16));
+        if len > 0 && (ofs < HEAD as u64 || ofs + len > size) {
+            return Err(format!("раздел {i} выходит за файл"));
+        }
+        sum += len;
+    }
+    Ok(sum)
 }
 
 /// A light vrad bakes: the sun or a lamp of the map.
 fn has_lights(vmf: &str) -> bool {
-    vmf.lines().any(|l| {
+    vmf.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| {
         let q: Vec<&str> = l.trim().split('"').collect();
         q.len() >= 4 && q[1].eq_ignore_ascii_case("classname") && ["light", "light_spot", "light_environment"].iter().any(|c| q[3].eq_ignore_ascii_case(c))
     })
@@ -2038,8 +2070,8 @@ fn missing_materials(vbsp: &[String]) -> Vec<String> {
 
 /// vrad ran to the end and wrote no light although the map has some: the sentence for the build window. vrad (the game's
 /// and tools++ alike) does that, without a word, when vbsp did not find a material that takes light.
-fn unlit(vmf: &str, light: Option<u64>, vbsp: &[String]) -> Option<String> {
-    if light != Some(0) || !has_lights(vmf) {
+fn unlit(vmf: &str, light: u64, vbsp: &[String]) -> Option<String> {
+    if light != 0 || !has_lights(vmf) {
         return None;
     }
     let miss = missing_materials(vbsp);
@@ -2126,7 +2158,15 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     }
     let bsp = base.with_extension("bsp");
     let vmf = std::fs::read_to_string(base.with_extension("vmf")).unwrap_or_default();
-    if let Some(ru) = unlit(&vmf, light_bytes(&bsp), &vbsp_lines) {
+    let light = match light_bytes(&bsp) {
+        Ok(n) => n,
+        Err(e) => {
+            crate::wlog!("свет не проверить: {}: {e}", bsp.display());
+            st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": format!("Карта собралась, но её файл не читается ({e}), и свет в ней не проверить. Соберите снова; если повторится, откройте журнал сборки (vrad.log)."), "line": ""}));
+            return 1;
+        }
+    };
+    if let Some(ru) = unlit(&vmf, light, &vbsp_lines) {
         let line = vbsp_lines.iter().find(|l| missing_material(l).is_some()).cloned().unwrap_or_default();
         crate::wlog!("свет не посчитан: {ru}");
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
@@ -2760,19 +2800,25 @@ mod tests {
         std::fs::write(out.join("m.bsp"), b"good").unwrap();
         let a = new_work(&out).unwrap();
         let b = new_work(&out).unwrap();
-        assert_ne!(a, b);
+        let (pa, pb) = (a.dir.clone(), b.dir.clone());
+        assert_ne!(pa, pb);
+        // a build that runs is never swept, however old its mark
+        a.mark.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400)).unwrap();
+        let c = new_work(&out).unwrap();
+        assert!(pa.exists());
         std::fs::write(a.join("m.vmf"), b"cut").unwrap();
         std::fs::write(a.join("vbsp.log"), b"log").unwrap();
-        close_work(&a, &out, "m");
-        close_work(&b, &out, "m");
-        assert!(!a.exists() && !b.exists());
+        close_work(a, &out, "m");
+        close_work(b, &out, "m");
+        c.finish();
+        assert!(!pa.exists() && !pb.exists());
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"good");
         assert_eq!(std::fs::read(out.join("vbsp.log")).unwrap(), b"log");
         assert!(!out.join("m.vmf").exists());
         // a folder not made by a build is never removed
         let foreign = out.join(WORK).join("mine");
         std::fs::create_dir_all(&foreign).unwrap();
-        close_work(&foreign, &out, "m");
+        remove_work_dir(&foreign);
         assert!(foreign.exists());
         std::fs::write(out.join("n.bsp"), b"new map").unwrap();
         replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
@@ -3455,13 +3501,20 @@ mod tests {
         assert_eq!(o("slide").as_deref(), Some("32 -168 64"), "set on its brush inside");
     }
 
-    fn bsp_with_light(ldr: u32, hdr: u32) -> PathBuf {
-        let mut b = vec![0u8; 8 + 64 * 16 + 16];
+    /// A BSP header with the light lumps pointing at real payload behind it; `cut` bytes short of whole.
+    fn bsp_with_light(tag: &str, ldr: u32, hdr: u32, cut: usize) -> PathBuf {
+        const HEAD: usize = 8 + 64 * 16;
+        let mut b = vec![0u8; HEAD];
         b[..4].copy_from_slice(b"VBSP");
         b[4..8].copy_from_slice(&20u32.to_le_bytes());
-        b[12 + 8 * 16..16 + 8 * 16].copy_from_slice(&ldr.to_le_bytes());
-        b[12 + 53 * 16..16 + 53 * 16].copy_from_slice(&hdr.to_le_bytes());
-        let p = std::env::temp_dir().join(format!("rh_light_{ldr}_{hdr}_{}.bsp", std::process::id()));
+        for (lump, len) in [(8usize, ldr), (53, hdr)] {
+            let ofs = b.len() as u32;
+            b[8 + lump * 16..12 + lump * 16].copy_from_slice(&ofs.to_le_bytes());
+            b[12 + lump * 16..16 + lump * 16].copy_from_slice(&len.to_le_bytes());
+            b.extend((0..len).map(|k| (k % 251) as u8));
+        }
+        b.truncate(b.len() - cut);
+        let p = std::env::temp_dir().join(format!("rh_light_{tag}_{}.bsp", std::process::id()));
         std::fs::write(&p, b).unwrap();
         p
     }
@@ -3470,21 +3523,29 @@ mod tests {
     fn a_map_with_a_sun_and_no_light_after_vrad_is_not_done() {
         let vmf = "entity\n{\n\t\"id\" \"7\"\n\t\"classname\" \"light_environment\"\n}\n";
         let vbsp: Vec<String> = ["materialPath: c:/game/materials", "material \"rh_map/ground_snow\" not found.", "material \"RH_MAP/GROUND_SNOW\" not found.", "material \"rh_map/wall\" not found.", "Failed to find material on disk: rh_map/roof"].map(String::from).to_vec();
-        let (none, ldr, hdr) = (bsp_with_light(0, 0), bsp_with_light(4_739_072, 0), bsp_with_light(0, 1024));
-        assert_eq!(light_bytes(&none), Some(0));
-        assert_eq!(light_bytes(&ldr), Some(4_739_072));
-        assert_eq!(light_bytes(&hdr), Some(1024));
-        let ru = unlit(vmf, light_bytes(&none), &vbsp).expect("no light is said");
+        let (none, ldr, hdr) = (bsp_with_light("none", 0, 0, 0), bsp_with_light("ldr", 40_960, 0, 0), bsp_with_light("hdr", 0, 1024, 0));
+        assert_eq!(light_bytes(&none), Ok(0));
+        assert_eq!(light_bytes(&ldr), Ok(40_960));
+        assert_eq!(light_bytes(&hdr), Ok(1024));
+        // a lump past the end, a file that is no map, a short one, none at all: an error, never a pass
+        let short = bsp_with_light("short", 40_960, 0, 1);
+        assert!(light_bytes(&short).unwrap_err().contains("выходит за файл"));
+        let junk = std::env::temp_dir().join(format!("rh_light_junk_{}.bsp", std::process::id()));
+        std::fs::write(&junk, vec![b'x'; 2000]).unwrap();
+        assert!(light_bytes(&junk).is_err());
+        std::fs::write(&junk, b"VBSP").unwrap();
+        assert!(light_bytes(&junk).is_err());
+        assert!(light_bytes(Path::new("no_such.bsp")).is_err());
+        let ru = unlit(vmf, light_bytes(&none).unwrap(), &vbsp).expect("no light is said");
         assert!(ru.starts_with("Свет не посчитан"), "{ru}");
         assert!(ru.contains("«rh_map/ground_snow» и ещё 2 материала:"), "{ru}");
         // the reason unknown: said so, pointing at the log
-        assert!(unlit(vmf, Some(0), &[]).unwrap().contains("vrad.log"));
-        // light there, or nothing to light, or the BSP unreadable: no word
-        assert_eq!(unlit(vmf, light_bytes(&ldr), &vbsp), None);
-        assert_eq!(unlit(vmf, light_bytes(&hdr), &vbsp), None);
-        assert_eq!(unlit("entity\n{\n\t\"classname\" \"info_player_start\"\n}\n", Some(0), &vbsp), None);
-        assert_eq!(unlit(vmf, light_bytes(Path::new("no_such.bsp")), &vbsp), None);
-        // a material missing on a map that still got light is said as a warning
+        assert!(unlit(vmf, 0, &[]).unwrap().contains("vrad.log"));
+        // light there, or nothing to light: no word
+        assert_eq!(unlit(vmf, light_bytes(&ldr).unwrap(), &vbsp), None);
+        assert_eq!(unlit(vmf, light_bytes(&hdr).unwrap(), &vbsp), None);
+        assert_eq!(unlit("entity\n{\n\t\"classname\" \"info_player_start\"\n}\n", 0, &vbsp), None);
+        assert_eq!(unlit("// \"classname\" \"light_environment\"\n", 0, &vbsp), None);
         assert!(say_line("material \"rh_map/wall\" not found.", "").unwrap().contains("«rh_map/wall»: на поверхностях с ним не будет света"));
         assert!(say_line("Failed to find material on disk: rh_map/roof", "").unwrap().contains("«rh_map/roof»"));
         assert_eq!(missing_material("material \"x\" not found in the list"), None);
@@ -3492,7 +3553,7 @@ mod tests {
         assert_eq!(missing_material(""), None);
         assert!(has_lights("\t\"classname\" \"light\"") && has_lights("\"classname\" \"Light_Spot\""));
         assert!(!has_lights("\t\"classname\" \"light_dynamic\"") && !has_lights("\t\"targetname\" \"light\""));
-        for p in [none, ldr, hdr] {
+        for p in [none, ldr, hdr, short, junk] {
             let _ = std::fs::remove_file(p);
         }
     }

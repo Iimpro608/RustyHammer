@@ -366,6 +366,12 @@ pub struct Lessons {
     pub run: Option<Run>,
     /// A lesson waiting for its map to open.
     pub pending: Option<String>,
+    /// «Назад» on a map opened again, where undo has nothing of the lesson: a fresh map is on its way, built
+    /// up to this step from the lesson's own «Показать»; the map being left is not the one to wait for.
+    rebuild: Option<(usize, Option<std::path::PathBuf>)>,
+    /// «Показать» of the earlier steps still to run on a rebuilt map, one step at a time (a ground stroke
+    /// takes frames of its own).
+    replay: Vec<Vec<Value>>,
     /// The picker was opened from «С чего начать» on an empty map: the lesson runs on that map.
     pub here: bool,
     /// «Показать» was pressed: the step's requests, resolved against the map before they run.
@@ -1133,6 +1139,11 @@ fn track(world: &mut World, at: (usize, usize)) {
 pub fn check(world: &mut World) {
     let here = (crate::app::has_map(world) && !world.resource::<Session>().start).then(|| world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone())).flatten();
     world.resource_mut::<Lessons>().open_map = here;
+    // a map being opened comes with an empty undo: where the steps began is lost with the old one
+    if !world.get_resource::<crate::Loaded>().is_some_and(|x| x.done) {
+        world.resource_mut::<Lessons>().depth.clear();
+        return;
+    }
     drive_stroke(world);
     if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
         run_requests(world, reqs);
@@ -1141,7 +1152,9 @@ pub fn check(world: &mut World) {
     let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
         let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
-        if open && loaded && world.get_resource::<crate::editor::Editor>().is_some() {
+        let left = world.resource::<Lessons>().rebuild.as_ref().map(|r| r.1.clone());
+        let fresh = left.is_none_or(|old| old.is_none() || world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone()) != old);
+        if open && loaded && fresh && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
             l.ended = None;
@@ -1154,8 +1167,16 @@ pub fn check(world: &mut World) {
                 if !was.is_some_and(|p| p.ready) {
                     run_requests(world, setup);
                 }
-                world.resource_mut::<Lessons>().depth.clear();
-                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note: None, stray: None, stay: false });
+                let mut l = world.resource_mut::<Lessons>();
+                l.depth.clear();
+                let (step, note) = match l.rebuild.take() {
+                    Some((to, _)) => {
+                        l.replay = l.list[i].steps[..to].iter().filter(|s| s.available()).map(|s| s.show.clone()).filter(|s| !s.is_empty()).collect();
+                        (to, Some("Карта собрана заново до этого шага."))
+                    }
+                    None => (step, None),
+                };
+                l.run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note, stray: None, stay: note.is_some() });
                 save_progress(world);
             }
         }
@@ -1172,6 +1193,14 @@ pub fn check(world: &mut World) {
         world.resource_mut::<Lessons>().run = None;
         return;
     }
+    if !world.resource::<Lessons>().replay.is_empty() {
+        if world.resource::<Lessons>().stroke.is_none() {
+            let next = world.resource_mut::<Lessons>().replay.remove(0);
+            run_requests(world, next);
+        }
+        return;
+    }
+
     let Some(step) = world.resource::<Lessons>().list.get(li).and_then(|l| l.steps.get(si)).cloned() else {
         finish(world);
         return;
@@ -1190,8 +1219,22 @@ pub fn check(world: &mut World) {
             // back over the steps this build leaves out, to the last one that was on screen
             Go::Back => (0..si).rev().find(|&s| steps[s].available()).unwrap_or(si),
         };
-        if let Some(d) = world.resource::<Lessons>().depth.get(to).copied().flatten() {
-            undo_to(world, d);
+        match world.resource::<Lessons>().depth.get(to).copied().flatten() {
+            Some(d) => undo_to(world, d),
+            // the map was opened again since that step began: undo has nothing of it
+            None if to < si => {
+                let here = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+                let req = {
+                    let mut l = world.resource_mut::<Lessons>();
+                    l.rebuild = Some((to, here));
+                    l.pending = Some(l.list[li].id.clone());
+                    l.run = None;
+                    new_map_req(&l.list[li], true)
+                };
+                world.resource_mut::<Actions>().push(Action::NewMap(req));
+                return;
+            }
+            None => {}
         }
         enter(world, to, None);
         if let Some(r) = world.resource_mut::<Lessons>().run.as_mut() {
@@ -1344,14 +1387,21 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
             return;
         }
     }
+    actions.push(Action::NewMap(new_map_req(x, false)));
+}
+
+/// A fresh map for a lesson, in a folder of its own. `force` leaves the map open now without asking to save
+/// it: «Назад» drops only the step being taken back.
+fn new_map_req(x: &Lesson, force: bool) -> crate::app::newmap::NewMapReq {
     let stamp = chrono_free_stamp();
-    actions.push(Action::NewMap(crate::app::newmap::NewMapReq {
+    crate::app::newmap::NewMapReq {
         name: format!("Урок {} {stamp}", x.title.split_whitespace().next().unwrap_or("урок")),
         size: x.map.size.clone(),
         ground: x.map.ground.clone(),
         time: x.map.time.clone(),
+        force,
         ..Default::default()
-    }));
+    }
 }
 
 /// Day of the month, hours and minutes from the system clock, so each lesson map gets its own folder.

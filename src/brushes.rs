@@ -1878,6 +1878,11 @@ fn update(world: &mut World) {
 pub struct BrushViewRev(u64);
 
 fn refresh_view(world: &mut World) {
+    // the card of water drawn by points offers the ground's paints for its bank
+    let first = world.resource::<BrushSel>().ids.iter().next().copied();
+    if first.is_some_and(|id| crate::shape::card_info(world.resource::<Editor>(), id).is_some()) {
+        crate::paint::build(world);
+    }
     let key = {
         let s = world.resource::<BrushSel>();
         (s.ids.iter().copied().collect::<Vec<u64>>(), s.take_along)
@@ -2029,6 +2034,14 @@ fn refresh_view(world: &mut World) {
         let alone = s.ids.iter().next().and_then(|id| crate::shape::body(world.resource::<Editor>(), *id)).is_some_and(|own| s.ids.iter().all(|i| own.contains(i)));
         if let Some(w) = v.water.as_mut() {
             w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
+            w.material = crate::water::water_material(world);
+        }
+        // a bank takes one of the ground's own paints
+        if v.water.as_ref().is_some_and(|w| w.shape.is_some()) {
+            let paints = world.resource::<crate::paint::Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
+            if let Some(w) = v.water.as_mut() {
+                w.paints = paints;
+            }
         }
         v.road = s.ids.iter().next().filter(|_| alone && v.water.is_none()).and_then(|id| crate::shape::road_info(world.resource::<Editor>(), *id));
         if !alone {

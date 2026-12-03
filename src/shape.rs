@@ -111,8 +111,8 @@ impl Spec {
 
 /// Sets or clears (an empty name) a part's own material; the names stay plain so the record splits cleanly.
 fn set_part(m: &mut BTreeMap<String, String>, part: &str, mat: &str) -> Result<(), String> {
-    if !matches!(part, "road" | "edge") {
-        return Err(format!("у дороги нет части «{part}»"));
+    if !matches!(part, "road" | "edge" | "bank") {
+        return Err(format!("нет такой части «{part}»"));
     }
     let mat = mat.trim();
     if mat.contains([';', '=', '"']) {
@@ -120,6 +120,9 @@ fn set_part(m: &mut BTreeMap<String, String>, part: &str, mat: &str) -> Result<(
     }
     if mat.is_empty() {
         m.remove(part);
+    } else if part == "bank" {
+        // a ground paint is named as the palette names it
+        m.insert(part.to_string(), mat.to_string());
     } else {
         m.insert(part.to_string(), crate::vfs::normalize(mat).to_uppercase());
     }
@@ -210,7 +213,11 @@ impl ShapeDraw {
             level: if self.what == What::Road { None } else { self.level },
             mat: self.mat,
             edge: self.edge,
-            mats: if self.what == What::Road { self.mats.clone() } else { BTreeMap::new() },
+            mats: match self.what {
+                What::Road => self.mats.iter().filter(|(k, _)| *k != "bank").map(|(k, v)| (k.clone(), v.clone())).collect(),
+                What::Water => self.mats.iter().filter(|(k, _)| *k == "bank").map(|(k, v)| (k.clone(), v.clone())).collect(),
+                _ => BTreeMap::new(),
+            },
         }
     }
 
@@ -635,7 +642,7 @@ pub fn parse(e: &Ent) -> Option<(Spec, Vec<u64>, f64, f64)> {
             .unwrap_or_default()
             .split(';')
             .filter_map(|x| x.split_once('='))
-            .filter(|(k, v)| matches!(*k, "road" | "edge") && !v.trim().is_empty())
+            .filter(|(k, v)| matches!(*k, "road" | "edge" | "bank") && !v.trim().is_empty())
             .map(|(k, v)| (k.to_string(), v.trim().to_string()))
             .collect(),
     };
@@ -694,6 +701,8 @@ pub struct CardInfo {
     pub depth: f64,
     pub bank: usize,
     pub level: f64,
+    /// The ground paint of its bank and bed when it was given one.
+    pub paint: Option<String>,
 }
 
 pub fn card_info(ed: &Editor, id: u64) -> Option<CardInfo> {
@@ -709,7 +718,7 @@ pub fn card_info(ed: &Editor, id: u64) -> Option<CardInfo> {
         length += ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
     }
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
-    Some(CardInfo { rec: rid, closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level })
+    Some(CardInfo { rec: rid, closed: s.closed, points: s.pts.len(), length, width, depth: s.depth, bank: s.bank, level, paint: s.mats.get("bank").cloned() })
 }
 
 /// The record whose thing includes brush `id` or which is `id` itself.
@@ -916,7 +925,13 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
         crate::paint::build(world);
     }
     let pairs = world.resource::<Palette>().pairs.clone();
-    let swatch = if water { bank_swatch(world.resource::<Palette>()) } else { None };
+    // the bank the thing was given, while the ground still has that paint; otherwise the editor's pick
+    let swatch = if water {
+        let pal = world.resource::<Palette>();
+        spec.mats.get("bank").and_then(|m| pal.swatches.iter().find(|s| s.tex.eq_ignore_ascii_case(m)).map(|s| s.tex.clone())).or_else(|| bank_swatch(pal))
+    } else {
+        None
+    };
     let run = spec.depth * BANKS[spec.bank.min(2)].1;
     let b = o.bbox();
     let known = restore.as_ref().and_then(|(rid, _)| world.resource::<ShapeDraw>().originals.get(rid).cloned());
@@ -2194,7 +2209,14 @@ fn draw(d: Res<ShapeDraw>, mut g: Gizmos<ShapeLines>) {
 // card
 
 /// The floating card while drawing by points, and the segment lengths over the view.
-pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::actions::Actions, view: Option<egui::Rect>) {
+/// What the drawing panel offers for water: the map's water material and the ground's paints.
+#[derive(Default)]
+pub struct DrawLook {
+    pub water: String,
+    pub paints: Vec<(String, String)>,
+}
+
+pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::actions::Actions, view: Option<egui::Rect>, look: &DrawLook) {
     let shown = d.armed || d.sel.is_some();
     if !shown {
         return;
@@ -2283,7 +2305,15 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                             d.bank = k;
                         }
                     }
+                    if !look.paints.is_empty() {
+                        if let Some(m) = crate::water::bank_combo(ui, &look.paints, d.mats.get("bank").map(String::as_str)) {
+                            actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some("bank".into()), material: Some(m), ..Default::default() }));
+                        }
+                    }
                 });
+                if !look.water.is_empty() {
+                    crate::water::look_row(ui, actions, &look.water);
+                }
             }
             if !fence && !road { ui.horizontal(|ui| {
                 ui.label("Уровень");
@@ -2454,13 +2484,26 @@ fn sel_panel(ctx: &egui::Context, d: &ShapeDraw, view: Option<egui::Rect>) {
     });
 }
 
-pub fn overlay_system(mut contexts: EguiContexts, mut d: ResMut<ShapeDraw>, mut actions: ResMut<crate::actions::Actions>, u: Option<Res<crate::ui::UiState>>) -> Result {
+#[allow(clippy::too_many_arguments)]
+pub fn overlay_system(mut contexts: EguiContexts, mut d: ResMut<ShapeDraw>, mut actions: ResMut<crate::actions::Actions>, u: Option<Res<crate::ui::UiState>>, b: Option<Res<crate::brushes::Brushes>>, ed: Option<Res<Editor>>, pal: Option<Res<Palette>>, wd: Option<Res<crate::water::WaterDraw>>, mut look: Local<(Option<(u64, Option<String>)>, DrawLook)>) -> Result {
     if !d.armed && d.sel.is_none() {
         return Ok(());
     }
+    // read again only when the map changed: the water material is a walk over every brush
+    if d.armed && d.what == What::Water {
+        if let (Some(b), Some(ed)) = (b.as_ref(), ed.as_ref()) {
+            let first = wd.as_ref().and_then(|w| w.look.clone());
+            let key = Some((ed.revision, first.clone()));
+            if look.0 != key {
+                look.0 = key;
+                look.1.water = crate::water::material_of(b, ed, first.as_deref());
+            }
+        }
+        look.1.paints = pal.as_ref().map_or_else(Vec::new, |p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect());
+    }
     let ctx = contexts.ctx_mut()?.clone();
     let vr = u.as_ref().and_then(|u| u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2())));
-    overlay(&ctx, &mut d, &mut actions, vr);
+    overlay(&ctx, &mut d, &mut actions, vr, &look.1);
     if !d.armed {
         sel_panel(&ctx, &d, vr);
     }

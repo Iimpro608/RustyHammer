@@ -15,6 +15,10 @@ install_copy()
 vmf = make_map('rhguide', roof=False)
 SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'ui', 'toolgroups.rs')
 IDS = ['tool.select'] + re.findall(r'^\s*tm?\("([a-z._]+)"', open(SRC, encoding='utf-8').read(), re.M)
+# mechanisms have no tool of their own: the guide lists them after the strip (MECH_ITEMS in guide.rs)
+GUIDE = os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'ui', 'guide.rs')
+_mech = re.search(r'const MECH_ITEMS: [^=]*= &\[(.*?)\];', open(GUIDE, encoding='utf-8').read(), re.S)
+IDS += re.findall(r'\("(mech\.[a-z_]+)",', _mech.group(1)) if _mech else []
 
 
 def ui(ed):

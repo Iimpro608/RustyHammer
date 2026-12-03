@@ -3361,6 +3361,13 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let mat = r.material.clone().filter(|m| !m.trim().is_empty()).or_else(|| world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone())).unwrap_or_else(|| BOX_MATERIAL.to_string());
             ensure_material(world, &mat);
             let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
+            // a request from outside the tool meets the same refusals as the pointer
+            if let (Some(id), Some(n), Some(at)) = (r.brush.filter(|_| r.op == "tunnel"), r.normal, r.t) {
+                let face = world.resource::<Editor>().doc.solid(id).and_then(|t| crate::tunnel::face_facing(t, n, at));
+                if let Some(why) = face.and_then(|f| crate::build::plain::refusal(world, id, &f)) {
+                    return Err(why);
+                }
+            }
             let plan = {
                 let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
                 let id = r.brush.ok_or(format!("{}: give brush", r.op))?;

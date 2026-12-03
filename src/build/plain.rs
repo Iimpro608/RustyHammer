@@ -55,6 +55,7 @@ pub struct Slide {
 pub struct State {
     face: Option<(String, Result<Face, String>)>,
     cut: Option<(String, Result<Ready, String>)>,
+    cut_at: Option<std::time::Instant>,
     holed: Option<Holed>,
     pub slide: Option<Slide>,
     slid: Option<(V2, Result<(), String>)>,
@@ -150,7 +151,7 @@ fn entity_words(class: &str) -> String {
 }
 
 /// Why the hole does not go into block `sid` through `face`, in the words the pointer shows.
-fn refusal(world: &World, sid: u64, face: &Face) -> Option<String> {
+pub(crate) fn refusal(world: &World, sid: u64, face: &Face) -> Option<String> {
     let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
     let i = b.info.get(&sid)?;
     if world.resource::<BuiltCache>().parts.iter().any(|f| f.solids.contains(&sid)) {
@@ -303,7 +304,14 @@ pub(super) fn frame(world: &mut World, f: &Frame, want: Want) -> bool {
     let anchor = if kind.upright() { [snap_along(uv[0], f.grid, f.free), 0.0] } else { [snap_along(uv[0], f.grid, f.free), snap_along(uv[1], f.grid, f.free)] };
     let mat = world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone()).unwrap_or_else(|| crate::brushes::BOX_MATERIAL.to_string());
     let ckey = format!("{fkey}|{kind:?}|{anchor:?}|{w}|{h}|{z0}|{arch}|{leaf}|{mat}");
-    if world.resource::<BuildUi>().plain.cut.as_ref().is_none_or(|c| c.0 != ckey) {
+    // without the snap every unit of pointer travel is a new cut: on a big map that is redone at most
+    // every few frames, the shown one stays till then
+    let stale = {
+        let st = &world.resource::<BuildUi>().plain;
+        let same_face = st.cut.as_ref().is_some_and(|c| c.0.starts_with(&format!("{fkey}|{kind:?}|")));
+        f.free && same_face && st.cut_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(60))
+    };
+    if !stale && world.resource::<BuildUi>().plain.cut.as_ref().is_none_or(|c| c.0 != ckey) {
         let at = face.at(anchor);
         let req = BrushReq {
             op: "tunnel".into(),
@@ -333,10 +341,12 @@ pub(super) fn frame(world: &mut World, f: &Frame, want: Want) -> bool {
             let readout = format!("{} {} × {} · насквозь {}{}", kind.name(), fmt_len(hi[0] - lo[0]), fmt_len(hi[1] - lo[1]), fmt_len(depth), if with_leaf { " · со створкой" } else { "" });
             Ready { req, lines, readout, kind, leaf: with_leaf }
         });
-        world.resource_mut::<BuildUi>().plain.cut = Some((ckey.clone(), res));
+        let mut ui = world.resource_mut::<BuildUi>();
+        ui.plain.cut = Some((ckey.clone(), res));
+        ui.plain.cut_at = Some(std::time::Instant::now());
     }
-    let res = world.resource::<BuildUi>().plain.cut.clone().map(|c| c.1).unwrap_or_else(|| Err(String::new()));
-    say(world, f, Some(sid), res, ckey);
+    let (key, res) = world.resource::<BuildUi>().plain.cut.clone().unwrap_or_else(|| (ckey, Err(String::new())));
+    say(world, f, Some(sid), res, key);
     true
 }
 

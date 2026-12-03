@@ -381,7 +381,7 @@ fn apply(world: &mut World, label: &str, nodes: Vec<(u64, Option<Ent>)>, things:
 }
 
 /// A new rope of `kind` through `pts` (two or more), each point put on the thing in `on`.
-pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>]) -> ActionResult {
+pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>], material: Option<&str>) -> ActionResult {
     if pts.len() < 2 {
         return Err("нужны две точки: где верёвка начинается и где кончается".into());
     }
@@ -392,6 +392,7 @@ pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>]) 
         return Err("две точки верёвки почти в одном месте".into());
     }
     let k = kind(key).ok_or("вид: rope, wire, chain, cable")?;
+    let own = material.map(own_name).transpose()?.filter(|m| !m.is_empty());
     let (nodes, things, start) = {
         let mut ed = world.resource_mut::<Editor>();
         let ids: Vec<u64> = pts.iter().map(|_| ed.doc.alloc_id()).collect();
@@ -403,6 +404,9 @@ pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>]) 
         let mut nodes = Vec::new();
         for (i, p) in pts.iter().enumerate() {
             let mut e = new_node(ids[i], if i == 0 { START } else { NODE }, &tn[i], *p, k, k.slack, k.width, true);
+            if let Some(m) = &own {
+                e.set("RopeMaterial", format!("{m}.vmt"));
+            }
             if i + 1 < pts.len() {
                 e.set("NextKey", tn[i + 1].clone());
             }
@@ -420,8 +424,30 @@ pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>]) 
     Ok(json!({"rope": start[0], "ids": start}))
 }
 
-/// The rope's numbers changed on every node: sag, width, kind, wind. Nothing else of the chain is touched.
-pub fn set(world: &mut World, id: u64, slack: Option<f64>, width: Option<f64>, key: Option<&str>, wind: Option<bool>) -> ActionResult {
+/// What a change of a rope sets; `None` leaves it.
+#[derive(Default)]
+pub struct Change<'a> {
+    pub slack: Option<f64>,
+    pub width: Option<f64>,
+    pub key: Option<&'a str>,
+    pub wind: Option<bool>,
+    /// An own material from the material window; empty gives back the kind's.
+    pub material: Option<&'a str>,
+}
+
+/// A material's name as a rope node keeps it: lower case, no `materials/` and no `.vmt`.
+pub fn own_name(m: &str) -> Result<String, String> {
+    let m = crate::vfs::normalize(m.trim().trim_end_matches(".vmt").trim_end_matches(".VMT")).to_ascii_lowercase();
+    if m.contains(['"', '\n', '\r']) {
+        return Err("в имени материала не может быть кавычек".into());
+    }
+    Ok(m.trim_start_matches("materials/").to_string())
+}
+
+/// The rope's numbers changed on every node: sag, width, kind, wind, material. Nothing else of the chain is
+/// touched.
+pub fn set(world: &mut World, id: u64, c: Change) -> ActionResult {
+    let Change { slack, width, key, wind, material } = c;
     let (nodes, start) = {
         let ed = world.resource::<Editor>();
         let r = rope_of(&ed.doc, id).ok_or("это не верёвка")?;
@@ -432,6 +458,11 @@ pub fn set(world: &mut World, id: u64, slack: Option<f64>, width: Option<f64>, k
             return Err("провис и толщина — числа".into());
         }
         let k = key.map(|k| kind(k).ok_or("вид: rope, wire, chain, cable")).transpose()?;
+        // an own material that is a kind's is that kind; none at all is the kind the rope was made as
+        let own = match material.map(own_name).transpose()? {
+            Some(m) if m.is_empty() => Some(ed.doc.get(r.ids[0]).and_then(|e| e.get(MARK)).and_then(kind).unwrap_or(&KINDS[0]).material.to_string()),
+            m => m,
+        };
         let mut nodes = Vec::new();
         for (i, nid) in r.ids.iter().enumerate() {
             let mut e = ed.doc.get(*nid).cloned().ok_or("нет узла")?;
@@ -447,6 +478,9 @@ pub fn set(world: &mut World, id: u64, slack: Option<f64>, width: Option<f64>, k
                 if i == 0 && r.ours {
                     e.set(MARK, k.key);
                 }
+            }
+            if let Some(m) = &own {
+                e.set("RopeMaterial", format!("{m}.vmt"));
             }
             if let Some(w) = wind {
                 e.set("NoWind", if w { "0" } else { "1" });

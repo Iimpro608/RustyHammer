@@ -46,6 +46,7 @@ const fn it(sec: &'static str, field: &'static str, label: &'static str, note: &
 /// Every setting the window shows, in the order of the pages. The internal state in `Settings` (the
 /// first-start pick, lesson progress, what was offered or read, pinned tools, «не проблема») is not here.
 const ITEMS: &[Item] = &[
+    it("general", "lang", "Язык / Language", "", "язык language english русский английский"),
     it("general", "ui_scale", "Размер интерфейса", "", "масштаб крупнее мельче шрифт буквы кнопки"),
     it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и {key:view.palette}", "простой полный режим"),
     it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
@@ -101,7 +102,11 @@ fn find_words(find: &str) -> Vec<String> {
 }
 
 fn found(item: &Item, words: &[String]) -> bool {
-    !words.is_empty() && super::extra::words_match(&format!("{} {} {}", item.label, crate::mouse::words(item.note), item.words), words)
+    let mut text = format!("{} {} {}", item.label, crate::mouse::words(item.note), item.words);
+    if crate::lang::en() {
+        text = format!("{text} {} {} {}", crate::lang::tr(item.label), crate::mouse::words(&crate::lang::tr(item.note)), crate::lang::tr(item.words));
+    }
+    !words.is_empty() && super::extra::words_match(&text, words)
 }
 
 /// Every field of a section back to its first-start value.
@@ -133,6 +138,13 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             if (*zoom - 1.0).abs() > 1e-3 {
                 let r = ui.add(egui::Label::new(RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0)).wrap());
                 theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
+            }
+        }
+        "lang" => {
+            // each name in its own language, so either one finds it
+            let cells = [Cell::new("Русский", "settings:lang:0"), Cell::new("English", "settings:lang:1")];
+            if let Some(k) = prop::choice(ui, "settings_lang", &cells, Some(if crate::lang::en() { 1 } else { 0 })) {
+                s.lang = Some(if k == 0 { "ru" } else { "en" }.into());
             }
         }
         "simple" => {

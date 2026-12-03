@@ -1,0 +1,527 @@
+//! The interface language. The Russian text stays in the code as written and is the source; English comes
+//! from `assets/lang/en.json`, keyed by the Russian string as the editor builds it. A string the dictionary
+//! does not know yet shows in Russian, so new text from any branch compiles and works before it is translated.
+//!
+//! Text is caught in three places: where egui lays out any text (a hook in the vendored epaint), where hint
+//! tokens `{key:…}` / `{mouse:…}` are filled (so a sentence is translated whole, with its tokens), and in
+//! [`plural`]. A dictionary key with `{}` is a pattern: a laid-out line built by `format!` matches it and the
+//! filled parts are translated on their own (a number stays, a name the dictionary knows is translated).
+//!
+//! In Russian every entry point returns at once: the editor behaves exactly as without this module.
+//! `scripts/i18n.py` lists the Russian strings of the code that have no entry yet.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use bevy_egui::egui::epaint::text::{ByteIndex, LayoutJob, LayoutSection};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Ru,
+    En,
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Ru => "ru",
+            Lang::En => "en",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Lang> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ru" | "rus" | "russian" => Some(Lang::Ru),
+            "en" | "eng" | "english" => Some(Lang::En),
+            _ => None,
+        }
+    }
+}
+
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+pub fn en() -> bool {
+    LANG.load(Ordering::Relaxed) == 1
+}
+
+pub fn set(l: Lang) {
+    if l == Lang::En {
+        dict();
+    }
+    LANG.store(if l == Lang::En { 1 } else { 0 }, Ordering::Relaxed);
+}
+
+/// The language a run starts in. The saved choice wins; then `WF_LANG`. Without either: Russian when the
+/// editor is driven through the control port (checks read Russian text) or when it was used before this
+/// setting existed (its settings file is there); on a first start, English unless Windows speaks Russian.
+pub fn initial(saved: Option<&str>, settings_existed: bool) -> (Lang, bool) {
+    if let Some(l) = saved.and_then(Lang::parse) {
+        return (l, false);
+    }
+    if let Some(l) = std::env::var("WF_LANG").ok().as_deref().and_then(Lang::parse) {
+        return (l, false);
+    }
+    if settings_existed || std::env::args().any(|a| a == "--control") {
+        return (Lang::Ru, false);
+    }
+    (if system_is_russian() { Lang::Ru } else { Lang::En }, true)
+}
+
+#[cfg(windows)]
+fn system_is_russian() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    // primary language id of the display language; 0x19 is Russian
+    (unsafe { GetUserDefaultUILanguage() } & 0x3ff) == 0x19
+}
+
+#[cfg(not(windows))]
+fn system_is_russian() -> bool {
+    std::env::var("LANG").map(|l| l.starts_with("ru")).unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+
+struct Pat {
+    /// Literal text around the `{}` of the key: one more than there are blanks.
+    pieces: Vec<String>,
+    en: String,
+    /// Letters of the key outside its blanks: the most specific of several matching patterns wins.
+    weight: usize,
+    /// Russian letters of the key: a key like «{} из {}» matches far too much, so it counts only when the
+    /// whole line comes out English.
+    cyr: usize,
+}
+
+#[derive(Default)]
+struct Dict {
+    exact: HashMap<String, Option<String>>,
+    pats: Vec<Pat>,
+    plural: HashMap<String, (String, String)>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct File {
+    #[serde(default)]
+    plural: HashMap<String, String>,
+    #[serde(default)]
+    text: serde_json::Map<String, serde_json::Value>,
+}
+
+const BUILT_IN: &str = include_str!("../assets/lang/en.json");
+
+fn dict() -> &'static Dict {
+    static D: OnceLock<Dict> = OnceLock::new();
+    D.get_or_init(|| {
+        // WF_LANG_FILE: a dictionary being edited, read without a rebuild
+        let text = std::env::var_os("WF_LANG_FILE").and_then(|p| std::fs::read_to_string(p).ok());
+        parse(text.as_deref().unwrap_or(BUILT_IN))
+    })
+}
+
+fn parse(text: &str) -> Dict {
+    let f: File = match serde_json::from_str(text) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::wlog!("словарь языка не прочитан: {e}");
+            File::default()
+        }
+    };
+    let mut d = Dict::default();
+    for (k, v) in f.plural {
+        let mut it = v.split('|');
+        if let (Some(one), Some(other)) = (it.next(), it.next()) {
+            d.plural.insert(k, (one.to_string(), other.to_string()));
+        }
+    }
+    for (k, v) in f.text {
+        let v = v.as_str().map(str::to_string);
+        if k.contains("{}") {
+            let Some(en) = v else { continue };
+            let pieces: Vec<String> = k.split("{}").map(str::to_string).collect();
+            // two blanks side by side cannot be told apart; a key of blanks only would match anything
+            if pieces[1..pieces.len() - 1].iter().any(|p| p.is_empty()) || !has_cyrillic(&k) {
+                continue;
+            }
+            let weight = pieces.iter().map(|p| p.chars().count()).sum();
+            let cyr = k.chars().filter(|c| ('\u{0400}'..='\u{04FF}').contains(c)).count();
+            d.pats.push(Pat { pieces, en, weight, cyr });
+        } else {
+            d.exact.insert(k, v);
+        }
+    }
+    d.pats.sort_by(|a, b| b.weight.cmp(&a.weight));
+    d
+}
+
+pub fn has_cyrillic(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn memo() -> &'static Mutex<HashMap<String, Option<String>>> {
+    static M: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// The English of `s` in English, `s` itself otherwise or when the dictionary has nothing for it.
+pub fn tr(s: &str) -> Cow<'_, str> {
+    if !en() || !has_cyrillic(s) {
+        return Cow::Borrowed(s);
+    }
+    match lookup(s) {
+        Some(t) => Cow::Owned(t),
+        None => Cow::Borrowed(s),
+    }
+}
+
+/// [`tr`] that says whether anything was found.
+fn lookup(s: &str) -> Option<String> {
+    if let Some(v) = memo().lock().ok().and_then(|m| m.get(s).cloned()) {
+        return v;
+    }
+    let r = translate(s, 0);
+    if let Ok(mut m) = memo().lock() {
+        // texts with a changing number (a counter, a distance while dragging) are new each frame
+        if m.len() > 40_000 {
+            m.clear();
+        }
+        m.insert(s.to_string(), r.clone());
+    }
+    r
+}
+
+/// The Russian form after a number in Russian; in English the dictionary's pair for these three forms,
+/// singular for exactly one. A triple not in the dictionary stays Russian.
+pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    if en() {
+        if let Some((s, p)) = dict().plural.get(&format!("{one}|{few}|{many}")) {
+            return if n == 1 { s.as_str() } else { p.as_str() };
+        }
+    }
+    let (d, h) = (n % 10, n % 100);
+    if d == 1 && h != 11 {
+        one
+    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
+        few
+    } else {
+        many
+    }
+}
+
+const DEPTH: u8 = 4;
+
+fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// An exact entry, also for the same words in another case: the code lowercases a title to put it inside a
+/// sentence, or uppercases a section heading. The English gets the same change.
+fn exact(d: &Dict, s: &str) -> Option<Option<String>> {
+    if let Some(v) = d.exact.get(s) {
+        return Some(v.clone());
+    }
+    let first = s.chars().next()?;
+    let letters = || s.chars().filter(|c| c.is_alphabetic());
+    if letters().count() > 1 && letters().all(|c| c.is_uppercase()) {
+        return d.exact.get(&upper_first(&s.to_lowercase())).map(|v| v.as_ref().map(|t| t.to_uppercase()));
+    }
+    if first.is_lowercase() {
+        return d.exact.get(&upper_first(s)).map(|v| v.as_ref().map(|t| lower_first(t)));
+    }
+    if first.is_uppercase() {
+        return d.exact.get(&lower_first(s)).map(|v| v.as_ref().map(|t| upper_first(t)));
+    }
+    None
+}
+
+fn translate(s: &str, depth: u8) -> Option<String> {
+    let d = dict();
+    if let Some(v) = exact(d, s) {
+        return v;
+    }
+    if depth > DEPTH {
+        return None;
+    }
+    // hint chips laid out as glyphs: translate the sentence with its tokens, then draw English chips
+    if let Some(tokens) = crate::mouse::unfill(s) {
+        return translate(&tokens, depth + 1).map(|t| crate::mouse::fill(&t));
+    }
+    if s.contains('\n') {
+        let mut any = false;
+        let lines: Vec<String> = s
+            .split('\n')
+            .map(|l| match has_cyrillic(l).then(|| translate(l, depth + 1)).flatten() {
+                Some(t) => {
+                    any = true;
+                    t
+                }
+                None => l.to_string(),
+            })
+            .collect();
+        return any.then(|| lines.join("\n"));
+    }
+    // decoration around the words: icons, bullets, a colon, an ellipsis, spaces
+    let (pre, core, post) = split_decor(s);
+    if !core.is_empty() && core.len() < s.len() {
+        if let Some(t) = exact(d, core) {
+            return t.map(|t| format!("{pre}{t}{post}"));
+        }
+    }
+    if let Some(t) = by_pattern(d, s, depth) {
+        return Some(t);
+    }
+    if !core.is_empty() && core.len() < s.len() {
+        if let Some(t) = by_pattern(d, core, depth) {
+            return Some(format!("{pre}{t}{post}"));
+        }
+    }
+    // a name with a count or a note in brackets after it: «Блоки (12)»
+    if let Some(open) = s.rfind(" (").filter(|_| s.ends_with(')')) {
+        let (head, tail) = (&s[..open], &s[open + 2..s.len() - 1]);
+        let h = translate(head, depth + 1);
+        let t = has_cyrillic(tail).then(|| translate(tail, depth + 1)).flatten();
+        if h.is_some() || t.is_some() {
+            return Some(format!("{} ({})", h.unwrap_or_else(|| head.to_string()), t.unwrap_or_else(|| tail.to_string())));
+        }
+    }
+    // text put together from sentences or parts: each part alone
+    for sep in [" · ", ". ", " — ", "; ", ": ", ", "] {
+        if let Some((a, b)) = split_once_outside_quotes(s, sep) {
+            let ta = has_cyrillic(a).then(|| translate(a, depth + 1)).flatten();
+            let tb = has_cyrillic(b).then(|| translate(b, depth + 1)).flatten();
+            if ta.is_some() || tb.is_some() {
+                let a = ta.unwrap_or_else(|| a.to_string());
+                let b = tb.unwrap_or_else(|| b.to_string());
+                return Some(format!("{a}{sep}{b}"));
+            }
+        }
+    }
+    None
+}
+
+fn split_once_outside_quotes<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
+    let mut level = 0i32;
+    for (i, c) in s.char_indices() {
+        match c {
+            '«' | '“' => level += 1,
+            '»' | '”' => level -= 1,
+            _ => {}
+        }
+        if level <= 0 && s[i..].starts_with(sep) {
+            let (a, b) = (&s[..i], &s[i + sep.len()..]);
+            if !a.trim().is_empty() && !b.trim().is_empty() {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+fn is_decor(c: char) -> bool {
+    c.is_whitespace()
+        || ('\u{E000}'..='\u{F8FF}').contains(&c)
+        || c.is_ascii_digit()
+        || matches!(c, '≈' | '±' | '%' | '(' | ')' | '[' | ']' | '•' | '·' | '—' | '–' | '-' | ':' | '…' | '.' | ',' | ';' | '!' | '?' | '›' | '‹' | '→' | '←' | '↑' | '↓' | '▸' | '▾' | '▴' | '▶' | '◀' | '✓' | '✔' | '✗' | '✕' | '×' | '★' | '☆' | '⚠' | '●' | '○' | '■' | '□' | '+' | '*' | '#' | '>' | '<' | '=' | '|' | '/')
+}
+
+fn split_decor(s: &str) -> (&str, &str, &str) {
+    let start = s.char_indices().find(|(_, c)| !is_decor(*c)).map_or(s.len(), |(i, _)| i);
+    let end = s.char_indices().rev().find(|(_, c)| !is_decor(*c)).map_or(start, |(i, c)| i + c.len_utf8());
+    if end <= start {
+        return (s, "", "");
+    }
+    (&s[..start], &s[start..end], &s[end..])
+}
+
+fn by_pattern(d: &Dict, s: &str, depth: u8) -> Option<String> {
+    for p in &d.pats {
+        if let Some(caps) = match_pieces(&p.pieces, s) {
+            let t = fill_en(&p.en, &caps, depth);
+            if p.cyr >= 6 || !has_cyrillic(&t) {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
+
+fn match_pieces<'a>(pieces: &[String], s: &'a str) -> Option<Vec<&'a str>> {
+    let first = &pieces[0];
+    let last = &pieces[pieces.len() - 1];
+    if !s.starts_with(first.as_str()) || s.len() < first.len() + last.len() || !s.ends_with(last.as_str()) {
+        return None;
+    }
+    let mut caps = Vec::with_capacity(pieces.len() - 1);
+    let mut at = first.len();
+    let end = s.len() - last.len();
+    for mid in &pieces[1..pieces.len() - 1] {
+        let rel = s.get(at..end)?.find(mid.as_str())?;
+        caps.push(&s[at..at + rel]);
+        at += rel + mid.len();
+    }
+    if at > end {
+        return None;
+    }
+    caps.push(&s[at..end]);
+    // a blank holds something: an empty capture means the literal around it matched by chance
+    if caps.iter().any(|c| c.is_empty()) {
+        return None;
+    }
+    Some(caps)
+}
+
+/// `{0}`, `{1}` — the captures by place; `{}` — the next one; `{0|one|other}` — the word for the number in
+/// capture 0.
+fn fill_en(en: &str, caps: &[&str], depth: u8) -> String {
+    let sub = |i: usize| -> String {
+        let c = caps.get(i).copied().unwrap_or("");
+        if has_cyrillic(c) { translate(c, depth + 1).unwrap_or_else(|| c.to_string()) } else { c.to_string() }
+    };
+    let mut out = String::with_capacity(en.len() + 16);
+    let mut next = 0usize;
+    let mut rest = en;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open + 1..];
+        let Some(close) = tail.find('}') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let inner = &tail[..close];
+        let mut parts = inner.split('|');
+        let head = parts.next().unwrap_or("");
+        let idx = if head.is_empty() {
+            let i = next;
+            next += 1;
+            Some(i)
+        } else {
+            head.parse::<usize>().ok()
+        };
+        match (idx, inner.contains('|')) {
+            (Some(i), false) => out.push_str(&sub(i)),
+            (Some(i), true) => {
+                let (one, other) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                out.push_str(if number_is_one(caps.get(i).copied().unwrap_or("")) { one } else { other });
+            }
+            // `{key:…}` and anything else that is not a blank stays as written
+            (None, _) => {
+                out.push('{');
+                out.push_str(inner);
+                out.push('}');
+            }
+        }
+        rest = &tail[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn number_is_one(s: &str) -> bool {
+    let digits: String = s.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit() || *c == ',' || *c == '.').collect();
+    digits == "1"
+}
+
+// ---------------------------------------------------------------------------------------------------------
+
+fn span(a: usize, b: usize) -> std::ops::Range<ByteIndex> {
+    ByteIndex(a)..ByteIndex(b)
+}
+
+fn bytes(s: &LayoutSection) -> std::ops::Range<usize> {
+    s.byte_range.start.0..s.byte_range.end.0
+}
+
+/// The epaint hook: every text egui lays out. A text field's own text (laid out keeping its trailing spaces,
+/// which only `TextEdit` does) is the user's and stays as typed.
+pub fn hook(job: &LayoutJob) -> Option<LayoutJob> {
+    if !en() || job.keep_trailing_whitespace || !has_cyrillic(&job.text) {
+        return None;
+    }
+    if job.sections.len() <= 1 {
+        let t = lookup(&job.text)?;
+        let mut j = job.clone();
+        j.sections = job.sections.iter().map(|s| LayoutSection { byte_range: span(0, t.len()), ..s.clone() }).collect();
+        j.text = t;
+        return Some(j);
+    }
+    // several formats in one text: each part alone when every part is known, else the whole sentence in the
+    // first part's format
+    let parts: Vec<Option<String>> = job.sections.iter().map(|s| job.text.get(bytes(s)).filter(|p| has_cyrillic(p)).map(|p| lookup(p))).map(|o| o.flatten()).collect();
+    let all = job.sections.iter().zip(&parts).all(|(s, p)| p.is_some() || !has_cyrillic(job.text.get(bytes(s)).unwrap_or("")));
+    if !all {
+        if let Some(t) = lookup(&job.text) {
+            let mut j = job.clone();
+            let first = job.sections[0].clone();
+            j.sections = vec![LayoutSection { byte_range: span(0, t.len()), ..first }];
+            j.text = t;
+            return Some(j);
+        }
+        if parts.iter().all(Option::is_none) {
+            return None;
+        }
+    }
+    let mut j = job.clone();
+    j.text = String::with_capacity(job.text.len());
+    j.sections.clear();
+    for (s, p) in job.sections.iter().zip(parts) {
+        let piece = p.unwrap_or_else(|| job.text.get(bytes(s)).unwrap_or("").to_string());
+        let start = j.text.len();
+        j.text.push_str(&piece);
+        j.sections.push(LayoutSection { byte_range: span(start, j.text.len()), ..s.clone() });
+    }
+    Some(j)
+}
+
+pub fn install() {
+    bevy_egui::egui::epaint::text::set_text_hook(hook);
+}
+
+/// The word between two keys of one command: «Ctrl+K или F3».
+pub fn or() -> &'static str {
+    if en() { " or " } else { " или " }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(json: &str) -> Dict {
+        parse(json)
+    }
+
+    #[test]
+    fn patterns_fill_numbers_names_and_plurals() {
+        let d = with(r#"{"text": {"Выделено {} из {}": "{0} of {1} {1|thing|things} selected", "Дом": "House", "Группа «{}»": "Group “{0}”"}}"#);
+        assert_eq!(by_pattern(&d, "Выделено 3 из 1", 0).unwrap(), "3 of 1 thing selected");
+        assert_eq!(by_pattern(&d, "Выделено 3 из 21", 0).unwrap(), "3 of 21 things selected");
+        assert!(by_pattern(&d, "Выделено  из 2", 0).is_none());
+        assert_eq!(match_pieces(&d.pats.iter().find(|p| p.en.starts_with("Group")).unwrap().pieces, "Группа «Дом»").unwrap(), vec!["Дом"]);
+    }
+
+    #[test]
+    fn decoration_is_kept_around_the_words() {
+        assert_eq!(split_decor("  • Блоки: "), ("  • ", "Блоки", ": "));
+        assert_eq!(split_decor("…"), ("…", "", ""));
+        assert_eq!(split_once_outside_quotes("Окно «А. Б» открыто. Дальше", ". "), Some(("Окно «А. Б» открыто", "Дальше")));
+    }
+
+    #[test]
+    fn russian_plural_forms_stay_when_russian() {
+        assert_eq!(plural(1, "блок", "блока", "блоков"), "блок");
+        assert_eq!(plural(3, "блок", "блока", "блоков"), "блока");
+        assert_eq!(plural(11, "блок", "блока", "блоков"), "блоков");
+        assert!(number_is_one("1") && !number_is_one("11") && !number_is_one("1,5"));
+    }
+}

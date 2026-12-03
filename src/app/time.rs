@@ -140,15 +140,7 @@ pub fn count(n: usize) -> String {
 
 /// Russian plural: 1 вещь, 2 вещи, 5 вещей.
 pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let m10 = n % 10;
-    let m100 = n % 100;
-    if m10 == 1 && m100 != 11 {
-        one
-    } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
-        few
-    } else {
-        many
-    }
+    crate::lang::plural(n, one, few, many)
 }
 
 #[cfg(test)]

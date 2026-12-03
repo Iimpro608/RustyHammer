@@ -2029,7 +2029,16 @@ const SETTING_WORDS: &[(&str, &str)] = &[
 ];
 
 /// Every word of the query starts some word of the text; better when they start the label.
+/// In English the label and words are matched as shown too, so either language finds a command.
 fn score(q: &[String], label: &str, words: &str) -> Option<i32> {
+    let ru = score_in(q, label, words);
+    if !crate::lang::en() {
+        return ru;
+    }
+    ru.max(score_in(q, &crate::lang::tr(label), &crate::lang::tr(words)))
+}
+
+fn score_in(q: &[String], label: &str, words: &str) -> Option<i32> {
     let l = label.to_lowercase();
     let w = words.to_lowercase();
     let lw: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
@@ -2244,7 +2253,7 @@ pub fn key_matches(s: &Settings, find: &str) -> KeyRows {
             .iter()
             .filter(|d| super::keybind::in_group(d, g))
             .map(|d| (cmds::keys_text(d.cmd, s), d))
-            .filter(|(k, d)| fits(format!("{k} {} {}", d.label, d.words)))
+            .filter(|(k, d)| fits(if crate::lang::en() { format!("{k} {} {} {} {}", d.label, d.words, crate::lang::tr(d.label), crate::lang::tr(d.words)) } else { format!("{k} {} {}", d.label, d.words) }))
             .map(|(k, d)| (k, d.label))
             .collect();
         out.push((g.0, rows));

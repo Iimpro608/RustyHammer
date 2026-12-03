@@ -466,6 +466,9 @@ fn bar(
     // inside the 3D view: over the side panel it would hide the card under it
     let zoom = ctx.zoom_factor();
     let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
+    if icons.as_ref().is_some_and(|s| s.stale(&ctx)) {
+        *icons = None;
+    }
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
     // instead of pushed back over it
@@ -482,13 +485,18 @@ fn bar(
         (Some(prev), Some(row)) if short && at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
+    // a bar wider than the view starts at its left edge, not past it
+    let at = egui::pos2(at.x.max(room.min.x + 4.0), at.y);
     egui::Area::new(bar_id)
         .order(egui::Order::Middle)
         .fixed_pos(at)
         .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                let line = ui.horizontal(|ui| {
+                // the bar's width with short names on one row, from the last frame it was laid out that way
+                let short_id = egui::Id::new("light_bar_short");
+                let narrow = short && ui.ctx().data(|d| d.get_temp::<f32>(short_id)).is_some_and(|w| w > room.width() - 8.0);
+                let bar_row = |ui: &mut egui::Ui| {
                     let name = |m: Mode, s: &'static str| if short { s } else { m.label() };
                     let items = [
                         (Icon::Sky, name(Mode::Flat, "Ровный"), "«Ровный свет» — свет редактора: всё видно одинаково"),
@@ -552,9 +560,13 @@ fn bar(
                             check.open = !check.open;
                         }
                     }
-                });
+                };
+                // past even the short names the view is narrower than the bar: it goes on in a second row
+                let line = if narrow { ui.set_max_width(room.width() - 20.0); ui.horizontal_wrapped(bar_row) } else { ui.horizontal(bar_row) };
                 if !short {
                     ui.ctx().data_mut(|d| d.insert_temp(full_id, line.response.rect.width() + 14.0));
+                } else if !narrow {
+                    ui.ctx().data_mut(|d| d.insert_temp(short_id, line.response.rect.width() + 14.0));
                 }
                 // the fog lives in things' fields: a sculpt dab or a block edit leaves it, and the map's load time
                 // tells maps apart

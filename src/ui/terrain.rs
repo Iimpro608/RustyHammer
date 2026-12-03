@@ -191,7 +191,10 @@ pub fn label(
             let cp = egui::pos2(c.x / u.zoom, c.y / u.zoom);
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "wheel_said".into()));
             let g = painter.layout_no_wrap(said.clone(), egui::FontId::proportional(15.0), theme::ACCENT);
-            let r = egui::Rect::from_min_size(cp + egui::vec2(18.0, -34.0), g.size() + egui::vec2(16.0, 8.0));
+            let size = g.size() + egui::vec2(16.0, 8.0);
+            let v = theme::view_rect();
+            let at = cp + egui::vec2(18.0, -34.0);
+            let r = egui::Rect::from_min_size(egui::pos2(at.x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), at.y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0)), size);
             painter.rect(r, 6, theme::OVER_VIEW, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             painter.galley(r.min + egui::vec2(8.0, 4.0), g, theme::ACCENT);
             theme::mark(&ctx, "terrain:wheel_said", r);
@@ -201,8 +204,9 @@ pub fn label(
     if let (true, Some(c)) = (shapes.leading(), u.cursor) {
         let cp = egui::pos2(c.x / u.zoom, c.y / u.zoom);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "ditch_hint".into()));
-        let g = painter.layout_no_wrap(crate::cmds::fill("Отпустите — выкопать · {mouse:right} или Esc — отмена"), egui::FontId::proportional(14.0), TEXT);
-        let r = egui::Rect::from_min_size(cp + egui::vec2(18.0, 16.0), g.size() + egui::vec2(16.0, 8.0));
+        let g = painter.layout(crate::cmds::fill("Отпустите — выкопать · {mouse:right} или Esc — отмена"), egui::FontId::proportional(14.0), TEXT, theme::hint_wrap());
+        let size = g.size() + egui::vec2(16.0, 8.0);
+        let r = egui::Rect::from_min_size(theme::beside_cursor(cp, size, egui::vec2(18.0, 16.0)), size);
         painter.rect(r, 6, egui::Color32::from_rgba_unmultiplied(22, 23, 26, 235), egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
         painter.galley(r.min + egui::vec2(8.0, 4.0), g, TEXT);
         theme::mark(&ctx, "terrain:ditch_hint", r);
@@ -220,7 +224,7 @@ pub fn label(
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "surface_label".into()));
     let g = painter.layout_no_wrap(s.text.clone(), egui::FontId::proportional(13.0), TEXT);
     let w = g.size().x + 34.0;
-    let r = egui::Rect::from_min_size(cp + egui::vec2(16.0, 14.0), egui::vec2(w, 24.0));
+    let r = egui::Rect::from_min_size(theme::beside_cursor(cp, egui::vec2(w, 24.0), egui::vec2(16.0, 14.0)), egui::vec2(w, 24.0));
     painter.rect(r, 6, theme::OVER_VIEW, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
     icons::paint(&painter, egui::Rect::from_center_size(r.left_center() + egui::vec2(14.0, 0.0), egui::vec2(14.0, 14.0)), s.kind.icon(), kind_tint(s.kind), &u.icons);
     painter.galley(r.left_center() + egui::vec2(26.0, -g.size().y / 2.0), g, TEXT);

@@ -170,7 +170,7 @@ pub fn dialog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions) {
     }
     if let Some(o) = u.prefab.outside.take() {
         let mut keep = true;
-        egui::Window::new("Связи с тем, чего нет в заготовке").id(egui::Id::new("prefab_outside")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+        crate::ui::theme::fit_window(ctx, egui::Window::new("Связи с тем, чего нет в заготовке").id(egui::Id::new("prefab_outside")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]), egui::Id::new("prefab_outside")).show(ctx, |ui| {
             ui.set_width(380.0);
             for l in &o.links {
                 ui.add(egui::Label::new(egui::RichText::new(crate::prefab::link_text(l)).color(TEXT)).wrap());

@@ -41,7 +41,7 @@ pub fn window(ctx: &egui::Context, actions: &mut Actions) {
         .constrain_to(theme::work_rect())
         .open(&mut open)
         .collapsible(false)
-        .default_size([560.0, 520.0])
+        .default_size(theme::fit_size([560.0, 520.0]))
         .default_pos(theme::work_rect().left_top() + vec2(96.0, 40.0))
         .show(ctx, |ui| {
             theme::mark(ui.ctx(), "packs:window", ui.max_rect());

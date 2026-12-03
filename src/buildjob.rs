@@ -1064,7 +1064,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     // the anchor counts from the work area the window is kept in
     let right = crate::ui::theme::view_rect().right() - crate::ui::theme::work_rect().right() - 16.0;
     let (corner, off) = if crate::opt::shown() { (egui::Align2::RIGHT_BOTTOM, egui::vec2(if right.is_finite() { right.min(-16.0) } else { -16.0 }, -48.0)) } else { (egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0)) };
-    let win = egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(corner, off).show(ctx, |ui| {
+    let win = crate::ui::theme::fit_window(ctx, egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(corner, off), egui::Id::new("wf_build_job")).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
         ui.horizontal(|ui| {

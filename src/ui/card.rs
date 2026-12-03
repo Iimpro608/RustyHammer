@@ -863,7 +863,8 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
                     Some(ru) => ui.label(egui::RichText::new(ru).size(12.5)).on_hover_text(k.as_str()),
                     None => ui.label(theme::dim(k.as_str())),
                 };
-                let (key, was, w) = (k.clone(), v.clone(), (ui.available_width() - 24.0).max(80.0));
+                // a grid column is as wide as it was last frame: a colour (four numbers) still fits a narrow panel
+                let (key, was, w) = (k.clone(), v.clone(), (ui.available_width() - 24.0).max(120.0));
                 super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("kv", id, k.as_str())), v, |t| t.desired_width(w).font(egui::TextStyle::Small), move |t| (t != was).then(|| set_for(id, &[(key.as_str(), t.to_string())])));
                 if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать ключ {k}"), false, true, 16.0).clicked() {
                     remove = Some(k.clone());

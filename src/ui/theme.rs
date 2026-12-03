@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bevy_egui::egui::{self, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, Ui, vec2};
+use bevy_egui::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon, IconSet};
 
@@ -171,6 +171,116 @@ pub fn set_work_rect(r: Rect) {
     if let Ok(mut w) = WORK.lock() {
         *w = Some(r);
     }
+}
+
+/// The body of a menu or a window that scrolls only once it is taller than the room down to the bottom of the
+/// window (a large interface on a small screen); one that fits is laid out as it always was. Whether it fits is
+/// known from its own height, kept from the last frame it was laid out whole.
+pub fn fit_scroll<R>(ui: &mut Ui, id: &str, bottom: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let key = egui::Id::new(("fit_scroll", id));
+    let room = (bottom - ui.cursor().top() - 8.0).max(120.0);
+    // the height laid out whole, and whether the last frame scrolled
+    let last: Option<(f32, bool)> = ui.data(|d| d.get_temp(key));
+    // a body that scrolls stays scrolled until it is clearly shorter than the room: the two ways of measuring
+    // differ by the gap after the last row, and a body on the edge would flip between them every frame
+    let scroll = last.is_some_and(|(h, was)| if was { h > room - 8.0 } else { h > room + 0.5 });
+    if scroll {
+        let out = egui::ScrollArea::vertical().id_salt(key).max_height(room).show(ui, add);
+        let h = out.content_size.y;
+        ui.data_mut(|d| d.insert_temp(key, (h, true)));
+        out.inner
+    } else {
+        // straight into the parent, as before: a scope would add a gap even when the body is empty
+        let top = ui.cursor().top();
+        let r = add(ui);
+        let h = ui.cursor().top() - top;
+        ui.data_mut(|d| d.insert_temp(key, (h, false)));
+        r
+    }
+}
+
+/// Where a hint card of `width` points goes over the top of the 3D view, and the width it gets: centred, and
+/// narrowed to the view when the view is narrower (a large interface on a small screen).
+pub fn over_view(view: Option<Rect>, width: f32) -> (Pos2, f32) {
+    let Some(v) = view else { return (pos2(120.0, 60.0), width) };
+    // the card's frame adds 10 points of margin on each side
+    let w = width.min(v.width() - 32.0).max(200.0);
+    let x = (v.center().x - w / 2.0).max(v.left() + 6.0);
+    (pos2(x, v.top() + 12.0), w)
+}
+
+/// A window's first size, cut to the work area: on a large interface a size meant for 100 % runs past the screen.
+pub fn fit_size(size: [f32; 2]) -> [f32; 2] {
+    let w = work_rect();
+    if !w.is_finite() {
+        return size;
+    }
+    [size[0].min((w.width() - 16.0).max(240.0)), size[1].min((w.height() - 16.0).max(160.0))]
+}
+
+/// A window sized to its content that came out taller than the work area gets a scroll bar and the work area's
+/// height; one that fits is shown as it always was.
+pub fn fit_window<'a>(ctx: &egui::Context, win: egui::Window<'a>, id: egui::Id) -> egui::Window<'a> {
+    let w = work_rect();
+    if !w.is_finite() {
+        return win;
+    }
+    let room = (w.height() - 12.0).max(160.0);
+    let key = egui::Id::new(("fit_window", id));
+    // the room it was too tall for: a larger room (the interface made smaller) measures it whole again
+    let tall_for: Option<f32> = ctx.data(|d| d.get_temp(key));
+    let tall = tall_for.is_some_and(|r| room <= r + 0.5) || ctx.memory(|m| m.area_rect(id)).is_some_and(|r| r.height() > room + 1.0);
+    if !tall {
+        ctx.data_mut(|d| d.remove::<f32>(key));
+        return win;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, tall_for.map_or(room, |r| r.max(room))));
+    win.vscroll(true).max_height(room - 36.0)
+}
+
+/// The lowest a menu or a window may reach: the bottom of the work area, or of the window when there is none.
+pub fn bottom_room(ctx: &egui::Context) -> f32 {
+    let w = work_rect();
+    if w.is_finite() { w.bottom().min(ctx.content_rect().bottom()) } else { ctx.content_rect().bottom() }
+}
+
+/// Where a box of `size` goes beside the cursor at `cp` (points): right of it and below, turned to the other side
+/// near an edge of the 3D view, and kept inside the view whenever it fits there.
+pub fn beside_cursor(cp: Pos2, size: Vec2, gap: Vec2) -> Pos2 {
+    let v = view_rect();
+    let mut x = cp.x + gap.x;
+    if x + size.x > v.right() - 4.0 {
+        x = cp.x - gap.x - size.x;
+    }
+    let mut y = cp.y + gap.y;
+    if y + size.y > v.bottom() - 4.0 {
+        y = cp.y - gap.y - size.y;
+    }
+    pos2(x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0))
+}
+
+/// Widest a line of a hint at the pointer runs before it wraps, so it fits a narrow view.
+pub fn hint_wrap() -> f32 {
+    (view_rect().width() - 24.0).max(160.0)
+}
+
+/// The hint at the pointer of a tool drawing in the 3D view: a dark box with the text, beside the cursor and
+/// inside the view.
+pub fn cursor_hint(ctx: &egui::Context, layer: &str, cp: Pos2, text: String, color: Color32, mark_as: &str) -> Rect {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
+    let g = painter.layout(text, egui::FontId::proportional(13.0), color, hint_wrap());
+    // the text 18, 20 points from the cursor, its box 5 points around it
+    let at = beside_cursor(cp, g.size() + vec2(10.0, 10.0), vec2(13.0, 15.0)) + vec2(5.0, 5.0);
+    let r = Rect::from_min_size(at, g.size()).expand(5.0);
+    painter.rect_filled(r, 4.0, Color32::from_black_alpha(190));
+    painter.galley(at, g, TEXT);
+    mark(ctx, mark_as, r);
+    r
+}
+
+/// Window pixels per interface point in the pass being laid out.
+pub fn zoom(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0)
 }
 
 /// A named widget area for the control port: name, rect in points, and the window pixels per point of the

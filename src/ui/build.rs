@@ -773,7 +773,6 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildU
         return;
     }
     let Some(px) = b.cursor_px else { return };
-    let at = egui::pos2(px.x / zoom + 18.0, px.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("build_hint")));
     let mut lines: Vec<(String, egui::Color32, f32)> = Vec::new();
     if let Some(r) = &b.readout {
@@ -785,16 +784,18 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut b: ResMut<BuildU
     if !b.hint.is_empty() {
         lines.push((crate::cmds::fill(&b.hint), theme::OVER_VIEW_DIM, 12.0));
     }
-    let galleys: Vec<_> = lines.into_iter().map(|(t, c, size)| (painter.layout_no_wrap(t, egui::FontId::proportional(size), c), c)).collect();
+    let galleys: Vec<_> = lines.into_iter().map(|(t, c, size)| (painter.layout(t, egui::FontId::proportional(size), c, theme::hint_wrap()), c)).collect();
     let w = galleys.iter().map(|g| g.0.size().x).fold(0.0, f32::max);
-    // keep the label inside the 3D view: to the left of the cursor near the right edge
-    let right = u.view_rect.map(|r| r.right() / zoom).unwrap_or(f32::MAX);
-    let x = if at.x + w + 8.0 > right { (px.x / zoom - 18.0 - w).max(4.0) } else { at.x };
-    let mut y = at.y;
+    let h: f32 = galleys.iter().map(|g| g.0.size().y + 8.0).sum();
+    // inside the 3D view: to the left of the cursor near the right edge, above it near the bottom
+    let p = theme::beside_cursor(egui::pos2(px.x / zoom, px.y / zoom), egui::vec2(w + 12.0, h), egui::vec2(12.0, 17.0)) + egui::vec2(6.0, 3.0);
+    let (x, top) = (p.x, p.y);
+    let mut y = top;
     for (g, c) in galleys {
         let r = egui::Rect::from_min_size(egui::pos2(x, y), g.size()).expand2(egui::vec2(6.0, 3.0));
         theme::over_view_box(&painter, r, 4.0);
         painter.galley(egui::pos2(x, y), g, c);
         y += r.height() + 2.0;
     }
+    theme::mark(ctx, "build:hint", egui::Rect::from_min_max(egui::pos2(x - 6.0, top - 3.0), egui::pos2(x + w + 6.0, y)));
 }

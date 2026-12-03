@@ -231,12 +231,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         }
         None => (format!("{}: зажмите {{mouse:left}} на блоке и тяните", u.cut.shape.label()), false),
     };
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cut_hint")));
-    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
-    let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
-    painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
-    painter.galley(at, g, theme::TEXT);
+    theme::cursor_hint(ctx, "cut_hint", egui::pos2(c.x / zoom, c.y / zoom), crate::cmds::fill(&text), if warn { theme::WARN } else { theme::TEXT }, "cutout:hint");
 }
 
 /// A chip acts on the press itself: egui counts a click only when the button comes up within 0.8 s of its own

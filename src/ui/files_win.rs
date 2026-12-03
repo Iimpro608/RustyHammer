@@ -69,7 +69,7 @@ fn project_window(ctx: &egui::Context, icons: &IconSet, w: &mut Win, st: &mut Pr
         return;
     };
     let info = project::json_of(&l, map, &st.loaded_key);
-    egui::Window::new("Проект").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_project")).open(&mut open).collapsible(false).default_width(470.0).default_height(640.0).default_pos(egui::pos2(260.0, 70.0)).show(ctx, |ui| {
+    egui::Window::new("Проект").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_project")).open(&mut open).collapsible(false).default_size(crate::ui::theme::fit_size([470.0, 640.0])).default_pos(egui::pos2(260.0, 70.0)).show(ctx, |ui| {
         let h = (ctx.content_rect().height() - 150.0).max(200.0);
         egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h.min(620.0)).show(ui, |ui| {
             ui.set_width(460.0);

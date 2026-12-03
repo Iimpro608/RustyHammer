@@ -79,6 +79,9 @@ fn switch(
     let ctx = contexts.ctx_mut()?.clone();
     let zoom = ctx.zoom_factor();
     let view = egui::Rect::from_min_max((view.min.to_vec2() / zoom).to_pos2(), (view.max.to_vec2() / zoom).to_pos2());
+    if icons.as_ref().is_some_and(|s| s.stale(&ctx)) {
+        *icons = None;
+    }
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     let even = even_now(&env, &lit);
     let game = lit.mode != Mode::Flat || lit.want.is_some_and(|m| m != Mode::Flat);

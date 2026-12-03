@@ -1439,7 +1439,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     let Some(path) = u.browser.tag_edit.clone() else { return };
     let mut open = true;
     let set = &u.icons;
-    egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+    crate::ui::theme::fit_window(ctx, egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0), egui::Id::new("tag_edit")).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             match tex.get(&path) {

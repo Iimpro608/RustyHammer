@@ -2154,7 +2154,7 @@ fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Q
     // where each point is on screen, for the control port's checks
     d.pts_px = pts
         .iter()
-        .map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).ok().map(|px| [px.x / zoom, px.y / zoom]))
+        .map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).ok().map(|px| [px.x, px.y]))
         .collect();
     d.labels = src
         .iter()
@@ -2213,10 +2213,10 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
     if !d.armed {
         return;
     }
-    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 230.0, r.top() + 12.0));
+    let (pos, w) = theme::over_view(view, 460.0);
     egui::Area::new(egui::Id::new("shape_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-            ui.set_width(460.0);
+            ui.set_width(w);
             let water = d.what == What::Water;
             let fence = d.what == What::Fence;
             let road = d.what == What::Road;
@@ -2429,10 +2429,10 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
 /// What a selected thing made by points says over the view: how to change it, and its warnings.
 fn sel_panel(ctx: &egui::Context, d: &ShapeDraw, view: Option<egui::Rect>) {
     let Some((_, s, _)) = &d.sel else { return };
-    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 230.0, r.top() + 12.0));
+    let (pos, w) = theme::over_view(view, 460.0);
     egui::Area::new(egui::Id::new("shape_sel")).fixed_pos(pos).order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(8).show(ui, |ui| {
-            ui.set_max_width(460.0);
+            ui.set_max_width(w);
             let (title, what) = match (s.what, s.closed) {
                 (What::Road, _) => ("Дорога по точкам", "дорога и земля под ней"),
                 (_, true) => ("Озеро по точкам", "русло и вода"),

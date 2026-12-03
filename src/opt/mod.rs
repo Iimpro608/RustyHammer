@@ -1427,7 +1427,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
     // the left of the 3D view: the build window keeps its bottom right while this one is open
     let at = theme::view_rect().left_top() + egui::vec2(16.0, 16.0);
-    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_pos(at).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
+    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_pos(at).default_size(theme::fit_size([560.0, 620.0])).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal(|ui| {
             for (on, name, code) in [(false, "Блоки и швы", "brushes"), (true, "Модели", "models")] {

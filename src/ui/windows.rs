@@ -635,7 +635,8 @@ pub fn legend_body(ui: &mut egui::Ui, set: &IconSet, ed: Option<&editor::Editor>
 
 pub fn legend(ctx: &egui::Context, set: &IconSet, ed: Option<&editor::Editor>, ents: &Ents, view_rect: Rect) -> bool {
     let mut open = true;
-    egui::Window::new("Значки на карте").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("legend")).open(&mut open).collapsible(true).resizable(false).pivot(egui::Align2::RIGHT_TOP).default_pos(view_rect.right_top() + vec2(-12.0, 12.0)).default_width(280.0).show(ctx, |ui| {
+    let win = egui::Window::new("Значки на карте").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("legend")).open(&mut open).collapsible(true).resizable(false).pivot(egui::Align2::RIGHT_TOP).default_pos(view_rect.right_top() + vec2(-12.0, 12.0)).default_width(280.0);
+    crate::ui::theme::fit_window(ctx, win, egui::Id::new("legend")).show(ctx, |ui| {
         legend_body(ui, set, ed, ents);
     });
     !open

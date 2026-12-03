@@ -261,18 +261,13 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("lift_hint")));
-    let galleys: Vec<_> = lines.into_iter().map(|(t, col, size)| (painter.layout_no_wrap(t, egui::FontId::proportional(size), col), col)).collect();
+    let galleys: Vec<_> = lines.into_iter().map(|(t, col, size)| (painter.layout(t, egui::FontId::proportional(size), col, theme::hint_wrap()), col)).collect();
     let w = galleys.iter().map(|g| g.0.size().x).fold(0.0, f32::max);
     let h: f32 = galleys.iter().map(|g| g.0.size().y + 8.0).sum();
     // under the cursor and to the right; turned back inside the view near its edges
-    let mut x = cp.x + 18.0;
-    if x + w + 8.0 > view.right() {
-        x = (cp.x - 18.0 - w).max(view.left() + 4.0);
-    }
-    let mut y = cp.y + 22.0;
-    if y + h > view.bottom() - 4.0 {
-        y = cp.y - 22.0 - h;
-    }
+    let p = theme::beside_cursor(cp, egui::vec2(w + 12.0, h), egui::vec2(18.0 - 6.0, 22.0)) + egui::vec2(6.0, 0.0);
+    let x = p.x;
+    let mut y = p.y;
     let top = y;
     for (g, col) in galleys {
         let r = egui::Rect::from_min_size(egui::pos2(x, y), g.size()).expand2(egui::vec2(6.0, 3.0));

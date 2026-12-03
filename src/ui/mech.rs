@@ -98,7 +98,7 @@ fn end_grip(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, presse
     if held {
         // the grip moves once the pointer does: a press and release in place leaves the way as it was
         let at = ray.map(|r| r.0);
-        let still = world.resource::<UiState>().mech.end_press.zip(at).is_some_and(|(a, b)| a.distance(b) < 3.0);
+        let still = world.resource::<UiState>().mech.end_press.zip(at).is_some_and(|(a, b)| a.distance(b) < 3.0 * world.resource::<UiState>().zoom.max(0.1));
         if still {
             return Some(true);
         }

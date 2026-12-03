@@ -323,7 +323,8 @@ fn other_list(ui: &mut egui::Ui, t: &mut ThingUi, words: &[String]) {
 /// A word by the cursor when the thing cannot go where it points.
 pub fn cursor_hint(ctx: &egui::Context, u: &UiState) {
     let (Tool::Thing, Some(text), Some(p)) = (&u.tool, u.thing.refuse, ctx.pointer_hover_pos()) else { return };
-    let r = egui::Area::new(egui::Id::new("thing_refuse")).fixed_pos(p + vec2(16.0, 14.0)).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+    let r = egui::Area::new(egui::Id::new("thing_refuse")).fixed_pos(p + vec2(16.0, 14.0)).constrain_to(theme::view_rect()).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+        ui.set_max_width(theme::hint_wrap());
         egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(egui::RichText::new(text).color(WARN)));
     });
     theme::mark(ctx, "thing:refuse", r.response.rect);

@@ -38,6 +38,7 @@ icon_table! {
     GroupBuild "grp_build" 24 "Группа «Строить»: стены, комнаты, грани";
     GroupGround "grp_ground" 24 "Группа «Земля»: рельеф и вода";
     GroupLight "grp_light" 24 "Группа «Свет»: источники и свет как в игре";
+    GroupObjects "grp_objects" 24 "Объекты игры: каталог всего, что ставят на карту для игры";
     // kinds of the light tool
     LampLantern "lamp_lantern" 28 "Фонарь";
     LampTorch "lamp_torch" 28 "Факел";
@@ -130,7 +131,12 @@ icon_table! {
     EntPush "ent_push" 26 "Толкающая зона";
     EntText "ent_text" 26 "Надпись в воздухе";
     EntHint "ent_hint" 26 "Подсказка в зоне";
-    EntMore "ent_more" 26 "Другие игровые объекты (для опытных)";
+    EntMore "ent_more" 26 "Любой объект игры: класс из описаний игры";
+    EntDoorSlide "ent_door_slide" 26 "Дверь, которая едет";
+    EntDoorSwing "ent_door_swing" 26 "Дверь на петлях";
+    EntButton "ent_button" 26 "Кнопка";
+    EntMover "ent_mover" 26 "Подвижная часть: платформа, ворота";
+    EntBreak "ent_break" 26 "Ломается от ударов и выстрелов";
     PrefabSave "act_prefab_save" 18 "Запомнить выбранное как заготовку";
     Prefabs "cat_prefabs" 18 "Мои заготовки в каталоге";
     PhysDrop "act_phys_drop" 18 "Уронить: вещи падают и ложатся, как в игре";

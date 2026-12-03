@@ -46,11 +46,8 @@ def near(a, b, d=1.5):
 
 
 def take_rope():
-    if not ed.rect('tool:Игровые'):
-        ed.click('group:things', frames=6)
-    if not ed.rect('tool:Игровые') and ed.rect('group:more:things'):
-        ed.click('group:more:things', frames=6)
-    ed.click('tool:Игровые', frames=6)
+    if ed.ui().get('tool') != 'Thing':
+        ed.click('group:game', frames=6)
     # the list of game objects is longer than the panel: found by its name, as a person would
     ed.click('thing:find', frames=4)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'верёвка'}, frames=6)

@@ -1,6 +1,6 @@
 """«Обучение» → «По счёту, двустворчатая дверь и верёвка» by real input on the door, button, wide block and two
 poles the lesson puts down: a click on the door, «После нескольких нажатий…» and a click on the button; a click
-on the wide block and «Двустворчатая дверь»; «Игровые», «верёвка» typed into the search, its tile, then a click
+on the wide block and «Двустворчатая дверь»; «Объекты» on the strip, «верёвка» typed into the search, its tile, then a click
 on each pole top. Asserts the result: a counter that the button adds to and that opens the door at 3, two leaves
 that open together, a rope hanging from pole top to pole top; «Назад» on the count takes the counter away and
 «Показать» makes it again.
@@ -52,11 +52,8 @@ e.check(len(leaves) == 2 and len(names) == 1 and None not in names, f'two leaves
 e.shot('mech2_double')
 
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=6)
-if not L.rects().get('tool:Игровые'):
-    L.click('group:things', frames=6)
-    if not L.rects().get('tool:Игровые'):
-        L.click('group:more:things', frames=6)
-L.click('tool:Игровые')
+L.click('group:game', frames=6)
+e.check(e.ui().get('tool') == 'Thing', f'«Объекты» takes the catalogue ({e.ui().get("tool")})')
 L.click('thing:find', frames=4)
 e.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'верёвка'}, frames=8)
 L.click('thing:kind:rope', frames=8)

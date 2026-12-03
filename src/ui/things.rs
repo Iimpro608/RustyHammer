@@ -144,10 +144,57 @@ fn loop_line(l: Option<Option<bool>>) -> Option<(&'static str, Color32)> {
     }
 }
 
-/// Whether a kind answers the words typed: its name, what it does or one of its variants.
+/// Whether a kind answers the words typed: its name, what it does, its section or one of its variants.
 fn kind_matches(k: &Kind, words: &[String]) -> bool {
-    let hay = format!("{} {} {} {}", k.label, k.what, k.class, k.variants.iter().map(|(c, w)| format!("{c} {w}")).collect::<Vec<_>>().join(" ")).to_lowercase();
-    words.iter().all(|w| hay.contains(w.as_str()) || (w.chars().count() > 4 && hay.contains(&w.chars().take(w.chars().count() - 1).collect::<String>())))
+    let section = things::GROUPS.iter().find(|(g, _)| *g == k.group).map_or("", |(_, t)| *t);
+    let hay = format!("{} {} {} {} {}", k.label, k.what, k.class, section, k.variants.iter().map(|(c, w)| format!("{c} {w}")).collect::<Vec<_>>().join(" "));
+    hay_matches(&hay, words)
+}
+
+fn hay_matches(hay: &str, words: &[String]) -> bool {
+    let hay = hay.to_lowercase();
+    words.iter().all(|w| crate::gameobj::word_in(&hay, w))
+}
+
+/// A tile of the catalogue that is not a thing of this tool: it takes the tool that places it.
+struct Link {
+    key: &'static str,
+    group: &'static str,
+    icon: Icon,
+    label: &'static str,
+    what: &'static str,
+    words: &'static str,
+}
+
+static LINKS: &[Link] = &[
+    Link { key: "light", group: "light", icon: Icon::Light, label: "Источник света", what: "Лампа, фонарь, факел, свет из окна: берётся инструмент «Свет», дальше {mouse:left} по месту", words: "лампа фонарь факел прожектор освещение light" },
+    Link { key: "models", group: "props", icon: Icon::Place, label: "Модель из каталога", what: "Ящики, бочки, мебель, деревья, машины — всё из каталога моделей: выберите модель, потом {mouse:left} по земле", words: "вещь предмет модель ящик бочка мебель дерево prop model" },
+    Link { key: "other", group: "other", icon: Icon::EntMore, label: "Любой объект игры", what: "Любой класс из описаний игры: npc_zombie, trigger_once, env_shake… Точкой или зоной, настройки — в карточке", words: "класс сущность энтити entity fgd класс игры другие" },
+];
+
+fn link_matches(l: &Link, words: &[String]) -> bool {
+    hay_matches(&format!("{} {} {}", l.label, l.what, l.words), words)
+}
+
+/// A row of a class of the game: its Russian name when there is one, its name in the engine, the first words
+/// of its description. True when pressed.
+fn class_row(ui: &mut egui::Ui, c: &crate::fgd::Class, on: bool, mark: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let p = ui.painter();
+    p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
+    let ru = crate::names::class_ru(&c.name);
+    let head = match (ru != c.name, c.solid) {
+        (true, true) => format!("{ru} · {} · зона", c.name),
+        (true, false) => format!("{ru} · {}", c.name),
+        (false, true) => format!("{} · зона", c.name),
+        (false, false) => c.name.clone(),
+    };
+    p.with_clip_rect(r.shrink(2.0)).text(r.left_top() + vec2(6.0, 2.0), egui::Align2::LEFT_TOP, head, egui::FontId::proportional(13.0), if on { ACCENT } else { TEXT });
+    let g = p.layout_no_wrap(c.line(), egui::FontId::proportional(11.0), TEXT_DIM);
+    p.with_clip_rect(r.shrink(2.0)).galley(r.left_top() + vec2(6.0, 17.0), g, TEXT_DIM);
+    theme::mark(ui.ctx(), format!("{mark}:{}", c.name), r);
+    let tip = if c.desc.trim().is_empty() { c.name.clone() } else { c.desc.replace("\\n", "\n") };
+    resp.on_hover_text(tip).clicked()
 }
 
 fn tile(ui: &mut egui::Ui, set: &IconSet, w: f32, icon: Icon, label: &str, on: bool, mark: String, tip: &str) -> bool {
@@ -160,7 +207,7 @@ fn tile(ui: &mut egui::Ui, set: &IconSet, w: f32, icon: Icon, label: &str, on: b
     let text = egui::Rect::from_min_max(egui::pos2(r.left() + 38.0, r.top()), egui::pos2(r.right() - 4.0, r.bottom()));
     let g = p.layout(label.to_string(), egui::FontId::proportional(12.5), if on { TEXT } else { TEXT_DIM }, text.width());
     p.galley(egui::pos2(text.left(), r.center().y - g.size().y / 2.0), g, TEXT);
-    let resp = resp.on_hover_text(tip);
+    let resp = resp.on_hover_text(crate::cmds::fill(tip));
     theme::mark(ui.ctx(), mark, resp.rect);
     resp.clicked()
 }
@@ -172,31 +219,49 @@ fn metres(v: f32) -> String {
 /// The tool's panel: «Игровые объекты» by what they do, what the chosen one does, its settings; then the
 /// game's other classes for those who know them.
 pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>) {
-    super::prop::title(ui, "Игровые объекты");
+    super::prop::title(ui, "Объекты игры");
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     let set = &u.icons;
     let t = &mut u.thing;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
         icons::paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
-        let s = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Найти: аптечка, оружие, телепорт…").desired_width(ui.available_width() - 4.0));
+        let s = ui.add(egui::TextEdit::singleline(&mut t.find).hint_text("Найти: дверь, аптечка, зомби, npc_zombie…").desired_width(ui.available_width() - 4.0));
         theme::mark(ui.ctx(), "thing:find", s.rect);
     });
     let words: Vec<String> = t.find.trim().to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut shown = 0;
+    let mut go: Option<Tool> = None;
     for (g, title) in things::GROUPS {
         let kinds: Vec<&Kind> = things::KINDS.iter().filter(|k| k.group == *g && kind_matches(k, &words)).collect();
-        if kinds.is_empty() {
+        let links: Vec<&Link> = LINKS.iter().filter(|l| l.group == *g && link_matches(l, &words)).collect();
+        if kinds.is_empty() && links.is_empty() {
             continue;
         }
-        shown += kinds.len();
+        shown += kinds.len() + links.len();
         let r = ui.label(egui::RichText::new(*title).size(12.0).color(TEXT_DIM));
         theme::mark(ui.ctx(), format!("thing:group:{g}"), r.rect);
         egui::Grid::new(("thing_kinds", *g)).spacing(vec2(6.0, 6.0)).show(ui, |ui| {
-            for (i, k) in kinds.iter().enumerate() {
+            let mut i = 0;
+            for l in &links {
                 if i > 0 && i % 2 == 0 {
                     ui.end_row();
                 }
+                i += 1;
+                let on = l.key == things::OTHER && t.kind == things::OTHER;
+                if tile(ui, set, tile_w, l.icon, l.label, on, format!("thing:link:{}", l.key), l.what) {
+                    match l.key {
+                        "light" => go = Some(Tool::Light),
+                        "models" => go = Some(Tool::Place(String::new())),
+                        _ => t.kind = things::OTHER,
+                    }
+                }
+            }
+            for k in &kinds {
+                if i > 0 && i % 2 == 0 {
+                    ui.end_row();
+                }
+                i += 1;
                 if tile(ui, set, tile_w, k.icon, k.label, t.kind == k.key, format!("thing:kind:{}", k.key), k.what) {
                     t.kind = k.key;
                 }
@@ -204,13 +269,40 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
         });
         ui.add_space(4.0);
     }
-    if !words.is_empty() && shown == 0 {
-        ui.label(theme::faint("Среди простых объектов такого нет — посмотрите ниже, в «Других объектах»."));
+    // the game's own classes answer the same words: by name in the engine or by their Russian name
+    if !words.is_empty() && t.kind != things::OTHER {
+        if let Some(f) = crate::fgd::current() {
+            let found = crate::gameobj::search(&f, &words.join(" "));
+            if !found.is_empty() {
+                let r = ui.label(egui::RichText::new(format!("Любой объект игры: найдено {}", found.len())).size(12.0).color(TEXT_DIM));
+                theme::mark(ui.ctx(), "thing:group:found", r.rect);
+                for c in found.iter().take(6) {
+                    if class_row(ui, c, t.other.as_ref().is_some_and(|o| o.0 == c.name) && t.kind == things::OTHER, "thing:found") {
+                        t.kind = things::OTHER;
+                        t.other = Some((c.name.clone(), c.solid));
+                    }
+                }
+                if found.len() > 6 {
+                    let b = ui.small_button(format!("Все {} в «Любом объекте игры»", found.len()));
+                    theme::mark(ui.ctx(), "thing:found:all", b.rect);
+                    if b.clicked() {
+                        t.kind = things::OTHER;
+                    }
+                }
+                shown += found.len();
+            }
+        }
     }
-    let other_on = t.kind == things::OTHER;
-    ui.add_space(2.0);
-    if tile(ui, set, ui.available_width(), Icon::EntMore, "Другие объекты (для опытных)", other_on, "thing:kind:other".into(), "Любой класс игры по имени: trigger_once, func_rotating, env_shake…") {
-        t.kind = things::OTHER;
+    if !words.is_empty() && shown == 0 {
+        ui.label(theme::faint("Ничего не нашлось. Попробуйте другое слово или имя класса игры по-английски."));
+    }
+    if let Some(tool) = go {
+        if matches!(tool, Tool::Place(_)) {
+            u.tab = super::Tab::Browser;
+            u.browser.source = super::browser::Source::Catalog;
+        }
+        u.tool = tool;
+        return;
     }
     if t.kind == things::OTHER {
         other_list(ui, t, &words);
@@ -232,7 +324,8 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             }
         });
     }
-    if let Mount::Zone(s) = k.mount {
+    let mech = things::mech_of(k).is_some();
+    if let (Mount::Zone(s), false) = (k.mount, mech) {
         ui.label(theme::faint(format!("Зона {} × {} м, высота {} м; размер потом меняют, потянув за края.", metres(s[0]), metres(s[1]), metres(s[2]))));
     }
     if matches!(k.key, "message" | "hint") {
@@ -272,6 +365,9 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
         "push" => {
             super::prop::note(ui, "{mouse:left} по полу — встанет зона. Стрелка показывает, куда она толкает; Z / X её поворачивают.");
         }
+        _ if mech => {
+            super::prop::note(ui, "{mouse:left} по земле или полу — встанет блок, который это делает. Z / X — повернуть. Размер меняют, потянув за края; любой свой блок делают таким же в его карточке, раздел «Механизм».");
+        }
         _ if matches!(k.mount, Mount::Zone(_)) => {
             super::prop::note(ui, "{mouse:left} по полу — встанет зона. В игре её не видно.");
         }
@@ -288,22 +384,15 @@ fn other_list(ui: &mut egui::Ui, t: &mut ThingUi, words: &[String]) {
         ui.label(theme::faint("Описания объектов игры не найдены: нужна папка Garry's Mod (bin/*.fgd)."));
         return;
     };
-    ui.label(theme::faint(format!("Объекты игры по их именам в движке — {} штук. Ищите по имени или по словам описания (по-английски) в поле выше.", f.list().len())));
+    let r = ui.label(theme::faint(format!("Все объекты, что знает игра, — {} штук. Ищите в поле выше по-русски или по имени в игре (npc_zombie, trigger_once).", f.list().len())));
+    theme::mark(ui.ctx(), "thing:other:about", r.rect);
     let q = words.join(" ");
     let found = crate::gameobj::search(&f, &q);
     egui::ScrollArea::vertical().id_salt("thing_other").max_height(220.0).auto_shrink([false, true]).show_rows(ui, 34.0, found.len().min(400), |ui, range| {
         for i in range {
             let c = found[i];
             let on = t.other.as_ref().is_some_and(|o| o.0 == c.name);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-            let p = ui.painter();
-            p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
-            p.text(r.left_top() + vec2(6.0, 2.0), egui::Align2::LEFT_TOP, format!("{}{}", c.name, if c.solid { " · зона" } else { "" }), egui::FontId::proportional(13.0), if on { ACCENT } else { TEXT });
-            let line = c.line();
-            let g = p.layout_no_wrap(line.clone(), egui::FontId::proportional(11.0), TEXT_DIM);
-            p.with_clip_rect(r.shrink(2.0)).galley(r.left_top() + vec2(6.0, 17.0), g, TEXT_DIM);
-            theme::mark(ui.ctx(), format!("thing:other:{}", c.name), r);
-            if resp.on_hover_text(&c.desc).clicked() {
+            if class_row(ui, c, on, "thing:other") {
                 t.other = Some((c.name.clone(), c.solid));
             }
         }
@@ -435,6 +524,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
     let refuse = match (hit, g) {
         _ if none => Some("Сначала выберите объект в списке"),
         (Some(_), None) if mount == Mount::Feet => Some("Точку появления — на землю или пол"),
+        (Some(_), None) if matches!(mount, Mount::Zone(_)) && !other && things::mech_of(k).is_some() => Some("Ставится на землю или пол"),
         (Some(_), None) if matches!(mount, Mount::Zone(_)) => Some("Зону ставят на землю или пол"),
         (Some(_), None) if k.key == "fire" && !other => Some("Огонь горит только на земле или полу"),
         (Some(_), None) => Some("Сюда не встанет: только на землю или пол"),
@@ -449,6 +539,11 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
     let Some((o, angles, _)) = g.filter(|_| clicked) else {
         return;
     };
+    if let (Mount::Zone(s), Some(m)) = (mount, things::mech_of(k).filter(|_| !other)) {
+        let (lo, hi) = zone_box(crate::scene::to_source(o), things::turned(s, angles[1]));
+        world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Make { kind: m.to_string(), ids: None, lo: Some(lo), hi: Some(hi) }));
+        return;
+    }
     if let Mount::Zone(s) = mount {
         let b = crate::scene::to_source(o);
         let (lo, hi) = zone_box(b, s);
@@ -976,6 +1071,47 @@ pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
     true
 }
 
+/// «Сделать объектом игры…» under the card of any blocks: they become one entity of any block class of the
+/// game (trigger_once, func_physbox, func_wall_toggle…), with the game's defaults; its settings come up in the card.
+pub fn any_class_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    let open_id = egui::Id::new("tie_any_open");
+    let q_id = egui::Id::new("tie_any_q");
+    let mut open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(false);
+    let r = theme::chip(ui, &u.icons, Some(Icon::EntMore), "Сделать объектом игры…", None, open).on_hover_text("Блоки станут любым объектом игры из блоков: зоной, которая срабатывает, стеной, которая пропадает, ящиком с физикой…");
+    theme::mark(ui.ctx(), "brush:any_class", r.rect);
+    if r.clicked() {
+        open = !open;
+    }
+    ui.data_mut(|d| d.insert_temp(open_id, open));
+    if !open {
+        return;
+    }
+    let Some(f) = crate::fgd::current() else {
+        ui.label(theme::faint("Описания объектов игры не найдены: нужна папка Garry's Mod (bin/*.fgd)."));
+        return;
+    };
+    let mut q: String = ui.data(|d| d.get_temp(q_id)).unwrap_or_default();
+    let s = ui.add(egui::TextEdit::singleline(&mut q).hint_text("Найти: зона, стена, trigger_once…").desired_width(ui.available_width() - 4.0));
+    theme::mark(ui.ctx(), "brush:any_class:find", s.rect);
+    ui.data_mut(|d| d.insert_temp(q_id, q.clone()));
+    let found: Vec<&crate::fgd::Class> = crate::gameobj::search(&f, &q).into_iter().filter(|c| c.solid && c.name != "worldspawn").collect();
+    let mut pick = None;
+    egui::ScrollArea::vertical().id_salt("tie_any").max_height(200.0).auto_shrink([false, true]).show_rows(ui, 34.0, found.len(), |ui, range| {
+        for i in range {
+            if class_row(ui, found[i], false, "brush:any_class") {
+                pick = Some(found[i].name.clone());
+            }
+        }
+    });
+    if let Some(c) = pick {
+        ui.data_mut(|d| {
+            d.insert_temp(open_id, false);
+            d.remove::<String>(q_id);
+        });
+        actions.push(Action::Brush(crate::brushes::BrushReq { op: "tie".into(), class: Some(c), ..Default::default() }));
+    }
+}
+
 /// «Кого задевает»: the three ticks of a trigger's spawnflags a beginner needs.
 fn who(ui: &mut egui::Ui, actions: &mut Actions, id: u64, h: &Head) {
     let f = hflags(h);
@@ -1008,6 +1144,31 @@ pub fn fgd_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
     true
 }
 
+/// The Russian caption of a key of the game's descriptions when it means the same in every class; the
+/// description's own words otherwise. «health» is loudness of a sound but strength of a breakable, so such keys
+/// keep the game's words.
+fn fgd_label(key: &str) -> Option<&'static str> {
+    let k = key.to_ascii_lowercase();
+    if matches!(k.as_str(), "health" | "message" | "pitch" | "radius" | "style" | "scale" | "width" | "speed" | "wait" | "distance" | "lip" | "material") {
+        return None;
+    }
+    crate::names::key_ru(&k).or(Some(match k.as_str() {
+        "startdisabled" => "Выключено в начале",
+        "damage" => "Урон",
+        "damagetype" => "Вид урона",
+        "movedir" => "Куда движется",
+        "pushdir" => "Куда толкает",
+        "squadname" => "Отряд",
+        "additionalequipment" => "Оружие в руках",
+        "citizentype" => "Кто это",
+        "filtername" => "Фильтр",
+        "disablereceiveshadows" => "Без теней на нём",
+        "gmod_allowphysgun" => "Можно брать физганом",
+        "gmod_allowtools" => "Можно менять инструментами",
+        _ => return None,
+    }))
+}
+
 /// Every key of the class as the game describes it: a list for choices, a tick for yes/no, ticks for the
 /// flags, a field for the rest. Each control writes only its own key.
 pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, h: &Head, c: &crate::fgd::Class) {
@@ -1021,7 +1182,8 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
             let cur = h.get(&k.name).map(str::to_string);
             let val = cur.clone().unwrap_or_else(|| k.default.clone());
             let tip = if k.desc.is_empty() { k.name.clone() } else { format!("{}\n{}", k.desc.replace("\\n", "\n"), k.name) };
-            let r = ui.label(egui::RichText::new(&k.label).size(12.5).color(if cur.is_some() { TEXT } else { TEXT_DIM }));
+            let label = fgd_label(&k.name).map_or_else(|| k.label.clone(), str::to_string);
+            let r = ui.label(egui::RichText::new(label).size(12.5).color(if cur.is_some() { TEXT } else { TEXT_DIM }));
             r.on_hover_text(&tip);
             let mark = format!("fgd:{}", k.name);
             match k.kind.as_str() {
@@ -1055,6 +1217,34 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
                     theme::mark(ui.ctx(), mark, r.rect);
                     if r.changed() {
                         io_set(actions, id, &[(k.name.as_str(), Some(format!("{} {} {}", rgb[0], rgb[1], rgb[2])))]);
+                    }
+                }
+                "angle" => {
+                    // pitch and yaw, as the game reads a direction; the roll is kept as it is
+                    let saved = {
+                        let v: Vec<f32> = val.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+                        [v.first().copied().unwrap_or(0.0), v.get(1).copied().unwrap_or(0.0), v.get(2).copied().unwrap_or(0.0)]
+                    };
+                    // the value being dragged lives here until the drag ends: one undo step per drag
+                    let tid = egui::Id::new(("fgd_angle", id, k.name.as_str()));
+                    let mut a = ui.data(|d| d.get_temp::<[f32; 3]>(tid)).unwrap_or(saved);
+                    let (mut done, mut held) = (false, false);
+                    ui.horizontal(|ui| {
+                        for (i, (w, tip)) in [("наклон", "Вверх-вниз: −90 — прямо вверх, 90 — прямо вниз"), ("поворот", "По кругу: 0 — на восток (+X), 90 — на север (+Y)")].into_iter().enumerate() {
+                            let r = ui.add(egui::DragValue::new(&mut a[i]).speed(1.0).range(-360.0..=360.0).suffix("°").update_while_editing(false)).on_hover_text(tip);
+                            theme::mark(ui.ctx(), format!("{mark}:{i}"), r.rect);
+                            ui.label(theme::faint(w));
+                            held |= r.dragged();
+                            done |= r.drag_stopped() || (r.changed() && !r.dragged());
+                        }
+                    });
+                    if held && !done {
+                        ui.data_mut(|d| d.insert_temp(tid, a));
+                    } else {
+                        ui.data_mut(|d| d.remove::<[f32; 3]>(tid));
+                        if done && a != saved {
+                            io_set(actions, id, &[(k.name.as_str(), Some(crate::doc::fmt_vec3(a)))]);
+                        }
                     }
                 }
                 _ => {

@@ -1,4 +1,4 @@
-"""«Обучение» → «Огонь, звук и точка появления» by real input: «Вещи» → «Игровые», a word typed into the search, «Огонь» and a
+"""«Обучение» → «Огонь, звук и точка появления» by real input: the «Объекты» tile on the strip, a word typed into the search, «Огонь» and a
 click on the ringed ground, «Звук в точке» and a click beside it, «Точка появления игрока» and a click on the
 third ring. Asserts the
 result: an env_fire, an ambient_generic with a sound and a second info_player_start, each within a hand's miss of
@@ -26,13 +26,9 @@ def at(cls, x, y, far=96):
 
 
 spawns0 = len(of('info_player_start'))
-if not L.rects().get('tool:Игровые'):
-    if not L.rects().get('group:more:things'):
-        L.click('group:things', frames=6)
-    if not L.rects().get('tool:Игровые'):
-        L.click('group:more:things', frames=6)
-L.click('tool:Игровые')
-L.done(0, '«Игровые» in hand')
+e.check(L.wait_mark('group:game', tries=20) is not None, '«Объекты» is on the strip')
+L.click('group:game', frames=6)
+L.done(0, 'the catalogue of «Объекты» in hand')
 for k, (kind, word, cls, x) in enumerate([('fire', 'огонь', 'env_fire', -192), ('sound', 'звук', 'ambient_generic', 0), ('spawn', 'появ', 'info_player_start', 192)]):
     L.click('thing:find', frames=4)
     e.inp({'key_down': 'Control'}, {'key': 'A'}, {'key_up': 'Control'}, {'key': 'Backspace'}, {'text': word}, frames=8)

@@ -135,6 +135,10 @@ impl Views {
         &self.v[a.index()]
     }
 
+    pub fn editing(&self) -> bool {
+        self.v.iter().any(|v| matches!(v.drag, Some(Drag::Move { .. } | Drag::Brushes { .. } | Drag::Side { .. })))
+    }
+
     /// Forgets a drag in progress in every view: its release then does nothing.
     pub fn drop_drags(&mut self) {
         for v in self.v.iter_mut() {

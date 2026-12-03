@@ -89,9 +89,8 @@ pub fn backup(path: &Path, dir: &Path, keep: usize) -> Result<Option<PathBuf>, S
     doc::backup_file(path, dir, keep)
 }
 
-/// Writes the open map to `target` (its own file or a new one), with a backup of what was there, and
-/// makes the written text the new original. The editor then works on `target`.
-pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value, String> {
+/// Writes the open map with a backup. Only an adopted file becomes the new original for edits and undo.
+pub fn write_doc(world: &mut World, target: &Path, keep: usize, adopt: bool) -> Result<Value, String> {
     let (text, changed, changed_brushes) = {
         let ed = world.get_resource::<Editor>().ok_or("no map is open")?;
         let _s = bevy::log::info_span!("save_render").entered();
@@ -109,7 +108,7 @@ pub fn write_doc(world: &mut World, target: &Path, keep: usize) -> Result<Value,
         doc::write_atomic(target, &text, None)?;
     }
     let bytes = text.len();
-    {
+    if adopt {
         let mut ed = world.resource_mut::<Editor>();
         ed.doc.disk = doc::stamp(target);
         ed.doc.path = target.to_path_buf();

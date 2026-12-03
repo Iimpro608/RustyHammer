@@ -137,6 +137,12 @@ fn set_hidden(world: &mut World, ents: &[u64], brushes: &[u64], hide: bool) {
     }
 }
 
+pub fn hide_step(world: &World, redo: bool) -> bool {
+    let (Some(h), Some(s)) = (world.get_resource::<History>(), world.get_resource::<HideSteps>()) else { return false };
+    let top = if redo { s.redo.last() } else { s.list.last() };
+    top.is_some_and(|t| t.undo_len == h.undo.len() && (!redo || t.branch == h.branch))
+}
+
 /// Ctrl+Z and Ctrl+Y over a hide that is the newest (or the next) thing to undo or redo.
 pub fn undo_redo(world: &mut World, a: &Action) -> Option<ActionResult> {
     let redo = match a {
@@ -144,16 +150,13 @@ pub fn undo_redo(world: &mut World, a: &Action) -> Option<ActionResult> {
         Action::Redo => true,
         _ => return None,
     };
-    let (n, branch) = {
-        let h = world.resource::<History>();
-        (h.undo.len(), h.branch)
-    };
+    let available = hide_step(world, redo);
+    let branch = world.resource::<History>().branch;
     let mut s = world.resource_mut::<HideSteps>();
     if s.redo.last().is_some_and(|t| t.branch != branch) {
         s.redo.clear();
     }
-    let top = if redo { s.redo.last() } else { s.list.last() };
-    if top.is_none_or(|t| t.undo_len != n) {
+    if !available {
         return None;
     }
     let mut step = if redo { s.redo.pop() } else { s.list.pop() }.unwrap();

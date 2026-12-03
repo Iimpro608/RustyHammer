@@ -72,8 +72,12 @@ struct Host {
 }
 
 impl Host {
-    fn last_words(&self) -> String {
-        self.tail.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_else(|| "без объяснений".into())
+    /// Why the server ended, if it said so: an ordinary journal line (it starts with its time) is no reason,
+    /// and a server that crashed writes none.
+    fn last_words(&self) -> Option<String> {
+        let l = self.tail.iter().rev().find(|l| !l.trim().is_empty())?;
+        let journal = l.len() > 16 && l.as_bytes()[..8].iter().all(u8::is_ascii_digit) && l.as_bytes()[8] == b'-';
+        (!journal).then(|| l.clone())
     }
 }
 
@@ -433,7 +437,10 @@ fn ended(world: &mut World, asked: bool, code: Option<i32>) {
     let mut r = world.resource_mut::<Room>();
     r.panel = false;
     if !asked {
-        r.ended = Some(format!("Сервер общей правки остановился: {}", h.last_words()));
+        r.ended = Some(match h.last_words() {
+            Some(w) => format!("Сервер общей правки остановился: {w}"),
+            None => "Сервер общей правки неожиданно закрылся".to_string(),
+        });
         return;
     }
     if saved {
@@ -450,7 +457,7 @@ fn ended(world: &mut World, asked: bool, code: Option<i32>) {
         r.dlg = Some(Dlg::Stop);
         r.error = Some(format!(
             "Карта не сохранена: {}. Правки остались в журнале общей правки и вернутся, когда вы снова начнёте общую правку этой карты.",
-            h.last_words()
+            h.tail.iter().rev().find(|l| !l.trim().is_empty()).map(|l| l.get(16..).filter(|_| h.last_words().is_none()).unwrap_or(l).to_string()).unwrap_or_else(|| "без объяснений".into())
         ));
     }
 }

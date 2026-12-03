@@ -11,6 +11,15 @@ use serde::{Deserialize, Serialize};
 use crate::editor::ViewState;
 use crate::{Autosave, CamCtl, MainCam};
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct SavedServer {
+    pub addr: String,
+    pub user: String,
+    pub server_name: String,
+    pub fingerprint: String,
+    pub last: u64,
+}
+
 #[derive(Resource, Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -90,6 +99,7 @@ pub struct Settings {
     /// Last address joined for shared editing, and the name given there.
     pub collab_addr: String,
     pub collab_name: String,
+    pub servers: Vec<SavedServer>,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
@@ -155,6 +165,7 @@ impl Default for Settings {
             layers_pinned: false,
             collab_addr: String::new(),
             collab_name: String::new(),
+            servers: Vec::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
             daylight: false,
@@ -201,6 +212,19 @@ pub fn file() -> PathBuf {
 }
 
 impl Settings {
+    pub fn remember_server(&mut self, server: SavedServer) {
+        self.servers.retain(|s| s.addr != server.addr);
+        self.servers.insert(0, server);
+        self.trim_servers();
+    }
+
+    fn trim_servers(&mut self) {
+        self.servers.sort_by_key(|s| std::cmp::Reverse(s.last));
+        let mut seen = std::collections::HashSet::new();
+        self.servers.retain(|s| seen.insert(s.addr.clone()));
+        self.servers.truncate(12);
+    }
+
     pub fn load() -> Settings {
         let s = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped();
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
@@ -212,6 +236,7 @@ impl Settings {
     }
 
     pub fn clamped(mut self) -> Settings {
+        self.trim_servers();
         self.draw_distance = self.draw_distance.clamp(2000.0, 200000.0);
         self.foliage_distance = self.foliage_distance.clamp(0.0, 30000.0);
         self.mouse_sens = self.mouse_sens.clamp(0.1, 5.0);

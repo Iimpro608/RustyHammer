@@ -1,8 +1,8 @@
 //! Each thing's own history: what was done to a block, a prop, a light or a built part, newest last, kept
-//! beside the map in `.<map>.rhhist` for as long as the thing is on the map.
+//! in the editor's per-map `.rhhist` file for as long as the thing is on the map.
 //!
-//! Entries are read off the undo steps once a frame, so every tool that makes an undo step is covered and
-//! nothing has to call in. An entry keeps how to get from the state after it back to the state before (a
+//! Local entries are read off the undo steps once a frame. Shared edits arrive with their own before and
+//! after states. An entry keeps how to get from the state after it back to the state before (a
 //! move as three numbers, a material as two names, otherwise only the changed lines) and a hash of the state
 //! after. Walking back from what the map holds now therefore rebuilds any older state exactly, and a hash
 //! that no longer matches (the map edited elsewhere, a file older than the map) stops the walk instead of
@@ -11,6 +11,7 @@
 //! The file is a log of small gzip members appended by a background thread, rewritten compact on open.
 //! A missing, foreign or broken file never stops a map from opening: it is dropped with one line.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::actions::ActionResult;
-use crate::doc::{Doc, Head, SolidOwner};
+use crate::doc::{Doc, Head, NetKey, NetState, SolidOwner};
 use crate::editor::{Editor, Group, History};
 
 const VERSION: u64 = 2;
@@ -139,6 +140,8 @@ pub enum Kind {
 pub struct Entry {
     /// Unix seconds.
     pub t: u64,
+    #[serde(rename = "u", default, skip_serializing_if = "Option::is_none")]
+    pub u: Option<String>,
     /// The undo step's own name.
     pub w: String,
     #[serde(default, skip_serializing_if = "is_change")]
@@ -149,7 +152,7 @@ pub struct Entry {
     /// What it was copied from, in words: set on a thing made as a copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f: Option<String>,
-    /// The undo step it came from in this session; 0 when read from the file.
+    /// Local undo step, or 0 for remote and reloaded entries.
     #[serde(skip)]
     pub step: u64,
 }
@@ -162,15 +165,19 @@ fn is_change(k: &Kind) -> bool {
 
 /// A thing's state as one text: a brush's own text; an entity's keyvalues, a line `\u{1}`, its outputs.
 pub fn head_text(h: &Head) -> String {
-    let mut s = String::with_capacity(h.kv.len() * 24 + h.conn.len() + 4);
-    for (k, v) in &h.kv {
+    kv_text(&h.kv, &h.conn)
+}
+
+fn kv_text(kv: &[(String, String)], conn: &str) -> String {
+    let mut s = String::with_capacity(kv.len() * 24 + conn.len() + 4);
+    for (k, v) in kv {
         s.push_str(k);
         s.push('\t');
         s.push_str(v);
         s.push('\n');
     }
     s.push_str("\u{1}\n");
-    s.push_str(&h.conn);
+    s.push_str(conn);
     s
 }
 
@@ -205,6 +212,13 @@ pub fn state(doc: &Doc, key: Key) -> Option<String> {
 // ------------------------------------------------------------------------------------------ copies
 
 static COPIES: Mutex<Vec<(Key, String)>> = Mutex::new(Vec::new());
+static AUTHOR: Mutex<Option<String>> = Mutex::new(None);
+
+/// The name assigned by the shared map, or none while editing alone.
+#[allow(dead_code)]
+pub fn set_author(name: Option<String>) {
+    *AUTHOR.lock().unwrap_or_else(|e| e.into_inner()) = name;
+}
 
 /// Things just made as copies, each with what it was copied from in words; the step that made them takes
 /// it into their first entry. Called by the tools that copy, right before their step.
@@ -456,9 +470,10 @@ pub struct ObjHist {
     out: Vec<String>,
     last_flush: Option<Instant>,
     file: Option<PathBuf>,
-    /// The map the history is for, and its `Doc::opened` when bound: the same map under a new path is a
-    /// «Сохранить как».
+    /// Map identity in the history index, stable across downloads.
     map: PathBuf,
+    /// Open file and its `Doc::opened` when bound, to recognize «Сохранить как».
+    path: PathBuf,
     opened: u64,
     /// The history's own id: its file name in the store.
     id: String,
@@ -651,13 +666,12 @@ impl ObjHist {
         self.rev += 1;
     }
 
-    fn entry(&self, step: u64, label: &str, k: Kind, b: Back, after: &str) -> Entry {
-        Entry { t: crate::app::time::unix(SystemTime::now()), w: label.to_string(), k, b, h: hash(after), f: None, step }
-    }
-
     /// The entries one undo step gives each thing it touched.
     fn record(&mut self, k: u64, g: &Group, doc: &Doc) {
         let mut st = Step { label: g.label.clone(), ..Default::default() };
+        let u = AUTHOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let t = crate::app::time::unix(SystemTime::now());
+        let entry = |kind, b, after: &str| Entry { t, u: u.clone(), w: g.label.clone(), k: kind, b, h: hash(after), f: None, step: k };
         let copies: HashMap<Key, String> = std::mem::take(&mut *COPIES.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
         // net change of each brush and entity over the step: first before, last after
         let mut solids: Vec<(u64, Option<&str>, Option<&str>, &SolidOwner)> = Vec::new();
@@ -754,18 +768,18 @@ impl ObjHist {
                 (None, Some(a)) => {
                     if joined {
                         let from = parents.iter().map(|p| Key::S(solids[*p].0)).collect();
-                        let e = self.entry(k, &g.label, Kind::Joined(from), Back::None, a);
+                        let e = entry(Kind::Joined(from), Back::None, a);
                         self.put_whole(key, vec![e]);
                     } else if let Some(p) = parent_of(a) {
                         split_parents.entry(p).or_default().push(key);
                         let pk = Key::S(solids[p].0);
                         let mut list: Vec<Entry> = self.things.get(&pk).map(|l| l.iter().filter(|e| e.step != k).cloned().collect()).unwrap_or_default();
                         let sibs = std::iter::once(pk).chain(pieces.iter().copied().filter(|x| *x != key)).collect();
-                        list.push(self.entry(k, &g.label, Kind::Split(sibs), encode(a, solids[p].1.unwrap()), a));
+                        list.push(entry(Kind::Split(sibs), encode(a, solids[p].1.unwrap()), a));
                         thin(&mut list);
                         self.put_whole(key, list);
                     } else {
-                        let mut e = self.entry(k, &g.label, Kind::Made, Back::None, a);
+                        let mut e = entry(Kind::Made, Back::None, a);
                         e.f = copies.get(&key).cloned();
                         self.put_whole(key, vec![e]);
                     }
@@ -773,7 +787,7 @@ impl ObjHist {
                 }
                 (Some(_), None) => {
                     if self.things.contains_key(&key) {
-                        let e = self.entry(k, &g.label, Kind::Gone, Back::None, "");
+                        let e = entry(Kind::Gone, Back::None, "");
                         self.push_entry(key, e);
                         st.appended.push(key);
                     }
@@ -791,7 +805,7 @@ impl ObjHist {
                 Some(p) => Kind::Split(p.clone()),
                 None => Kind::Change,
             };
-            let e = self.entry(k, &g.label, kind, encode(a, b), a);
+            let e = entry(kind, encode(a, b), a);
             self.push_entry(key, e);
             st.appended.push(key);
         }
@@ -800,20 +814,20 @@ impl ObjHist {
             owners.retain(|o| *o != id);
             match (before, after) {
                 (None, Some(a)) => {
-                    let mut e = self.entry(k, &g.label, Kind::Made, Back::None, &a);
+                    let mut e = entry(Kind::Made, Back::None, &a);
                     e.f = copies.get(&key).cloned();
                     self.put_whole(key, vec![e]);
                     st.made.push(key);
                 }
                 (Some(_), None) => {
                     if self.things.contains_key(&key) {
-                        let e = self.entry(k, &g.label, Kind::Gone, Back::None, "");
+                        let e = entry(Kind::Gone, Back::None, "");
                         self.push_entry(key, e);
                         st.appended.push(key);
                     }
                 }
                 (Some(b), Some(a)) if a != b => {
-                    let e = self.entry(k, &g.label, Kind::Change, encode(&a, &b), &a);
+                    let e = entry(Kind::Change, encode(&a, &b), &a);
                     self.push_entry(key, e);
                     st.appended.push(key);
                 }
@@ -829,7 +843,7 @@ impl ObjHist {
                 let t = head_text(&h);
                 let was = self.part_heads.get(old).cloned().unwrap_or_default();
                 let mut list: Vec<Entry> = self.things.get(&Key::E(*old)).map(|l| l.iter().filter(|x| x.step != k).cloned().collect()).unwrap_or_default();
-                list.push(self.entry(k, &g.label, Kind::Change, encode(&t, &was), &t));
+                list.push(entry(Kind::Change, encode(&t, &was), &t));
                 thin(&mut list);
                 self.put_whole(key, list);
                 self.part_heads.insert(e, t);
@@ -850,7 +864,7 @@ impl ObjHist {
                         Some(w) => encode(&t, &w),
                         None => Back::None,
                     };
-                    let e = self.entry(k, &g.label, Kind::Change, b, &t);
+                    let e = entry(Kind::Change, b, &t);
                     if self.things.contains_key(&key) {
                         self.push_entry(key, e);
                         st.appended.push(key);
@@ -861,7 +875,7 @@ impl ObjHist {
                 }
                 None => {
                     if self.things.contains_key(&key) {
-                        let e = self.entry(k, &g.label, Kind::Gone, Back::None, "");
+                        let e = entry(Kind::Gone, Back::None, "");
                         self.push_entry(key, e);
                         st.appended.push(key);
                     }
@@ -944,29 +958,40 @@ impl ObjHist {
     }
 
     fn cap_total(&mut self) {
-        let n: usize = self.things.values().map(Vec::len).sum();
-        if n <= TOTAL {
+        let mut n: usize = self.things.values().map(Vec::len).sum();
+        if n <= TOTAL && self.things.len() <= TOTAL {
             return;
         }
-        let mut times: Vec<u64> = self.things.values().flat_map(|l| l.iter().skip(1).map(|e| e.t)).collect();
-        if times.is_empty() {
-            return;
+        let target = TOTAL * 9 / 10;
+        // Keep the origin and the current hash. Remote clocks can differ, so trim a contiguous prefix
+        // of the intervening edits: the remaining deltas still lead back from the current state.
+        fn middle(list: &[Entry]) -> &[Entry] {
+            list.get(1..list.len().saturating_sub(1)).unwrap_or_default()
         }
-        times.sort_unstable();
-        let cut = times[(n - TOTAL * 9 / 10).min(times.len() - 1)];
-        let keys: Vec<Key> = self.things.keys().copied().collect();
-        for key in keys {
-            let l = self.things.get_mut(&key).unwrap();
-            if l.len() > 1 && l[1].t <= cut {
-                let first = l[0].clone();
-                l.retain(|e| e.t > cut);
-                let mut first = first;
-                first.b = Back::None;
-                l.insert(0, first);
-                let whole = l.clone();
-                self.log(json!({"s": key, "l": whole}));
+        let mut times: Vec<u64> = self.things.values().flat_map(|l| middle(l).iter().map(|e| e.t)).collect();
+        if !times.is_empty() && n > target {
+            times.sort_unstable();
+            let cut = times[(n - target - 1).min(times.len() - 1)];
+            for l in self.things.values_mut() {
+                if let Some(i) = middle(l).iter().rposition(|e| e.t <= cut) {
+                    l.drain(1..=i + 1);
+                    l[0].b = Back::None;
+                    n -= i + 1;
+                }
             }
         }
+        if n > TOTAL || self.things.len() > TOTAL {
+            let mut oldest: Vec<_> = self.things.iter().map(|(k, l)| (l.last().map_or(0, |e| e.t), *k)).collect();
+            oldest.sort_unstable();
+            for (_, k) in oldest {
+                n -= self.things.remove(&k).unwrap().len();
+                if n <= target && self.things.len() <= TOTAL {
+                    break;
+                }
+            }
+        }
+        // Replay bounds the number of keys before it could see the batch's evictions.
+        self.rewrite = true;
     }
 
     /// The other pieces of every cut after entry `at`. Going back past a cut puts the whole block back under
@@ -1248,7 +1273,8 @@ impl ObjHist {
         self.flush(false);
         self.id = new_id();
         self.file = Some(store_dir().join(format!("{}.rhhist", self.id)));
-        self.map = path;
+        self.map = path.clone();
+        self.path = path;
         self.opened = opened;
         self.headed = false;
         self.bound = false;
@@ -1367,20 +1393,36 @@ fn matched(doc: &Doc, mut things: HashMap<Key, Vec<Entry>>) -> (HashMap<Key, Vec
     (things, tails, n, total)
 }
 
+fn history_map(world: &World, path: &Path) -> PathBuf {
+    let Some(c) = world.get_resource::<crate::collab::client::Collab>() else { return path.into() };
+    if !c.cache.as_deref().is_some_and(|p| crate::app::recent::same_path(p, path)) {
+        return path.into();
+    }
+    if let Some(room) = world.get_resource::<crate::collab::room::Room>() {
+        if let Some(hosted) = room.json()["hosting"]["map"].as_str() {
+            return hosted.into();
+        }
+    }
+    // Each download has a fresh filename. Bind the guest's index entry to the server and map instead.
+    let room = format!("{}\n{}", c.addr.trim().to_lowercase(), c.map_name);
+    store_dir().join(format!("shared-{:016x}", crate::crashcopy::fnv64(room.as_bytes())))
+}
+
 /// Reads the history of the map just opened and keeps what still matches the map.
 pub fn load(world: &mut World) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
     let (path, opened) = (ed.doc.path.clone(), ed.doc.opened);
-    world.resource_mut::<ObjHist>().flush(false);
-    let mut fresh = ObjHist { stats: world.resource::<ObjHist>().stats.clone(), map: path.clone(), opened, ..Default::default() };
-    if crate::collab::client::shared() || off() {
-        fresh.file = None;
+    let map = history_map(world, &path);
+    let same_map = norm(&world.resource::<ObjHist>().map) == norm(&map);
+    world.resource_mut::<ObjHist>().flush(same_map);
+    let mut fresh = ObjHist { stats: world.resource::<ObjHist>().stats.clone(), map: map.clone(), path, opened, ..Default::default() };
+    if off() {
         world.insert_resource(fresh);
         return;
     }
     let dir = store_dir();
     let index = read_index(&dir);
-    let (me, name) = (norm(&path), name_of(&path));
+    let (me, name) = (norm(&map), name_of(&map));
     // the history kept for this path; else one of a map of this name that is no longer where it was (moved)
     let mut picks: Vec<&Bound> = index.maps.iter().filter(|b| !me.is_empty() && b.path == me).collect();
     let moved = picks.is_empty();
@@ -1403,7 +1445,7 @@ pub fn load(world: &mut World) {
             // a different map put where this one was: few of its things are the ones the history knows
             if m * 2 < n || (moved && m == 0) {
                 if n > 0 {
-                    crate::wlog!("история вещей: {} — другая карта ({m} из {n} вещей совпали), её история не взята", path.display());
+                    crate::wlog!("история вещей: {} — другая карта ({m} из {n} вещей совпали), её история не взята", map.display());
                 }
                 continue;
             }
@@ -1462,7 +1504,7 @@ fn sane(e: &Entry) -> bool {
         Kind::Split(k) | Kind::Joined(k) => k.len(),
         _ => 0,
     };
-    e.w.len() <= MAX_LABEL && back <= MAX_BACK && keys <= MAX_KEYS && e.f.as_ref().is_none_or(|f| f.len() <= MAX_LABEL)
+    e.w.len() <= MAX_LABEL && back <= MAX_BACK && keys <= MAX_KEYS && e.f.as_ref().is_none_or(|f| f.len() <= MAX_LABEL) && e.u.as_ref().is_none_or(|u| u.len() <= MAX_LABEL)
 }
 
 fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
@@ -1502,6 +1544,70 @@ fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
 
 // ------------------------------------------------------------------------------------------ systems
 
+fn net_text(state: &NetState) -> Option<Cow<'_, str>> {
+    match state {
+        NetState::Ent(e) => e.as_ref().map(|e| Cow::Owned(kv_text(&e.kv, &e.conn()))),
+        NetState::Head(h) => h.as_ref().map(|h| Cow::Owned(head_text(h))),
+        NetState::Solid(t, _) => t.as_deref().map(Cow::Borrowed),
+        _ => None,
+    }
+}
+
+/// Applied keys with their actual `Doc::net_state` immediately before and after application.
+/// The server timestamp is in Unix seconds.
+#[allow(dead_code)]
+pub fn remote(world: &mut World, changes: &[(NetKey, NetState, NetState)], user: &str, at: u64) {
+    if changes.is_empty() || off() {
+        return;
+    }
+    // A local step from this frame must precede the incoming edit on the same thing.
+    observe(world);
+    let mut h = world.resource_mut::<ObjHist>();
+    let mut changed = false;
+    for (key, before, after) in changes {
+        if !before.fits(key) || !after.fits(key) {
+            continue;
+        }
+        let key = match key {
+            NetKey::Ent(id) | NetKey::Head(id) => Key::E(*id),
+            NetKey::Solid(id) => Key::S(*id),
+            _ => continue,
+        };
+        let (before, after) = (net_text(before), net_text(after));
+        if before == after {
+            continue;
+        }
+        h.tails.remove(&key);
+        if let Key::E(id) = key {
+            if let Some(text) = after.as_ref().filter(|t| t.lines().any(|l| l.split_once('\t').is_some_and(|(k, _)| k == crate::build::parts::KEY))) {
+                h.part_heads.insert(id, text.to_string());
+            } else {
+                h.part_heads.remove(&id);
+            }
+        }
+        changed = true;
+        let Some(after) = after else {
+            h.drop_thing(key);
+            continue;
+        };
+        let (k, b, w) = match &before {
+            Some(b) => (Kind::Change, encode(&after, b), "Правка"),
+            None => (Kind::Made, Back::None, "Создание"),
+        };
+        let e = Entry { t: at, u: Some(user.into()), w: w.into(), k, b, h: hash(&after), f: None, step: 0 };
+        if before.is_none() {
+            h.put_whole(key, vec![e]);
+        } else {
+            h.push_entry(key, e);
+        }
+        h.stats.entries += 1;
+    }
+    if changed {
+        h.cap_total();
+        h.rev += 1;
+    }
+}
+
 /// Reads new undo steps into the histories; once a frame, only when the history moved.
 pub fn observe(world: &mut World) {
     if off() {
@@ -1514,7 +1620,7 @@ pub fn observe(world: &mut World) {
     {
         let mut oh = world.resource_mut::<ObjHist>();
         // the same map written under another name: the history goes on in a copy of its own
-        if oh.opened == opened && oh.map != path && !crate::collab::client::shared() {
+        if oh.opened == opened && oh.path != path && !crate::collab::client::shared() {
             oh.saved_as(path, opened);
         }
         if let (Some(why), false) = (BROKEN.get(), oh.broken_said) {
@@ -1528,7 +1634,7 @@ pub fn observe(world: &mut World) {
         let oh = world.resource::<ObjHist>();
         (!oh.out.is_empty() || oh.rewrite) && oh.last_flush.is_none_or(|t| t.elapsed() >= FLUSH_EVERY)
     };
-    if world.resource::<ObjHist>().trig != trig && !crate::collab::client::shared() {
+    if world.resource::<ObjHist>().trig != trig {
         world.resource_scope(|world, mut oh: Mut<ObjHist>| {
             oh.trig = trig;
             let h = world.resource::<History>();
@@ -1593,7 +1699,9 @@ pub fn said(e: &Entry) -> String {
         ("Масштаб", "сменён размер"),
     ];
     let w = e.w.trim();
-    let base = if let Some(at) = w.strip_prefix("Вернуть к виду от ") {
+    let base = if w == "Правка" && e.u.is_some() {
+        if matches!(e.b, Back::Move(_)) { "передвинул(а)" } else { "изменил(а)" }.into()
+    } else if let Some(at) = w.strip_prefix("Вернуть к виду от ") {
         format!("возвращён к виду от {at}")
     } else {
         let first = w.split_whitespace().next().unwrap_or("");
@@ -1612,12 +1720,16 @@ pub fn said(e: &Entry) -> String {
         (Kind::Made, _) => match &e.f {
             Some(f) if w.starts_with("Вставк") => format!("вставлен, скопирован с {f}"),
             Some(f) => format!("скопирован с {f}"),
+            None if w == "Создание" && e.u.is_some() => "создал(а)".into(),
             None => format!("создан: {}", lower_first(w)),
         },
         (Kind::Gone, _) => "удалён".into(),
         (Kind::Joined(from), _) => format!("собран из {} частей", from.len()),
         (Kind::Split(sibs), _) => format!("{base} — частей: {}", sibs.len() + 1),
-        (_, Back::Mat(was, now)) => format!("сменён материал: {} → {}", short(was), short(now)),
+        (_, Back::Mat(was, now)) => {
+            let verb = if w == "Правка" && e.u.is_some() { "сменил(а) материал" } else { "сменён материал" };
+            format!("{verb}: {} → {}", short(was), short(now))
+        }
         (_, Back::Move(d)) if !w.starts_with("Вернуть") && !w.starts_with("Восстановление") => {
             let m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / crate::tools::UNITS_PER_M as f64;
             format!("{base} на {} м", format!("{m:.1}").replace('.', ","))
@@ -1781,7 +1893,7 @@ pub fn op(world: &mut World, r: HistReq) -> ActionResult {
                 .enumerate()
                 .map(|(i, e)| {
                     let bytes = serde_json::to_string(e).map(|s| s.len()).unwrap_or(0);
-                    json!({"at": i, "t": e.t, "when": when(e), "said": said(e), "label": e.w, "kind": serde_json::to_value(&e.k).ok(), "back": serde_json::to_value(&e.b).ok(), "can": states.get(i).is_some_and(|s| s.is_some()), "why": h.cut_siblings(&ed.doc, key, i).err(), "from": e.f, "bytes": bytes})
+                    json!({"at": i, "t": e.t, "who": e.u, "when": when(e), "said": said(e), "label": e.w, "kind": serde_json::to_value(&e.k).ok(), "back": serde_json::to_value(&e.b).ok(), "can": states.get(i).is_some_and(|s| s.is_some()), "why": h.cut_siblings(&ed.doc, key, i).err(), "from": e.f, "bytes": bytes})
                 })
                 .collect();
             Ok(json!({"key": key, "entries": rows, "restorable": restorable(&ed.doc, key)}))
@@ -1882,6 +1994,7 @@ fn renumbered(text: &str, id: u64, mut fresh: impl FnMut() -> u64) -> String {
 
 pub struct Row {
     pub at: usize,
+    pub who: Option<String>,
     pub when: String,
     pub said: String,
     /// The state after it can be rebuilt.
@@ -1903,6 +2016,14 @@ pub struct CardHist {
     pub hover: Option<usize>,
     pub pinned: Option<usize>,
     sig: (Option<Key>, u64, u64),
+}
+
+fn card_name(name: &str) -> String {
+    if name.chars().nth(16).is_some() {
+        name.chars().take(15).chain(['…']).collect()
+    } else {
+        name.into()
+    }
 }
 
 /// Keeps the card's copy of the picked thing's history current.
@@ -1927,7 +2048,7 @@ pub fn to_card(world: &mut World) {
                 .map(|(i, e)| {
                     let can = states.get(i).is_some_and(Option::is_some);
                     let why = if can && i + 1 < list.len() { h.cut_siblings(&ed.doc, key, i).err() } else { None };
-                    Row { at: i, when: when(e), said: said(e), can, why }
+                    Row { at: i, who: e.u.as_deref().map(card_name), when: when(e), said: said(e), can, why }
                 })
                 .collect();
             (rows, states, restorable(&ed.doc, key))
@@ -1967,6 +2088,9 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
             let resp = ui
                 .scope(|ui| {
                     ui.horizontal_wrapped(|ui| {
+                        if let Some(who) = &r.who {
+                            ui.label(format!("{who} ·"));
+                        }
                         ui.label(theme::dim(&r.when));
                         ui.label(&r.said);
                     });
@@ -2150,9 +2274,158 @@ mod tests {
     }
 
     #[test]
+    fn old_and_authored_log_lines_read_together() {
+        let key = Key::E(5);
+        let mut things = HashMap::new();
+        assert!(replay(&mut things, r#"{"a":"e5","e":{"t":10,"w":"Создание","b":"z","h":5}}"#));
+        let old = &things[&key][0];
+        assert_eq!(old.u, None);
+        assert!(json!(old).get("u").is_none());
+        let entry = Entry { u: Some("Ирина".into()), ..old.clone() };
+        let mut h = ObjHist::default();
+        h.push_entry(key, entry.clone());
+        assert!(replay(&mut things, &h.out[0]));
+        assert_eq!(things[&key][1], entry);
+        assert_eq!(card_name("Александр"), "Александр");
+        assert_eq!(card_name("абвгдеёжзийклмнопр"), "абвгдеёжзийклмн…");
+    }
+
+    #[test]
+    fn shared_downloads_find_the_same_history_after_rejoining() {
+        let mut world = World::new();
+        let mut c = crate::collab::client::Collab::default();
+        c.addr = "example.test:1000".into();
+        c.map_name = "стройка.vmf".into();
+        let first = Path::new("one/shared-0123.vmf");
+        c.cache = Some(first.into());
+        world.insert_resource(c);
+        let map = history_map(&world, first);
+        let next = Path::new("two/shared-4567.vmf");
+        world.resource_mut::<crate::collab::client::Collab>().cache = Some(next.into());
+        assert_eq!(history_map(&world, next), map);
+        assert_eq!(history_map(&world, first), first);
+        world.resource_mut::<crate::collab::client::Collab>().map_name = "другая.vmf".into();
+        assert_ne!(history_map(&world, next), map);
+    }
+
+    fn history_world() -> World {
+        let doc = Doc::from_text("m.vmf".into(), "world\n{\n\t\"id\" \"1\"\n}\n".into()).unwrap();
+        let mut world = World::new();
+        world.insert_resource(ObjHist { path: doc.path.clone(), opened: doc.opened, ..Default::default() });
+        world.init_resource::<History>();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        world.insert_resource(Editor {
+            doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0,
+            touched: Default::default(), found: Default::default(), unrecorded: None, forget: Vec::new(),
+            recorded: Default::default(), opened_recorded: None,
+        });
+        world
+    }
+
+    fn apply(world: &mut World, key: NetKey, state: NetState) -> (NetKey, NetState, NetState) {
+        let mut ed = world.resource_mut::<Editor>();
+        let before = ed.doc.net_state(&key);
+        ed.doc.apply_net(&key, &state).unwrap();
+        ed.revision += 1;
+        let after = ed.doc.net_state(&key);
+        (key, before, after)
+    }
+
+    #[test]
+    fn remote_entities_and_heads_rebuild_the_state_before() {
+        let mut world = history_world();
+        let light = crate::doc::Ent { kv: vec![("classname".into(), "light".into()), ("origin".into(), "0 0 0".into())], subs: String::new() };
+        let owner = SolidOwner::New { id: 6, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() };
+        let made = apply(&mut world, NetKey::Ent(5), NetState::Ent(Some(light)));
+        let brush = apply(&mut world, NetKey::Solid(7), NetState::Solid(Some(BOX.into()), owner));
+        remote(&mut world, &[made, brush], "Ирина", 10);
+        let was = state(&world.resource::<Editor>().doc, Key::E(5)).unwrap();
+        let mut head = world.resource::<Editor>().doc.head(6).unwrap();
+        let old_head = head_text(&head);
+        head.set("targetname", "деталь");
+        let mut light = world.resource::<Editor>().doc.get(5).unwrap().clone();
+        light.set("origin", "16 0 0");
+        let moved = apply(&mut world, NetKey::Ent(5), NetState::Ent(Some(light)));
+        let named = apply(&mut world, NetKey::Head(6), NetState::Head(Some(head)));
+        let sky = apply(&mut world, NetKey::World("skyname".into()), NetState::World(Some("sky".into())));
+        remote(&mut world, &[moved, named, sky], "Петя", 20);
+
+        let doc = &world.resource::<Editor>().doc;
+        let h = world.resource::<ObjHist>();
+        let entries = &h.things[&Key::E(5)];
+        assert_eq!(entries[0].k, Kind::Made);
+        assert_eq!(entries[1].b, Back::Move([16.0, 0.0, 0.0]));
+        assert_eq!((entries[1].u.as_deref(), entries[1].t, entries[1].step), (Some("Петя"), 20, 0));
+        assert_eq!(h.states(doc, Key::E(5)), vec![Some(was), state(doc, Key::E(5))]);
+        let current = state(doc, Key::E(6)).unwrap();
+        assert_eq!(undo_text(&current, &h.things[&Key::E(6)][0].b), Some(old_head));
+        assert_eq!(h.things.len(), 3);
+        assert!(h.steps.is_empty());
+        let rows = op(&mut world, HistReq { op: "list".into(), key: Some("e5".into()), at: None }).unwrap();
+        assert_eq!(rows["entries"][1]["who"], "Петя");
+        let gone = apply(&mut world, NetKey::Solid(7), NetState::Solid(None, SolidOwner::World));
+        remote(&mut world, &[gone], "Петя", 30);
+        assert!(!world.resource::<ObjHist>().things.contains_key(&Key::S(7)));
+    }
+
+    #[test]
+    fn a_remote_edit_between_local_steps_keeps_the_whole_walk() {
+        let mut world = history_world();
+        let dir = scratch("shared");
+        let file = dir.join("shared.rhhist");
+        {
+            let mut h = world.resource_mut::<ObjHist>();
+            h.file = Some(file.clone());
+            h.bound = true;
+            h.rewrite = true;
+        }
+        let key = Key::S(7);
+        let solid = |text: &str| NetState::Solid(Some(text.into()), SolidOwner::World);
+        let local = |world: &mut World, label: &str, before: Option<&str>, after: &str| {
+            apply(world, NetKey::Solid(7), solid(after));
+            let c = crate::editor::SolidChange { id: 7, before: before.map(str::to_string), after: Some(after.into()), owner: SolidOwner::World };
+            world.resource_mut::<History>().undo.push(Group { label: label.into(), solids: vec![c], ..Default::default() });
+        };
+        set_author(Some("Ирина".into()));
+        local(&mut world, "Создать блок", None, BOX);
+        let moved = crate::brushedit::transform(BOX, &crate::brushedit::Rigid::translate([32.0, 0.0, 0.0]));
+        let change = apply(&mut world, NetKey::Solid(7), solid(&moved));
+        remote(&mut world, &[change], "Петя", 15);
+        set_author(None);
+        let painted = moved.replace("BRICK/BRICKWALL001", "METAL");
+        local(&mut world, "Покрасить", Some(&moved), &painted);
+        observe(&mut world);
+        let states = |w: &World| w.resource::<ObjHist>().states(&w.resource::<Editor>().doc, key);
+        let all = vec![Some(BOX.into()), Some(moved.clone()), Some(painted.clone())];
+        assert_eq!(states(&world), all);
+        let entries = &world.resource::<ObjHist>().things[&key];
+        assert_eq!(entries.iter().map(|e| e.u.as_deref()).collect::<Vec<_>>(), [Some("Ирина"), Some("Петя"), None]);
+        assert_eq!(entries.iter().map(|e| e.step).collect::<Vec<_>>(), [1, 0, 2]);
+
+        let g = world.resource_mut::<History>().undo.pop().unwrap();
+        world.resource_mut::<History>().redo.push(g);
+        apply(&mut world, NetKey::Solid(7), solid(&moved));
+        observe(&mut world);
+        assert_eq!(states(&world), all[..2]);
+        let g = world.resource_mut::<History>().redo.pop().unwrap();
+        world.resource_mut::<History>().undo.push(g);
+        apply(&mut world, NetKey::Solid(7), solid(&painted));
+        observe(&mut world);
+        assert_eq!(states(&world), all);
+        world.resource_mut::<ObjHist>().flush(true);
+        let (from_file, note) = read_file(&file);
+        assert_eq!(note, None);
+        let doc = &world.resource::<Editor>().doc;
+        let reopened = ObjHist { things: matched(doc, from_file).0, ..Default::default() };
+        assert_eq!(reopened.states(doc, key), all);
+        assert_eq!(reopened.things[&key][1].u.as_deref(), Some("Петя"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_log_replays_and_a_broken_line_is_counted() {
         let mut t = HashMap::new();
-        let e = Entry { t: 1, w: "Сдвинуть блоки".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
+        let e = Entry { t: 1, u: None, w: "Сдвинуть блоки".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
         assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e}).to_string()));
         assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e}).to_string()));
         assert!(replay(&mut t, &json!({"p": Key::S(3)}).to_string()));
@@ -2245,7 +2518,7 @@ mod tests {
     #[test]
     fn replay_keeps_to_the_caps_and_sizes() {
         let mut t = HashMap::new();
-        let e = |w: &str| Entry { t: 1, w: w.into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
+        let e = |w: &str| Entry { t: 1, u: None, w: w.into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 5, f: None, step: 0 };
         for _ in 0..PER_THING * 3 {
             assert!(replay(&mut t, &json!({"a": Key::S(3), "e": e("Сдвинуть")}).to_string()));
         }
@@ -2260,8 +2533,21 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_creation_caps_a_map_full_of_single_entries() {
+        let mut world = history_world();
+        let e = Entry { t: 1, u: None, w: "Создание".into(), k: Kind::Made, b: Back::None, h: 1, f: None, step: 0 };
+        world.resource_mut::<ObjHist>().things.extend((1..=TOTAL as u64).map(|id| (Key::E(id), vec![e.clone()])));
+        let new = apply(&mut world, NetKey::Solid(7), NetState::Solid(Some(BOX.into()), SolidOwner::World));
+        remote(&mut world, &[new], "Петя", 2);
+        let h = world.resource::<ObjHist>();
+        assert!(h.things.values().map(Vec::len).sum::<usize>() <= TOTAL);
+        assert_eq!(h.things[&Key::S(7)][0].u.as_deref(), Some("Петя"));
+        assert!(h.rewrite);
+    }
+
+    #[test]
     fn a_split_piece_keeps_to_the_cap() {
-        let mut l: Vec<Entry> = (0..PER_THING + 5).map(|i| Entry { t: i as u64, w: "x".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 1, f: None, step: 0 }).collect();
+        let mut l: Vec<Entry> = (0..PER_THING + 5).map(|i| Entry { t: i as u64, u: None, w: "x".into(), k: Kind::Change, b: Back::Move([1.0, 0.0, 0.0]), h: 1, f: None, step: 0 }).collect();
         assert!(thin(&mut l));
         assert_eq!(l.len(), PER_THING);
         assert_eq!(l[0].t, 0);
@@ -2270,7 +2556,7 @@ mod tests {
 
     #[test]
     fn a_copy_says_where_from() {
-        let e = Entry { t: 1, w: "Копия".into(), k: Kind::Made, b: Back::None, h: 1, f: Some("«дуб»".into()), step: 0 };
+        let e = Entry { t: 1, u: None, w: "Копия".into(), k: Kind::Made, b: Back::None, h: 1, f: Some("«дуб»".into()), step: 0 };
         assert_eq!(said(&e), "скопирован с «дуб»");
         let e = Entry { w: "Вставка".into(), ..e };
         assert_eq!(said(&e), "вставлен, скопирован с «дуб»");

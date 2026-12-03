@@ -51,10 +51,15 @@ pub struct Setup {
     pub name: String,
     /// The key for «Сделать деталью» in the active key table, for the build's advice; empty when unbound.
     pub tie_key: String,
+    /// The stand-in game folder the game's own compilers get instead of `game` (see `gameview`).
+    pub view: Option<PathBuf>,
 }
 
-/// tools++ folder: WF_TOOLSPP when set (the checks), else shipped beside the editor.
+/// tools++ folder: WF_TOOLSPP when set (the checks; "none" builds with the game's own), else shipped beside the editor.
 fn tools_pp() -> Option<PathBuf> {
+    if std::env::var_os("WF_TOOLSPP").is_some_and(|v| v == "none") {
+        return None;
+    }
     if let Some(d) = std::env::var_os("WF_TOOLSPP").map(PathBuf::from).filter(|d| d.join("vbsp++.exe").is_file()) {
         return Some(d);
     }
@@ -252,7 +257,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new() })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None })
 }
 
 /// The open map's project and what a build would use.
@@ -263,11 +268,15 @@ pub fn current(world: &World) -> Option<(Located, Result<Setup, Vec<Missing>>)> 
     Some((l, s))
 }
 
+fn is_pp(exe: &Path) -> bool {
+    exe.file_name().is_some_and(|n| n.to_string_lossy().contains("++"))
+}
+
 fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> Vec<String> {
-    let exe = &setup.tools[stage];
-    let pp = exe.file_name().is_some_and(|n| n.to_string_lossy().contains("++"));
+    let pp = is_pp(&setup.tools[stage]);
     let threads = if gentle { gentle_threads() } else { THREADS.into() };
-    let mut a = vec!["-threads".to_string(), threads, "-game".into(), setup.game.display().to_string()];
+    let game = if pp { &setup.game } else { setup.view.as_ref().unwrap_or(&setup.game) };
+    let mut a = vec!["-threads".to_string(), threads, "-game".into(), game.display().to_string()];
     if pp && !setup.search.is_empty() {
         a.push("-insert_search_path".into());
         a.push(setup.search.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
@@ -449,6 +458,9 @@ fn named(line: &str) -> String {
 /// the active key table, empty when none is (the default table has none).
 pub fn say_line(line: &str, tie: &str) -> Option<String> {
     let l = line.to_ascii_lowercase();
+    if let Some(m) = missing_material(line) {
+        return Some(format!("Программы сборки не нашли материал «{m}»: на поверхностях с ним не будет света. Проверьте, что его файлы есть в игре или в папке карты."));
+    }
     let (_, ru) = SAID.iter().find(|(k, _)| l.contains(k))?;
     let ru = ru.replace("{tie}", &if tie.is_empty() { String::new() } else { format!(", клавиша {tie}") });
     Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru })
@@ -1729,6 +1741,7 @@ fn new_work(out: &Path) -> Result<PathBuf, String> {
         for d in rd.flatten().map(|e| e.path()).filter(|d| d.join(MARK).is_file()) {
             let old = std::fs::metadata(d.join(MARK)).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86_400);
             if old {
+                crate::gameview::remove(&d.join(crate::gameview::DIR));
                 let _ = std::fs::remove_dir_all(&d);
             }
         }
@@ -1776,6 +1789,7 @@ fn close_work(work: &Path, out: &Path, name: &str) {
         }
     }
     if work.join(MARK).is_file() && work.parent().is_some_and(|p| p.ends_with(WORK)) {
+        crate::gameview::remove(&work.join(crate::gameview::DIR));
         let _ = std::fs::remove_dir_all(work);
     }
 }
@@ -1886,14 +1900,21 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     let spawned = std::thread::Builder::new()
         .name("plain-build".into())
         .spawn(move || {
+            let mut setup = setup;
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
-                Ok(true) => build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref()),
+                Ok(true) => {
+                    stand_in(&st, &mut setup, &work);
+                    build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref())
+                }
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
                     1
                 }
             };
+            if let Some(v) = &setup.view {
+                crate::gameview::remove(v);
+            }
             close_work(&work, &setup.out, &setup.name);
             let mut s = st.lock().unwrap();
             let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
@@ -1951,10 +1972,93 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
     Ok(true)
 }
 
+/// The game's own compilers see only their game folder: when the map brings content of its own (or the project
+/// mounts more), they get the stand-in of `gameview` instead. tools++ takes the folders as search paths.
+fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) {
+    if setup.search.is_empty() || setup.tools.iter().all(|t| is_pp(t)) {
+        return;
+    }
+    crate::gameview::sweep();
+    let mut why = String::new();
+    for at in crate::gameview::places(work) {
+        match crate::gameview::make(&setup.game, &setup.search, &at) {
+            Ok(()) => {
+                setup.view = Some(at);
+                return;
+            }
+            Err(e) => {
+                crate::wlog!("папка игры для сборки: {e}");
+                why = e;
+            }
+        }
+    }
+    st.lock().unwrap().lines.push(format!("программы игры не увидят свои материалы и модели карты: {why}"));
+}
+
+/// Bytes of baked light in a BSP: LDR (lump 8) and HDR (lump 53) together.
+fn light_bytes(bsp: &Path) -> Option<u64> {
+    let mut head = [0u8; 8 + 64 * 16];
+    std::fs::File::open(bsp).and_then(|mut f| f.read_exact(&mut head)).ok()?;
+    if &head[..4] != b"VBSP" {
+        return None;
+    }
+    let len = |i: usize| u32::from_le_bytes(head[12 + i * 16..16 + i * 16].try_into().unwrap()) as u64;
+    Some(len(8) + len(53))
+}
+
+/// A light vrad bakes: the sun or a lamp of the map.
+fn has_lights(vmf: &str) -> bool {
+    vmf.lines().any(|l| {
+        let q: Vec<&str> = l.trim().split('"').collect();
+        q.len() >= 4 && q[1].eq_ignore_ascii_case("classname") && ["light", "light_spot", "light_environment"].iter().any(|c| q[3].eq_ignore_ascii_case(c))
+    })
+}
+
+/// The material a vbsp line says is missing: «material "x" not found.» (the game's), «Failed to find material on
+/// disk: x» (vbsp++).
+fn missing_material(line: &str) -> Option<&str> {
+    let l = line.trim();
+    if let Some(m) = l.strip_prefix("Failed to find material on disk:") {
+        return Some(m.trim()).filter(|m| !m.is_empty());
+    }
+    let q: Vec<&str> = l.split('"').collect();
+    (q.len() >= 3 && q[0].trim().eq_ignore_ascii_case("material") && q[2].trim().eq_ignore_ascii_case("not found.") && !q[1].is_empty()).then(|| q[1])
+}
+
+/// The missing materials of vbsp's lines, each once.
+fn missing_materials(vbsp: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in vbsp.iter().filter_map(|l| missing_material(l)) {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(m)) {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
+/// vrad ran to the end and wrote no light although the map has some: the sentence for the build window. vrad (the game's
+/// and tools++ alike) does that, without a word, when vbsp did not find a material that takes light.
+fn unlit(vmf: &str, light: Option<u64>, vbsp: &[String]) -> Option<String> {
+    if light != Some(0) || !has_lights(vmf) {
+        return None;
+    }
+    let miss = missing_materials(vbsp);
+    let why = match miss.as_slice() {
+        [] => "Программа света не назвала причину — подробности в журнале сборки (vrad.log).".to_string(),
+        [m] => format!("Программы сборки не нашли материал «{m}»: проверьте, что его файлы есть в игре или в папке карты, и соберите снова."),
+        [m, rest @ ..] => format!(
+            "Программы сборки не нашли материал «{m}» и ещё {}: проверьте, что их файлы есть в игре или в папке карты, и соберите снова.",
+            crate::names::count(rest.len(), "материал", "материала", "материалов")
+        ),
+    };
+    Some(format!("Свет не посчитан: карта собралась без освещения, в игре она будет тёмной. {why}"))
+}
+
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
 fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
+    let mut vbsp_lines = Vec::new();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
             return -1;
@@ -2014,10 +2118,20 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                     s.lines.push(format!("и ещё {more} таких предупреждений — в журнале"));
                 }
                 s.done.insert(stage.to_string(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+                if k == 0 {
+                    vbsp_lines = lines;
+                }
             }
         }
     }
     let bsp = base.with_extension("bsp");
+    let vmf = std::fs::read_to_string(base.with_extension("vmf")).unwrap_or_default();
+    if let Some(ru) = unlit(&vmf, light_bytes(&bsp), &vbsp_lines) {
+        let line = vbsp_lines.iter().find(|l| missing_material(l).is_some()).cloned().unwrap_or_default();
+        crate::wlog!("свет не посчитан: {ru}");
+        st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
+        return 1;
+    }
     if !own.is_empty() || !workshop.is_empty() {
         {
             let mut s = st.lock().unwrap();
@@ -3339,5 +3453,70 @@ mod tests {
         assert_eq!(o("near_box").as_deref(), Some("1100 132 32"), "kept where it was");
         assert!(enclosed(&sky_walls(&d), [1100.0, 132.0, 32.0]));
         assert_eq!(o("slide").as_deref(), Some("32 -168 64"), "set on its brush inside");
+    }
+
+    fn bsp_with_light(ldr: u32, hdr: u32) -> PathBuf {
+        let mut b = vec![0u8; 8 + 64 * 16 + 16];
+        b[..4].copy_from_slice(b"VBSP");
+        b[4..8].copy_from_slice(&20u32.to_le_bytes());
+        b[12 + 8 * 16..16 + 8 * 16].copy_from_slice(&ldr.to_le_bytes());
+        b[12 + 53 * 16..16 + 53 * 16].copy_from_slice(&hdr.to_le_bytes());
+        let p = std::env::temp_dir().join(format!("rh_light_{ldr}_{hdr}_{}.bsp", std::process::id()));
+        std::fs::write(&p, b).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_map_with_a_sun_and_no_light_after_vrad_is_not_done() {
+        let vmf = "entity\n{\n\t\"id\" \"7\"\n\t\"classname\" \"light_environment\"\n}\n";
+        let vbsp: Vec<String> = ["materialPath: c:/game/materials", "material \"rh_map/ground_snow\" not found.", "material \"RH_MAP/GROUND_SNOW\" not found.", "material \"rh_map/wall\" not found.", "Failed to find material on disk: rh_map/roof"].map(String::from).to_vec();
+        let (none, ldr, hdr) = (bsp_with_light(0, 0), bsp_with_light(4_739_072, 0), bsp_with_light(0, 1024));
+        assert_eq!(light_bytes(&none), Some(0));
+        assert_eq!(light_bytes(&ldr), Some(4_739_072));
+        assert_eq!(light_bytes(&hdr), Some(1024));
+        let ru = unlit(vmf, light_bytes(&none), &vbsp).expect("no light is said");
+        assert!(ru.starts_with("Свет не посчитан"), "{ru}");
+        assert!(ru.contains("«rh_map/ground_snow» и ещё 2 материала:"), "{ru}");
+        // the reason unknown: said so, pointing at the log
+        assert!(unlit(vmf, Some(0), &[]).unwrap().contains("vrad.log"));
+        // light there, or nothing to light, or the BSP unreadable: no word
+        assert_eq!(unlit(vmf, light_bytes(&ldr), &vbsp), None);
+        assert_eq!(unlit(vmf, light_bytes(&hdr), &vbsp), None);
+        assert_eq!(unlit("entity\n{\n\t\"classname\" \"info_player_start\"\n}\n", Some(0), &vbsp), None);
+        assert_eq!(unlit(vmf, light_bytes(Path::new("no_such.bsp")), &vbsp), None);
+        // a material missing on a map that still got light is said as a warning
+        assert!(say_line("material \"rh_map/wall\" not found.", "").unwrap().contains("«rh_map/wall»: на поверхностях с ним не будет света"));
+        assert!(say_line("Failed to find material on disk: rh_map/roof", "").unwrap().contains("«rh_map/roof»"));
+        assert_eq!(missing_material("material \"x\" not found in the list"), None);
+        assert_eq!(missing_material("Loading c:/maps/a.vmf"), None);
+        assert_eq!(missing_material(""), None);
+        assert!(has_lights("\t\"classname\" \"light\"") && has_lights("\"classname\" \"Light_Spot\""));
+        assert!(!has_lights("\t\"classname\" \"light_dynamic\"") && !has_lights("\t\"targetname\" \"light\""));
+        for p in [none, ldr, hdr] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn only_the_games_own_compilers_get_the_stand_in() {
+        let setup = Setup {
+            game: PathBuf::from("C:/game/garrysmod"),
+            tools: ["C:/tpp/vbsp++.exe", "C:/game/bin/vvis.exe", "C:/game/bin/vrad.exe"].map(PathBuf::from),
+            search: vec![PathBuf::from("C:/maps/a/content")],
+            skipped: vec![],
+            out: PathBuf::from("C:/out"),
+            name: "a".into(),
+            tie_key: String::new(),
+            view: Some(PathBuf::from("C:/out/.rh_build/1/.rh_game")),
+        };
+        let game_of = |k: usize| {
+            let a = args(&setup, k, "draft", Path::new("C:/out/.rh_build/1/a"), false);
+            a[a.iter().position(|x| x == "-game").unwrap() + 1].clone()
+        };
+        assert_eq!(game_of(0), "C:/game/garrysmod");
+        assert!(args(&setup, 0, "draft", Path::new("C:/b"), false).contains(&"-insert_search_path".to_string()));
+        assert_eq!(game_of(1), "C:/out/.rh_build/1/.rh_game");
+        assert_eq!(game_of(2), "C:/out/.rh_build/1/.rh_game");
+        assert!(!args(&setup, 2, "draft", Path::new("C:/b"), false).contains(&"-insert_search_path".to_string()));
     }
 }

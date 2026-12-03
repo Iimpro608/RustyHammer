@@ -35,6 +35,8 @@ pub struct CtxMenu {
     /// The part of a thing built by a recipe under the click (a road's surface or edge): its record, the part,
     /// and the part in words. Its material is the recipe's, so the menu repaints that part only.
     pub part: Option<(u64, &'static str, String)>,
+    /// A side of a house part under the click: the part's entity, its card slot and the slot in words.
+    pub house: Option<(u64, &'static str, &'static str)>,
     /// Shown for the first time this frame: the release of the right button that opened it is not a click
     /// elsewhere, even though the menu has no size yet.
     pub fresh: bool,
@@ -416,6 +418,10 @@ fn open_ctx(world: &mut World, p: Vec2) {
     let zoom = world.resource::<UiState>().zoom;
     let at = egui::pos2(p.x / zoom, p.y / zoom);
     let hit_t = hit.as_ref().map(|h| h.t);
+    let house = match &hit {
+        Some(h) if h.id.is_none() => house_side(world, ray.origin, *ray.direction, h.t),
+        _ => None,
+    };
     let target = match hit {
         Some(h) if h.id.is_some() => {
             let id = h.id.unwrap();
@@ -426,6 +432,7 @@ fn open_ctx(world: &mut World, p: Vec2) {
             CtxTarget::Things
         }
         Some(h) if selected_brush_at(world, ray.origin, *ray.direction, h.t).is_some() => CtxTarget::Structure,
+        Some(_) if house.is_some() => CtxTarget::Structure,
         Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
         None => return,
     };
@@ -436,7 +443,31 @@ fn open_ctx(world: &mut World, p: Vec2) {
         }),
         _ => None,
     };
-    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, part, fresh: true });
+    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, part, house, fresh: true });
+}
+
+/// The house part side the ray meets no farther than the world hit at `t`; an unselected part is selected,
+/// as a right click on a thing selects it.
+fn house_side(world: &mut World, o: Vec3, d: Vec3, t: f32) -> Option<(u64, &'static str, &'static str)> {
+    crate::build::refresh(world);
+    let (os, ds) = (to_source(o), to_source(d));
+    let (os, ds) = ([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64]);
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
+    let (id, bt) = b.ray(os, ds, &std::collections::HashSet::new(), false)?;
+    if bt > t as f64 + 1.0 {
+        return None;
+    }
+    let n = b.entry_normal(id, os, ds)?;
+    let parts = &world.resource::<crate::build::BuiltCache>().parts;
+    let side = crate::build::edit::face_slot(parts, id, n)?;
+    let solids: Vec<u64> = parts.iter().find(|f| f.ent == side.0).map(|f| f.solids.clone()).unwrap_or_default();
+    let mut sel = world.resource_mut::<crate::brushes::BrushSel>();
+    if !sel.ids.contains(&id) {
+        sel.ids = solids.into_iter().collect();
+        sel.seed = Some(id);
+        sel.reach = None;
+    }
+    Some(side)
 }
 
 /// The selected brush the ray meets no farther than the world hit at `t`.
@@ -585,6 +616,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let mut bookmark = false;
     let here = menu.here.clone();
     let road_part = menu.part.clone();
+    let house_side = menu.house;
     let mut list_here = false;
     let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
         egui::Frame::menu(ui.style()).show(ui, |ui| {
@@ -594,7 +626,8 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             match ground {
                 None if structure => {
                     let v = cx.brush.cloned().unwrap_or_default();
-                    let title = match (&v.name, v.structure, v.count) {
+                    // a right click selects a house part this frame, the view of the selection catches up on the next
+                    let title = match (&v.name, v.structure || house_side.is_some(), v.count) {
                         (Some(n), _, _) => n.clone(),
                         (None, true, _) => "Постройка".into(),
                         (None, false, 1) => "Блок".into(),
@@ -617,6 +650,17 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                             close = true;
                         }
                         ui.label(theme::faint(format!("Сменится только {words}; остальная дорога останется как есть.")));
+                    } else if let Some((ent, slot, words)) = house_side {
+                        // a house part is made from its recipe: the slot changes there, and a rebuild keeps it
+                        let label = format!("Материал: {words}…");
+                        if item(ui, icons, Some(Icon::ToolFaces), &label, "", true) {
+                            crate::ui::matrow::ask(&format!("ctx:house:{slot}"), move |name| {
+                                let set = crate::build::edit::EditSet { mats: Some([(slot.to_string(), name)].into_iter().collect()), ..Default::default() };
+                                Action::House(crate::build::HouseReq { op: "edit".into(), ent: Some(ent), room: Some(false), set: Some(set), ..Default::default() })
+                            });
+                            close = true;
+                        }
+                        ui.label(theme::faint(format!("Сменится только {words}; остальное в постройке останется как есть.")));
                     } else if item(ui, icons, Some(Icon::ToolFaces), "Материал и текстура…", "", true) {
                         u.tool = Tool::Faces;
                         close = true;

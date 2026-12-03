@@ -159,6 +159,11 @@
     только скат (6 граней → 7), Ctrl+Z / Ctrl+Y байт в байт, vbsp++ — 0 замечаний. Срез шире торца
     (около 7 ед.) отказывает словами.
 - `cargo test` после слияния: 487 прошло, 0 упало, 2 пропущено.
+- Сборка после слияния (0e1dedb), 0 сбоев: `same_blocks`, `same_plinth`, `free_pipe`, `h3_open`, `h3b_leaf`,
+  `h6c_adopt`, `h6b_hole`, `h6_edit`, `h15_flush`, `h20_roof_openings`, `free_size`, `h_plinth`,
+  `free_outline`, `free_dome`. До слияния (c06c5f7) прошли ещё h10–h14, `free_bar`, `free_bevel`,
+  `free_cut`, `free_hole`, `free_mirror`, `free_paint`, `free_repeat`, `free_smooth`. Весь набор h* и free_*
+  на сборке после слияния не прогнан: места под редакторы были заняты чужими проверками.
 - h17, h19 падали из-за проверки: искали `.bsp` не там, куда пишет `h_vbsp.py`; h18 — ранняя сборка
   открывала знакомство поверх вида. Исправлено (2de4434): h17, h19 проходят на новой и на `base.exe`,
   h18 со сборкой bfe6c34 проходит.

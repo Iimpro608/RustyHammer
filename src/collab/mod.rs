@@ -5,6 +5,8 @@ pub mod client;
 pub mod proto;
 pub mod room;
 pub mod server;
+pub mod srvwin;
+mod srvui;
 pub mod sha;
 mod tls;
 

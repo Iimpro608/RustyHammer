@@ -99,6 +99,8 @@ pub struct Settings {
     /// Last address joined for shared editing, and the name given there.
     pub collab_addr: String,
     pub collab_name: String,
+    pub server_addr: String,
+    pub server_user: String,
     pub servers: Vec<SavedServer>,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
@@ -165,6 +167,8 @@ impl Default for Settings {
             layers_pinned: false,
             collab_addr: String::new(),
             collab_name: String::new(),
+            server_addr: String::new(),
+            server_user: String::new(),
             servers: Vec::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),

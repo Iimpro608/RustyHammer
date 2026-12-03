@@ -14,6 +14,8 @@ use bevy_egui::egui;
 
 use super::client::{Collab, CollabReq, Phase};
 use super::proto;
+use super::proto::{Mode, Role};
+use super::srvui;
 use crate::actions::{Action, Actions};
 use crate::editor::Editor;
 use crate::ui::theme;
@@ -25,9 +27,14 @@ const FLUSH_FOR: Duration = Duration::from_secs(5);
 const STOP_FOR: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Dlg {
+pub(super) enum Dlg {
     Start,
     Join,
+    Server,
+    Trust,
+    Upload,
+    NoMap,
+    Password,
     Leave,
     Stop,
 }
@@ -38,13 +45,21 @@ struct MenuView {
     on: bool,
     hosting: bool,
     map: bool,
+    server: bool,
+    owner: bool,
+    online: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pick {
     Start,
     Join,
+    Server,
     People,
+    Journal,
+    Admin,
+    Upload,
+    Password,
     Copy,
     Leave,
     Stop,
@@ -117,18 +132,19 @@ pub struct Addr {
 #[derive(Resource, Default)]
 pub struct Room {
     host: Option<Host>,
-    dlg: Option<Dlg>,
+    pub(super) dlg: Option<Dlg>,
+    pub(super) server: srvui::ServerUi,
     addr: String,
     code: String,
     name: String,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     /// The join started from the dialog: it stays open until the map comes or the server says no.
     joining: bool,
     addrs: Vec<Addr>,
     addrs_job: Option<Mutex<Receiver<Vec<Addr>>>>,
     copied: Option<(String, Instant)>,
     copy_note: Option<String>,
-    panel: bool,
+    pub(super) panel: bool,
     /// The room stopped by itself (the server process ended): why.
     ended: Option<String>,
 }
@@ -186,13 +202,22 @@ pub fn menu(ui: &mut egui::Ui) {
         };
         if !v.on {
             item(ui, "start", "Начать общую правку…", v.map, if v.map { "Друзья подключатся к этой карте и будут править её вместе с вами" } else { "Сначала откройте карту" }, Pick::Start);
-            item(ui, "join", "Подключиться…", true, "К общей правке, которую начал кто-то другой", Pick::Join);
+            item(ui, "join", "Подключиться к комнате…", true, "К общей правке, которую начал друг на своём компьютере: адрес и код комнаты", Pick::Join);
+            item(ui, "server", "Подключиться к серверу…", true, "К постоянному серверу: адрес, имя и пароль", Pick::Server);
         } else {
-            item(ui, "people", "Люди и адрес", true, "Кто правит, как позвать друзей", Pick::People);
+            item(ui, "people", "Люди и адрес", true, "Кто подключён и по какому адресу", Pick::People);
+            if v.server {
+                item(ui, "journal", "Кто что сделал", v.online, "Посмотреть историю изменений карты", Pick::Journal);
+                if v.owner {
+                    item(ui, "admin", "Люди сервера и приглашения…", v.online, "Посмотреть роли и пригласить людей", Pick::Admin);
+                    item(ui, "upload", "Отправить карту на сервер…", v.online, "Передать открытую карту всем участникам", Pick::Upload);
+                }
+                item(ui, "password", "Сменить пароль…", v.online, "Изменить свой пароль на этом сервере", Pick::Password);
+            }
             if v.hosting {
                 item(ui, "stop", "Закончить общую правку…", true, "Карта сохранится, друзья отключатся", Pick::Stop);
             } else {
-                item(ui, "copy", "Сохранить копию себе", true, "Карта, как она у вас сейчас, — в отдельный файл", Pick::Copy);
+                item(ui, "copy", "Сохранить копию себе", v.map, "Карта, как она у вас сейчас, — в отдельный файл", Pick::Copy);
                 item(ui, "leave", "Отключиться…", true, "Выйти из общей правки", Pick::Leave);
             }
         }
@@ -208,6 +233,10 @@ pub fn open_join(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Join)));
 }
 
+pub fn open_server(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Server)));
+}
+
 fn default_name(world: &World) -> String {
     let s = world.resource::<crate::settings::Settings>().collab_name.clone();
     if !s.trim().is_empty() {
@@ -216,35 +245,34 @@ fn default_name(world: &World) -> String {
     std::env::var("USERNAME").ok().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Гость".into())
 }
 
-fn on_pick(world: &mut World, p: Pick) {
-    let name = default_name(world);
-    let mut r = world.resource_mut::<Room>();
-    r.error = None;
+fn on_pick(world: &mut World, ctx: &egui::Context, p: Pick) {
+    world.resource_mut::<Room>().error = None;
     match p {
         Pick::Start => {
+            let name = default_name(world);
+            let mut r = world.resource_mut::<Room>();
             r.name = name;
             r.dlg = Some(Dlg::Start);
             if r.addrs.is_empty() && r.addrs_job.is_none() {
                 r.addrs_job = Some(Mutex::new(find_addrs()));
             }
         }
-        Pick::Join => {
-            drop(r);
-            let s = world.resource::<crate::settings::Settings>().collab_addr.clone();
-            let mut r = world.resource_mut::<Room>();
-            r.name = name;
+        Pick::Join => world.resource_scope(|world, mut r: Mut<Room>| {
+            r.name = default_name(world);
             if r.addr.is_empty() {
-                r.addr = s;
+                r.addr.clone_from(&world.resource::<crate::settings::Settings>().collab_addr);
             }
             r.dlg = Some(Dlg::Join);
-        }
-        Pick::People => r.panel = true,
-        Pick::Copy => {
-            drop(r);
-            save_copy(world);
-        }
-        Pick::Leave => r.dlg = Some(Dlg::Leave),
-        Pick::Stop => r.dlg = Some(Dlg::Stop),
+        }),
+        Pick::People => world.resource_mut::<Room>().panel = true,
+        Pick::Journal => { ctx.data_mut(|d| d.insert_temp(egui::Id::new("srvwin_open_journal"), true)); }
+        Pick::Admin => { ctx.data_mut(|d| d.insert_temp(egui::Id::new("srvwin_open_admin"), true)); }
+        Pick::Server => world.resource_scope(|world, mut r: Mut<Room>| srvui::open_server(world, &mut r)),
+        Pick::Upload => world.resource_scope(|world, mut r: Mut<Room>| srvui::open_upload(world, &mut r)),
+        Pick::Password => srvui::open_password(&mut world.resource_mut::<Room>()),
+        Pick::Copy => { save_copy(world); }
+        Pick::Leave => world.resource_mut::<Room>().dlg = Some(Dlg::Leave),
+        Pick::Stop => world.resource_mut::<Room>().dlg = Some(Dlg::Stop),
     }
 }
 
@@ -351,10 +379,13 @@ fn begin_stop(world: &mut World) {
 
 /// Runs the room's server process along: its first words (the port), the join of this editor, stopping.
 fn drive(world: &mut World) {
-    let picked = ctx_of(world).and_then(|c| c.data_mut(|d| d.remove_temp::<Option<Pick>>(pick_id()).flatten()));
-    if let Some(p) = picked {
-        on_pick(world, p);
+    if let Some(ctx) = ctx_of(world) {
+        let pick = ctx.data_mut(|d| d.remove_temp::<Option<Pick>>(pick_id()).flatten());
+        if let Some(p) = pick {
+            on_pick(world, &ctx, p);
+        }
     }
+    world.resource_scope(|world, mut r: Mut<Room>| srvui::sync(world, &mut r));
     poll_addrs(world);
     let on = super::active(world);
     let phase = world.resource::<Collab>().phase;
@@ -607,15 +638,22 @@ fn classify(ip: &str, adapter: &str) -> Option<Addr> {
 
 fn windows(world: &mut World) {
     let Some(ctx) = ctx_of(world) else { return };
-    let on = super::active(world);
+    let c = world.resource::<Collab>();
+    let on = !matches!(c.phase, Phase::Off | Phase::Refused);
+    let server = c.mode == Mode::Accounts;
+    let owner = c.role == Role::Owner;
+    let online = matches!(c.phase, Phase::Live | Phase::NoMap);
     let hosting = world.resource::<Room>().host.is_some();
     let map = crate::app::has_map(world);
-    ctx.data_mut(|d| d.insert_temp(menu_id(), MenuView { on: on || hosting, hosting, map }));
+    ctx.data_mut(|d| d.insert_temp(menu_id(), MenuView { on: on || hosting, hosting, map, server, owner, online }));
     held_labels(world, &ctx);
     banner(world, &ctx);
     match world.resource::<Room>().dlg {
         Some(Dlg::Start) => start_window(world, &ctx),
         Some(Dlg::Join) => join_window(world, &ctx),
+        Some(d @ (Dlg::Server | Dlg::Trust | Dlg::Upload | Dlg::NoMap | Dlg::Password)) => {
+            world.resource_scope(|world, mut r: Mut<Room>| srvui::show(world, &ctx, &mut r, d));
+        }
         Some(Dlg::Leave) => leave_window(world, &ctx),
         Some(Dlg::Stop) => stop_window(world, &ctx),
         None => {}
@@ -849,23 +887,30 @@ fn join_window(world: &mut World, ctx: &egui::Context) {
 fn leave_window(world: &mut World, ctx: &egui::Context) {
     let mut leave = None;
     let mut close = false;
+    let server = world.resource::<Collab>().mode == Mode::Accounts;
+    let has_map = crate::app::has_map(world);
     {
         let room = world.resource::<Room>();
         egui::Modal::new(egui::Id::new("together_leave")).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            ui.label(egui::RichText::new("Отключиться от общей правки?").strong().size(16.0));
-            ui.label("Общую карту хранит тот, кто её начал. Свою копию карты, как она у вас сейчас, можно сохранить и править дальше одному.");
+            let title = if server { "Отключиться от сервера?" } else { "Отключиться от общей правки?" };
+            ui.label(egui::RichText::new(title).strong().size(16.0));
+            if server {
+                if has_map { ui.label("Открытая карта останется у вас. Её можно сохранить в отдельный файл."); }
+            } else {
+                ui.label("Общую карту хранит тот, кто её начал. Свою копию карты, как она у вас сейчас, можно сохранить и править дальше одному.");
+            }
             if let Some(n) = &room.copy_note {
                 ui.label(theme::dim(n));
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить копию и отключиться").color(theme::ACCENT)));
-                theme::mark(ui.ctx(), "together:leave:copy", b.rect);
-                if b.clicked() {
-                    leave = Some(true);
+            ui.horizontal_wrapped(|ui| {
+                if has_map {
+                    let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить копию и отключиться").color(theme::ACCENT)));
+                    theme::mark(ui.ctx(), "together:leave:copy", b.rect);
+                    if b.clicked() { leave = Some(true); }
                 }
-                let b = ui.button("Отключиться без копии");
+                let b = ui.button(if has_map { "Отключиться без копии" } else { "Отключиться" });
                 theme::mark(ui.ctx(), "together:leave:plain", b.rect);
                 if b.clicked() {
                     leave = Some(false);
@@ -981,13 +1026,19 @@ fn stop_window(world: &mut World, ctx: &egui::Context) {
 }
 
 fn people_window(world: &mut World, ctx: &egui::Context) {
-    let (phase, me, peers, addr, notes, lost_for) = {
-        let c = world.resource::<Collab>();
-        let peers: Vec<(String, [u8; 3])> = c.peers.values().map(|p| (p.peer.name.clone(), p.peer.color)).collect();
-        // how this editor got in is not news to the person
-        let notes = c.notes.iter().rev().filter(|n| !n.1.starts_with("подключаюсь")).take(3).map(|n| n.1.clone()).collect::<Vec<_>>();
-        (c.phase, c.me.clone(), peers, c.addr.clone(), notes, c.lost_since.map(|t| t.elapsed().as_secs()))
+    let c = world.resource::<Collab>();
+    let (phase, role, server) = (c.phase, c.role, c.mode == Mode::Accounts);
+    let addr = c.addr.clone();
+    let title = if server {
+        format!("Сервер: {}", if c.server_name.is_empty() { &addr } else { &c.server_name })
+    } else {
+        "Общая правка".into()
     };
+    let me = c.me.as_ref().map(|p| (p.name.clone(), p.color)).or_else(|| (phase == Phase::NoMap).then(|| (c.name.clone(), [226, 176, 92])));
+    let peers: Vec<_> = c.peers.values().map(|p| (p.peer.name.clone(), p.peer.color, p.peer.role)).collect();
+    let role_note = c.last_role_note.clone();
+    let notes = c.notes.iter().rev().filter(|n| !n.1.starts_with("подключаюсь") && Some(&n.1) != role_note.as_ref()).take(3).map(|n| n.1.clone()).collect::<Vec<_>>();
+    let lost_for = c.lost_since.map(|t| t.elapsed().as_secs());
     let mut open = true;
     let mut stop = false;
     let mut leave = false;
@@ -995,12 +1046,14 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
         let mut room = world.resource_mut::<Room>();
         let room = &mut *room;
         let host = room.host.as_ref().map(|h| (h.port, h.code.clone()));
-        egui::Window::new("Общая правка")
+        egui::Window::new(title)
             .id(egui::Id::new("together_people"))
             .open(&mut open)
             .resizable(false)
             .default_width(360.0)
             .max_width(360.0)
+            .max_height((ctx.content_rect().height() - 64.0).max(120.0))
+            .vscroll(true)
             .default_pos(area(ctx).right_top() + egui::vec2(-380.0, 110.0))
             .constrain_to(area(ctx))
             .show(ctx, |ui| {
@@ -1015,18 +1068,24 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                     Phase::Off => if room.host.is_some() { "запускаю…".to_string() } else { "не подключено".to_string() },
                 };
                 ui.label(theme::dim(state));
-                theme::section(ui, "Кто правит");
-                if let Some(m) = &me {
-                    ui.horizontal(|ui| {
-                        dot(ui, m.color);
-                        ui.label(format!("{} (вы)", m.name));
+                theme::section(ui, if server { "Кто на сервере" } else { "Кто правит" });
+                if let Some((name, col)) = &me {
+                    ui.horizontal_wrapped(|ui| {
+                        dot(ui, *col);
+                        ui.label(format!("{name} (вы)"));
+                        if server { ui.label(theme::dim(role.word())); }
                     });
                 }
-                for (k, (n, col)) in peers.iter().enumerate() {
-                    ui.horizontal(|ui| {
+                if server && role == Role::Viewer {
+                    ui.colored_label(theme::ACCENT, "Вы зритель: смотреть можно, менять карту нельзя.");
+                }
+                if let Some(text) = &role_note { ui.label(theme::dim(text)); }
+                for (k, (n, col, role)) in peers.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
                         dot(ui, *col);
                         let r = ui.label(n);
                         theme::mark(ui.ctx(), format!("together:person:{k}"), r.rect);
+                        if server { ui.label(theme::dim(role.word())); }
                     });
                 }
                 if peers.is_empty() && phase == Phase::Live {
@@ -1034,7 +1093,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                 }
                 if let Some((port, code)) = &host {
                     theme::section(ui, "Позвать друзей");
-                    ui.label(theme::dim("Скажите им адрес и код; в Rusty Hammer — «Править вместе» → «Подключиться…»."));
+                    ui.label(theme::dim("Скажите им адрес и код. В Rusty Hammer выберите «Править вместе» → «Подключиться к комнате…»."));
                     addr_rows(ui, room, *port);
                     copy_row(ui, room, "code", "код комнаты", code, "");
                 } else if !addr.is_empty() {
@@ -1050,7 +1109,12 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                     ui.label(theme::dim(n));
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if server && role == Role::Owner && matches!(phase, Phase::Live | Phase::NoMap) {
+                        let b = ui.button("Пригласить…");
+                        theme::mark(ui.ctx(), "together:panel:invite", b.rect);
+                        if b.clicked() { ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Admin))); }
+                    }
                     if room.host.is_some() {
                         let b = ui.button("Закончить общую правку…");
                         theme::mark(ui.ctx(), "together:panel:stop", b.rect);
@@ -1081,19 +1145,30 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
 
 /// A line across the top of the view while the connection is down or the room has ended.
 fn banner(world: &mut World, ctx: &egui::Context) {
-    let (phase, lost_for, refusal, had_map, addr) = {
-        let c = world.resource::<Collab>();
-        (c.phase, c.lost_since.map(|t| t.elapsed().as_secs()), c.refusal.clone(), c.cache.is_some(), c.addr.clone())
-    };
+    let c = world.resource::<Collab>();
+    let (phase, server) = (c.phase, c.mode == Mode::Accounts);
+    let (had_map, addr) = (c.cache.is_some(), &c.addr);
+    let lost_for = c.lost_since.map(|t| t.elapsed().as_secs());
+    let refusal = c.refusal.as_deref().unwrap_or_default();
+    let changed = refusal == super::client::CHANGED_FINGERPRINT;
     let ended = world.resource::<Room>().ended.clone();
+    if server && matches!(world.resource::<Room>().dlg, Some(Dlg::Server | Dlg::Trust)) { return; }
     let text = match (phase, &ended) {
+        (Phase::Refused, _) if server => {
+            let mut text = if changed { format!("{} {}", srvui::CHANGED_TITLE, srvui::CHANGED_HELP) } else { refusal.to_owned() };
+            if had_map { text.push_str(" Карта осталась у вас. Нажмите «Сохранить копию себе», чтобы сохранить её в отдельный файл."); }
+            Some(text)
+        }
+        (Phase::Lost, _) if server && (!had_map || c.role == Role::Viewer) => Some(format!(
+            "Нет связи с сервером ({addr}) уже {} с. Пробую подключиться снова.", lost_for.unwrap_or(0)
+        )),
         (Phase::Lost, _) => Some(format!(
             "Нет связи с общей правкой ({addr}) уже {} с. Пробую снова каждые 3 с. Работайте дальше: правки уйдут, когда связь вернётся.",
             lost_for.unwrap_or(0)
         )),
         (Phase::Refused, _) if had_map => Some(format!(
             "Общая правка закончилась: {}. Карта на экране — ваша копия; «Сохранить копию себе», чтобы она не пропала.",
-            refusal.unwrap_or_default()
+            refusal
         )),
         (_, Some(e)) => Some(format!("{e}. Карта на экране — ваша копия.")),
         _ => None,
@@ -1101,28 +1176,38 @@ fn banner(world: &mut World, ctx: &egui::Context) {
     let Some(text) = text else { return };
     let mut copy = false;
     let mut dismiss = false;
-    let at = area(ctx).center_top() + egui::vec2(-300.0, 8.0);
+    let mut reconnect = false;
+    let width = (ctx.content_rect().width() - 48.0).min(460.0);
+    let at = area(ctx).center_top() + egui::vec2(-width / 2.0, 8.0);
     egui::Area::new(egui::Id::new("together_banner")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::new().fill(egui::Color32::from_rgb(70, 46, 30)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
-            ui.set_max_width(600.0);
+            ui.set_max_width(width);
             let r = ui.label(egui::RichText::new(&text).color(egui::Color32::WHITE));
             theme::mark(ui.ctx(), "together:banner", r.rect);
             // a server that went down for good looks the same as a slow network: after a while the copy is offered
             if phase != Phase::Lost || lost_for.is_some_and(|s| s >= 10) {
-                ui.horizontal(|ui| {
-                    let b = ui.button("Сохранить копию себе");
-                    theme::mark(ui.ctx(), "together:banner:copy", b.rect);
-                    if b.clicked() {
-                        copy = true;
+                ui.horizontal_wrapped(|ui| {
+                    if changed {
+                        let b = ui.button("Подключиться заново…");
+                        theme::mark(ui.ctx(), "together:banner:reconnect", b.rect);
+                        reconnect = b.clicked();
+                    }
+                    if had_map || ended.is_some() {
+                        let b = ui.button("Сохранить копию себе");
+                        theme::mark(ui.ctx(), "together:banner:copy", b.rect);
+                        copy = b.clicked();
                     }
                     // while it still tries to get back, hiding would drop the edits waiting to go out
-                    if phase != Phase::Lost && ui.button("Скрыть").clicked() {
-                        dismiss = true;
+                    if phase != Phase::Lost {
+                        let b = ui.button("Скрыть");
+                        theme::mark(ui.ctx(), "together:banner:hide", b.rect);
+                        dismiss = b.clicked();
                     }
                 });
             }
         });
     });
+    if reconnect { open_server(ctx); }
     if copy {
         if let Some(p) = save_copy(world) {
             let _ = super::client::request(world, CollabReq::Leave);

@@ -267,9 +267,8 @@ try:
                     return p
                 e.settle(4)
             raise RuntimeError('no ground under the cursor')
-        # below the middle: the drawing panel over the top of the view grows with the road's material rows
-        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy + 120)
-        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / 120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / 120]]
+        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy - 120)
+        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / -120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / -120]]
         det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
         check(abs(det) > 1e-6, f'screen mapping from above at {c}')
         tops[(c, h)] = lambda p: [cx + (m[1][1] * (p[0] - a0[0]) - m[0][1] * (p[1] - a0[1])) / det,
@@ -631,12 +630,13 @@ try:
     # takes once that is a hundredth or more (the limit as «Лимиты движка» counts it)
     e.call(cmd='select', clear=True)
     road_tool()
-    e.click('shape:edge:1', frames=4)
     Z = [(-1800 if k % 2 == 0 else 1800, -1150 + 250 * k) for k in range(11)]
     s = top((0, 240), 5200)
     doc_bricks = lambda: (e.call(cmd='limits').get('doc') or {}).get('brushes')
     b0 = doc_bricks()
     clicks(s, Z)
+    # the kerb after the points: its material row makes the drawing panel taller, over the top points
+    e.click('shape:edge:1', frames=4)
     n0 = steps(e)
     e.key('Enter', frames=6)
     check(wait_steps(e, n0, t=60) == 1, 'winding road: one undo step')

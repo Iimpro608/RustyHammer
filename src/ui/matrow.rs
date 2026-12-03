@@ -71,11 +71,12 @@ pub fn row(ui: &mut egui::Ui, label: &str, mark: &str, ready: &[(&str, &str)], c
         }
         let text = match lit {
             None if !cur.is_empty() => format!("Свой: {}", short(cur)),
-            _ => "Свой материал…".to_string(),
+            // short, so a row of four ready ones and this one stays on one line in the narrow drawing panel
+            _ => "Свой…".to_string(),
         };
         let hint = match lit {
             None if !cur.is_empty() => format!("{cur}\nНажмите — выбрать другой в окне материалов"),
-            _ => "Любой материал из окна материалов: игры, наборов или свой".to_string(),
+            _ => "Свой материал: любой из окна материалов — игры, наборов или свой".to_string(),
         };
         let b = ui.selectable_label(lit.is_none() && !cur.is_empty(), text).on_hover_text(hint);
         theme::mark(ui.ctx(), format!("{mark}:own"), b.rect);

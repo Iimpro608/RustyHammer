@@ -339,7 +339,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
     let source = world.resource::<Editor>().doc.path.clone();
     let text = world.resource::<Editor>().doc.render();
     let sky_room = crate::sky3d::room_box(world);
-    let work = new_work(&setup.out)?;
+    let work = new_work(&setup.out, &setup.game)?;
     let slot: HoleSlot = Arc::new(Mutex::new(None));
     let out = slot.clone();
     HOLE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -401,7 +401,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                     secs: t0.elapsed().as_secs_f64(),
                 })
             })();
-            work.finish();
+            drop(work);
             *out.lock().unwrap() = Some(r);
         })
         .map_err(|e| e.to_string())?;
@@ -1732,58 +1732,40 @@ const WORK: &str = ".rh_build";
 /// Marks a work folder as made by a build: only such folders are ever removed.
 const MARK: &str = ".rh_job";
 
-/// A build's work folder; its mark is held open while the build runs, so no other build sweeps it.
-struct Work {
-    dir: PathBuf,
-    mark: std::fs::File,
+/// A build's work folder, `<stamp>-<pid>-<k>`: its mark held open while the build runs, so no other build sweeps
+/// it, and the folder removed when it is dropped, also on an error or a panic. A stand-in game folder in it points
+/// into the game; the removal never goes through a link.
+type Work = crate::gameview::Owned;
+
+fn work_name(n: &str) -> bool {
+    crate::gameview::digits_name(n, "", 3)
 }
 
-impl std::ops::Deref for Work {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.dir
-    }
-}
-
-impl Work {
-    /// The mark let go, then the folder away.
-    fn finish(self) {
-        let Work { dir, mark } = self;
-        drop(mark);
-        remove_work_dir(&dir);
-    }
-}
-
-/// Removes a work folder made by a build (a plain mark file in it, directly in a `.rh_build`), never going through
-/// a link: a stand-in game folder in it points into the game.
-fn remove_work_dir(dir: &Path) {
-    let ours = std::fs::symlink_metadata(dir.join(MARK)).is_ok_and(|m| m.is_file());
-    let Some(root) = dir.parent().filter(|p| p.ends_with(WORK)) else { return };
-    if ours {
-        if let Err(e) = crate::gameview::remove_tree(dir, root) {
-            crate::wlog!("папка сборки не убрана: {e}");
-        }
-    }
-}
-
-fn new_work(out: &Path) -> Result<Work, String> {
+/// The work folders' root, refused when it is a link or lies in the game's own folder: builds make and remove
+/// folders there.
+fn work_root(out: &Path, game: &Path) -> Result<PathBuf, String> {
     let root = out.join(WORK);
     std::fs::create_dir_all(&root).map_err(|e| no_room(out, &e))?;
-    // leftovers of builds cut short by a crash or a power loss: a day old, marked as ours, the mark held by nobody
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for d in rd.flatten().map(|e| e.path()).filter(|d| crate::gameview::abandoned(&d.join(MARK))) {
-            remove_work_dir(&d);
-        }
+    let install = game.parent().unwrap_or(game);
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if !crate::gameview::plain_dir(&root) || within(&real(&root), &real(install)) {
+        return Err(format!(
+            "Папка сборки {} лежит в папке игры или ведёт в неё ссылкой: сборка не будет делать и удалять там свои временные папки. Выберите другую: «Настройки сборки» → «Другая папка…».",
+            out.display()
+        ));
     }
+    Ok(root)
+}
+
+fn new_work(out: &Path, game: &Path) -> Result<Work, String> {
+    let root = work_root(out, game)?;
+    // leftovers of builds cut short by a crash or a power loss: our name, a day old, the mark held by nobody
+    crate::gameview::sweep_named(&root, MARK, work_name);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     for k in 0..100 {
-        let d = root.join(format!("{stamp}-{}-{k}", std::process::id()));
-        // create_dir, not create_dir_all: the folder must not have existed
-        match std::fs::create_dir(&d) {
-            Ok(()) => {
-                let mark = crate::gameview::hold(&d.join(MARK)).map_err(|e| format!("{}: {e}", d.display()))?;
-                return Ok(Work { dir: d, mark });
-            }
+        match Work::create(&root, &format!("{stamp}-{}-{k}", std::process::id()), MARK) {
+            Ok(w) => return Ok(w),
+            // the folder must not have existed
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(no_room(out, &e)),
         }
@@ -1817,7 +1799,7 @@ fn close_work(work: Work, out: &Path, name: &str) {
             let _ = std::fs::rename(&p, out.join(f));
         }
     }
-    work.finish();
+    drop(work);
 }
 
 /// `to` replaced by `from` only once the new file is whole: a copy beside it, then a rename over it.
@@ -1871,7 +1853,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             return Err(format!("Папка «в игру» {} — это папка сборки или папка карты. Укажите папку игры в «Настройки сборки».", t.display()));
         }
     }
-    let work = new_work(&setup.out)?;
+    let work = new_work(&setup.out, &setup.game)?;
     let base = work.join(&setup.name);
     if parts(&base.with_extension("vmf")) == parts(&source) {
         close_work(work, &setup.out, &setup.name);
@@ -2018,7 +2000,8 @@ fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option
 
 /// Bytes of baked light in a BSP: LDR (lump 8) and HDR (lump 53) together, each lump checked to lie in the file.
 fn light_bytes(bsp: &Path) -> Result<u64, String> {
-    const HEAD: usize = 8 + 64 * 16;
+    // ident, version, 64 lumps of 16 bytes, map revision
+    const HEAD: usize = 8 + 64 * 16 + 4;
     let mut f = std::fs::File::open(bsp).map_err(|e| e.to_string())?;
     let size = f.metadata().map_err(|e| e.to_string())?.len();
     let mut head = [0u8; HEAD];
@@ -2027,6 +2010,10 @@ fn light_bytes(bsp: &Path) -> Result<u64, String> {
         return Err("это не файл карты".into());
     }
     let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap()) as u64;
+    // Source 2006–2013 maps; Garry's Mod writes 20
+    if !(19..=21).contains(&word(4)) {
+        return Err(format!("версия файла карты {} не та", word(4)));
+    }
     let mut sum = 0;
     for i in [8, 53] {
         let (ofs, len) = (word(8 + i * 16), word(12 + i * 16));
@@ -2798,28 +2785,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(out.join("m.bsp"), b"good").unwrap();
-        let a = new_work(&out).unwrap();
-        let b = new_work(&out).unwrap();
-        let (pa, pb) = (a.dir.clone(), b.dir.clone());
+        let game = out.join("GarrysMod/garrysmod");
+        let a = new_work(&out, &game).unwrap();
+        let b = new_work(&out, &game).unwrap();
+        let (pa, pb) = (a.to_path_buf(), b.to_path_buf());
         assert_ne!(pa, pb);
+        assert!(pa.file_name().unwrap().to_str().is_some_and(work_name));
         // a build that runs is never swept, however old its mark
-        a.mark.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400)).unwrap();
-        let c = new_work(&out).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+        a.mark().unwrap().set_modified(old).unwrap();
+        // a folder not made by a build, and one left by a build cut short, both with an old mark nobody holds
+        let (foreign, dead) = (out.join(WORK).join("mine"), out.join(WORK).join("1-2-3"));
+        for d in [&foreign, &dead] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join(MARK), "").unwrap();
+            std::fs::File::options().write(true).open(d.join(MARK)).unwrap().set_modified(old).unwrap();
+        }
+        let c = new_work(&out, &game).unwrap();
         assert!(pa.exists());
+        assert!(foreign.join("sub").exists(), "a folder not made by a build is never removed");
+        assert!(!dead.exists());
         std::fs::write(a.join("m.vmf"), b"cut").unwrap();
         std::fs::write(a.join("vbsp.log"), b"log").unwrap();
         close_work(a, &out, "m");
         close_work(b, &out, "m");
-        c.finish();
+        drop(c);
         assert!(!pa.exists() && !pb.exists());
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"good");
         assert_eq!(std::fs::read(out.join("vbsp.log")).unwrap(), b"log");
         assert!(!out.join("m.vmf").exists());
-        // a folder not made by a build is never removed
-        let foreign = out.join(WORK).join("mine");
-        std::fs::create_dir_all(&foreign).unwrap();
-        remove_work_dir(&foreign);
-        assert!(foreign.exists());
+        // a panic in the build still takes its folder away
+        let w = new_work(&out, &game).unwrap();
+        let pw = w.to_path_buf();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _w = w;
+            panic!("build fell over");
+        }))
+        .is_err());
+        assert!(!pw.exists());
+        // an output folder in the game's own folder, or one reached through a link: refused
+        std::fs::create_dir_all(&game).unwrap();
+        assert!(new_work(&game.join("maps"), &game).err().unwrap().contains("папке игры"));
+        assert!(new_work(&out.join("GarrysMod"), &game).is_err());
+        let alias = out.join("alias");
+        crate::gameview::junction(&alias, &out.join("GarrysMod")).unwrap();
+        assert!(new_work(&alias, &game).is_err(), "a link into the game");
+        std::fs::remove_dir(&alias).unwrap();
         std::fs::write(out.join("n.bsp"), b"new map").unwrap();
         replace_with_copy(&out.join("n.bsp"), &out.join("m.bsp")).unwrap();
         assert_eq!(std::fs::read(out.join("m.bsp")).unwrap(), b"new map");
@@ -3503,10 +3514,13 @@ mod tests {
 
     /// A BSP header with the light lumps pointing at real payload behind it; `cut` bytes short of whole.
     fn bsp_with_light(tag: &str, ldr: u32, hdr: u32, cut: usize) -> PathBuf {
-        const HEAD: usize = 8 + 64 * 16;
-        let mut b = vec![0u8; HEAD];
+        bsp_of(tag, 20, 8 + 64 * 16 + 4, ldr, hdr, cut)
+    }
+
+    fn bsp_of(tag: &str, version: u32, head: usize, ldr: u32, hdr: u32, cut: usize) -> PathBuf {
+        let mut b = vec![0u8; head];
         b[..4].copy_from_slice(b"VBSP");
-        b[4..8].copy_from_slice(&20u32.to_le_bytes());
+        b[4..8].copy_from_slice(&version.to_le_bytes());
         for (lump, len) in [(8usize, ldr), (53, hdr)] {
             let ofs = b.len() as u32;
             b[8 + lump * 16..12 + lump * 16].copy_from_slice(&ofs.to_le_bytes());
@@ -3530,6 +3544,14 @@ mod tests {
         // a lump past the end, a file that is no map, a short one, none at all: an error, never a pass
         let short = bsp_with_light("short", 40_960, 0, 1);
         assert!(light_bytes(&short).unwrap_err().contains("выходит за файл"));
+        // a lump laid over the map revision, and a version Garry's Mod does not write
+        let (over, v29, v19) = (bsp_of("over", 20, 8 + 64 * 16, 4096, 0, 0), bsp_of("v29", 29, 8 + 64 * 16 + 4, 4096, 0, 0), bsp_of("v19", 19, 8 + 64 * 16 + 4, 4096, 0, 0));
+        assert!(light_bytes(&over).unwrap_err().contains("выходит за файл"));
+        assert!(light_bytes(&v29).unwrap_err().contains("версия"));
+        assert_eq!(light_bytes(&v19), Ok(4096));
+        for p in [over, v29, v19] {
+            let _ = std::fs::remove_file(p);
+        }
         let junk = std::env::temp_dir().join(format!("rh_light_junk_{}.bsp", std::process::id()));
         std::fs::write(&junk, vec![b'x'; 2000]).unwrap();
         assert!(light_bytes(&junk).is_err());

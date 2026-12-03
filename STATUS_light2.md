@@ -29,7 +29,31 @@
 - newmap_gamefolder: size, time and first/last MB hash of garrysmod_000.vpk and of an addon file before and after
   both builds; stand-in and work folders gone after the failed one too.
 
+## Review fixes (third commit)
+- One owner type for stand-ins and work folders (`gameview::Owned`): made with its mark held, removed on drop (also
+  on an error or a panic). Removal checks only the folder itself (a plain folder directly in a plain parent) and hands
+  the walk to std's `remove_dir_all`, which works from open handles and unlinks links where they lie; the mark goes
+  last. The hand-written walk is gone.
+- Sweeps: exact names only (`g<pid>-<n>` for stand-ins, `<stamp>-<pid>-<k>` for work folders); the mark is claimed
+  (opened without sharing, age checked through that handle) and held while the folder is removed.
+- Junction: the new folder is opened without following a reparse point and checked through that handle to be a
+  plain folder before it is turned into the link; the target is written from the path's own UTF-16 (a `\\?\` prefix
+  dropped), refused past 16 KiB.
+- `.rh_build`: refused, with a plain sentence, when it is a link or (resolved) lies in the game's install folder.
+- Map content takes the first free `rh_NN` when the game already has an addon of that name.
+- BSP header is 1036 bytes (with the map revision); versions 19–21 only.
+
+## Known limits
+- The compilers get writable links to game files (junctions to its folders, hard links to its VPKs). Read-only is
+  not enforced; the protection is that vbsp/vvis/vrad only read from the game folder, checked by the fingerprints of
+  garrysmod_000.vpk and an addon file in newmap_gamefolder.
+- An output folder inside the game's install folder is refused rather than moved to the temp folder: the finished
+  map is published by a rename on the same disk.
+
 ## Checks (WF_TOOLSPP=none, own sandbox, ports 27960-27969)
+- After the third commit: cargo test --release 649 passed; newmap_gamefolder (A light 1 185 392 bytes, B refused
+  with «Свет не посчитан…», fingerprints unchanged, nothing left), newmap_sizes (medium 1 184 768, large 4 739 072),
+  newmap_buildsafe all ok.
 - After the review fixes: cargo test --release 648 passed; newmap_gamefolder, newmap_sizes, newmap_builddialog,
   newmap_buildsafe all ok.
 - cargo test --release: 646 passed.

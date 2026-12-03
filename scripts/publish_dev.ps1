@@ -23,8 +23,12 @@ $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
 if (-not $TargetDir) { $TargetDir = Join-Path $Source "target" }
 
-$dirty = git -C $Source status --porcelain --untracked-files=no
+$dirty = @(git -C $Source status --porcelain --untracked-files=no)
 if ($LASTEXITCODE -ne 0) { throw "git status failed in $Source" }
+# a new file in assets\ or scripts\ would be copied into the build under a clean commit's name; ignored ones are not listed
+$dirty += @(git -C $Source status --porcelain --untracked-files=all -- assets scripts | Where-Object { $_ -like '`?`? *' })
+if ($LASTEXITCODE -ne 0) { throw "git status failed in $Source" }
+$dirty = @($dirty | Where-Object { $_ })
 if ($dirty) { throw "uncommitted changes in $Source; a published build is made from a commit:`n$($dirty -join "`n")" }
 $sha = (git -C $Source rev-parse --short=7 HEAD).Trim()
 

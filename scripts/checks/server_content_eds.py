@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collablib as L  # noqa: E402
 from collablib import Ed, check, until  # noqa: E402
 import srvlib as S  # noqa: E402
-from assetslib import box, hl2_file, WALL  # noqa: E402
+from assetslib import box, bsp_lump, bsp_pak_names, bsp_static_props, bsp_texdata_names, hl2_file, WALL  # noqa: E402
 
 L.CONTROL = range(42200, 42220)
 PW = {'a': 'хозяйка-пароль', 'b': 'петин-пароль', 'c': 'зинин-пароль'}
@@ -21,6 +21,8 @@ MODEL = 'models/rh_share/crate.mdl'
 SRC = 'models/props_junk/wood_crate001a'
 MAT = 'rh_share/wall'
 HUGE = 'rh_share/huge'
+# B's draft build: tools++ from WF_TOOLSPP, or the game's own compilers in a stand-in game folder
+BUILD = 'tools++' if os.environ.get('WF_TOOLSPP') else 'game compilers' if os.environ.get('WF_GAME_COMPILERS') == '1' else None
 
 
 def sha(b):
@@ -105,7 +107,10 @@ def received(ed, files, names):
 
 L.init('srv_content')
 t = 16
-solids = [box(-t, -t, -t, 512 + t, 512 + t, 0, WALL, 2)]
+# a closed room, so that a draft build has no leak
+solids = [box(-t, -t, -t, 512 + t, 512 + t, 0, WALL, 2), box(-t, -t, 256, 512 + t, 512 + t, 256 + t, WALL, 3),
+          box(-t, -t, 0, 0, 512 + t, 256, WALL, 4), box(512, -t, 0, 512 + t, 512 + t, 256, WALL, 5),
+          box(0, -t, 0, 512, 0, 256, WALL, 6), box(0, 512, 0, 512, 512 + t, 256, WALL, 7)]
 text = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
         'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n' + ''.join(solids) + '}\n'
         'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "256 256 8"\n}\n')
@@ -173,6 +178,35 @@ try:
         e.call(cmd='camera', pos=[112, 420, 70], ang=[8, -90])
         e.settle(10)
         e.shot('2_wall')
+
+    # --- B builds a draft with the files it got only from the server
+    if BUILD:
+        B.call(cmd='compile', op='start', mode='draft')
+        job = {}
+        t0 = time.time()
+        while time.time() - t0 < 900:
+            job = B.call(cmd='compile', op='status').get('job') or {}
+            if job and not job.get('running'):
+                break
+            time.sleep(1)
+        check(job.get('exit') == 0, f'B\'s draft build ({BUILD}): exit {job.get("exit")} {job.get("error")}')
+        B.settle(6)
+        B.shot('2_built')
+        bsp = (job.get('finished') or {}).get('out')
+        if bsp and os.path.isfile(bsp):
+            pak = bsp_pak_names(bsp)
+            for n in model_files + mat_files:
+                check(pak.get(n) == files[n], f'the BSP carries {n} as it came from the server')
+            check(f'materials/{HUGE}.vtf' not in pak, 'the file that never came is not in the BSP')
+            props = bsp_static_props(bsp)
+            ents = bsp_lump(open(bsp, 'rb').read(), 0).decode('latin1').lower()
+            check(MODEL in props or f'"{MODEL}"' in ents, f'the crate is in the map (static props {props}, else the entity lump)')
+            tex = bsp_texdata_names(bsp)
+            check(MAT in tex, f'the block\'s faces use the received material ({sorted(tex)})')
+        else:
+            check(False, f'no BSP at {bsp}')
+    else:
+        print('not run: B\'s build (no compilers: set WF_TOOLSPP or WF_GAME_COMPILERS=1)', flush=True)
 
     # --- B restarts: nothing comes again, the model is there
     B.kill()

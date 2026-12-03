@@ -30,6 +30,8 @@ mod litcheck;
 mod litglow;
 mod brushedit;
 mod reshape;
+mod join;
+mod edgestrip;
 mod repeat;
 mod pivot;
 mod brushes;

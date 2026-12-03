@@ -228,8 +228,62 @@ pub fn text_ids(text: &str) -> Vec<u64> {
     text.lines().filter_map(line_id).collect()
 }
 
+/// A `"key" "value"` line: indent, key, value, the rest. Any spaces or tabs may stand between key and value.
+pub fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
+    let ind_end = line.len() - line.trim_start().len();
+    let rest = line[ind_end..].strip_prefix('"')?;
+    let k_end = rest.find('"')?;
+    let gap = &rest[k_end + 1..];
+    let after = gap.trim_start_matches([' ', '\t']);
+    if after.len() == gap.len() {
+        return None;
+    }
+    let after = after.strip_prefix('"')?;
+    let v_end = after.find('"')?;
+    Some((&line[..ind_end], &rest[..k_end], &after[..v_end], &after[v_end + 1..]))
+}
+
+/// The groups file kept beside a map: `.<stem>.wfgroups.json`.
+pub fn groups_file(doc_path: &Path) -> PathBuf {
+    let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    doc_path.with_file_name(format!(".{stem}.wfgroups.json"))
+}
+
+/// Copies the file as it is now into `dir` as <stem>.<stamp>.vmf and keeps the newest `keep` copies.
+pub fn backup_file(path: &Path, dir: &Path, keep: usize) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut b = dir.join(format!("{stem}.{}.vmf", chrono_stamp()));
+    let mut k = 1;
+    while b.exists() {
+        k += 1;
+        b = dir.join(format!("{stem}.{}-{k}.vmf", chrono_stamp()));
+    }
+    std::fs::copy(path, &b).map_err(|e| format!("backup {}: {e}", b.display()))?;
+    prune_by_time(dir, &stem, keep.max(1));
+    Ok(Some(b))
+}
+
+fn prune_by_time(dir: &Path, stem: &str, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let prefix = format!("{stem}.");
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().map(|n| n.to_string_lossy().starts_with(&prefix)).unwrap_or(false) && p.extension().is_some_and(|e| e == "vmf"))
+        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH), p))
+        .collect();
+    v.sort();
+    while v.len() > keep {
+        let _ = std::fs::remove_file(v.remove(0).1);
+    }
+}
+
 fn line_id(line: &str) -> Option<u64> {
-    match crate::brushedit::kv_parts(line) {
+    match kv_parts(line) {
         Some((_, "id", v, _)) => v.trim().parse().ok(),
         _ => None,
     }

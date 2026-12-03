@@ -1777,6 +1777,19 @@ pub fn starter_colors(world: &mut World) -> Result<Vec<(String, &'static str)>, 
     Ok(made.into_iter().map(|(m, p)| (m, p.title)).collect())
 }
 
+/// A colour picked by hand, made into «Мои текстуры» on first use; its material.
+pub fn own_color(world: &mut World, rgb: [u8; 3]) -> Result<String, String> {
+    let (pack, folder) = library::ensure_mine()?;
+    let m = colors::ensure_own(&pack.dir, &folder, rgb)?;
+    if library::note_of(&m).is_none() {
+        let title = format!("Цвет #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
+        library::set_texture(&pack.id, &m, library::TexNote { title, fit: false })?;
+        library::recount(&pack.id)?;
+        remount(world);
+    }
+    Ok(m)
+}
+
 pub fn packs_json() -> Value {
     let s = shared();
     let used: BTreeMap<&str, usize> = s.usage.packs.iter().map(|(id, _, ids)| (id.as_str(), ids.len())).collect();

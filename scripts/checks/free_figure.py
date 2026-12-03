@@ -93,21 +93,6 @@ def choose(e, code):
     until(lambda: fig_ui(e).get('kind') == code)
 
 
-def outline_len(f):
-    """How long the outline of a flat shape is, near enough: each corner goes at most half a unit to a whole one."""
-    k, w, d, n = f['kind'], f['w'], f['d'], f['n']
-    if k == 'star':
-        r = f['a'] / 100
-        pts = [((1 if i % 2 == 0 else r) * math.cos(math.pi / 2 + math.pi * i / n), (1 if i % 2 == 0 else r) * math.sin(math.pi / 2 + math.pi * i / n)) for i in range(2 * n)]
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        sx, sy = w / (max(xs) - min(xs)), d / (max(ys) - min(ys))
-        return sum(math.dist((pts[i][0] * sx, pts[i][1] * sy), (pts[i - 1][0] * sx, pts[i - 1][1] * sy)) for i in range(2 * n))
-    if k == 'arch':
-        rr = w * f['a'] / 100 / 2
-        return 2 * (w + d) + 2 * d + math.pi * rr
-    return 2 * (w + d)
-
-
 def analytic(f):
     """The volume of the shape from its numbers, by formula."""
     k, w, d, h, n = f['kind'], f['w'], f['d'], f['h'], f['n']
@@ -143,6 +128,8 @@ SPOTS = {'tri': ((-1024, -576), (-768, -352)), 'rhomb': ((-640, -576), (-384, -3
 NUMS = {'tri': ('a', 0, 0.0), 'star': ('n', 6, 6), 'arch': ('a', 60, 60.0), 'pyr': ('n', 5, 5), 'cone': ('n', 24, 24)}
 SWITCH = {'tri': 'trap', 'rhomb': 'poly', 'star': 'cross', 'arch': 'sector', 'pyr': 'frustum', 'cone': 'ball'}
 FLAT = {'tri', 'rhomb', 'star', 'arch'}
+# corners on whole units move a star's or an arch's curve by under half a unit: 0.52 % at most here (star of 6)
+SNAP = 0.006
 
 exe = F.setup()
 e = F.Ed(exe, 'free_figure')
@@ -157,7 +144,7 @@ try:
     e.call(cmd='camera', **CAM)
     e.call(cmd='tool', name='block')
     until(lambda: e.call(cmd='ui').get('tool') == 'Block')
-    type_into(e, 'block:height', H)
+    type_into(e, 'block:height', f'{H} ед.')
     until(lambda: block(e).get('height') == H)
     choose(e, 'tri')
     check(all(e.rect(f'block:fig:{k}') for k in ('tri', 'rhomb', 'trap', 'poly', 'star', 'arrow', 'cross', 'sector', 'arch', 'pyr', 'frustum', 'cone', 'ball')),
@@ -200,7 +187,7 @@ try:
         check(ok and abs(lo[2]) < 0.6 and abs(hi[2] - H) < 0.6, f'{name}: on the ground, filling the footprint dragged, {H} high: {lo} {hi}')
         vol = sum(G.volume(t) for t in texts)
         want = analytic(f)
-        tol = (0.5 * outline_len(f) * f['h'] / want + 1e-6) if code in FLAT else 1e-4
+        tol = SNAP if code in FLAT else 1e-4
         check(want and abs(vol - want) <= want * tol and abs(f.get('volume') - want) <= want * 1e-6, f'{name}: the volume {vol:.0f} against the formula {want and round(want)} (card {f.get("volume") and round(f.get("volume"))}), within {tol * 100} %')
         print(e.shot(f'1_{code}_card'))
         made[code] = (parts, (x0 + 30, y0, 40) if code == 'arch' else ((x0 + x1) / 2, (y0 + y1) / 2, H * 0.6) if code == 'cone' else ((x0 + x1) / 2, y0 + 2, H / 2), (x0, y0, x1, y1))
@@ -220,7 +207,7 @@ try:
             proper(f'{name} {key}={typed}', [text(e, i) for i in picked(e)])
             v2 = sum(G.volume(text(e, i)) for i in picked(e))
             w2 = analytic(g)
-            tol2 = (0.5 * outline_len(g) * g['h'] / w2 + 1e-6) if code in FLAT else 1e-4
+            tol2 = SNAP if code in FLAT else 1e-4
             check(g.get(key) == want_v and undo_n(e) == n0 + 1 and abs(v2 - w2) <= w2 * tol2, f'{name}: «{key}» {typed} on the card rebuilds it in one step: {g.get(key)} volume {v2:.0f} of {w2:.0f}')
             if code == 'star':
                 print(e.shot('2_star_six'))

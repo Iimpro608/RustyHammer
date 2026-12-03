@@ -114,8 +114,14 @@ pub fn with<R>(f: impl FnOnce(&mut Nav) -> R) -> R {
     f(&mut cell().lock().unwrap())
 }
 
+/// The usual place, only where NavGen really is: elsewhere it is a path of another machine.
+pub fn default_exe() -> Option<&'static str> {
+    Path::new(DEFAULT_EXE).is_file().then_some(DEFAULT_EXE)
+}
+
+/// The NavGen to run; empty when none is set and the usual place has none.
 pub fn exe_of(st: &crate::settings::Settings) -> PathBuf {
-    if st.navgen_exe.trim().is_empty() { PathBuf::from(DEFAULT_EXE) } else { PathBuf::from(st.navgen_exe.trim()) }
+    if st.navgen_exe.trim().is_empty() { default_exe().map(PathBuf::from).unwrap_or_default() } else { PathBuf::from(st.navgen_exe.trim()) }
 }
 
 /// «Node areas: 12; links: 30; ladders: 0» from NavGen's output.
@@ -251,6 +257,9 @@ fn start(world: &mut World) -> Result<(), String> {
         return Err("навигация уже собирается".into());
     }
     let exe = exe_of(world.resource::<crate::settings::Settings>());
+    if exe.as_os_str().is_empty() {
+        return Err("Не нашёл сборщик навигации NavGen. Укажите, где лежит NavGen.exe, в поле ниже.".into());
+    }
     if !exe.is_file() {
         return Err(format!("Не нашёл сборщик навигации NavGen: {}. Укажите, где лежит NavGen.exe, в поле ниже.", exe.display()));
     }
@@ -717,7 +726,7 @@ pub fn op(world: &mut World, op: &str, path: Option<String>, index: Option<usize
         "nav_path" => {
             let p = path.unwrap_or_default();
             let mut st = world.resource_mut::<crate::settings::Settings>();
-            st.navgen_exe = if p.trim() == DEFAULT_EXE { String::new() } else { p.trim().to_string() };
+            st.navgen_exe = if default_exe() == Some(p.trim()) { String::new() } else { p.trim().to_string() };
             st.save().map_err(|e| format!("настройки не записаны: {e}"))?;
             with(|n| {
                 n.path_edit = None;
@@ -869,7 +878,9 @@ pub fn panel(ui: &mut egui::Ui, st: &crate::settings::Settings, ready_ui: bool, 
     if r.lost_focus() && n.path_edit.is_some() {
         send(actions, "nav_path", Some(text), None);
     }
-    if !exe.is_file() {
+    if exe.as_os_str().is_empty() && n.path_edit.is_none() {
+        ui.label(egui::RichText::new("NavGen не найден — впишите, где лежит NavGen.exe.").color(theme::WARN));
+    } else if !exe.is_file() {
         ui.label(egui::RichText::new("Здесь NavGen.exe нет.").color(theme::WARN));
     }
 }

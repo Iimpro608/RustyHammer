@@ -30,14 +30,17 @@ pub const AUTHOR: &str = "IOBI";
 pub const GITHUB: &str = "https://github.com/Iimpro608";
 
 /// A folder shipped with the program (`scripts`, `assets/icons`): next to the exe in an installed copy,
-/// a few levels up from a cargo build, else the source tree it was built from. `probe` is a file
-/// that must be inside, so an unrelated folder of the same name is skipped.
+/// a few levels up from a cargo build, else (developer builds only) the source tree it was built from.
+/// `probe` is a file that must be inside, so an unrelated folder of the same name is skipped.
 pub fn resource_dir(rel: &str, probe: &str) -> Option<PathBuf> {
     let mut c = Vec::new();
     if let Some(exe) = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)) {
         c.extend(exe.ancestors().skip(1).take(6).map(|d| d.join(rel)));
     }
-    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel));
+    // a published copy carries what it needs; on someone else's machine the build machine's tree means nothing
+    if !version::published() {
+        c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel));
+    }
     c.into_iter().find(|d| d.join(probe).is_file()).map(|d| d.to_string_lossy().trim_start_matches(r"\\?\").into())
 }
 

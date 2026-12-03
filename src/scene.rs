@@ -1075,7 +1075,8 @@ pub fn default_paths() -> Paths {
         vmf: edit_dir.join(format!("{map_name}.vmf")),
         mount_cfg: hb.join("hammer_game/cfg/mount.cfg"),
         gmod: PathBuf::from("C:/Program Files (x86)/Steam/steamapps/common/GarrysMod"),
-        python: PathBuf::from("C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe"),
+        // the Widows Field machine's Python; anywhere else whatever `python` the system finds
+        python: Some(PathBuf::from("C:/Users/user/AppData/Local/Microsoft/WindowsApps/python.exe")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("python")),
         edits_py: std::env::var_os("WF_EDITS_PY").map(PathBuf::from).unwrap_or_else(|| hb.join("tools/edits.py")),
         shots_json: wf.join("build/shots.json"),
         edit_dir,

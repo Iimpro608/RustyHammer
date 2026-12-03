@@ -321,7 +321,9 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         "navgen_exe" => {
             let r = ui.add(egui::TextEdit::singleline(&mut s.navgen_exe).hint_text("обычное место").desired_width(ui.available_width()));
             theme::mark(ui.ctx(), mark, r.rect);
-            r.on_hover_text(format!("Обычное место: {}", crate::opt::nav::DEFAULT_EXE));
+            if let Some(d) = crate::opt::nav::default_exe() {
+                r.on_hover_text(format!("Обычное место: {d}"));
+            }
         }
         _ => {}
     }

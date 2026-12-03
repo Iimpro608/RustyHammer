@@ -61,15 +61,38 @@ fn tools_pp() -> Option<PathBuf> {
     crate::app::resource_dir("../toolsplusplus/tools++_windows", "vbsp++.exe").or_else(|| crate::app::resource_dir("toolsplusplus/tools++_windows", "vbsp++.exe"))
 }
 
-/// Where a compiler is: the project's own setting, else tools++ shipped beside the editor. The game's own
-/// compilers are used only when chosen in the settings: they refuse several stock GMod skies, and a beginner
-/// would get a vbsp error about skybox flags instead of the real reason.
+/// Where a compiler is: the project's own setting, else tools++ beside the editor, else the game's own (they
+/// refuse several stock GMod skies, so tools++ goes first when it is there).
 pub fn tool_path(l: &Located, stage: &str) -> Option<PathBuf> {
     let set = l.proj.tools.get(stage).map(|s| s.trim().to_string()).unwrap_or_default();
     if !set.is_empty() {
         return Some(l.abs(&set)).filter(|p| p.is_file());
     }
-    tools_pp().map(|d| d.join(format!("{stage}++.exe"))).filter(|p| p.is_file()).map(tidy)
+    tools_pp().map(|d| d.join(format!("{stage}++.exe"))).filter(|p| p.is_file()).or_else(|| game_tool(l, stage)).map(tidy)
+}
+
+/// Source SDK installs whose compilers take a GMod map when Garry's Mod's own bin lacks them.
+const SDK_DIRS: [&str; 2] = ["Source SDK Base 2013 Multiplayer", "Source SDK Base 2013 Singleplayer"];
+
+/// `<stage>.exe` from the found game's bin, else from a Source SDK in the same Steam libraries.
+fn game_tool(l: &Located, stage: &str) -> Option<PathBuf> {
+    let exe = format!("{stage}.exe");
+    let mut c = Vec::new();
+    let game = l.game_dir();
+    if let Some(g) = &game {
+        c.push(g.join("bin").join(&exe));
+    }
+    let mut common: Vec<PathBuf> = crate::app::project::steam_libraries().into_iter().map(|lib| lib.join("steamapps/common")).collect();
+    // the game may sit in a library Steam does not list (copied by hand, or a project's own setting)
+    if let Some(parent) = game.as_ref().and_then(|g| g.parent()) {
+        common.insert(0, parent.to_path_buf());
+    }
+    for d in &common {
+        for sdk in SDK_DIRS {
+            c.push(d.join(sdk).join("bin").join(&exe));
+        }
+    }
+    c.into_iter().find(|p| p.is_file())
 }
 
 fn stage_word(s: &str) -> &'static str {
@@ -151,9 +174,21 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
         });
     }
     let mut tools: Vec<PathBuf> = Vec::new();
-    for stage in ["vbsp", "vvis", "vrad"] {
-        match tool_path(l, stage) {
+    let unset = |stage: &str| l.proj.tools.get(stage).is_none_or(|s| s.trim().is_empty());
+    let found: Vec<Option<PathBuf>> = ["vbsp", "vvis", "vrad"].iter().map(|s| tool_path(l, s)).collect();
+    // nothing anywhere: one plain sentence instead of three about each program
+    let none = found.iter().all(|f| f.is_none()) && ["vbsp", "vvis", "vrad"].iter().all(|s| unset(s));
+    if none {
+        miss.push(Missing {
+            key: "tools",
+            ru: "Не найдены программы сборки карты (vbsp, vvis, vrad). Редактор берёт их из папки bin игры Garry's Mod — проверьте, что игра установлена через Steam и найдена в строке «Garry's Mod». Либо нажмите «Найти…» в строках «Геометрия», «Видимость» и «Свет» и выберите vbsp.exe, vvis.exe и vrad.exe."
+                .into(),
+        });
+    }
+    for (stage, f) in ["vbsp", "vvis", "vrad"].into_iter().zip(found) {
+        match f {
             Some(p) => tools.push(p),
+            None if none => {}
             None => {
                 let set = l.proj.tools.get(stage).map(|s| s.trim().to_string()).unwrap_or_default();
                 miss.push(Missing {
@@ -164,7 +199,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
                     },
                     ru: if set.is_empty() {
                         format!(
-                            "Не найдена программа сборки {}: рядом с редактором нет папки toolsplusplus с {stage}++.exe. Верните эту папку или укажите файл в «Настройки сборки». Программа из папки игры ({stage}.exe) тоже подойдёт, но некоторые небеса она не собирает.",
+                            "Не найдена программа сборки {}: ни рядом с редактором, ни в папке bin игры нет {stage}.exe. Нажмите «Найти…» в этой строке и выберите {stage}.exe.",
                             stage_word(stage)
                         )
                     } else {

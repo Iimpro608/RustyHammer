@@ -158,8 +158,9 @@ try:
                     return p
                 e.settle(4)
             raise RuntimeError('no ground under the cursor')
-        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy - 120)
-        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / -120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / -120]]
+        # below the middle: the drawing card hangs from the top of the view and reaches past it
+        a0, ax, ay = at(cx, cy), at(cx + 200, cy), at(cx, cy + 120)
+        m = [[(ax[0] - a0[0]) / 200, (ay[0] - a0[0]) / 120], [(ax[1] - a0[1]) / 200, (ay[1] - a0[1]) / 120]]
         det = m[0][0] * m[1][1] - m[0][1] * m[1][0]
         return lambda p: [cx + (m[1][1] * (p[0] - a0[0]) - m[0][1] * (p[1] - a0[1])) / det,
                           cy + (-m[1][0] * (p[0] - a0[0]) + m[0][0] * (p[1] - a0[1])) / det]
@@ -181,7 +182,9 @@ try:
     COL = [(R[3][0], y) for y in range(-1400, 1801, 20)]
     PRE = e.call(cmd='heightmap', op='paint', at=[list(q) for q in COL])['paint']
     arm('water')
-    s = top((0, 0))
+    # the river's top view a little north of its middle: the drawing card covers the upper third
+    RC = (0, 350)
+    s = top(RC)
     clicks(s, R + [(1500, 700)])
     check(len(info(e)['pts']) == 6, 'river: a sixth click adds a point')
     e.key('Backspace', frames=6)
@@ -206,7 +209,7 @@ try:
     low('river_low2', (-900, 400), yaw=0, back=900)
 
     # 2: a point dragged on the selected river
-    s = s0 = top((0, 0))
+    s = s0 = top(RC)
     u = e.ui().get('rects') or {}
     check(not any(k.startswith('bar:') for k in u), f'river selected: no bar of block tools over its points ({sorted(k for k in u if k.startswith("bar:"))})')
     p2 = sel['pts'][2]
@@ -224,7 +227,7 @@ try:
     e.shot('river_moved_top')
     low('river_moved_low', (0, -500), yaw=90, back=1100)
     # 2b: the river's own card: plain words, its width / depth / bank, «Править точки»
-    e.call(cmd='camera', pos=[0, 0, 4200], ang=[89.9, 90])
+    e.call(cmd='camera', pos=[RC[0], RC[1], 4200], ang=[89.9, 90])
     e.settle(10)
     u = e.ui().get('rects') or {}
     check(all(k in u for k in ('shape:width', 'shape:depth', 'shape:bank:0', 'shape:level', 'shape:points')), f'river card: its own controls ({sorted(k for k in u if k.startswith("shape:"))})')
@@ -264,7 +267,7 @@ try:
     if not e.rect('tool:Красить') and e.rect('group:more:ground'):
         e.click('group:more:ground', frames=6)
     e.click('tool:Красить', frames=8)
-    e.call(cmd='camera', pos=[0, 0, 4200], ang=[89.9, 90])
+    e.call(cmd='camera', pos=[RC[0], RC[1], 4200], ang=[89.9, 90])
     e.settle(12)
     s = s0
     hand = []
@@ -338,7 +341,8 @@ try:
     L0 = (200, 1350)
     L = [(L0[0] + 600 * math.cos(a), L0[1] + 420 * math.sin(a)) for a in [k * math.tau / 6 + 0.3 for k in range(6)]]
     arm('water')
-    s = top(L0, 3400)
+    # as for the river: its upper points clear of the drawing card
+    s = top((L0[0], L0[1] + 250), 3400)
     n0 = steps(e)
     clicks(s, L + [L[0]])
     check(wait_steps(e, n0) == 1, 'lake: a click on the first point closes and makes it')
@@ -478,7 +482,7 @@ try:
     # after reopening the ground under the river is not known any more: a moved point fills the old bed back
     if i['sel']:
         p1 = i['sel']['pts'][1]
-        e.call(cmd="camera", pos=[0, 0, 4200], ang=[89.9, 90])
+        e.call(cmd="camera", pos=[RC[0], RC[1], 4200], ang=[89.9, 90])
         e.settle(12)
         s = s0
         n0 = steps(e)

@@ -443,6 +443,9 @@ fn text_wall(world: &World, t: &crate::textblock::Text, entity: u64) -> Option<u
 /// A plain paint named `paint:<file>` as its material, made on first use; any other name as it is.
 fn paint_of(world: &mut World, m: &str) -> Result<String, String> {
     let Some(file) = m.strip_prefix("paint:") else { return Ok(m.to_string()) };
+    if let Some(rgb) = file.strip_prefix('#').and_then(crate::content::colors::hex) {
+        return crate::content::own_color(world, rgb);
+    }
     let made = crate::content::starter_colors(world)?;
     made.into_iter().find(|(x, _)| x.rsplit('/').next() == Some(file)).map(|x| x.0).ok_or_else(|| format!("нет краски {file}"))
 }
@@ -466,6 +469,20 @@ fn text_label(s: &str) -> String {
     if cut.chars().count() < s.chars().count() { format!("«{cut}…»") } else { format!("«{cut}»") }
 }
 
+/// Refused when the map would have more blocks than the game takes; `more` is how many the step adds.
+fn text_fits(world: &World, more: isize) -> Result<(), String> {
+    let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(21_845) as isize;
+    let now = world.resource::<Brushes>().info.len() as isize;
+    if more > 0 && now + more > limit {
+        return Err(format!("На карте можно не больше {} блоков, а с этой надписью их стало бы {} — сделайте её короче или нажмите «проще»", crate::limits::fmt_n(limit as f64), crate::limits::fmt_n((now + more) as f64)));
+    }
+    Ok(())
+}
+
+/// A block inside a door, a breakable and the like keeps a back wall: cut through it, it would come back as a
+/// plain block when the text is deleted.
+const THROUGH_OWNED: &str = "Насквозь можно вырезать только в обычном блоке — этот блок часть другой постройки. Сделайте глубину меньше толщины блока";
+
 /// Said when a text was cut, moved apart or reshaped and its words no longer rebuild it.
 const TEXT_PLAIN: &str = "Эта надпись больше не правится: её резали, разбирали или меняли по-другому — теперь это обычные блоки";
 
@@ -488,6 +505,10 @@ fn text_restores(world: &mut World, ids: &[u64]) -> Vec<SolidChange> {
         let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
         let Some(t) = crate::textblock::live(&kv, &refs).filter(|t| t.host.is_some()) else { continue };
         let wall = text_wall(world, &t, e);
+        // the block itself is deleted too: nothing to give back
+        if wall.is_some_and(|w| ids.contains(&w)) {
+            continue;
+        }
         let (wall_text, wall_owner) = {
             let ed = world.resource::<Editor>();
             (wall.and_then(|w| ed.doc.solid(w).map(String::from)), wall.and_then(|w| ed.doc.solid_owner(w).cloned()))
@@ -2153,10 +2174,12 @@ fn carried(world: &World, since: u64) -> Carried {
         }
         u.3 |= skip.contains(id);
     }
-    // a text goes with a selected block it touches (the wall it is written on, the block it is cut into) and
-    // with a text that goes; a selected text alone takes no other text along
-    let lettering = |id: u64| b.info.get(&id).and_then(|i| ed.doc.owner_kv(&i.owner)).is_some_and(|kv| kv.iter().any(|(k, v)| k == crate::textblock::KEY && v != crate::textblock::PLAIN));
-    let mut hosts: Vec<([f64; 3], [f64; 3])> = s.ids.iter().filter(|id| !lettering(**id)).filter_map(|id| b.info.get(id)).map(|i| (i.geo.lo, i.geo.hi)).collect();
+    // a text goes with a selected block whose face it lies on (the wall it is written on, the block it is cut
+    // into) and with a text that goes; a selected text alone takes no other text along
+    let recipe = |id: u64| b.info.get(&id).and_then(|i| ed.doc.owner_kv(&i.owner)).and_then(|kv| kv.iter().find(|(k, v)| k == crate::textblock::KEY && v != crate::textblock::PLAIN).and_then(|(_, v)| crate::textblock::parse_new(v)));
+    let corners = |ids: &[u64]| -> Vec<[f64; 3]> { ids.iter().filter_map(|id| ed.doc.solid(*id)).flat_map(crate::reshape::corners).collect() };
+    type Host = ([f64; 3], [f64; 3], Vec<[f64; 3]>);
+    let mut hosts: Vec<Host> = s.ids.iter().filter(|id| recipe(**id).is_none()).filter_map(|id| b.info.get(id).map(|i| (i.geo.lo, i.geo.hi, corners(&[*id])))).collect();
     let mut texts = Vec::new();
     for (key, (ids, ulo, uhi, part_selected)) in units {
         if part_selected || far(ulo, uhi) {
@@ -2164,14 +2187,26 @@ fn carried(world: &World, since: u64) -> Carried {
         }
         if shape.takes_box(ulo, uhi) {
             out.solids.extend(ids);
-        } else if key.0 == 1 && lettering(ids[0]) {
-            texts.push((ids, ulo, uhi));
+        } else if key.0 == 1 {
+            if let Some(t) = recipe(ids[0]) {
+                texts.push((ids, ulo, uhi, t));
+            }
         }
     }
-    let touches = |hosts: &[([f64; 3], [f64; 3])], a: [f64; 3], c: [f64; 3]| hosts.iter().any(|(lo, hi)| (0..3).all(|k| a[k] <= hi[k] + 1.0 && c[k] >= lo[k] - 1.0));
-    while let Some(k) = texts.iter().position(|(_, a, c)| touches(&hosts, *a, *c)) {
-        let (ids, a, c) = texts.swap_remove(k);
-        hosts.push((a, c));
+    let on = |hosts: &[Host], a: [f64; 3], c: [f64; 3], t: &crate::textblock::Text| {
+        let n = t.frame.n;
+        let face = n[0] * t.frame.o[0] + n[1] * t.frame.o[1] + n[2] * t.frame.o[2];
+        // raised and standing letters lie on the face; the back wall of a cut text is the face less the depth
+        let levels = if t.mode == crate::textblock::Mode::Cut { [face, face - t.d.round()] } else { [face, face] };
+        hosts.iter().any(|(lo, hi, cs)| {
+            let top = cs.iter().map(|p| n[0] * p[0] + n[1] * p[1] + n[2] * p[2]).fold(f64::MIN, f64::max);
+            (0..3).all(|k| a[k] <= hi[k] + 1.0 && c[k] >= lo[k] - 1.0) && levels.iter().any(|l| (top - l).abs() < 0.6)
+        })
+    };
+    while let Some(k) = texts.iter().position(|(_, a, c, t)| on(&hosts, *a, *c, t)) {
+        let (ids, a, c, _) = texts.swap_remove(k);
+        let cs = corners(&ids);
+        hosts.push((a, c, cs));
         out.solids.extend(ids);
     }
     out
@@ -3024,6 +3059,9 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     (ed.doc.solid(id).map(String::from).ok_or_else(|| format!("{id}: no such brush"))?, ed.doc.solid_owner(id).cloned().ok_or("no owner")?)
                 };
                 crate::textblock::on_host(&mut t, &text)?;
+                if owner != SolidOwner::World && t.host.as_ref().is_some_and(|h| t.d >= h.t) {
+                    return Err(THROUGH_OWNED.into());
+                }
                 Some((id, text, owner))
             } else {
                 None
@@ -3042,6 +3080,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 };
                 (made.pieces, ed.doc.alloc_id(), wall)
             };
+            text_fits(world, made.len() as isize + wall.is_some() as isize - host.is_some() as isize)?;
             let kv: Vec<(String, String)> = vec![("classname".into(), "func_detail".into()), ("rh_cut".into(), "1".into()), (crate::textblock::KEY.into(), crate::textblock::format(&t))];
             let mut ids = Vec::new();
             let mut solids: Vec<SolidChange> = Vec::new();
@@ -3088,6 +3127,10 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(w);
             }
             let wall = if cur.host.is_some() { text_wall(world, &cur, e) } else { None };
+            let owned = wall.and_then(|w| world.resource::<Editor>().doc.solid_owner(w).cloned()).is_some_and(|o| o != SolidOwner::World);
+            if owned && t.host.as_ref().is_some_and(|h| t.d >= h.t) {
+                return Err(THROUGH_OWNED.into());
+            }
             let through = |x: &crate::textblock::Text| x.host.as_ref().is_some_and(|h| x.d >= h.t);
             if cur.host.is_some() && wall.is_none() && !through(&cur) {
                 return Err("Блок, в котором вырезана надпись, поменяли — надпись больше не правится".into());
@@ -3120,6 +3163,11 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 solids
             };
             let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some() && s.2.entity() == Some(e)).map(|s| s.0).collect();
+            {
+                let ed = world.resource::<Editor>();
+                let more: isize = solids.iter().map(|s| (s.1.is_some() as isize) - (ed.doc.solid(s.0).is_some() as isize)).sum();
+                text_fits(world, more)?;
+            }
             editor::apply_mixed(world, &format!("Надпись {}: поправить", text_label(&t.s)), Vec::new(), solids)?;
             if let Some(before) = world.resource::<Editor>().doc.head(e) {
                 let mut h = before.clone();
@@ -4413,7 +4461,7 @@ fn metre_field(ui: &mut egui::Ui, key: &str, label: &str, tip: &str, cur: f64, r
 fn text_json(t: &crate::textblock::Text) -> serde_json::Value {
     let sh = crate::textblock::shape(t);
     serde_json::json!({"s": t.s, "mode": t.mode.code(), "font": t.font.code(), "h": t.h, "d": t.d, "gap": t.gap, "align": t.align.code(), "turn": t.turn, "q": t.q,
-        "origin": t.frame.o, "u": t.frame.u, "v": t.frame.v, "normal": t.frame.n, "mat": t.mat, "back": t.back, "host": t.host.as_ref().map(|h| serde_json::json!({"t": h.t, "mat": h.mat, "pts": h.pts})),
+        "origin": t.frame.o, "u": t.frame.u, "v": t.frame.v, "normal": t.frame.n, "mat": t.mat, "back": t.back, "pad": t.plate_pad(), "plate": t.plate_depth(), "host": t.host.as_ref().map(|h| serde_json::json!({"t": h.t, "mat": h.mat, "pts": h.pts})),
         "pieces": sh.as_ref().ok().map(|s| s.count()), "letters_area": crate::textblock::letters_area(t), "missing": sh.as_ref().ok().map(|s| s.missing.iter().map(|c| c.to_string()).collect::<Vec<_>>()), "txt": crate::textblock::format(t)})
 }
 
@@ -4457,6 +4505,33 @@ pub fn paint_row(ui: &mut egui::Ui, prefix: &str, cur: Option<&str>, none: Optio
             if resp.on_hover_text(p.title).clicked() {
                 out = Some(Some(format!("paint:{}", p.file)));
             }
+        }
+        // a colour of one's own: picked, then taken with the button, so dragging in the picker makes no steps
+        let own = cur.and_then(crate::content::colors::rgb_of).filter(|_| cur.and_then(crate::content::colors::of).is_none());
+        let open_id = egui::Id::new(("paint_own_open", prefix));
+        let mut open: bool = ui.data_mut(|d| d.get_temp(open_id)).unwrap_or(false);
+        let b = ui.selectable_label(open || own.is_some(), "свой…").on_hover_text("Любой цвет: выберите его и нажмите «Взять»");
+        theme::mark(ui.ctx(), format!("{prefix}:own"), b.rect);
+        if b.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(open_id, open));
+        }
+        if open {
+            ui.end_row();
+            let col_id = egui::Id::new(("paint_own_col", prefix));
+            let rgb = own.unwrap_or([200, 120, 60]);
+            let mut c: egui::Color32 = ui.data_mut(|d| d.get_temp(col_id)).unwrap_or(egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            ui.vertical(|ui| {
+                let r = ui.scope(|ui| egui::widgets::color_picker::color_picker_color32(ui, &mut c, egui::widgets::color_picker::Alpha::Opaque)).response;
+                theme::mark(ui.ctx(), format!("{prefix}:picker"), r.rect);
+                ui.data_mut(|d| d.insert_temp(col_id, c));
+                let take = ui.button("Взять этот цвет");
+                theme::mark(ui.ctx(), format!("{prefix}:take"), take.rect);
+                if take.clicked() {
+                    out = Some(Some(format!("paint:#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())));
+                    ui.data_mut(|d| d.insert_temp(open_id, false));
+                }
+            });
         }
     });
     out
@@ -4580,6 +4655,16 @@ fn text_fields(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::A
         let none = if t.mode == Mode::Cut { "как у блока" } else { "без таблички" };
         if let Some(b) = paint_row(ui, "brush:text_back", t.back.as_deref(), Some(none)) {
             actions.push(edit(tb::Text { back: b, ..t.clone() }));
+        }
+        if t.mode == Mode::Raised && t.back.is_some() {
+            egui::Grid::new("text_plate").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+                if let Some(m) = metre_field(ui, "text_pad", "Поля таблички", "Насколько табличка шире букв с каждой стороны", t.plate_pad(), 0.0..=tb::MAX_PAD) {
+                    actions.push(edit(tb::Text { pad: Some(m.round()), ..t.clone() }));
+                }
+                if let Some(z) = metre_field(ui, "text_plate", "Толщина таблички", "Насколько табличка выступает из грани; буквы стоят на ней", t.plate_depth(), 1.0..=tb::MAX_PLATE) {
+                    actions.push(edit(tb::Text { plate: Some(z.round().max(1.0)), ..t.clone() }));
+                }
+            });
         }
     }
     if text_count(ui, "brush:text_pieces", t) {

@@ -152,6 +152,16 @@ impl Frame {
         Frame { o: [n[0] * d, n[1] * d, n[2] * d].map(tidy), u, v, n }
     }
 
+    /// Read back from a recipe: the corner inside the map's reach, the axes unit and square to each other.
+    pub fn sound(&self) -> bool {
+        let ax = [self.u, self.v, self.n];
+        self.o.iter().all(|x| x.is_finite() && x.abs() <= crate::figure::REACH)
+            && ax.iter().all(|a| a.iter().all(|x| x.is_finite()) && (dot3(*a, *a) - 1.0).abs() < 1e-3)
+            && dot3(self.u, self.v).abs() < 1e-3
+            && dot3(self.v, self.n).abs() < 1e-3
+            && dot3(self.u, self.n).abs() < 1e-3
+    }
+
     pub fn at(&self, p: V2, z: f64) -> V3 {
         [0, 1, 2].map(|k| self.o[k] + self.u[k] * p[0] + self.v[k] * p[1] + self.n[k] * z)
     }

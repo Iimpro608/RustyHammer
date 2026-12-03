@@ -3972,19 +3972,19 @@ fn round_panel(ui: &mut egui::Ui, u: &mut UiState) {
         });
         if !u.round.dome_tall {
             prop::row(ui, "", "Высота купола", |ui| {
-                prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+                prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Metres, false);
             });
         }
         prop::row(ui, "Толщина стенки", "0 — купол сплошной; больше — пустой внутри, с такой стенкой", |ui| {
-            prop::field(ui, "block:wall", &mut u.round.dome_wall, 0.0..=1024.0, 1.0, prop::Unit::Units, true);
+            prop::field(ui, "block:wall", &mut u.round.dome_wall, 0.0..=1024.0, 1.0, prop::Unit::Metres, false);
         });
     } else {
         prop::note(ui, "Тяните от края до края — по земле ляжет круг трубы. Чтобы задать высоту, зажмите Alt и ведите мышь вверх или вниз. Половина трубы — полукруглая стена, четверть — скруглённый угол.");
         prop::row(ui, "Высота", "Высота трубы", |ui| {
-            prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Units, true);
+            prop::field(ui, "block:height", &mut u.block_height, 1.0..=4096.0, 1.0, prop::Unit::Metres, false);
         });
         prop::row(ui, "Толщина стенки", "Насколько толста стенка трубы; снаружи она той же ширины", |ui| {
-            prop::field(ui, "block:wall", &mut u.round.pipe_wall, 2.0..=1024.0, 1.0, prop::Unit::Units, true);
+            prop::field(ui, "block:wall", &mut u.round.pipe_wall, 2.0..=1024.0, 1.0, prop::Unit::Metres, false);
         });
         prop::row(ui, "Отрезок", "Целая труба, её половина или четверть", |ui| {
             let cells: Vec<prop::Cell> = ARCS.iter().map(|(a, w)| prop::Cell::new(*w, format!("block:arc:{a}"))).collect();

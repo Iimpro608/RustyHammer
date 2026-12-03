@@ -18,6 +18,8 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 pub const KEY: &str = "rh_figure";
 /// Smallest side of a footprint, units.
 pub const MIN_SIDE: f64 = 8.0;
+/// How far from the middle a map reaches (Source's ±16384, with room for a map moved off it).
+pub const REACH: f64 = 32768.0;
 /// How far (units) a corner of the recipe may stand off the one the numbers make and still be that shape.
 const SAME: f64 = 0.05;
 
@@ -524,9 +526,8 @@ pub fn parse(s: &str) -> Option<Fig> {
         }
     }
     let f = Fig { kind: kind?, n: n?, a: a?, b: b?, w: w?, d: d?, h: h?, frame: frame?, up };
-    let fr = &f.frame;
-    let unit_axes = [fr.u, fr.v, fr.n].iter().all(|x| (dot(*x, *x) - 1.0).abs() < 1e-3);
-    (unit_axes && f.why_not_numbers().is_none()).then_some(f)
+    let sizes = [f.w, f.d, f.h].iter().all(|x| *x > 0.0 && *x <= 2.0 * REACH);
+    (sizes && f.frame.sound() && f.why_not_numbers().is_none()).then_some(f)
 }
 
 /// Every corner of the block a recipe makes, in the world.
@@ -584,6 +585,21 @@ mod tests {
 
     fn floor(kind: Kind) -> Fig {
         Fig::on_ground(kind, [0.0, 0.0, 0.0], [256.0, 192.0, 0.0], 128.0)
+    }
+
+    #[test]
+    fn damaged_sizes_and_frames_are_no_shape() {
+        let f = floor(Kind::Star);
+        assert_eq!(parse(&format(&f)), Some(f));
+        let mut skew = f;
+        skew.frame.v = [0.6, 0.0, 0.8];
+        let mut far = f;
+        far.frame.o = [1e9, 0.0, 0.0];
+        let mut huge = f;
+        huge.w = 1e12;
+        for bad in [skew, far, huge] {
+            assert!(parse(&format(&bad)).is_none(), "{}", format(&bad));
+        }
     }
 
     /// Every number of every shape over its range, at a few sizes.

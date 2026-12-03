@@ -39,7 +39,59 @@ pub fn of(material: &str) -> Option<&'static Paint> {
 }
 
 pub fn draw(p: &Paint) -> RgbaImage {
-    RgbaImage::from_pixel(16, 16, Rgba([p.rgb[0], p.rgb[1], p.rgb[2], 255]))
+    flat(p.rgb)
+}
+
+fn flat(rgb: [u8; 3]) -> RgbaImage {
+    RgbaImage::from_pixel(16, 16, Rgba([rgb[0], rgb[1], rgb[2], 255]))
+}
+
+/// The file of a colour picked by hand: `cvet_` and its hex.
+pub fn own_file(rgb: [u8; 3]) -> String {
+    format!("cvet_{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
+/// `#rrggbb` or `rrggbb`.
+pub fn hex(s: &str) -> Option<[u8; 3]> {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    (h.len() == 6 && h.is_ascii()).then(|| [0, 2, 4].map(|k| u8::from_str_radix(&h[k..k + 2], 16).ok())).and_then(|[r, g, b]| Some([r?, g?, b?]))
+}
+
+/// The colour of a paint's material, from the palette or picked by hand.
+pub fn rgb_of(material: &str) -> Option<[u8; 3]> {
+    if let Some(p) = of(material) {
+        return Some(p.rgb);
+    }
+    let m = material.to_ascii_lowercase();
+    let (dir, file) = m.rsplit_once('/')?;
+    (dir.starts_with("mytex_") && !dir.contains('/')).then(|| file.strip_prefix("cvet_").and_then(hex)).flatten()
+}
+
+fn write(dir: &Path, m: &str, img: &RgbaImage) -> Result<(), String> {
+    let vtf = dir.join(format!("materials/{m}.vtf"));
+    let vmt_p = dir.join(format!("materials/{m}.vmt"));
+    if vtf.is_file() && vmt_p.is_file() {
+        return Ok(());
+    }
+    if let Some(d) = vtf.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let e = super::vtf::encode(img);
+    for (path, b) in [(&vtf, e.bytes), (&vmt_p, vmt(m).into_bytes())] {
+        let part = path.with_extension("rh_part");
+        std::fs::write(&part, &b).and_then(|_| std::fs::rename(&part, path)).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            format!("{}: {e}", path.display())
+        })?;
+    }
+    Ok(())
+}
+
+/// Writes one colour picked by hand into `dir`; returns its material.
+pub fn ensure_own(dir: &Path, folder: &str, rgb: [u8; 3]) -> Result<String, String> {
+    let m = format!("{folder}/{}", own_file(rgb));
+    write(dir, &m, &flat(rgb))?;
+    Ok(m)
 }
 
 pub fn vmt(texture: &str) -> String {
@@ -51,21 +103,7 @@ pub fn ensure(dir: &Path, folder: &str) -> Result<Vec<(String, &'static Paint)>,
     let mut out = Vec::new();
     for p in PAINTS {
         let m = material(folder, p);
-        let vtf = dir.join(format!("materials/{m}.vtf"));
-        let vmt_p = dir.join(format!("materials/{m}.vmt"));
-        if !vtf.is_file() || !vmt_p.is_file() {
-            if let Some(d) = vtf.parent() {
-                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            }
-            let e = super::vtf::encode(&draw(p));
-            for (path, b) in [(&vtf, e.bytes), (&vmt_p, vmt(&m).into_bytes())] {
-                let part = path.with_extension("rh_part");
-                std::fs::write(&part, &b).and_then(|_| std::fs::rename(&part, path)).map_err(|e| {
-                    let _ = std::fs::remove_file(&part);
-                    format!("{}: {e}", path.display())
-                })?;
-            }
-        }
+        write(dir, &m, &draw(p))?;
         out.push((m, p));
     }
     Ok(out)
@@ -82,5 +120,8 @@ mod tests {
         assert!(of("brick/brickwall001a").is_none());
         assert!(of("mytex_ab12cd/okno_svet").is_none());
         assert_eq!(draw(&PAINTS[0]).get_pixel(3, 3).0, [236, 234, 228, 255]);
+        assert_eq!(rgb_of("mytex_ab12cd/cvet_1a2b3c"), Some([0x1a, 0x2b, 0x3c]));
+        assert_eq!(rgb_of(&m), Some([190, 36, 32]));
+        assert!(rgb_of("mytex_ab12cd/cvet_1a2b3").is_none() && hex("#zz0000").is_none());
     }
 }

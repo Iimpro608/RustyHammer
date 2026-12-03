@@ -27,6 +27,9 @@ pub struct TextUi {
     /// A paint (`paint:<file>`) for the letters; None: the face's own material.
     pub mat: Option<String>,
     pub back: Option<String>,
+    /// The plate under raised letters: margin past them and thickness (units).
+    pub pad: f64,
+    pub plate: f64,
     /// What a click would make, and the block it would be cut into.
     pub shown: Option<Text>,
     pub host: Option<u64>,
@@ -37,14 +40,15 @@ pub struct TextUi {
 
 impl Default for TextUi {
     fn default() -> Self {
-        TextUi { s: "ВХОД".into(), mode: Mode::Raised, font: Font::Sans, h: 48.0, d: 4.0, gap: 0.0, align: Align::Center, turn: 0.0, q: 0, mat: None, back: None, shown: None, host: None, why: None, pieces: None, checked: None }
+        TextUi { s: "ВХОД".into(), mode: Mode::Raised, font: Font::Sans, h: 48.0, d: 4.0, gap: 0.0, align: Align::Center, turn: 0.0, q: 0, mat: None, back: None, pad: 8.0, plate: crate::textblock::PLATE, shown: None, host: None, why: None, pieces: None, checked: None }
     }
 }
 
 impl TextUi {
     /// The text in hand at `frame`, its letters in `mat`.
     fn text(&self, frame: Frame, mat: String) -> Text {
-        Text { s: self.s.clone(), mode: self.mode, font: self.font, h: self.h.round(), d: self.d.round(), gap: self.gap, align: self.align, turn: self.turn, q: self.q, frame, mat, back: self.back.clone().filter(|_| self.mode != Mode::Apart), host: None }
+        let plated = self.mode == Mode::Raised && self.back.is_some();
+        Text { s: self.s.clone(), mode: self.mode, font: self.font, h: self.h.round(), d: self.d.round(), gap: self.gap, align: self.align, turn: self.turn, q: self.q, frame, mat, back: self.back.clone().filter(|_| self.mode != Mode::Apart), pad: plated.then_some(self.pad.round()), plate: plated.then_some(self.plate.round().max(1.0)), host: None }
     }
 
     fn check(&mut self, t: &Text) {
@@ -258,6 +262,14 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState) {
         let none = if u.text.mode == Mode::Cut { "как у блока" } else { "без таблички" };
         if let Some(b) = crate::brushes::paint_row(ui, "block:text_back", u.text.back.as_deref(), Some(none)) {
             u.text.back = b;
+        }
+        if u.text.mode == Mode::Raised && u.text.back.is_some() {
+            prop::row(ui, "Поля таблички", "Насколько табличка шире букв с каждой стороны", |ui| {
+                prop::field(ui, "block:text_pad", &mut u.text.pad, 0.0..=crate::textblock::MAX_PAD, 0.5, prop::Unit::Metres, false);
+            });
+            prop::row(ui, "Толщина таблички", "Насколько табличка выступает из грани; буквы стоят на ней", |ui| {
+                prop::field(ui, "block:text_plate", &mut u.text.plate, 1.0..=crate::textblock::MAX_PLATE, 0.5, prop::Unit::Metres, false);
+            });
         }
     }
     let sample = u.text.shown.clone().unwrap_or_else(|| u.text.text(Frame::on_face([0.0, -1.0, 0.0], 0.0), "X".into()));

@@ -1222,6 +1222,8 @@ fn status(world: &mut World) -> Value {
     let ms = diag.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed());
     let mut v = json!({
         "map": loader.map.clone(),
+        // where Ctrl+S writes: after «Сохранить как» no longer the map that was opened
+        "file": world.resource::<Editor>().doc.path.display().to_string(),
         "loaded": loaded.done && loaded.error.is_none(),
         "error": loaded.error.clone(),
         "fps": fps.map(|f| f.round()),

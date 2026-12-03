@@ -569,13 +569,13 @@ pub fn kt(c: Cmd) -> String {
 }
 
 fn kt_in(b: &Binds, c: Cmd) -> String {
-    b.keys(c).first().map(key_name).unwrap_or_else(|| format!("«{}»", def(c).label))
+    b.keys(c).first().map(key_name).unwrap_or_else(|| if crate::lang::en() { format!("“{}”", crate::lang::tr(def(c).label)) } else { format!("«{}»", def(c).label) })
 }
 
 /// `{key:edit.undo}` in a text (lessons, the guide) becomes that command's key now, `{mouse:left}` the mouse
 /// emblem (`crate::mouse`).
 pub fn fill(text: &str) -> String {
-    fill_in(&active(), text)
+    fill_in(&active(), &crate::lang::tr(text))
 }
 
 fn fill_in(b: &Binds, text: &str) -> String {
@@ -666,7 +666,7 @@ pub fn key_name(key: &Key) -> String {
 
 /// "Ctrl+K или F3", or empty.
 pub fn keys_text(c: Cmd, set: &Settings) -> String {
-    keys_of(c, set).iter().map(key_name).collect::<Vec<_>>().join(" или ")
+    keys_of(c, set).iter().map(key_name).collect::<Vec<_>>().join(crate::lang::or())
 }
 
 /// Tooltip text: the label and its keys.

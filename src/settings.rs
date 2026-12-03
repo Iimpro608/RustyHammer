@@ -108,6 +108,9 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
+    /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 impl Default for Settings {
@@ -164,6 +167,7 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
+            lang: None,
         }
     }
 }
@@ -202,8 +206,14 @@ pub fn file() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Settings {
-        let s = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped();
+        let text = std::fs::read_to_string(file()).ok();
+        let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
+        let (lang, picked) = crate::lang::initial(s.lang.as_deref(), text.is_some());
+        crate::lang::set(lang);
+        if picked {
+            s.lang = Some(lang.code().into());
+        }
         s
     }
 
@@ -229,6 +239,7 @@ impl Settings {
         if self.hotkeys != "hammer" {
             self.hotkeys = "default".into();
         }
+        self.lang = self.lang.as_deref().and_then(crate::lang::Lang::parse).map(|l| l.code().into());
         self
     }
 
@@ -242,7 +253,7 @@ impl Settings {
         let mut v = self.json();
         let obj = v.as_object_mut().unwrap();
         for (k, x) in patch {
-            if !obj.contains_key(k) {
+            if !obj.contains_key(k) && k != "lang" {
                 return Err(format!("нет настройки {k}"));
             }
             obj.insert(k.clone(), x.clone());
@@ -294,6 +305,11 @@ pub fn apply(
         }
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first && prev.lang != set.lang {
+        if let Some(l) = set.lang.as_deref().and_then(crate::lang::Lang::parse) {
+            crate::lang::set(l);
+        }
+    }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
             b.take_along = set.take_along;

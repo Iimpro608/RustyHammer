@@ -856,7 +856,7 @@ impl Doc {
             (_, Some((n, _))) => n,
             // out of range with none to follow: ids past the range may be another editor's, so shared
             // editing asks for the next range long before this
-            (Some((n, _)), None) => n,
+            (Some((n, _)), None) => self.next_id.max(n),
             (None, _) => self.next_id,
         }
     }
@@ -918,6 +918,10 @@ impl Doc {
     /// Whether `key` changed here since the last take.
     pub fn net_touched(&self, key: &NetKey) -> bool {
         self.net.as_ref().is_some_and(|m| m.contains_key(key))
+    }
+
+    pub(crate) fn net_before(&self) -> impl Iterator<Item = (&NetKey, &NetState)> {
+        self.net.iter().flatten()
     }
 
     /// What changed since the last take: key, before, after; things changed and changed back are left out.

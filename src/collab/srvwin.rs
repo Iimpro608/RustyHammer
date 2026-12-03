@@ -1,6 +1,7 @@
 //! The standing server's journal and the owner's people window.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
@@ -47,10 +48,6 @@ pub fn add_status(world: &World, status: &mut serde_json::Value) {
     let connected = w.is_some_and(|w| w.connected);
     let journal = w.and_then(|w| w.journal.as_ref());
     let admin = w.and_then(|w| w.admin.as_ref());
-    // Only the owner's one-time display receives the code, including after a password reset.
-    if let Some(reply) = status["admin_done"].as_object_mut() {
-        reply.remove("invite");
-    }
     status["srvwin"] = serde_json::json!({
         "journal_open": connected && journal.is_some(),
         "admin_open": connected && admin.is_some(),
@@ -89,7 +86,7 @@ fn drive(world: &mut World) {
             w.journal.get_or_insert_with(Journal::default);
         }
         if admin && c.role == Role::Owner {
-            w.admin.get_or_insert_with(|| Admin::open(c));
+            w.admin.get_or_insert_with(Admin::default);
         }
         if !matches!(c.phase, Phase::Live | Phase::NoMap) {
             w.connected = false;
@@ -493,38 +490,32 @@ struct Admin {
     invite_role: Role,
     code: Option<String>,
     copied: bool,
-    done: u64,
     note: Option<(bool, String)>,
     refresh: bool,
-    busy: Option<Instant>,
+    busy: Option<(Instant, Mutex<mpsc::Receiver<client::AdminReply>>)>,
     act: Option<AdminAct>,
     confirm: Option<AdminAct>,
 }
 
 impl Admin {
-    fn open(c: &Collab) -> Self {
-        Self { done: c.admin_done_count, ..Default::default() }
-    }
-
     fn update(&mut self, world: &mut World) {
-        let mut c = world.resource_mut::<Collab>();
-        if self.done != c.admin_done_count || c.admin_done.as_ref().is_some_and(|(_, _, invite)| invite.is_some()) {
-            self.done = c.admin_done_count;
-            if let Some((ok, text, invite)) = &mut c.admin_done {
-                self.note = Some((*ok, text.clone()));
-                if let Some(code) = invite.take() && *ok {
-                    self.code = Some(code);
-                    self.copied = false;
+        if let Some((sent, rx)) = &mut self.busy {
+            match rx.get_mut().unwrap().try_recv() {
+                Ok((ok, text, invite)) => {
+                    self.busy = None;
+                    self.note = Some((ok, text));
+                    if let Some(code) = invite.filter(|_| ok) {
+                        self.code = Some(code);
+                        self.copied = false;
+                    }
+                    self.refresh |= !ok;
+                }
+                Err(mpsc::TryRecvError::Empty) if sent.elapsed() < REPLY_WAIT => {}
+                Err(_) => {
+                    self.busy = None;
+                    self.note = Some((false, RETRY.into()));
                 }
             }
-            if !c.act_pending() && self.busy.take().is_some() {
-                // The client refreshes people after a successful action.
-                self.refresh |= self.note.as_ref().is_some_and(|(ok, _)| !ok);
-            }
-        }
-        if self.busy.is_some_and(|sent| sent.elapsed() >= REPLY_WAIT) {
-            self.busy = None;
-            self.note = Some((false, RETRY.into()));
         }
         if self.refresh {
             self.refresh = false;
@@ -533,8 +524,12 @@ impl Admin {
             }
         }
         if let Some(act) = self.act.take() {
-            match client::request(world, CollabReq::Admin { act }) {
-                Ok(_) => self.busy = Some(Instant::now()),
+            let (tx, rx) = mpsc::channel();
+            match client::admin_action(world, act, Some(tx)) {
+                Ok(()) => {
+                    self.note = None;
+                    self.busy = Some((Instant::now(), Mutex::new(rx)));
+                }
                 Err(e) => self.note = Some((false, e)),
             }
         }
@@ -806,15 +801,23 @@ mod tests {
     }
 
     #[test]
-    fn the_invitation_is_visible_once_and_stays_out_of_status() {
+    fn only_the_waiting_action_shows_its_invitation_once() {
         let mut world = World::new();
-        let mut c = Collab::default();
-        c.admin_done_count = 1;
-        c.admin_done = Some((true, "Приглашение готово".into(), Some("TEST-CODE".into())));
-        world.insert_resource(c);
-        assert!(!client::status(&world).to_string().contains("TEST-CODE"));
-        let mut a = Admin::open(world.resource::<Collab>());
+        world.init_resource::<Collab>();
+        let (old, rx) = mpsc::channel();
+        let mut a = Admin { busy: Some((Instant::now() - REPLY_WAIT, Mutex::new(rx))), ..Default::default() };
         a.update(&mut world);
+        assert!(a.busy.is_none());
+        let (current, rx) = mpsc::channel();
+        a.busy = Some((Instant::now(), Mutex::new(rx)));
+        assert!(old.send((true, "Старый ответ".into(), Some("OLD".into()))).is_err());
+        a.update(&mut world);
+        assert!(a.busy.is_some() && a.code.is_none());
+        assert_eq!(a.note.as_ref().unwrap().1, RETRY);
+        current.send((true, "Приглашение готово".into(), Some("TEST-CODE".into()))).unwrap();
+        a.update(&mut world);
+        assert!(a.busy.is_none());
+        assert_eq!(a.note.as_ref().unwrap().1, "Приглашение готово");
         assert_eq!(a.code.as_deref(), Some("TEST-CODE"));
         world.insert_resource(Windows { admin: Some(a), connected: true, ..Default::default() });
         let status = client::status(&world);
@@ -824,7 +827,7 @@ mod tests {
         let hidden = client::status(&world);
         assert_eq!(hidden["srvwin"]["admin_open"], false);
         assert_eq!(hidden["srvwin"]["invite_shown"], false);
-        let mut reopened = Admin::open(world.resource::<Collab>());
+        let mut reopened = Admin::default();
         reopened.update(&mut world);
         assert!(reopened.code.is_none() && reopened.note.is_none());
     }

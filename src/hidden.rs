@@ -35,6 +35,12 @@ pub struct HideSteps {
 }
 
 impl HideSteps {
+    pub(crate) fn map_history_cleared(&mut self) {
+        for step in self.list.iter_mut().chain(&mut self.redo) {
+            step.undo_len = 0;
+        }
+    }
+
     /// The `n` oldest undo steps are gone: hides sitting among them go too, the rest move down.
     pub fn forget_oldest(&mut self, n: usize) {
         for v in [&mut self.list, &mut self.redo] {

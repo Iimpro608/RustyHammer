@@ -305,7 +305,7 @@ pub fn card_seams(b: &BuildUi) -> Option<(String, bool)> {
 
 const SEAMS_TIP: &str = "Сколько ещё построек выдержит карта. Где грань одной постройки упирается в середину грани другой, при сборке карты появляется шов; швов у карты не больше 65 536. Сверх запаса «Строить» не строит — иначе в игре видны щели.\nПроёмы, лестницы, ограды — почти даром. Оценка по последней сборке карты и постройкам с тех пор.";
 
-pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>) {
+pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>, actions: &mut crate::actions::Actions) {
     prop::frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         prop::title(ui, "Строить");
@@ -347,7 +347,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             level_rows(ui, b);
         }
         if view != Kind::Opening && !(editing && b.sel.is_none()) {
-            material_rows(ui, b, f, vfs, view, editing);
+            material_rows(ui, b, f, vfs, view, editing, actions);
         }
         if let Some(e) = &b.error {
             ui.add_space(6.0);
@@ -417,7 +417,7 @@ fn level_rows(ui: &mut egui::Ui, b: &mut BuildUi) {
     });
 }
 
-fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>, view: Kind, editing: bool) {
+fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option<&Arc<Vfs>>, view: Kind, editing: bool, actions: &mut crate::actions::Actions) {
     let (has_found, under) = b.sel.as_ref().map(|s| (s.has_found, s.under)).unwrap_or((false, false));
     prop::section(ui, "Материал");
     match view {
@@ -440,6 +440,9 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
     if matches!(view, Kind::Roof | Kind::House) {
         material_row(ui, b, f, vfs, Slot::Roof, "Кровля", "Верх скатов: дранка, черепица, солома");
         material_row(ui, b, f, vfs, Slot::Under, "Изнанка", "Низ скатов, виден изнутри без потолка");
+        if let Some((ent, crate::build::parts::Part::Roof(r))) = b.sel.as_ref().filter(|_| editing).map(|s| (s.ent, &s.built.part)) {
+            roof_glass_rows(ui, ent, r, actions);
+        }
     }
     if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::House) {
         material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
@@ -459,6 +462,30 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
     }
     if b.picking.is_some() {
         ui.colored_label(theme::ACCENT, "Выберите материал в окне «Материалы»");
+    }
+}
+
+/// The glass of a roof's windows and dormers and the face of a dormer's front round its window: ready ones and any from
+/// the material window. A pick goes into the roof's recipe as one step.
+fn roof_glass_rows(ui: &mut egui::Ui, ent: u64, r: &crate::build::roof::Roof, actions: &mut crate::actions::Actions) {
+    use crate::build::roofhole::{FRAMES, GLASSES};
+    if !r.holes.iter().any(|h| h.kind == "window" || h.kind == "dormer") {
+        return;
+    }
+    let edit = move |slot: &str, name: String| {
+        let set = crate::build::edit::EditSet { mats: Some([(slot.to_string(), name)].into_iter().collect()), ..Default::default() };
+        crate::actions::Action::House(crate::build::HouseReq { op: "edit".into(), ent: Some(ent), room: Some(false), set: Some(set), ..Default::default() })
+    };
+    let tip = crate::cmds::fill("Стекло окон и слуховых окон этой крыши; кровля не меняется. {key:edit.undo} — назад");
+    if let Some(k) = super::matrow::row(ui, "Стекло", "build:glass", &GLASSES, r.glass_mat(), &tip, move |n| edit("glass", n)) {
+        actions.push(edit("glass", GLASSES[k].1.to_string()));
+    }
+    if r.holes.iter().any(|h| h.kind == "dormer") {
+        let ready: Vec<(&str, &str)> = std::iter::once(("Как фронтон", r.out.as_str())).chain(FRAMES).collect();
+        let tip = crate::cmds::fill("Передняя стенка слухового окна вокруг стекла; фронтоны и бока не меняются. {key:edit.undo} — назад");
+        if let Some(k) = super::matrow::row(ui, "Стенка окна", "build:frame", &ready, r.frame_mat(), &tip, move |n| edit("frame", n)) {
+            actions.push(edit("frame", ready[k].1.to_string()));
+        }
     }
 }
 

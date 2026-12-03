@@ -651,7 +651,7 @@ mod tests {
     }
 
     fn roof(shape: &str, rect: Vec<V2>, side: usize, stop: Vec<usize>) -> Part {
-        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![] })
+        Part::Roof(Roof { shape: shape.into(), rect, side, zb: 128.0, pitch: 35.0, over: 16.0, thick: 8.0, wt: 12.0, fill: true, stop, roof: "R".into(), under: "U".into(), edge: "E".into(), out: "O".into(), inn: "I".into(), attic: String::new(), holes: vec![], glass: String::new(), frame: String::new() })
     }
 
     fn op(kind: &str, at: f64, w: f64, z0: f64, h: f64, leaf: bool) -> Opening {

@@ -458,8 +458,11 @@ fn house_side(world: &mut World, o: Vec3, d: Vec3, t: f32) -> Option<(u64, &'sta
         return None;
     }
     let n = b.entry_normal(id, os, ds)?;
+    let g = &b.info.get(&id)?.geo;
+    let at = [(g.lo[0] + g.hi[0]) / 2.0, (g.lo[1] + g.hi[1]) / 2.0, (g.lo[2] + g.hi[2]) / 2.0];
+    let bs = brush_side(world.resource::<editor::Editor>().doc.solid(id)?, n, at);
     let parts = &world.resource::<crate::build::BuiltCache>().parts;
-    let side = crate::build::edit::face_slot(parts, id, n)?;
+    let side = crate::build::edit::face_slot(parts, id, n, &bs)?;
     let solids: Vec<u64> = parts.iter().find(|f| f.ent == side.0).map(|f| f.solids.clone()).unwrap_or_default();
     let mut sel = world.resource_mut::<crate::brushes::BrushSel>();
     if !sel.ids.contains(&id) {
@@ -468,6 +471,29 @@ fn house_side(world: &mut World, o: Vec3, d: Vec3, t: f32) -> Option<(u64, &'sta
         sel.reach = None;
     }
     Some(side)
+}
+
+/// The material of the side of brush `text` facing `n`, every side's material, and the brush's middle `at`.
+fn brush_side(text: &str, n: [f64; 3], at: [f64; 3]) -> crate::build::edit::BrushSide {
+    let mut best = (f64::MIN, String::new());
+    let mut all = Vec::new();
+    for side in crate::brushedit::side_kvs(text) {
+        let get = |k: &str| side.iter().find(|(kk, _)| kk.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str()).unwrap_or("");
+        let p = crate::brushedit::plane_points(get("plane"));
+        let mat = get("material").to_ascii_uppercase();
+        if p.len() == 3 {
+            // the same outward normal as the brush's planes
+            let (a, b) = ([p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]], [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]]);
+            let c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let l = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt().max(1e-12);
+            let d = (c[0] * n[0] + c[1] * n[1] + c[2] * n[2]) / l;
+            if d > best.0 {
+                best = (d, mat.clone());
+            }
+        }
+        all.push(mat);
+    }
+    crate::build::edit::BrushSide { mat: best.1, all, at }
 }
 
 /// The selected brush the ray meets no farther than the world hit at `t`.

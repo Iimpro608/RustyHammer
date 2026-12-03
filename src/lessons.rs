@@ -23,6 +23,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/place.json"),
     include_str!("../assets/lessons/build.json"),
     include_str!("../assets/lessons/blocks.json"),
+    include_str!("../assets/lessons/shapes.json"),
     include_str!("../assets/lessons/faces.json"),
     include_str!("../assets/lessons/ground.json"),
     include_str!("../assets/lessons/light.json"),
@@ -87,6 +88,10 @@ pub struct Step {
     /// The step is left out when no tool row has this id (a tool another build may not have yet).
     #[serde(default)]
     pub needs: Option<String>,
+    /// What the step asks for, drawn in the view where it belongs: same requests as `show`. Without it the
+    /// picture is taken from `show`, so what is drawn is what «Показать» would build.
+    #[serde(default)]
+    pub ghost: Option<Vec<Value>>,
 }
 
 impl Step {
@@ -351,6 +356,35 @@ pub struct Lessons {
     offer: Option<(usize, String)>,
     /// The map open now: a lesson picked up again on it goes on without opening it anew.
     open_map: Option<PathBuf>,
+    /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
+    /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
+    depth: Vec<Option<usize>>,
+    /// «Назад» or «Начать шаг заново» pressed on the card: handled where the map can be changed.
+    go: Option<Go>,
+    /// The picture of the step in the view, in map points.
+    pub ghost: Vec<Ghost>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Go {
+    Back,
+    Again,
+}
+
+/// A part of a step's picture: a line (with an arrow head at its end when `arrow`), a filled outline, or a
+/// ring around a point.
+#[derive(Clone, Debug)]
+pub struct Ghost {
+    pub pts: Vec<[f64; 3]>,
+    pub kind: GhostKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GhostKind {
+    Line,
+    Arrow,
+    Fill,
+    Ring,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -376,6 +410,13 @@ pub struct Run {
     pub wrong: Option<&'static str>,
     /// «Понятно» was pressed on a step that only tells something.
     pub ack: bool,
+    /// One plain line about why the lesson moved back, kept until the step is done.
+    pub note: Option<&'static str>,
+    /// Something else than the step asks for was done since it began: what, by its history label.
+    pub stray: Option<String>,
+    /// Come to by «Назад»: the step waits until its condition has been off once, so a tool still in hand
+    /// does not carry the lesson straight forward again.
+    pub stay: bool,
 }
 
 pub fn load() -> Lessons {
@@ -812,6 +853,147 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
     v
 }
 
+fn v3(v: Option<&Value>) -> Option<[f64; 3]> {
+    v.and_then(|x| serde_json::from_value::<[f64; 3]>(x.clone()).ok())
+}
+
+/// The picture of a step from its requests: a see-through box where a block goes, the wall or room on the
+/// ground with an arrow along the drag, the cut line, a ring where to press. Heights are taken from the
+/// ground the same way the requests take them.
+fn ghost_of(world: &World, reqs: &[Value]) -> Vec<Ghost> {
+    let mut out = Vec::new();
+    let g = |x: f64, y: f64| ground_at(world, x, y).unwrap_or(0.0);
+    let line = |pts: Vec<[f64; 3]>, kind| Ghost { pts, kind };
+    for v in reqs {
+        let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+        let op = v.get("op").and_then(|c| c.as_str()).unwrap_or("");
+        let on_ground = v.get("ground").and_then(|x| x.as_bool()) == Some(true);
+        // a point as [x, y] lies on the ground; [x, y, z] counts from the ground when `ground` is set
+        let pt = |k: &str| -> Option<[f64; 3]> {
+            match v3(v.get(k)) {
+                Some(p) if on_ground => Some([p[0], p[1], p[2] + g(p[0], p[1])]),
+                Some(p) => Some(p),
+                None => v2(v.get(k)).map(|p| [p[0], p[1], g(p[0], p[1]) + 4.0]),
+            }
+        };
+        match (cmd, op) {
+            ("arrow", _) => {
+                let path: Vec<[f64; 3]> = stroke_pts(v).iter().map(|p| [p[0], p[1], g(p[0], p[1]) + 4.0]).collect();
+                if path.len() >= 2 {
+                    out.push(line(path, GhostKind::Arrow));
+                } else if let (Some(a), Some(b)) = (pt("from"), pt("to")) {
+                    out.push(line(vec![a, b], GhostKind::Arrow));
+                }
+            }
+            ("ring", _) => {
+                if let Some(a) = pt("at") {
+                    out.push(line(vec![a], GhostKind::Ring));
+                }
+            }
+            ("brush", "clip") => {
+                if let (Some(a), Some(b)) = (v3(v.get("lo")), v3(v.get("hi"))) {
+                    out.push(line(vec![a, b], GhostKind::Arrow));
+                    out.push(line(vec![a], GhostKind::Ring));
+                }
+            }
+            ("brush" | "box", _) => {
+                let (Some(mut lo), Some(mut hi)) = (v3(v.get("lo")), v3(v.get("hi"))) else { continue };
+                if v.get("ground").and_then(|x| x.as_bool()) == Some(true) {
+                    let z = g((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0).round();
+                    lo[2] += z;
+                    hi[2] += z;
+                }
+                let c = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+                out.push(line((0..8).map(c).collect(), GhostKind::Fill));
+                for (a, b) in [(0, 1), (1, 3), (3, 2), (2, 0), (4, 5), (5, 7), (7, 6), (6, 4), (0, 4), (1, 5), (2, 6), (3, 7)] {
+                    out.push(line(vec![c(a), c(b)], GhostKind::Line));
+                }
+                // the drag goes corner to corner over the ground
+                out.push(line(vec![c(0), c(3)], GhostKind::Arrow));
+            }
+            ("house", "opening") => {
+                if let Some(n) = v2(v.get("near")) {
+                    out.push(line(vec![[n[0], n[1], g(n[0], n[1]) + 56.0]], GhostKind::Ring));
+                }
+            }
+            ("house", _) => {
+                let (Some(a), Some(b)) = (v2(v.get("a")), v2(v.get("b"))) else { continue };
+                let (za, zb) = (g(a[0], a[1]), g(b[0], b[1]));
+                let h = v.get("h").and_then(|x| x.as_f64()).unwrap_or(128.0);
+                match op {
+                    "room" | "found" | "floor" | "roof" => {
+                        let z = za.max(zb) + 2.0;
+                        let q = vec![[a[0], a[1], z], [b[0], a[1], z], [b[0], b[1], z], [a[0], b[1], z]];
+                        out.push(line(q.iter().flat_map(|p| [*p, [p[0], p[1], p[2] + h]]).collect(), GhostKind::Fill));
+                        for i in 0..4 {
+                            out.push(line(vec![q[i], q[(i + 1) % 4]], GhostKind::Line));
+                        }
+                    }
+                    _ => out.push(line(vec![[a[0], a[1], za], [b[0], b[1], zb], [b[0], b[1], zb + h], [a[0], a[1], za + h]], GhostKind::Fill)),
+                }
+                out.push(line(vec![[a[0], a[1], za + 2.0], [b[0], b[1], zb + 2.0]], GhostKind::Arrow));
+            }
+            _ => {
+                let pts: Vec<[f64; 2]> = stroke_pts(v);
+                if !pts.is_empty() {
+                    let p3: Vec<[f64; 3]> = pts.iter().map(|p| [p[0], p[1], g(p[0], p[1]) + 4.0]).collect();
+                    if v.get("taps").and_then(|t| t.as_bool()).unwrap_or(false) || p3.len() == 1 {
+                        out.extend(p3.into_iter().map(|p| line(vec![p], GhostKind::Ring)));
+                    } else {
+                        out.push(line(p3, GhostKind::Arrow));
+                    }
+                    continue;
+                }
+                if cmd == "camera" || cmd == "look" {
+                    continue;
+                }
+                if let Some(o) = pt("origin").or_else(|| pt("pos")).or_else(|| pt("at")) {
+                    out.push(line(vec![o], GhostKind::Ring));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn undo_depth(world: &World) -> usize {
+    world.get_resource::<crate::editor::History>().map_or(0, |h| h.undo.len())
+}
+
+/// Takes the map back to the undo depth a step began at.
+fn undo_to(world: &mut World, depth: usize) {
+    while undo_depth(world) > depth {
+        if crate::editor::undo(world, false).is_none() {
+            break;
+        }
+    }
+}
+
+/// Moves the running lesson to step `to` from scratch: its counters start again from the map as it is now.
+fn enter(world: &mut World, to: usize, note: Option<&'static str>) {
+    let mut l = world.resource_mut::<Lessons>();
+    l.depth.truncate(to + 1);
+    l.snap = None;
+    l.ground0 = None;
+    l.mode_for = None;
+    if let Some(r) = l.run.as_mut() {
+        r.step = to;
+        r.held = None;
+        r.said = None;
+        r.wrong = None;
+        r.ack = false;
+        r.note = note;
+        r.stray = None;
+        r.stay = false;
+    }
+}
+
+/// A step that asks only for something on screen (a tool in hand, a turn of the view): any change of the
+/// map made on it was not what it asked for.
+fn screen_only(d: &Done) -> bool {
+    d.label.is_none() && d.house.is_none() && d.opening.is_none() && d.model.is_none() && d.class.is_none() && d.moved.is_none() && d.rise.is_none() && d.dig.is_none() && !d.painted && d.weather.is_none() && d.saved.is_none() && d.built.is_none()
+}
+
 /// A step that needs a tool of another work mode switches there by itself, once.
 fn follow_mode(world: &mut World, at: (usize, usize), d: &Done, point: &[String]) {
     use crate::modes::{self, Mode};
@@ -921,13 +1103,17 @@ pub fn check(world: &mut World) {
                 if !was.is_some_and(|p| p.ready) {
                     run_requests(world, setup);
                 }
-                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false });
+                world.resource_mut::<Lessons>().depth.clear();
+                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note: None, stray: None, stay: false });
                 save_progress(world);
             }
         }
         return;
     }
-    let Some((li, si)) = world.resource::<Lessons>().run.as_ref().map(|r| (r.lesson, r.step)) else { return };
+    let Some((li, si)) = world.resource::<Lessons>().run.as_ref().map(|r| (r.lesson, r.step)) else {
+        world.resource_mut::<Lessons>().ghost.clear();
+        return;
+    };
     if open && world.resource::<Lessons>().saved != Some((li, si)) {
         save_progress(world);
     }
@@ -944,6 +1130,42 @@ pub fn check(world: &mut World) {
             r.step += 1;
         }
         return;
+    }
+    let len = undo_depth(world);
+    if let Some(go) = world.resource_mut::<Lessons>().go.take() {
+        let steps = world.resource::<Lessons>().list[li].steps.clone();
+        let to = match go {
+            Go::Again => si,
+            // back over the steps this build leaves out, to the last one that was on screen
+            Go::Back => (0..si).rev().find(|&s| steps[s].available()).unwrap_or(si),
+        };
+        if let Some(d) = world.resource::<Lessons>().depth.get(to).copied().flatten() {
+            undo_to(world, d);
+        }
+        enter(world, to, None);
+        if let Some(r) = world.resource_mut::<Lessons>().run.as_mut() {
+            r.stay = go == Go::Back;
+        }
+        return;
+    }
+    {
+        let mut l = world.resource_mut::<Lessons>();
+        if l.depth.len() <= si {
+            l.depth.resize(si + 1, None);
+        }
+        let began = l.depth[si];
+        match began {
+            None => l.depth[si] = Some(len),
+            Some(d) if len < d && si == 0 => l.depth[0] = Some(len),
+            // the map went back past where this step began: what an earlier step made is undone
+            Some(d) if len < d => {
+                let to = (0..si).rev().find(|&s| l.depth[s].is_some_and(|x| x <= len)).unwrap_or(0);
+                drop(l);
+                enter(world, to, Some("Этот шаг отменён — сделаем его ещё раз."));
+                return;
+            }
+            _ => {}
+        }
     }
     follow_mode(world, (li, si), &step.done, &step.point);
     track(world, (li, si));
@@ -967,6 +1189,17 @@ pub fn check(world: &mut World) {
         world.resource_mut::<Lessons>().moved = m;
     }
     let ok = holds(world, &step.done);
+    let ghost = ghost_of(world, step.ghost.as_deref().unwrap_or(&step.show));
+    world.resource_mut::<Lessons>().ghost = ghost;
+    // a change of the map that is not the one the step waits for: say what it was and how to take it back
+    let since = world.resource::<Lessons>().depth.get(si).copied().flatten().unwrap_or(len);
+    let stray = (!ok && !step.done.ack && len > since)
+        .then(|| world.get_resource::<crate::editor::History>().and_then(|h| h.undo.last().map(|g| g.label.clone())))
+        .flatten()
+        .filter(|lab| match &step.done.label {
+            Some(want) => !lab.starts_with(want.as_str()),
+            None => screen_only(&step.done),
+        });
     // present but misplaced: the same condition without the place holds
     let wrong = if ok {
         None
@@ -984,7 +1217,11 @@ pub fn check(world: &mut World) {
     let mut l = world.resource_mut::<Lessons>();
     let Some(r) = l.run.as_mut() else { return };
     r.wrong = wrong;
+    r.stray = stray;
     if !ok {
+        r.stay = false;
+    }
+    if !ok || r.stay {
         r.held = None;
         return;
     }
@@ -996,6 +1233,8 @@ pub fn check(world: &mut World) {
             r.held = None;
             r.said = None;
             r.ack = false;
+            r.note = None;
+            r.stray = None;
             save_progress(world);
         }
         _ => {}
@@ -1108,6 +1347,7 @@ pub fn system(
     mut actions: ResMut<Actions>,
     presets: Res<crate::foliage::Presets>,
     cli: Option<Res<crate::Cli>>,
+    cam: Query<(&Camera, &GlobalTransform), With<crate::MainCam>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_lessons"))).unwrap_or(false) {
@@ -1157,9 +1397,13 @@ pub fn system(
         p.rect_stroke(t.expand(3.0 + 3.0 * k), 6.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
         ctx.request_repaint();
     }
+    if let (Ok((cam, gt)), Some(vr)) = (cam.single(), u.view_rect) {
+        draw_ghost(&ctx, &l.ghost, cam, gt, vr);
+    }
     let view = u.extra.marks.get("view").copied().unwrap_or(ctx.content_rect());
     let empty_kit = step.point.iter().filter_map(|m| m.strip_prefix("foliage:preset:")).find_map(|k| presets.list.iter().find(|p| p.key == k && p.models.is_empty()).map(|p| p.label));
     let now = actions.last_ui.clone();
+    let (note, stray) = l.run.as_ref().map_or((None, None), |r| (r.note, r.stray.clone()));
     let (wrong, refusal) = match l.run.as_mut() {
         Some(r) => {
             let base = r.said.get_or_insert_with(|| now.clone()).clone();
@@ -1178,6 +1422,7 @@ pub fn system(
     let mut show = false;
     let mut stop = false;
     let mut ack = false;
+    let mut again = false;
     let (at, of) = place_of(&lesson, si);
     let r = egui::Area::new(egui::Id::new("lesson_card"))
         .order(egui::Order::Foreground)
@@ -1188,7 +1433,17 @@ pub fn system(
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
                 ui.set_max_width(380.0);
                 ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
-                ui.label(egui::RichText::new(crate::cmds::fill(&step.say)).size(15.5));
+                if let Some(n) = note {
+                    let b = ui.colored_label(theme::ACCENT, n);
+                    theme::mark(ui.ctx(), "lesson:note", b.rect);
+                }
+                // the instruction, then an optional line of why on its own, quieter
+                let say = crate::cmds::fill(&step.say);
+                let (main, why) = say.split_once('\n').map_or((say.as_str(), None), |(m, w)| (m, Some(w)));
+                ui.label(egui::RichText::new(main).size(15.5));
+                if let Some(w) = why {
+                    ui.label(theme::dim(w.trim()));
+                }
                 // why the step does not count yet, so a click that did nothing is never a dead end
                 let fix = if step.show.is_empty() { "" } else { " «Показать» сделает шаг за вас." };
                 if let Some(name) = empty_kit.as_ref() {
@@ -1199,6 +1454,9 @@ pub fn system(
                     theme::mark(ui.ctx(), "lesson:why", b.rect);
                 } else if let Some(m) = refusal.as_ref() {
                     let b = ui.colored_label(theme::WARN, format!("Не вышло: {m}.{fix}"));
+                    theme::mark(ui.ctx(), "lesson:why", b.rect);
+                } else if let Some(m) = stray.as_ref() {
+                    let b = ui.colored_label(theme::WARN, crate::cmds::fill(&format!("Сделано «{m}» — шаг просит другое. Вернуть как было: {{key:edit.undo}}.")));
                     theme::mark(ui.ctx(), "lesson:why", b.rect);
                 }
                 ui.add_space(6.0);
@@ -1225,6 +1483,9 @@ pub fn system(
                     theme::mark(ui.ctx(), "lesson:stop", b.rect);
                     stop = b.clicked();
                 });
+                let b = ui.link(theme::faint("Начать шаг заново")).on_hover_text("Отменить всё, что сделано на этом шаге, и сделать его снова");
+                theme::mark(ui.ctx(), "lesson:again", b.rect);
+                again = b.clicked();
             });
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);
@@ -1240,21 +1501,14 @@ pub fn system(
             run.held = None;
             run.said = None;
             run.ack = false;
+            run.note = None;
+            run.stray = None;
         }
-        if back {
-            // back over the steps this build leaves out, to the last one that was on screen
-            let mut s = run.step;
-            while s > 0 {
-                s -= 1;
-                if lesson.steps.get(s).is_some_and(|x| x.available()) {
-                    break;
-                }
-            }
-            run.step = s;
-            run.held = None;
-            run.said = None;
-            run.ack = false;
-        }
+    }
+    if back {
+        l.go = Some(Go::Back);
+    } else if again {
+        l.go = Some(Go::Again);
     }
     if stop {
         l.run = None;
@@ -1262,6 +1516,85 @@ pub fn system(
         actions.push(Action::Save { path: None });
     }
     Ok(())
+}
+
+/// The step's picture over the 3D view, under the panels: a see-through fill and dashed edges for what is
+/// to be made, a solid arrow for the drag, a pulsing ring where to press.
+fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTransform, vr: egui::Rect) {
+    if ghost.is_empty() {
+        return;
+    }
+    let zoom = ctx.zoom_factor();
+    let view = egui::Rect::from_min_max((vr.min.to_vec2() / zoom).to_pos2(), (vr.max.to_vec2() / zoom).to_pos2());
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("lesson_ghost"))).with_clip_rect(view);
+    let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
+    let col = theme::ACCENT;
+    let soft = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 64);
+    let mut shown = 0;
+    for gh in ghost {
+        let Some(pts): Option<Vec<egui::Pos2>> = gh.pts.iter().map(|q| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*q))).ok().map(|s| egui::pos2(s.x / zoom, s.y / zoom))).collect() else { continue };
+        shown += 1;
+        match gh.kind {
+            GhostKind::Fill => {
+                let hull = hull(&pts);
+                if hull.len() >= 3 {
+                    p.add(egui::Shape::convex_polygon(hull.clone(), soft, egui::Stroke::NONE));
+                    p.add(egui::Shape::closed_line(hull, egui::Stroke::new(1.5, col.gamma_multiply(0.7))));
+                }
+            }
+            GhostKind::Line => {
+                p.extend(egui::Shape::dashed_line(&pts, egui::Stroke::new(1.5, col.gamma_multiply(0.8)), 7.0, 5.0));
+            }
+            GhostKind::Arrow => {
+                let stroke = egui::Stroke::new(3.0, col);
+                p.add(egui::Shape::line(pts.clone(), stroke));
+                if let [.., a, b] = pts.as_slice() {
+                    let d = (*b - *a).normalized();
+                    if d.is_finite() {
+                        let n = egui::vec2(-d.y, d.x);
+                        p.add(egui::Shape::convex_polygon(vec![*b, *b - d * 16.0 + n * 8.0, *b - d * 16.0 - n * 8.0], col, egui::Stroke::NONE));
+                    }
+                }
+                if let Some(a) = pts.first() {
+                    p.circle_filled(*a, 5.0, col);
+                }
+            }
+            GhostKind::Ring => {
+                if let Some(c) = pts.first() {
+                    p.circle_stroke(*c, 14.0 + 5.0 * k, egui::Stroke::new(2.5, col));
+                    p.circle_filled(*c, 4.0, col);
+                }
+            }
+        }
+    }
+    if shown > 0 {
+        theme::mark(ctx, "lesson:ghost", view);
+        ctx.request_repaint();
+    }
+}
+
+/// Convex hull of screen points, counter-clockwise.
+fn hull(pts: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    let mut v: Vec<egui::Pos2> = pts.to_vec();
+    v.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    v.dedup();
+    if v.len() < 3 {
+        return v;
+    }
+    let cross = |o: egui::Pos2, a: egui::Pos2, b: egui::Pos2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut h: Vec<egui::Pos2> = Vec::new();
+    for pass in 0..2 {
+        let start = h.len();
+        let it: Box<dyn Iterator<Item = &egui::Pos2>> = if pass == 0 { Box::new(v.iter()) } else { Box::new(v.iter().rev()) };
+        for &q in it {
+            while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], q) <= 0.0 {
+                h.pop();
+            }
+            h.push(q);
+        }
+        h.pop();
+    }
+    h
 }
 
 /// A small card at the bottom left of the view, where the step card goes.

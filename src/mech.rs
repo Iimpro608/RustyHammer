@@ -1149,11 +1149,16 @@ fn rope_kind() -> String {
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MechReq {
-    /// The selected blocks (or `ids`) become one mechanism of `kind`: slide, swing, button, mover.
+    /// The selected blocks (or `ids`) become one mechanism of `kind`: slide, swing, button, mover. With `lo`
+    /// and `hi` (Source corners) a new block of the current block material is made there instead, in the same step.
     Make {
         kind: String,
         #[serde(default)]
         ids: Option<Vec<u64>>,
+        #[serde(default)]
+        lo: Option<[f64; 3]>,
+        #[serde(default)]
+        hi: Option<[f64; 3]>,
     },
     /// A zone over the box lo..hi (Source corners); `once` makes it work one time.
     Zone {
@@ -1529,9 +1534,12 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         return Err("Карта не открыта".into());
     }
     match r {
-        MechReq::Make { kind, ids } => {
+        MechReq::Make { kind, ids, lo, hi } => {
             // the card's buttons are far from the bottom line: the refusal is said by the pointer too
-            let r = make(world, &kind, ids);
+            let r = match (lo, hi) {
+                (Some(lo), Some(hi)) => make_new(world, &kind, lo, hi),
+                _ => make(world, &kind, ids),
+            };
             match &r {
                 Err(e) => crate::ui::modebar::say(world, e.clone(), None),
                 // an earlier refusal must not stay up over what was just made
@@ -1949,6 +1957,45 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
     crate::rope::rehang(world, &olds, Some(eid));
     crate::brushes::select(world, moved.clone(), false, None, None);
     Ok(json!({"id": eid, "class": m.class, "brushes": moved, "buttons": buttons, "travel": lift.map(|p| p.travel)}))
+}
+
+/// A new block between `a` and `b` made a mechanism of `kind` at once: what the catalogue puts by a click.
+fn make_new(world: &mut World, kind: &str, a: [f64; 3], b: [f64; 3]) -> ActionResult {
+    let m = mech(kind).ok_or_else(|| format!("kind: {}", MECHS.iter().map(|m| m.key).collect::<Vec<_>>().join(", ")))?;
+    // these need blocks around them (stops, a frame, a second leaf): made from blocks in their card
+    if matches!(m.key, "lift" | "double" | "bridge" | "turn") {
+        return Err(format!("{} делается из готовых блоков: выберите блок, в карточке — «Механизм»", m.label));
+    }
+    if (0..3).any(|k| (a[k] - b[k]).abs() < 4.0) {
+        return Err("Блок механизма: каждая сторона хотя бы 4 единицы".into());
+    }
+    let lo = [0, 1, 2].map(|k| a[k].min(b[k]));
+    let hi = [0, 1, 2].map(|k| a[k].max(b[k]));
+    let mat = world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone()).unwrap_or_else(|| "metal/metalwall001a".into());
+    if !crate::brushes::ensure_material(world, &mat) {
+        return Err(format!("нет материала {mat}"));
+    }
+    let (sid, text, owner, eid) = {
+        let mut ed = world.resource_mut::<Editor>();
+        let text = crate::brushedit::box_solid(lo, hi, &mat, || ed.doc.alloc_id());
+        let sid = crate::brushedit::key_id(&text).ok_or("mechanism: no id")?;
+        let eid = ed.doc.alloc_id();
+        let mut kv = new_keys(m.key, lo, hi);
+        if m.key == "break" {
+            let code = guess_break(&[mat.to_ascii_lowercase()]);
+            for (k, v) in kv.iter_mut() {
+                match k.as_str() {
+                    "material" => *v = code.to_string(),
+                    "health" => *v = fmt_num(strength_of(code) as f32),
+                    _ => {}
+                }
+            }
+        }
+        (sid, text, SolidOwner::New { id: eid, kv, conn: String::new() }, eid)
+    };
+    crate::editor::apply_mixed(world, m.label, Vec::new(), vec![(sid, Some(text), owner)])?;
+    crate::brushes::select(world, vec![sid], false, Some(sid), None);
+    Ok(json!({"id": eid, "class": m.class, "brushes": [sid]}))
 }
 
 fn zone(world: &mut World, a: [f64; 3], b: [f64; 3], once: bool) -> ActionResult {

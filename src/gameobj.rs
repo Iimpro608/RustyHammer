@@ -59,6 +59,13 @@ pub fn action(world: &mut World, r: GameReq) -> ActionResult {
     }
 }
 
+/// `w` (lower case) is in `hay` (lower case), also in another case form of a Russian word: «аптечку», «двери»,
+/// «зоны» find «аптечка», «дверь», «зона».
+pub fn word_in(hay: &str, w: &str) -> bool {
+    let n = w.chars().count();
+    hay.contains(w) || (n > 3 && hay.contains(&w.chars().take(n - 1).collect::<String>()))
+}
+
 /// Classes whose name, Russian name or description has every word of `q`, the ones with it in a name first.
 pub fn search<'a>(f: &'a crate::fgd::Fgd, q: &str) -> Vec<&'a crate::fgd::Class> {
     let words: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
@@ -68,10 +75,10 @@ pub fn search<'a>(f: &'a crate::fgd::Fgd, q: &str) -> Vec<&'a crate::fgd::Class>
         .filter_map(|c| {
             let name = format!("{} {}", c.name.to_lowercase(), crate::names::class_ru(&c.name).to_lowercase());
             let desc = c.desc.to_lowercase();
-            if !words.iter().all(|w| name.contains(w.as_str()) || desc.contains(w.as_str())) {
+            if !words.iter().all(|w| word_in(&name, w) || word_in(&desc, w)) {
                 return None;
             }
-            let rank = if words.iter().all(|w| name.contains(w.as_str())) { if words.first().is_some_and(|w| name.starts_with(w.as_str())) { 0 } else { 1 } } else { 2 };
+            let rank = if words.iter().all(|w| word_in(&name, w)) { if words.first().is_some_and(|w| name.starts_with(w.as_str())) { 0 } else { 1 } } else { 2 };
             Some((rank, c))
         })
         .collect();
@@ -184,4 +191,15 @@ fn zone(world: &mut World, kind: Option<&str>, class: Option<&str>, a: [f64; 3],
 fn round(v: f32) -> f32 {
     let r = v.rem_euclid(360.0).round();
     if r >= 360.0 { 0.0 } else { r }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_russian_word_is_found_in_another_case_form() {
+        assert!(super::word_in("аптечка · item_healthkit", "аптечку"));
+        assert!(super::word_in("дверь, которая едет", "двери"));
+        assert!(super::word_in("npc_zombie", "npc_zombie"));
+        assert!(!super::word_in("зона", "дым"));
+    }
 }

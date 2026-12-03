@@ -503,6 +503,73 @@ pub fn tris_own(st: &[Station], surface: usize, edge: usize, own: Own) -> Vec<Pi
     out
 }
 
+/// A strip along the road's outer edge, past its kerb or shoulder and any band before it on that side: a
+/// pavement, a barrier, a second lane. `left` as seen going from the first point to the last.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Band {
+    pub left: bool,
+    pub width: f64,
+    /// Its top over the road's top.
+    pub rise: f64,
+    pub mat: Option<String>,
+}
+
+pub const BAND_WIDTH: std::ops::RangeInclusive<f64> = 8.0..=512.0;
+/// Lower than this and the band's top would sink to the ground the road is laid 3 units over.
+pub const BAND_RISE: std::ops::RangeInclusive<f64> = -1.0..=96.0;
+pub const BANDS_MAX: usize = 6;
+
+/// A raised band is concrete like a kerb, a flat one gravel like a shoulder.
+pub fn band_default(rise: f64) -> &'static str {
+    if rise > 0.5 { KERB_MAT } else { SURFACES[3].mat }
+}
+
+/// The bands' pieces, each side's bands one after another outward from the edge.
+pub fn bands(st: &[Station], edge: usize, list: &[Band], out: &mut Vec<Piece>) {
+    let along_own = |off: f64, _: &Station, _: V3, run: f64| [off / SCALE, run / SCALE];
+    let world = |_: f64, _: &Station, p: V3, _: f64| [p[0] / SCALE, -p[1] / SCALE];
+    let ew = edge_width(edge);
+    let (mut l, mut r) = (ew, ew);
+    for b in list {
+        let w = b.width.clamp(*BAND_WIDTH.start(), *BAND_WIDTH.end());
+        let rise = b.rise.clamp(*BAND_RISE.start(), *BAND_RISE.end());
+        let (mat, uv): (&'static str, &dyn Fn(f64, &Station, V3, f64) -> [f64; 2]) = match b.mat.as_deref() {
+            Some(m) => (intern(m), &along_own),
+            None => (band_default(rise), &world),
+        };
+        if b.left {
+            strip(st, (1.0, l), (1.0, l + w), rise, mat, uv, EDGE_FIT, out);
+            l += w;
+        } else {
+            strip(st, (-1.0, -(r + w)), (-1.0, -r), rise, mat, uv, EDGE_FIT, out);
+            r += w;
+        }
+    }
+}
+
+/// The bands as the record keeps them: `L:48:8:MATERIAL;R:32:0:;`.
+pub fn bands_text(list: &[Band]) -> String {
+    list.iter().map(|b| format!("{}:{}:{}:{};", if b.left { "L" } else { "R" }, num(b.width), num(b.rise), b.mat.as_deref().unwrap_or(""))).collect()
+}
+
+pub fn parse_bands(s: &str) -> Vec<Band> {
+    s.split(';')
+        .filter_map(|x| {
+            let mut it = x.trim().splitn(4, ':');
+            let left = match it.next()? {
+                "L" => true,
+                "R" => false,
+                _ => return None,
+            };
+            let width = it.next()?.parse().ok()?;
+            let rise = it.next()?.parse().ok()?;
+            let mat = it.next().map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+            Some(Band { left, width, rise, mat })
+        })
+        .take(BANDS_MAX)
+        .collect()
+}
+
 fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }

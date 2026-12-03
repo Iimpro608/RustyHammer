@@ -439,7 +439,8 @@ fn open_ctx(world: &mut World, p: Vec2) {
     let part = match (&target, hit_t) {
         (CtxTarget::Structure, Some(t)) => selected_brush_at(world, ray.origin, *ray.direction, t).and_then(|id| {
             let ed = world.resource::<editor::Editor>();
-            crate::shape::road_part(ed, id).map(|(rec, part)| (rec, part, crate::shape::part_words(ed, rec, part)))
+            // a band's material is set in the road's card, row by row
+            crate::shape::road_part(ed, id).filter(|(_, part)| *part != "band").map(|(rec, part)| (rec, part, crate::shape::part_words(ed, rec, part)))
         }),
         _ => None,
     };
@@ -692,6 +693,39 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         close = true;
                     }
                     ui.separator();
+                    if let Some(j) = v.join.as_ref() {
+                        if item(ui, icons, Some(Icon::Join), "Состыковать: последний встанет встык", "", j.overlap) {
+                            push.push(req("join", None));
+                            close = true;
+                        }
+                        if !j.overlap && !j.reach.is_empty() && item(ui, icons, Some(Icon::Reach), "Дотянуть последний до другого", "", true) {
+                            push.push(req("reach", None));
+                            close = true;
+                        }
+                    }
+                    if let Some(road) = v.road.as_ref() {
+                        for (left, label) in [(true, "Полоса вдоль края слева"), (false, "Полоса вдоль края справа")] {
+                            if road.bands.len() < crate::road::BANDS_MAX && item(ui, icons, Some(Icon::EdgeStrip), label, "", true) {
+                                push.push(Action::Shape(crate::shape::ShapeReq { op: "band_add".into(), rec: Some(road.rec), left: Some(left), ..Default::default() }));
+                                close = true;
+                            }
+                        }
+                    } else {
+                        // the longest edges, each lit in the view while the pointer is on its row
+                        for (k, e) in v.edges.iter().enumerate().take(3) {
+                            let top = ui.cursor().min;
+                            let label = format!("Полоса вдоль края {} · {}", k + 1, crate::water::metres(e.length()));
+                            let hit = item(ui, icons, Some(Icon::EdgeStrip), &label, "", true);
+                            if ui.rect_contains_pointer(egui::Rect::from_min_max(top, egui::pos2(top.x + MENU_W, ui.cursor().min.y))) {
+                                crate::brushes::hover_edge(k);
+                            }
+                            if hit {
+                                let size = crate::brushes::strip_size(ui.ctx(), e.depth);
+                                push.push(Action::Brush(crate::brushes::BrushReq { op: "edge_strip".into(), side: Some(k), size: Some(size), material: v.strip_mat.clone(), ..Default::default() }));
+                                close = true;
+                            }
+                        }
+                    }
                     if item(ui, icons, Some(Icon::Rotate), "Повернуть на 90° влево", "", true) {
                         push.push(req("rotate", Some(90.0)));
                         close = true;

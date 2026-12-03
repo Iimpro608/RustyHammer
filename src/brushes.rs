@@ -736,6 +736,38 @@ fn clip_solids(world: &mut World, ids: &[u64], pl: &crate::freecut::CutPlane, ke
     Ok((solids, pieces, cut))
 }
 
+/// A pipe or dome written again from `recipe` in one undo step, dressed like its old pieces `olds`. Returns
+/// the pieces' ids.
+fn round_rebuild(world: &mut World, owner: &SolidOwner, olds: &[(u64, String)], recipe: &crate::roundblock::Round, label: &str) -> Result<Vec<u64>, String> {
+    let texts: Vec<&str> = olds.iter().map(|o| o.1.as_str()).collect();
+    let mat = crate::polyblock::main_material(&texts).unwrap_or_else(|| BOX_MATERIAL.to_string());
+    let solids = {
+        let mut ed = world.resource_mut::<Editor>();
+        let made = recipe.solids(&mat, || ed.doc.alloc_id())?;
+        let made: Vec<String> = made.iter().map(|t| crate::roundblock::repaint(t, &texts)).collect();
+        // the old pieces' ids go to the new ones as far as they reach, so the entity is never left empty
+        let mut solids: Vec<SolidChange> = Vec::new();
+        for (k, t) in made.into_iter().enumerate() {
+            let sid = olds.get(k).map_or_else(|| ed.doc.alloc_id(), |o| o.0);
+            let t = crate::reshape::with_new_ids(&t, sid, || ed.doc.alloc_id());
+            solids.push((sid, Some(t), owner.clone()));
+        }
+        for (oid, _) in olds.iter().skip(solids.len()) {
+            solids.push((*oid, None, owner.clone()));
+        }
+        solids
+    };
+    let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
+    editor::apply_mixed(world, label, Vec::new(), solids)?;
+    let e = owner.entity().unwrap_or_default();
+    if let Some(before) = world.resource::<Editor>().doc.head(e) {
+        let mut h = before.clone();
+        h.set(crate::roundblock::KEY, crate::roundblock::format(recipe));
+        editor::join_heads(world, vec![(e, before, h)])?;
+    }
+    Ok(ids)
+}
+
 /// The answer of a hand edit, with a word when parts of «Строить» became plain brushes.
 fn with_release(mut v: Value, parts: usize) -> Value {
     if parts > 0 {
@@ -2922,31 +2954,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             if recipe == rec {
                 return info(world);
             }
-            let mat = crate::polyblock::main_material(&texts).unwrap_or_else(|| BOX_MATERIAL.to_string());
-            let solids = {
-                let mut ed = world.resource_mut::<Editor>();
-                let made = recipe.solids(&mat, || ed.doc.alloc_id())?;
-                let made: Vec<String> = made.iter().map(|t| crate::roundblock::repaint(t, &texts)).collect();
-                // the old pieces' ids go to the new ones as far as they reach, so the entity is never left empty
-                let mut solids: Vec<SolidChange> = Vec::new();
-                for (k, t) in made.into_iter().enumerate() {
-                    let sid = olds.get(k).map_or_else(|| ed.doc.alloc_id(), |o| o.0);
-                    let t = crate::reshape::with_new_ids(&t, sid, || ed.doc.alloc_id());
-                    solids.push((sid, Some(t), owner.clone()));
-                }
-                for (oid, _) in olds.iter().skip(solids.len()) {
-                    solids.push((*oid, None, owner.clone()));
-                }
-                solids
-            };
-            let ids: Vec<u64> = solids.iter().filter(|s| s.1.is_some()).map(|s| s.0).collect();
-            editor::apply_mixed(world, &format!("{}: другие числа", rec.kind.name()), Vec::new(), solids)?;
-            let e = owner.entity().unwrap_or_default();
-            if let Some(before) = world.resource::<Editor>().doc.head(e) {
-                let mut h = before.clone();
-                h.set(crate::roundblock::KEY, crate::roundblock::format(&recipe));
-                editor::join_heads(world, vec![(e, before, h)])?;
-            }
+            let ids = round_rebuild(world, &owner, &olds, &recipe, &format!("{}: другие числа", rec.kind.name()))?;
             select(world, ids.clone(), false, ids.first().copied(), None);
             let mut v = info(world)?;
             v["pieces"] = json!(ids);
@@ -3399,6 +3407,97 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (ids, parts) = apply_hand_edit(world, "Размер блока", vec![(id, Some(out), owner)], &[id])?;
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
+        }
+        "resize_all" => {
+            // several blocks as one, along the map's axes: the middle and the bottom of their box stay
+            let size = r.size.ok_or("resize_all: give size [width, depth, height]")?.map(f64::round);
+            let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            if ids.is_empty() {
+                return Err("Сначала выберите блоки".into());
+            }
+            let olds: Vec<(u64, String, SolidOwner)> = {
+                let ed = world.resource::<Editor>();
+                ids.iter()
+                    .map(|id| match (ed.doc.solid(*id), ed.doc.solid_owner(*id)) {
+                        (Some(t), Some(o)) => Ok((*id, t.to_string(), o.clone())),
+                        _ => Err(format!("{id}: no such brush")),
+                    })
+                    .collect::<Result<_, String>>()?
+            };
+            if olds.iter().any(|o| brushedit::has_disp(&o.1)) {
+                return Err("Рельеф меняют кистью «Рельеф», не размерами".into());
+            }
+            let all: Vec<[f64; 3]> = olds.iter().flat_map(|o| crate::reshape::corners(&o.1)).collect();
+            let lo = [0, 1, 2].map(|k| all.iter().fold(f64::MAX, |a, p| a.min(p[k])));
+            let hi = [0, 1, 2].map(|k| all.iter().fold(f64::MIN, |a, p| a.max(p[k])));
+            let cur = [0, 1, 2].map(|k| hi[k] - lo[k]);
+            if all.is_empty() || (0..3).any(|k| cur[k] < 0.01 || size[k] < 1.0) {
+                return Err("Размер: каждая сторона — хотя бы 1 ед.".into());
+            }
+            if (0..3).all(|k| (size[k] - cur[k]).abs() < 0.5) {
+                return info(world);
+            }
+            // as «resize» does for one block: whole sides, the new low edge rounded once
+            let lo2 = [((lo[0] + hi[0]) / 2.0 - size[0] / 2.0).round(), ((lo[1] + hi[1]) / 2.0 - size[1] / 2.0).round(), lo[2]];
+            let k = [0, 1, 2].map(|i| size[i] / cur[i]);
+            let map = |p: [f64; 3]| [0, 1, 2].map(|i| ((lo2[i] + (p[i] - lo[i]) * k[i]) * 1000.0).round() / 1000.0);
+            // all the pieces of one outline or round block: its keys can say the new size
+            let whole: Option<Vec<(String, String)>> = {
+                let ed = world.resource::<Editor>();
+                let e = olds[0].2.entity().filter(|e| olds.iter().all(|o| o.2.entity() == Some(*e)));
+                e.filter(|e| {
+                    let mine: BTreeSet<u64> = ed.doc.solids().filter(|(_, so)| so.entity() == Some(*e)).map(|(s, _)| s).collect();
+                    mine == ids.iter().copied().collect::<BTreeSet<u64>>()
+                })
+                .map(|_| ed.doc.owner_kv(&olds[0].2).unwrap_or_default())
+                .filter(|kv| crate::roundblock::shaped(kv))
+            };
+            let texts: Vec<&str> = olds.iter().map(|o| o.1.as_str()).collect();
+            if let Some(kv) = &whole {
+                if let Some(rec) = crate::polyblock::recipe_of(kv).filter(|rec| rec.frame.is_none() && crate::polyblock::fits(rec, &texts)) {
+                    let from: Vec<[f64; 3]> = rec.pts.iter().map(|q| map([q[0], q[1], rec.z0])).collect();
+                    let h = ((rec.z1 - rec.z0) * k[2]).round();
+                    let mut v = op(world, BrushReq { op: "outline_edit".into(), brush: Some(ids[0]), from: Some(from), dist: Some(h), ..Default::default() })?;
+                    v["kept"] = json!("outline");
+                    return Ok(v);
+                }
+                if let Some(rec) = crate::roundblock::recipe_of(kv).filter(|rec| crate::roundblock::fits(rec, &texts)) {
+                    let f = &rec.frame;
+                    let upright = f.n[2] > 0.999;
+                    let swap = f.u[1].abs() > 0.999;
+                    let (kx, ky) = if swap { (k[1], k[0]) } else { (k[0], k[1]) };
+                    let mut n = rec.clone();
+                    n.r = [rec.r[0] * kx, rec.r[1] * ky];
+                    n.h = (rec.h * k[2]).round();
+                    let o = map(f.o);
+                    n.frame.o = if rec.kind == crate::roundblock::Kind::Pipe { o.map(|x| x.round() + 0.0) } else { o };
+                    let round_ok = rec.kind == crate::roundblock::Kind::Pipe || (n.r[0] - n.r[1]).abs() < 0.5;
+                    if upright && (swap || f.u[0].abs() > 0.999) && round_ok && n.solids("X", || 0).is_ok() {
+                        let olds2: Vec<(u64, String)> = olds.iter().map(|o| (o.0, o.1.clone())).collect();
+                        let done = round_rebuild(world, &olds[0].2, &olds2, &n, "Размер блока")?;
+                        select(world, done.clone(), false, done.first().copied(), None);
+                        let mut v = info(world)?;
+                        v["pieces"] = json!(done);
+                        v["kept"] = json!("round");
+                        return Ok(v);
+                    }
+                }
+            }
+            // the planes themselves scaled: a face stays flat under it, where moved corners rounded apart
+            // could bend one (a dome's tiles); the textures keep their axes
+            let m = brushedit::Rigid { r: [[k[0], 0.0, 0.0], [0.0, k[1], 0.0], [0.0, 0.0, k[2]]], t: [0, 1, 2].map(|i| lo2[i] - lo[i] * k[i]), lock: false };
+            let solids: Vec<SolidChange> = olds.iter().map(|(id, t, o)| (*id, Some(brushedit::transform(t, &m)), o.clone())).collect();
+            if solids.iter().any(|s| s.1.as_deref().is_none_or(|t| brushedit::face_count(t) < 4)) {
+                return Err("Размер так не поменять: один из кусков стал бы плоским".into());
+            }
+            let (kept, parts) = apply_hand_edit(world, "Размер блоков", solids, &ids)?;
+            select(world, kept, false, None, None);
+            let mut v = with_release(info(world)?, parts);
+            if whole.is_some() && parts == 0 {
+                v["notice"] = json!("Такой размер числами формы не записать: она стала обычными блоками");
+            }
+            v["kept"] = json!("plain");
+            Ok(v)
         }
         "corners_move" => {
             let (Some(id), Some(from), Some(to)) = (r.brush, r.from, r.to) else { return Err("corners_move: give brush, from and to".into()) };
@@ -4257,6 +4356,22 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
                 }
             } else if r.changed() || r.dragged() || r.has_focus() {
                 ui.data_mut(|d| d.insert_temp(hid, x));
+            }
+        } else if one.is_none() && v.count > 1 && v.water.is_none() && v.road.is_none() {
+            let size = [0, 1, 2].map(|k| v.hi[k] - v.lo[k]);
+            let all = |s: [f64; 3]| Action::Brush(BrushReq { op: "resize_all".into(), size: Some(s), ..Default::default() });
+            if let Some(w) = metre_field(ui, "width", "Ширина", "Ширина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[0], 1.0..=32768.0) {
+                actions.push(all([w, size[1], size[2]]));
+            }
+            if let Some(d) = metre_field(ui, "depth", "Глубина", "Глубина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[1], 1.0..=32768.0) {
+                actions.push(all([size[0], d, size[2]]));
+            }
+            // a pipe, a dome and an outline block have their own height above
+            let own_height = v.round.as_ref().and_then(|r| r.live()).is_some() || v.outline.as_ref().is_some_and(|o| o.editable);
+            if !own_height {
+                if let Some(h) = metre_field(ui, "height", "Высота", "Высота всего выбранного вместе, все куски сразу; низ остаётся на месте", size[2], 1.0..=16384.0) {
+                    actions.push(all([size[0], size[1], h]));
+                }
             }
         }
         let lift = |dz: f64| Action::Brush(BrushReq { op: "move".into(), delta: Some([0.0, 0.0, dz.round()]), ..Default::default() });

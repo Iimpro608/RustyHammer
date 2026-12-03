@@ -123,7 +123,7 @@ try:
     b2 = j['created']
     e.call(cmd='brush', op='select', ids=[bid, b2])
     e.settle(6)
-    check(e.rect('brush:width') is None and e.rect('brush:above') is not None, 'two selected: no width, but «Над землёй»')
+    check(e.rect('brush:width') is not None and e.rect('brush:above') is not None, 'two selected: the width of both together and «Над землёй»')
     lo0 = {x: box(e.call(cmd='brush', op='select', ids=[x]))[0][2] for x in (bid, b2)}
     e.call(cmd='brush', op='select', ids=[bid, b2])
     e.settle(6)

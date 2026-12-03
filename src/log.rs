@@ -30,13 +30,13 @@ pub fn init() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".into());
-        line(&format!("СБОЙ: {msg} ({loc})"));
+        line(&format!("СБОЙ: {msg} ({loc}); {}", crate::app::version::line()));
         crate::crash_autosave();
         line(&format!("{}", std::backtrace::Backtrace::force_capture()));
         // Bevy stops the schedule after a panic but the window and the port thread stay up
         std::process::exit(101);
     }));
-    line(&format!("запуск {}", crate::doc::chrono_stamp()));
+    line(&format!("запуск {}: {}", crate::doc::chrono_stamp(), crate::app::version::line()));
 }
 
 pub fn line(s: &str) {

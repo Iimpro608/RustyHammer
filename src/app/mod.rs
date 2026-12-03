@@ -9,6 +9,7 @@ pub mod newmap;
 pub mod project;
 pub mod recent;
 pub mod time;
+pub mod version;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -117,6 +118,10 @@ pub struct Session {
     pub saved_at: Option<SystemTime>,
     pub confirm: Option<After>,
     pub about: bool,
+    /// What «Скопировать» in «О программе» put on the clipboard last, and when.
+    pub about_copied: Option<(String, std::time::Instant)>,
+    /// The version lines «О программе» painted on its last frame; None while it is closed.
+    pub about_shown: Option<Vec<String>>,
     pub recent: Vec<recent::Entry>,
     /// A native file dialog is open; its answer comes through here.
     dialog: Option<Mutex<mpsc::Receiver<(DialogKind, Option<PathBuf>)>>>,
@@ -323,7 +328,7 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
         AppReq::About { show } => {
             let mut s = world.resource_mut::<Session>();
             s.about = show.unwrap_or(!s.about);
-            AppOut::Done(Ok(json!({"about": s.about, "name": NAME, "version": VERSION, "author": AUTHOR, "github": GITHUB})))
+            AppOut::Done(Ok(json!({"about": s.about, "name": NAME, "version": VERSION, "build": version::ID, "line": version::line(), "author": AUTHOR, "github": GITHUB})))
         }
     }
 }
@@ -787,6 +792,10 @@ pub fn state_json(world: &World) -> Value {
         "error": s.error,
         "asking": s.confirm.as_ref().map(|a| a.text()),
         "about": s.about,
+        "about_copied": s.about_copied.as_ref().map(|c| c.0.clone()),
+        "about_shown": s.about_shown,
+        "build": version::ID,
+        "build_line": version::line(),
         "new_map": s.new_map,
         "new_map_error": s.new_map_error,
         "dialog": s.dialog_kind.map(|k| format!("{k:?}").to_lowercase()),

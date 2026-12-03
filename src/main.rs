@@ -267,7 +267,7 @@ pub fn crash_autosave() {
 /// compilers on one card). Bevy's default quits without a word and without the panic hook, so the crash copy
 /// is written here first.
 fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut World, _render: &mut World) -> bevy::render::error_handler::RenderErrorPolicy {
-    wlog!("СБОЙ видеокарты: {:?} {}", error.ty, error.description);
+    wlog!("СБОЙ видеокарты: {:?} {}; {}", error.ty, error.description, app::version::line());
     crashcopy::write_now("после сбоя видеокарты");
     main.write_message(AppExit::error());
     bevy::render::error_handler::RenderErrorPolicy::StopRendering
@@ -276,6 +276,7 @@ fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut 
 fn usage() -> ! {
     eprintln!(
         "rusty-hammer [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
+         \x20 --version | --build-id   print the version line or the bare build identifier and exit\n\
          \x20 without a map: the start screen; with --control, --headless or a shot: the Widows Field working copy\n\
          \x20 --wf   the Widows Field working copy (prepared by edits.py open when missing)\n\
          \x20 --start   the start screen even with --control\n\
@@ -314,6 +315,18 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|a| a == "--serve") {
             std::process::exit(collab::server::run_headless(&args[1..]));
+        }
+        // read by the publishing and install scripts, which name their folders by it
+        match args.first().map(String::as_str) {
+            Some("--build-id") => {
+                println!("{}", app::version::ID);
+                return;
+            }
+            Some("--version") => {
+                println!("{}", app::version::line());
+                return;
+            }
+            _ => {}
         }
     }
     bg::init_pool();

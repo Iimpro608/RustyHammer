@@ -69,8 +69,9 @@ def view_mid(ed):
 
 
 def place_lamp(ed):
-    """L and a click in the middle of the view; the new lamp's id."""
+    """L and a click in the middle of the view, in the mode where everything is at hand (Alt+1); the new lamp's id."""
     ed.key('Escape')
+    ed.inp({'key_down': 'Alt'}, {'key': '1'}, {'key_up': 'Alt'}, frames=8)
     ed.call(cmd='tool', name='select')
     ed.settle(4)
     b0 = set(lamps(ed))
@@ -79,6 +80,8 @@ def place_lamp(ed):
     ed.inp({'move': [m[0], m[1] + 40]}, {'wait': 3}, {'click': 'left'}, {'wait': 3}, frames=6)
     ed.key('Escape')
     new = until(f'a lamp in {ed.who}', lambda: set(lamps(ed)) - b0, 10)
+    ed.call(cmd='tool', name='select')
+    ed.settle(4)
     return min(new) if new else None
 
 
@@ -150,8 +153,11 @@ try:
     lamp = place_lamp(A)
     check(lamp is not None and until('the lamp in B', lambda: lamps(B).get(lamp) == lamps(A).get(lamp), 10), f'point thing: A puts a lamp down, B has it ({lamp})')
     A.inp({'move': view_mid(A)}, frames=2)
+    A.shot('before_undo')
     A.ctrl('Z')
     gone = until('gone in B', lambda: lamp not in lamps(B), 10)
+    if not gone:
+        print('     why:', A.try_call(cmd='undo'), flush=True)
     check(gone, f'point thing: A\'s Ctrl+Z takes it away in B (A has it: {lamp in lamps(A)}; notes: {A.st().get("notes", [])[-2:]}; undo: {[g.get("label") for g in A.call(cmd="history")["undo"][-3:]]})')
     A.ctrl('Y')
     check(until('back in B', lambda: lamp in lamps(B), 10), 'point thing: A\'s Ctrl+Y brings it back in B')
@@ -279,7 +285,8 @@ try:
     until('A reopened', lambda: A.call(cmd='status').get('loaded') and os.path.samefile(A.call(cmd='status').get('map'), L.MAP), 60)
     A.settle(10)
     check(A.digest() == dig, 'save -> reopen: the server\'s file opens in A to the same map both had')
-    check(blamp in lamps(A) and (A.call(cmd='ui').get('cordon') or {}).get('list') == cb, 'save -> reopen: B\'s lamp and B\'s build area are there')
+    check(blamp is not None and blamp in lamps(A), 'save -> reopen: the lamp B put down while cut off is there')
+    check((A.call(cmd='ui').get('cordon') or {}).get('list') == cb, 'save -> reopen: B\'s build area is there')
     A.shot('reopened')
 finally:
     for e in (A, B):

@@ -23,8 +23,8 @@ BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hamme
 EXE = W + '/bin/wfcollab.exe'
 SHOTS = W + '/shots'
 MAP = W + '/maps/together/together.vmf'
-CONTROL = range(28040, 28060)
-SERVE = range(28060, 28080)
+CONTROL = range(42100, 42120)
+SERVE = range(42120, 42140)
 CODE = 'KQ7M3X'
 
 FAILS = []

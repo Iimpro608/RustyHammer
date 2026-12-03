@@ -12,8 +12,8 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hammer.exe'
-CONTROL = range(28040, 28060)
-SERVE = range(28060, 28080)
+CONTROL = range(42100, 42120)
+SERVE = range(42120, 42140)
 CODE = 'KQ7M3XPA'
 
 W = EXE = SHOTS = MAP = None

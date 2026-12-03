@@ -620,6 +620,11 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
         for c in &changes {
             ed.retouch(c.id, &c.before);
         }
+        // the step keeps what the document holds now (its id key, what retouch added): shared editing goes
+        // back over a step only while the things are as it left them, compared with this
+        for c in changes.iter_mut() {
+            c.after = ed.doc.get(c.id).cloned();
+        }
     }
     if !brushes.is_empty() {
         crate::brushes::changed(world, &brushes);
@@ -707,6 +712,9 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
         for c in &changes {
             ed.retouch(c.id, &c.before);
         }
+        for c in changes.iter_mut() {
+            c.after = ed.doc.get(c.id).cloned();
+        }
     }
     for c in &changes {
         sync(world, c.id);
@@ -781,6 +789,9 @@ pub fn apply_mixed_stroke(
         }
         for c in &changes {
             ed.retouch(c.id, &c.before);
+        }
+        for c in changes.iter_mut() {
+            c.after = ed.doc.get(c.id).cloned();
         }
     }
     for c in &changes {

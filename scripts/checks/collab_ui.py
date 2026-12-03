@@ -80,7 +80,7 @@ try:
     until('B up', lambda: B.call(cmd='app', op='state') is not None, 120)
     # B has no map open: the start screen has the way in
     B.click('start:together')
-    nobody = L.free(range(28090, 28100))
+    nobody = L.free(range(42090, 42100))
     typed(B, 'together:join:addr', f'127.0.0.1:{nobody}')
     typed(B, 'together:join:code', code)
     typed(B, 'together:join:name', 'Боря')

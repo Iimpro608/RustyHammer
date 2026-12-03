@@ -167,8 +167,11 @@ fn button(ui: &mut egui::Ui, id: &str, text: &str, accent: bool) -> bool {
 }
 
 fn field(ui: &mut egui::Ui, id: &str, text: &mut String, password_mask: Option<bool>, hint: &str) {
-    let edit = egui::TextEdit::singleline(text).id_salt(id).password(password_mask.unwrap_or(false)).hint_text(hint).desired_width(if password_mask.is_some() { 195.0 } else { ui.available_width().clamp(195.0, 260.0) });
-    let mut out = edit.show(ui);
+    let width = if password_mask.is_some() { 195.0 } else { 210.0 };
+    let edit = egui::TextEdit::singleline(text).id_salt(id).password(password_mask.unwrap_or(false)).hint_text(hint).desired_width(width);
+    // A grid hands a cell last frame's column width (40 on the first frame), and a text field shrinks to
+    // what it is given, so the column never grows; a cell of a set width breaks that loop.
+    let mut out = ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| edit.show(ui)).inner;
     // The field's undo history lives in the context and would survive closing or clearing the form.
     if password_mask.is_some() { out.state.clear_undoer(); }
     marked(ui, id, &out.response);

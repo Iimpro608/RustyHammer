@@ -114,7 +114,10 @@ pub fn system(
         return Ok(());
     }
     let gap = 10.0;
-    let tw = ((view.width() - 72.0 - gap * 4.0) / 5.0).clamp(96.0, 156.0);
+    // a narrow view (a large interface on a small screen) takes the tiles in two or three rows
+    let fit = |n: f32| (view.width() - 72.0 - gap * (n - 1.0)) / n;
+    let cols = (2..=5).rev().find(|&n| fit(n as f32) >= 96.0).unwrap_or(2);
+    let tw = fit(cols as f32).clamp(96.0, 156.0);
     // the tallest title decides the tiles' height; on narrow tiles the second line stays out
     let with_sub = tw >= 130.0;
     let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
@@ -127,7 +130,7 @@ pub fn system(
         .fixed_pos(egui::pos2(view.center().x, view.bottom() - 20.0))
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
-                let row_w = tw * 5.0 + gap * 4.0;
+                let row_w = tw * cols as f32 + gap * (cols - 1) as f32;
                 ui.set_max_width(row_w);
                 let th = 62.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
                 ui.horizontal(|ui| {
@@ -144,8 +147,8 @@ pub fn system(
                     });
                 });
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                     for t in &TILES {
                         let (rect, r) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::click());
                         theme::mark(ui.ctx(), format!("starter:{}", t.key), rect);

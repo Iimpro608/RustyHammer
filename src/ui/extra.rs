@@ -848,7 +848,7 @@ fn bar_place(ctx: &egui::Context, id: &str, u: &UiState, cam: &Camera, gt: &Glob
     if b.max.y + gap + size.y <= view.bottom() - 4.0 {
         return Some((egui::pos2(x, b.max.y + gap), egui::Align2::CENTER_TOP));
     }
-    let y = b.center().y.clamp(view.top() + size.y / 2.0 + 4.0, view.bottom() - size.y / 2.0 - 4.0);
+    let y = b.center().y.clamp(view.top() + size.y / 2.0 + 4.0, (view.bottom() - size.y / 2.0 - 4.0).max(view.top() + size.y / 2.0 + 4.0));
     if b.max.x + gap + size.x <= view.right() - 4.0 {
         return Some((egui::pos2(b.max.x + gap, y), egui::Align2::LEFT_CENTER));
     }
@@ -1376,7 +1376,9 @@ pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents
     }
     // under the thing and its handles: the bar beside the selection sits above it
     let bottom = u.hd.screen_box(u.zoom).map_or(r.bottom(), |h| h.bottom().max(r.bottom()));
-    let at = egui::pos2(r.center().x - 150.0, bottom + 10.0).clamp(view_rect.left_top() + vec2(6.0, 6.0), view_rect.right_bottom() - vec2(310.0, 90.0));
+    // a view narrower than the callout (a large interface): keep the low bound, clamp would panic on min > max
+    let lo = view_rect.left_top() + vec2(6.0, 6.0);
+    let at = egui::pos2(r.center().x - 150.0, bottom + 10.0).clamp(lo, (view_rect.right_bottom() - vec2(310.0, 90.0)).max(lo));
     let mut fix = false;
     let mut ignore = false;
     let mut hover = false;

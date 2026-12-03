@@ -218,7 +218,7 @@ fn serve(home: &Path, data: &Path, cfg: config::Config, made: bool) -> i32 {
         save_every: cfg.save_every_changes,
         access: Access::Accounts { gate, tls: cert.config.clone() },
         server_name: cfg.name.clone(),
-        content: rh_server::collab::store::Limits { file: cfg.content_file_mb.max(1) << 20, total: cfg.content_total_mb.max(1) << 20, hour: cfg.content_hour_mb.max(1) << 20 },
+        content: rh_server::collab::store::Limits { file: mb(cfg.content_file_mb), total: mb(cfg.content_total_mb), hour: mb(cfg.content_hour_mb) },
     };
     let h = match core::start(opts) {
         Ok(h) => h,
@@ -307,4 +307,9 @@ fn serve(home: &Path, data: &Path, cfg: config::Config, made: bool) -> i32 {
             0
         }
     }
+}
+
+/// Megabytes of server.toml as bytes; at least 1 MB, at most 1 TB.
+fn mb(n: u64) -> u64 {
+    n.clamp(1, 1 << 20) << 20
 }

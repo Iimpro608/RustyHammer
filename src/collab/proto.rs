@@ -546,6 +546,9 @@ pub fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut impl Read, max: u32) -> 
     }
     let mut kind = [0u8; 1];
     r.read_exact(&mut kind)?;
+    if kind[0] == KIND_PART && len > PART_FRAME {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("part frame of {len} bytes")));
+    }
     // read in steps so a peer that announces a big frame and then stalls has not made us hold all of it
     let want = (len - 1) as usize;
     let mut body = Vec::with_capacity(want.min(1 << 20));

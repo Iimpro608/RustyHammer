@@ -1441,6 +1441,10 @@ impl Core {
             };
             if !role.can_edit() {
                 self.release_all(pid);
+                if let Some(s) = &mut self.store {
+                    s.stop_sending(cid);
+                }
+                self.tell_dropped();
             }
             self.broadcast(&ToClient::Role { peer: pid, role }, None);
             let session = self.conns.get(&cid).and_then(|c| c.session.clone()).unwrap_or_default();

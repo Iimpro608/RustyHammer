@@ -70,16 +70,16 @@ foreach ($f in @($exe, $launcher)) {
 }
 
 # the exe has no console; its answer comes through the redirected stdout
-$build = (& $exe --build-id | Out-String).Trim()
+$buildId = (& $exe --build-id | Out-String).Trim()
 $line = (& $exe --version | Out-String).Trim()
-if ($build -notmatch '^\d{8}-\d{6}-[0-9a-f]{7,}$') {
-    if (-not $AllowDev) { throw "$exe is a developer build ('$build'), not a published one; install a builds\dev folder with -FromDev, or pass -AllowDev" }
-    if ($build -notmatch '^dev-[0-9a-z-]+$') { throw "$exe did not name its build (answered '$build')" }
+if ($buildId -notmatch '^\d{8}-\d{6}-[0-9a-f]{7,}$') {
+    if (-not $AllowDev) { throw "$exe is a developer build ('$buildId'), not a published one; install a builds\dev folder with -FromDev, or pass -AllowDev" }
+    if ($buildId -notmatch '^dev-[0-9a-z-]+$') { throw "$exe did not name its build (answered '$buildId')" }
 }
-if ($FromDev -and (Split-Path -Leaf $FromDev) -ne $build) { throw "$FromDev holds build ${build}; the folder and the exe disagree" }
+if ($FromDev -and (Split-Path -Leaf $FromDev) -ne $buildId) { throw "$FromDev holds build ${buildId}; the folder and the exe disagree" }
 $version = ($line -split ' ')[2].TrimEnd(',')
 if ($version -notmatch '^\d+\.\d+\.\d+') { throw "cannot read the version from '$line'" }
-$name = "$version-$build"
+$name = "$version-$buildId"
 
 $createdRoot = -not (Test-Path $TargetDir)
 $manifestPath = Join-Path $TargetDir "install.json"
@@ -90,7 +90,7 @@ if ($manifest) { $createdRoot = [bool]$manifest.created_root }
 # 1. the new version, side by side with whatever is there; the same build installed again is already there
 $verDir = Join-Path $TargetDir "versions\$name"
 if (Test-Path (Join-Path $verDir "rusty-hammer.exe")) {
-    Write-Host "build $build is already in $verDir; switching to it"
+    Write-Host "build $buildId is already in $verDir; switching to it"
 } else {
     $part = "$verDir.part"
     if (Test-Path $part) { Remove-Item -Recurse -Force $part }
@@ -141,7 +141,7 @@ if (-not $NoShortcuts) {
         $s.TargetPath = $stable
         $s.WorkingDirectory = $TargetDir
         $s.IconLocation = "$stable,0"
-        $s.Description = "Rusty Hammer $version, сборка $build - редактор карт для движка Source"
+        $s.Description = "Rusty Hammer $version, сборка $buildId - редактор карт для движка Source"
         $s.Save()
         $links += $lnk
     }
@@ -161,7 +161,7 @@ foreach ($v in ($all | Select-Object -Skip ($keep - 1))) {
     Remove-Item -Recurse -Force $gone -ErrorAction SilentlyContinue
 }
 
-$m = [ordered]@{ created_root = $createdRoot; target = $TargetDir; current = "versions\$name"; version = $version; build = $build; line = $line; shortcuts = $links; installed = (Get-Date -Format s) }
+$m = [ordered]@{ created_root = $createdRoot; target = $TargetDir; current = "versions\$name"; version = $version; build = $buildId; line = $line; shortcuts = $links; installed = (Get-Date -Format s) }
 [IO.File]::WriteAllText($manifestPath, ($m | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))
 Copy-Item (Join-Path $PSScriptRoot "uninstall.ps1") (Join-Path $TargetDir "uninstall.ps1") -Force
 

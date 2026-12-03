@@ -314,5 +314,5 @@
     "tool.block",
     "tool.hole"
   ],
-  "next": "faces"
+  "next": "figures"
 }

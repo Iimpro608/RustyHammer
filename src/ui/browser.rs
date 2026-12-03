@@ -882,7 +882,11 @@ pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, 
                     close |= r.clicked();
                     let c = ui.checkbox(&mut s.big_stay_closed, "не возвращать");
                     theme::mark(ui.ctx(), "big:stay", c.rect);
-                    ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    // right to left, the hint would run over the title on the left when the row is short
+                    let hint = ui.painter().layout_no_wrap("поиск и фильтры — в панели справа".into(), egui::TextStyle::Body.resolve(ui.style()), theme::TEXT_FAINT).size().x;
+                    if ui.available_width() > hint + 8.0 {
+                        ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    }
                 });
             });
             let note = if s.big_stay_closed {
@@ -1439,7 +1443,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     let Some(path) = u.browser.tag_edit.clone() else { return };
     let mut open = true;
     let set = &u.icons;
-    egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+    crate::ui::theme::fit_window(ctx, egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0), egui::Id::new("tag_edit")).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             match tex.get(&path) {

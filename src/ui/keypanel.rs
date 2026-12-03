@@ -248,8 +248,16 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // it, and when it cannot fit there either the panel keeps to its title line for now
     let day = egui::Id::new("daylight");
     let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
-    let w = mine.map_or(316.0, |r| r.width());
-    let full_h = 24.0 + t.rows.len().min(MAX_ROWS) as f32 * 16.0;
+    // the height it had open in a view this wide: its rows grow with the interface and wrap in a narrow view, and a
+    // switch pushed above a panel taller than guessed is held down by the view's top, onto the panel
+    let open_h = egui::Id::new("keys_now_open_h");
+    // per tool state and per view width in steps of 16 points, so a resize by a point does not forget it
+    let key = (t.title, t.rows.len(), (view.width() / 16.0) as i32);
+    let seen = ctx.data(|d| d.get_temp::<((&'static str, usize, i32), egui::Vec2)>(open_h)).filter(|(k, _)| *k == key).map(|(_, s)| s);
+    let full_h = (24.0 + t.rows.len().min(MAX_ROWS) as f32 * 16.0).max(seen.map_or(0.0, |s| s.y));
+    // judged by its open width whether it is folded now or not: by the folded one the two would have two ways
+    // to stand, and which one showed would depend on how the editor got there
+    let w = seen.map_or(316.0, |s| s.x);
     let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
     let open = s.keys_panel && !crowded;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
@@ -282,6 +290,10 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
             });
         });
     });
+    // not from the first frame an area shows: egui lays it out once unseen at no width, every word on a line
+    if open && mine.is_some() {
+        ctx.data_mut(|d| d.insert_temp(open_h, (key, r.response.rect.size())));
+    }
     theme::mark(ctx, "keys:panel", r.response.rect);
 }
 

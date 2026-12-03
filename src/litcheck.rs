@@ -704,7 +704,7 @@ fn probe_label(mut contexts: bevy_egui::EguiContexts, mut c: ResMut<Check>, lit:
     let pl = s.player(p);
     c.last_probe = Some((sl, pl, s.exact()));
     let approx = if s.exact() { "" } else { " ≈" };
-    egui::Area::new(egui::Id::new("light_probe")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 18.0)).interactable(false).show(&ctx, |ui| {
+    egui::Area::new(egui::Id::new("light_probe")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 18.0)).constrain_to(theme::view_rect()).interactable(false).show(&ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.label(format!("поверхность{approx} {sl:.4} · {}", words(sl)));
             match pl {

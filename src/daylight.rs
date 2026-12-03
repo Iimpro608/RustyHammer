@@ -54,9 +54,9 @@ fn dark(ed: &Editor) -> bool {
 }
 
 /// Areas over the bottom of the view the switch steps above when they reach under it: the «С чего начать»
-/// tiles of an empty map, the lesson card, and the keys panel of the other corner once a narrow view (a large
+/// tiles of an empty map, the lesson cards, and the keys panel of the other corner once a narrow view (a large
 /// interface) brings the two together.
-const BELOW: [(&str, bevy_egui::egui::Order); 3] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle)];
+const BELOW: [(&str, bevy_egui::egui::Order); 5] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Foreground), ("lesson_end", bevy_egui::egui::Order::Foreground), ("lesson_offer", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle)];
 
 fn switch(
     mut contexts: bevy_egui::EguiContexts,
@@ -79,6 +79,9 @@ fn switch(
     let ctx = contexts.ctx_mut()?.clone();
     let zoom = ctx.zoom_factor();
     let view = egui::Rect::from_min_max((view.min.to_vec2() / zoom).to_pos2(), (view.max.to_vec2() / zoom).to_pos2());
+    if icons.as_ref().is_some_and(|s| s.stale(&ctx)) {
+        *icons = None;
+    }
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     let even = even_now(&env, &lit);
     let game = lit.mode != Mode::Flat || lit.want.is_some_and(|m| m != Mode::Flat);
@@ -96,8 +99,10 @@ fn switch(
     for (other, order) in BELOW {
         let oid = egui::Id::new(other);
         let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(order, oid)), m.area_rect(oid)));
-        if let (true, Some(r), Some(me)) = (shown, r, mine) {
-            if r.max.x > view.right() - 10.0 - me.width() {
+        // the first frame it shows it has no size yet: the width it takes with the offer under it
+        let me_w = mine.map_or(280.0, |r| r.width());
+        if let (true, Some(r)) = (shown, r) {
+            if r.max.x > view.right() - 10.0 - me_w {
                 bottom = bottom.min(r.top() - 8.0);
             }
         }

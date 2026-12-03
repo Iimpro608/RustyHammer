@@ -45,7 +45,8 @@ fn row_title(ui: &mut egui::Ui, t: &str, tight: bool) {
 
 fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions) -> bool {
     let mut close = false;
-    let w = 640.0;
+    // the dialog's margins and frame take 46 points of the window's width
+    let w = 640.0_f32.min(ui.ctx().content_rect().width() - 60.0).max(320.0);
     // a short window (or a large interface scale) gets lower tiles, so the card never runs off the screen
     let tight = ui.ctx().viewport_rect().height() < 720.0;
     let (size_h, ground_h, swatch_h, time_h) = if tight { (60.0, 60.0, 24.0, 40.0) } else { (88.0, 88.0, 44.0, 60.0) };
@@ -55,6 +56,10 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions
         ui.label(theme::dim("Земля, небо, солнце и место появления игрока будут готовы сразу. Остальное — потом, кистями."));
     }
 
+    // the dialog is centred: room for the choices is the window's height less the title, the buttons and the
+    // margins; below that they scroll and «Создать» stays in sight
+    let bottom = ui.cursor().top() + ui.ctx().content_rect().height() - 190.0;
+    theme::fit_scroll(ui, "new_map", bottom, |ui| {
     row_title(ui, "Название", tight);
     let r = ui.add(egui::TextEdit::singleline(&mut st.name).font(egui::FontId::proportional(18.0)).desired_width(w).margin(egui::vec2(10.0, 8.0)));
     theme::mark(ui.ctx(), "newmap:name", r.rect);
@@ -140,6 +145,7 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, actions: &mut Actions
                 st.time = k;
             }
         }
+    });
     });
 
     if let Some(e) = &s.new_map_error {

@@ -17,13 +17,18 @@ use crate::mech::MechReq;
 use crate::rope::{self, Drawn};
 use crate::scene::{to_bevy, to_source};
 
-/// A press this near a point (screen px) takes the point; a click this near a rope takes the rope.
+/// A press this near a point (interface points) takes the point; a click this near a rope takes the rope.
 const GRAB_PX: f32 = 10.0;
 const PICK_PX: f32 = 7.0;
 /// A thing's top or a block's corner this near the pointer is where the point goes.
 const SNAP_PX: f32 = 14.0;
 const CORNER_PX: f32 = 6.0;
 const DOUBLE_S: f32 = 0.4;
+
+/// Window pixels per interface point: the pointer and the points on screen are in window pixels.
+fn zoom(world: &World) -> f32 {
+    world.resource::<UiState>().zoom.max(0.1)
+}
 
 #[derive(Default)]
 pub struct RopeUi {
@@ -119,9 +124,10 @@ pub fn snap(world: &mut World, cur: Vec2, r: Ray3d) -> Option<([f64; 3], Option<
         }
     }
     let mut best: Option<(f32, [f64; 3], Option<u64>)> = None;
+    let z = zoom(world);
     for (c, on, corner) in cands {
         let Some(s) = screen(world, c) else { continue };
-        let dd = s.distance(cur) + if corner { CORNER_PX } else { 0.0 };
+        let dd = s.distance(cur) / z + if corner { CORNER_PX } else { 0.0 };
         if dd < SNAP_PX && best.is_none_or(|b| dd < b.0) {
             best = Some((dd, c, on));
         }
@@ -142,13 +148,14 @@ fn pick(world: &mut World, cur: Vec2, r: Ray3d) -> Option<Vec<u64>> {
         d.ropes.iter().zip(&d.curves).flat_map(|(r, c)| c.iter().map(|piece| (r.ids[0], piece.clone()))).collect()
     };
     let mut best: Option<(f32, u64)> = None;
+    let z = zoom(world);
     for (id, c) in curves {
         let pts: Vec<Option<Vec2>> = c.iter().map(|p| screen(world, *p)).collect();
         for (i, w) in pts.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w[0], w[1]) else { continue };
             let ab = b - a;
             let t = ((cur - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            if (a + ab * t).distance(cur) > PICK_PX {
+            if (a + ab * t).distance(cur) > PICK_PX * z {
                 continue;
             }
             let p = Vec3::from_array(to_bevy(c[i])).lerp(Vec3::from_array(to_bevy(c[i + 1])), t);
@@ -226,7 +233,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         rope::selected(&ed.doc, &world.resource::<Selection>().ids)
     };
     if let Some(s) = sel.filter(|s| !s.odd) {
-        let near = s.pts.iter().enumerate().filter_map(|(i, p)| screen(world, *p).map(|q| (i, q.distance(cur)))).filter(|(_, d)| *d < GRAB_PX).min_by(|a, b| a.1.total_cmp(&b.1));
+        let grab = GRAB_PX * zoom(world);
+        let near = s.pts.iter().enumerate().filter_map(|(i, p)| screen(world, *p).map(|q| (i, q.distance(cur)))).filter(|(_, d)| *d < grab).min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((idx, _)) = near {
             world.resource_mut::<UiState>().rope.drag = Some(Drag { start: s.ids[0], idx, pts: s.pts.clone(), on: s.on.clone(), moved: false });
             return true;
@@ -282,7 +290,7 @@ fn place(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: 
     };
     let mut u = world.resource_mut::<UiState>();
     let now = std::time::Instant::now();
-    let double = u.rope.last_click.is_some_and(|(t, q)| t.elapsed().as_secs_f32() < DOUBLE_S && q.distance(cur) < 8.0);
+    let double = u.rope.last_click.is_some_and(|(t, q)| t.elapsed().as_secs_f32() < DOUBLE_S && q.distance(cur) < 8.0 * u.zoom.max(0.1));
     u.rope.last_click = Some((now, cur));
     // the second press of a double click lands on the point the first one put: it ends the rope there
     if double && u.rope.pts.len() >= 2 {
@@ -515,10 +523,11 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         format!("{} · {}", u.rope.kind().label, metres(len))
     };
     let zoom = u.zoom.max(0.1);
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("rope_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), theme::TEXT);
+    let g = painter.layout(text, egui::FontId::proportional(13.0), theme::TEXT, theme::hint_wrap());
+    let at = theme::beside_cursor(egui::pos2(c.x / zoom, c.y / zoom), g.size() + egui::vec2(10.0, 10.0), egui::vec2(13.0, 15.0)) + egui::vec2(5.0, 5.0);
     let rect = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(rect, 4.0, theme::SURFACE);
     painter.galley(at, g, theme::TEXT);
+    theme::mark(ctx, "rope:hint", rect);
 }

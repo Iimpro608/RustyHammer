@@ -301,6 +301,10 @@ fn row_handles(
         let end = Vec3::new(centre.x, mid_y, centre.z) + d * (len * 0.5 + 14.0);
         let Ok(px) = cam.world_to_viewport(gt, end) else { continue };
         let at = egui::pos2(px.x / zoom, px.y / zoom);
+        // a handle projected past the view would lie over a panel and take its clicks
+        if !crate::ui::theme::view_rect().contains(at) {
+            continue;
+        }
         let size = 26.0;
         egui::Area::new(egui::Id::new(name)).order(egui::Order::Foreground).fixed_pos(at - egui::vec2(size, size) * 0.5).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::drag());
@@ -324,7 +328,7 @@ fn row_handles(
                     }
                     let boxes = (1..=pl.count).map(|k| (lo + pl.dir * pl.len * k as f32, hi + pl.dir * pl.len * k as f32)).collect();
                     *ROW.lock().unwrap() = Some((boxes, std::time::Instant::now()));
-                    egui::Area::new(egui::Id::new("kit:row:count")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(16.0, -10.0)).show(ui.ctx(), |ui| {
+                    egui::Area::new(egui::Id::new("kit:row:count")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(16.0, -10.0)).constrain_to(crate::ui::theme::view_rect()).show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(format!("+{}", pl.count)).size(16.0).strong()).wrap_mode(egui::TextWrapMode::Extend));
                         });

@@ -568,7 +568,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     y += 46.0;
     // the emblem has already given all it can: then the buttons get lower, so they end above the corner line
     let room = full.bottom() - m * 0.55 - 8.0 - 24.0 - y;
-    let (bh, gap) = if room >= buttons * (62.0 + 12.0) { (62.0, 12.0) } else { ((room / buttons - 8.0).clamp(44.0, 62.0), 8.0) };
+    let (bh, gap) = if room >= buttons * (62.0 + 12.0) { (62.0, 12.0) } else { ((room / buttons - 8.0).clamp(40.0, 62.0), 8.0) };
     let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     let primary_open = !s.recent.is_empty() || !wf;
     if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
@@ -870,7 +870,8 @@ fn about(ctx: &egui::Context, s: &mut Session) {
     let width = 540.0f32.min(work.width() - 40.0).max(320.0);
     let copied = s.about_copied.as_ref().is_some_and(|(_, t)| t.elapsed() < std::time::Duration::from_secs(2));
     let mut copy = false;
-    let win = egui::Window::new("О программе").constrain_to(work).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(width).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    let about = egui::Window::new("О программе").constrain_to(work).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(width).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0));
+    let win = theme::fit_window(ctx, about, egui::Id::new("app_about")).show(ctx, |ui| {
         ui.set_width(width);
         ui.set_max_width(width);
         ui.horizontal(|ui| {
@@ -974,11 +975,14 @@ pub fn system(
         theme::setup(&ctx);
         u.icons = icons::load(&ctx);
         u.fonts_set = true;
+    } else if u.icons.stale(&ctx) {
+        u.icons = icons::load(&ctx);
     }
     if s.start {
-        if (ctx.zoom_factor() - settings.ui_scale).abs() > 1e-3 {
-            ctx.set_zoom_factor(settings.ui_scale);
-        }
+        // the start screen has no bars: its windows fit the whole window, at the zoom of this pass
+        theme::set_work_rect(ctx.content_rect());
+        super::textaudit::set_screen(ctx.content_rect(), theme::zoom(&ctx));
+        u.zoom = theme::zoom(&ctx);
         let rects = theme::take_marks(&ctx);
         // no top bar or status line here: windows opened from this screen keep to the whole window
         theme::set_work_rect(ctx.content_rect());
@@ -997,7 +1001,9 @@ pub fn system(
             "typing": u.typing,
             "egui_focused": ctx.input(|i| i.focused),
             "caret": ctx.text_edit_focused(),
+            "texts": super::textaudit::report(),
         });
+        super::geometry_report(&ctx, &mut actions.ui_report);
         if crate::input::port_only() {
             crate::ui::check_strip(&ctx, ctx.content_rect());
         }

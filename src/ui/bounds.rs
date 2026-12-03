@@ -59,13 +59,14 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
     let Some(f) = st.found.clone() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = true;
-    egui::Window::new("Границы мира")
+    let win = egui::Window::new("Границы мира")
         .id(egui::Id::new("world_bounds"))
         .constrain_to(theme::work_rect())
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0))
+        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0));
+    theme::fit_window(&ctx, win, egui::Id::new("world_bounds"))
         .show(&ctx, |ui| {
             // the two pictures shrink on a short window so everything stays in sight
             let work_h = theme::work_rect().height();

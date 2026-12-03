@@ -274,10 +274,12 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         }
     }
     let press = world.resource::<UiState>().cutl.press;
-    let moved = press.is_some_and(|p| p.at.distance(screen) > DRAG_PX);
+    // the pointer runs in window pixels, the distances above are interface points
+    let zoom = world.resource::<UiState>().zoom.max(0.1);
+    let moved = press.is_some_and(|p| p.at.distance(screen) / zoom > DRAG_PX);
     if buttons.pressed(MouseButton::Left) && moved {
         if let Some(p) = press.filter(|p| p.stage == 2) {
-            let raw = p.tilt + (p.at.y - screen.y) as f64 * TILT_PER_PX;
+            let raw = p.tilt + ((p.at.y - screen.y) / zoom) as f64 * TILT_PER_PX;
             let t = if ctrl { raw.round() } else { (raw / TILT_STEP).round() * TILT_STEP }.clamp(-freecut::MAX_TILT, freecut::MAX_TILT);
             let mut u = world.resource_mut::<UiState>();
             u.cutl.tilting = true;
@@ -426,12 +428,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         }
     };
     let zoom = u.zoom.max(0.1);
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("cutline_hint")));
-    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
-    let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
-    painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
-    painter.galley(at, g, theme::TEXT);
+    theme::cursor_hint(ctx, "cutline_hint", egui::pos2(c.x / zoom, c.y / zoom), crate::cmds::fill(&text), if warn { theme::WARN } else { theme::TEXT }, "cutline:hint");
 }
 
 /// The «Резать» card.

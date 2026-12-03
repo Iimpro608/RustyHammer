@@ -187,7 +187,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
         let h = (view_rect.height() * 0.42).clamp(200.0, 420.0);
         let pos = egui::pos2(view_rect.left() + 12.0 + k as f32 * (w + 8.0), view_rect.bottom() - h - 44.0);
         let mut open = true;
-        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
+        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size(crate::ui::theme::fit_size([w, h])).default_pos(pos).collapsible(true);
         if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
             win = win.current_pos(pos);
         }
@@ -447,7 +447,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, tip, egui::FontId::proportional(11.5), theme::TEXT_DIM);
     painter.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("сетка {step:.0} · 1 px = {:.0} ед.", 1.0 / s), egui::FontId::proportional(11.0), theme::TEXT_FAINT);
     if a != Axis::Top {
-        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+        let font = egui::FontId::proportional(10.5);
+        let long = format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется");
+        // at 100 % the long one stays, cut by the view as it was
+        let fits = painter.ctx().zoom_factor() <= 1.0 || painter.layout_no_wrap(long.clone(), font.clone(), theme::TEXT_FAINT).size().x + 12.0 <= rect.width();
+        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, if fits { long } else { format!("блоки — рамками, {nb} в виде") }, font, theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);
     // a block of another mode is not there for the pointer, as in the 3D view

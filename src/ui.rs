@@ -26,6 +26,7 @@ pub(crate) mod cutline;
 pub(crate) mod blockpts;
 pub(crate) mod figdraw;
 pub(crate) mod textdraw;
+pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
@@ -3919,6 +3920,7 @@ fn ui_system(
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
             crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            matrow::take(&mut face_ui, cx.actions);
             if u.block_pick {
                 if let Some(n) = face_ui.picked.take() {
                     u.block_material = n;

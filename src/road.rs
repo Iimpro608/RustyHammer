@@ -47,6 +47,33 @@ pub fn shoulder_mat(surface: usize) -> &'static str {
     if SURFACES[surface.min(SURFACES.len() - 1)].code == "gravel" { SURFACES[1].mat } else { SURFACES[3].mat }
 }
 
+/// The ready materials offered for a road's edge, kerb or shoulder alike.
+pub const EDGE_MATS: [(&str, &str); 4] = [("Бетон", KERB_MAT), ("Гравий", SURFACES[3].mat), ("Грунт", SURFACES[1].mat), ("Булыжник", SURFACES[2].mat)];
+
+/// The edge's material when the road has none of its own for it.
+pub fn edge_default(surface: usize, edge: usize) -> &'static str {
+    if EDGES.get(edge).is_some_and(|e| e.rise > 0.0) { KERB_MAT } else { shoulder_mat(surface) }
+}
+
+/// A material's name kept for the rest of the run: pieces hold names by reference, and a map uses few.
+pub fn intern(name: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut v = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = v.iter().find(|n| **n == name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    v.push(n);
+    n
+}
+
+/// A road's own materials for its parts, where it has them: the surface and the edge.
+#[derive(Clone, Copy, Default)]
+pub struct Own<'a> {
+    pub road: Option<&'a str>,
+    pub edge: Option<&'a str>,
+}
+
 pub const WIDTH: std::ops::RangeInclusive<f64> = 96.0..=1024.0;
 pub const DEFAULT_WIDTH: f64 = 192.0;
 /// The road's top over the ground: clears the ground's own triangles between the road's corners.
@@ -435,7 +462,17 @@ fn strip(st: &[Station], a: (f64, f64), b: (f64, f64), rise: f64, mat: &'static 
 /// The road's brushes: the surface `surface` across the road and, when `edge` asks, a kerb or shoulder strip
 /// on each side.
 pub fn tris(st: &[Station], surface: usize, edge: usize) -> Vec<Piece> {
-    let sf = &SURFACES[surface.min(SURFACES.len() - 1)];
+    tris_own(st, surface, edge, Own::default())
+}
+
+/// The same with the road's own materials. An own material is laid along the road at the floors' scale, so
+/// it turns with every bend as the painted asphalt does; one marked to fit a whole face spans the width.
+pub fn tris_own(st: &[Station], surface: usize, edge: usize, own: Own) -> Vec<Piece> {
+    let preset = &SURFACES[surface.min(SURFACES.len() - 1)];
+    let own_fit = own.road.is_some_and(|m| crate::content::library::note_of(m).is_some_and(|x| x.fit));
+    let own_sf = own.road.map(|m| Surface { code: "own", name: "", mat: intern(m), fit: own_fit });
+    let sf = own_sf.as_ref().unwrap_or(preset);
+    let along_own = |off: f64, _: &Station, _: V3, run: f64| [off / SCALE, run / SCALE];
     let mut out = Vec::new();
     let mean_half = st.iter().map(|x| x.half).sum::<f64>() / st.len().max(1) as f64;
     // a texture with no painted lines is laid on the map's grid: it shows no direction, and a mapping that is
@@ -450,13 +487,18 @@ pub fn tris(st: &[Station], surface: usize, edge: usize) -> Vec<Piece> {
         let along = TEX / (2.0 * mean_half.max(1.0));
         out.reserve(st.len() * 2);
         strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &|off, x, _, run| [(off / x.half.max(1.0) + 1.0) / 2.0 * TEX, run * along], ROAD_FIT, &mut out);
+    } else if own.road.is_some() {
+        strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &along_own, ROAD_FIT, &mut out);
     } else {
         strip(st, (-1.0, 0.0), (1.0, 0.0), 0.0, sf.mat, &world, ROAD_FIT, &mut out);
     }
     if let Some(e) = EDGES.get(edge).filter(|e| e.width > 0.0) {
-        let mat = if e.rise > 0.0 { KERB_MAT } else { shoulder_mat(surface) };
-        strip(st, (-1.0, -e.width), (-1.0, 0.0), e.rise, mat, &world, EDGE_FIT, &mut out);
-        strip(st, (1.0, 0.0), (1.0, e.width), e.rise, mat, &world, EDGE_FIT, &mut out);
+        let (mat, uv): (&'static str, &dyn Fn(f64, &Station, V3, f64) -> [f64; 2]) = match own.edge {
+            Some(m) => (intern(m), &along_own),
+            None => (edge_default(surface, edge), &world),
+        };
+        strip(st, (-1.0, -e.width), (-1.0, 0.0), e.rise, mat, uv, EDGE_FIT, &mut out);
+        strip(st, (1.0, 0.0), (1.0, e.width), e.rise, mat, uv, EDGE_FIT, &mut out);
     }
     out
 }

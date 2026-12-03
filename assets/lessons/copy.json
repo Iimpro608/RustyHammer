@@ -35,5 +35,5 @@
     "{key:sel.delete} — убрать выбранное; {key:edit.undo} вернёт"
   ],
   "guide": [],
-  "next": "build"
+  "next": "drop"
 }

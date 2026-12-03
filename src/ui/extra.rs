@@ -1309,7 +1309,7 @@ fn fix_sentence(p: &work::Problem) -> String {
         (Trouble::Twin, _) => "Удалит эту копию; вторая, такая же, останется на месте.".into(),
         (Trouble::Outside, _) => "Удалит вещь.".into(),
         (Trouble::NotStatic, _) => "Сменит класс на prop_dynamic; модель и место не меняются.".into(),
-        (Trouble::NoSpawn, _) => cmds::fill("Возьмёт «Игровые» с точкой появления: нажмите {mouse:left} по земле, где игрок должен появиться."),
+        (Trouble::NoSpawn, _) => cmds::fill("Возьмёт «Объекты» с точкой появления: нажмите {mouse:left} по земле, где игрок должен появиться."),
         _ => match p.kind.fix() {
             Some(f) => format!("Кнопка: {f}."),
             None => "Одной кнопкой не исправить.".into(),

@@ -942,6 +942,13 @@ fn with_release(mut v: Value, parts: usize) -> Value {
 /// Wall thickness of «Сделать полым» when none is given.
 pub const HOLLOW_DEFAULT: f64 = 16.0;
 /// Classes a brush can be tied to from the card.
+/// Every side of a brush in one material.
+fn all_sides(text: &str, mat: &str) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let n = crate::disp_make::side_spans(&text.split(nl).collect::<Vec<_>>()).len();
+    (0..n).fold(text.to_string(), |t, s| crate::paint::set_material(&t, s, mat))
+}
+
 pub const TIE_CLASSES: [&str; 3] = ["func_detail", "func_brush", "func_illusionary"];
 
 /// Lines drawn over the level geometry: the last place of a missing brush is often inside a wall.
@@ -3755,9 +3762,21 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err("сначала выберите блок".into());
             }
             let class = r.class.clone().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "func_detail".into());
-            if r.op == "tie" && !TIE_CLASSES.contains(&class.as_str()) {
-                return Err(format!("tie: class is one of {}", TIE_CLASSES.join(", ")));
+            // any block class of the game's descriptions; the three plain ones work without them
+            let game_class = crate::fgd::current().and_then(|f| f.class(&class).map(|c| c.solid));
+            if r.op == "tie" && !TIE_CLASSES.contains(&class.as_str()) && game_class != Some(true) {
+                return Err(match game_class {
+                    Some(false) => format!("{class} — точка, а не объект из блоков: её ставят в «Объектах»"),
+                    None => format!("tie: class is one of {} or a block class of the game", TIE_CLASSES.join(", ")),
+                    Some(true) => unreachable!(),
+                });
             }
+            let mut tie_kv = vec![("classname".to_string(), class.clone())];
+            if !TIE_CLASSES.contains(&class.as_str()) {
+                tie_kv.extend(crate::gameobj::fgd_defaults(&class));
+            }
+            // the game never draws a trigger; its tool texture is how a map shows it as a zone
+            let zone = r.op == "tie" && class.starts_with("trigger_") && ensure_material(world, crate::mech::TRIGGER_MATERIAL);
             // a brush changes entity by leaving its old place and coming back under a new id in the new one
             let mut solids = Vec::new();
             let mut moved = Vec::new();
@@ -3766,7 +3785,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             {
                 let mut ed = world.resource_mut::<Editor>();
                 let owner = if r.op == "tie" {
-                    SolidOwner::New { id: ed.doc.alloc_id(), kv: vec![("classname".into(), class.clone())], conn: String::new() }
+                    SolidOwner::New { id: ed.doc.alloc_id(), kv: tie_kv.clone(), conn: String::new() }
                 } else {
                     SolidOwner::World
                 };
@@ -3778,6 +3797,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     }
                     let nid = ed.doc.alloc_id();
                     let text = crate::reshape::with_new_ids(&text, nid, || ed.doc.alloc_id());
+                    let text = if zone { all_sides(&text, crate::mech::TRIGGER_MATERIAL) } else { text };
                     olds.extend(old.entity());
                     solids.push((*id, None, old));
                     solids.push((nid, Some(text), owner.clone()));

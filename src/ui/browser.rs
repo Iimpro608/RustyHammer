@@ -392,6 +392,23 @@ pub fn panel(
         }
     });
 
+    // what is not a model is there before the models are read
+    if u.browser.source == Source::Catalog {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            let r = theme::chip(ui, set, Some(Icon::GroupObjects), "Объекты игры", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, существа, двери и кнопки, зоны, надписи — и любой объект игры");
+            theme::mark(ui.ctx(), "cat:game", r.rect);
+            if r.clicked() {
+                u.tool = Tool::Thing;
+            }
+            let n = crate::prefab::items().len();
+            let r = theme::chip(ui, set, Some(Icon::Prefabs), "Мои заготовки", (n > 0).then_some(n), matches!(u.tool, Tool::Prefab(_))).on_hover_text("То, что вы запомнили сами: выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку»");
+            theme::mark(ui.ctx(), "cat:prefabs", r.rect);
+            if r.clicked() {
+                u.tool = Tool::Prefab(String::new());
+            }
+        });
+    }
     let Some(cat) = cat else {
         ui.label(theme::dim("Каталог появится после загрузки карты."));
         return;
@@ -436,6 +453,7 @@ pub fn panel(
             }
         }
     }
+
     if retry {
         cat.start_export();
     }
@@ -498,23 +516,6 @@ pub fn panel(
                 .clicked()
             {
                 u.browser.show_hidden = !u.browser.show_hidden;
-            }
-        });
-    }
-
-    if u.browser.source == Source::Catalog {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            let r = theme::chip(ui, set, Some(Icon::EntSpawn), "Игровые объекты", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, жители, телепорт, опасные зоны, надписи");
-            theme::mark(ui.ctx(), "cat:game", r.rect);
-            if r.clicked() {
-                u.tool = Tool::Thing;
-            }
-            let n = crate::prefab::items().len();
-            let r = theme::chip(ui, set, Some(Icon::Prefabs), "Мои заготовки", (n > 0).then_some(n), matches!(u.tool, Tool::Prefab(_))).on_hover_text("То, что вы запомнили сами: выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку»");
-            theme::mark(ui.ctx(), "cat:prefabs", r.rect);
-            if r.clicked() {
-                u.tool = Tool::Prefab(String::new());
             }
         });
     }

@@ -29,6 +29,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/opening.json"),
     include_str!("../assets/lessons/shapes.json"),
     include_str!("../assets/lessons/points.json"),
+    include_str!("../assets/lessons/figures.json"),
     include_str!("../assets/lessons/faces.json"),
     include_str!("../assets/lessons/ground.json"),
     include_str!("../assets/lessons/light.json"),

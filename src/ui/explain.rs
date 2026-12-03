@@ -147,19 +147,23 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
         }
     }
     let g = ground?;
+    // the map's own ground is taken by a click: nothing to explain
+    if crate::modes::current(world).picks(crate::modes::Thing::Ground) && crate::groundsel::hit(world, o, d).is_some_and(|(_, t)| (t as f32 - g).abs() < 4.0) {
+        return None;
+    }
     // the displaced surface is not the brush's own box: a displacement within reach of the hit still counts
     if let Some((id, t, kind)) = skipped.filter(|s| (s.1 as f32) <= g + 2.0 || s.2 == "displacement" && (s.1 as f32 - g).abs() < 512.0) {
         let _ = t;
         let text = match kind {
             "brush_hidden" => format!("Блок {id} скрыт — его не выбрать"),
             "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо) — его не выбрать"),
-            _ => "Рельеф — это земля карты, её не выбрать. Лепят её в «Земля».".to_string(),
+            _ => "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
     }
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
-        return Some(Why { code: "displacement", text: "Рельеф — это земля карты, её не выбрать. Лепят её в «Земля».".into(), id: None, fix: None });
+        return Some(Why { code: "displacement", text: "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".into(), id: None, fix: None });
     }
     Some(Why { code: "ground", text: "Геометрия карты без блока в этом редакторе: не выбирается".into(), id: None, fix: None })
 }

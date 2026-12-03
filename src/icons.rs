@@ -60,6 +60,9 @@ icon_table! {
     ClipCopy "act_clip_copy" 18 "Копировать в буфер ({key:sel.copy})";
     Paste "act_paste" 18 "Вставить у курсора ({key:edit.paste})";
     Delete "act_delete" 18 "Удалить";
+    GroundAll "act_ground_all" 18 "Выбрать всю землю";
+    GroundMaterial "act_ground_material" 18 "Материал всей земли";
+    GroundLay "act_ground_lay" 18 "Положить землю туда, где её нет";
     Group "act_group" 18 "Сгруппировать";
     Ungroup "act_ungroup" 18 "Разгруппировать";
     RandomYaw "act_random_yaw" 18 "Случайный поворот";

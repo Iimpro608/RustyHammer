@@ -37,6 +37,8 @@ pub struct CtxMenu {
     pub part: Option<(u64, &'static str, String)>,
     /// A side of a house part under the click: the part's entity, its card slot and the slot in words.
     pub house: Option<(u64, &'static str, &'static str)>,
+    /// The map's own ground is under the click: the menu offers it as a thing.
+    pub ground: bool,
     /// Shown for the first time this frame: the release of the right button that opened it is not a click
     /// elsewhere, even though the menu has no size yet.
     pub fresh: bool,
@@ -341,7 +343,7 @@ pub fn run_cmds(world: &mut World) {
             world.resource_mut::<UiState>().toast = Some((msg, Instant::now()));
             continue;
         }
-        if ui_command(world, c) {
+        if crate::groundsel::command(world, c) || ui_command(world, c) {
             continue;
         }
         if let Some(a) = cmds::to_action(world, c) {
@@ -443,7 +445,11 @@ fn open_ctx(world: &mut World, p: Vec2) {
         }),
         _ => None,
     };
-    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, part, house, fresh: true });
+    let ground = match (&target, hit_t) {
+        (CtxTarget::Ground(_), Some(t)) => crate::groundsel::hit(world, ray.origin, *ray.direction).is_some_and(|(_, g)| (g as f32 - t).abs() < 8.0),
+        _ => false,
+    };
+    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, part, house, ground, fresh: true });
 }
 
 /// The house part side the ray meets no farther than the world hit at `t`; an unselected part is selected,
@@ -627,6 +633,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let Some(menu) = u.extra.ctx.as_ref() else { return };
     let at = menu.at;
     let structure = matches!(menu.target, CtxTarget::Structure);
+    let on_ground = menu.ground;
     let ground = match menu.target {
         CtxTarget::Ground(p) => Some(p),
         _ => None,
@@ -842,6 +849,12 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         close = true;
                     }
                     ui.separator();
+                    if on_ground {
+                        ui.separator();
+                        for c in [Cmd::GroundSelect, Cmd::GroundMaterial, Cmd::GroundDelete] {
+                            close |= cmd_item(ui, icons, c, true, &mut out);
+                        }
+                    }
                     if item(ui, icons, Some(Icon::Teleport), "Перелететь сюда", "", true) {
                         push.push(Action::Goto { x: s[0], y: s[1], height: Some(160.0) });
                         close = true;

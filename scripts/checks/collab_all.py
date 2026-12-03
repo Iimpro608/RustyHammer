@@ -150,10 +150,10 @@ try:
     lamp = place_lamp(A)
     check(lamp is not None and until('the lamp in B', lambda: lamps(B).get(lamp) == lamps(A).get(lamp), 10), f'point thing: A puts a lamp down, B has it ({lamp})')
     A.inp({'move': view_mid(A)}, frames=2)
-    A.ctrl('z')
+    A.ctrl('Z')
     gone = until('gone in B', lambda: lamp not in lamps(B), 10)
-    check(gone, f'point thing: A\'s Ctrl+Z takes it away in B (A has it: {lamp in lamps(A)}; refused: {A.st().get("refused")[-2:]})')
-    A.ctrl('y')
+    check(gone, f'point thing: A\'s Ctrl+Z takes it away in B (A has it: {lamp in lamps(A)}; notes: {A.st().get("notes", [])[-2:]}; undo: {[g.get("label") for g in A.call(cmd="history")["undo"][-3:]]})')
+    A.ctrl('Y')
     check(until('back in B', lambda: lamp in lamps(B), 10), 'point thing: A\'s Ctrl+Y brings it back in B')
     check(same(A, B), 'point thing: same map in both')
 
@@ -170,10 +170,10 @@ try:
     check(B.quiet(10) and same(A, B), 'ground: after B\'s stroke both hold the same map')
     hq = height_in(A, *Q[:2])
     check(hq < h0q - 4, f'ground: B lowered it and A\'s ground is down there ({h0q:.1f} -> {hq:.1f})')
-    A.ctrl('z')
+    A.ctrl('Z')
     check(until('A\'s stroke undone in B', lambda: abs(height_in(B, *P[:2]) - h0p) < 0.5, 10), 'ground: A\'s Ctrl+Z puts its stroke back in B; B\'s own stroke stays')
     check(abs(height_in(B, *Q[:2]) - hq) < 0.5 and same(A, B), 'ground: B\'s stroke is still there and the maps agree')
-    A.ctrl('y')
+    A.ctrl('Y')
     check(until('A\'s stroke again in B', lambda: height_in(B, *P[:2]) > h0p + 4, 10), 'ground: Ctrl+Y in A raises it in B again')
 
     # ---------------------------------------------------------------- a build area drawn in B
@@ -203,7 +203,7 @@ try:
 
     # ---------------------------------------------------------------- save, then undo past it
     A.inp({'move': view_mid(A)}, frames=2)
-    A.ctrl('s')
+    A.ctrl('S')
     sv = saved_upto(A, A.st()['seq'])
     check(bool(sv), f'Ctrl+S in A: the server saved ({sv})')
     if sv:
@@ -212,11 +212,11 @@ try:
         check(f'"id" "{lamp}"' in t, 'saved file: A\'s lamp is in it')
         check(file_height(L.MAP, *P[:2]) > h0p + 4 and file_height(L.MAP, *Q[:2]) < h0q - 4, 'saved file: both strokes are in the ground')
     n = undo_n(A)
-    A.ctrl('z')
-    A.ctrl('z')
+    A.ctrl('Z')
+    A.ctrl('Z')
     check(until('undone after save', lambda: abs(height_in(B, *P[:2]) - h0p) < 0.5 and lamp not in lamps(B), 10), f'undo after the save: A\'s last two steps ({n} kept) are taken back in B')
-    A.ctrl('y')
-    A.ctrl('y')
+    A.ctrl('Y')
+    A.ctrl('Y')
     check(until('redone', lambda: lamp in lamps(B) and height_in(B, *P[:2]) > h0p + 4, 10), 'and done again')
 
     # ---------------------------------------------------------------- B loses the network and works on
@@ -229,7 +229,7 @@ try:
     B.shot('offline_banner')
     A.call(cmd='select', ids=[lamp])
     A.settle(4)
-    A.ctrl('d')
+    A.ctrl('D')
     A.call(cmd='select', ids=[])
     A.settle(4)
     check(until('B back', lambda: B.st()['phase'] == 'live', 30) is not None, 'reconnect: B gets back by itself')

@@ -66,13 +66,13 @@ for scale in SCALES:
             t = ed.call(cmd='ui').get('texts') or {}
             check(not t.get('cut') and not t.get('overlap'), f'{scale}: the line fits ({t.get("cut")}, {t.get("overlap")})')
         until('scene', lambda: ed.call(cmd='status').get('loaded'), 120)
-        for _ in range(3):
-            ed.key('Escape')
-            ed.click('menu:Править вместе')
-            ed.settle(6)
-            ed.click('together:content')
-            if until('list window', lambda: ed.rect('content:list'), 8):
-                break
+        ed.click('menu:Править вместе')
+        item = ed.rect('together:content')
+        ed.click('together:content')
+        shown = until('list window', lambda: ed.rect('content:list'), 8)
+        if not shown:
+            ed.shot(f's{tag}_miss')
+        check(bool(shown), f'{scale}: «Общее содержимое…» opens the window on the first click (item at {item})')
         audit(ed, f's{tag}_list')
         rects = ed.call(cmd='ui').get('rects') or {}
         check(any(k.startswith('content:remove:') for k in rects), f'{scale}: the owner has «Убрать» on the lines')

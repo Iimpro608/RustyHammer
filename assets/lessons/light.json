@@ -1,7 +1,7 @@
 {
   "id": "light",
   "title": "Свет и время суток",
-  "about": "Факел у стены, вечер, ночь и туман",
+  "about": "Факел у стены, вечер, ночь и туман на всей карте",
   "minutes": 3,
   "picture": "tool_light",
   "map": { "size": "small", "ground": "grass", "time": "day" },
@@ -11,36 +11,36 @@
   "tools": ["world.panel"],
   "steps": [
     {
-      "say": "Откройте «Свет» и возьмите «Поставить».",
+      "say": "Откройте «Свет» слева и возьмите «Поставить».\nЗдесь собраны факелы и фонари.",
       "point": ["tool:Поставить", "group:light"],
       "done": { "row": "tool.light" }
     },
     {
-      "say": "Выберите справа «Факел» и нажмите {mouse:left} по земле у стены.",
+      "say": "Выберите справа «Факел» и нажмите {mouse:left} по земле возле стены.\nСтену озарит тёплый свет огня.",
       "point": ["lamp:kind:torch", "view"],
       "done": { "class": "light", "n": 1 },
       "show": [{ "cmd": "place", "class": "light", "pos": [0, 96, 64], "color": [255, 170, 90], "brightness": 220 }]
     },
     {
-      "say": "Откройте справа вверху «Мир» и нажмите «Сумерки».",
+      "say": "Справа вверху откройте вкладку «Мир» и нажмите «Сумерки».\nНа всей карте сразу наступит вечер.",
       "point": ["world:preset:dusk", "tab:world"],
       "done": { "weather": "dusk" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "dusk" }]
     },
     {
-      "say": "Теперь «Ночь» — огонь факела виден лучше.",
+      "say": "Нажмите плитку «Ночь».\nВ темноте огонь факела станет виден намного лучше.",
       "point": ["world:preset:moon_night"],
       "done": { "weather": "moon_night" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "moon_night" }]
     },
     {
-      "say": "И «Туман» — дымка над землёй, даль скрывается.",
+      "say": "Нажмите «Туман»\nНад землёй появится дымка, скрывающая даль.",
       "point": ["world:preset:misty_morning"],
       "done": { "weather": "misty_morning" },
       "show": [{ "cmd": "world", "op": "preset", "preset": "misty_morning" }]
     },
     {
-      "say": "Погода сохранится с картой; строить удобнее при «День».",
+      "say": "Плитки меняются когда угодно, а строить удобнее при «День».\nВыбранная погода сохраняется вместе с картой.",
       "point": ["world:preset:day"],
       "done": { "ack": true }
     }

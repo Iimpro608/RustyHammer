@@ -16,6 +16,7 @@ mod bsp;
 mod litbsp;
 mod openings;
 mod cutout;
+mod tunnel;
 mod shapecut;
 mod freecut;
 mod figure;

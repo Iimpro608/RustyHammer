@@ -1520,7 +1520,20 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         return Err("Карта не открыта".into());
     }
     match r {
-        MechReq::Make { kind, ids } => make(world, &kind, ids),
+        MechReq::Make { kind, ids } => {
+            // the card's buttons are far from the bottom line: the refusal is said by the pointer too
+            let r = make(world, &kind, ids);
+            match &r {
+                Err(e) => crate::ui::modebar::say(world, e.clone(), None),
+                // an earlier refusal must not stay up over what was just made
+                Ok(_) => {
+                    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+                        u.mode_note = None;
+                    }
+                }
+            }
+            r
+        }
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
         MechReq::Rope { pts, kind, on } => crate::rope::make(world, &pts, &kind, &on),
@@ -1836,7 +1849,16 @@ fn make(world: &mut World, kind: &str, ids: Option<Vec<u64>>) -> ActionResult {
         lift_plan(world.resource::<crate::brushes::Brushes>(), lo, hi, &skip)
     });
     if lift.as_ref().is_some_and(|p| p.travel < 8.0) {
-        return Err(format!("Лифту здесь некуда ехать: над площадкой нужно хотя бы {} ед. до потолка", 8.0 + HEADROOM));
+        // a wall standing on a plinth is the usual case: the platform cannot rise through what stands on it
+        let skip: HashSet<u64> = ids.iter().copied().collect();
+        let loaded = world.resource::<crate::brushes::Brushes>().info.iter().any(|(id, i)| {
+            !skip.contains(id) && !i.geo.disp && !i.geo.trigger && !i.geo.clip && (i.geo.lo[2] - hi[2]).abs() < 0.5 && i.geo.lo[0] < hi[0] - 0.5 && i.geo.hi[0] > lo[0] + 0.5 && i.geo.lo[1] < hi[1] - 0.5 && i.geo.hi[1] > lo[1] + 0.5
+        });
+        return Err(if loaded {
+            "Лифт не сделать: на этом блоке стоит другой (стена или пол), площадка не поднимется сквозь него. Для лифта нужна отдельная плита, над которой пусто".into()
+        } else {
+            format!("Лифту здесь некуда ехать: над площадкой нужно хотя бы {} м до потолка", crate::opt::lod::metres(8.0 + HEADROOM))
+        });
     }
     let post_mat = world.get_resource::<crate::ui::UiState>().map(|u| u.block_material.clone()).unwrap_or_else(|| "metal/metalwall001a".into());
     if lift.is_some() && !crate::brushes::ensure_material(world, &post_mat) {

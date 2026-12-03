@@ -315,7 +315,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildRoom, Kind::Room.name(), "Зажмите {mouse:left} и протяните прямоугольник — появятся четыре стены, пол и потолок"),
             (Icon::BuildFloor, Kind::Floor.name(), "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник"),
             (Icon::BuildCeiling, Kind::Ceiling.name(), "{mouse:left} внутри стен — потолок под их верхом; {mouse:drag} — прямоугольник"),
-            (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в построенной стене"),
+            (Icon::BuildOpening, Kind::Opening.name(), "Дверь, окно, арка или ворота в стене или в любом блоке; люк в полу"),
             (Icon::BuildRoof, Kind::Roof.name(), "{mouse:left} по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу"),
             (Icon::BuildStairs, Kind::Stairs.name(), "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога"),
             (Icon::BuildFence, Kind::Fence.name(), "{mouse:drag} по земле — жерди или частокол"),
@@ -466,21 +466,9 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
 fn kind_rows(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi) {
     let editing = b.kind == Kind::Edit;
     if editing {
-        if let (None, Some((_, why))) = (&b.sel, b.plain.clone()) {
-            prop::section(ui, "Простой брусок");
-            let r = ui.add_enabled(why.is_none(), egui::Button::new("Считать стеной")).on_hover_text("Брусок станет стеной «Строить»: с маркерами, проёмами и стыками");
-            theme::mark(ui.ctx(), "build:adopt", r.rect);
-            if r.clicked() {
-                b.adopt = true;
-            }
-            if let Some(w) = why {
-                prop::note(ui, format!("Нельзя: {w}."));
-            }
-            return;
-        }
         let Some(s) = b.sel.clone() else {
             prop::section(ui, "Править");
-            prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет."));
+            prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} по стене, полу, крыше, лестнице или ограде: её маркеры встанут в окне, значения — сюда. Изменения сразу пишутся в постройку, {key:edit.undo} отменяет. Любой другой блок нажатием выбирается, как в «Выборе»: его размер — на его карточке."));
             return;
         };
         prop::section(ui, &s.label);

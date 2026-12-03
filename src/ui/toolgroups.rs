@@ -149,7 +149,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "{mouse:drag} по земле — стена; {mouse:left} по точкам — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "{mouse:left} внутри стен — потолок под их верхом; {mouse:drag} — прямоугольник", false, "ceiling"),
-    tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в построенной стене", true, "opening"),
+    tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в стене или в любом блоке", true, "opening"),
     tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "{mouse:left} по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога", true, "stairs"),
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "{mouse:drag} по земле — жерди или частокол", false, "fence"),

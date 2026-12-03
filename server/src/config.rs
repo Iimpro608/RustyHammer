@@ -14,11 +14,14 @@ pub struct Config {
     pub autosave_seconds: u64,
     pub save_every_changes: u64,
     pub backups_keep: usize,
+    pub content_file_mb: u64,
+    pub content_total_mb: u64,
+    pub content_hour_mb: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { name: "Сервер карт".into(), address: "0.0.0.0".into(), port: crate::collab::proto::DEFAULT_PORT, data: "data".into(), autosave_seconds: 60, save_every_changes: 200, backups_keep: 30 }
+        Config { name: "Сервер карт".into(), address: "0.0.0.0".into(), port: crate::collab::proto::DEFAULT_PORT, data: "data".into(), autosave_seconds: 60, save_every_changes: 200, backups_keep: 30, content_file_mb: 64, content_total_mb: 2048, content_hour_mb: 1024 }
     }
 }
 
@@ -46,6 +49,19 @@ save_every_changes = 200
 
 # Сколько прошлых версий карты хранить в data/backups (по одной на каждое сохранение).
 backups_keep = 30
+
+# Общее содержимое карты: модели, материалы и звуки, которые люди ставят на карту, а у других их нет.
+# Сервер хранит их в папке data и раздаёт всем подключённым. Принимаются только файлы моделей, материалов,
+# текстур, звуков и частиц — никаких программ и скриптов.
+
+# Самый большой файл, который можно прислать, в мегабайтах.
+content_file_mb = 64
+
+# Сколько всего места может занять содержимое карты, в мегабайтах.
+content_total_mb = 2048
+
+# Сколько один человек может прислать за час, в мегабайтах.
+content_hour_mb = 1024
 "#;
 
 /// Reads the config; writes the commented one first when there is none.

@@ -268,6 +268,9 @@ pub struct ContentEntry {
     pub at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// Still being sent: not on the server's list yet, nothing to fetch, but the thing will get it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coming: bool,
 }
 
 /// A drag going on in someone's editor (Bevy space): what they hold is shown moved by it until they let go.
@@ -670,6 +673,7 @@ mod tests {
         // more bytes than a part holds do not pass the frame limit
         let big = encode_part(&h, 0, &vec![0u8; PART_MAX + 1]);
         assert!(read_frame::<ToClient>(&mut big.as_slice(), PART_FRAME).is_err());
+        let h = [0xab; 32];
         let hex = hash_hex(&h);
         assert_eq!(hash_bytes(&hex), Some(h));
         assert_eq!(hash_bytes(&hex.to_uppercase()), None);

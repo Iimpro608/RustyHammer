@@ -71,7 +71,7 @@ def _kill_ours():
 class Folder:
     """One server folder: the program, server.toml, data/."""
 
-    def __init__(self, name, map_text=None, map_name='poligon', save_every=0, autosave=60):
+    def __init__(self, name, map_text=None, map_name='poligon', save_every=0, autosave=60, content=None):
         self.dir = f'{SB}/{name}'
         if os.path.exists(self.dir):
             shutil.rmtree(self.dir, ignore_errors=True)
@@ -81,7 +81,8 @@ class Folder:
         self.port = free_port()
         open(self.dir + '/server.toml', 'w', encoding='utf-8').write(
             f'name = "Проверка"\naddress = "127.0.0.1"\nport = {self.port}\ndata = "data"\n'
-            f'autosave_seconds = {autosave}\nsave_every_changes = {save_every}\nbackups_keep = 5\n')
+            f'autosave_seconds = {autosave}\nsave_every_changes = {save_every}\nbackups_keep = 5\n'
+            + ''.join(f'content_{k}_mb = {v}\n' for k, v in (content or {}).items()))
         self.map = f'{self.dir}/data/map/{map_name}.vmf'
         if map_text is not None:
             open(self.map, 'w', newline='\r\n', encoding='utf-8').write(map_text)
@@ -183,7 +184,23 @@ def read_frame(s):
     n = struct.unpack('<I', read_exact(s, 4))[0]
     kind = read_exact(s, 1)[0]
     body = read_exact(s, n - 1)
-    return ('map', body) if kind == 1 else ('msg', json.loads(body))
+    if kind == 1:
+        return ('map', body)
+    if kind == 2:
+        return ('part', body)
+    return ('msg', json.loads(body))
+
+
+def part_frame(h, offset, data):
+    body = bytes.fromhex(h) + struct.pack('<Q', offset) + data
+    return struct.pack('<I', len(body) + 1) + bytes([2]) + body
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+PART = 256 << 10
 
 
 class Client:
@@ -197,6 +214,7 @@ class Client:
         self.session = session or hashlib.sha1(os.urandom(8)).hexdigest()[:24]
         self.map = None
         self.alive = True
+        self.parts = queue.Queue()
         kind, ch = read_frame(self.sock)
         self.challenge = ch
         write_frame(self.sock, {'t': 'hello', 'proto': proto, 'build': 'check', 'name': user, 'proof': '', 'session': self.session,
@@ -217,6 +235,9 @@ class Client:
                 kind, m = read_frame(self.sock)
                 if kind == 'map':
                     self._map = m.decode('utf-8')
+                    continue
+                if kind == 'part':
+                    self.parts.put(m)
                     continue
                 if m.get('t') == 'ping':
                     try:
@@ -282,6 +303,48 @@ class Client:
     def journal(self, **kw):
         self.send(dict({'t': 'journal'}, **kw))
         return self.wait(lambda m: m['t'] == 'journal', 15)
+
+    def offer(self, files, missing=()):
+        """`files`: [(path, bytes)]. Returns the `wanted` answer."""
+        self.send({'t': 'offer', 'files': [{'path': p, 'hash': sha(d), 'bytes': len(d)} for p, d in files], 'missing': list(missing)})
+        return self.wait(lambda m: m['t'] == 'wanted', 20)
+
+    def send_parts(self, data, start=0, stop=None):
+        h = sha(data)
+        end = len(data) if stop is None else stop
+        for at in range(start, end, PART):
+            self.sock.sendall(part_frame(h, at, data[at:min(at + PART, end)]))
+
+    def share(self, files, missing=()):
+        """Offers and sends what is wanted; returns (wanted, stored answers)."""
+        w = self.offer(files, missing)
+        if not w:
+            return None, []
+        by = {sha(d): d for _, d in files}
+        done = []
+        for want in w['want']:
+            self.send_parts(by[want['hash']], want['from'])
+            done.append(self.wait(lambda m, h=want['hash']: m['t'] == 'stored' and m['hash'] == h, 30))
+        return w, done
+
+    def download(self, h, size):
+        """The whole file by fetches of 1 MB; None when the server says no."""
+        out = bytearray()
+        while len(out) < size:
+            self.send({'t': 'fetch', 'hash': h, 'from': len(out), 'len': 1 << 20})
+            want = min(1 << 20, size - len(out))
+            got = 0
+            while got < want:
+                try:
+                    body = self.parts.get(timeout=15)
+                except queue.Empty:
+                    return None
+                off = struct.unpack('<Q', body[32:40])[0]
+                if body[:32].hex() != h or off != len(out):
+                    return None
+                out += body[40:]
+                got += len(body) - 40
+        return bytes(out)
 
     def close(self):
         try:

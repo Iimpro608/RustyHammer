@@ -8,5 +8,7 @@ pub mod proto;
 pub mod server;
 #[path = "../../../src/collab/sha.rs"]
 pub mod sha;
+#[path = "../../../src/collab/store.rs"]
+pub mod store;
 #[path = "../../../src/collab/tls.rs"]
 pub mod tls;

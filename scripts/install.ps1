@@ -19,7 +19,7 @@ builds it first with the identifier publish_dev.ps1 would give it.
 The version folder is named <version>-<build>, both read from the exe itself (`--build-id`), so the
 installed copy, install.json and the program's «О программе» name the same build. A plain cargo build
 (dev-<hash>) is refused unless -AllowDev.
--DesktopDir / -StartMenuDir point the shortcuts elsewhere (tests use a sandbox folder).
+-DesktopDir / -StartMenuDir point the shortcuts elsewhere (tests use a sandbox folder); an empty one makes none there.
 #>
 param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
@@ -147,7 +147,12 @@ if (-not $NoShortcuts) {
     }
 }
 if ($manifest -and $manifest.shortcuts) {
-    foreach ($l in $manifest.shortcuts) { if ($links -notcontains $l -and (Test-Path $l)) { $links += $l } }
+    # a listed shortcut may since have been pointed at something else; uninstall must not take that one away
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($l in $manifest.shortcuts) {
+        if ($links -contains $l -or -not (Test-Path $l)) { continue }
+        if ($shell.CreateShortcut($l).TargetPath -eq $stable) { $links += $l } else { Write-Host "no longer ours, left out of install.json: $l" }
+    }
 }
 
 # 5. old versions: keep the current and the two before it; a folder in use cannot be deleted and stays

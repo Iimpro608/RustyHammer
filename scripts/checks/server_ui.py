@@ -58,11 +58,11 @@ def phase(ed):
 
 def server_window(ed, user, password, invite=None):
     """From wherever the editor is: the server window, filled and sent."""
-    until('start screen or menu', lambda: ed.rect('start:server') or ed.rect('menu:Править вместе'), 60)
+    until('start screen or menu', lambda: ed.rect('start:server') or ed.rect('menu:Онлайн'), 60)
     if ed.rect('start:server'):
         ed.click('start:server')
     else:
-        ed.click('menu:Править вместе')
+        ed.click('menu:Онлайн')
         ed.click('together:server')
     until('server window', lambda: room(ed).get('dialog') == 'server', 10)
     typed(ed, 'together:srv:addr', f'127.0.0.1:{F.port}')
@@ -119,10 +119,10 @@ try:
     st = A.st()
     check(any(x.get('addr', '').endswith(str(F.port)) for x in st.get('saved_servers') or st.get('servers') or []), 'the server is remembered')
     check('password' not in str(st).lower() or PW_A not in str(st), 'the password is not in the status')
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     fit(A, '3_menu_owner')
     A.key('Escape')
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     A.click('together:people')
     fit(A, '4_people_owner')
 
@@ -140,7 +140,7 @@ try:
     check(until('A sees B', lambda: [p for p in A.st()['peers'] if p['name'] == 'Боря'], 20) is not None, 'A sees Боря')
 
     # ------------------------------------------------------------ B leaves, wrong password, right password
-    B.click('menu:Править вместе')
+    B.click('menu:Онлайн')
     B.click('together:leave')
     B.click('together:leave:plain')
     until('B off', lambda: phase(B) in ('off', 'refused'), 20)
@@ -162,7 +162,7 @@ try:
     A.call(cmd='select', ids=[])
     moved = until('B sees the lamp moved', lambda: (lambda o: o and abs(o[0] - (-136)) < 0.5 and o)(lamps(B).get(101)), 20)
     check(bool(moved), f'A\'s move shows in B: {lamps(B).get(101)}')
-    B.click('menu:Править вместе')
+    B.click('menu:Онлайн')
     B.click('together:journal')
     rows = until('journal rows', lambda: (B.st().get('journal') or {}).get('entries'), 20) or []
     check(bool(rows) and rows[0].get('user') == 'Аня', f'the newest line names Аня: {rows[:1]}')
@@ -173,7 +173,7 @@ try:
         check(bool(sel), 'a click in the journal selects the lamp in B')
 
     # ------------------------------------------------------------ A: «Люди сервера»: invitation, viewer, kick
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     A.click('together:admin')
     until('people list', lambda: (A.st().get('people') or {}).get('users'), 20)
     fit(A, '7_admin')
@@ -192,7 +192,7 @@ try:
     A.click(f'admin:role:{k}:viewer')
     v = until('B is a viewer', lambda: B.st().get('role') == 'viewer', 20)
     check(bool(v), 'B sees his role is now Зритель')
-    B.click('menu:Править вместе')
+    B.click('menu:Онлайн')
     B.click('together:people')
     fit(B, '9_viewer_people')
     before = lamps(A).get(101)

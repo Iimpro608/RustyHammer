@@ -45,7 +45,7 @@ pub fn command(acc: &Accounts, line: &str, online: &[String]) -> Option<String> 
     Some(match first.to_lowercase().as_str() {
         "invite" | "пригласить" | "приглашение" => match words.get(1).and_then(|w| role_word(w)) {
             Some(role) => match acc.invite(role, None, "консоль") {
-                Ok(code) => format!("Приглашение («{}»): {code}\nДействует {} дней, один раз. В редакторе: «Править вместе» → «Подключиться к серверу» → «У меня приглашение».", role.word(), crate::accounts::INVITE_DAYS),
+                Ok(code) => format!("Приглашение («{}»): {code}\nДействует {} дней, один раз. В редакторе: «Онлайн» → «Подключиться к серверу…» → «У меня код приглашения».", role.word(), crate::accounts::INVITE_DAYS),
                 Err(e) => format!("Приглашение не сделано: {e}"),
             },
             None => "Кого пригласить? invite owner | invite editor | invite viewer".into(),

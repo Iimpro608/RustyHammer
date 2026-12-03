@@ -73,6 +73,7 @@ pub enum Access {
     /// A room: one code, plain TCP.
     Code,
     /// A standing server: TLS, accounts.
+    #[allow(dead_code, reason = "Only rh-server constructs this variant")]
     Accounts { gate: Arc<dyn Gate>, tls: Arc<rustls::ServerConfig> },
 }
 
@@ -123,6 +124,7 @@ pub fn unix_now() -> u64 {
 static LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Sends every log line of this process to one file instead of `server.log` beside each map.
+#[allow(dead_code, reason = "Only rh-server redirects the shared log")]
 pub fn log_to(path: PathBuf) {
     let _ = LOG_FILE.set(path);
 }
@@ -350,7 +352,7 @@ pub fn start(opts: Options) -> Result<Handle, String> {
     let map = std::path::absolute(&opts.map).unwrap_or(opts.map.clone());
     let dir = side_dir(&map);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не создать папку {}: {e}", dir.display()))?;
-    let lock = lock_file(&dir.join("server.lock")).map_err(|_| "Эта карта уже открыта для общей правки (другое окно или сервер на этом компьютере). Закройте его или подключитесь к нему.".to_string())?;
+    let lock = lock_file(&dir.join("server.lock")).map_err(|_| "Эта карта уже открыта в режиме «Онлайн» в другом окне или на сервере этого компьютера. Закройте его или подключитесь к нему.".to_string())?;
     let tries = if opts.any_port && opts.port != 0 { 20 } else { 1 };
     let mut bound = Err("порт не выбран".to_string());
     for k in 0..tries {
@@ -383,7 +385,7 @@ pub fn start(opts: Options) -> Result<Handle, String> {
         st.port = port;
         st.bind = opts.bind.to_string();
     }
-    log_line(&dir, &format!("общая правка: порт {}:{port}, карта {}, изменение {}", opts.bind, if core.nomap { "ещё не прислана".to_string() } else { map.display().to_string() }, core.seq));
+    log_line(&dir, &format!("Онлайн: порт {}:{port}, карта {}, изменение {}", opts.bind, if core.nomap { "ещё не прислана".to_string() } else { map.display().to_string() }, core.seq));
     let (tx, rx) = mpsc::channel::<Ev>();
     let live = Arc::new(AtomicUsize::new(0));
     {
@@ -582,7 +584,7 @@ impl Core {
         };
         let nomap = gate.is_some() && !map.exists();
         let bytes = if nomap { EMPTY_MAP.as_bytes().to_vec() } else { std::fs::read(&map).map_err(|e| format!("Карта не читается: {} ({e})", map.display()))? };
-        let text = String::from_utf8(bytes).map_err(|_| "В карте есть текст не в кодировке UTF-8: её нельзя открыть для общей правки без потерь".to_string())?;
+        let text = String::from_utf8(bytes).map_err(|_| "В карте есть текст не в кодировке UTF-8: её нельзя открыть в режиме «Онлайн» без потерь".to_string())?;
         let sha = super::sha::hex(text.as_bytes());
         let mut doc = Doc::from_text(map.clone(), text).map_err(|e| format!("Карта повреждена: {e}"))?;
         if let Ok(g) = std::fs::read_to_string(crate::doc::groups_file(&map)) {
@@ -604,7 +606,7 @@ impl Core {
                 // the map was written by something else since: it is the truth now, the journal belongs to the old file
                 let kept = dir.join(format!("journal.{}.old", crate::doc::chrono_stamp()));
                 let _ = std::fs::rename(&journal_path, &kept);
-                notes.push(format!("Карту изменили не через общую правку; прежний журнал отложен в {}", kept.display()));
+                notes.push(format!("Карту изменили вне режима «Онлайн». Прежний журнал отложен в {}", kept.display()));
                 state.line.clear();
                 state.saved.as_ref().map_or(0, |s| s.seq) + 1
             }
@@ -751,7 +753,7 @@ impl Core {
             self.save_now("при остановке");
         }
         let ids: Vec<u32> = self.conns.keys().copied().collect();
-        let text = if self.gate.is_some() { "Сервер остановлен. Карта сохранена на сервере; редактор подключится снова, когда сервер вернётся." } else { "Хозяин остановил общую правку. Карта сохранена у него." };
+        let text = if self.gate.is_some() { "Сервер остановлен. Карта сохранена на сервере; редактор подключится снова, когда сервер вернётся." } else { "Хозяин закрыл комнату. Карта сохранена у него." };
         for id in ids {
             self.send(id, &ToClient::Refuse { why: "stopped".into(), text: text.into() });
             if let Some(c) = self.conns.get(&id) {
@@ -762,7 +764,7 @@ impl Core {
         if let Some(h) = &mut self.history {
             h.sync();
         }
-        log_line(&self.dir, "общая правка остановлена");
+        log_line(&self.dir, "Онлайн: сервер остановлен");
     }
 
     fn tick(&mut self, live: &Arc<AtomicUsize>, last_ping: &mut Instant) {
@@ -1049,7 +1051,7 @@ impl Core {
                     }
                     e.0 += 1;
                     log_line(&self.dir, &format!("неверный код от {ip}"));
-                    return self.refuse(id, "code", "Неверный код комнаты. Спросите код у того, кто начал общую правку.");
+                    return self.refuse(id, "code", "Неверный код комнаты. Спросите код у того, кто открыл комнату.");
                 }
                 self.wrong.remove(&ip);
                 None

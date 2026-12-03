@@ -228,16 +228,23 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         return;
     }
     let mut lines: Vec<(String, egui::Color32, f32)> = Vec::new();
-    let wall = which == Which::Block && u.block_shape == "outline" && u.outline.plane.is_some();
+    let wall = which == Which::Block && ((u.block_shape == "outline" && u.outline.plane.is_some()) || (u.block_shape == "figure" && super::figdraw::on_wall(u) && u.fig.busy()));
+    let arch = which == Which::Block && u.block_shape == "figure" && u.fig.shown.is_some_and(|f| f.up);
     if u.lift.holding() && wall {
         lines.push((format!("Толщина блока {}", words(u.block_height)), theme::TEXT, 14.0));
         lines.push(("мышь вверх — толще, вниз — тоньше · сторона у стены стоит на месте · Ctrl — без шага · отпустите Alt — толщина останется".into(), theme::OVER_VIEW_DIM, 12.0));
+    } else if u.lift.holding() && arch {
+        lines.push((format!("Высота арки {}", words(u.block_height)), theme::TEXT, 14.0));
+        lines.push(("мышь вверх — выше, вниз — ниже · низ стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if u.lift.holding() {
         lines.push((format!("Высота блока {}", words(u.block_height)), theme::TEXT, 14.0));
         lines.push(("мышь вверх — выше, вниз — ниже · основание стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if hints {
         let line = match which {
             Which::Block if u.block_shape == "pipe" => crate::cmds::fill(&format!("{{mouse:drag}} от края до края — ляжет круг трубы. Зажмите Alt и ведите мышь вверх-вниз — высота трубы ({}). Esc — хватит", words(u.block_height))),
+            Which::Block if u.block_shape == "text" => super::textdraw::hint(u),
+            Which::Block if u.block_shape == "figure" && super::figdraw::on_wall(u) => crate::cmds::fill(&format!("{{mouse:drag}} по стене от угла до угла — из неё выйдет {}. Зажмите Alt и ведите мышь вверх-вниз — толщина ({}). Esc — хватит", u.fig.kind.name().to_lowercase(), words(u.block_height))),
+            Which::Block if u.block_shape == "figure" => crate::cmds::fill(&format!("{{mouse:drag}} от угла до угла — ляжет {}. Зажмите Alt и ведите мышь вверх-вниз — высота ({}). Esc — хватит", u.fig.kind.name().to_lowercase(), words(u.block_height))),
             Which::Block if u.block_shape == "dome" => crate::cmds::fill("{mouse:drag} от края до края — ляжет круг купола. Зажмите Alt и ведите мышь вверх-вниз — своя высота купола. Esc — хватит"),
             Which::Block => crate::cmds::fill(&format!("{{mouse:drag}} — блок · зажмите Alt и ведите мышь вверх-вниз — высота блока ({}) · Esc — хватит", words(u.block_height))),
             _ => crate::cmds::fill("{mouse:left} — поставить на землю · поднять выше — потом, стрелкой вверх · Esc — хватит"),
@@ -245,7 +252,8 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         lines.push((line, theme::OVER_VIEW_DIM, 12.0));
     }
     let refused = u.round.refused.as_ref().filter(|r| which == Which::Block && u.block.is_none() && r.1.elapsed().as_secs_f32() < REFUSED_SECS).map(|r| r.0.clone());
-    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()).cloned().or(refused) {
+    let shape = u.fig.why.as_ref().filter(|_| which == Which::Block && u.block_shape == "figure" && u.fig.busy()).cloned().or_else(|| u.text.why.clone().filter(|_| which == Which::Block && u.block_shape == "text" && u.text.shown.is_some()));
+    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()).cloned().or(shape).or(refused) {
         lines.insert(0, (format!("Так нельзя: {w}"), egui::Color32::from_rgb(255, 120, 110), 14.0));
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }

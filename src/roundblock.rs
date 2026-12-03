@@ -6,6 +6,11 @@
 //! along the pipe's axis (or is a cap across it), so while the axis runs along a world axis the corners are
 //! rounded to whole units and stay exact. A dome is rings of frustums (solid) or of curved tiles (hollow);
 //! each of its faces is planar only through the symmetry of the sphere, so its corners are kept as they are.
+//!
+//! The shapes of «Фигуры» that are not an outline stood up stand here too: a cone (a pyramid when it has few
+//! sides, cut flat at the top when `top` is above 0) is one piece; a ball is rings of frustums from a point at
+//! the bottom to a point at the top. Their footprint may be an ellipse: a quad between two rings has two
+//! parallel sides, so it stays flat.
 
 use crate::brushedit::Rigid;
 use crate::build::geom::{V2, V3};
@@ -28,6 +33,12 @@ const MIN_PIECE: f64 = 1.0;
 /// What a recipe read from a file may hold at most; the card offers far less.
 const MAX_SIDES: u32 = 64;
 const MAX_RINGS: u32 = 32;
+/// Sides of a cone or pyramid, rings of a ball from the bottom to the top.
+pub const CONE_SIDES: std::ops::RangeInclusive<u32> = 3..=32;
+pub const BALL_SIDES: std::ops::RangeInclusive<u32> = 6..=24;
+pub const BALL_RINGS: std::ops::RangeInclusive<u32> = 4..=16;
+/// The top of a cut cone as a share of its base, at most.
+pub const MAX_TOP: f64 = 0.95;
 /// A round block taking more than this share of what a build accepts for the whole map is called heavy.
 const HEAVY_SHARE: f64 = 0.004;
 
@@ -37,6 +48,8 @@ const NODRAW: &str = crate::build::geom::NODRAW;
 pub enum Kind {
     Pipe,
     Dome,
+    Cone,
+    Ball,
 }
 
 impl Kind {
@@ -44,6 +57,8 @@ impl Kind {
         match self {
             Kind::Pipe => "pipe",
             Kind::Dome => "dome",
+            Kind::Cone => "cone",
+            Kind::Ball => "ball",
         }
     }
 
@@ -51,6 +66,8 @@ impl Kind {
         match code {
             "pipe" => Some(Kind::Pipe),
             "dome" => Some(Kind::Dome),
+            "cone" => Some(Kind::Cone),
+            "ball" => Some(Kind::Ball),
             _ => None,
         }
     }
@@ -59,6 +76,8 @@ impl Kind {
         match self {
             Kind::Pipe => "Труба",
             Kind::Dome => "Купол",
+            Kind::Cone => "Конус",
+            Kind::Ball => "Шар",
         }
     }
 }
@@ -78,6 +97,8 @@ pub struct Round {
     pub wall: f64,
     /// Degrees of the circle a pipe takes, from its own +x towards +y.
     pub arc: u32,
+    /// The top of a cone as a share of its base: 0 comes to a point.
+    pub top: f64,
 }
 
 /// Where a corner of a piece lies: on which surface, at which step round and at which level.
@@ -140,14 +161,15 @@ impl Round {
                 let r = (x1 - x0).min(y1 - y0) / 2.0;
                 [r, r]
             }
+            Kind::Cone | Kind::Ball => [(x1 - x0) / 2.0, (y1 - y0) / 2.0],
         };
-        Round { kind, frame: Frame { o, ..Frame::FLOOR }, r, h, sides, rings, wall, arc }
+        Round { kind, frame: Frame { o, ..Frame::FLOOR }, r, h, sides, rings, wall, arc, top: 0.0 }
     }
 
     fn steps(&self) -> usize {
         match self.kind {
             Kind::Pipe => (self.sides as u64 * self.arc.min(360) as u64 / 360) as usize,
-            Kind::Dome => self.sides as usize,
+            _ => self.sides as usize,
         }
     }
 
@@ -156,11 +178,43 @@ impl Round {
         (3..=MAX_SIDES).contains(&self.sides)
             && (1..=MAX_RINGS).contains(&self.rings)
             && (1..=360).contains(&self.arc)
-            && [self.r[0], self.r[1], self.h, self.wall].iter().all(|x| x.is_finite())
+            && [self.r[0], self.r[1], self.h, self.wall, self.top].iter().all(|x| x.is_finite())
+            && (0.0..1.0).contains(&self.top)
     }
 
     fn whole(&self) -> bool {
-        self.kind == Kind::Dome || self.arc >= 360
+        self.kind != Kind::Pipe || self.arc >= 360
+    }
+
+    /// Rings of corners from the bottom to the top, as many as there are levels of faces.
+    fn levels(&self) -> usize {
+        match self.kind {
+            Kind::Pipe | Kind::Cone => 2,
+            Kind::Dome | Kind::Ball => self.rings as usize + 1,
+        }
+    }
+
+    /// The radius (a share of `r`) and the height of ring `j` of a cone or a ball.
+    fn ring(&self, j: usize) -> (f64, f64) {
+        let m = self.rings as usize;
+        match self.kind {
+            Kind::Cone => if j == 0 { (1.0, 0.0) } else { (self.top, self.h) },
+            _ if j == 0 => (0.0, 0.0),
+            _ if j >= m => (0.0, self.h),
+            _ => {
+                let f = -FRAC_PI_2 + std::f64::consts::PI * j as f64 / m as f64;
+                (f.cos(), self.h / 2.0 * (1.0 + f.sin()))
+            }
+        }
+    }
+
+    /// Whether ring `j` is a single point.
+    fn point(&self, j: usize) -> bool {
+        match self.kind {
+            Kind::Cone => j == 1 && self.top <= 0.0,
+            Kind::Ball => j == 0 || j >= self.rings as usize,
+            _ => false,
+        }
     }
 
     /// The angle of step `k` round the axis; round a whole circle the last step is the first.
@@ -217,8 +271,17 @@ impl Round {
         if self.h < 1.0 {
             return Some("Высота меньше единицы".into());
         }
-        if !SIDES.contains(&self.sides) {
-            return Some(format!("Сторон бывает {}", SIDES.map(|s| s.to_string()).join(", ")));
+        match self.kind {
+            Kind::Pipe | Kind::Dome if !SIDES.contains(&self.sides) => {
+                return Some(format!("Сторон бывает {}", SIDES.map(|s| s.to_string()).join(", ")));
+            }
+            Kind::Cone if !CONE_SIDES.contains(&self.sides) => {
+                return Some(format!("Сторон бывает от {} до {}", CONE_SIDES.start(), CONE_SIDES.end()));
+            }
+            Kind::Ball if !BALL_SIDES.contains(&self.sides) => {
+                return Some(format!("Сторон бывает от {} до {}", BALL_SIDES.start(), BALL_SIDES.end()));
+            }
+            _ => {}
         }
         match self.kind {
             Kind::Pipe => {
@@ -241,6 +304,19 @@ impl Round {
                 }
                 if self.wall > 0.0 && self.wall > rmin.min(self.h) - MIN_WALL {
                     return Some("Стенка толще самого купола — сделайте её тоньше или купол сплошным (0)".into());
+                }
+            }
+            Kind::Cone => {
+                if self.top > MAX_TOP {
+                    return Some(format!("Верх шире {:.0} % низа — это уже не усечённая фигура, а столб", MAX_TOP * 100.0));
+                }
+            }
+            Kind::Ball => {
+                if !BALL_RINGS.contains(&self.rings) {
+                    return Some(format!("Колец бывает от {} до {}", BALL_RINGS.start(), BALL_RINGS.end()));
+                }
+                if self.h < 2.0 * MIN_R {
+                    return Some("Шар слишком низкий — сделайте его выше".into());
                 }
             }
         }
@@ -313,8 +389,30 @@ impl Round {
                     }
                 }
             }
+            Kind::Cone | Kind::Ball => {
+                let (rx, ry) = (self.r[0], self.r[1]);
+                for j in 0..self.levels() - 1 {
+                    let mut pts = Vec::new();
+                    for jj in [j, j + 1] {
+                        let (rho, z) = self.ring(jj);
+                        if self.point(jj) {
+                            pts.push((self.frame.at([0.0, 0.0], z), Tag { outer: true, k: usize::MAX, j: jj }));
+                            continue;
+                        }
+                        for k in 0..n {
+                            pts.push((self.at(self.angle(k), rx * rho, ry * rho, z), Tag { outer: true, k, j: jj }));
+                        }
+                    }
+                    out.push(Piece { pts });
+                }
+            }
         }
         out
+    }
+
+    /// Every corner of every piece, in the world.
+    pub(crate) fn corners(&self) -> Vec<V3> {
+        self.pieces().into_iter().flat_map(|p| p.pts.into_iter().map(|q| q.0)).collect()
     }
 
     pub fn count(&self) -> usize {
@@ -322,6 +420,8 @@ impl Round {
             Kind::Pipe => self.steps(),
             Kind::Dome if self.wall <= 0.0 => self.rings as usize,
             Kind::Dome => (self.rings as usize).saturating_mul(self.sides as usize),
+            Kind::Cone => 1,
+            Kind::Ball => self.rings as usize,
         }
     }
 
@@ -333,6 +433,9 @@ impl Round {
             Kind::Dome if self.wall <= 0.0 => m.saturating_mul(n + 2).saturating_sub(1),
             Kind::Dome => self.count().saturating_mul(6).saturating_sub(n),
             Kind::Pipe => self.count().saturating_mul(6),
+            Kind::Cone => n + 1 + (self.top > 0.0) as usize,
+            // two rings end in a point
+            Kind::Ball => m.saturating_mul(n + 2).saturating_sub(2),
         }
     }
 
@@ -362,6 +465,8 @@ impl Round {
             let thin = match self.kind {
                 Kind::Pipe => "Стенка слишком тонкая для стольких сторон — сделайте её толще или сторон меньше",
                 Kind::Dome => "Кусок купола не вышел ровным — сделайте стенку тоньше, сторон или колец меньше",
+                Kind::Cone => "Фигура не вышла ровной — сделайте её шире или выше",
+                Kind::Ball => "Кусок шара не вышел ровным — сделайте шар больше или колец меньше",
             };
             let mut t = crate::reshape::solid_from_points(&pts, material, &mut fresh).ok_or(thin)?;
             if slimmest(&t) < MIN_PIECE {
@@ -383,13 +488,19 @@ impl Round {
                     // a cap of the pipe, the base of the dome, or a joint between rings
                     let j = on[0].1.j;
                     let shows = match self.kind {
-                        Kind::Pipe => true,
+                        Kind::Pipe | Kind::Cone => true,
                         Kind::Dome => j == 0,
+                        Kind::Ball => false,
                     };
                     if shows { vec![] } else { vec![("material", NODRAW.to_string())] }
                 } else if surface && !level {
                     let outer = on[0].1.outer;
-                    self.dress(&on, outer, &lengths, nn)
+                    let mut d = self.dress(&on, outer, &lengths, nn);
+                    // a pyramid shows its edges
+                    if self.kind == Kind::Cone && self.sides < 8 {
+                        d.retain(|kv| kv.0 != "smoothing_groups");
+                    }
+                    d
                 } else if step && !level {
                     // a joint between neighbours round the axis; an open pipe shows its two ends
                     let k = on.iter().map(|q| q.1.k).find(|k| *k != usize::MAX).unwrap_or(0);
@@ -422,15 +533,14 @@ impl Round {
                     None => "Стенка купола выходит тоньше единицы — сделайте купол выше, сторон или колец меньше, или сплошным (0)".into(),
                 }
             }
+            Kind::Cone => "Фигура выходит тоньше единицы — сделайте её шире, выше или сторон меньше".into(),
+            Kind::Ball => "Куски шара выходят тоньше единицы — сделайте шар больше или колец меньше".into(),
         }
     }
 
     /// Lengths round the outer and inner surface at each level up to each step, for textures that run on.
     fn arc_lengths(&self) -> Vec<[Vec<f64>; 2]> {
-        let levels = match self.kind {
-            Kind::Pipe => 2,
-            Kind::Dome => self.rings as usize + 1,
-        };
+        let levels = self.levels();
         let n = self.steps();
         (0..levels)
             .map(|j| {
@@ -459,13 +569,18 @@ impl Round {
                 let (rho, z) = if j == m { (0.0, h) } else { (r * f.cos(), h * f.sin()) };
                 self.at(self.angle(k), rho, rho, z)
             }
+            Kind::Cone | Kind::Ball => {
+                let (rho, z) = self.ring(j);
+                self.at(self.angle(k), self.r[0] * rho, self.r[1] * rho, z)
+            }
         }
     }
 
     /// Texture axes of a curved face: across along the ring, running on from the neighbour, down along the
     /// surface; seen from inside it does not come out mirrored.
     fn dress(&self, on: &[&(V3, Tag)], outer: bool, lengths: &[[Vec<f64>; 2]], n: V3) -> Vec<(&'static str, String)> {
-        let j = on.iter().map(|q| q.1.j).min().unwrap_or(0);
+        // the ring the face starts from; a point has no step round
+        let j = on.iter().filter(|q| q.1.k != usize::MAX).map(|q| q.1.j).min().unwrap_or(0);
         let k = on.iter().filter(|q| q.1.j == j && q.1.k != usize::MAX).map(|q| q.1.k).collect::<Vec<_>>();
         let (Some(&k0), Some(&k1)) = (k.iter().min(), k.iter().max()) else { return vec![("smoothing_groups", "1".into())] };
         // the step that wraps round comes last
@@ -501,10 +616,7 @@ impl Round {
             return out;
         }
         let n = self.steps();
-        let levels = match self.kind {
-            Kind::Pipe => 2,
-            Kind::Dome => self.rings as usize + 1,
-        };
+        let levels = self.levels();
         let surfaces: &[bool] = if self.wall > 0.0 { &[true, false] } else { &[true] };
         for &outer in surfaces {
             for j in 0..levels {
@@ -548,6 +660,18 @@ impl Round {
                     full - 2.0 / 3.0 * PI * r * r * h
                 }
             }
+            // the pieces' own solid: frustums over the polygon of the rings
+            Kind::Cone | Kind::Ball => {
+                let n = self.sides as f64;
+                let base = n / 2.0 * self.r[0] * self.r[1] * (TAU / n).sin();
+                (0..self.levels() - 1)
+                    .map(|j| {
+                        let ((a, za), (b, zb)) = (self.ring(j), self.ring(j + 1));
+                        let (sa, sb) = (base * a * a, base * b * b);
+                        (zb - za) / 3.0 * (sa + sb + (sa * sb).sqrt())
+                    })
+                    .sum()
+            }
         }
     }
 
@@ -560,8 +684,8 @@ impl Round {
         (share > HEAVY_SHARE).then(|| {
             let pct = crate::names::num(share * 100.0, 1);
             let what = match self.kind {
-                Kind::Pipe => "сторон",
-                Kind::Dome => "сторон или колец",
+                Kind::Pipe | Kind::Cone => "сторон",
+                Kind::Dome | Kind::Ball => "сторон или колец",
             };
             format!(
                 "Тяжёлый: {} кусков, {} сторон — {pct} % того, что сборка примет на всю карту ({} блоков, {} сторон). Меньше {what} — легче.",
@@ -581,8 +705,9 @@ fn num(v: f64) -> String {
 pub fn format(r: &Round) -> String {
     let v = |a: V3| a.map(|x| crate::brushedit::fmt(x, 9)).join(",");
     let f = &r.frame;
+    let top = if r.kind == Kind::Cone { format!(" p={}", crate::brushedit::fmt(r.top, 6)) } else { String::new() };
     format!(
-        "round1 k={} r={},{} h={} n={} m={} t={} a={} f={};{};{};{}",
+        "round1 k={} r={},{} h={} n={} m={} t={} a={}{top} f={};{};{};{}",
         r.kind.code(),
         num(r.r[0]),
         num(r.r[1]),
@@ -604,7 +729,7 @@ pub fn parse(s: &str) -> Option<Round> {
         return None;
     }
     let nums = |t: &str| t.split(',').map(|x| x.trim().parse::<f64>().ok().filter(|x| x.is_finite())).collect::<Option<Vec<f64>>>();
-    let (mut kind, mut r, mut h, mut sides, mut rings, mut wall, mut arc, mut frame) = (None, None, None, None, DEFAULT_RINGS, 0.0, 360, None);
+    let (mut kind, mut r, mut h, mut sides, mut rings, mut wall, mut arc, mut frame, mut top) = (None, None, None, None, DEFAULT_RINGS, 0.0, 360, None, 0.0);
     for tok in it {
         let (k, v) = tok.split_once('=')?;
         match k {
@@ -615,6 +740,7 @@ pub fn parse(s: &str) -> Option<Round> {
             "m" => rings = v.parse().ok()?,
             "t" => wall = v.parse().ok()?,
             "a" => arc = v.parse().ok()?,
+            "p" => top = v.parse().ok()?,
             "f" => {
                 let a: Vec<V3> = v.split(';').map(|q| nums(q).filter(|n| n.len() == 3).map(|n| [n[0], n[1], n[2]])).collect::<Option<Vec<V3>>>()?;
                 if a.len() != 4 {
@@ -625,7 +751,7 @@ pub fn parse(s: &str) -> Option<Round> {
             _ => {}
         }
     }
-    let r = Round { kind: kind?, frame: frame?, r: r?, h: h?, sides: sides?, rings, wall, arc };
+    let r = Round { kind: kind?, frame: frame?, r: r?, h: h?, sides: sides?, rings, wall, arc, top };
     let f = &r.frame;
     let unit_axes = [f.u, f.v, f.n].iter().all(|a| (dot(*a, *a) - 1.0).abs() < 1e-3);
     (r.sane() && unit_axes && r.r[0] > 0.0 && r.r[1] > 0.0 && r.h > 0.0 && r.wall >= 0.0).then_some(r)
@@ -638,12 +764,12 @@ pub fn recipe_of(kv: &[(String, String)]) -> Option<Round> {
 
 /// Whether a brush entity is an outline or a round block still made from its recipe.
 pub fn shaped(kv: &[(String, String)]) -> bool {
-    crate::polyblock::recipe_of(kv).is_some() || recipe_of(kv).is_some()
+    crate::polyblock::recipe_of(kv).is_some() || recipe_of(kv).is_some() || kv.iter().any(|(k, v)| k == crate::textblock::KEY && v != crate::textblock::PLAIN)
 }
 
 /// The entity's block is cut or reshaped: it keeps its pieces but no longer its recipe.
 pub fn make_plain(h: &mut crate::doc::Head) {
-    for key in [crate::polyblock::KEY, KEY] {
+    for key in [crate::polyblock::KEY, KEY, crate::figure::KEY, crate::textblock::KEY] {
         if h.get(key).is_some() {
             h.set(key, crate::polyblock::PLAIN.to_string());
         }

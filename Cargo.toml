@@ -17,6 +17,8 @@ memtrace = []
 bevy = { version = "0.19.1", features = ["wav", "mp3"] }
 bevy_egui = "0.42"
 source-vmf = "0.6.1"
+# glyph outlines for «Надпись»; the same version egui already pulls in
+ttf-parser = "0.25"
 source-vpk = "0.6.1"
 source-vtf = "0.6.1"
 source-mdl = "0.6.1"

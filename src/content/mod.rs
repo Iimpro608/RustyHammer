@@ -10,6 +10,7 @@ pub mod sendpack;
 pub mod share;
 pub mod vtf;
 pub mod windows;
+pub mod colors;
 pub mod workshop;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1759,6 +1760,21 @@ pub fn starter_windows(world: &mut World) -> Result<Vec<(String, &'static str, b
         remount(world);
     }
     Ok(made.into_iter().map(|(m, k)| (m, k.title, k.lit)).collect())
+}
+
+/// The plain paints (drawn once into «Мои текстуры»): material, title.
+pub fn starter_colors(world: &mut World) -> Result<Vec<(String, &'static str)>, String> {
+    let (pack, folder) = library::ensure_mine()?;
+    let made = colors::ensure(&pack.dir, &folder)?;
+    let fresh = made.iter().any(|(m, p)| library::note_of(m).is_none_or(|n| n.title != p.title));
+    if fresh {
+        for (m, p) in &made {
+            library::set_texture(&pack.id, m, library::TexNote { title: p.title.into(), fit: false })?;
+        }
+        library::recount(&pack.id)?;
+        remount(world);
+    }
+    Ok(made.into_iter().map(|(m, p)| (m, p.title)).collect())
 }
 
 pub fn packs_json() -> Value {

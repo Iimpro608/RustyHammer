@@ -1540,6 +1540,31 @@ pub fn tex_size(world: &World, material: &str) -> (u32, u32) {
     world.get_resource::<Brushes>().and_then(|b| b.ctx.sizes.get(&n).copied()).unwrap_or((512, 512))
 }
 
+/// A material whose file came (back) after the map was drawn without it: loaded now, and what was drawn with the
+/// stand-in is drawn with it.
+pub fn material_arrived(world: &mut World, material: &str) {
+    let n = crate::vfs::normalize(material);
+    world.resource_mut::<Brushes>().ctx.known.remove(&n);
+    world.resource_mut::<Lib>().mats.remove(&n);
+    if !ensure_material(world, &n) {
+        return;
+    }
+    let Some(h) = world.resource::<Lib>().mats.get(&n).cloned() else { return };
+    let mut q = world.query::<(&WorldChunk, &mut MeshMaterial3d<WfMaterial>)>();
+    for (c, mut m) in q.iter_mut(world) {
+        if c.0.0 == n {
+            m.0 = h.clone();
+        }
+    }
+    let live: Vec<u64> = {
+        let b = world.resource::<Brushes>();
+        b.live.keys().copied().filter(|id| b.faces(*id).into_iter().flatten().any(|(k, _)| k.0 == n)).collect()
+    };
+    for id in live {
+        respawn(world, id);
+    }
+}
+
 /// Makes a material usable on brushes: loaded for drawing and with its texture size for mapping.
 /// False when the game has no such material.
 pub fn ensure_material(world: &mut World, material: &str) -> bool {

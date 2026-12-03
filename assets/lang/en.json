@@ -2679,7 +2679,7 @@
 "тени от луны и {} {}": "shadows from the moon and {0} {1}",
 "тени только от луны: с тенями {} {} кадр был слишком долгим": "shadows from the moon only: with shadows from {0} {1} the frame took too long",
 "тени от луны и {} {} из {}: с большим числом кадр слишком долгий": "shadows from the moon and {0} {1} of {2}: with more the frame takes too long",
-"{} · {} света, без отражённого: в домах темнее, чем после сборки": "{0} · {1} of light, no bounced light: houses are darker than after a build",
+"{} · {} света, без отражённого: в домах темнее, чем после сборки": "{0} · {1}, no bounced light: houses are darker than after a build",
 "читаю свет сборки…": "reading the build light…",
 "неизвестно когда": "unknown when",
 "свет сборки {} {}": "build light {0} {1}",

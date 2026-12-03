@@ -30,10 +30,15 @@ Branch `en` (worktree `wfedit-en`), from `integration` 4dab455.
      are put in; mouse chips have English labels (LMB / RMB / wheel). A chip laid out without `fill` is turned
      back into its token by the hook (`mouse::unfill`).
   3. `lang::plural` — the three plural helpers ask the dictionary for the English pair.
-- **Matching** (`lang::translate`, memoised per string): exact entry → chips as tokens → line by line →
-  decoration stripped (icons, bullets, `:`, `…`) → `format!` patterns (blanks matched, each filled part
-  translated on its own, `{0|one|other}` for English plurals, numbers and names kept) → a trailing
-  `(…)` alone → split at ` · `, `. `, ` — `, `; `, `: `, `, ` and each part alone. Not found → Russian.
+- **Matching** (`lang::translate`, memoised per string): exact entry (also the same words lower-cased inside a
+  sentence or as an upper-case heading) → chips as tokens → a `format!` pattern of the whole text (blanks
+  matched lazily and greedily; each filled part translated on its own; `{0|one|other}` for English plurals;
+  blanks side by side `{}{}` load as one when the English keeps them together) → line by line → decoration
+  stripped (icons, bullets, numbers, `:`, `…`) → a trailing `(…)` alone → split at every ` · `, `. `, ` — `,
+  `; `, `: `, `, ` outside quotes and each part alone. A loose pattern (few Russian letters of its own) only
+  counts when nothing Russian is left. Not found → Russian.
+- **A word with two meanings** gets a place: `lang::tr_in("Отменить", "сборка")` reads «Отменить@сборка»
+  (Cancel on a running build; Undo elsewhere).
 - **Language setting**: «Язык / Language» first on «Настройки → Общее», Русский / English, applied at once
   (the next frame lays out in the new language), saved as `lang` in settings.json — the field is left out of
   the file while unset, so the control port's `settings` stays as before. First start: saved choice → `WF_LANG`
@@ -44,13 +49,17 @@ Branch `en` (worktree `wfedit-en`), from `integration` 4dab455.
 
 ## What it cannot catch (and what is done about it)
 
-- Text built by gluing pieces (`push_str`, `+`) that no single key covers: the separator split catches most;
-  the rest shows in the Cyrillic walk and gets a hand entry.
-- Text cut to fit by the code before egui sees it (an elided name): the cut Russian has no entry.
-- A blank between two blanks with nothing between them (`{}{}`): skipped (cannot be split).
-- Native dialogs: wrapped with `lang::tr` by hand (25 literals). Search: the settings search also matches the
-  English labels; other searches (catalogue tags, command search) match Russian words only — not covered.
-- User data (map names, typed names) stays as typed; a user name that equals a dictionary key is translated.
+- Text glued from pieces no key covers: the separator split catches most; the rest shows in the Russian-free
+  walk and gets a hand entry. Every walked screen is clean now; screens no walk reaches are covered only by the
+  dictionary (0 strings missing), not by a run.
+- Same Russian, two meanings: one English per key unless the site uses `tr_in` (done for the build's cancel).
+- A pattern whose blanks sit around words it shares with its fillers can split at the wrong place
+  («Пара {} {}» over a name with a space): the split that leaves no Russian wins; not seen on the walked screens.
+- Status lines filled in one language stay so until replaced after a switch (one line, gone at the next action).
+- Search: settings, command search and the guide match English words in English; catalogue tags and the
+  sound list match Russian words only.
+- User data (map names, typed names, peers' names) stays as typed, except a name that equals a dictionary key.
+- 130 strings stay Russian on purpose (data the code matches against, file names, the language's own name).
 
 ## Tools
 
@@ -59,12 +68,34 @@ Branch `en` (worktree `wfedit-en`), from `integration` 4dab455.
 - `text_fit.py` with `WF_LANG=en` — also collects every painted text with Russian letters on every walked
   screen into `WF_SHOTS/cyrillic.json` and fails on them (exceptions: the language names, user data).
 
+## Numbers (dictionary at the last commit)
+
+- Interface strings 7 710 (9 971 sites, 1 232 patterns): translated 7 580, kept Russian on purpose 130,
+  missing 0. Plural triples 42 / 42. Entries in en.json: 8 119 text (with the pending branches' 406 new
+  strings and «Отменить@сборка»), 44 plural.
+
+## Proof (build of the branch, sandbox `en\sbux`, own port, real input)
+
+| check | result |
+|---|---|
+| `text_fit` English, 1280x800, scale 1.0 / 1.25 / 1.5 — no overflow, no Russian on 46 walked places | green / green / green |
+| lessons in English to the end: look (25 checks), place (19), blocks (20); Russian painted at their frames | green; none (only the search word the check types) |
+| `text_fit` Russian 1280x800 | green |
+| `ux_settings` Russian 1280x800 | green (61) |
+| Russian on the control port, same steps on 4dab455 and on this branch (start, 4 menus, settings, limits, guide, 3 modes): painted lines and every named rect | identical, except the frame counter and the new «Язык / Language» row in «Настройки» |
+| settings.json after a Russian run | byte-for-byte the same as on 4dab455 |
+| `cargo test` | 640 passed |
+
+Not run: the other ux_* checks in Russian (the change is the hook, which returns at once in Russian, plus the
+settings row covered by `ux_settings`), the walks at 1600x900 in English, the game.
+
 ## Status
 
 - [x] measured, design
-- [ ] mechanism + setting builds, first screens in English
-- [ ] extraction tool + Cyrillic check
-- [ ] dictionary (integration), lessons
-- [ ] pending branches' strings
-- [ ] layout at 1.0 / 1.25 / 1.5 in English
-- [ ] Russian checks unchanged, lessons in English, reviews
+- [x] mechanism + setting builds, first screens in English
+- [x] extraction tool + Russian-free walk
+- [x] dictionary (integration), lessons; pending branches' strings
+- [x] layout at 1.0 / 1.25 / 1.5 in English (no overflow found: shorter words did it)
+- [x] Russian unchanged, lessons in English, language review (8 parts) and code review — confirmed points fixed
+
+Next: when a pending branch lands, `python scripts/i18n.py missing` lists what it adds that the dictionary lacks.

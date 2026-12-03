@@ -76,7 +76,14 @@ Plain, friendly English for someone who has never made a map. Short imperative b
 | вода, туман, небо, погода | water, fog, sky, weather | |
 | дорога | road | |
 | выделение, выбрать | selection, select | |
-| отменить / вернуть | undo / redo | |
+| отменить / вернуть | undo / redo | «Отменить» on a running build: Cancel (`Отменить@сборка`) |
+| «Показать» | “Show” | flies to the selection, and shows hidden things |
+| «Повторить» | “Retry” | |
+| «Вернуть к этому виду» | “Back to this state” | history of an object |
+| Esc — хватит | Esc — done | |
+| окраска (модели) | skin | |
+| служебный блок, служебная грань | helper block, helper face | |
+| размыть / обветрить (кисть земли) | soften / erode | |
 | сетка, привязка к сетке | grid, snap to grid | |
 | вид, вид сверху | view, top view | |
 | подсказка | hint | |
@@ -88,3 +95,6 @@ Plain, friendly English for someone who has never made a map. Short imperative b
 | общая правка, «Править вместе» | shared editing, “Edit together” | |
 | автокопия | auto-backup | |
 | ЛКМ / ПКМ / колесо | LMB / RMB / wheel | mouse chips |
+
+A word with two meanings in Russian gets a place: the code asks `lang::tr_in("Отменить", "сборка")`, the
+dictionary holds «Отменить@сборка»; without that entry it falls back to the plain word.

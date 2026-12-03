@@ -297,35 +297,45 @@ fn translate(s: &str, depth: u8) -> Option<String> {
     }
     // text put together from sentences or parts: each part alone
     for sep in [" · ", ". ", " — ", "; ", ": ", ", "] {
-        if let Some((a, b)) = split_once_outside_quotes(s, sep) {
-            let ta = has_cyrillic(a).then(|| translate(a, depth + 1)).flatten();
-            let tb = has_cyrillic(b).then(|| translate(b, depth + 1)).flatten();
-            if ta.is_some() || tb.is_some() {
-                let a = ta.unwrap_or_else(|| a.to_string());
-                let b = tb.unwrap_or_else(|| b.to_string());
-                return Some(format!("{a}{sep}{b}"));
-            }
+        let parts = split_outside_quotes(s, sep);
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut any = false;
+        let out: Vec<String> = parts
+            .iter()
+            .map(|p| match has_cyrillic(p).then(|| translate(p, depth + 1)).flatten() {
+                Some(t) => {
+                    any = true;
+                    t
+                }
+                None => p.to_string(),
+            })
+            .collect();
+        if any {
+            return Some(out.join(sep));
         }
     }
     None
 }
 
-fn split_once_outside_quotes<'a>(s: &'a str, sep: &str) -> Option<(&'a str, &'a str)> {
-    let mut level = 0i32;
+/// `s` cut at every `sep` that is not inside «…» or “…”; empty pieces stay with their neighbour.
+fn split_outside_quotes<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let (mut level, mut from) = (0i32, 0usize);
     for (i, c) in s.char_indices() {
         match c {
             '«' | '“' => level += 1,
             '»' | '”' => level -= 1,
             _ => {}
         }
-        if level <= 0 && s[i..].starts_with(sep) {
-            let (a, b) = (&s[..i], &s[i + sep.len()..]);
-            if !a.trim().is_empty() && !b.trim().is_empty() {
-                return Some((a, b));
-            }
+        if level <= 0 && i >= from && s[i..].starts_with(sep) && !s[from..i].trim().is_empty() && !s[i + sep.len()..].trim().is_empty() {
+            out.push(&s[from..i]);
+            from = i + sep.len();
         }
     }
-    None
+    out.push(&s[from..]);
+    out
 }
 
 fn is_decor(c: char) -> bool {
@@ -346,34 +356,63 @@ fn split_decor(s: &str) -> (&str, &str, &str) {
 
 fn by_pattern(d: &Dict, s: &str, depth: u8) -> Option<String> {
     for p in &d.pats {
-        if let Some(caps) = match_pieces(&p.pieces, s) {
-            let t = fill_en(&p.en, &caps, depth);
-            if p.cyr >= 6 || !has_cyrillic(&t) {
-                return Some(t);
+        // the first and the last place a short piece between two blanks can be: «Лимиты: {} {}%» over
+        // «Лимиты: размер карты 97%» splits right only at the last space
+        let mut found = None;
+        for greedy in [false, true] {
+            if let Some(caps) = match_pieces(&p.pieces, s, greedy) {
+                let t = fill_en(&p.en, &caps, depth);
+                if !has_cyrillic(&t) {
+                    return Some(t);
+                }
+                found.get_or_insert(t);
             }
+        }
+        if let Some(t) = found.filter(|_| p.cyr >= 6) {
+            return Some(t);
         }
     }
     None
 }
 
-fn match_pieces<'a>(pieces: &[String], s: &'a str) -> Option<Vec<&'a str>> {
+fn match_pieces<'a>(pieces: &[String], s: &'a str, greedy: bool) -> Option<Vec<&'a str>> {
     let first = &pieces[0];
     let last = &pieces[pieces.len() - 1];
     if !s.starts_with(first.as_str()) || s.len() < first.len() + last.len() || !s.ends_with(last.as_str()) {
         return None;
     }
-    let mut caps = Vec::with_capacity(pieces.len() - 1);
-    let mut at = first.len();
-    let end = s.len() - last.len();
-    for mid in &pieces[1..pieces.len() - 1] {
-        let rel = s.get(at..end)?.find(mid.as_str())?;
-        caps.push(&s[at..at + rel]);
-        at += rel + mid.len();
+    let (lo, hi) = (first.len(), s.len() - last.len());
+    let mids = &pieces[1..pieces.len() - 1];
+    let mut spans = Vec::with_capacity(mids.len());
+    if greedy {
+        let mut end = hi;
+        for mid in mids.iter().rev() {
+            let at = lo + s.get(lo..end)?.rfind(mid.as_str())?;
+            spans.push((at, at + mid.len()));
+            end = at;
+        }
+        spans.reverse();
+    } else {
+        let mut at = lo;
+        for mid in mids {
+            let st = at + s.get(at..hi)?.find(mid.as_str())?;
+            spans.push((st, st + mid.len()));
+            at = st + mid.len();
+        }
     }
-    if at > end {
+    let mut caps = Vec::with_capacity(pieces.len() - 1);
+    let mut prev = lo;
+    for (a, b) in spans {
+        if a < prev {
+            return None;
+        }
+        caps.push(&s[prev..a]);
+        prev = b;
+    }
+    if prev > hi {
         return None;
     }
-    caps.push(&s[at..end]);
+    caps.push(&s[prev..hi]);
     // a blank holds something: an empty capture means the literal around it matched by chance
     if caps.iter().any(|c| c.is_empty()) {
         return None;
@@ -507,14 +546,16 @@ mod tests {
         assert_eq!(by_pattern(&d, "Выделено 3 из 1", 0).unwrap(), "3 of 1 thing selected");
         assert_eq!(by_pattern(&d, "Выделено 3 из 21", 0).unwrap(), "3 of 21 things selected");
         assert!(by_pattern(&d, "Выделено  из 2", 0).is_none());
-        assert_eq!(match_pieces(&d.pats.iter().find(|p| p.en.starts_with("Group")).unwrap().pieces, "Группа «Дом»").unwrap(), vec!["Дом"]);
+        assert_eq!(match_pieces(&d.pats.iter().find(|p| p.en.starts_with("Group")).unwrap().pieces, "Группа «Дом»", false).unwrap(), vec!["Дом"]);
+        let d = with(r#"{"text": {"Лимиты: {} {}%": "Limits: {0} {1}%", "Размер карты": "Map size"}}"#);
+        assert_eq!(by_pattern(&d, "Лимиты: размер карты 97%", 0).unwrap(), "Limits: map size 97%");
     }
 
     #[test]
     fn decoration_is_kept_around_the_words() {
         assert_eq!(split_decor("  • Блоки: "), ("  • ", "Блоки", ": "));
         assert_eq!(split_decor("…"), ("…", "", ""));
-        assert_eq!(split_once_outside_quotes("Окно «А. Б» открыто. Дальше", ". "), Some(("Окно «А. Б» открыто", "Дальше")));
+        assert_eq!(split_outside_quotes("Окно «А. Б» открыто. Дальше. Ещё", ". "), vec!["Окно «А. Б» открыто", "Дальше", "Ещё"]);
     }
 
     #[test]

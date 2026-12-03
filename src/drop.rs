@@ -577,6 +577,17 @@ fn now_of(run: &Run, b: &Body) -> Transform {
     Transform { translation: Vec3::from_array(p) * INCH, rotation: Quat::from_array(q).normalize(), scale: b.start.scale }
 }
 
+pub(crate) fn stop_preview(world: &mut World) -> bool {
+    let Some(run) = world.get_resource_mut::<Dropping>().and_then(|mut d| d.run.take()) else { return false };
+    for b in &run.bodies {
+        if let Some(e) = world.resource::<Editor>().doc.get(b.id) {
+            let tf = editor::ent_transform(e);
+            show(world, b.id, tf);
+        }
+    }
+    true
+}
+
 fn cancel(world: &mut World) {
     let Some(run) = world.resource_mut::<Dropping>().run.take() else { return };
     for b in &run.bodies {

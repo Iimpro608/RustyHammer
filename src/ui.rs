@@ -348,6 +348,10 @@ impl UiState {
     }
 
 
+    pub(crate) fn refresh_card(&mut self) {
+        self.num.id = u64::MAX;
+    }
+
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
         self.hd.drag.is_some()
@@ -1629,6 +1633,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     frame::top(world);
     keypanel::update(world);
     let tool = world.resource::<UiState>().tool.clone();
+    if crate::collab::client::viewer(world) && !matches!(tool, Tool::Select | Tool::Measure | Tool::Figure) {
+        modebar::put_down_edits(world);
+        crate::collab::client::viewer_refusal(world);
+        return;
+    }
     let place_model = match &tool {
         Tool::Place(m) => Some(m.clone()),
         _ => None,
@@ -2672,6 +2681,7 @@ fn sound_tidy(world: &mut World) {
 #[allow(clippy::too_many_arguments)]
 fn ui_system(
     mut contexts: EguiContexts,
+    mut collab: ResMut<crate::collab::client::Collab>,
     mut ui_st: ResMut<UiState>,
     mut actions: ResMut<Actions>,
     world_res: WorldRes,
@@ -3925,6 +3935,12 @@ fn ui_system(
         };
         let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
         ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[])), brush_set.as_deref(), view_rect, top.as_mut());
+        if collab.viewer() && u.extra.ortho.editing() {
+            u.extra.ortho.drop_drags();
+            if collab.refuse_viewer() {
+                modebar::say_ui(u, crate::collab::client::VIEWER_TEXT.into(), None);
+            }
+        }
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);

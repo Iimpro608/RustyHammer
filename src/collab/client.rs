@@ -188,6 +188,7 @@ pub struct Collab {
     // Replies have no request id. Even People and Upload can get AdminDone if the owner's role changed.
     admin_requests: VecDeque<AdminRequest>,
     role_notice: Option<Instant>,
+    pub viewer_refused: u64,
     code: String,
     pub name: String,
     /// The shared map's file name on the server.
@@ -221,6 +222,7 @@ pub struct Collab {
     replay: Vec<Item>,
     lease: Option<[u64; 2]>,
     lease_asked: bool,
+    awaiting_edit_lease: bool,
     /// The last change from the server this editor had when it began the changes not sent yet.
     base: Option<u64>,
     /// The document this connection set up (its epoch): ranges and change keeping are on it.
@@ -266,6 +268,7 @@ impl Default for Collab {
             journal_requests: VecDeque::new(),
             admin_requests: VecDeque::new(),
             role_notice: None,
+            viewer_refused: 0,
             code: String::new(),
             name: String::new(),
             map_name: String::new(),
@@ -290,6 +293,7 @@ impl Default for Collab {
             replay: Vec::new(),
             lease: None,
             lease_asked: false,
+            awaiting_edit_lease: false,
             base: None,
             doc_epoch: None,
             notes: VecDeque::new(),
@@ -312,6 +316,19 @@ impl Default for Collab {
 }
 
 impl Collab {
+    pub fn viewer(&self) -> bool {
+        (self.role == Role::Viewer || self.awaiting_edit_lease) && !matches!(self.phase, Phase::Off | Phase::Refused | Phase::NoMap)
+    }
+
+    pub(crate) fn refuse_viewer(&mut self) -> bool {
+        self.viewer_refused += 1;
+        if self.role_notice.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return false;
+        }
+        self.role_notice = Some(Instant::now());
+        true
+    }
+
     fn author(&self) -> &str {
         if self.mode == Mode::Accounts {
             if let Some(account) = self.me.as_ref().map(|p| p.user.as_str()).filter(|s| !s.is_empty()) {
@@ -429,10 +446,29 @@ pub fn active(world: &World) -> bool {
 }
 
 static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static VIEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn viewer() -> bool {
-    VIEWER.load(std::sync::atomic::Ordering::Relaxed)
+pub fn viewer(world: &World) -> bool {
+    world.get_resource::<Collab>().is_some_and(Collab::viewer)
+}
+
+pub const VIEWER_TEXT: &str = "Вы зритель: менять карту нельзя. Попросите хозяина сделать вас редактором.";
+
+pub fn viewer_refusal(world: &mut World) {
+    let show = world.resource_mut::<Collab>().refuse_viewer();
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        u.refresh_card();
+        if show {
+            crate::ui::modebar::say_ui(&mut u, VIEWER_TEXT.into(), None);
+        }
+    }
+}
+
+pub(crate) fn allow_edit(world: &mut World) -> Result<(), String> {
+    if viewer(world) {
+        viewer_refusal(world);
+        return Err(VIEWER_TEXT.into());
+    }
+    Ok(())
 }
 
 /// [`active`] for code that has no world at hand.
@@ -452,6 +488,86 @@ pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
         Cmd::TerrainNew | Cmd::TerrainImage => Some("Рельеф"),
         Cmd::ToolDecal => Some("Наклейка"),
         _ => None,
+    }
+}
+
+pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
+    use crate::cmds::Cmd::*;
+    viewer(world) && match c {
+        Undo | Redo => !crate::hidden::hide_step(world, c == Redo),
+        ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | ToolTerrain |
+        ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolLadder | ToolDecal |
+        Hollow | MergeBrushes | SubtractBrush | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
+        AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
+        Paste | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
+        FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
+        ToolSelect | ToolMeasure | ToolFigure | Build | Focus | Hide | ShowAll | Isolate | Copy | SameModel | InRadius |
+        Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | WorldPanel | LitGame |
+        GroupThings | GroupBuild | GroupGround | GroupLight | GroupGame | Legend | Settings | Help | Keys | Palette | Stats |
+        Heavy | Limits | OptHidden | OptDetail | OptPortal | OptFade | Problems | History | Checkpoint | Bookmark | Search |
+        Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | Markers | Daylight |
+        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About => false,
+    }
+}
+
+pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
+    use crate::actions::Action::*;
+    use crate::app::{AppReq, DialogKind};
+    use crate::mech::MechReq;
+    if !viewer(world) {
+        return false;
+    }
+    match a {
+        Undo | Redo => !crate::hidden::hide_step(world, matches!(a, Redo)),
+        Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
+        Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
+        CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
+        Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) => true,
+        Save { path } => path.is_none(),
+        Repeat { info, .. } => !info,
+        Restore { apply } => *apply,
+        Problems { fix, .. } => fix.is_some(),
+        History { goto } => goto.is_some(),
+        Variant { restore, .. } => restore.is_some(),
+        Populate { op, .. } => op == "apply",
+        Tool { name, .. } => !matches!(name.as_str(), "select" | "measure" | "figure"),
+        Brush(r) => !matches!(r.op.as_str(), "info" | "text" | "corners" | "select" | "clear" | "grow" | "shrink" | "take_along" |
+            "select_named" | "split_mode" | "split" | "cutter_swap" | "ask_cancel" | "hide" | "show" | "show_all"),
+        Water(r) => !matches!(r.op.as_str(), "info" | "select") && !(r.op == "draw" && r.on == Some(false)),
+        Shape(r) => !matches!(r.op.as_str(), "info" | "look" | "probe" | "cancel" | "draw_mat" | "pop"),
+        Objhist(r) => r.op == "restore",
+        World(r) => !matches!(r.op.as_str(), "info" | "overview" | "skies" | "zones" | "holes" | "listen" | "zone_pick"),
+        Disp(r) => !matches!(r.op.as_str(), "" | "info" | "palette" | "power" | "auto" | "shapes" | "path" | "seams") && !(r.op == "draw" && r.on == Some(false)),
+        Face(r) => !matches!(r.op.as_str(), "info" | "select" | "clear" | "count" | "eyedrop" | "replace_from"),
+        House(r) => match r.op.as_str() {
+            "info" | "settings" | "stale" | "select" | "rebuild_preview" | "screen" | "ray_at" | "gap" | "ground_z" | "cancel" => false,
+            "wall" | "arch" | "room" | "slab" | "move_wall" | "opening" | "move_opening" | "remove_opening" | "roof" | "stair" |
+            "fence" | "hole" | "remove_hole" | "move_hole" | "ladder_hatch" | "roof_hole" | "move_roof_hole" | "remove_roof_hole" |
+            "drop_roof_holes" | "tower" | "ramp" | "gate" | "remove_gate" | "copy_house" | "house" | "edit" => !r.dry,
+            _ => true,
+        },
+        Opt(r) => matches!(r.op.as_str(), "disp_apply" | "hidden_apply" | "hidden_restore" | "detail_apply" | "fade_apply" | "fade_clear" | "portal_apply"),
+        Cordon(r) => !matches!(r.op.as_str(), "info" | "show" | "choose") && !(r.op == "edit" && r.on == Some(false)),
+        Bounds(r) => r.lo.is_some() || r.hi.is_some() || r.top.is_some(),
+        Heightmap(r) => r.op == "create",
+        Io(r) => !matches!(r, crate::outputs::IoReq::Get { .. } | crate::outputs::IoReq::List),
+        Mech(r) => !matches!(r, MechReq::Ropes | MechReq::SideMats { .. } | MechReq::LadderPlan { .. } | MechReq::SetView { .. } |
+            MechReq::Sets | MechReq::Links { .. } | MechReq::Owner { .. } | MechReq::Broken | MechReq::Preview { .. } | MechReq::Counts { .. } | MechReq::Select { .. }),
+        Game(r) => matches!(r, crate::gameobj::GameReq::Zone { .. }),
+        Prefab(r) => matches!(r, crate::prefab::PrefabReq::Place { .. }),
+        Drop(r) => matches!(r, crate::drop::DropReq::Start { .. } | crate::drop::DropReq::Scatter { .. }),
+        Decal(r) => !matches!(r.op.as_str(), "info" | "materials"),
+        Collab(r) => edits_shared_map(r),
+        App(r) => matches!(r, AppReq::Dialog { kind: DialogKind::Import } | AppReq::DialogResult { kind: DialogKind::Import, path: Some(_) }),
+        Backups(r) => matches!(r, crate::app::history::BackupsReq::Restore { .. }),
+        Assets(r) => matches!(r, crate::content::AssetsReq::PastePicture { .. }),
+        Status | Perf { .. } | Camera { .. } | Shot { .. } | WindowShot { .. } | Open { .. } | Build { .. } | List { .. } |
+        Select { .. } | Raycast { .. } | Hide { .. } | Show { .. } | Focus { .. } | Teleport { .. } | Layers { .. } |
+        SelectLike { .. } | Copy { .. } | Measure { .. } | Figure { .. } | Minimap { .. } | Goto { .. } | Env { .. } |
+        CrashTest { .. } | View { .. } | Catalog { .. } | Favorite { .. } | Thumbs { .. } | Settings { .. } | Tags { .. } |
+        Sound { .. } | Where { .. } | Stats { .. } | Limits { .. } | Bookmark { .. } | Kit { .. } | Isolate | Ui(_) |
+        Compile(_) | Input { .. } | SaveAs(_) | Recent(_) | Project(_) | SaveVersion(_) | ExportVmf(_) | Explain { .. } |
+        NewMap(_) | BuildSettings { .. } | Visgroups(_) | Foreign { .. } | Leak(_) | Ready(_) | Cubemaps(_) | SendPack(_) | Quit => false,
     }
 }
 
@@ -660,8 +776,19 @@ fn link(reader: impl Read + Send + 'static, mut writer: impl Write + Send + 'sta
     Ok(Connected::Ready(link))
 }
 
+fn edits_shared_map(req: &CollabReq) -> bool {
+    matches!(req, CollabReq::Save | CollabReq::Upload { .. } | CollabReq::UploadOpen | CollabReq::Admin { act: AdminAct::Revert { .. } })
+}
+
 /// Control-port and UI requests.
 pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
+    if viewer(world) {
+        rollback_viewer(world);
+        if edits_shared_map(&req) {
+            viewer_refusal(world);
+            return Err(VIEWER_TEXT.into());
+        }
+    }
     match req {
         CollabReq::Join { addr, code, name } => {
             let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(default_name);
@@ -749,7 +876,6 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             let was = std::mem::take(&mut *world.resource_mut::<Collab>());
             was.send(&ToServer::Bye);
             crate::objhist::set_author(None);
-            VIEWER.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(ed) = world.get_resource_mut::<Editor>() {
                 let mut ed = ed;
                 ed.doc.track_net(false);
@@ -888,6 +1014,7 @@ pub fn fingerprint_words(fingerprint: &str) -> (String, String) {
 }
 
 pub fn request_save(world: &mut World) -> Result<Value, String> {
+    allow_edit(world)?;
     let c = world.resource::<Collab>();
     if c.phase != Phase::Live {
         return Err("Нет связи с сервером общей правки: сохранить сейчас нельзя. Изменения не пропадут — они уйдут на сервер, когда связь вернётся".into());
@@ -949,7 +1076,7 @@ pub fn status(world: &World) -> Value {
         "map": ed.map(|e| e.doc.path.display().to_string()),
     });
     let server = json!({
-        "mode": c.mode, "server_name": c.server_name, "role": c.role, "viewer": viewer(),
+        "mode": c.mode, "server_name": c.server_name, "role": c.role, "viewer": viewer(world), "viewer_refused": c.viewer_refused,
         "trust": trust, "servers": servers,
         "journal": {"entries": entries, "more": c.journal.more, "asked": c.journal.asked},
         "people": c.people,
@@ -1074,11 +1201,13 @@ pub fn pump(world: &mut World) {
     let phase = world.resource::<Collab>().phase;
     if phase == Phase::Live {
         flush(world, false);
-        if world.resource::<Collab>().role.can_edit() {
+        if !viewer(world) {
             watch_holds(world);
             watch_moving(world);
         }
         watch_look(world);
+    } else if viewer(world) {
+        rollback_viewer(world);
     }
     if matches!(phase, Phase::Live | Phase::NoMap) {
         let silent = {
@@ -1099,7 +1228,6 @@ pub fn pump(world: &mut World) {
         lost(world, "сервер молчит");
     }
     let mut c = world.resource_mut::<Collab>();
-    VIEWER.store(c.phase == Phase::Live && c.role == Role::Viewer, std::sync::atomic::Ordering::Relaxed);
     if c.phase == Phase::Lost && c.connecting.is_none() && c.retry_at.is_some_and(|t| Instant::now() >= t) {
         c.retry_at = None;
         c.open_link();
@@ -1194,6 +1322,38 @@ fn version_refusal(build: &str) -> String {
     format!("На сервере версия {build}, у вас {}: нужна та же версия Rusty Hammer, что на сервере ({build}).", proto::build())
 }
 
+fn enter_viewer(world: &mut World, same_map: bool) {
+    let falling = crate::drop::stop_preview(world);
+    let dragging = crate::ui::modebar::put_down_edits(world);
+    let mut c = world.resource_mut::<Collab>();
+    c.base = None;
+    c.sent_keys.clear();
+    // Several unconfirmed moves of one thing share the before-state of the earliest move.
+    let mut undo = BTreeMap::new();
+    for mut it in c.sent.drain(..).flat_map(|s| s.items) {
+        std::mem::swap(&mut it.before, &mut it.after);
+        undo.entry(it.key.clone()).or_insert(it);
+    }
+    if let Some(mut ed) = world.get_resource_mut::<Editor>() {
+        for (key, before, after) in ed.doc.take_net() {
+            undo.entry(key.clone()).or_insert(Item { key, before: after, after: before });
+        }
+    }
+    if !undo.is_empty() {
+        let items: Vec<_> = undo.into_values().collect();
+        apply_states(world, &items, Source::Rollback);
+        // A remote edit of an unconfirmed key may have been skipped before the role changed.
+        if same_map {
+            for batch in items.chunks(proto::MAX_ITEMS) {
+                world.resource::<Collab>().send(&ToServer::Facts { keys: batch.iter().map(|it| it.key.clone()).collect() });
+            }
+        }
+        viewer_refusal(world);
+    } else if dragging || falling {
+        viewer_refusal(world);
+    }
+}
+
 fn role_changed(world: &mut World, role: Role) {
     let text = format!("Ваша роль теперь: {}.", role.word());
     let mut c = world.resource_mut::<Collab>();
@@ -1233,6 +1393,10 @@ fn on_msg(world: &mut World, m: ToClient) {
     if phase == Phase::Loading && !matches!(m, ToClient::Ping | ToClient::Refuse { .. }) {
         world.resource_mut::<Collab>().waiting.push(m);
         return;
+    }
+    // A local viewer edit must be gone before an incoming change of the same thing or a promotion.
+    if viewer(world) {
+        rollback_viewer(world);
     }
     match m {
         ToClient::Challenge { proto: p, build, nonce, map, mode, server_name } => {
@@ -1299,6 +1463,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 c.my_holds.clear();
                 c.line = line;
                 c.lease = (lease != [0, 0]).then_some(lease);
+                c.awaiting_edit_lease = false;
                 c.lease_asked = false;
                 if !packs.is_empty() {
                     let names: Vec<String> = packs.iter().take(8).map(|p| sanitize(&p.name, 32)).collect();
@@ -1307,6 +1472,9 @@ fn on_msg(world: &mut World, m: ToClient) {
                 if c.lost_since.take().is_some() {
                     c.note("связь вернулась");
                 }
+            }
+            if you.role == Role::Viewer {
+                enter_viewer(world, caught_up.is_some());
             }
             match caught_up {
                 Some(cu) => {
@@ -1328,8 +1496,13 @@ fn on_msg(world: &mut World, m: ToClient) {
                         crate::objhist::set_author(Some(c.author().to_owned()));
                         c.lease.take()
                     };
-                    if let (Some(l), Some(mut ed)) = (lease, world.get_resource_mut::<Editor>()) {
-                        ed.doc.give_lease(l[0], l[1]);
+                    if let Some(mut ed) = world.get_resource_mut::<Editor>() {
+                        if let Some(l) = lease {
+                            ed.doc.give_lease(l[0], l[1]);
+                        }
+                        let no_ids = ed.doc.lease_left().unwrap_or(0) == 0;
+                        let mut c = world.resource_mut::<Collab>();
+                        c.awaiting_edit_lease = c.role.can_edit() && no_ids;
                     }
                 }
                 None => {
@@ -1357,12 +1530,6 @@ fn on_msg(world: &mut World, m: ToClient) {
         ToClient::Reject { op, why, text, facts } => {
             {
                 let mut c = world.resource_mut::<Collab>();
-                let viewer_notice = "Вы зритель: менять карту нельзя";
-                let show_role = why == "role" && c.role_notice.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-                if show_role {
-                    c.role_notice = Some(Instant::now());
-                    c.note(viewer_notice);
-                }
                 let Some(pos) = c.sent.iter().position(|s| s.op == op) else { return };
                 let s = c.sent.remove(pos).unwrap();
                 c.untrack(&s.items);
@@ -1371,12 +1538,13 @@ fn on_msg(world: &mut World, m: ToClient) {
                     let line = format!("не прошло: {} — {}", describe(&s.items), sanitize(&text, 300));
                     if why != "old" { c.note(line.clone()); }
                     c.refused.push(line);
-                } else if show_role {
-                    c.refused.push(viewer_notice.into());
                 }
                 if c.refused.len() > 50 {
                     c.refused.remove(0);
                 }
+            }
+            if why == "role" {
+                viewer_refusal(world);
             }
             apply_facts(world, &facts);
         }
@@ -1409,8 +1577,10 @@ fn on_msg(world: &mut World, m: ToClient) {
                     c.holds.insert(*i, *p);
                 }
             }
-            drop_held_from_selection(world);
-            world.resource_mut::<Collab>().note(format!("занято: {}", who.join(", ")));
+            if !viewer(world) {
+                drop_held_from_selection(world);
+                world.resource_mut::<Collab>().note(format!("занято: {}", who.join(", ")));
+            }
         }
         ToClient::Joined { peer } => {
             let peer = clean_peer(peer);
@@ -1436,10 +1606,12 @@ fn on_msg(world: &mut World, m: ToClient) {
             }
         }
         ToClient::Lease { range } => {
-            world.resource_mut::<Collab>().lease_asked = false;
             if let Some(mut ed) = world.get_resource_mut::<Editor>() {
                 ed.doc.give_lease(range[0], range[1]);
             }
+            let mut c = world.resource_mut::<Collab>();
+            c.awaiting_edit_lease = false;
+            c.lease_asked = false;
         }
         ToClient::Saved { seq, file, digest: _, ok, text } => {
             let text = sanitize(&text, 300);
@@ -1511,19 +1683,34 @@ fn on_msg(world: &mut World, m: ToClient) {
             c.admin_done_count += 1;
         }
         ToClient::Role { peer, role } => {
+            let has_ids = world.get_resource::<Editor>().is_some_and(|e| e.doc.lease_left().unwrap_or(0) > 0);
             let mut c = world.resource_mut::<Collab>();
             if let Some(me) = c.me.as_mut().filter(|p| p.id == peer) {
                 me.role = role;
                 if c.role != role {
                     let could_edit = c.role.can_edit();
                     c.role = role;
-                    if !could_edit && role.can_edit() { c.resend(); }
-                    if role == Role::Viewer { c.my_holds.clear(); }
+                    if !could_edit && role.can_edit() && !has_ids {
+                        c.awaiting_edit_lease = true;
+                        c.lease_asked = false;
+                        c.flushed = Instant::now();
+                    }
+                    if role == Role::Viewer {
+                        c.awaiting_edit_lease = false;
+                        c.my_holds.clear();
+                        c.moved.1 = false;
+                    }
                     if role != Role::Owner { c.people = None; }
                     role_changed(world, role);
+                    if role == Role::Viewer {
+                        enter_viewer(world, true);
+                    }
                 }
             } else if let Some(p) = c.peers.get_mut(&peer) {
                 p.peer.role = role;
+                if role == Role::Viewer {
+                    p.moving = None;
+                }
             }
         }
     }
@@ -1570,13 +1757,13 @@ fn describe(items: &[Item]) -> String {
 /// Takes the server's states of things this editor has no change of its own in flight for.
 fn apply_facts(world: &mut World, facts: &[Fact]) {
     let items: Vec<Item> = facts.iter().map(|f| Item { key: f.key.clone(), before: f.state.clone(), after: f.state.clone() }).collect();
-    let done = apply_states(world, &items, None);
+    let done = apply_states(world, &items, Source::Facts);
     crate::objhist::remote(world, &done, "", crate::app::time::unix(std::time::SystemTime::now()));
 }
 
 fn apply_remote(world: &mut World, items: &[Item], by: u32, user: &str, at: u64) {
     world.resource_mut::<Collab>().applied_remote += 1;
-    let done = apply_states(world, items, Some(by));
+    let done = apply_states(world, items, Source::Peer(by));
     if done.is_empty() {
         return;
     }
@@ -1586,15 +1773,24 @@ fn apply_remote(world: &mut World, items: &[Item], by: u32, user: &str, at: u64)
     crate::objhist::remote(world, &done, &who, at);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Facts,
+    Peer(u32),
+    Rollback,
+}
+
 /// Puts others' states into the document and the scene. A thing with a change of this editor on its way
 /// keeps this editor's state: the server's answer to that change settles it.
-fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetKey, crate::doc::NetState, crate::doc::NetState)> {
+fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKey, crate::doc::NetState, crate::doc::NetState)> {
     let mut done = Vec::new();
     if world.get_resource::<Editor>().is_none() {
         return done;
     }
     // a step of this editor still waiting to be recorded reads the document as it is before this batch
-    crate::objhist::observe(world);
+    if source != Source::Rollback {
+        crate::objhist::observe(world);
+    }
     let mut ents = Vec::new();
     let mut brushes = Vec::new();
     let mut errors = Vec::new();
@@ -1602,7 +1798,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
         let skip: Vec<bool> = {
             let c = world.resource::<Collab>();
             let ed = world.resource::<Editor>();
-            items.iter().map(|it| c.sent_keys.contains_key(&it.key) || ed.doc.net_touched(&it.key)).collect()
+            items.iter().map(|it| source != Source::Rollback && (c.sent_keys.contains_key(&it.key) || ed.doc.net_touched(&it.key))).collect()
         };
         let mut ed = world.resource_mut::<Editor>();
         // brushes before keys: a brush entity made in the editor lives in its brushes
@@ -1624,14 +1820,22 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
                 continue;
             }
             // the server checks the same; a server of another build might not
-            if let Err(e) = super::server::valid_state(&it.key, &it.after) {
-                errors.push(e);
-                continue;
+            if source != Source::Rollback {
+                if let Err(e) = super::server::valid_state(&it.key, &it.after) {
+                    errors.push(e);
+                    continue;
+                }
             }
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
                     brushes.extend(t);
+                    if source == Source::Rollback && !it.after.exists() {
+                        ed.doc.discard_refused_slot(&it.key);
+                    }
                     if let NetKey::Ent(id) = it.key {
+                        if source == Source::Rollback {
+                            ed.refresh_touch(id);
+                        }
                         ents.push(id);
                     }
                     done.push((it.key.clone(), before, crate::objhist::history_state(&ed.doc, &it.key)));
@@ -1643,7 +1847,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
             ed.revision += 1;
         }
     }
-    if let Some(by) = by {
+    if let Source::Peer(by) = source {
         let mut c = world.resource_mut::<Collab>();
         for it in items {
             if let Some(i) = it.key.held_id() {
@@ -1857,7 +2061,9 @@ fn after_load(world: &mut World) {
     for m in waiting {
         on_msg(world, m);
     }
-    if !replay.is_empty() {
+    if !replay.is_empty() && viewer(world) {
+        viewer_refusal(world);
+    } else if !replay.is_empty() {
         let mut lost_n = 0;
         let mut ents = Vec::new();
         let mut brushes = Vec::new();
@@ -1900,9 +2106,32 @@ fn after_load(world: &mut World) {
     crate::wlog!("общая правка: карта открыта, изменение {}", world.resource::<Collab>().seq);
 }
 
+/// A stroke may have joined an older undo group. Popping by key could take an accepted edit with it.
+pub(crate) fn rollback_viewer(world: &mut World) {
+    let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
+    if ed.doc.net_touched_any() == 0 {
+        return;
+    }
+    let changes = ed.doc.take_net();
+    world.resource_mut::<Collab>().base = None;
+    if changes.is_empty() {
+        return;
+    }
+    let items: Vec<_> = changes.into_iter().map(|(key, before, after)| Item { key, before: after, after: before }).collect();
+    apply_states(world, &items, Source::Rollback);
+    viewer_refusal(world);
+}
+
 /// Sends what changed here since the last time, as one change.
 fn flush(world: &mut World, now: bool) {
-    if !world.resource::<Collab>().role.can_edit() {
+    if viewer(world) {
+        rollback_viewer(world);
+        let mut c = world.resource_mut::<Collab>();
+        // On promotion the server sends the first range. A fresh copy may have lost an older range.
+        if c.awaiting_edit_lease && !c.lease_asked && c.flushed.elapsed() >= FLUSH_EVERY {
+            c.lease_asked = true;
+            c.send(&ToServer::Lease);
+        }
         return;
     }
     let due = now || world.resource::<Collab>().flushed.elapsed() >= FLUSH_EVERY;
@@ -1935,6 +2164,9 @@ fn flush(world: &mut World, now: bool) {
 
 /// Selected things are held: others see them as taken and cannot change them.
 fn watch_holds(world: &mut World) {
+    if viewer(world) {
+        return;
+    }
     let mut now: BTreeSet<u64> = world.resource::<Selection>().ids.clone();
     if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
         now.extend(b.ids.iter().copied());
@@ -1952,6 +2184,9 @@ fn watch_holds(world: &mut World) {
 
 /// Things someone else holds leave this editor's selection, with a word why.
 fn drop_held_from_selection(world: &mut World) {
+    if viewer(world) {
+        return;
+    }
     let held: Vec<(u64, u32)> = {
         let c = world.resource::<Collab>();
         let sel = world.resource::<Selection>();
@@ -2223,6 +2458,121 @@ mod tests {
         assert!(entry.u.is_none() && (start..=now()).contains(&entry.t));
         apply_facts(&mut world, &facts);
         assert_eq!(world.resource::<Editor>().revision, 1);
+    }
+
+    #[test]
+    fn viewer_classifies_edits_and_local_commands() {
+        use crate::{actions::Action, cmds::Cmd};
+        let mut w = World::new();
+        w.insert_resource(Collab { phase: Phase::Live, role: Role::Viewer, ..Default::default() });
+        for cmd in [Cmd::Paste, Cmd::Duplicate, Cmd::Delete, Cmd::Undo, Cmd::ToolRotate, Cmd::RoadPoints, Cmd::Group] {
+            assert!(viewer_cmd(&w, cmd), "{cmd:?}");
+        }
+        for cmd in [Cmd::ToolSelect, Cmd::ToolMeasure, Cmd::Focus, Cmd::Build, Cmd::FileSaveAs, Cmd::Copy, Cmd::History] {
+            assert!(!viewer_cmd(&w, cmd), "{cmd:?}");
+        }
+        for (fields, blocked) in [
+            (json!({"cmd":"run","name":crate::cmds::def(Cmd::Paste).id}), true),
+            (json!({"cmd":"brush","op":"resize"}), true), (json!({"cmd":"face","op":"paint"}), true),
+            (json!({"cmd":"world","op":"set"}), true), (json!({"cmd":"house","op":"wall"}), true),
+            (json!({"cmd":"io","op":"remove","ent":9,"index":0}), true),
+            (json!({"cmd":"brush","op":"select"}), false), (json!({"cmd":"world","op":"info"}), false),
+            (json!({"cmd":"house","op":"wall","dry":true}), false), (json!({"cmd":"compile","op":"plan"}), false),
+            (json!({"cmd":"collab","op":"journal"}), false), (json!({"cmd":"collab","op":"save_copy","path":"copy.vmf"}), false),
+        ] {
+            let action: Action = serde_json::from_value(fields).unwrap();
+            assert_eq!(viewer_action(&w, &action), blocked, "{action:?}");
+        }
+        // The normal entrance refuses even without a selection, before routing or touching the scene.
+        crate::actions::run_now(&mut w, Action::Delete { ids: None });
+        let shown = w.resource::<Collab>().role_notice.unwrap();
+        crate::actions::run_now(&mut w, Action::Undo);
+        assert_eq!(w.resource::<Collab>().role_notice, Some(shown));
+        assert_eq!(status(&w)["viewer_refused"], 2);
+        w.resource_mut::<Collab>().role = Role::Editor;
+        assert!(!viewer_cmd(&w, Cmd::Paste) && !viewer_action(&w, &Action::Undo));
+    }
+
+    #[test]
+    fn viewer_saves_a_copy_without_leaving_the_shared_document() {
+        let mut w = world_with_map("world\n{\n\t\"id\" \"1\"\n}\n");
+        let mut c = w.resource_mut::<Collab>();
+        c.phase = Phase::Live;
+        c.role = Role::Viewer;
+        let tmp = std::env::temp_dir();
+        w.insert_resource(crate::AppPaths(crate::scene::Paths {
+            edit_dir: tmp.clone(), map_name: "working".into(), wf: PathBuf::new(), vmf: PathBuf::new(), mount_cfg: PathBuf::new(),
+            gmod: PathBuf::new(), python: PathBuf::new(), edits_py: PathBuf::new(), shots_json: PathBuf::new(),
+        }));
+        let doc = &w.resource::<Editor>().doc;
+        let (path, epoch, text) = (doc.path.clone(), doc.epoch, doc.render());
+        let copy = tmp.join(format!("rh_viewer_copy_{}.vmf", std::process::id()));
+        crate::app::save_as(&mut w, &copy).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        std::fs::remove_file(copy).unwrap();
+        let doc = &w.resource::<Editor>().doc;
+        assert_eq!((&doc.path, doc.epoch), (&path, epoch));
+    }
+
+    #[test]
+    fn viewer_rolls_back_direct_changes_and_keeps_selection_local() {
+        let mut w = world_with_map("world\n{\n\t\"id\" \"1\"\n\t\"skyname\" \"old\"\n}\n");
+        let original = w.resource::<Editor>().doc.render();
+        w.init_resource::<Selection>();
+        w.resource_mut::<Selection>().ids.insert(42);
+        w.init_resource::<editor::History>();
+        w.init_resource::<crate::objhist::ObjHist>();
+        let mut c = w.resource_mut::<Collab>();
+        c.phase = Phase::Live;
+        c.role = Role::Editor;
+        c.me = Some(Peer { id: 1, name: "Ян".into(), color: [0; 3], user: "Ян".into(), role: Role::Editor });
+        let mut e = w.resource_mut::<Editor>();
+        e.doc.track_net(true);
+        e.doc.set_world_key("skyname", Some("sent".into())).unwrap();
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        w.resource_mut::<Editor>().doc.set_world_key("skyname", Some("drag".into())).unwrap();
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+        assert_eq!(w.resource::<Editor>().doc.render(), original);
+        assert!(w.resource::<Collab>().sent.is_empty());
+        assert_eq!(w.resource::<Collab>().viewer_refused, 1);
+
+        let mut e = w.resource_mut::<Editor>();
+        e.doc.set_world_key("skyname", Some("local".into())).unwrap();
+        e.doc.add_solid(20, "solid\n{\n\t\"id\" \"20\"\n}\n".into(), crate::doc::SolidOwner::World).unwrap();
+        e.doc.set_cordons(Some("cordons\n{\n}\n".into()));
+        flush(&mut w, false);
+        let e = w.resource::<Editor>();
+        assert_eq!(e.doc.render(), original);
+        assert_eq!(e.doc.net_touched_any(), 0);
+        assert!(e.doc.solid_owner(20).is_none());
+        assert_eq!(w.resource::<Collab>().viewer_refused, 2);
+        flush(&mut w, false);
+        assert_eq!(w.resource::<Collab>().viewer_refused, 2);
+        assert_eq!(editor::apply_world_key(&mut w, "Небо", "skyname", "local".into()).unwrap_err(), VIEWER_TEXT);
+        assert!(w.resource::<editor::History>().undo.is_empty());
+
+        on_msg(&mut w, ToClient::Holds { peer: 2, ids: vec![42] });
+        watch_holds(&mut w);
+        assert!(w.resource::<Selection>().ids.contains(&42));
+        assert!(w.resource::<Collab>().my_holds.is_empty());
+        assert_eq!(w.resource::<Collab>().next_op, 2);
+        w.resource_mut::<Editor>().doc.set_world_key("skyname", Some("local".into())).unwrap();
+        let key = NetKey::World("skyname".into());
+        let state = crate::doc::NetState::World(Some("server".into()));
+        on_msg(&mut w, ToClient::Facts { facts: vec![Fact { key, state }] });
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("server"));
+        w.resource_mut::<Editor>().doc.set_world_key("skyname", Some("local".into())).unwrap();
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Editor });
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("server"));
+        assert!(viewer(&w));
+        on_msg(&mut w, ToClient::Lease { range: [100, 140] });
+        assert!(!viewer(&w));
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(40));
+        editor::apply_world_key(&mut w, "Небо", "skyname", "new".into()).unwrap();
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
     }
 
     #[test]

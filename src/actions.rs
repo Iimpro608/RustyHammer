@@ -1260,6 +1260,7 @@ fn status(world: &mut World) -> Value {
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
         "port_only_input": crate::input::port_only(),
+        "viewer_refused": world.get_resource::<crate::collab::client::Collab>().map_or(0, |c| c.viewer_refused),
         "restored_from_minimised": crate::input::restored(),
         "pointer": world.resource::<crate::input::Pointer>().pos.map(|p| [p.x, p.y]),
     });
@@ -1539,6 +1540,15 @@ pub fn run_now(world: &mut World, action: Action) {
 }
 
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
+    use crate::collab::client;
+    if client::viewer(world) {
+        client::rollback_viewer(world);
+        if client::viewer_action(world, &p.action) {
+            client::viewer_refusal(world);
+            p.answer(Err(client::VIEWER_TEXT.into()));
+            return None;
+        }
+    }
     let mut action = p.action.clone();
     if let Some(mut r) = brush_route(world, &action) {
         // Delete pressed in the editor asks before taking what is inside; the control port deletes at once

@@ -321,6 +321,10 @@ pub fn run_cmds(world: &mut World) {
     }
     let list = std::mem::take(&mut world.resource_mut::<UiState>().extra.cmds);
     for c in list {
+        if crate::collab::client::viewer_cmd(world, c) {
+            crate::collab::client::viewer_refusal(world);
+            continue;
+        }
         let (ready, sel, props) = cmds::counts_for(world, c);
         if !cmds::enabled(c, ready, sel, props) {
             let need = match cmds::def(c).need {

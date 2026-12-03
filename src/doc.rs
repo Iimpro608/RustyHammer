@@ -962,6 +962,20 @@ impl Doc {
         r
     }
 
+    /// A refused creation has no claim on its id. The server may use it for another kind of object.
+    pub fn discard_refused_slot(&mut self, key: &NetKey) {
+        match key {
+            NetKey::Ent(id) if self.slots.get(id).is_some_and(|s| s.orig.is_none() && s.cur.is_none()) => {
+                self.slots.remove(id);
+                self.order.retain(|i| i != id);
+            }
+            NetKey::Solid(id) if self.solids.get(id).is_some_and(|s| s.orig.is_none() && s.cur.is_none()) => {
+                self.solids.remove(id);
+            }
+            _ => {}
+        }
+    }
+
     /// [`Self::apply_net`] noted as a change of this editor, as if it were made here.
     pub fn apply_noted(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
         self.apply_net_inner(key, state)

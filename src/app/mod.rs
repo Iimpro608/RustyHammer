@@ -394,7 +394,7 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
     AppOut::Reload(path)
 }
 
-/// Writes the map to a new file and goes on editing that one.
+/// Writes the map to a new file. A viewer keeps working with the server's document.
 pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     if !has_map(world) {
         return Err("Карта не открыта".into());
@@ -411,8 +411,11 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     if mode_of(world, &path) == MapMode::WorkingCopy && !recent::same_path(&was, &path) {
         return Err("Это файл рабочей копии Вдовьего поля: его нельзя перезаписать другой картой. Выберите другое имя.".into());
     }
-    let r = files::write_doc(world, &path, project::backups_keep(world))?;
-    after_write(world, &path);
+    let copy = crate::collab::client::viewer(world);
+    let r = files::write_doc(world, &path, project::backups_keep(world), !copy)?;
+    if !copy {
+        after_write(world, &path);
+    }
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
     let mode = mode_of(world, &path);
     Ok(json!({"saved_as": r, "was": was.display().to_string(), "mode": mode.code()}))
@@ -421,7 +424,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
 /// Saving a map that is not the working copy: the file itself, with a backup.
 pub fn save_plain(world: &mut World) -> ActionResult {
     let path = world.resource::<Editor>().doc.path.clone();
-    let r = files::write_doc(world, &path, project::backups_keep(world))?;
+    let r = files::write_doc(world, &path, project::backups_keep(world), true)?;
     crate::wlog!("сохранено: {}", path.display());
     after_write(world, &path);
     world.resource_mut::<Actions>().last_ui = Some(format!("Сохранено: {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));

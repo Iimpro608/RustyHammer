@@ -12,6 +12,7 @@ use crate::app::time::{self, Local};
 use crate::brushes::BrushSel;
 use crate::doc::{Doc, NetKey};
 use crate::editor::{Editor, Selection};
+use crate::icons::{Icon, IconSet};
 use crate::ui::theme;
 
 const OPEN_JOURNAL: &str = "srvwin_open_journal";
@@ -119,7 +120,8 @@ fn draw(world: &mut World) {
         if let Some(j) = &mut w.journal && !j.show(world, &ctx) {
             w.journal = None;
         }
-        if let Some(a) = &mut w.admin && !a.show(world.resource::<Collab>(), &ctx) {
+        let icons = &world.resource::<crate::ui::UiState>().icons;
+        if let Some(a) = &mut w.admin && !a.show(world.resource::<Collab>(), icons, &ctx) {
             w.admin = None;
         }
     });
@@ -449,7 +451,7 @@ impl Admin {
         }
     }
 
-    fn show(&mut self, c: &Collab, ctx: &egui::Context) -> bool {
+    fn show(&mut self, c: &Collab, icons: &IconSet, ctx: &egui::Context) -> bool {
         let mut open = true;
         window(ctx, "Люди сервера", "together_admin", 520.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -471,7 +473,8 @@ impl Admin {
                         theme::section(ui, "Пригласить");
                         ui.horizontal_wrapped(|ui| {
                             role_combo(ui, "admin:invite:role", &mut self.invite_role);
-                            if button(ui, "admin:invite:go", "Создать приглашение").clicked() {
+                            let b = theme::chip(ui, icons, Some(Icon::Invite), "Создать приглашение", None, false);
+                            if mark(ui, "admin:invite:go", b).clicked() {
                                 self.act = Some(AdminAct::Invite { role: self.invite_role });
                             }
                         });
@@ -666,12 +669,13 @@ mod tests {
         for scale in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
             theme::setup(&ctx);
+            let icons = crate::icons::load(&ctx);
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / scale);
             for _ in 0..3 {
                 ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
                     theme::take_marks(&ctx);
                     j.show(&world, &ctx);
-                    a.show(world.resource::<Collab>(), &ctx);
+                    a.show(world.resource::<Collab>(), &icons, &ctx);
                 }).textures_delta.clear();
             }
             for (id, limit) in [("together_journal", 420.0), ("together_admin", 520.0)] {

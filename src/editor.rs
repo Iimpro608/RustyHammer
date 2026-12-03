@@ -40,7 +40,12 @@ pub struct Editor {
 impl Editor {
     /// Re-mark one entity after a change or an undo; `prev` is its state just before.
     pub(crate) fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
-        let found = self.found.entry(id).or_insert_with(|| prev.clone());
+        self.found.entry(id).or_insert_with(|| prev.clone());
+        self.refresh_touch(id);
+    }
+
+    pub(crate) fn refresh_touch(&mut self, id: u64) {
+        let Some(found) = self.found.get(&id) else { return };
         if self.doc.get(id) == found.as_ref() {
             self.touched.remove(&id);
         } else {
@@ -576,6 +581,10 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 
 /// [`apply_stroke`] with keyvalues and outputs of brush entities in the same step: (id, before, after).
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
+    if states.is_empty() && heads.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut brushes = Vec::new();
     let mut states = states;
@@ -666,6 +675,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
     if heads.is_empty() {
         return Ok(());
     }
+    crate::collab::client::allow_edit(world)?;
     let mut brushes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -698,6 +708,10 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
 
 /// Point entities changed as part of the last undo step: what goes with an edit the person made.
 pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result<(), String> {
+    if states.is_empty() {
+        return Ok(());
+    }
+    crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -751,6 +765,10 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
+    if ents.is_empty() && solids.is_empty() {
+        return Ok(());
+    }
+    crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut sch = Vec::new();
     let mut shells: Vec<Shell> = Vec::new();
@@ -869,26 +887,13 @@ pub fn apply_mixed_stroke(
 
 /// A world keyvalue (the sky) changed as one undo step.
 pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String) -> Result<(), String> {
-    let before = {
-        let mut ed = world.resource_mut::<Editor>();
-        let before = ed.doc.world_key(key);
-        if before.as_deref() == Some(value.as_str()) {
-            return Ok(());
-        }
-        ed.doc.set_world_key(key, Some(value.clone()))?;
-        ed.revision += 1;
-        before
-    };
-    let mut h = world.resource_mut::<History>();
-    h.redo.clear();
-    h.branch += 1;
-    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new(), cordons: None, shells: Vec::new() });
-    Ok(())
+    apply_world_key_stroke(world, label, key, Some(value), None)
 }
 
 /// A world keyvalue set (or dropped) as part of the last undo step when that step has the same stroke and
 /// label, else as a step of its own.
 pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: Option<String>, stroke: Option<u64>) -> Result<(), String> {
+    crate::collab::client::allow_edit(world)?;
     let before = {
         let mut ed = world.resource_mut::<Editor>();
         let before = ed.doc.world_key(key);
@@ -940,6 +945,10 @@ enum Back {
 }
 
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
+    if let Err(text) = crate::collab::client::allow_edit(world) {
+        world.resource_mut::<History>().failed = Some(text);
+        return None;
+    }
     let g = {
         let mut h = world.resource_mut::<History>();
         h.failed = None;

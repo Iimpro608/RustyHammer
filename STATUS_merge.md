@@ -1,3 +1,63 @@
+# Пачка 28: about f888074 + mat2 2c4287f, версия 0.9.1 — передача дел, 2026-12-03 вечер
+
+Голова `batch-next2` = `integration` (перед этой записью) = d37bb65. Опубликовано: `builds/dev/current.txt` =
+`20261203-175239-d37bb65` (prev.txt = `20261203-163750-18773d4`), собрано `publish_dev.ps1`, exe отвечает
+`--build-id` тем же именем, «Rusty Hammer 0.9.1». ЧТО_ПОПРОБОВАТЬ.txt (корень и папка сборки) дописан про 0.9.1.
+
+Коммиты поверх 18773d4: 439cf00 слияние about, 686d471 слияние mat2, 215cffe две правки после ревью (uninstall
+убирает только свои ярлыки `.lnk` в папках Рабочего стола и меню «Пуск»; новый неотслеживаемый файл в assets/scripts
+делает дерево грязным для build.rs и publish_dev), ca813f8 версия 0.9.1, 00656ee install.ps1 не берёт в install.json
+ярлыки, которые теперь ведут не на его RustyHammer.exe (ярлык на Рабочем столе ведёт на `Rusty Hammer.bat`, uninstall
+удалил бы его), пустой `-DesktopDir ''` ярлыка не делает; d37bb65 правка проверки shape_water.
+
+Ворота (exe от ca813f8, `n2gate2`): cargo test 627/0 (2 пропущено). Полоса U: 16 ux_lesson_* (blocks 20, build 27,
+faces 14, game 13, ground 16, light 16, look 25, mech 13, new 14, place 19, show 13, back 37, shapes 18, resume 17,
+copy 13, drop 11) + offer 16, mousehints 117, keybind proof 23, keyhints 111, text_fit 1280×800 и 1600×900 по 8.
+H: все 34 h* (h9 167, h20 196 …). R: mech_* 9, mech_look 17, rope_mats 21, breakable 24, mech_rope 102. T: house_mats
+70, water_mats 27, road_mats 27, shape_water — красная, разобрана ниже. ux_about на exe ворот не годится (у него
+dev-имя); на опубликованном d37bb65: 1.0 — 47/0, 1.5 — 4 провала (ниже). smoke опубликованного — только ответ на
+status без карты (не загрузка карты).
+
+Разобрано:
+- shape_water (проверка): у карточки рисования воды строка «Вода» (mat2), карточка стала на строку выше и
+  закрывает точку калибровки (над серединой вида) и верхние точки реки и озера. Проверка рисует реку и озеро
+  с камерой севернее. 72/0 и на новом exe, и на 55fb573 (до слияний); до правки на новом 0.
+- ux_about при 1.5 (ПРОДУКТ, не исправлено): 1280×800 при 1.5 в «Полном» виде меню «Файл» выше окна, «О программе»
+  (последний пункт) за нижним краем — до него не дотянуться. Попытка: меню «Файл» в ScrollArea, видимая часть
+  помечена `file:menu`, ux_about доводит пункт колесом (`e.reach`) — ветка `filemenu-wip` 17f69a0, НЕ в batch-next2.
+  На ней ux_about падает и при 1.0, и при 1.5 («a click on it opens the window»), scale_walk 1.5/1.25 и text_fit
+  1.5/1.0 зелёные; keyhints, keybind, mousehints не запускались. Причину не искал: возможно, щелчок по пункту
+  внутри ScrollArea или `e.reach` по ещё не вставшему меню. Начать с кадра ux_about_1.0_map_menu.png.
+
+Что осталось для релиза 0.9.1:
+1. Довести правку меню «Файл» (или иначе вернуть «О программе» на виду при 1.5), ворота: ux_about 1.0/1.5 на
+   опубликованном, scale_walk, text_fit, keyhints, keybind, mousehints, smoke с картой; опубликовать
+   `publish_dev.ps1` новой dev-сборкой.
+2. Установить из ЭТОЙ новой сборки: `install.ps1 -FromDev C:\Users\user\Desktop\RustyHammer\builds\dev\<id>
+   -DesktopDir ''` (ярлык Рабочего стола — `Rusty Hammer.bat` владельца, не трогать; ярлык меню «Пуск» ведёт на
+   несуществующий `gmod-server\tools\map-editor\RustyHammer\RustyHammer.exe` — установка его перепишет). Перед
+   этим убедиться, что из `builds\versions\` ничего не запущено. Старый install.json: `target` =
+   `gmod-server\tools\map-editor\RustyHammer` (нет такой папки), install.ps1 перепишет его на `builds` — сказать
+   владельцу. Сейчас установлено 0.9.0-20261130-012045 (и ещё две 0.9.0); откат — `builds\current.txt` назад.
+   Не сделано: install.ps1 не запускался.
+3. Архив для тестировщика (`RustyHammer/release/`, «КАК УСТАНОВИТЬ.txt»): не начат. Выяснено: в
+   `toolsplusplus\tools++_windows` и windows.zip нет ни лицензии, ни readme, у exe нет сведений о версии — класть
+   не стоит, объяснить, где взять (без них редактор берёт компиляторы из bin игры). exe требует VCRUNTIME140.dll
+   (распространяемый пакет Visual C++ 2015–2022 x64; со Steam обычно уже стоит) и DirectX 12 или Vulkan.
+   Игра ищется сама во всех библиотеках Steam, иначе «Настройки сборки» → строка «Garry's Mod» → «Найти…».
+   О программе: «Файл» → «О программе» или надпись в углу стартового экрана, «Скопировать».
+4. Правки после ревью — сделаны (215cffe), версия 0.9.1 — сделана (ca813f8).
+
+В очереди после релиза: ветка `join` 00d4102 (`wfedit-join`: «Состыковать», дорога Т/развилка, «Дотянуть»,
+«Полоса вдоль края») — слить поверх выпущенной головы обычной dev-сборкой; ворота cargo test, join_blocks,
+join_roads, join_band, road_mats, shape_road, shape_water, house_mats, все ux_lesson_*, text_fit 1.0/1.25/1.5, smoke;
+ждать конфликтов с mat2 в road/shape (brushes.rs, shape.rs, road.rs, cmds.rs, ui/extra.rs), сохранить оба поведения.
+Публиковать только полностью зелёной.
+
+Стенд: копии проверок `sbmerge/checks` (`setup_next2.py`), полосы `g.ps1` у сводящего в scratchpad; ux_about на
+неопубликованном exe — с `UX_ABOUT_DEV=1`. Подвох PowerShell 5.1: publish_dev.ps1 нельзя звать с `*>` — stderr
+cargo становится ошибкой; запускать отдельным процессом с `-RedirectStandardOutput/Error`.
+
 # Пачка 27: same + mat 6d1cb10 + together + scale + lessons — ворота и публикация, 2026-12-03 день
 
 Сборка ворот — exe от 55fb573 (26076da + одна правка продукта), `scratchpad/n2gate`. cargo test 625/0 (2 пропущено).

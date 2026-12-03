@@ -1507,6 +1507,16 @@ pub fn tex_size(world: &World, material: &str) -> (u32, u32) {
     world.get_resource::<Brushes>().and_then(|b| b.ctx.sizes.get(&n).copied()).unwrap_or((512, 512))
 }
 
+/// Forgets what was known of a material, so [`ensure_material`] reads its files again (they have just arrived).
+pub fn forget_material(world: &mut World, material: &str) {
+    let n = crate::vfs::normalize(material);
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        b.ctx.known.remove(&n);
+        b.ctx.sizes.remove(&n);
+        b.ctx.blend.remove(&n);
+    }
+}
+
 /// Makes a material usable on brushes: loaded for drawing and with its texture size for mapping.
 /// False when the game has no such material.
 pub fn ensure_material(world: &mut World, material: &str) -> bool {

@@ -1301,6 +1301,8 @@ fn reveal(world: &mut World, p: &Path) {
 pub enum AssetsReq {
     /// The folder, its resources with what uses them, waiting cards, missing names, what a build packs.
     State,
+    /// The map's content shared through the server: the list, what is coming, the received packs.
+    Shared,
     /// Files and folders as a drop would bring them.
     Import { paths: Vec<PathBuf> },
     /// Fields of a waiting card (the first one when no id): title, usage wall|ground, surface, second image or
@@ -1467,6 +1469,7 @@ fn pack_line_of(s: &Shared) -> Option<String> {
 
 pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
     match req {
+        AssetsReq::Shared => Ok(crate::collab::content::state_json(world)),
         AssetsReq::State => {
             refresh_usage(world, true);
             Ok(state_json())

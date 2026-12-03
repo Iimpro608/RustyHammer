@@ -682,7 +682,11 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
                 }
             }
         }
-        None => h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() }),
+        None => {
+            h.redo.clear();
+            h.branch += 1;
+            h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() });
+        }
     }
     Ok(())
 }
@@ -717,7 +721,11 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
     let mut h = world.resource_mut::<History>();
     match h.undo.last_mut() {
         Some(g) => g.changes.extend(changes),
-        None => h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() }),
+        None => {
+            h.redo.clear();
+            h.branch += 1;
+            h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() });
+        }
     }
     Ok(())
 }
@@ -766,15 +774,35 @@ pub fn apply_mixed_stroke(
                 sch.push(SolidChange { id, before, after, owner });
             }
         }
-        for c in &changes {
+        // all of it or none: what went in is taken back when a later part fails
+        let mut put = 0;
+        let mut res = changes.iter().try_for_each(|c| {
             ed.doc.put(c.id, c.after.clone())?;
+            put += 1;
+            Ok::<(), String>(())
+        });
+        let mut done: Vec<&SolidChange> = Vec::new();
+        if res.is_ok() {
+            res = sch.iter().try_for_each(|c| {
+                if ed.doc.solid_owner(c.id).is_some() {
+                    ed.doc.put_solid(c.id, c.after.clone())?;
+                } else if let Some(t) = &c.after {
+                    ed.doc.add_solid(c.id, t.clone(), c.owner.clone())?;
+                } else {
+                    return Ok(());
+                }
+                done.push(c);
+                Ok(())
+            });
         }
-        for c in &sch {
-            if ed.doc.solid_owner(c.id).is_some() {
-                ed.doc.put_solid(c.id, c.after.clone())?;
-            } else if let Some(t) = &c.after {
-                ed.doc.add_solid(c.id, t.clone(), c.owner.clone())?;
+        if let Err(e) = res {
+            for c in done.into_iter().rev() {
+                let _ = ed.doc.put_solid(c.id, c.before.clone());
             }
+            for c in changes[..put].iter().rev() {
+                let _ = ed.doc.put(c.id, c.before.clone());
+            }
+            return Err(e);
         }
         if !changes.is_empty() || !sch.is_empty() {
             ed.revision += 1;
@@ -1293,6 +1321,87 @@ mod tests {
         assert!(ed.doc.solid(20).is_none(), "brush 20 taken back");
         assert_eq!(ed.doc.extra(9), None, "and the editor block it set for entity 9");
         assert!(!ed.doc.render().contains("\"targetname\" \"mine\""));
+    }
+
+    fn live(d: Doc) -> World {
+        let mut w = world_with(d, step(Vec::new(), Vec::new()));
+        w.resource_mut::<History>().undo.clear();
+        w.insert_resource(Ents::default());
+        w.insert_resource(Selection::default());
+        w.insert_resource(crate::brushes::BrushSel::default());
+        w
+    }
+
+    fn named(h: &crate::doc::Head, name: &str) -> crate::doc::Head {
+        let mut h = h.clone();
+        h.kv.retain(|(k, _)| k != "targetname");
+        h.kv.push(("targetname".into(), name.into()));
+        h
+    }
+
+    fn save(w: &mut World) {
+        let mut ed = w.resource_mut::<Editor>();
+        let t = ed.doc.render();
+        ed.doc.rebase(t).unwrap();
+    }
+
+    #[test]
+    fn undo_of_a_new_brush_entity_with_its_keys_joined_takes_it_away() {
+        let mut w = live(Doc::from_text("x.vmf".into(), MAP.into()).unwrap());
+        let brush = w.resource::<Editor>().doc.solid(10).unwrap().replace("\"id\" \"10\"", "\"id\" \"51\"");
+        let owner = SolidOwner::New { id: 50, kv: vec![("classname".into(), "func_detail".into())], conn: String::new() };
+        apply_mixed(&mut w, "new", Vec::new(), vec![(51, Some(brush), owner)]).unwrap();
+        let h0 = w.resource::<Editor>().doc.head(50).unwrap();
+        join_heads(&mut w, vec![(50, h0.clone(), named(&h0, "door"))]).unwrap();
+        save(&mut w);
+        assert!(w.resource::<Editor>().doc.render().contains("\"targetname\" \"door\""));
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().failed, None);
+        let ed = w.resource::<Editor>();
+        assert!(ed.doc.solid(51).is_none());
+        assert!(!ed.doc.render().contains("\"door\""), "{}", ed.doc.render());
+        drop(ed);
+        // and redo brings it back named
+        undo(&mut w, true);
+        assert_eq!(w.resource::<History>().failed, None);
+        assert!(w.resource::<Editor>().doc.render().contains("\"targetname\" \"door\""));
+    }
+
+    #[test]
+    fn a_mixed_edit_that_cannot_add_its_brush_changes_nothing() {
+        let mut w = live(Doc::from_text("x.vmf".into(), MAP.into()).unwrap());
+        let before = w.resource::<Editor>().doc.render();
+        let mut e = w.resource::<Editor>().doc.get(9).cloned().unwrap();
+        e.kv.retain(|(k, _)| k != "targetname");
+        e.kv.push(("targetname".into(), "changed".into()));
+        let brush = w.resource::<Editor>().doc.solid(10).unwrap().replace("\"id\" \"10\"", "\"id\" \"9\"");
+        // id 9 is the entity's own
+        assert!(apply_mixed(&mut w, "m", vec![(9, Some(e))], vec![(9, Some(brush), SolidOwner::World)]).is_err());
+        assert_eq!(w.resource::<Editor>().doc.render(), before);
+        assert!(w.resource::<History>().undo.is_empty());
+    }
+
+    #[test]
+    fn a_joined_change_with_nothing_to_join_is_a_new_step() {
+        let mut w = live(Doc::from_text("x.vmf".into(), MAP.into()).unwrap());
+        let h0 = w.resource::<Editor>().doc.head(9).unwrap();
+        join_heads(&mut w, vec![(9, h0.clone(), named(&h0, "a"))]).unwrap();
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().redo.len(), 1);
+        let b0 = w.resource::<History>().branch;
+        join_heads(&mut w, vec![(9, h0.clone(), named(&h0, "b"))]).unwrap();
+        let h = w.resource::<History>();
+        assert!(h.redo.is_empty(), "redo would put «a» back over «b»");
+        assert!(h.branch > b0);
+        drop(h);
+        undo(&mut w, false);
+        let mut e = w.resource::<Editor>().doc.get(9).cloned().unwrap();
+        assert_eq!(e.get("targetname"), Some("mine"));
+        e.kv.retain(|(k, _)| k != "targetname");
+        e.kv.push(("targetname".into(), "c".into()));
+        join_states(&mut w, vec![(9, Some(e))]).unwrap();
+        let h = w.resource::<History>();
+        assert!(h.redo.is_empty(), "the same for entity states");
     }
 
     #[test]

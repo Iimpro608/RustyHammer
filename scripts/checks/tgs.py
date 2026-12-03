@@ -2,12 +2,14 @@
 whole ground (card, tint), a light or a block on it is still taken first, a frame never takes it, Shift+click lets a
 piece go, the right-click menu offers it; «Материал всей земли» repaints every piece in one step (the brush's paint
 kept, or with «и закрашенное тоже» wiped) and Ctrl+Z / Ctrl+Y give the same file back; Delete asks, deletes, and
-Ctrl+Z gives the file back byte for byte; «Положить землю» from the command search lays it again; save → reopen;
-a draft build with the ground deleted (the sky box closes the map) and with it laid again.
+Ctrl+Z gives the file back byte for byte; «Снег» (the map's own blend, as «Новая карта» writes it) on the ground
+writes its material file once and survives a reopen, also on a map with no project beside it; «Положить землю» from
+the command search lays it again in «Песок»; save → reopen; a draft build with the ground deleted (the sky box closes
+the map) and with it laid again.
 
 The control port makes the map, places the light and the block, saves and reads state; every ground action is a
 click, a drag or a key.
-usage: tgs.py [stage,...]  stages: sel, mat, del, lay, open, build   env TER_SCALE for the UI scale"""
+usage: tgs.py [stage,...]  stages: sel, mat, snow, del, lay, open, build   env TER_SCALE for the UI scale"""
 import json, os, re, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -19,6 +21,22 @@ MAPS = W + '/maps'
 scale = float(os.environ.get('TER_SCALE') or 1)
 tag = f'tgs{int(scale * 10)}'
 GRASS, DIRT, ROCK = 'NATURE/BLENDDIRTGRASS001A', 'NATURE/BLENDDIRTDIRT001A', 'NATURE/BLENDROCKDIRT008C'
+# the ground row of «Новая карта», in its order, and the own tile
+TILES = ['grass', 'dirt', 'mud', 'sand', 'rock', 'snow', 'custom']
+OWN_TEX = {'snow': 'nature/snowfloor001a', 'sand': 'nature/sandfloor009a'}
+
+
+def own_vmt(folder, stem, key):
+    """The map's own blend for ground `key` in the resources folder beside the map."""
+    return f'{folder}/content/materials/rh_{stem}/ground_{key}.vmt'
+
+
+def is_own(path, key):
+    try:
+        t = open(path, encoding='utf-8').read()
+    except OSError:
+        return False
+    return t.startswith('"WorldVertexTransition"') and f'"$basetexture2" "{OWN_TEX[key]}"' in t
 
 
 def stage(k):
@@ -210,7 +228,7 @@ try:
         click_at(e, px(e, (X, Y + 200, 0)))
         s = gs(e)
         check(s['count'] == N and s['whole'] and s['sheet'], f'sel a click on the ground takes all of it: {s["count"]}/{N}, whole {s["whole"]}')
-        check(wait_rect(e, 'ground:title', 3) is not None and wait_rect(e, 'ground:look:0', 1) is not None, 'sel the card «Вся земля карты» with the material chips')
+        check(wait_rect(e, 'ground:title', 3) is not None and all(rects(e).get(f'ground:look:{k}') for k in TILES), 'sel the card «Вся земля карты» with the tiles of «Новая карта»: ' + ', '.join(k for k in TILES if rects(e).get(f'ground:look:{k}')))
         check(s['tint'] and s['outline'] > 0, f'sel tint and outline drawn ({s["outline"]} outline points)')
         print(e.shot('selected'))
         audit(e, 'sel card', ['card:view'])
@@ -288,7 +306,7 @@ try:
         check(wait_rect(e, 'ground:painted_note', 3) is not None and wait_rect(e, 'ground:painted_too', 1) is not None, 'mat the card says what happens to the paint and offers «и закрашенное тоже»')
         print(e.shot('card_painted'))
         n0 = undo_n(e)
-        click(e, 'ground:look:1', frames=8)
+        click(e, 'ground:look:dirt', frames=8)
         check(undo_n(e) == n0 + 1, f'mat one click is one step ({last_label(e)})')
         after = save(e)
         g2 = ground(text_of(after))
@@ -310,13 +328,76 @@ try:
         if gs(e)['count'] == 0:
             click_at(e, vp(e, 0.5, 0.25))
         click(e, 'ground:painted_too', frames=6)
-        click(e, 'ground:look:3', frames=8)
+        click(e, 'ground:look:rock', frames=8)
         g3 = ground(text_of(save(e)))
         odd = [sid for sid, (m, al) in g3.items() if m != ROCK or any(abs(x - 255) > 0.01 for x in al)]
         check(len(g3) == N and not odd, f'mat «Камень» with «и закрашенное тоже»: every piece rock, no paint left; odd {odd[:6]}')
         print(e.shot('rock'))
         ctrl(e, 'z')
         check(save(e) == after, 'mat Ctrl+Z after «Камень»')
+
+    # ------------------------------------------------------------------ snow: the map's own blend, written once
+    if stage('snow'):
+        to_select(e)
+        e.call(cmd='camera', pos=[X, Y - 1100, 900], ang=[38, 90])
+        e.settle(8)
+        folder = os.path.dirname(MAP['path']).replace('\\', '/')
+        stem = os.path.splitext(os.path.basename(MAP['path']))[0]
+        vmt = own_vmt(folder, stem, 'snow')
+        if os.path.exists(vmt):
+            os.remove(vmt)
+        before = save(e)
+        click_at(e, px(e, (X, Y + 200, 0)))
+        check(gs(e)['count'] == N, 'snow the ground is taken')
+        print(e.shot('card_tiles'))
+        n0 = undo_n(e)
+        click(e, 'ground:look:snow', frames=10)
+        check(undo_n(e) == n0 + 1, f'snow one click is one step ({last_label(e)})')
+        want = f'RH_{stem.upper()}/GROUND_SNOW'
+        g5 = ground(text_of(save(e)))
+        check(len(g5) == N and all(m == want for m, _ in g5.values()), f'snow every piece is the map\'s own snow blend {want}: {sorted({m for m, _ in g5.values()})}')
+        check(is_own(vmt, 'snow'), f'snow its material file is written beside the map as «Новая карта» writes it ({vmt})')
+        print(e.shot('snow'))
+        made = os.path.getmtime(vmt)
+        # another ground and snow again: the same file, not a second one
+        click(e, 'ground:look:rock', frames=8)
+        click(e, 'ground:look:snow', frames=8)
+        mats = sorted(os.listdir(os.path.dirname(vmt)))
+        check(os.path.getmtime(vmt) == made and mats == ['ground_snow.vmt'], f'snow chosen again: the file is kept, no second one ({mats})')
+        snowy = save(e)
+        e.call(cmd='open', path=MAP['path'], force=True)
+        e.wait_loaded()
+        e.settle(10)
+        to_select(e)
+        e.call(cmd='camera', pos=[X, Y - 1100, 900], ang=[38, 90])
+        e.settle(8)
+        click_at(e, px(e, (X, Y + 200, 0)))
+        s = gs(e)
+        check(s['count'] == N and s['base'].upper() == want and ground(text_of(save(e))) == ground(text_of(snowy)), f'snow reopened: the ground is the own snow blend ({s["base"]})')
+        check(is_own(vmt, 'snow'), 'snow reopened: its material file is there')
+        print(e.shot('snow_reopened'))
+        # a map opened from a file with no project beside it: the file goes into a folder beside that map
+        bare = MAPS + '/bare'
+        shutil.rmtree(bare, ignore_errors=True)
+        os.makedirs(bare)
+        shutil.copy2(MAP['path'], bare + '/bare_field.vmf')
+        e.call(cmd='open', path=bare + '/bare_field.vmf', force=True)
+        e.wait_loaded()
+        e.settle(10)
+        to_select(e)
+        e.call(cmd='camera', pos=[X, Y - 1100, 900], ang=[38, 90])
+        e.settle(8)
+        click_at(e, px(e, (X, Y + 200, 0)))
+        click(e, 'ground:look:snow', frames=10)
+        bvmt = own_vmt(bare, 'bare_field', 'snow')
+        save(e)
+        bg = ground(text_of(open(bare + '/bare_field.vmf', 'rb').read()))
+        check(all(m == 'RH_BARE_FIELD/GROUND_SNOW' for m, _ in bg.values()) and is_own(bvmt, 'snow'), f'snow a map with no project: its own snow blend in {bvmt} ({sorted({m for m, _ in bg.values()})[:3]})')
+        check(not any(f.endswith('.rhproj') for f in os.listdir(bare)), 'snow no project file is made beside that map')
+        e.call(cmd='open', path=MAP['path'], force=True)
+        e.wait_loaded()
+        e.settle(10)
+        to_select(e)
 
     # ------------------------------------------------------------------ del: Delete asks, deletes, Ctrl+Z gives it back
     if stage('del'):
@@ -370,7 +451,8 @@ try:
         print(e.shot('palette'))
         e.key('Enter', frames=10)
         check(wait_rect(e, 'ground:lay:yes', 4) is not None, 'lay the search opens «Положить землю»')
-        click(e, 'ground:lay:1', frames=4)
+        check(all(rects(e).get(f'ground:lay:{k}') for k in TILES), 'lay the question offers the tiles of «Новая карта»: ' + ', '.join(k for k in TILES if rects(e).get(f'ground:lay:{k}')))
+        click(e, 'ground:lay:sand', frames=4)
         print(e.shot('lay_ask'))
         audit(e, 'lay question', ['ground:lay:box'])
         n0 = undo_n(e)
@@ -380,7 +462,11 @@ try:
         g4 = ground(text_of(laid))
         t4 = T.Terrain(MAP['path'])
         top = [t4.height(x, y) for x in (-1500, 0, 1500) for y in (-1500, 0, 1500)]
-        check(len(g4) == N and all(m == DIRT and all(a == 0 for a in al) for m, al in g4.values()), f'lay {len(g4)}/{N} flat squares of «Земля»')
+        folder = os.path.dirname(MAP['path']).replace('\\', '/')
+        stem = os.path.splitext(os.path.basename(MAP['path']))[0]
+        sand = f'RH_{stem.upper()}/GROUND_SAND'
+        check(len(g4) == N and all(m == sand and all(a == 255 for a in al) for m, al in g4.values()), f'lay {len(g4)}/{N} flat squares of «Песок», the map\'s own blend {sand}: {sorted({m for m, _ in g4.values()})[:3]}')
+        check(is_own(own_vmt(folder, stem, 'sand'), 'sand'), 'lay the sand blend\'s file is written beside the map')
         check(all(h is not None and abs(h) < 0.01 for h in top), f'lay the ground is where it was, at 0: {top}')
         s = gs(e)
         check(s['count'] == N and s['whole'], 'lay the laid ground is selected')
@@ -399,6 +485,10 @@ try:
         s = gs(e)
         check(s['count'] == len(kept) and s['whole'], f'open reopened: a click takes all {s["count"]}/{len(kept)} squares, whole {s["whole"]}')
         check(ground(text_of(save(e))) == kept, 'open the ground is as saved')
+        if stage('lay'):
+            stem = os.path.splitext(os.path.basename(MAP['path']))[0]
+            check(s['base'].upper() == f'RH_{stem.upper()}/GROUND_SAND' and is_own(own_vmt(os.path.dirname(MAP['path']), stem, 'sand'), 'sand'), f'open reopened: the laid sand is the own blend and its file is there ({s["base"]})')
+        print(e.shot('reopened_card'))
 
     if stage('build') and scale == 1:
         e.call(cmd='ground_sel', op='clear')

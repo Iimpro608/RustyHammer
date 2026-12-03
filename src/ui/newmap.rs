@@ -39,7 +39,6 @@ pub struct NewMapUi {
     /// Why the last material picked cannot be the ground.
     refused: Option<&'static str>,
     browser: FaceUi,
-    pics: Pics,
 }
 
 impl Default for NewMapUi {
@@ -57,7 +56,6 @@ impl Default for NewMapUi {
             picking: false,
             refused: None,
             browser: bare_browser(FaceUi::default()),
-            pics: Pics::default(),
         }
     }
 }
@@ -131,13 +129,18 @@ fn game_failed() -> Option<String> {
     }
 }
 
-/// Pictures of the ready grounds: the texture the flat ground shows, from the game; read in the background.
+/// Pictures of the ground tiles: the texture a ready ground shows, or an own material's base, read in the background.
+/// One set for every ground row (the new map card, the ground card, «Положить землю»): the textures are the game's.
 #[derive(Default)]
 struct Pics {
-    tx: Option<mpsc::Sender<(&'static str, String)>>,
-    rx: Option<Mutex<mpsc::Receiver<(&'static str, Option<(u32, u32, Vec<u8>)>)>>>,
-    got: HashMap<&'static str, Option<egui::TextureHandle>>,
+    /// The content the reader reads from: a map's content adds its project's own materials.
+    from: Option<Arc<Vfs>>,
+    tx: Option<mpsc::Sender<String>>,
+    rx: Option<Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>>,
+    got: HashMap<String, Option<egui::TextureHandle>>,
 }
+
+static PICS: Mutex<Option<Pics>> = Mutex::new(None);
 
 /// The texture a ready ground shows: its own blend's ground, else the blend's second texture at alpha 255 and
 /// the first at 0.
@@ -149,16 +152,27 @@ fn shown_texture(vfs: &Vfs, g: &GroundPreset) -> Option<String> {
     if g.alpha > 127.0 { d.base2.or(d.base) } else { d.base }
 }
 
+/// `g:<key>` for a ready ground, `m:<material>` for any other.
+fn texture_of(vfs: &Vfs, key: &str) -> Option<String> {
+    match key.split_once(':') {
+        Some(("g", k)) => GROUNDS.iter().find(|g| g.key == k).and_then(|g| shown_texture(vfs, g)),
+        Some(("m", m)) => crate::material::resolve(vfs, m).base,
+        _ => None,
+    }
+}
+
 impl Pics {
-    fn get(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, g: &'static GroundPreset) -> Option<egui::TextureId> {
-        if self.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<(&'static str, String)>();
+    fn get(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, key: String) -> Option<egui::TextureId> {
+        if self.from.as_ref().is_none_or(|f| !Arc::ptr_eq(f, vfs)) {
+            // another content: the ready grounds look the same in any, an own material may not be in it
+            self.got.retain(|k, t| k.starts_with("g:") && t.is_some());
+            self.from = Some(vfs.clone());
+            let (tx, rx) = mpsc::channel::<String>();
             let (btx, brx) = mpsc::channel();
             let vfs = vfs.clone();
             crate::bg::spawn(move || {
-                while let Ok((key, _)) = rx.recv() {
-                    let Some(g) = GROUNDS.iter().find(|g| g.key == key) else { continue };
-                    let img = shown_texture(&vfs, g).and_then(|p| vfs.read(&p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
+                while let Ok(key) = rx.recv() {
+                    let img = texture_of(&vfs, &key).and_then(|p| vfs.read(&p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
                     if btx.send((key, img)).is_err() {
                         break;
                     }
@@ -170,22 +184,98 @@ impl Pics {
         if let Some(rx) = &self.rx {
             let got: Vec<_> = rx.lock().map(|r| r.try_iter().collect()).unwrap_or_default();
             for (key, img) in got {
-                let t = img.map(|(w, h, px)| ctx.load_texture(format!("newmap_ground_{key}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR));
+                let t = img.map(|(w, h, px)| ctx.load_texture(format!("ground_pic_{key}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR));
                 self.got.insert(key, t);
             }
         }
-        match self.got.get(g.key) {
+        match self.got.get(&key) {
             Some(t) => t.as_ref().map(|t| t.id()),
             None => {
                 if let Some(tx) = &self.tx {
-                    let _ = tx.send((g.key, String::new()));
+                    let _ = tx.send(key.clone());
                 }
                 // asked once: a missing texture stays a colour
-                self.got.insert(g.key, None);
+                self.got.insert(key, None);
                 None
             }
         }
     }
+}
+
+fn pic(ctx: &egui::Context, vfs: Option<&Arc<Vfs>>, key: String) -> Option<egui::TextureId> {
+    let vfs = vfs?;
+    PICS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Pics::default).get(ctx, vfs, key)
+}
+
+/// A tile of the ground row was clicked: a ready ground (index into GROUNDS) or «Свой…».
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroundClick {
+    Ready(usize),
+    Own,
+}
+
+/// Tiles narrower than this go to a second row.
+const MIN_TILE: f32 = 60.0;
+
+/// The «Земля» row: the ready grounds as picture tiles (the game's texture, a colour without the game) and «Свой…».
+/// `on`: the lit tile, `GROUNDS.len()` for the own one; `own`: the own material, shown on its tile. Marks are
+/// `<mark>:<key>` and `<mark>:custom`. In a narrow panel the tiles wrap into rows of equal count.
+pub fn ground_row(ui: &mut egui::Ui, mark: &str, w: f32, tile_h: f32, swatch_h: f32, tight: bool, on: Option<usize>, own: Option<&str>, vfs: Option<&Arc<Vfs>>) -> (Option<GroundClick>, Option<egui::Response>) {
+    let gap = 8.0;
+    let n = GROUNDS.len() + 1;
+    let fit = (((w + gap) / (MIN_TILE + gap)).floor() as usize).clamp(1, n);
+    let rows = n.div_ceil(fit);
+    let cols = n.div_ceil(rows);
+    let tw = (w - gap * (cols - 1) as f32) / cols as f32;
+    let label_y = if tight { 12.0 } else { 16.0 };
+    let mut out = None;
+    let mut own_resp = None;
+    let ctx = ui.ctx().clone();
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+        for row in 0..rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for k in row * cols..((row + 1) * cols).min(n) {
+                    let lit = on == Some(k);
+                    if let Some(g) = GROUNDS.get(k) {
+                        let tex = pic(&ctx, vfs, format!("g:{}", g.key));
+                        let (clicked, _) = tile(ui, egui::vec2(tw, tile_h), lit, format!("{mark}:{}", g.key), |p, r, on| {
+                            let sw = egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(r.width() - 16.0, swatch_h));
+                            picture(p, sw, tex, g.rgb);
+                            p.text(egui::pos2(r.center().x, r.bottom() - label_y), egui::Align2::CENTER_CENTER, g.label, egui::FontId::proportional(14.5), if on { ACCENT } else { TEXT });
+                        });
+                        if clicked {
+                            out = Some(GroundClick::Ready(k));
+                        }
+                    } else {
+                        let tex = own.and_then(|m| pic(&ctx, vfs, format!("m:{m}")));
+                        let name = own.map(crate::ui::matrow::short);
+                        let (clicked, resp) = tile(ui, egui::vec2(tw, tile_h), lit, format!("{mark}:{CUSTOM}"), |p, r, on| {
+                            let sw = egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(r.width() - 16.0, swatch_h));
+                            if name.is_some() {
+                                picture(p, sw, tex, [90, 90, 90]);
+                            } else {
+                                p.rect_stroke(sw, 5, egui::Stroke::new(1.0, TEXT_FAINT), egui::StrokeKind::Inside);
+                                let c = sw.center();
+                                let a = (swatch_h * 0.28).min(9.0);
+                                p.line_segment([c - egui::vec2(a, 0.0), c + egui::vec2(a, 0.0)], egui::Stroke::new(2.0, TEXT_DIM));
+                                p.line_segment([c - egui::vec2(0.0, a), c + egui::vec2(0.0, a)], egui::Stroke::new(2.0, TEXT_DIM));
+                            }
+                            let f = egui::FontId::proportional(if name.is_some() { 12.5 } else { 14.5 });
+                            let t = fit_line(p, name.as_deref().unwrap_or("Свой…"), f.clone(), r.width() - 8.0);
+                            p.text(egui::pos2(r.center().x, r.bottom() - label_y), egui::Align2::CENTER_CENTER, t, f, if on { ACCENT } else { TEXT });
+                        });
+                        if clicked {
+                            out = Some(GroundClick::Own);
+                        }
+                        own_resp = Some(resp);
+                    }
+                }
+            });
+        }
+    });
+    (out, own_resp)
 }
 
 // ------------------------------------------------------------------------------------------ drawing
@@ -354,52 +444,18 @@ fn card(ui: &mut egui::Ui, st: &mut NewMapUi, s: &Session, set: &IconSet, action
         }
 
         row_title(ui, "Земля", tight);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let n = GROUNDS.len() + 1;
-            let tw = (w - 8.0 * (n - 1) as f32) / n as f32;
-            for (k, g) in GROUNDS.iter().enumerate() {
-                let on = st.ground == k;
-                let tex = vfs.as_ref().and_then(|v| st.pics.get(ui.ctx(), v, g));
-                let (clicked, _) = tile(ui, egui::vec2(tw, ground_h), on, format!("newmap:ground:{}", g.key), |p, r, on| {
-                    let sw = egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(r.width() - 16.0, swatch_h));
-                    picture(p, sw, tex, g.rgb);
-                    p.text(egui::pos2(r.center().x, r.bottom() - if tight { 12.0 } else { 16.0 }), egui::Align2::CENTER_CENTER, g.label, egui::FontId::proportional(14.5), if on { ACCENT } else { TEXT });
-                });
-                if clicked {
-                    st.ground = k;
-                }
-            }
-            let on = st.ground == OWN_GROUND;
-            let tex = match (&st.material, &vfs) {
-                (Some(m), Some(v)) => st.browser.thumb(ui.ctx(), v, m),
-                _ => None,
-            };
-            let name = st.material.as_deref().map(crate::ui::matrow::short);
-            let (clicked, resp) = tile(ui, egui::vec2(tw, ground_h), on, "newmap:ground:custom".into(), |p, r, on| {
-                let sw = egui::Rect::from_min_size(r.min + egui::vec2(8.0, 8.0), egui::vec2(r.width() - 16.0, swatch_h));
-                if name.is_some() {
-                    picture(p, sw, tex, [90, 90, 90]);
-                } else {
-                    p.rect_stroke(sw, 5, egui::Stroke::new(1.0, TEXT_FAINT), egui::StrokeKind::Inside);
-                    let c = sw.center();
-                    let a = (swatch_h * 0.28).min(9.0);
-                    p.line_segment([c - egui::vec2(a, 0.0), c + egui::vec2(a, 0.0)], egui::Stroke::new(2.0, TEXT_DIM));
-                    p.line_segment([c - egui::vec2(0.0, a), c + egui::vec2(0.0, a)], egui::Stroke::new(2.0, TEXT_DIM));
-                }
-                let f = egui::FontId::proportional(if name.is_some() { 12.5 } else { 14.5 });
-                let t = fit_line(p, name.as_deref().unwrap_or("Свой…"), f.clone(), r.width() - 8.0);
-                p.text(egui::pos2(r.center().x, r.bottom() - if tight { 12.0 } else { 16.0 }), egui::Align2::CENTER_CENTER, t, f, if on { ACCENT } else { TEXT });
-            });
-            let tip = match &st.material {
+        let (clicked, own) = ground_row(ui, "newmap:ground", w, ground_h, swatch_h, tight, Some(st.ground), st.material.as_deref(), vfs.as_ref());
+        if let Some(resp) = own {
+            resp.on_hover_text(match &st.material {
                 Some(m) => format!("{m}\nНажмите — выбрать другой материал"),
                 None => "Свой материал земли: любой из окна материалов — игры или наборов".into(),
-            };
-            resp.on_hover_text(tip);
-            if clicked {
-                st.picking = true;
-            }
-        });
+            });
+        }
+        match clicked {
+            Some(GroundClick::Ready(k)) => st.ground = k,
+            Some(GroundClick::Own) => st.picking = true,
+            None => {}
+        }
 
         row_title(ui, "Рельеф", tight);
         ui.horizontal(|ui| {
@@ -514,10 +570,8 @@ fn picker(ui: &mut egui::Ui, st: &mut NewMapUi, actions: &mut Actions) {
 pub fn system(mut contexts: EguiContexts, mut s: ResMut<Session>, mut actions: ResMut<Actions>, u: Res<UiState>, mut st: Local<NewMapUi>) -> Result {
     if !s.new_map {
         if !st.focus {
-            // the pictures stay: the next card shows them at once
-            let pics = std::mem::take(&mut st.pics);
             let browser = std::mem::take(&mut st.browser);
-            *st = NewMapUi { pics, browser: bare_browser(browser), ..NewMapUi::default() };
+            *st = NewMapUi { browser: bare_browser(browser), ..NewMapUi::default() };
         }
         return Ok(());
     }

@@ -502,16 +502,34 @@ fn project_text(name: &str) -> Result<String, String> {
 /// The ground's own blend into the project's content folder (as content_dir() finds it for a project with no
 /// `content` set), named by the ground's label.
 fn write_own(folder: &Path, spec: &Spec) -> Result<(), String> {
-    let Some(own) = spec.ground.and_then(|g| g.own.as_ref()) else { return Ok(()) };
-    let root = folder.join("content");
-    let rel = format!("materials/{}.vmt", spec.material);
+    let Some(g) = spec.ground.filter(|g| g.own.is_some()) else { return Ok(()) };
+    ensure_own(&folder.join("content"), &spec.material, g).map(|_| ())
+}
+
+/// A ground's own blend as `materials/<material>.vmt` in the content folder `root`, named by the ground's label.
+/// A file already there is kept as it is. True when it was written now.
+pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool, String> {
+    let Some(own) = &g.own else { return Ok(false) };
+    let rel = format!("materials/{material}.vmt");
     let file = root.join(&rel);
+    if file.is_file() {
+        return Ok(false);
+    }
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("не создать папку {}: {e}", d.display()))?;
     }
     crate::doc::write_atomic(&file, &own.vmt(), None)?;
-    crate::content::set_title(&root, &rel, &spec.ground_label());
-    Ok(())
+    crate::content::set_title(root, &rel, g.label);
+    Ok(true)
+}
+
+/// The ready ground a material is: a stock one by name, an own blend by its `rh_<map>/ground_<key>` name.
+pub fn preset_of(material: &str) -> Option<&'static GroundPreset> {
+    let m = crate::vfs::normalize(material.trim()).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    GROUNDS.iter().find(|g| match &g.own {
+        None => g.material.eq_ignore_ascii_case(&m),
+        Some(_) => m.starts_with("rh_") && m.rsplit_once('/').is_some_and(|(d, f)| !d.contains('/') && f == format!("ground_{}", g.key)),
+    })
 }
 
 /// Writes the map and its project; the caller opens it.
@@ -611,6 +629,24 @@ mod tests {
             assert!(vmf_text(&spec).unwrap().contains(&format!("\"material\" \"rh_zima_u_reki/ground_{}\"", g.key)));
             let _ = std::fs::remove_dir_all(&folder);
         }
+    }
+
+    #[test]
+    fn own_blend_is_written_once_and_known_by_name() {
+        let g = GROUNDS.iter().find(|g| g.key == "snow").unwrap();
+        let root = std::env::temp_dir().join(format!("nm_ensure_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = own_material("Старая карта", "snow");
+        assert!(ensure_own(&root, &m, g).unwrap());
+        let file = root.join(format!("materials/{m}.vmt"));
+        std::fs::write(&file, "kept").unwrap();
+        assert!(!ensure_own(&root, &m, g).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(preset_of(&m).map(|g| g.key), Some("snow"));
+        assert_eq!(preset_of("nature/blendrockdirt008c").map(|g| g.key), Some("rock"));
+        assert!(preset_of("rh_x/ground_lava").is_none() && preset_of("nature/ground_snow").is_none() && preset_of("").is_none());
     }
 
     #[test]

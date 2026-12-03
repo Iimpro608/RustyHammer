@@ -639,7 +639,7 @@ impl Core {
         let now = Instant::now();
         self.conns.insert(id, Conn { tx, queued, stream, ip, authed, since: now, seen: now, peer: None, session: None, looks: (now, 0) });
         let name = self.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        self.send(id, &ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce, map: name });
+        self.send(id, &ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce, map: name, mode: proto::Mode::Code, server_name: String::new() });
     }
 
     /// Says why and closes; the reader then reports the connection gone.
@@ -734,6 +734,9 @@ impl Core {
                 log_line(&self.dir, &format!("{} просит сохранить", p.name));
                 self.save_now(&format!("по просьбе {}", p.name));
             }
+            (ToServer::Upload { .. } | ToServer::Journal { .. } | ToServer::People | ToServer::Admin { .. } | ToServer::Password { .. }, Some(_)) => {
+                self.send(id, &ToClient::AdminDone { ok: false, text: "В комнате на компьютере хозяина этого нет: только на сервере с именами и паролями".into(), invite: None });
+            }
             (ToServer::Facts { keys }, Some(_)) => {
                 let facts = keys.into_iter().take(proto::MAX_ITEMS).map(|key| Fact { state: self.doc.net_state(&key), key }).collect();
                 self.send(id, &ToClient::Facts { facts });
@@ -805,7 +808,7 @@ impl Core {
         }
         let used: HashSet<[u8; 3]> = self.conns.values().filter_map(|c| c.peer.as_ref().map(|p| p.color)).collect();
         let color = COLORS.iter().copied().find(|c| !used.contains(c)).unwrap_or(COLORS[self.next_peer as usize % COLORS.len()]);
-        let peer = Peer { id: self.next_peer, name, color };
+        let peer = Peer { id: self.next_peer, name, color, user: String::new(), role: proto::Role::Editor };
         self.next_peer += 1;
         let log_start = self.log.front().map_or(self.seq, |(e, _)| e.seq - 1);
         // a session catches up only up to where this server's own stream to it reached; a claim beyond that,
@@ -1021,7 +1024,7 @@ impl Core {
         }
         self.last_change = Some(Instant::now());
         self.send(id, &ToClient::Ack { op, seq });
-        self.broadcast(&ToClient::Applied { seq, by: p.id, items: entry.items.clone() }, Some(id));
+        self.broadcast(&ToClient::Applied { seq, by: p.id, items: entry.items.clone(), user: p.name.clone(), at: 0 }, Some(id));
         let n = line.len();
         self.log_bytes += n;
         self.log.push_back((entry, n));

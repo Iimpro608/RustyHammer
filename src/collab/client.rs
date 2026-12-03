@@ -709,7 +709,7 @@ fn on_msg(world: &mut World, m: ToClient) {
         return;
     }
     match m {
-        ToClient::Challenge { proto: p, build, nonce, map } => {
+        ToClient::Challenge { proto: p, build, nonce, map, .. } => {
             let mut c = world.resource_mut::<Collab>();
             c.server_build = Some(build.clone());
             c.map_name = map.clone();
@@ -725,7 +725,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 c.note(format!("у хозяина другая сборка ({build}, у вас {}): править можно, но лучше одинаковые", proto::build()));
             }
             let resume = (c.doc_epoch.is_some() && !c.line.is_empty()).then(|| proto::Resume { line: c.line.clone(), seq: c.seq });
-            let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof: proto::proof(&nonce, &c.code), session: c.session.clone(), resume };
+            let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof: proto::proof(&nonce, &c.code), session: c.session.clone(), resume, login: None };
             c.send(&hello);
             crate::wlog!("общая правка: карта {map}");
         }
@@ -804,7 +804,7 @@ fn on_msg(world: &mut World, m: ToClient) {
             c.map_seq = Some(seq);
             c.map_asides = asides;
         }
-        ToClient::Applied { seq, by, items } => {
+        ToClient::Applied { seq, by, items, .. } => {
             apply_remote(world, &items, by);
             world.resource_mut::<Collab>().seq = seq;
         }
@@ -904,6 +904,7 @@ fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::Facts { facts } => apply_facts(world, &facts),
         ToClient::Ping => {}
+        ToClient::NoMap | ToClient::Uploaded { .. } | ToClient::Journal { .. } | ToClient::People { .. } | ToClient::AdminDone { .. } | ToClient::Role { .. } => {}
     }
 }
 

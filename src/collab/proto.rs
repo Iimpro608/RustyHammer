@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::doc::{NetKey, NetState};
 
 /// Bumped whenever a message changes meaning; both sides must have the same.
-pub const PROTO: u32 = 2;
+pub const PROTO: u32 = 3;
 /// Port the editor offers unless told another; far from the game's 27015/27016.
 pub const DEFAULT_PORT: u16 = 41414;
 /// Before the room code is checked.
@@ -61,6 +61,156 @@ pub struct Peer {
     pub id: u32,
     pub name: String,
     pub color: [u8; 3],
+    /// The account behind this connection on a server with accounts; empty in a room.
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub role: Role,
+}
+
+/// What a person may do on a server with accounts. In a room everyone is an editor.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// «Зритель»: sees the map and the others, changes nothing.
+    Viewer,
+    /// «Редактор»: edits.
+    #[default]
+    Editor,
+    /// «Хозяин»: edits, manages people, sends the map.
+    Owner,
+}
+
+impl Role {
+    pub fn word(self) -> &'static str {
+        match self {
+            Role::Viewer => "Зритель",
+            Role::Editor => "Редактор",
+            Role::Owner => "Хозяин",
+        }
+    }
+
+    pub fn can_edit(self) -> bool {
+        self >= Role::Editor
+    }
+}
+
+/// How a server lets people in.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// A room an editor started: one shared code, plain TCP.
+    #[default]
+    Code,
+    /// A standing server: TLS, a name and a password per person.
+    Accounts,
+}
+
+/// Name and password, sent only inside TLS. With `invite`, the invitation code is redeemed first: a new
+/// account of that name (or, for an invitation made by «Сбросить пароль», a new password for its account).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Login {
+    pub user: String,
+    pub password: String,
+    #[serde(default)]
+    pub invite: Option<String>,
+}
+
+pub const MIN_PASSWORD: usize = 6;
+pub const MAX_PASSWORD: usize = 128;
+pub const MIN_USER: usize = 2;
+pub const MAX_USER: usize = 32;
+
+/// One thing a change touched, for the journal: its key and how a person would call it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ThingRef {
+    pub key: NetKey,
+    /// «свет», «блок», «настройка мира skyname»…
+    pub label: String,
+}
+
+/// One line of «кто что сделал».
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct JournalEntry {
+    pub seq: u64,
+    /// Unix seconds, server clock.
+    pub at: u64,
+    /// Account name (in a room: the name the person gave).
+    pub user: String,
+    /// In plain words: «поставил свет», «изменил 3 блока»…
+    pub what: String,
+    /// At most [`JOURNAL_THINGS`] of them; `more` counts the rest.
+    pub things: Vec<ThingRef>,
+    #[serde(default)]
+    pub more: u32,
+    /// Set on a change the server made itself for «Отменить правки этого человека»: whose changes it took back.
+    #[serde(default)]
+    pub reverts: Option<String>,
+}
+
+pub const JOURNAL_THINGS: usize = 20;
+pub const JOURNAL_PAGE: u32 = 200;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct UserInfo {
+    pub name: String,
+    pub role: Role,
+    pub online: bool,
+    pub blocked: bool,
+    /// Unix seconds of the last login, 0 never.
+    #[serde(default)]
+    pub last_seen: u64,
+    /// Changes accepted from this person, all time.
+    #[serde(default)]
+    pub changes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct InviteInfo {
+    /// The first characters of the code: the whole code is shown once, when it is made.
+    pub hint: String,
+    pub role: Role,
+    /// An invitation made by «Сбросить пароль» is for this account only.
+    #[serde(default)]
+    pub for_user: Option<String>,
+    /// Unix seconds.
+    pub expires: u64,
+}
+
+/// What «Хозяин» does to people. Every one is checked on the server; others get `AdminDone { ok: false }`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "a", rename_all = "snake_case")]
+pub enum AdminAct {
+    /// A new invitation; its code comes back in `AdminDone.invite`.
+    Invite { role: Role },
+    CancelInvite { hint: String },
+    SetRole { user: String, role: Role },
+    /// Sends away now; may come back.
+    Kick { user: String },
+    /// Sends away and refuses every login until unblocked.
+    Block { user: String },
+    Unblock { user: String },
+    /// The old password stops working; an invitation for this account comes back in `AdminDone.invite`.
+    ResetPassword { user: String },
+    /// Takes back this person's changes newer than `since` (a change number; none: the last `count`, at most
+    /// [`REVERT_MAX`]) wherever nobody changed the same things after them. What was taken back and what
+    /// not is in `AdminDone.text`.
+    Revert {
+        user: String,
+        #[serde(default)]
+        since: Option<u64>,
+        #[serde(default)]
+        count: Option<u32>,
+    },
+}
+
+pub const REVERT_MAX: u32 = 1000;
+
+/// One person's list of the server's people and open invitations.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct People {
+    pub users: Vec<UserInfo>,
+    pub invites: Vec<InviteInfo>,
 }
 
 /// A content pack the map uses: what a joining editor must have to see it as the host does.
@@ -110,6 +260,9 @@ pub enum ToServer {
         session: String,
         #[serde(default)]
         resume: Option<Resume>,
+        /// On a server with accounts, instead of `proof` (which is then empty).
+        #[serde(default)]
+        login: Option<Login>,
     },
     /// Changes of this editor; `op` counts up per session.
     /// `base`: the last change from the server this editor had when it made this one.
@@ -132,13 +285,44 @@ pub enum ToServer {
     Facts { keys: Vec<NetKey> },
     Ping,
     Bye,
+    /// «Хозяин» only: the map file follows as the next frame (kind 1). It becomes the server's map; the one
+    /// there before goes to the backups. Answer: `Uploaded`.
+    Upload { name: String, bytes: u64 },
+    /// Lines of «кто что сделал», newest first: older than `before` (a change number), of one person, or of
+    /// one thing (its history). Any role. Answer: `Journal`.
+    Journal {
+        #[serde(default)]
+        before: Option<u64>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        thing: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// «Хозяин» only. Answer: `People`.
+    People,
+    /// «Хозяин» only. Answer: `AdminDone`.
+    Admin { act: AdminAct },
+    /// Any logged-in person, own password. Answer: `AdminDone`.
+    Password { old: String, new: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToClient {
     /// First words of the server, before the editor says who it is.
-    Challenge { proto: u32, build: String, nonce: String, map: String },
+    Challenge {
+        proto: u32,
+        build: String,
+        nonce: String,
+        map: String,
+        #[serde(default)]
+        mode: Mode,
+        /// The name the server's owner gave it (config `название`); empty in a room.
+        #[serde(default)]
+        server_name: String,
+    },
     /// Not let in, or sent away: `why` is a word for programs, `text` the sentence for the person.
     Refuse { why: String, text: String },
     Welcome {
@@ -161,8 +345,17 @@ pub enum ToClient {
         #[serde(default)]
         asides: std::collections::BTreeMap<String, String>,
     },
-    /// A change accepted from someone else.
-    Applied { seq: u64, by: u32, items: Vec<Item> },
+    /// A change accepted from someone else. `by` is 0 for a change the server made itself (an owner's
+    /// «Отменить правки»); `user` and `at` say whose and when for the journal.
+    Applied {
+        seq: u64,
+        by: u32,
+        items: Vec<Item>,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        at: u64,
+    },
     /// Your change went in as `seq`.
     Ack { op: u64, seq: u64 },
     /// Your change did not go in; `facts` are the server's states of everything it named.
@@ -178,6 +371,21 @@ pub enum ToClient {
     Saved { seq: u64, file: String, digest: String, ok: bool, text: String },
     Facts { facts: Vec<Fact> },
     Ping,
+    /// Instead of `Welcome`, to «Хозяин» on a server that has no map yet: the connection stays open for
+    /// `Upload`. Everyone else gets `Refuse { why: "nomap" }`.
+    NoMap,
+    Uploaded { ok: bool, text: String },
+    Journal { entries: Vec<JournalEntry>, more: bool },
+    People { people: People },
+    /// The answer to `Admin` and `Password`. `invite`: the code of a new invitation, shown once.
+    AdminDone {
+        ok: bool,
+        text: String,
+        #[serde(default)]
+        invite: Option<String>,
+    },
+    /// Someone's role changed while they are here (yours too: then `peer` is your id).
+    Role { peer: u32, role: Role },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -182,8 +182,9 @@ try:
     # 3: right click on the shoulder: only the shoulder changes
     surf0 = {k: v[0] for k, v in ps.items() if v[1] == MA}
     p1 = sel['pts'][1]
-    # the shoulder beside the dragged point: its curve is level there, the edge runs across y
-    sh = (p1[0], p1[1] + 96 + 24, g)
+    # the shoulder beside the dragged point, the top of the bend: the width holds the shoulders, so the surface
+    # reaches 48 from the line and the shoulder 48..96
+    sh = (p1[0], p1[1] + 72, g)
     e.inp({'move': screen(e, sh)}, {'wait': 2}, {'press': 'right'}, {'wait': 2}, {'release': 'right'}, frames=6)
     e.settle(6)
     label = 'ctx:Материал: обочина дороги…'
@@ -229,7 +230,10 @@ try:
     check(open(vmf, 'rb').read() == final, 'reopened and saved: the file is byte for byte the same')
     rec, ps = parts(vmf)
     # a click on the surface takes the road; its card still changes the surface alone
-    e.inp({'move': screen(e, (-450, -60, g))}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
+    # on the line near its first point, where the curve still heads for the second
+    q0, q1 = pts[0], (0, 420)
+    on = (q0[0] + (q1[0] - q0[0]) * 0.08, q0[1] + (q1[1] - q0[1]) * 0.08, g)
+    e.inp({'move': screen(e, on)}, {'sleep': 120}, {'click': 'left'}, {'sleep': 300}, frames=6)
     e.settle(8)
     sel = info(e).get('sel') or {}
     check(sel.get('mats') == {'road': MA, 'edge': MC}, f'reopened: the road card has both own materials ({sel.get("mats")})')

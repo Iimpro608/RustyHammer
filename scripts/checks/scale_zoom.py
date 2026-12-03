@@ -20,7 +20,7 @@ OS_SCALE = float(os.environ.get('WF_SCALE') or 1.0)
 REF = os.environ.get('ZOOM_REF') or os.path.join(os.path.dirname(os.path.abspath(os.environ.get('WF_SHOTS', '.'))), 'zoomref')
 os.makedirs(REF, exist_ok=True)
 # marks that follow the clock or the load, not the layout
-VOLATILE = ('status:', 'settings:speed', 'top:saved', 'toast')
+VOLATILE = ('status:', 'settings:speed', 'top:saved', 'toast', 'explain')
 
 e = Ed()
 e.wait_loaded()
@@ -131,15 +131,23 @@ def without_warning(a, b):
     if (w in a['rects']) == (w in b['rects']):
         return a, b, None
     has, other = (a, b) if w in a['rects'] else (b, a)
-    top = has['rects'][w][1]
-    below = [n for n in set(has['rects']) & set(other['rects']) if has['rects'][n][1] > top]
-    dys = sorted(has['rects'][n][1] - other['rects'][n][1] for n in below)
+    # the setting's own row holds the warning: it is taller, and what stands in it is centred anew
+    wr = has['rects'][w]
+    rr = has['rects'].get('settings:row:ui_scale', wr)
+    span = (min(rr[1], wr[1]), max(rr[3], wr[3]))
+    inrow = {n for n, r in has['rects'].items() if r[1] >= span[0] - 1 and r[3] <= span[1] + 1 and n in other['rects']}
+    top = span[0]
+    below = [n for n in set(has['rects']) & set(other['rects']) if has['rects'][n][1] > span[1] and n not in inrow]
+    # the page list beside the rows stays where it is: the shift is the one the moved marks share
+    dys = sorted(d for d in (has['rects'][n][1] - other['rects'][n][1] for n in below) if abs(d) > 1.0)
     dy = dys[len(dys) // 2] if dys else 0.0
-    moved = dict(has['rects'])
+    moved = {n: r for n, r in has['rects'].items() if n not in inrow}
     del moved[w]
+    other = dict(other, rects={n: r for n, r in other['rects'].items() if n not in inrow})
     for n in below:
         r = moved[n]
-        moved[n] = [r[0], r[1] - dy, r[2], r[3] - dy]
+        if abs(r[1] - other['rects'][n][1] - dy) <= 1.5:
+            moved[n] = [r[0], r[1] - dy, r[2], r[3] - dy]
     has = dict(has, rects=moved)
     print(f'   the size warning shown on one side only: rows below it {dy:.1f} px lower, frames compared above y {top:.0f}', flush=True)
     return (has, other, top) if w in a['rects'] else (other, has, top)

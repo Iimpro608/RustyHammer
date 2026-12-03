@@ -2283,7 +2283,7 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Клавиши").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size(crate::ui::theme::fit_size([560.0, 560.0])).resizable(true).show(ctx, |ui| {
+    let shown = egui::Window::new("Клавиши").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size(crate::ui::theme::fit_size([560.0, 560.0])).resizable(true).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::dim("Набор клавиш"));
             if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {
@@ -2295,6 +2295,9 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
         });
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(theme::fit_h(500.0, 110.0)).show(ui, |ui| sheet_grid(ui, s, "sheet"));
     });
+    if let Some(w) = shown {
+        theme::mark(ctx, "keys:sheet", w.response.rect);
+    }
     if !open {
         u.extra.keys_open = false;
     }

@@ -3,6 +3,7 @@
   "title": "Материал на гранях",
   "about": "Выбрать сторону стены, сменить материал и уложить ровно",
   "minutes": 3,
+  "part": "Блоки",
   "picture": "tool_faces",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [

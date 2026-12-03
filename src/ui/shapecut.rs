@@ -158,11 +158,9 @@ pub(super) fn ray_into(text: &str, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
 pub(super) fn face_hit(world: &World, o: [f64; 3], d: [f64; 3]) -> Option<Result<(Face, [f64; 3]), &'static str>> {
     let (b, ed) = (world.get_resource::<Brushes>()?, world.get_resource::<Editor>()?);
     let picked: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
-    let hit = if picked.is_empty() {
-        b.ray(o, d, &HashSet::new(), false)
-    } else {
-        picked.iter().filter_map(|i| Some((*i, ray_into(ed.doc.solid(*i)?, o, d)?))).min_by(|a, b| a.1.total_cmp(&b.1))
-    };
+    // the selected blocks first (one hidden behind another can be cut); past them any block under the pointer
+    let mine = picked.iter().filter_map(|i| Some((*i, ray_into(ed.doc.solid(*i)?, o, d)?))).min_by(|a, b| a.1.total_cmp(&b.1));
+    let hit = mine.or_else(|| b.ray(o, d, &HashSet::new(), false));
     let (id, t) = hit?;
     let p = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     let text = ed.doc.solid(id)?;

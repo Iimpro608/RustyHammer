@@ -3,6 +3,7 @@
   "title": "Свет и время суток",
   "about": "Факел у стены, вечер, ночь и туман на всей карте",
   "minutes": 3,
+  "part": "Вещи для игры",
   "picture": "tool_light",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [
@@ -50,5 +51,5 @@
     "вкладка «Мир» — день, сумерки, ночь, туман одной плиткой"
   ],
   "guide": ["tool.light", "world.panel"],
-  "next": "mech"
+  "next": "things"
 }

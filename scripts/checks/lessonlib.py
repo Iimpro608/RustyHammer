@@ -1,6 +1,6 @@
 """Shared steps of the lesson checks: pick a lesson on the start screen, aim at world points from a camera set
 once through the port, do each step by input and require it to count itself."""
-import math, os, shutil, time
+import fnmatch, math, os, shutil, time
 from uxlib import Ed, centre
 
 FOV = math.radians(62)
@@ -174,6 +174,41 @@ class Lesson:
         e.check(job.get('exit') == 0, f'the lesson map builds ({job.get("exit")})')
         self.done(k_save + 1, 'built', wait=20)
         e.shot('lesson_done')
+
+    def labels(self, pat):
+        """How many undo steps carry a label like `pat` (`*` for any text), as the lesson counts them."""
+        return sum(1 for g in (self.e.call(cmd='history') or {}).get('undo', []) if fnmatch.fnmatchcase(g.get('label') or '', pat))
+
+    def wait_step(self, pred, secs=25):
+        end = time.time() + secs
+        while time.time() < end:
+            ls = self.lesson()
+            if pred(ls):
+                return True
+            time.sleep(0.3)
+        return False
+
+    def back_show(self, k, pat, test=None, what=''):
+        """Step k+1 was just done by hand: «Назад» takes its work back and stays there, «Показать» does it again
+        and the step counts itself. `test()` tells whether the step's result is on the map."""
+        e = self.e
+        n0 = self.labels(pat)
+        self.click('lesson:back', frames=10)
+        e.check(self.wait_step(lambda ls: ls.get('step') == k, 10), f'«Назад» goes back to step {k + 1} ({self.lesson().get("step")})')
+        e.settle(10)
+        n1 = self.labels(pat)
+        e.check(n1 < n0, f'«Назад» takes back «{pat}» ({n0} -> {n1})')
+        if test:
+            e.check(not test(), f'after «Назад» {what} is gone from the map')
+        e.shot(f'lesson_back_{k + 1}')
+        e.check(self.click('lesson:show', frames=10), f'step {k + 1} has «Показать»')
+        ok = self.wait_step(lambda ls: not ls or (ls.get('step') or 0) > k)
+        e.check(ok, f'step {k + 1} counts itself after «Показать» ({self.lesson().get("step")})')
+        e.settle(10)
+        e.check(self.labels(pat) >= n0, f'«Показать» makes «{pat}» again ({self.labels(pat)})')
+        if test:
+            e.check(test(), f'after «Показать» {what} is on the map again')
+        e.shot(f'lesson_show_{k + 1}')
 
     def finish(self):
         for x in self.notes:

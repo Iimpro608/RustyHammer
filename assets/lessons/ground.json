@@ -3,6 +3,7 @@
   "title": "Земля: холм, яма, краска",
   "about": "Поднять, опустить и сгладить землю, покрасить склон, налить воду, посадить лес",
   "minutes": 6,
+  "part": "Земля и вода",
   "picture": "tool_terrain",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "tools": ["tool.terrain", "terrain.paint", "water.create", "tool.foliage"],
@@ -70,5 +71,5 @@
     "«Растения» — деревья и трава кистью"
   ],
   "guide": ["tool.terrain", "terrain.paint", "water.create"],
-  "next": "light"
+  "next": "road"
 }

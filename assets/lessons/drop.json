@@ -3,7 +3,8 @@
   "title": "Уронить вещь на землю",
   "about": "Бочка висит в воздухе: уронить её, чтобы встала как в игре",
   "minutes": 1,
-  "picture": "act_phys_drop",
+  "part": "Первые шаги",
+  "picture": "act_natural",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [
     { "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [192, 96, 160], "ground": false },
@@ -30,5 +31,5 @@
     "{key:edit.undo} вернёт её на прежнее место"
   ],
   "guide": [],
-  "next": "build"
+  "next": "turn"
 }

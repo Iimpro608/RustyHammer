@@ -1,6 +1,7 @@
 """«Обучение» → «Собрать карту и открыть в игре» by real input: Ctrl+S, «Собрать», «Черновик», «Собрать», and the
 last step only tells about «Положить в игру» and «Открыть в игре» (its «Понятно»). The game is never started:
-neither box is ticked. Asserts the result: the map file is saved and the draft build left a BSP.
+neither box is ticked. Asserts the result: the map file is saved and the draft build left a BSP; it is the last lesson, its end
+card has no «Дальше».
 
 usage: ux_lesson_game.py   (editor started with --start; env WF_PORT, WF_SHOTS, WF_TAG)
 """
@@ -35,5 +36,6 @@ L.click('lesson:ack', frames=10)
 L.done(3, '«Понятно»')
 out = os.path.join(os.path.dirname(os.environ.get('WF_SHOTS', '.').rstrip('/\\')), 'out')
 e.check(bool(glob.glob(out + '/**/*.bsp', recursive=True)), f'a BSP in {out}')
-L.end_card(nxt='new')
+L.end_card()
+e.check(L.rects().get('lesson:next') is None, 'the last lesson has no «Дальше»')
 sys.exit(L.finish())

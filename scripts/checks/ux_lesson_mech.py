@@ -31,7 +31,7 @@ L.tap(L.px([192, -8, Z + 30]))
 L.click('mech:act:Open', frames=10)
 L.done(3, 'the button opens the door')
 e.shot('mech_link')
-L.end_card(nxt='game')
+L.end_card(nxt='mech2')
 
 # beyond the lesson: the result in a built map
 L.click('lesson:end_close', frames=6)

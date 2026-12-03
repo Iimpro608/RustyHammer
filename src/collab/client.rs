@@ -107,11 +107,12 @@ pub struct JournalView {
     pub more: bool,
     pub asked: JournalFilter,
     pub at: Instant,
+    pub(super) replies: u64,
 }
 
 impl Default for JournalView {
     fn default() -> Self {
-        Self { entries: Vec::new(), more: false, asked: Default::default(), at: Instant::now() }
+        Self { entries: Vec::new(), more: false, asked: Default::default(), at: Instant::now(), replies: 0 }
     }
 }
 
@@ -143,7 +144,7 @@ impl JournalView {
 enum AdminRequest {
     Act,
     Password(String),
-    People,
+    People(Instant),
     Upload,
 }
 
@@ -187,6 +188,8 @@ pub struct Collab {
     journal_requests: VecDeque<JournalFilter>,
     // Replies have no request id. Even People and Upload can get AdminDone if the owner's role changed.
     admin_requests: VecDeque<AdminRequest>,
+    // The password worker can reply after a subsequent action. Hold those frames until its reply.
+    after_password: VecDeque<(AdminRequest, Vec<Vec<u8>>)>,
     role_notice: Option<Instant>,
     pub viewer_refused: u64,
     code: String,
@@ -267,6 +270,7 @@ impl Default for Collab {
             fingerprint: None,
             journal_requests: VecDeque::new(),
             admin_requests: VecDeque::new(),
+            after_password: VecDeque::new(),
             role_notice: None,
             viewer_refused: 0,
             code: String::new(),
@@ -346,9 +350,43 @@ impl Collab {
         }
     }
 
-    fn ask_people(&mut self) {
-        self.admin_requests.push_back(AdminRequest::People);
-        self.send(&ToServer::People);
+    fn ask_people(&mut self) -> Result<(), &'static str> {
+        self.send_admin(AdminRequest::People(Instant::now()), vec![proto::encode_json(&ToServer::People)])
+    }
+
+    pub(super) fn journal_pending(&self) -> bool {
+        !self.journal_requests.is_empty()
+    }
+
+    fn pending_admin(&self) -> impl DoubleEndedIterator<Item = &AdminRequest> {
+        self.admin_requests.iter().chain(self.after_password.iter().map(|(req, _)| req))
+    }
+
+    pub(super) fn people_pending(&self) -> Option<Instant> {
+        self.pending_admin().rev().find_map(|r| match r { AdminRequest::People(t) => Some(*t), _ => None })
+    }
+
+    pub(super) fn act_pending(&self) -> bool {
+        self.pending_admin().any(|r| matches!(r, AdminRequest::Act))
+    }
+
+    fn send_admin(&mut self, req: AdminRequest, frames: Vec<Vec<u8>>) -> Result<(), &'static str> {
+        self.after_password.push_back((req, frames));
+        self.flush_admin()
+    }
+
+    fn flush_admin(&mut self) -> Result<(), &'static str> {
+        let link = self.link.as_ref().ok_or("Связь с сервером оборвалась")?;
+        if matches!(self.admin_requests.back(), Some(AdminRequest::Password(_))) { return Ok(()); }
+        while let Some((req, frames)) = self.after_password.pop_front() {
+            let password = matches!(req, AdminRequest::Password(_));
+            for frame in frames {
+                link.tx.send(frame).map_err(|_| "Связь с сервером оборвалась")?;
+            }
+            self.admin_requests.push_back(req);
+            if password { break; }
+        }
+        Ok(())
     }
 
     fn open_link(&mut self) {
@@ -368,6 +406,7 @@ impl Collab {
         self.phase = Phase::Refused;
         self.login = None;
         self.admin_requests.clear();
+        self.after_password.clear();
         self.note(text.clone());
         self.refusal = Some(text);
     }
@@ -383,6 +422,7 @@ impl Collab {
         self.my_holds.clear();
         self.journal_requests.clear();
         self.admin_requests.clear();
+        self.after_password.clear();
         self.map_seq = None;
         self.note(text);
     }
@@ -836,13 +876,12 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             Ok(json!({"requested": true}))
         }
         CollabReq::People => {
-            server_session(world, true)?.ask_people();
+            server_session(world, true)?.ask_people()?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Admin { act } => {
             let mut c = server_session(world, true)?;
-            c.admin_requests.push_back(AdminRequest::Act);
-            c.send(&ToServer::Admin { act });
+            c.send_admin(AdminRequest::Act, vec![proto::encode_json(&ToServer::Admin { act })])?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Password { old, new } => {
@@ -850,8 +889,8 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             validate_password(&old).map_err(|err| format!("Проверьте старый пароль. {err}."))?;
             validate_password(&new)?;
             c.password_done = None;
-            c.admin_requests.push_back(AdminRequest::Password(new.clone()));
-            c.send(&ToServer::Password { old, new });
+            let frame = proto::encode_json(&ToServer::Password { old, new: new.clone() });
+            c.send_admin(AdminRequest::Password(new), vec![frame])?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Upload { path } => {
@@ -991,10 +1030,7 @@ fn upload(world: &mut World, path: &std::path::Path, bytes: Vec<u8>) -> Result<V
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("карта");
     let name = format!("{}.vmf", sanitize(name, 76));
     let mut c = server_session(world, true)?;
-    let tx = &c.link.as_ref().unwrap().tx;
-    tx.send(proto::encode_json(&ToServer::Upload { name, bytes: len })).map_err(|_| "Связь с сервером оборвалась")?;
-    tx.send(proto::encode(proto::KIND_MAP, &bytes)).map_err(|_| "Связь с сервером оборвалась")?;
-    c.admin_requests.push_back(AdminRequest::Upload);
+    c.send_admin(AdminRequest::Upload, vec![proto::encode_json(&ToServer::Upload { name, bytes: len }), proto::encode(proto::KIND_MAP, &bytes)])?;
     c.uploaded = None;
     Ok(json!({"requested": true, "bytes": len}))
 }
@@ -1651,9 +1687,11 @@ fn on_msg(world: &mut World, m: ToClient) {
             let asked = c.journal_requests.pop_front().unwrap_or_default();
             let overflow = entries.len() > proto::JOURNAL_PAGE as usize;
             let entries = entries.into_iter().take(proto::JOURNAL_PAGE as usize).map(clean_entry).collect();
-            c.journal = JournalView { entries, more: more || overflow, asked, at: Instant::now() };
+            c.journal = JournalView { entries, more: more || overflow, asked, at: Instant::now(), replies: c.journal.replies + 1 };
         }
         ToClient::People { mut people } => {
+            people.users.truncate(1_000);
+            people.invites.truncate(1_000);
             for u in &mut people.users {
                 u.name = sanitize(&u.name, 32);
             }
@@ -1662,7 +1700,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 i.for_user = i.for_user.as_ref().map(|name| sanitize(name, 32));
             }
             let mut c = world.resource_mut::<Collab>();
-            if matches!(c.admin_requests.front(), Some(AdminRequest::People)) {
+            if matches!(c.admin_requests.front(), Some(AdminRequest::People(_))) {
                 c.admin_requests.pop_front();
             }
             c.people = Some(people);
@@ -1671,16 +1709,19 @@ fn on_msg(world: &mut World, m: ToClient) {
             let mut c = world.resource_mut::<Collab>();
             let text = sanitize(&text, 300);
             match c.admin_requests.pop_front() {
-                Some(AdminRequest::Act) if ok => c.ask_people(),
+                Some(req @ (AdminRequest::Act | AdminRequest::People(_))) => {
+                    c.admin_done = Some((ok, text, invite.as_ref().map(|s| sanitize(s, 32))));
+                    c.admin_done_count += 1;
+                    if ok && matches!(req, AdminRequest::Act) { let _ = c.ask_people(); }
+                }
                 Some(AdminRequest::Password(new)) => {
                     if let Some(login) = c.login.as_mut().filter(|_| ok) { login.password = new; }
-                    c.password_done = Some((ok, text.clone()));
+                    c.password_done = Some((ok, text));
+                    let _ = c.flush_admin();
                 }
-                Some(AdminRequest::Upload) => c.uploaded = Some((ok, text.clone())),
-                _ => {}
+                Some(AdminRequest::Upload) => c.uploaded = Some((ok, text)),
+                None => {}
             }
-            c.admin_done = Some((ok, text, invite.as_ref().map(|s| sanitize(s, 32))));
-            c.admin_done_count += 1;
         }
         ToClient::Role { peer, role } => {
             let has_ids = world.get_resource::<Editor>().is_some_and(|e| e.doc.lease_left().unwrap_or(0) > 0);
@@ -2410,6 +2451,7 @@ mod tests {
         assert_eq!(journal[0]["at"], 100);
         assert_eq!(journal[0]["things"][0]["id"], 84);
         assert_eq!(journal[1]["user"], "Ирина");
+        assert_eq!(world.resource::<Collab>().journal.replies, 0);
 
         world.resource_mut::<Collab>().journal_requests.push_back((None, Some("Ян".into()), None));
         on_msg(&mut world, ToClient::Journal { entries: vec![], more: false });
@@ -2417,6 +2459,7 @@ mod tests {
         let j = &world.resource::<Collab>().journal;
         assert_eq!(j.asked.1.as_deref(), Some("Ян"));
         assert!(j.entries.is_empty());
+        assert_eq!(j.replies, 1);
     }
 
     fn world_with_map(map: &str) -> World {
@@ -2714,8 +2757,18 @@ mod tests {
         on_msg(&mut world, ToClient::People { people: People::default() });
         request(&mut world, CollabReq::Password { old: login.password, new: "второй пароль".into() }).unwrap();
         assert!(matches!(next(), Frame::Msg(ToServer::Password { .. })));
+        request(&mut world, CollabReq::Admin { act: AdminAct::Kick { user: "Пётр".into() } }).unwrap();
+        assert!(out.try_recv().is_err());
+        on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Пароль изменён".into(), invite: None });
+        assert_eq!(world.resource::<Collab>().admin_done_count, 1);
+        assert_eq!(world.resource::<Collab>().password_done, Some((true, "Пароль изменён".into())));
+        assert!(matches!(next(), Frame::Msg(ToServer::Admin { act: AdminAct::Kick { .. } })));
         on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Готово".into(), invite: None });
-        assert_eq!(world.resource::<Collab>().admin_done_count, 2);
+        assert!(matches!(next(), Frame::Msg(ToServer::People)));
+        assert!(world.resource::<Collab>().people_pending().is_some());
+        on_msg(&mut world, ToClient::AdminDone { ok: false, text: "Нужны права хозяина".into(), invite: None });
+        assert!(world.resource::<Collab>().people_pending().is_none());
+        assert_eq!(world.resource::<Collab>().admin_done_count, 3);
         upload(&mut world, std::path::Path::new("дом.vmf"), b"map".to_vec()).unwrap();
         assert!(matches!(next(), Frame::Msg(ToServer::Upload { name, bytes: 3 }) if name == "дом.vmf"));
         assert!(matches!(next(), Frame::Map(b) if b.as_slice() == b"map"));

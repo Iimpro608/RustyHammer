@@ -1,16 +1,16 @@
 //! The standing server's journal and the owner's people window.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::prelude::*;
 use bevy_egui::egui;
 
-use super::client::{self, Collab, CollabReq, JournalFilter, Phase};
+use super::client::{self, Collab, CollabReq, JournalFilter, JournalView, Phase};
 use super::proto::{AdminAct, JOURNAL_PAGE, JournalEntry, Mode, Peer, REVERT_MAX, Role, UserInfo};
 use crate::app::time::{self, Local};
-use crate::brushes::BrushSel;
-use crate::doc::{Doc, NetKey};
+use crate::brushes::{BrushSel, Brushes};
+use crate::doc::{Doc, NetKey, SolidOwner};
 use crate::editor::{Editor, Selection};
 use crate::icons::{Icon, IconSet};
 use crate::ui::theme;
@@ -19,6 +19,10 @@ const OPEN_JOURNAL: &str = "srvwin_open_journal";
 const OPEN_ADMIN: &str = "srvwin_open_admin";
 const GONE: &str = "этой вещи уже нет на карте";
 const NO_PLACE: &str = "У этой правки нет отдельного места на карте";
+const REPLY_WAIT: Duration = Duration::from_secs(15);
+const RETRY: &str = "Не удалось получить ответ. Нажмите «Обновить», чтобы попробовать снова.";
+const MAX_ROWS: usize = 2_000;
+const MAX_NAMES: usize = 1_000;
 
 // The menu can also post the flag directly.
 #[allow(dead_code)]
@@ -40,6 +44,7 @@ struct Windows {
 
 pub fn add_status(world: &World, status: &mut serde_json::Value) {
     let w = world.get_resource::<Windows>();
+    let connected = w.is_some_and(|w| w.connected);
     let journal = w.and_then(|w| w.journal.as_ref());
     let admin = w.and_then(|w| w.admin.as_ref());
     // Only the owner's one-time display receives the code, including after a password reset.
@@ -47,10 +52,10 @@ pub fn add_status(world: &World, status: &mut serde_json::Value) {
         reply.remove("invite");
     }
     status["srvwin"] = serde_json::json!({
-        "journal_open": journal.is_some(),
-        "admin_open": admin.is_some(),
+        "journal_open": connected && journal.is_some(),
+        "admin_open": connected && admin.is_some(),
         "journal_rows": journal.map_or(0, |j| j.rows.len()),
-        "invite_shown": w.is_some_and(|w| w.connected) && admin.is_some_and(|a| a.code.is_some()),
+        "invite_shown": connected && admin.is_some_and(|a| a.code.is_some()),
     });
 }
 
@@ -80,18 +85,18 @@ fn drive(world: &mut World) {
         if c.role != Role::Owner {
             w.admin = None;
         }
+        if journal {
+            w.journal.get_or_insert_with(Journal::default);
+        }
+        if admin && c.role == Role::Owner {
+            w.admin.get_or_insert_with(|| Admin::open(c));
+        }
         if !matches!(c.phase, Phase::Live | Phase::NoMap) {
             w.connected = false;
             return;
         }
         let resumed = !w.connected;
         w.connected = true;
-        if journal {
-            w.journal.get_or_insert_with(Journal::default);
-        }
-        if admin && c.role == Role::Owner {
-            w.admin.get_or_insert_with(Admin::default);
-        }
         if let Some(j) = &mut w.journal {
             if journal || resumed {
                 j.reload();
@@ -102,7 +107,7 @@ fn drive(world: &mut World) {
             if resumed {
                 a.confirm = None;
                 a.act = None;
-                a.busy = false;
+                a.busy = None;
             }
             a.refresh |= admin || resumed;
             a.update(world);
@@ -128,8 +133,7 @@ fn draw(world: &mut World) {
 }
 
 fn window<'a>(ctx: &egui::Context, title: &'a str, id: &str, width: f32) -> egui::Window<'a> {
-    let work = theme::view_rect().intersect(ctx.viewport_rect());
-    let area = if work.is_finite() && work.width() > 200.0 && work.height() > 200.0 { work } else { ctx.viewport_rect() };
+    let area = theme::work_rect().intersect(ctx.viewport_rect());
     let width = width.min(area.width() - 24.0);
     egui::Window::new(title).id(egui::Id::new(id))
         .collapsible(false).resizable(false)
@@ -196,7 +200,7 @@ struct Journal {
     who: Option<String>,
     thing: Option<u64>,
     next: Option<Page>,
-    waiting: Option<JournalFilter>,
+    waiting: Option<(JournalFilter, u64, Instant)>,
     seen: Option<Instant>,
     last_head: Option<(Instant, u64)>,
     paged: bool,
@@ -218,9 +222,31 @@ fn selected(world: &World) -> Option<u64> {
     if let Some(id) = ent.filter(|id| doc.get(*id).is_some()) {
         return Some(id);
     }
-    let brushes = world.get_resource::<BrushSel>()?;
-    brushes.seed.filter(|id| brushes.ids.contains(id)).or_else(|| brushes.ids.first().copied())
-        .filter(|id| doc.solid(*id).is_some())
+    brush_thing(doc, world.get_resource::<BrushSel>()?)
+}
+
+fn brush_thing(doc: &Doc, brushes: &BrushSel) -> Option<u64> {
+    let id = brushes.seed.filter(|id| brushes.ids.contains(id)).or_else(|| brushes.ids.first().copied())
+        .filter(|id| doc.solid(*id).is_some())?;
+    if let Some(e) = whole_owner(doc, id) {
+        let owners: HashSet<_> = brushes.ids.iter().map(|i| doc.solid_owner(*i).and_then(SolidOwner::entity)).collect();
+        if owners.len() == 1 || crate::mechpair::owners_pair(doc, &owners).is_some() {
+            return Some(e);
+        }
+    }
+    Some(id)
+}
+
+fn whole_owner(doc: &Doc, solid: u64) -> Option<u64> {
+    let owner = doc.solid_owner(solid)?;
+    let kv = match owner {
+        SolidOwner::World => return None,
+        SolidOwner::Entity(e) => &doc.get(*e)?.kv,
+        SolidOwner::New { kv, .. } => kv,
+    };
+    let detail = kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("classname"))
+        .is_some_and(|(_, v)| v.eq_ignore_ascii_case("func_detail"));
+    owner.entity().filter(|_| !detail || kv.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::build::parts::KEY) || k.eq_ignore_ascii_case("rh_cut")))
 }
 
 fn chip_cut(len: usize, more: u32) -> (usize, Option<String>) {
@@ -232,6 +258,7 @@ fn chip_cut(len: usize, more: u32) -> (usize, Option<String>) {
 impl Journal {
     fn reload(&mut self) {
         self.rows.clear();
+        self.names.clear();
         self.paged = false;
         self.more = false;
         self.waiting = None;
@@ -251,53 +278,69 @@ impl Journal {
             self.note = self.focus(world, &key).err();
         }
         let selected = selected(world);
-        if self.thing.is_some() && self.thing != selected {
-            self.thing = selected;
+        if let Some(id) = selected && self.thing.is_some_and(|t| t != id) {
+            self.thing = Some(id);
             self.reload();
         }
         let c = world.resource::<Collab>();
-        let view = &c.journal;
-        if self.next.is_none() && self.seen != Some(view.at) {
-            self.seen = Some(view.at);
-            let (before, who, thing) = &view.asked;
-            if *who == self.who && *thing == self.thing &&
-                (self.waiting.as_ref() == Some(&view.asked) || (self.waiting.is_none() && before.is_none())) {
-                self.waiting = None;
-                // Many changes between two newest pages can leave a gap. Paging must restart at that gap.
-                if before.is_none() && (!self.paged || !view.entries.iter().any(|e| self.rows.contains_key(&e.seq))) {
-                    self.rows.clear();
-                    self.paged = false;
-                }
-                self.paged |= before.is_some();
-                if before.is_some() || !self.paged {
-                    self.more = view.more && !view.entries.is_empty();
-                }
-                for e in &view.entries {
-                    self.names.insert(e.user.clone());
-                    self.rows.insert(e.seq, e.clone());
-                }
-                // Live additions go into the client's unfiltered newest page only.
-                if before.is_some() && self.who.is_none() && self.thing.is_none() {
-                    self.next = Some(Page::Newest);
-                }
-            }
-        }
+        self.receive(&c.journal, c.journal_pending());
         if self.waiting.is_none() && (self.who.is_some() || self.thing.is_some())
             && self.last_head.is_some_and(|(at, seq)| seq != c.seq && at.elapsed() >= Duration::from_secs(10)) {
             self.next.get_or_insert(Page::Newest);
         }
         let Some(page) = self.next.take() else { return };
-        let before = match page {
-            Page::Newest => { self.last_head = Some((Instant::now(), c.seq)); None }
-            Page::Before(n) => Some(n),
-        };
-        self.seen = Some(view.at);
+        let before = match page { Page::Newest => None, Page::Before(n) => Some(n) };
+        if before.is_none() || self.last_head.is_none() { self.last_head = Some((Instant::now(), c.seq)); }
+        self.seen = Some(c.journal.at);
         let user = self.who.clone();
-        self.waiting = Some((before, user.clone(), self.thing));
+        self.note = None;
+        self.waiting = Some(((before, user.clone(), self.thing), c.journal.replies, Instant::now()));
         let req = CollabReq::Journal { before, user, thing: self.thing, limit: Some(JOURNAL_PAGE) };
         if let Err(e) = client::request(world, req) {
             self.note = Some(e);
             self.waiting = None;
+            self.last_head = None;
+        }
+    }
+
+    fn receive(&mut self, view: &JournalView, pending: bool) {
+        if self.next.is_some() { return; }
+        let (before, who, thing) = &view.asked;
+        if let Some((asked, replies, sent)) = &self.waiting {
+            if *replies == view.replies || *asked != view.asked {
+                if !pending || sent.elapsed() >= REPLY_WAIT {
+                    self.last_head = None;
+                    self.note = Some(RETRY.into());
+                    self.waiting = None;
+                }
+                return;
+            }
+            self.waiting = None;
+        } else if self.last_head.is_none() || before.is_some() || self.seen == Some(view.at) {
+            return;
+        }
+        self.seen = Some(view.at);
+        if *who != self.who || *thing != self.thing { return; }
+        // Many changes between two newest pages can leave a gap. Paging must restart at that gap.
+        if before.is_none() && (!self.paged || !view.entries.iter().any(|e| self.rows.contains_key(&e.seq))) {
+            self.rows.clear();
+            self.paged = false;
+        }
+        self.paged |= before.is_some();
+        if before.is_some() || !self.paged {
+            self.more = view.more && !view.entries.is_empty();
+        }
+        for e in &view.entries {
+            if self.names.len() < MAX_NAMES { self.names.insert(e.user.clone()); }
+            self.rows.insert(e.seq, e.clone());
+        }
+        while self.rows.len() > MAX_ROWS {
+            self.rows.pop_first();
+            self.more = true;
+        }
+        // Live additions go into the client's unfiltered newest page only.
+        if before.is_some() && self.who.is_none() && self.thing.is_none() {
+            self.next = Some(Page::Newest);
         }
     }
 
@@ -314,15 +357,37 @@ impl Journal {
     fn focus(&self, world: &mut World, key: &NetKey) -> Result<(), String> {
         let id = key.held_id().ok_or(NO_PLACE)?;
         if !self.exists(map(world), key) { return Err(GONE.into()); }
-        let point = world.resource::<Editor>().doc.is_point(id);
-        if matches!(key, NetKey::Solid(_)) {
-            crate::modes::follow(world, &[], &[id]);
-            crate::brushes::select(world, vec![id], false, Some(id), None);
-        } else {
-            if point { crate::modes::follow(world, &[id], &[]); }
+        let doc = &world.resource::<Editor>().doc;
+        let ids = if matches!(key, NetKey::Ent(_)) && doc.is_point(id) {
+            crate::modes::follow(world, &[id], &[]);
             crate::mech::select_entity(world, id);
-        }
-        let ids = if point { vec![id] } else { world.resource::<BrushSel>().ids.iter().copied().collect() };
+            vec![id]
+        } else {
+            let brushes = world.resource::<Brushes>();
+            let disp = |id: &u64| brushes.info.get(id).is_some_and(|i| i.geo.disp);
+            let owner = match key {
+                NetKey::Solid(_) if disp(&id) => None,
+                NetKey::Solid(_) => whole_owner(doc, id),
+                _ => Some(id),
+            };
+            let mut ids = owner.map_or_else(|| vec![id], |e| crate::mech::brushes_of(world, e).0);
+            let mut seed = matches!(key, NetKey::Solid(_)).then_some(id);
+            if let Some(e) = owner && let Some(pair) = crate::mechpair::leaves(doc, e) {
+                seed = seed.or_else(|| ids.first().copied());
+                let other = if e == pair[0] { pair[1] } else { pair[0] };
+                ids.extend(crate::mech::brushes_of(world, other).0);
+            }
+            let read_only = ids.iter().any(disp);
+            crate::modes::follow(world, &[], &ids);
+            if read_only {
+                world.resource_mut::<Selection>().ids.clear();
+                crate::brushes::select(world, Vec::new(), false, None, None);
+                ids
+            } else {
+                crate::brushes::select(world, ids, false, seed, None);
+                world.resource::<BrushSel>().ids.iter().copied().collect()
+            }
+        };
         crate::actions::focus_ids(world, &ids).map(|_| ()).map_err(|_| "Не удалось показать место на карте".into())
     }
 
@@ -342,18 +407,18 @@ impl Journal {
                 let combo = egui::ComboBox::from_id_salt("journal_who")
                     .selected_text(self.who.as_deref().unwrap_or("Все")).truncate().show_ui(ui, |ui| {
                         let mut names: BTreeSet<&str> = self.names.iter().map(String::as_str).collect();
-                        names.extend(peers(c).map(peer_name));
+                        names.extend(peers(c).map(peer_name).take(MAX_NAMES));
                         names.extend(c.people.iter().flat_map(|p| p.users.iter().map(|u| u.name.as_str())));
                         if !c.name.is_empty() { names.insert(&c.name); }
                         let r = ui.selectable_value(&mut self.who, None, "Все");
                         changed |= mark(ui, "journal:who:all", r).changed();
-                        for (k, n) in names.into_iter().filter(|n| !n.is_empty()).enumerate() {
+                        for (k, n) in names.into_iter().filter(|n| !n.is_empty()).take(MAX_NAMES).enumerate() {
                             let r = ui.selectable_value(&mut self.who, Some(n.to_owned()), n);
                             changed |= mark(ui, &format!("journal:who:{k}"), r).changed();
                         }
                     });
                 mark(ui, "journal:who", combo.response);
-                if let Some(id) = sel {
+                if let Some(id) = sel.or(self.thing) {
                     let mut only = self.thing.is_some();
                     let r = ui.checkbox(&mut only, "Только эта вещь");
                     if mark(ui, "journal:thing", r).changed() {
@@ -366,7 +431,14 @@ impl Journal {
             if let Some(s) = &self.note { ui.label(theme::dim(s)); }
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 if self.waiting.is_some() || self.next.is_some() { loading(ui); }
-                else if self.rows.is_empty() { ui.label("Пока никто ничего не менял"); }
+                else if self.rows.is_empty() && self.note.is_none() {
+                    ui.label(match (self.who.is_some(), self.thing.is_some()) {
+                        (true, true) => "Этот человек пока не менял эту вещь",
+                        (false, true) => "Эту вещь пока не меняли",
+                        (true, false) => "У этого человека пока нет правок",
+                        (false, false) => "Пока никто ничего не менял",
+                    });
+                }
                 let mut picked = None;
                 for (row, e) in self.rows.values().rev().enumerate() {
                     ui.separator();
@@ -397,7 +469,9 @@ impl Journal {
                     });
                 }
                 if picked.is_some() { self.pick = picked; }
-                if self.more && self.waiting.is_none() && self.next.is_none()
+                if self.more && self.rows.len() == MAX_ROWS {
+                    ui.label(theme::dim(format!("Показаны последние {MAX_ROWS} правок")));
+                } else if self.more && self.waiting.is_none() && self.next.is_none()
                     && button(ui, "journal:more", "Показать раньше").clicked()
                     && let Some((&n, _)) = self.rows.first_key_value() {
                     self.next = Some(Page::Before(n));
@@ -416,26 +490,35 @@ struct Admin {
     done: u64,
     note: Option<(bool, String)>,
     refresh: bool,
-    busy: bool,
+    busy: Option<Instant>,
     act: Option<AdminAct>,
     confirm: Option<AdminAct>,
 }
 
 impl Admin {
+    fn open(c: &Collab) -> Self {
+        Self { done: c.admin_done_count, ..Default::default() }
+    }
+
     fn update(&mut self, world: &mut World) {
         let mut c = world.resource_mut::<Collab>();
-        if self.done != c.admin_done_count {
+        if self.done != c.admin_done_count || c.admin_done.as_ref().is_some_and(|(_, _, invite)| invite.is_some()) {
             self.done = c.admin_done_count;
             if let Some((ok, text, invite)) = &mut c.admin_done {
                 self.note = Some((*ok, text.clone()));
-                if *ok && let Some(code) = invite.take() {
+                if let Some(code) = invite.take() && *ok {
                     self.code = Some(code);
                     self.copied = false;
                 }
-                // The client refreshes people after a successful action.
-                self.refresh |= self.busy && !*ok;
             }
-            self.busy = false;
+            if !c.act_pending() && self.busy.take().is_some() {
+                // The client refreshes people after a successful action.
+                self.refresh |= self.note.as_ref().is_some_and(|(ok, _)| !ok);
+            }
+        }
+        if self.busy.is_some_and(|sent| sent.elapsed() >= REPLY_WAIT) {
+            self.busy = None;
+            self.note = Some((false, RETRY.into()));
         }
         if self.refresh {
             self.refresh = false;
@@ -445,7 +528,7 @@ impl Admin {
         }
         if let Some(act) = self.act.take() {
             match client::request(world, CollabReq::Admin { act }) {
-                Ok(_) => self.busy = true,
+                Ok(_) => self.busy = Some(Instant::now()),
                 Err(e) => self.note = Some((false, e)),
             }
         }
@@ -455,7 +538,10 @@ impl Admin {
         let mut open = true;
         window(ctx, "Люди сервера", "together_admin", 520.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if button(ui, "admin:refresh", "Обновить").clicked() { self.refresh = true; }
+                if button(ui, "admin:refresh", "Обновить").clicked() {
+                    self.note = None;
+                    self.refresh = true;
+                }
                 open = !button(ui, "admin:close", "Закрыть").clicked();
             });
             let page = if self.code.is_some() { "code" } else if self.confirm.is_some() { "confirm" } else { "people" };
@@ -469,7 +555,7 @@ impl Admin {
                 } else if self.confirm.is_some() {
                     self.confirmation(ui);
                 } else {
-                    ui.add_enabled_ui(!self.busy, |ui| {
+                    ui.add_enabled_ui(self.busy.is_none(), |ui| {
                         theme::section(ui, "Пригласить");
                         ui.horizontal_wrapped(|ui| {
                             role_combo(ui, "admin:invite:role", &mut self.invite_role);
@@ -478,11 +564,17 @@ impl Admin {
                                 self.act = Some(AdminAct::Invite { role: self.invite_role });
                             }
                         });
-                        let Some(people) = &c.people else { loading(ui); return };
+                        let Some(people) = &c.people else {
+                            if let Some(sent) = c.people_pending() {
+                                if sent.elapsed() < REPLY_WAIT { loading(ui); } else { ui.label(theme::dim(RETRY)); }
+                            }
+                            return;
+                        };
                         if !people.invites.is_empty() {
                             theme::section(ui, "Открытые приглашения");
                             for (k, inv) in people.invites.iter().enumerate() {
-                                ui.horizontal_wrapped(|ui| {
+                                let row = ui.make_persistent_id(("invite", &inv.hint));
+                                ui.scope_builder(egui::UiBuilder::new().id(row), |ui| ui.horizontal_wrapped(|ui| {
                                     ui.monospace(format!("{}…", inv.hint));
                                     ui.label(inv.role.word());
                                     if let Some(user) = &inv.for_user { ui.label(format!("для {user}")); }
@@ -490,10 +582,11 @@ impl Admin {
                                     if button(ui, &format!("admin:invite:cancel:{k}"), "Отменить").clicked() {
                                         self.act = Some(AdminAct::CancelInvite { hint: inv.hint.clone() });
                                     }
-                                });
+                                }));
                             }
                         }
                         theme::section(ui, "Люди");
+                        if people.users.is_empty() { ui.label(theme::dim("Пока никого нет")); }
                         for (k, u) in people.users.iter().enumerate() {
                             ui.push_id(("user", &u.name), |ui| self.person(ui, c, k, u));
                             ui.separator();
@@ -549,7 +642,7 @@ impl Admin {
                 if action("reset", "Сбросить пароль", "") {
                     self.confirm = Some(AdminAct::ResetPassword { user: u.name.clone() });
                 }
-                if action("revert", "Отменить его правки…", "") {
+                if action("revert", "Отменить правки…", "") {
                     self.confirm = Some(AdminAct::Revert { user: u.name.clone(), count: Some(20), since: None });
                 }
             });
@@ -562,16 +655,15 @@ impl Admin {
             AdminAct::SetRole { user, .. } => (format!("Сделать {user} хозяином? Он(а) сможет всё то же, что вы"), "Сделать хозяином"),
             AdminAct::Block { user } => (format!("Заблокировать {user}? Он(а) не сможет войти, пока вы не разблокируете"), "Заблокировать"),
             AdminAct::ResetPassword { user } => (format!("Старый пароль {user} перестанет работать. Вы получите код: скажите его человеку, он придумает новый пароль"), "Сбросить пароль"),
-            AdminAct::Revert { user, .. } => (format!("Отменить правки {user}?"), "Отменить правки"),
+            AdminAct::Revert { user, .. } => (format!("Отменить правки {user}? Вещи, которые после этого меняли другие, останутся как есть."), "Отменить правки"),
             _ => return,
         };
         ui.add(egui::Label::new(question).wrap());
         if let AdminAct::Revert { count, .. } = act {
             ui.horizontal_wrapped(|ui| {
-                ui.label("последние");
+                ui.label("Сколько последних правок:");
                 let r = ui.add(egui::DragValue::new(count.get_or_insert(20)).range(1..=REVERT_MAX));
                 mark(ui, "admin:revert:n", r);
-                ui.label("правок");
             });
         }
         ui.horizontal_wrapped(|ui| {
@@ -600,7 +692,7 @@ impl Admin {
 }
 
 fn role_combo(ui: &mut egui::Ui, name: &str, role: &mut Role) -> egui::Response {
-    let r = egui::ComboBox::from_id_salt(name).selected_text(role.word()).show_ui(ui, |ui| {
+    let r = egui::ComboBox::from_id_salt("role").selected_text(role.word()).show_ui(ui, |ui| {
         for (key, value) in [("viewer", Role::Viewer), ("editor", Role::Editor), ("owner", Role::Owner)] {
             let r = ui.selectable_value(role, value, value.word());
             mark(ui, &format!("{name}:{key}"), r);
@@ -630,6 +722,84 @@ mod tests {
     }
 
     #[test]
+    fn brush_history_uses_the_owner_for_a_part_and_the_solid_for_plain_detail() {
+        let map = "world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"50\"\n\t\"classname\" \"func_detail\"\n\t\"rh_part\" \"wall\"\n\tsolid\n\t{\n\t\t\"id\" \"51\"\n\t}\n\tsolid\n\t{\n\t\t\"id\" \"52\"\n\t}\n}\n";
+        let mut sel = BrushSel::default();
+        sel.ids.extend([51, 52]);
+        for (map, owner) in [(map.to_owned(), Some(50)), (map.replace("rh_part", "rh_cut"), Some(50)),
+            (map.replace("func_detail", "func_door").replace("rh_part", "unused"), Some(50)),
+            (map.replace("rh_part", "unused"), None)] {
+            let doc = Doc::from_text("map.vmf".into(), map).unwrap();
+            for seed in [None, Some(52)] {
+                sel.seed = seed;
+                assert_eq!(brush_thing(&doc, &sel), owner.or(seed).or(Some(51)));
+            }
+        }
+    }
+
+    #[test]
+    fn an_overwritten_reply_keeps_the_thing_filter_and_allows_retry() {
+        let mut world = World::new();
+        let mut c = Collab::default();
+        c.journal.replies = 2;
+        world.insert_resource(c);
+        let mut journal = Journal {
+            thing: Some(10), waiting: Some(((None, None, Some(10)), 0, Instant::now())), ..Default::default()
+        };
+        journal.update(&mut world);
+        assert_eq!(journal.thing, Some(10));
+        assert!(journal.waiting.is_none() && journal.next.is_none());
+        assert_eq!(journal.note.as_deref(), Some(RETRY));
+    }
+
+    #[test]
+    fn live_updates_cannot_finish_a_page_or_extend_its_timeout() {
+        let mut view = JournalView::default();
+        let sent = Instant::now();
+        let mut journal = Journal { waiting: Some((view.asked.clone(), 0, sent)), ..Default::default() };
+        journal.receive(&view, true);
+        assert!(journal.waiting.is_some());
+        view.replies += 1;
+        journal.receive(&view, false);
+        assert!(journal.waiting.is_none() && journal.note.is_none());
+
+        journal.waiting = Some((view.asked.clone(), view.replies, sent - REPLY_WAIT));
+        view.at = Instant::now();
+        journal.receive(&view, true);
+        assert!(journal.waiting.is_none());
+        assert_eq!(journal.note.as_deref(), Some(RETRY));
+    }
+
+    #[test]
+    fn older_pages_and_live_edits_stay_within_the_journal_limits() {
+        let mut journal = Journal::default();
+        let mut view = JournalView::default();
+        let entry = |seq: u64| JournalEntry {
+            seq, at: 0, user: seq.to_string(), what: String::new(), things: Vec::new(), more: 0, reverts: None,
+        };
+        let last = MAX_ROWS as u64 + 1;
+        for end in (1..=last).rev().step_by(JOURNAL_PAGE as usize) {
+            view.asked.0 = Some(end + 1);
+            journal.waiting = Some((view.asked.clone(), view.replies, Instant::now()));
+            view.replies += 1;
+            view.entries = (end.saturating_sub(u64::from(JOURNAL_PAGE)) + 1..=end).rev().map(entry).collect();
+            journal.receive(&view, false);
+            assert!(matches!(journal.next.take(), Some(Page::Newest)));
+        }
+        assert_eq!(journal.rows.len(), MAX_ROWS);
+        assert_eq!(journal.names.len(), MAX_NAMES);
+        assert!(journal.more);
+        view.asked.0 = None;
+        view.entries = vec![entry(last + 1), entry(last)];
+        journal.last_head = Some((Instant::now(), 0));
+        view.at += Duration::from_secs(1);
+        journal.receive(&view, false);
+        assert_eq!(journal.rows.first_key_value().map(|(seq, _)| *seq), Some(3));
+        journal.reload();
+        assert!(journal.rows.is_empty() && journal.names.is_empty());
+    }
+
+    #[test]
     fn the_invitation_is_visible_once_and_stays_out_of_status() {
         let mut world = World::new();
         let mut c = Collab::default();
@@ -637,16 +807,20 @@ mod tests {
         c.admin_done = Some((true, "Приглашение готово".into(), Some("TEST-CODE".into())));
         world.insert_resource(c);
         assert!(!client::status(&world).to_string().contains("TEST-CODE"));
-        let mut a = Admin::default();
+        let mut a = Admin::open(world.resource::<Collab>());
         a.update(&mut world);
         assert_eq!(a.code.as_deref(), Some("TEST-CODE"));
         world.insert_resource(Windows { admin: Some(a), connected: true, ..Default::default() });
         let status = client::status(&world);
         assert_eq!(status["srvwin"]["invite_shown"], true);
         assert!(!status.to_string().contains("TEST-CODE"));
-        let mut reopened = Admin::default();
+        world.resource_mut::<Windows>().connected = false;
+        let hidden = client::status(&world);
+        assert_eq!(hidden["srvwin"]["admin_open"], false);
+        assert_eq!(hidden["srvwin"]["invite_shown"], false);
+        let mut reopened = Admin::open(world.resource::<Collab>());
         reopened.update(&mut world);
-        assert!(reopened.code.is_none());
+        assert!(reopened.code.is_none() && reopened.note.is_none());
     }
 
     #[test]

@@ -356,7 +356,12 @@ fn drive(world: &mut World) {
         rx.try_iter().collect()
     };
     for l in &lines {
-        crate::wlog!("сервер общей правки: {l}");
+        // the log may be sent along with a bug report; the code stays in the window only
+        if l.starts_with("код комнаты:") {
+            crate::wlog!("сервер общей правки: код комнаты: (скрыт)");
+        } else {
+            crate::wlog!("сервер общей правки: {l}");
+        }
     }
     let (join, code) = {
         let mut r = world.resource_mut::<Room>();
@@ -1072,15 +1077,16 @@ fn banner(world: &mut World, ctx: &egui::Context) {
             ui.set_max_width(600.0);
             let r = ui.label(egui::RichText::new(&text).color(egui::Color32::WHITE));
             theme::mark(ui.ctx(), "together:banner", r.rect);
-            if phase != Phase::Lost {
+            // a server that went down for good looks the same as a slow network: after a while the copy is offered
+            if phase != Phase::Lost || lost_for.is_some_and(|s| s >= 10) {
                 ui.horizontal(|ui| {
                     let b = ui.button("Сохранить копию себе");
                     theme::mark(ui.ctx(), "together:banner:copy", b.rect);
                     if b.clicked() {
                         copy = true;
                     }
-                    let b = ui.button("Скрыть");
-                    if b.clicked() {
+                    // while it still tries to get back, hiding would drop the edits waiting to go out
+                    if phase != Phase::Lost && ui.button("Скрыть").clicked() {
                         dismiss = true;
                     }
                 });

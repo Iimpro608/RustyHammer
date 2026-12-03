@@ -269,15 +269,16 @@ pub fn shared() -> bool {
     SHARED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What the server does not carry yet: sculpted ground (displacement rows), decals and own textures (files in
-/// this editor's library). Made here, they would leave the others with a different map, so they are refused.
+/// What the server does not carry yet: new ground made at once (megabytes in one change), decals and own textures
+/// (files in this editor's library). Made here, they would leave the others with a different map, so they are
+/// refused. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
 pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
     use crate::cmds::Cmd;
     if !shared() {
         return None;
     }
     match c {
-        Cmd::ToolTerrain | Cmd::TerrainNew | Cmd::TerrainImage => Some("Рельеф"),
+        Cmd::TerrainNew | Cmd::TerrainImage => Some("Рельеф"),
         Cmd::ToolDecal => Some("Наклейка"),
         _ => None,
     }
@@ -974,7 +975,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
             NetKey::Solid(_) => 0,
             NetKey::Ent(_) => 1,
             NetKey::Head(_) => 2,
-            NetKey::World(_) | NetKey::Aside(_) => 3,
+            NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => 3,
         });
         for i in order {
             let it = &items[i];

@@ -50,6 +50,10 @@ def screen_px(rs, k):
 
 
 def snap(where):
+    # the pointer off the panels, or a tooltip of whatever it rests on is in one shot and not the other
+    v = ui().get('view_rect')
+    if v:
+        e.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, frames=2)
     e.settle(8)
     time.sleep(0.3)
     u = ui()
@@ -119,7 +123,30 @@ def drag_to(v):
     return True
 
 
+def without_warning(a, b):
+    """The settings window warns about the size only when the setting is not 100 %, which under Windows scaling it
+    is: the rows below the warning stand lower by its height. Those rows are taken back up by the one shift they all
+    share, and the frames are compared above the warning."""
+    w = 'settings:scale_warn'
+    if (w in a['rects']) == (w in b['rects']):
+        return a, b, None
+    has, other = (a, b) if w in a['rects'] else (b, a)
+    top = has['rects'][w][1]
+    below = [n for n in set(has['rects']) & set(other['rects']) if has['rects'][n][1] > top]
+    dys = sorted(has['rects'][n][1] - other['rects'][n][1] for n in below)
+    dy = dys[len(dys) // 2] if dys else 0.0
+    moved = dict(has['rects'])
+    del moved[w]
+    for n in below:
+        r = moved[n]
+        moved[n] = [r[0], r[1] - dy, r[2], r[3] - dy]
+    has = dict(has, rects=moved)
+    print(f'   the size warning shown on one side only: rows below it {dy:.1f} px lower, frames compared above y {top:.0f}', flush=True)
+    return (has, other, top) if w in a['rects'] else (other, has, top)
+
+
 def compare(a, b, what, tol=1.01):
+    a, b, cut = without_warning(a, b)
     names = sorted(set(a['rects']) & set(b['rects']))
     only = sorted(set(a['rects']) ^ set(b['rects']))
     worst = sorted(((max(abs(x - y) for x, y in zip(a['rects'][n], b['rects'][n])), n) for n in names), reverse=True)
@@ -128,10 +155,10 @@ def compare(a, b, what, tol=1.01):
     e.check(len(names) > 20 and not bad and len(only) <= max(2, len(names) // 20), f'{what}: {len(names)} marks within {tol} px of the Windows-scaled layout, off: {bad[:8]}, only on one side: {only[:8]}')
     dv = max(abs(x - y) for x, y in zip(a['view'], b['view']))
     e.check(dv <= tol, f'{what}: the 3D view is where the Windows-scaled one is (off by {dv:.2f} px)')
-    return pixel_diff(a['shot'], b['shot'], b['view'], what)
+    return pixel_diff(a['shot'], b['shot'], b['view'], what, cut)
 
 
-def pixel_diff(pa, pb, view, what):
+def pixel_diff(pa, pb, view, what, cut=None):
     """Share of screen pixels outside the 3D view that differ: the interface itself, drawn twice."""
     try:
         from PIL import Image, ImageChops
@@ -145,6 +172,10 @@ def pixel_diff(pa, pb, view, what):
     d = ImageChops.difference(a, b).convert('L').point(lambda v: 255 if v > 24 else 0)
     x0, y0, x1, y1 = (int(round(c)) for c in view)
     d.paste(0, (max(0, x0 + 2), max(0, y0 + 2), max(0, x1 - 2), max(0, y1 - 2)))
+    # the status line holds live values: the busy spinner, the speed
+    d.paste(0, (0, max(0, y1 + 2), a.size[0], a.size[1]))
+    if cut is not None:
+        d.paste(0, (0, int(cut), a.size[0], a.size[1]))
     n = sum(1 for v in d.getdata() if v)
     share = n / (a.size[0] * a.size[1] - max(0, x1 - x0) * max(0, y1 - y0))
     print(f'   {what}: {n} interface pixels differ ({share * 100:.3f} %)', flush=True)

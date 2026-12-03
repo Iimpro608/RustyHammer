@@ -882,7 +882,10 @@ pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, 
                     close |= r.clicked();
                     let c = ui.checkbox(&mut s.big_stay_closed, "не возвращать");
                     theme::mark(ui.ctx(), "big:stay", c.rect);
-                    ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    // right to left, the hint would run over the title on the left when the row is short
+                    if ui.available_width() > 250.0 {
+                        ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    }
                 });
             });
             let note = if s.big_stay_closed {

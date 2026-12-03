@@ -12,7 +12,7 @@
   "tools": [],
   "steps": [
     {
-      "say": "Нажмите {mouse:left} по бочке — она выделится.",
+      "say": "Нажмите {mouse:left} по бочке перед вами.\nОна выделится для дальнейших действий.",
       "point": ["view"],
       "done": { "picked": "oildrum" },
       "show": [{ "cmd": "select", "model": "oildrum" }],

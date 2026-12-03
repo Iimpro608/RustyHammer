@@ -41,6 +41,7 @@ const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/mech.json"),
     include_str!("../assets/lessons/mech2.json"),
     include_str!("../assets/lessons/areas.json"),
+    include_str!("../assets/lessons/history.json"),
     include_str!("../assets/lessons/game.json"),
 ];
 

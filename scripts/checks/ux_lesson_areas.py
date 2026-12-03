@@ -48,5 +48,5 @@ e.check(len(a) == 2 and holds(a[1], 416) and not holds(a[1], -416), f'the second
 e.check(L.labels('Новая область сборки*') == 2, 'one undo step per area')
 e.shot('areas_two')
 e.inp({'key': 'Escape'}, frames=4)
-L.end_card(nxt='game', guide=['opt.cordon'])
+L.end_card(nxt='history', guide=['opt.cordon'])
 sys.exit(L.finish())

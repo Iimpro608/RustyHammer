@@ -353,6 +353,8 @@ pub enum NetKey {
     Head(u64),
     /// A text kept beside the map (see `Doc::aside`).
     Aside(String),
+    /// The build areas: the whole `cordons` block, edited in place in the file's text.
+    Cordons,
 }
 
 impl NetKey {
@@ -360,7 +362,7 @@ impl NetKey {
     pub fn held_id(&self) -> Option<u64> {
         match self {
             NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) => Some(*id),
-            NetKey::World(_) | NetKey::Aside(_) => None,
+            NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => None,
         }
     }
 }
@@ -374,6 +376,7 @@ pub enum NetState {
     World(Option<String>),
     Head(Option<Head>),
     Aside(Option<String>),
+    Cordons(Option<String>),
 }
 
 impl NetState {
@@ -392,6 +395,7 @@ impl NetState {
             NetState::World(v) => v.is_some(),
             NetState::Head(h) => h.is_some(),
             NetState::Aside(t) => t.is_some(),
+            NetState::Cordons(t) => t.is_some(),
         }
     }
 
@@ -400,6 +404,7 @@ impl NetState {
         matches!(
             (key, self),
             (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_)) | (NetKey::Aside(_), NetState::Aside(_))
+                | (NetKey::Cordons, NetState::Cordons(_))
         )
     }
 }
@@ -890,6 +895,7 @@ impl Doc {
             NetKey::World(k) => NetState::World(self.world_key(k)),
             NetKey::Head(id) => NetState::Head(if self.get(*id).is_some() { None } else { self.head(*id) }),
             NetKey::Aside(k) => NetState::Aside(self.asides.get(k).cloned()),
+            NetKey::Cordons => NetState::Cordons(self.cordons_text()),
         }
     }
 
@@ -942,6 +948,12 @@ impl Doc {
             (NetKey::Head(_), NetState::Head(None)) => Ok(Vec::new()),
             (NetKey::Aside(k), NetState::Aside(t)) => {
                 self.set_aside(k, t.clone());
+                Ok(Vec::new())
+            }
+            (NetKey::Cordons, NetState::Cordons(t)) => {
+                if self.cordons_text() != *t {
+                    self.set_cordons(t.clone());
+                }
                 Ok(Vec::new())
             }
             _ => Err(format!("{key:?}: a state of another kind")),
@@ -1377,6 +1389,7 @@ impl Doc {
     /// Replaces the cordon blocks with `text` (the whole `cordons` block), or takes them out with None.
     /// The file's own text given back counts as untouched: an undo to it writes the file as it was.
     pub fn set_cordons(&mut self, text: Option<String>) {
+        self.net_note(NetKey::Cordons);
         let own = (!self.cordon_ranges.is_empty()).then(|| self.own_cordons());
         self.cordon_set = if text == own { None } else { Some(text) };
         self.cordon_rev += 1;
@@ -2219,6 +2232,29 @@ mod tests {
             assert_eq!(crate::cordon::parse(&d.cordons_text().unwrap()).list.len(), 1);
             assert_eq!(d.render(), text, "written back as it was");
         }
+    }
+
+    #[test]
+    fn cordons_drawn_in_one_shared_document_reach_another() {
+        let block = "cordons\n{\n\t\"active\" \"1\"\n\tcordon\n\t{\n\t\t\"name\" \"a\"\n\t\t\"active\" \"1\"\n\t\tbox\n\t\t{\n\t\t\t\"mins\" \"(0 0 0)\"\n\t\t\t\"maxs\" \"(64 64 64)\"\n\t\t}\n\t}\n}\n";
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+        let mut a = Doc::from_text(PathBuf::from("m.vmf"), world.to_string()).unwrap();
+        let mut b = Doc::from_text(PathBuf::from("m.vmf"), world.to_string()).unwrap();
+        a.track_net(true);
+        a.set_cordons(Some(block.to_string()));
+        let ch = a.take_net();
+        assert_eq!(ch.len(), 1);
+        let (key, before, after) = &ch[0];
+        assert_eq!(*key, NetKey::Cordons);
+        assert!(b.net_state(key).same(before));
+        b.apply_net(key, after).unwrap();
+        assert_eq!(b.cordons_text(), a.cordons_text());
+        assert!(b.render().contains("\"maxs\" \"(64 64 64)\""));
+        // and taken out again
+        a.set_cordons(None);
+        let ch = a.take_net();
+        b.apply_net(&ch[0].0, &ch[0].2).unwrap();
+        assert_eq!(b.cordons_text(), None);
     }
 }
 

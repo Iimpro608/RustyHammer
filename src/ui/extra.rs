@@ -32,6 +32,9 @@ pub struct CtxMenu {
     pub target: CtxTarget,
     /// Everything under the right click, front first.
     pub here: Vec<u64>,
+    /// The part of a thing built by a recipe under the click (a road's surface or edge): its record, the part,
+    /// and the part in words. Its material is the recipe's, so the menu repaints that part only.
+    pub part: Option<(u64, &'static str, String)>,
     /// Shown for the first time this frame: the release of the right button that opened it is not a click
     /// elsewhere, even though the menu has no size yet.
     pub fresh: bool,
@@ -412,6 +415,7 @@ fn open_ctx(world: &mut World, p: Vec2) {
     let here = super::overlay::candidates(world, p, Some(ray));
     let zoom = world.resource::<UiState>().zoom;
     let at = egui::pos2(p.x / zoom, p.y / zoom);
+    let hit_t = hit.as_ref().map(|h| h.t);
     let target = match hit {
         Some(h) if h.id.is_some() => {
             let id = h.id.unwrap();
@@ -421,23 +425,30 @@ fn open_ctx(world: &mut World, p: Vec2) {
             }
             CtxTarget::Things
         }
-        Some(h) if on_selected_brush(world, ray.origin, *ray.direction, h.t) => CtxTarget::Structure,
+        Some(h) if selected_brush_at(world, ray.origin, *ray.direction, h.t).is_some() => CtxTarget::Structure,
         Some(h) => CtxTarget::Ground(ray.origin + *ray.direction * h.t),
         None => return,
     };
-    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, fresh: true });
+    let part = match (&target, hit_t) {
+        (CtxTarget::Structure, Some(t)) => selected_brush_at(world, ray.origin, *ray.direction, t).and_then(|id| {
+            let ed = world.resource::<editor::Editor>();
+            crate::shape::road_part(ed, id).map(|(rec, part)| (rec, part, crate::shape::part_words(ed, rec, part)))
+        }),
+        _ => None,
+    };
+    world.resource_mut::<UiState>().extra.ctx = Some(CtxMenu { at, target, here, part, fresh: true });
 }
 
-/// Whether the ray meets a selected brush no farther than the world hit at `t`.
-fn on_selected_brush(world: &World, o: Vec3, d: Vec3, t: f32) -> bool {
-    let Some(sel) = world.get_resource::<crate::brushes::BrushSel>() else { return false };
+/// The selected brush the ray meets no farther than the world hit at `t`.
+fn selected_brush_at(world: &World, o: Vec3, d: Vec3, t: f32) -> Option<u64> {
+    let sel = world.get_resource::<crate::brushes::BrushSel>()?;
     if sel.ids.is_empty() {
-        return false;
+        return None;
     }
-    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return false };
+    let b = world.get_resource::<crate::brushes::Brushes>()?;
     let (os, ds) = (to_source(o), to_source(d));
     let hit = b.ray([os[0] as f64, os[1] as f64, os[2] as f64], [ds[0] as f64, ds[1] as f64, ds[2] as f64], &std::collections::HashSet::new(), false);
-    hit.is_some_and(|(id, bt)| sel.ids.contains(&id) && bt <= t as f64 + 1.0)
+    hit.filter(|(id, bt)| sel.ids.contains(id) && *bt <= t as f64 + 1.0).map(|(id, _)| id)
 }
 
 // ------------------------------------------------------------------------------------------ menus
@@ -573,6 +584,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let (base_yaw, jitter) = (u.place_yaw, u.extra.jitter);
     let mut bookmark = false;
     let here = menu.here.clone();
+    let road_part = menu.part.clone();
     let mut list_here = false;
     let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
         egui::Frame::menu(ui.style()).show(ui, |ui| {
@@ -595,7 +607,17 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(Action::Brush(crate::brushes::BrushReq { op: "grow".into(), ..Default::default() }));
                         close = true;
                     }
-                    if item(ui, icons, Some(Icon::ToolFaces), "Материал и текстура…", "", true) {
+                    if let Some((rec, part, words)) = road_part.clone() {
+                        // a road's material is its recipe's: only the part clicked, and a rebuild keeps it
+                        let label = format!("Материал: {words}…");
+                        if item(ui, icons, Some(Icon::ToolFaces), &label, "", true) {
+                            crate::ui::matrow::ask(&format!("ctx:part:{part}"), move |name| {
+                                Action::Shape(crate::shape::ShapeReq { op: "set".into(), rec: Some(rec), part: Some(part.into()), material: Some(name), ..Default::default() })
+                            });
+                            close = true;
+                        }
+                        ui.label(theme::faint(format!("Сменится только {words}; остальная дорога останется как есть.")));
+                    } else if item(ui, icons, Some(Icon::ToolFaces), "Материал и текстура…", "", true) {
                         u.tool = Tool::Faces;
                         close = true;
                     }

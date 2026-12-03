@@ -630,12 +630,13 @@ try:
     # takes once that is a hundredth or more (the limit as «Лимиты движка» counts it)
     e.call(cmd='select', clear=True)
     road_tool()
-    e.click('shape:edge:1', frames=4)
     Z = [(-1800 if k % 2 == 0 else 1800, -1150 + 250 * k) for k in range(11)]
     s = top((0, 240), 5200)
     doc_bricks = lambda: (e.call(cmd='limits').get('doc') or {}).get('brushes')
     b0 = doc_bricks()
     clicks(s, Z)
+    # the kerb after the points: its material row makes the drawing panel taller, over the top points
+    e.click('shape:edge:1', frames=4)
     n0 = steps(e)
     e.key('Enter', frames=6)
     check(wait_steps(e, n0, t=60) == 1, 'winding road: one undo step')

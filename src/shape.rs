@@ -7,7 +7,7 @@
 //! (vbsp drops it) with the ids of the brushes it made: selecting the water shows its points again, and moving
 //! one rebuilds the body as one undo step.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -28,6 +28,8 @@ use crate::ui::theme;
 pub const KEY: &str = "rh_shape";
 const PTS_KEY: &str = "rh_pts";
 const IDS_KEY: &str = "rh_ids";
+/// The thing's own materials by part (`road=…;edge=…`): only written when it has any.
+const MATS_KEY: &str = "rh_mats";
 /// vbsp refuses longer values; longer lists go on in `<key>_2`, `<key>_3`…
 const VALUE_MAX: usize = 900;
 
@@ -97,6 +99,31 @@ pub struct Spec {
     /// A road's surface ([`crate::road::SURFACES`]) and edge ([`crate::road::EDGES`]).
     pub mat: usize,
     pub edge: usize,
+    /// Own materials by part, over the ready ones: a road's `road` (its surface) and `edge`.
+    pub mats: BTreeMap<String, String>,
+}
+
+impl Spec {
+    pub fn own(&self) -> crate::road::Own<'_> {
+        crate::road::Own { road: self.mats.get("road").map(String::as_str), edge: self.mats.get("edge").map(String::as_str) }
+    }
+}
+
+/// Sets or clears (an empty name) a part's own material; the names stay plain so the record splits cleanly.
+fn set_part(m: &mut BTreeMap<String, String>, part: &str, mat: &str) -> Result<(), String> {
+    if !matches!(part, "road" | "edge") {
+        return Err(format!("у дороги нет части «{part}»"));
+    }
+    let mat = mat.trim();
+    if mat.contains([';', '=', '"']) {
+        return Err("в имени материала не может быть ; = или кавычек".into());
+    }
+    if mat.is_empty() {
+        m.remove(part);
+    } else {
+        m.insert(part.to_string(), crate::vfs::normalize(mat).to_uppercase());
+    }
+    Ok(())
 }
 
 #[derive(Resource)]
@@ -111,6 +138,7 @@ pub struct ShapeDraw {
     pub level: Option<f64>,
     pub mat: usize,
     pub edge: usize,
+    pub mats: BTreeMap<String, String>,
     pub cur: Option<V3>,
     /// The selected thing made by points: its info_null, its spec and its brushes; `edit` are its points.
     pub sel: Option<(u64, Spec, Vec<u64>)>,
@@ -147,6 +175,7 @@ impl Default for ShapeDraw {
             level: None,
             mat: 0,
             edge: 0,
+            mats: BTreeMap::new(),
             cur: None,
             sel: None,
             edit: Points::default(),
@@ -181,6 +210,7 @@ impl ShapeDraw {
             level: if self.what == What::Road { None } else { self.level },
             mat: self.mat,
             edge: self.edge,
+            mats: if self.what == What::Road { self.mats.clone() } else { BTreeMap::new() },
         }
     }
 
@@ -218,6 +248,11 @@ pub struct ShapeReq {
     pub mat: Option<usize>,
     #[serde(default)]
     pub edge: Option<usize>,
+    /// A part's own material (`road`, `edge`); an empty `material` gives the part back its ready one.
+    #[serde(default)]
+    pub part: Option<String>,
+    #[serde(default)]
+    pub material: Option<String>,
     /// probe: points (x, y) whose ground, water and inside-ness are wanted.
     #[serde(default)]
     pub at: Option<Vec<[f64; 2]>>,
@@ -544,7 +579,22 @@ pub fn record(spec: &Spec, ids: &[u64], level: f64, margin: f64, origin: V3) -> 
     put_long(&mut e, PTS_KEY, &pts.concat());
     let ids: Vec<String> = ids.iter().map(|i| format!("{i};")).collect();
     put_long(&mut e, IDS_KEY, &ids.concat());
+    if !spec.mats.is_empty() {
+        e.set(MATS_KEY, mats_text(&spec.mats));
+    }
     e
+}
+
+fn mats_text(m: &BTreeMap<String, String>) -> String {
+    m.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(";")
+}
+
+/// A rebuilt record takes the fresh one's own materials, or loses the key when there are none.
+fn keep_mats(keep: &mut Ent, fresh: &Ent) {
+    match fresh.get(MATS_KEY) {
+        Some(v) => keep.set(MATS_KEY, v),
+        None => keep.remove(MATS_KEY),
+    }
 }
 
 /// (spec, ids, level the thing was made at, margin) from a record.
@@ -580,6 +630,14 @@ pub fn parse(e: &Ent) -> Option<(Spec, Vec<u64>, f64, f64)> {
         level: (kv.get("auto").copied().unwrap_or(1.0) < 0.5).then_some(level),
         mat: (kv.get("mat").copied().unwrap_or(0.0) as usize).min(crate::road::SURFACES.len() - 1),
         edge: (kv.get("edge").copied().unwrap_or(0.0) as usize).min(crate::road::EDGES.len() - 1),
+        mats: e
+            .get(MATS_KEY)
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|x| x.split_once('='))
+            .filter(|(k, v)| matches!(*k, "road" | "edge") && !v.trim().is_empty())
+            .map(|(k, v)| (k.to_string(), v.trim().to_string()))
+            .collect(),
     };
     Some((spec, ids, level, kv.get("margin").copied().unwrap_or(64.0)))
 }
@@ -1307,6 +1365,7 @@ pub fn make(world: &mut World, spec: Spec, rec: Option<u64>) -> Result<u64, Stri
             }
             put_long(&mut kept, PTS_KEY, &get_long(&fresh, PTS_KEY));
             put_long(&mut kept, IDS_KEY, &get_long(&fresh, IDS_KEY));
+            keep_mats(&mut kept, &fresh);
             kept
         }
         None => fresh,
@@ -1367,6 +1426,9 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
     spec.level = None;
     spec.mat = spec.mat.min(crate::road::SURFACES.len() - 1);
     spec.edge = spec.edge.min(crate::road::EDGES.len() - 1);
+    // an own material that is the part's ready one is the ready choice: its chip lights and can be left
+    let (sm, em) = (crate::road::SURFACES[spec.mat].mat, crate::road::edge_default(spec.mat, spec.edge));
+    spec.mats.retain(|k, v| !(k == "road" && v.eq_ignore_ascii_case(sm) || k == "edge" && v.eq_ignore_ascii_case(em)));
     let o = Outline::of(&spec).ok_or("для дороги нужно две точки")?;
     let Outline::Strip { s, half, knot } = &o else { return Err("для дороги нужно две точки".into()) };
     let near = spec.pts.iter().map(|p| p[2]).sum::<f64>() / spec.pts.len() as f64;
@@ -1398,7 +1460,7 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
     let soft = if g.soft.len() == fine.len() { g.soft.clone() } else { vec![false; fine.len()] };
     // on terrain the ground was levelled to these very pieces
     let st = if g.stations.is_empty() { crate::road::stations(&fine, &road_half, knot, &soft) } else { g.stations.clone() };
-    let tris = crate::road::tris(&st, spec.mat, spec.edge);
+    let tris = crate::road::tris_own(&st, spec.mat, spec.edge, spec.own());
     if tris.is_empty() {
         return Err("из этих точек дорога не складывается".into());
     }
@@ -1460,6 +1522,7 @@ fn make_road(world: &mut World, mut spec: Spec, rec: Option<u64>) -> Result<u64,
             }
             put_long(&mut keep, PTS_KEY, &get_long(&fresh, PTS_KEY));
             put_long(&mut keep, IDS_KEY, &get_long(&fresh, IDS_KEY));
+            keep_mats(&mut keep, &fresh);
             keep
         }
         None => fresh,
@@ -1496,6 +1559,7 @@ pub struct RoadCard {
     pub width: f64,
     pub mat: usize,
     pub edge: usize,
+    pub mats: BTreeMap<String, String>,
     /// Its brushes in the map.
     pub pieces: usize,
 }
@@ -1509,7 +1573,49 @@ pub fn road_info(ed: &Editor, id: u64) -> Option<RoadCard> {
     let length: f64 = c.windows(2).map(|w| ((w[1].0[0] - w[0].0[0]).powi(2) + (w[1].0[1] - w[0].0[1]).powi(2)).sqrt()).sum();
     let width = s.widths.iter().sum::<f64>() / s.widths.len().max(1) as f64;
     let pieces = ids.iter().filter(|i| ed.doc.solid(**i).is_some()).count();
-    Some(RoadCard { rec, points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, pieces })
+    Some(RoadCard { rec, points: s.pts.len(), length, width, mat: s.mat, edge: s.edge, mats: s.mats.clone(), pieces })
+}
+
+/// The part of its road that brush `id` is: its record, and `road` (the surface) or `edge`. Told by place:
+/// a surface piece's middle lies within the road's half width, an edge piece's beyond it.
+pub fn road_part(ed: &Editor, id: u64) -> Option<(u64, &'static str)> {
+    let (rec, s, _) = record_of(ed, id)?;
+    if s.what != What::Road {
+        return None;
+    }
+    let edge_w = crate::road::edge_width(s.edge);
+    if edge_w <= 0.0 {
+        return Some((rec, "road"));
+    }
+    let top = crate::reshape::corners(ed.doc.solid(id)?);
+    let zmax = top.iter().map(|p| p[2]).fold(f64::MIN, f64::max);
+    let up: Vec<_> = top.iter().filter(|p| p[2] > zmax - 0.5).collect();
+    let n = up.len().max(1) as f64;
+    let m = [up.iter().map(|p| p[0]).sum::<f64>() / n, up.iter().map(|p| p[1]).sum::<f64>() / n];
+    let c = points::curve(&s.pts, &s.widths, false, 16.0);
+    let mut best = (f64::MAX, 0.0);
+    for w in c.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l2 = (d[0] * d[0] + d[1] * d[1]).max(1e-9);
+        let t = (((m[0] - a[0]) * d[0] + (m[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0);
+        let q = [a[0] + d[0] * t, a[1] + d[1] * t];
+        let dist = ((m[0] - q[0]).powi(2) + (m[1] - q[1]).powi(2)).sqrt();
+        if dist < best.0 {
+            best = (dist, w[0].1 + (w[1].1 - w[0].1) * t);
+        }
+    }
+    Some((rec, if best.0 > best.1 / 2.0 - edge_w { "edge" } else { "road" }))
+}
+
+/// A road part in words, for the menu and the hint: what a repaint will change.
+pub fn part_words(ed: &Editor, rec: u64, part: &str) -> String {
+    let edge = ed.doc.get(rec).and_then(parse).map_or(0, |x| x.0.edge);
+    match part {
+        "edge" if crate::road::EDGES.get(edge).is_some_and(|e| e.rise > 0.0) => "бордюр дороги".into(),
+        "edge" => "обочина дороги".into(),
+        _ => "полотно дороги".into(),
+    }
 }
 
 /// Every brush of the thing made by points that brush `id` belongs to: a click on a road or a river takes all of
@@ -1567,7 +1673,8 @@ fn info(world: &mut World) -> ActionResult {
     Ok(json!({
         "armed": d.armed, "what": d.what.code(), "pts": d.pts.pts, "widths": d.pts.widths, "closed": d.pts.closed, "finished": d.pts.finished,
         "width": d.width, "road_width": d.road_width, "depth": d.depth, "bank": d.bank, "level": d.level, "mat": d.mat, "edge": d.edge, "last": d.last, "warn": d.warn, "report": d.report,
-        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "ids": ids})),
+        "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "mats": s.mats, "ids": ids})),
+        "mats": d.mats,
         "pts_px": d.pts_px,
         "edit": d.edit.pts, "labels": d.labels, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
     }))
@@ -1596,6 +1703,9 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
             if let Some(e) = r.edge {
                 d.edge = e.min(crate::road::EDGES.len() - 1);
             }
+            if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                set_part(&mut d.mats, p, m)?;
+            }
             if let Some(x) = r.depth {
                 d.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
             }
@@ -1621,9 +1731,13 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
             }
             if let Some(m) = r.mat {
                 s.mat = m.min(crate::road::SURFACES.len() - 1);
+                s.mats.remove("road");
             }
             if let Some(e) = r.edge {
                 s.edge = e.min(crate::road::EDGES.len() - 1);
+            }
+            if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                set_part(&mut s.mats, p, m)?;
             }
             if let Some(x) = r.depth {
                 s.depth = x.clamp(*DEPTH.start(), *DEPTH.end());
@@ -1638,6 +1752,18 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
             let mut d = world.resource_mut::<ShapeDraw>();
             d.sel_key = None;
             Ok(d.report.clone())
+        }
+        "draw_mat" => {
+            // the road being drawn: a part's material, ready (`mat`) or own
+            let mut d = world.resource_mut::<ShapeDraw>();
+            if let Some(m) = r.mat {
+                d.mat = m.min(crate::road::SURFACES.len() - 1);
+                d.mats.remove("road");
+            }
+            if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                set_part(&mut d.mats, p, m)?;
+            }
+            info(world)
         }
         "look" => {
             // from above over the whole body, so every point is in reach
@@ -1673,6 +1799,9 @@ pub fn op(world: &mut World, r: ShapeReq) -> ActionResult {
                 }
                 if let Some(e) = r.edge {
                     s.edge = e;
+                }
+                if let (Some(p), Some(m)) = (&r.part, &r.material) {
+                    set_part(&mut s.mats, p, m)?;
                 }
                 if let Some(c) = r.closed {
                     s.closed = c;
@@ -2116,7 +2245,13 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
                         d.pts.widths.iter_mut().for_each(|x| *x = w);
                     }
                 });
-                surface_row(ui, d.mat, "shape:mat", |k| d.mat = k);
+                let mut q = None;
+                road_mat_rows(ui, d.mat, d.edge, &d.mats, "shape", |m| q = Some(m), |part, name| {
+                    Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some(part.into()), material: Some(name), ..Default::default() })
+                });
+                if let Some(m) = q {
+                    actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), ..m }));
+                }
                 edge_row(ui, d.edge, "shape:edge", |k| d.edge = k);
             }
             if water {
@@ -2187,17 +2322,27 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
     });
 }
 
-fn surface_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usize)) {
-    ui.horizontal(|ui| {
-        ui.label("Покрытие");
-        for (k, s) in crate::road::SURFACES.iter().enumerate() {
-            let b = ui.selectable_label(cur == k, s.name);
-            theme::mark(ui.ctx(), format!("{mark}:{k}"), b.rect);
-            if b.clicked() && cur != k {
-                pick(k);
-            }
+/// The road's material rows: the surface, and the edge when it has one. A ready choice comes back through
+/// `pick` as a request; an own one is chosen in the material window and sent as `own(part, name)`.
+fn road_mat_rows(ui: &mut egui::Ui, mat: usize, edge: usize, mats: &BTreeMap<String, String>, mark: &str, mut pick: impl FnMut(ShapeReq), own: impl Fn(&'static str, String) -> Action + Clone + Send + Sync + 'static) {
+    let ready: Vec<(&str, &str)> = crate::road::SURFACES.iter().map(|s| (s.name, s.mat)).collect();
+    let cur = mats.get("road").map_or(crate::road::SURFACES[mat.min(crate::road::SURFACES.len() - 1)].mat, String::as_str);
+    let o = own.clone();
+    let tip = crate::cmds::fill("Материал полотна дороги; края не меняются. {key:edit.undo} — назад");
+    if let Some(k) = crate::ui::matrow::row(ui, "Покрытие", &format!("{mark}:mat"), &ready, cur, &tip, move |n| o("road", n)) {
+        pick(ShapeReq { mat: Some(k), ..Default::default() });
+    }
+    if crate::road::edge_width(edge) > 0.0 {
+        let kerb = crate::road::EDGES[edge].rise > 0.0;
+        let cur = mats.get("edge").map_or(crate::road::edge_default(mat, edge), String::as_str);
+        let tip = crate::cmds::fill(&format!("Материал {}; полотно не меняется. {{key:edit.undo}} — назад", if kerb { "бордюра" } else { "обочины" }));
+        if let Some(k) = crate::ui::matrow::row(ui, if kerb { "Бордюр" } else { "Обочина" }, &format!("{mark}:edge_mat"), &crate::road::EDGE_MATS, cur, &tip, move |n| own("edge", n)) {
+            let m = crate::road::EDGE_MATS[k].1;
+            // the ready one the road would take anyway leaves no own material behind
+            let name = if m == crate::road::edge_default(mat, edge) { String::new() } else { m.to_string() };
+            pick(ShapeReq { part: Some("edge".into()), material: Some(name), ..Default::default() });
         }
-    });
+    }
 }
 
 fn edge_row(ui: &mut egui::Ui, cur: usize, mark: &str, mut pick: impl FnMut(usize)) {
@@ -2258,7 +2403,10 @@ pub fn road_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, r: &R
         }
     });
     let mut q = None;
-    surface_row(ui, r.mat, "road:mat", |k| q = Some(ShapeReq { mat: Some(k), ..Default::default() }));
+    let rec = r.rec;
+    road_mat_rows(ui, r.mat, r.edge, &r.mats, "road", |m| q = Some(m), move |part, name| {
+        Action::Shape(ShapeReq { op: "set".into(), rec: Some(rec), part: Some(part.into()), material: Some(name), ..Default::default() })
+    });
     edge_row(ui, r.edge, "road:edge", |k| q = Some(ShapeReq { edge: Some(k), ..Default::default() }));
     if let Some(q) = q {
         set(actions, q);
@@ -2325,7 +2473,7 @@ mod tests {
 
     fn spec(pts: Vec<V3>, closed: bool) -> Spec {
         let n = pts.len();
-        Spec { what: What::Water, pts, widths: vec![200.0; n], closed, depth: 96.0, bank: 1, level: None, mat: 0, edge: 0 }
+        Spec { what: What::Water, pts, widths: vec![200.0; n], closed, depth: 96.0, bank: 1, level: None, mat: 0, edge: 0, mats: BTreeMap::new() }
     }
 
     #[test]

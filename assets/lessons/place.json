@@ -20,7 +20,7 @@
     {
       "say": "Напишите справа «бочка», выберите её и нажмите {mouse:left} по земле.\nБочка из каталога сразу встанет на карту.",
       "point": ["browser:search", "view"],
-      "done": { "model": "barrel|drum|бочк", "n": 1, "ground": true },
+      "done": { "model": "barrel|drum|бочк", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [-224, 160, 0], "ground": true }]
     },
     {

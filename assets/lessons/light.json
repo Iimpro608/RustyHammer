@@ -18,7 +18,7 @@
     {
       "say": "Выберите справа «Факел» и нажмите {mouse:left} по земле возле стены.\nСтену озарит тёплый свет огня.",
       "point": ["lamp:kind:torch", "view"],
-      "done": { "class": "light", "n": 1 },
+      "done": { "class": "light", "n": 1, "in_ghost": true },
       "show": [{ "cmd": "place", "class": "light", "pos": [0, 96, 64], "color": [255, 170, 90], "brightness": 220 }]
     },
     {

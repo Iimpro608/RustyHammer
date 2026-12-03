@@ -183,6 +183,10 @@ pub struct Done {
     /// The step only tells something: «Понятно» on the card moves on.
     #[serde(default)]
     pub ack: bool,
+    /// Only what lies where the step's picture shows it counts for `house`, `opening`, `model` and `class`:
+    /// the picture is the place, so a wall drawn elsewhere does not pass.
+    #[serde(default)]
+    pub in_ghost: bool,
     #[serde(default = "one")]
     pub n: usize,
 }
@@ -211,12 +215,17 @@ fn v2(v: Option<&Value>) -> Option<[f64; 2]> {
 
 /// Doors of the built walls: (centre on the wall line, sill height).
 fn doors(parts: &[Value]) -> Vec<([f64; 2], f64)> {
+    openings_of(parts, "door")
+}
+
+/// Openings of a kind in the built walls: (centre on the wall line, sill height).
+fn openings_of(parts: &[Value], kind: &str) -> Vec<([f64; 2], f64)> {
     let mut out = Vec::new();
     for w in parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")) {
         let (Some(a), Some(b), Some(base)) = (v2(w.get("a")), v2(w.get("b")), w.get("base").and_then(|x| x.as_f64())) else { continue };
         let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6);
         for o in w.get("ops").and_then(|o| o.as_array()).into_iter().flatten() {
-            if o.get("kind").and_then(|k| k.as_str()) != Some("door") {
+            if o.get("kind").and_then(|k| k.as_str()) != Some(kind) {
                 continue;
             }
             let at = o.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -275,6 +284,26 @@ fn part_ok(world: &World, p: &Value, parts: &[Value]) -> bool {
         }
         _ => true,
     }
+}
+
+/// Where a built part stands on the map, seen from above: the middle of a wall or stair, the centre of a roof
+/// or floor outline.
+fn part_at(p: &Value) -> Option<[f64; 2]> {
+    if let (Some(a), Some(b)) = (v2(p.get("a")), v2(p.get("b"))) {
+        return Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    }
+    let poly: Vec<[f64; 2]> = p.get("poly").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|q| v2(Some(q))).collect()).unwrap_or_default();
+    (!poly.is_empty()).then(|| [poly.iter().map(|q| q[0]).sum::<f64>() / poly.len() as f64, poly.iter().map(|q| q[1]).sum::<f64>() / poly.len() as f64])
+}
+
+/// Whether a point of the map (from above) lies in the step's picture: inside the outline of any of its
+/// parts, with room for a hand that missed by a little (a ring stands for a place, so it is wider).
+fn in_picture(ghost: &[Ghost], p: [f64; 2]) -> bool {
+    ghost.iter().filter(|g| g.kind != GhostKind::Swipe && !g.pts.is_empty()).any(|g| {
+        let pad = if g.kind == GhostKind::Ring { 128.0 } else { 96.0 };
+        let (lo, hi) = g.pts.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+        p[0] >= lo[0] - pad && p[0] <= hi[0] + pad && p[1] >= lo[1] - pad && p[1] <= hi[1] + pad
+    })
 }
 
 fn one() -> usize {
@@ -385,6 +414,9 @@ pub enum GhostKind {
     Arrow,
     Fill,
     Ring,
+    /// An arrow across the middle of the view, for a move of the view itself: `pts[0]` is the direction on
+    /// screen (x right, y down).
+    Swipe,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -512,12 +544,24 @@ fn holds(world: &mut World, d: &Done) -> bool {
         let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
         let parts = info.ok().and_then(|v| v.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
         if let Some(k) = &d.house {
-            let c = parts.iter().filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str())).filter(|p| !d.ground || part_ok(world, p, &parts)).filter(|p| !d.to_door || stair_to_door(p, &parts)).count();
+            let ghost = &world.resource::<Lessons>().ghost;
+            let c = parts
+                .iter()
+                .filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str()))
+                .filter(|p| !d.ground || part_ok(world, p, &parts))
+                .filter(|p| !d.to_door || stair_to_door(p, &parts))
+                .filter(|p| !d.in_ghost || part_at(p).is_some_and(|q| in_picture(ghost, q)))
+                .count();
             if c < n {
                 return false;
             }
         }
         if let Some(k) = &d.opening {
+            let ghost = &world.resource::<Lessons>().ghost;
+            let placed = d.in_ghost && openings_of(&parts, k).iter().all(|(c, _)| !in_picture(ghost, *c));
+            if placed {
+                return false;
+            }
             let c: usize = parts
                 .iter()
                 .filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some("wall"))
@@ -546,7 +590,8 @@ fn holds(world: &mut World, d: &Done) -> bool {
             .map(|(_, o)| o)
             .collect();
         // a model's origin is at or a little under its foot: well above the ground it is hanging
-        let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).count();
+        let ghost = &world.resource::<Lessons>().ghost;
+        let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).filter(|o| !d.in_ghost || in_picture(ghost, [o[0], o[1]])).count();
         if c < n {
             return false;
         }
@@ -885,6 +930,11 @@ fn ghost_of(world: &World, reqs: &[Value]) -> Vec<Ghost> {
                     out.push(line(vec![a, b], GhostKind::Arrow));
                 }
             }
+            ("swipe", _) => {
+                if let Some(d) = v2(v.get("dir")) {
+                    out.push(line(vec![[d[0], d[1], 0.0]], GhostKind::Swipe));
+                }
+            }
             ("ring", _) => {
                 if let Some(a) = pt("at") {
                     out.push(line(vec![a], GhostKind::Ring));
@@ -1188,9 +1238,9 @@ pub fn check(world: &mut World) {
         }
         world.resource_mut::<Lessons>().moved = m;
     }
-    let ok = holds(world, &step.done);
     let ghost = ghost_of(world, step.ghost.as_deref().unwrap_or(&step.show));
     world.resource_mut::<Lessons>().ghost = ghost;
+    let ok = holds(world, &step.done);
     // a change of the map that is not the one the step waits for: say what it was and how to take it back
     let since = world.resource::<Lessons>().depth.get(si).copied().flatten().unwrap_or(len);
     let stray = (!ok && !step.done.ack && len > since)
@@ -1209,6 +1259,8 @@ pub fn check(world: &mut World) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
         Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
+    } else if step.done.in_ghost && holds(world, &Done { in_ghost: false, ..step.done.clone() }) {
+        Some("Сделано, но не там, где показано. {key:edit.undo} и повторите в отмеченном месте.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
         Some("Сделано, но не на земле — висит в воздухе. {key:edit.undo} и повторите на земле.")
     } else {
@@ -1532,6 +1584,19 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     let soft = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 64);
     let mut shown = 0;
     for gh in ghost {
+        if gh.kind == GhostKind::Swipe {
+            let Some(d) = gh.pts.first().map(|d| egui::vec2(d[0] as f32, d[1] as f32).normalized()).filter(|d| d.is_finite()) else { continue };
+            let c = view.center() - egui::vec2(0.0, view.height() * 0.12);
+            // the arrow slides along its way, so it reads as a motion of the hand
+            let run = 70.0 + 40.0 * k;
+            let (a, b) = (c - d * run, c + d * run);
+            p.add(egui::Shape::line_segment([a, b], egui::Stroke::new(5.0, col)));
+            let n = egui::vec2(-d.y, d.x);
+            p.add(egui::Shape::convex_polygon(vec![b + d * 6.0, b - d * 20.0 + n * 13.0, b - d * 20.0 - n * 13.0], col, egui::Stroke::NONE));
+            p.circle_filled(a, 7.0, col);
+            shown += 1;
+            continue;
+        }
         let Some(pts): Option<Vec<egui::Pos2>> = gh.pts.iter().map(|q| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*q))).ok().map(|s| egui::pos2(s.x / zoom, s.y / zoom))).collect() else { continue };
         shown += 1;
         match gh.kind {
@@ -1565,6 +1630,7 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
                     p.circle_filled(*c, 4.0, col);
                 }
             }
+            GhostKind::Swipe => {}
         }
     }
     if shown > 0 {

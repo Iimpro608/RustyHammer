@@ -18,7 +18,20 @@
 - `scripts/checks/newmap_gamefolder.py`: own / HL2 VPK / garrysmod.vpk / addon material, addon and stock model, light,
   cleanup; and the unlit map refused with the plain sentence.
 
+## Review fixes (second commit)
+- Stand-in: in %TEMP%/rh_gameview/g<pid>-<n>, a taken name is skipped and never cleaned; owned by a guard (removed
+  on drop, also on a panic); its mark held open without sharing. Removal (`gameview::remove_tree`) unlinks every
+  reparse point where it lies and never descends into one; refused for a link or a folder outside its parent.
+  Sweep: exact name, a plain mark file, a day old and held by nobody. Work folders the same (mark held while the build
+  runs, removed through `remove_tree`). Junctions made by FSCTL_SET_REPARSE_POINT, no shell; addons rh_01, rh_02 ….
+- The compiler log is opened before the compiler starts. The light check validates the BSP header and lump ranges;
+  an unreadable BSP fails the build with a plain sentence. `//` lines do not count as lights.
+- newmap_gamefolder: size, time and first/last MB hash of garrysmod_000.vpk and of an addon file before and after
+  both builds; stand-in and work folders gone after the failed one too.
+
 ## Checks (WF_TOOLSPP=none, own sandbox, ports 27960-27969)
+- After the review fixes: cargo test --release 648 passed; newmap_gamefolder, newmap_sizes, newmap_builddialog,
+  newmap_buildsafe all ok.
 - cargo test --release: 646 passed.
 - newmap_gamefolder, newmap_sizes (medium 1 184 768, large 4 739 072 bytes of light), newmap_builddialog,
   newmap_buildsafe, a small grass draft: all ok.

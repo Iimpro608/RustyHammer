@@ -3,6 +3,7 @@
   "title": "Разные формы блока: труба, купол и срез",
   "about": "Труба и купол из «Блока», срезанный угол у ящика",
   "minutes": 4,
+  "part": "Блоки",
   "picture": "kind_block",
   "map": { "size": "small", "ground": "dirt", "time": "day" },
   "setup": [
@@ -46,5 +47,5 @@
     "«Срезать угол» — {mouse:drag} по ребру блока срезает или скругляет угол"
   ],
   "guide": ["tool.block", "tool.bevel"],
-  "next": "faces"
+  "next": "points"
 }

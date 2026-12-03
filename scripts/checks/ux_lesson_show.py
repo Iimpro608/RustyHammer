@@ -60,6 +60,8 @@ for n, lid in enumerate(IDS):
     click('starter:lessons', frames=10)
     e.check(wait_mark('lesson:picker', tries=10) is not None, f'{lid}: it opens the lesson picker')
     e.shot(f'{lid}_picker_here')
+    # the picker scrolls: a tile below the fold has a rect a click would miss
+    e.reach(f'lesson:pick:{lid}', area='lesson:list')
     click(f'lesson:pick:{lid}', frames=10)
     for _ in range(40):
         if lesson():
@@ -104,6 +106,10 @@ for n, lid in enumerate(IDS):
             skipped.append(k + 1)
             click('lesson:skip', frames=8)
         e.settle(4)
+    # a pile still falling refuses map requests: wait it out
+    end = time.time() + 30
+    while time.time() < end and (e.call(cmd='drop', op='status') or {}).get('active'):
+        time.sleep(0.5)
     parts = (e.call(cmd='house', op='info') or {}).get('parts') or []
     kinds = {}
     for p in parts:

@@ -3,6 +3,7 @@
   "title": "Блоки руками и резка",
   "about": "Блок по сетке, разрез надвое, проём и клин-скат",
   "minutes": 5,
+  "part": "Блоки",
   "picture": "kind_block",
   "map": { "size": "small", "ground": "dirt", "time": "day" },
   "tools": ["tool.block", "tool.clip"],
@@ -80,5 +81,5 @@
     "«Проём…» — дыра насквозь в стене или блоке"
   ],
   "guide": ["tool.block", "tool.clip"],
-  "next": "shapes"
+  "next": "opening"
 }

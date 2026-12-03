@@ -3,6 +3,7 @@
   "title": "Новое: режимы, лестница и наклейка",
   "about": "Режим «Блоки», лестница на площадку и картинка на стене",
   "minutes": 4,
+  "part": "Строить дом",
   "picture": "build_stairs",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [
@@ -45,5 +46,6 @@
     "«Приставная» — лестница на площадку снизу вверх",
     "«Наклейка» — знак или пятно на стене"
   ],
-  "guide": ["tool.ladder", "tool.decal"]
+  "guide": ["tool.ladder", "tool.decal"],
+  "next": "blocks"
 }

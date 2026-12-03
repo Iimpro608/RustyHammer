@@ -75,5 +75,5 @@ for kind in ('door', 'window'):
     c = sum(1 for w in walls for o in w.get('ops', []) if o.get('kind') == kind)
     e.check(c >= 1, f'a {kind} in the walls ({c})')
 e.check(sum(1 for p in parts if p.get('kind') == 'fence') >= 1 and sum(1 for p in parts if p.get('kind') == 'stair') >= 1, 'a stair and a fence are there')
-L.end_card(nxt='blocks', guide=['build.wall', 'build.room'])
+L.end_card(nxt='house2', guide=['build.wall', 'build.room'])
 sys.exit(L.finish())

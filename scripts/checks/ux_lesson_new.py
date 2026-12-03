@@ -1,7 +1,7 @@
 """«Обучение» → «Новое: режимы, лестница, наклейка» by real input: the work mode «Блоки» from the menu at the top,
 «Приставная» dragged up the side of the platform the lesson put down, «Наклейка» with a picture from the list
 clicked onto that side. Asserts the result: the mode is «Блоки», a usable ladder and a decal are on the map,
-and the last lesson's end card has no «Дальше».
+and the end card leads on to «Блоки руками и резка».
 
 usage: ux_lesson_new.py   (editor started with --start; env WF_PORT, WF_SHOTS, WF_TAG)
 """
@@ -50,6 +50,5 @@ L.done(4, 'a decal on the platform side')
 cs = classes(e)
 e.check(any(c in ('infodecal', 'info_overlay') for c in cs), f'a decal is on the map ({[c for c in cs if "decal" in c or "overlay" in c]})')
 e.shot('new_decal')
-L.end_card()
-e.check(L.rects().get('lesson:next') is None, 'the last lesson has no «Дальше»')
+L.end_card(nxt='blocks')
 sys.exit(L.finish())

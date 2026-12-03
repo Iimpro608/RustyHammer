@@ -22,6 +22,8 @@ const TEMP_PARENT: &str = "rh_gameview";
 const MARK: &str = ".rh_standin";
 /// A folder older than this whose mark nobody holds was left by a build cut short.
 const STALE_SECS: u64 = 86_400;
+/// Names a process tries for its stand-in: `g<pid>-0` … `g<pid>-49`.
+const NAMES: u32 = 50;
 
 /// Small files the compilers read from the game folder itself.
 const FILES: [&str; 4] = ["gameinfo.txt", "lights.rad", "detail.vbsp", "steam.inf"];
@@ -114,7 +116,7 @@ pub fn remove_owned(dir: &Path, parent: &Path, mark_name: &str, held: Option<Fil
 pub fn make(real: &Path, extra: &[PathBuf], work: &Path) -> Result<StandIn, String> {
     sweep();
     let pid = std::process::id();
-    let temp = temp_parent().map(|p| (p, (0..50).map(move |n| format!("g{pid}-{n}")).collect::<Vec<_>>()));
+    let temp = temp_parent().map(|p| (p, (0..NAMES).map(move |n| format!("g{pid}-{n}")).collect::<Vec<_>>()));
     let places = temp.into_iter().chain([(work.to_path_buf(), vec![DIR.to_string()])]);
     let mut why = String::from("нет места для папки");
     for (parent, names) in places {
@@ -221,16 +223,15 @@ pub fn sweep_named(parent: &Path, mark_name: &'static str, ours: fn(&str) -> boo
     }
 }
 
-/// Exactly `<prefix><digits>(-<digits>){parts-1}`.
-pub fn digits_name(n: &str, prefix: &str, parts: usize) -> bool {
-    let Some(rest) = n.strip_prefix(prefix) else { return false };
-    let p: Vec<&str> = rest.split('-').collect();
-    p.len() == parts && p.iter().all(|s| !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit()))
+/// A number as the generator writes it (no sign, no leading zero) and at most `max`.
+pub fn field(s: &str, max: u128) -> bool {
+    s.parse::<u128>().is_ok_and(|v| v <= max && v.to_string() == s)
 }
 
 /// `g<pid>-<n>`, the only names a stand-in in our temporary folder has.
 fn our_name(n: &str) -> bool {
-    digits_name(n, "g", 2)
+    let Some((pid, k)) = n.strip_prefix('g').and_then(|r| r.split_once('-')) else { return false };
+    field(pid, u32::MAX.into()) && field(k, (NAMES - 1).into())
 }
 
 /// Stand-ins left in our temporary folder by builds cut short.
@@ -544,9 +545,12 @@ mod tests {
 
     #[test]
     fn names_are_exact() {
-        assert!(our_name("g123-0") && our_name("g1-49"));
+        assert!(our_name("g123-0") && our_name("g1-49") && our_name("g4294967295-0"));
         assert!(!our_name("g123") && !our_name("g-1") && !our_name("g1-") && !our_name("g1-2-3") && !our_name("G1-2") && !our_name("g1-2 "));
-        assert!(digits_name("1796331593350-53304-0", "", 3) && !digits_name("1796331593350-53304", "", 3) && !digits_name("mine", "", 3));
+        // only what the generator writes: no leading zero or sign, the slot below 50, the pid a u32
+        for n in ["g01-0", "g1-00", "g1-07", "g+1-0", "g1-+0", "g1-50", "g4294967296-0", "g1-99999999999999999999999999999999999999999"] {
+            assert!(!our_name(n), "{n}");
+        }
     }
 
     #[test]

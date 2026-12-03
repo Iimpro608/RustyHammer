@@ -1228,8 +1228,11 @@ pub enum MechReq {
         kind: String,
         #[serde(default)]
         on: Vec<Option<u64>>,
+        /// An own material over the kind's.
+        #[serde(default)]
+        material: Option<String>,
     },
-    /// The numbers of the rope node `id` is in.
+    /// The numbers of the rope node `id` is in; `material` an own one over the kind's.
     RopeSet {
         id: u64,
         #[serde(default)]
@@ -1240,6 +1243,12 @@ pub enum MechReq {
         kind: Option<String>,
         #[serde(default)]
         wind: Option<bool>,
+        #[serde(default)]
+        material: Option<String>,
+    },
+    /// The material the next rope drawn takes, over its kind's; empty: the kind's.
+    RopeDraft {
+        material: String,
     },
     /// The rope node `id` is in through new points.
     RopePoints {
@@ -1536,8 +1545,13 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
         }
         MechReq::Zone { lo, hi, once } => zone(world, lo, hi, once),
         MechReq::Ladder { a, top, normal } => crate::ladder::place(world, a, top, normal),
-        MechReq::Rope { pts, kind, on } => crate::rope::make(world, &pts, &kind, &on),
-        MechReq::RopeSet { id, slack, width, kind, wind } => crate::rope::set(world, id, slack, width, kind.as_deref(), wind),
+        MechReq::Rope { pts, kind, on, material } => crate::rope::make(world, &pts, &kind, &on, material.as_deref()),
+        MechReq::RopeSet { id, slack, width, kind, wind, material } => crate::rope::set(world, id, crate::rope::Change { slack, width, key: kind.as_deref(), wind, material: material.as_deref() }),
+        MechReq::RopeDraft { material } => {
+            let m = crate::rope::own_name(&material)?;
+            world.resource_mut::<crate::ui::UiState>().rope.own = m.clone();
+            Ok(serde_json::json!({"material": m}))
+        }
         MechReq::RopePoints { id, pts, on } => crate::rope::points(world, id, &pts, on.as_deref()),
         MechReq::Ropes => Ok(crate::rope::list(world)),
         MechReq::Look { material } => crate::faces::material_whole(world, "Вид блока", &material),

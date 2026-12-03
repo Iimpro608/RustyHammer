@@ -7,7 +7,7 @@
 //!   slab1 k=floor|ceiling p=x,y;x,y;... z=z0,z1 mt=MAT mb=MAT mr=MAT [h=x,y;...|x,y;...] [g=GROUP]
 //!         (h: convex holes, a stairwell or a hatch)
 //!   roof1 k=gable|hip|shed|flat p=x,y;... s=SIDE z=ZB a=PITCH ov=OVER th=THICK wt=WALL f=0|1 [at=shut|open]
-//!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [g=GROUP]
+//!         mr=ROOF mu=UNDER me=EDGE mo=GABLE_OUT mi=GABLE_IN [mg=GLASS] [mf=FRAME] [g=GROUP]
 //!   stair1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TREAD ms=SIDE [g=GROUP]
 //!   fence1 k=rail|stake a=x,y b=x,y z=bottom,base h=HEIGHT m=MAT [o=AT,W|...] [gz=Z,Z,...] [sl=1] [g=GROUP]  (o: gates; sl: stakes slant the other way round; gz: ground at stations evenly from a to b)
 //!   ramp1 a=x,y b=x,y w=WIDTH z=bottom,z0,z1 mt=TOP ms=SIDE [g=GROUP]
@@ -208,6 +208,8 @@ pub fn format(b: &Built) -> String {
                 } else {
                     format!(" ho={}", r.holes.iter().map(|h| format!("{},{},{},{},{}", clean(&h.kind).replace(',', ""), frac(h.fx), frac(h.fy), fmt(h.w), fmt(h.l))).collect::<Vec<_>>().join("|"))
                 }
+                + &if r.glass.is_empty() { String::new() } else { format!(" mg={}", clean(&r.glass)) }
+                + &if r.frame.is_empty() { String::new() } else { format!(" mf={}", clean(&r.frame)) }
         }
     };
     if let Some(g) = &b.group {
@@ -346,6 +348,8 @@ pub fn parse(s: &str) -> Option<Built> {
                         .collect(),
                     None => Vec::new(),
                 },
+                glass: get("mg").unwrap_or("").into(),
+                frame: get("mf").unwrap_or("").into(),
             })
         }
         _ => return None,
@@ -402,10 +406,21 @@ mod tests {
                 inn: "I".into(),
                 attic: "shut".into(),
                 holes: vec![crate::build::roof::RoofHole { kind: "window".into(), fx: 0.25, fy: 0.5, w: 40.0, l: 48.0 }, crate::build::roof::RoofHole { kind: "dormer".into(), fx: 0.75, fy: 0.3125, w: 72.0, l: 56.0 }],
+                glass: "GLASS/GLASSWINDOW001A".into(),
+                frame: String::new(),
             }),
             group: Some("r2".into()),
         };
         assert_eq!(parse(&format(&r)), Some(r.clone()));
+        assert!(format(&r).contains(" mg=GLASS/GLASSWINDOW001A"));
+        // with the ready glass and front the recipe is what it always was
+        let mut plain = r.clone();
+        if let Part::Roof(x) = &mut plain.part {
+            x.glass.clear();
+        }
+        let t = format(&plain);
+        assert!(!t.contains(" mg=") && !t.contains(" mf="), "{t}");
+        assert_eq!(parse(&t), Some(plain));
         // a roof saved before the choice is an attic
         let old = format(&r).replace(" at=shut", "");
         assert!(matches!(parse(&old).map(|b| b.part), Some(Part::Roof(x)) if x.attic.is_empty()));

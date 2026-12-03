@@ -184,10 +184,9 @@ try:
     # 2. glass: the look is offered and given to every side
     cclick('mech:break:mat:0', frames=8)
     check(head(br).get('material') == '0', f'«стекло»: material 0: {head(br).get("material")}')
-    check(ed.rect('mech:break:glasslook') is not None, 'a glass look is offered for a stone-looking block')
-    cclick('mech:break:glasslook', frames=10)
+    check(ed.rect('mech:break:glass:0') is not None and ed.rect('mech:break:glass:own') is not None, 'glass looks are offered for a stone-looking block, ready ones and any')
+    cclick('mech:break:glass:0', frames=10)
     check(mats(ids) == {GLASS}, f'every side is glass: {mats(ids)}')
-    check(ed.rect('mech:break:glasslook') is None, 'and the offer goes away')
     print(ed.shot('2_glass'))
 
     # 3. strength in words

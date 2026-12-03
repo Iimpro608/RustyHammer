@@ -7,6 +7,10 @@ one room:
   4. saved, reopened: a save of the reopened map is byte for byte the file; a right click on the inside of the
      north wall still repaints that side alone;
   5. a draft compile: no leak, the materials are in the bsp.
+  6. a second house with a roof, a roof window, a dormer, a stair, a ramp, a fence and a foundation: a right
+     click on the roof's top, the window's glass (the dormer's glass goes with it), the dormer's front, the
+     stair, the ramp, the fence and the foundation each repaints that part alone, one step each; the roof card's
+     glass row; a steeper roof keeps its own glass and front; reopened byte for byte; compiled, all in the bsp.
 usage: house_mats.py   env TER_EXE, TER_SB, TER_PORT"""
 import math, os, re, shutil, struct, subprocess, sys, time
 
@@ -240,5 +244,282 @@ if os.path.exists(out[:-4] + '.bsp'):
     names = b[ofs:ofs + ln].decode('latin1').upper()
     got = [m for m in (MA, MB, MC, MD) if m]
     check(got and all(m in names for m in got), f'draft compile: the picked materials are in the bsp ({[(m, m in names) for m in got]})')
+
+
+# 6: a house with a roof, a roof window, a dormer, a stair, a ramp, a fence and a foundation
+def brush_faces(vmf):
+    """Every drawn face of every built part: (part kind, recipe, entity block index, brush materials, material,
+    outward normal, middle)."""
+    t = open(vmf, encoding='utf-8', newline='').read()
+    out = []
+    for bi, b in enumerate(re.split(r'(?m)^(?=entity\r?$)', t)):
+        m = re.search(r'"rh_part" "([^"]*)"', b)
+        if not m:
+            continue
+        kind, *rest = m.group(1).split(' ')
+        tok = dict(x.split('=', 1) for x in rest if '=' in x)
+        for s in re.split(r'(?m)^\t*solid\r?$', b)[1:]:
+            sides = re.findall(r'"plane" "\(([^)]*)\) \(([^)]*)\) \(([^)]*)\)"[\s\S]*?"material" "([^"]*)"', s)
+            planes = []
+            for p0, p1, p2, mat in sides:
+                p = [list(map(float, q.split())) for q in (p0, p1, p2)]
+                a = [p[2][k] - p[0][k] for k in range(3)]
+                c = [p[1][k] - p[0][k] for k in range(3)]
+                n = [a[1] * c[2] - a[2] * c[1], a[2] * c[0] - a[0] * c[2], a[0] * c[1] - a[1] * c[0]]
+                ln = math.sqrt(sum(x * x for x in n)) or 1
+                n = [x / ln for x in n]
+                planes.append((n, sum(n[k] * p[0][k] for k in range(3)), mat.upper()))
+            verts = []
+            for i in range(len(planes)):
+                for j in range(i + 1, len(planes)):
+                    for k in range(j + 1, len(planes)):
+                        (a, da, _), (b2, db, _), (c, dc, _) = planes[i], planes[j], planes[k]
+                        det = (a[0] * (b2[1] * c[2] - b2[2] * c[1]) - a[1] * (b2[0] * c[2] - b2[2] * c[0]) + a[2] * (b2[0] * c[1] - b2[1] * c[0]))
+                        if abs(det) < 1e-9:
+                            continue
+                        x = [0, 0, 0]
+                        for r_ in range(3):
+                            m3 = [list(a), list(b2), list(c)]
+                            for q in range(3):
+                                m3[q][r_] = (da, db, dc)[q]
+                            x[r_] = (m3[0][0] * (m3[1][1] * m3[2][2] - m3[1][2] * m3[2][1]) - m3[0][1] * (m3[1][0] * m3[2][2] - m3[1][2] * m3[2][0]) + m3[0][2] * (m3[1][0] * m3[2][1] - m3[1][1] * m3[2][0])) / det
+                        if all(sum(n[q] * x[q] for q in range(3)) - d < 0.05 for n, d, _ in planes):
+                            verts.append(x)
+            mats = [p[2] for p in planes]
+            for n, d, mat in planes:
+                on = [v for v in verts if abs(sum(n[q] * v[q] for q in range(3)) - d) < 0.05]
+                if len(on) < 3 or mat.startswith('TOOLS/'):
+                    continue
+                mid = [sum(v[q] for v in on) / len(on) for q in range(3)]
+                span = max(math.dist(u, w) for u in on for w in on)
+                out.append((kind, tok, bi, mats, mat, n, mid, span))
+    return out
+
+
+def aim(e, mid, n, dist=180, lift=0.0):
+    """The camera on the outside of a face, looking at its middle; the middle's window position."""
+    d = [-n[0], -n[1], -n[2] + lift]
+    ln = math.sqrt(sum(x * x for x in d))
+    d = [x / ln for x in d]
+    pitch = max(-80.0, min(80.0, math.degrees(-math.asin(max(-1.0, min(1.0, d[2]))))))
+    yaw = math.degrees(math.atan2(d[1], d[0])) if abs(d[2]) < 0.999 else 90.0
+    cp, sp, cy, sy = math.cos(math.radians(pitch)), math.sin(math.radians(pitch)), math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    d = [cp * cy, cp * sy, -sp]
+    e.call(cmd='camera', pos=[mid[k] - d[k] * dist for k in range(3)], ang=[pitch, yaw])
+    e.settle(10)
+
+
+def ctx_face(e, face, label, word, skip, dist=180, lift=0.0):
+    aim(e, face[6], face[5], dist, lift)
+    return ctx_pick(e, face[6], label, word, skip)
+
+
+def biggest(faces, ok):
+    c = [f for f in faces if ok(f)]
+    return max(c, key=lambda f: f[7]) if c else None
+
+
+def parts_of(vmf, kind):
+    return [(tok, mats) for k, tok, mats in house(vmf) if k.startswith(kind)]
+
+
+e = Ed(tag + '3', args=('--start',))
+G = {}
+try:
+    maps = W + '/maps_house2'
+    shutil.rmtree(maps, ignore_errors=True)
+    e.settle(5)
+    e.call(cmd='new_map', name='дом2', size='small', ground='grass', time='day', dir=maps, force=True)
+    e.opened()
+    t0 = time.time()
+    while time.time() - t0 < 6:
+        if e.ui().get('tour') is not None:
+            e.key('Escape', frames=6)
+            break
+        e.settle(3)
+    vmf2 = e.call(cmd='app', op='state').get('map')
+    e.call(cmd='house', op='room', a=[-R, -R], b=[R, R])
+    e.settle(6)
+    e.call(cmd='house', op='roof', at=[0, 0], by=40)
+    e.settle(6)
+    info = e.call(cmd='house', op='info')
+    roof = [p for p in info['parts'] if p['kind'] == 'roof'][0]['ent']
+    ok_w = e.try_call(cmd='house', op='roof_hole', ent=roof, kind='window', at=[-96, -110])
+    roof = [p for p in e.call(cmd='house', op='info')['parts'] if p['kind'] == 'roof'][0]['ent']
+    ok_d = e.try_call(cmd='house', op='roof_hole', ent=roof, kind='dormer', at=[96, -100])
+    if not ok_d[0]:
+        roof = [p for p in e.call(cmd='house', op='info')['parts'] if p['kind'] == 'roof'][0]['ent']
+        ok_d = e.try_call(cmd='house', op='roof_hole', ent=roof, kind='dormer', at=[96, 100])
+    check(ok_w[0] and ok_d[0], f'a roof with a window and a dormer ({ok_w}, {ok_d})')
+    e.call(cmd='house', op='stair', a=[R + 160, -96], b=[R + 160, 96], h=96, w=64)
+    e.call(cmd='house', op='ramp', a=[-R - 160, -96], b=[-R - 160, 96], h=48, w=64)
+    e.call(cmd='house', op='fence', a=[-256, -R - 260], b=[256, -R - 260])
+    e.call(cmd='house', op='slab', kind='found', a=[-160, R + 200], b=[160, R + 420])
+    e.settle(8)
+    e.call(cmd='select', clear=True)
+    save(e)
+    F = brush_faces(vmf2)
+    rf = parts_of(vmf2, 'roof')[0][0]
+    holes = [p for p in e.call(cmd='house', op='info')['parts'] if p['kind'] == 'roof'][0]['holes']
+    dorm = [h for h in holes if h['kind'] == 'dormer' and h['placed']]
+    check(len([h for h in holes if h['placed']]) == 2 and 'GLASS/GLASSWINDOW007A' in {f[4] for f in F}, f'both are in the roof, glass in them ({[(h["kind"], bool(h["placed"])) for h in holes]})')
+    check('mg' not in rf and 'mf' not in rf, f'a roof without its own glass writes no glass key ({sorted(rf)})')
+    roof_faces = [f for f in F if f[0].startswith('roof')]
+    up = lambda f: f[5][2]
+
+    def inside(p, poly):
+        c = False
+        for i in range(len(poly)):
+            a, b = poly[i], poly[i - 1]
+            if (a[1] > p[1]) != (b[1] > p[1]) and p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]:
+                c = not c
+        return c
+
+    foot = dorm[0]['placed']['foot'] if dorm else []
+    g = dorm[0]['placed']['top'][1:] if dorm else [0, 1]
+    gl = math.hypot(*g) or 1
+    down = [-g[0] / gl, -g[1] / gl]
+    picks = []
+
+    # the roof's top away from the openings
+    top = biggest(roof_faces, lambda f: f[4] == rf['mr'].upper() and up(f) > 0.3 and not inside(f[6], foot) and math.dist(f[6][:2], [-96, -110]) > 80)
+    n0 = steps(e)
+    MR, ok = ctx_face(e, top, 'ctx:Материал: крыша…', 'shingle', {rf['mr'].upper()}, 260)
+    if ok:
+        check(wait_steps(e, n0 + 1) == n0 + 1, f'roof: one undo step ({MR})')
+        picks.append(MR)
+    # the roof window's glass: both panes take it, the dormer's too
+    pane = biggest(roof_faces, lambda f: f[4] == 'GLASS/GLASSWINDOW007A' and up(f) > 0.3)
+    n0 = steps(e)
+    MG, ok = ctx_face(e, pane, 'ctx:Материал: стекло окна…', 'glasswindow0', {'GLASS/GLASSWINDOW007A'}, 160)
+    if ok:
+        check(wait_steps(e, n0 + 1) == n0 + 1, f'window glass: one undo step ({MG})')
+        picks.append(MG)
+    # the dormer's front round its window
+    front = biggest(roof_faces, lambda f: f[4] == rf['mo'].upper() and abs(up(f)) < 0.2 and inside(f[6], foot) and f[5][0] * down[0] + f[5][1] * down[1] > 0.7)
+    n0 = steps(e)
+    MF, ok = ('', False) if front is None else ctx_face(e, front, 'ctx:Материал: стенка слухового окна…', 'plaster', {rf['mo'].upper(), MR, MG}, 200, 0.4)
+    if ok:
+        check(wait_steps(e, n0 + 1) == n0 + 1, f'dormer front: one undo step ({MF})')
+        picks.append(MF)
+    check(front is not None, 'the dormer\'s front is found in the file')
+    save(e)
+    rf1 = parts_of(vmf2, 'roof')[0][0]
+    F1 = brush_faces(vmf2)
+    check(bool(MR) and rf1['mr'].upper() == MR and rf1['mu'] == rf['mu'] and rf1['me'] == rf['me'], f'the roof\'s top is {MR}, underside and edge stay')
+    check(bool(MG) and rf1.get('mg', '').upper() == MG, f'the roof\'s recipe keeps its glass ({rf1.get("mg")})')
+    glass1 = [f for f in F1 if f[0].startswith('roof') and f[4] == MG]
+    check(any(up(f) > 0.3 for f in glass1) and any(abs(up(f)) < 0.2 for f in glass1) and not any(f[4] == 'GLASS/GLASSWINDOW007A' for f in F1), f'both the roof window and the dormer show it, the old glass is gone ({len(glass1)} faces)')
+    check(bool(MF) and rf1.get('mf', '').upper() == MF and rf1['mo'] == rf['mo'], f'the dormer\'s front is {MF}, the gables keep {rf["mo"]}')
+    gables = [f for f in F1 if f[0].startswith('roof') and abs(up(f)) < 0.2 and not inside(f[6], foot) and f[4] == rf['mo'].upper()]
+    check(not rf1.get('f') == '1' or bool(gables), f'the gables outside are still {rf["mo"]} ({len(gables)} faces)')
+    w_before = [t for t, _ in parts_of(vmf2, 'wall')]
+    print(e.shot('hm_roof'))
+
+    # the card: «Мутное» from the glass row, one step
+    e.call(cmd='tool', name='build')
+    e.call(cmd='house', op='settings', kind='edit')
+    e.call(cmd='house', op='select', ent=[p for p in e.call(cmd='house', op='info')['parts'] if p['kind'] == 'roof'][0]['ent'])
+    e.settle(10)
+    t0 = time.time()
+    while time.time() - t0 < 10 and 'build:glass:1' not in rects(e):
+        e.settle(3)
+    r = rects(e).get('build:glass:1')
+    check(r is not None, 'the roof\'s card has the glass row')
+    if r:
+        # the panel is a scroll area: wheeled down to the row, as a person would
+        v = rects(e).get('build:view')
+        for _ in range(30):
+            r, v = rects(e).get('build:glass:1'), rects(e).get('build:view')
+            if v is None or (r and v[1] + 2 <= r[1] and r[3] <= v[3] - 2):
+                break
+            e.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wheel': -2}, frames=6)
+        check(r is not None and (v is None or r[3] <= v[3] + 1), f'the glass row is wheeled into the card\'s scroll area ({r}, {v})')
+        n0 = steps(e)
+        e.click('build:glass:1', frames=8)
+        check(wait_steps(e, n0 + 1) == n0 + 1, 'card «Мутное»: one undo step')
+        save(e)
+        check(parts_of(vmf2, 'roof')[0][0].get('mg', '').upper() == 'GLASS/GLASSWINDOW001B', 'card «Мутное»: the recipe takes it')
+        print(e.shot('hm_card_glass'))
+        e.click('build:glass:0', frames=8)
+        check(wait_steps(e, n0 + 2) == n0 + 2, 'card «Обычное»: one undo step')
+        save(e)
+        check('mg' not in parts_of(vmf2, 'roof')[0][0], 'card «Обычное»: the ready glass leaves no own key')
+        e.inp({'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, {'wait': 6}, {'key_down': 'Control'}, {'key': 'z'}, {'key_up': 'Control'}, frames=6)
+        check(wait_steps(e, n0) == n0, 'two Ctrl+Z: back to the picked glass')
+        save(e)
+        check(parts_of(vmf2, 'roof')[0][0].get('mg', '').upper() == MG, f'… which is {MG} again')
+    e.call(cmd='tool', name='select')
+    e.settle(6)
+
+    # a rebuild: a steeper roof keeps its own glass and front
+    rent = [p for p in e.call(cmd='house', op='info')['parts'] if p['kind'] == 'roof'][0]['ent']
+    n0 = steps(e)
+    e.call(cmd='house', op='edit', ent=rent, set={'pitch': 45})
+    check(wait_steps(e, n0 + 1) == n0 + 1, 'a steeper roof: one undo step')
+    save(e)
+    rf2 = parts_of(vmf2, 'roof')[0][0]
+    F2 = brush_faces(vmf2)
+    check(rf2['a'] == '45' and rf2.get('mg', '').upper() == MG and rf2.get('mf', '').upper() == MF and rf2['mr'].upper() == MR, f'rebuilt at 45°: glass, dormer front and top kept ({rf2.get("a")}, {rf2.get("mg")}, {rf2.get("mf")})')
+    check(any(f[4] == MG for f in F2) and any(f[4] == MF for f in F2), 'rebuilt: the faces show them')
+
+    # stair, ramp, fence, foundation by right click
+    for kind, label, word, sel in [
+        ('stair', 'ступени', 'wood', lambda f: up(f) > 0.7),
+        ('ramp', 'пандус', 'metal', lambda f: up(f) > 0.2),
+        ('fence', 'забор', 'concrete', lambda f: abs(up(f)) < 0.3),
+        ('slab', 'фундамент', 'brick', lambda f: abs(up(f)) < 0.3),
+    ]:
+        tok0 = [t for t, _ in parts_of(vmf2, kind) if kind != 'slab' or t.get('k') == 'found'][0]
+        own = [f for f in F2 if f[0].startswith(kind) and (kind != 'slab' or f[1].get('k') == 'found')]
+        face = biggest(own, sel)
+        if kind == 'fence':
+            # a post goes into the ground: a face whose middle stands well above it, or the camera looks from under the ground
+            gr = lambda f: e.call(cmd='heightmap', op='sample', at=[[f[6][0], f[6][1]]])['z'][0] or 0
+            face = biggest([f for f in own if abs(up(f)) < 0.3 and f[5][1] < -0.7 and f[6][2] > gr(f) + 20], lambda f: True)
+        n0 = steps(e)
+        M, ok = (('', False) if face is None else ctx_face(e, face, f'ctx:Материал: {label}…', word, {face[4]}, 200, -0.3 if kind == 'fence' else 0.25))
+        if ok:
+            check(wait_steps(e, n0 + 1) == n0 + 1, f'{kind}: one undo step ({M})')
+            save(e)
+            tok1 = [t for t, _ in parts_of(vmf2, kind) if kind != 'slab' or t.get('k') == 'found'][0]
+            slot = {'stair': 'mt', 'ramp': 'mt', 'fence': 'm', 'slab': 'mr'}[kind]
+            rest = {k: v for k, v in tok0.items() if k != slot}
+            check(bool(M) and tok1.get(slot, '').upper() == M and {k: v for k, v in tok1.items() if k != slot} == rest, f'{kind}: {slot} is {M}, the rest of its recipe stays')
+            picks.append(M)
+        print(e.shot(f'hm_{kind}'))
+    save(e)
+    check([t for t, _ in parts_of(vmf2, 'wall')] == w_before, 'the room\'s walls are as they were through all of it')
+    final2 = open(vmf2, 'rb').read()
+finally:
+    e.stop()
+
+e = Ed(tag + '4', args=(vmf2,))
+try:
+    e.opened()
+    e.settle(8)
+    e.call(cmd='save')
+    e.settle(6)
+    check(open(vmf2, 'rb').read() == final2, 'the second house reopened and saved: byte for byte the same')
+finally:
+    e.stop()
+
+cdir = W + '/vbsp_house_mats2'
+shutil.rmtree(cdir, ignore_errors=True)
+os.makedirs(cdir)
+out = cdir + '/house_mats2.vmf'
+shutil.copy(vmf2, out)
+r = subprocess.run([str(H.TOOLS / 'vbsp++.exe'), '-threads', '4', '-game', str(H.HAMMER_GAME), out], creationflags=0x4000, capture_output=True, text=True, errors='replace')
+log = r.stdout + r.stderr
+open(cdir + '/vbsp.txt', 'w', encoding='utf-8').write(log)
+bad = [ln.strip() for ln in log.splitlines() if re.search(r'LEAK|leaked|Brush \d+: |invalid|Bad |mixed face|MAX_MAP|outside world|Error', ln)]
+check(r.returncode == 0 and os.path.exists(out[:-4] + '.bsp'), f'second house draft compile: vbsp++ exit {r.returncode}')
+check(not bad, f'second house draft compile: no leak or bad brush ({bad[:5]})')
+if os.path.exists(out[:-4] + '.bsp'):
+    b = open(out[:-4] + '.bsp', 'rb').read()
+    ofs, ln = struct.unpack('<ii', b[8 + 43 * 16:16 + 43 * 16])
+    names = b[ofs:ofs + ln].decode('latin1').upper()
+    got = [m for m in picks if m]
+    check(got and all(m in names for m in got), f'second house: the picked materials are in the bsp ({[(m, m in names) for m in got]})')
 print('ALL OK' if not FAILS else f'{len(FAILS)} FAILS: {FAILS}')
 sys.exit(1 if FAILS else 0)

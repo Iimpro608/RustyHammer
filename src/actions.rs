@@ -1245,6 +1245,8 @@ fn status(world: &mut World) -> Value {
     let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed());
     let ms = diag.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed());
     let mut v = json!({
+        "build": crate::app::version::ID,
+        "version": crate::app::VERSION,
         "map": loader.map.clone(),
         // where Ctrl+S writes: after «Сохранить как» no longer the map that was opened
         "file": world.get_resource::<Editor>().map(|e| e.doc.path.display().to_string()),

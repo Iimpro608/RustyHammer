@@ -1,7 +1,7 @@
 {
   "id": "look",
   "title": "Осмотреться",
-  "about": "Повернуть вид, полететь над картой и подлететь к вещи",
+  "about": "Повернуть вид, полетать над картой и подлететь к вещи",
   "minutes": 2,
   "picture": "view_tour",
   "map": { "size": "small", "ground": "grass", "time": "day" },
@@ -11,13 +11,13 @@
   ],
   "steps": [
     {
-      "say": "Зажмите {mouse:right} над картой и ведите мышь вбок — вид повернётся.",
+      "say": "Зажмите {mouse:right} и ведите мышь вбок — вид повернётся.",
       "point": ["view"],
       "done": { "turn": 40 },
       "show": [{ "cmd": "look", "by": [0, 60] }]
     },
     {
-      "say": "Держите {mouse:right} и нажмите W — вы полетите вперёд. S — назад, A и D — вбок.",
+      "say": "Держите {mouse:right} и нажмите W — полетите вперёд.\nS — назад, A и D — вбок.",
       "point": ["view"],
       "done": { "fly": 300 },
       "show": [{ "cmd": "look", "fly": 400 }]
@@ -30,14 +30,14 @@
       "show": [{ "cmd": "select", "model": "oildrum" }]
     },
     {
-      "say": "Нажмите F — вид сам подлетит к выбранной бочке.",
+      "say": "Нажмите F — вид подлетит к выбранной бочке.",
       "point": ["view"],
       "done": { "near": "oildrum", "within": 600 },
       "ghost": [{"cmd": "ring", "at": [640, 480, 24], "ground": true}],
       "show": [{ "cmd": "look", "focus": true }]
     },
     {
-      "say": "Ошиблись — {key:edit.undo} отменит. {key:view.palette} найдёт любую команду словами, {key:view.help} расскажет про каждый инструмент.",
+      "say": "Ошиблись — {key:edit.undo} отменит.\n{key:view.palette} — поиск команд, {key:view.help} — справочник.",
       "point": ["top:help"],
       "done": { "ack": true }
     }

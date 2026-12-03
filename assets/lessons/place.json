@@ -1,7 +1,7 @@
 {
   "id": "place",
   "title": "Поставить и подвинуть вещь",
-  "about": "Бочка из каталога, её перенос и фонарь рядом",
+  "about": "Бочка из каталога, перенос и фонарь рядом",
   "minutes": 4,
   "picture": "tool_place",
   "map": { "size": "small", "ground": "grass", "time": "day" },
@@ -18,7 +18,7 @@
       "done": { "row": "tool.place" }
     },
     {
-      "say": "В поиске каталога справа напишите «бочка», выберите её, потом нажмите {mouse:left} по земле.",
+      "say": "Найдите справа «бочка», выберите её и нажмите {mouse:left} по земле.",
       "point": ["browser:search", "view"],
       "done": { "model": "barrel|drum|бочк", "n": 1, "ground": true },
       "show": [{ "cmd": "place", "class": "prop_physics", "model": "models/props_c17/oildrum001.mdl", "pos": [-224, 160, 0], "ground": true }]

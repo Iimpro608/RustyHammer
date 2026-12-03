@@ -199,10 +199,30 @@ pub struct BrushSel {
     /// The last turn: the selection, its box after the turn and the pivot. A selection still standing
     /// exactly there turns about the same pivot again, so four quarter turns bring it back bit for bit.
     turned: Option<(BTreeSet<u64>, [f64; 3], [f64; 3], [f64; 3])>,
+    /// The material «Полоса вдоль края» gives the next strip; none: the selection's own main one.
+    pub strip_mat: Option<String>,
     /// Delete was asked for with things that would go too: blocks, things going with «Удалить всё», things
     /// going with «Только блоки» (door leaves, decals lying only on these blocks). The question shows until it
     /// is answered or the selection changes.
     pub ask_delete: Option<(usize, usize, usize)>,
+}
+
+/// Blocks selected at most for the card to look for edges a strip can follow, and edges it lists.
+const EDGE_STRIP_SEL: usize = 200;
+const EDGE_STRIP_ROWS: usize = 8;
+
+/// The edge row of «Полоса вдоль края» the pointer is over, and when it was: the view lights that edge.
+static EDGE_HOVER: std::sync::Mutex<Option<(usize, Instant)>> = std::sync::Mutex::new(None);
+
+/// Lights edge `k` of the selection in the view for a moment (a row of «Полоса вдоль края» is under the pointer).
+pub fn hover_edge(k: usize) {
+    *EDGE_HOVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((k, Instant::now()));
+}
+
+/// The strip settings the card holds, for the menu and the command: width, height, shift.
+pub fn strip_size(ctx: &egui::Context, deep: f64) -> [f64; 3] {
+    let id = |k: &str| egui::Id::new(("edge_strip", k));
+    ctx.data(|d| [d.get_temp(id("w")).unwrap_or(64.0), d.get_temp(egui::Id::new(("edge_strip", "h", deep.round() as i64))).unwrap_or(deep.round().max(1.0)), d.get_temp(id("s")).unwrap_or(0.0)])
 }
 
 /// How near the pulled side of the selection's box a corner must be to go with it, Source units: the end
@@ -339,6 +359,12 @@ pub struct BrushView {
     pub released: usize,
     /// What «Вычесть» would cut out, with two or more selected.
     pub cutter: Option<u64>,
+    /// Two or more things selected: which gives way to «Состыковать» and what comes off it.
+    pub join: Option<crate::join::JoinView>,
+    /// Outer edges of the selection's top a strip can be built along (not for a road: its card has its own).
+    pub edges: Vec<crate::edgestrip::Edge>,
+    /// The material the next strip along an edge takes.
+    pub strip_mat: Option<String>,
     /// One brush with a level top: a typed height moves that top.
     pub flat_top: bool,
     /// One brush: its turn about the vertical and its width, depth and height along that turn.
@@ -2003,6 +2029,11 @@ fn refresh_view(world: &mut World) {
     if !v.cuts.is_empty() {
         v.cutter = None;
     }
+    // not while the selection is dragged: it is worked out again when it lands
+    if s.ids.len() >= 2 && s.ids.len() <= 4000 && s.drag.is_none() {
+        let _s = info_span!("brushes_join_view").entered();
+        v.join = crate::join::view(world, &s.ids);
+    }
     if s.ids.len() <= 400 {
         let ed = world.resource::<Editor>();
         // a side standing across the grid's axes: built pieces may have corners off whole units and still be
@@ -2047,7 +2078,13 @@ fn refresh_view(world: &mut World) {
         if !alone {
             v.whole = crate::shape::wholes(world.resource::<Editor>(), &s.ids).into_iter().map(|(label, own)| (label, own.len())).collect();
         }
+        if v.road.is_none() && v.water.is_none() && s.ids.len() <= EDGE_STRIP_SEL && s.drag.is_none() {
+            let ed = world.resource::<Editor>();
+            let texts: Vec<String> = s.ids.iter().filter_map(|i| ed.doc.solid(*i)).map(str::to_string).collect();
+            v.edges = crate::edgestrip::edges(&texts).into_iter().take(EDGE_STRIP_ROWS).collect();
+        }
     }
+    v.strip_mat = s.strip_mat.clone();
     let mut mats: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, usize> = BTreeMap::new();
     let ed = world.resource::<Editor>();
@@ -2204,6 +2241,32 @@ fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>
                 over.cube(tf, cut_hidden);
             } else {
                 g.cube(tf, c);
+            }
+        }
+        // the edge under the pointer in «Полоса вдоль края», bright and a little raised so it reads over the top
+        let hover = *EDGE_HOVER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = hover.filter(|h| h.1.elapsed().as_millis() < 300).and_then(|h| v.edges.get(h.0)) {
+            let c = Color::srgba(0.3, 0.95, 1.0, 1.0);
+            for w in e.pts.windows(2) {
+                for lift in [0.5f32, 1.5, 2.5] {
+                    let pa = Vec3::from_array(to_bevy32([w[0][0] as f32, w[0][1] as f32, w[0][2] as f32 + lift]));
+                    let pb = Vec3::from_array(to_bevy32([w[1][0] as f32, w[1][1] as f32, w[1][2] as f32 + lift]));
+                    over.line(pa, pb, c);
+                }
+            }
+        }
+        // what «Состыковать» takes off the giving block, yellow, through the other one too
+        if let Some(j) = &v.join {
+            // lemon, not amber: it has to read over the orange of the selection; three close lines make it thick
+            let (y, y_hidden) = (Color::srgba(1.0, 1.0, 0.25, 1.0), Color::srgba(1.0, 1.0, 0.25, 0.8));
+            let nudge = [Vec3::ZERO, Vec3::splat(0.6), Vec3::splat(-0.6)];
+            for (a, b) in j.edges.iter().chain(&j.reach) {
+                let pa = Vec3::from_array(to_bevy32(a.map(|x| x as f32)));
+                let pb = Vec3::from_array(to_bevy32(b.map(|x| x as f32)));
+                for d in nudge {
+                    g.line(pa + d, pb + d, y);
+                    over.line(pa + d, pb + d, y_hidden);
+                }
             }
         }
     } else if v.count > 400 {
@@ -3749,6 +3812,95 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             v["pieces"] = json!(kept);
             Ok(with_release(v, parts))
         }
+        "join" | "reach" => {
+            let (p, label) = if r.op == "join" { (crate::join::plan(world, &r)?, "Состыковать") } else { (crate::join::plan_reach(world, &r)?, "Дотянуть") };
+            let (ids, parts) = apply_hand_edit_ents(world, label, p.solids, &p.ids, p.ents)?;
+            // the former road stays one thing for a click
+            let heads: Vec<(u64, crate::doc::Head, crate::doc::Head)> = {
+                let ed = world.resource::<Editor>();
+                p.whole.iter().filter_map(|e| ed.doc.head(*e).map(|h| (*e, h))).filter(|(_, h)| h.get("rh_cut").is_none()).map(|(e, h)| {
+                    let mut n = h.clone();
+                    n.set("rh_cut", "1");
+                    (e, h, n)
+                }).collect()
+            };
+            editor::join_heads(world, heads)?;
+            select(world, ids.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["joined"] = json!({"made": p.made, "gone": p.gone, "thin": p.thin});
+            if let Some(n) = &p.notice {
+                v["notice"] = json!(n);
+                crate::ui::modebar::say(world, n.clone(), None);
+            }
+            Ok(with_release(v, parts))
+        }
+        "strip_mat" => {
+            world.resource_mut::<BrushSel>().strip_mat = r.material.clone().map(|m| m.trim().to_uppercase()).filter(|m| !m.is_empty());
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
+        "edge_strip" => {
+            // side: the edge's number as the card lists them; size: width, height, how far its top is over the edge
+            let sel: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
+            if sel.is_empty() {
+                return Err("Полоса вдоль края: сначала выберите блок".into());
+            }
+            if crate::shape::by_points(world.resource::<Editor>(), sel.iter().copied()).is_some() {
+                return Err("У дороги полоса вдоль края ставится в её карточке: «+ слева» или «+ справа»".into());
+            }
+            let texts: Vec<String> = {
+                let ed = world.resource::<Editor>();
+                sel.iter().filter_map(|i| ed.doc.solid(*i)).map(str::to_string).collect()
+            };
+            let edges = crate::edgestrip::edges(&texts);
+            let k = r.side.unwrap_or(0);
+            let e = edges.get(k).ok_or("Полоса вдоль края: у выбранного нет такого края")?;
+            let [w, h, sh] = r.size.unwrap_or([64.0, e.depth.max(1.0), 0.0]);
+            let w = w.clamp(*crate::edgestrip::WIDTH.start(), *crate::edgestrip::WIDTH.end());
+            let h = h.clamp(*crate::edgestrip::HEIGHT.start(), *crate::edgestrip::HEIGHT.end());
+            let sh = sh.clamp(*crate::edgestrip::SHIFT.start(), *crate::edgestrip::SHIFT.end());
+            let mat = r.material.clone().map(|m| m.trim().to_uppercase()).filter(|m| !m.is_empty()).or_else(|| crate::polyblock::main_material(&texts.iter().map(String::as_str).collect::<Vec<_>>())).unwrap_or_else(|| BOX_MATERIAL.to_string());
+            ensure_material(world, &mat);
+            let pieces = crate::edgestrip::pieces(e, w, h, sh, crate::road::intern(&mat));
+            if pieces.is_empty() {
+                return Err("Полоса вдоль края: этот край слишком короткий".into());
+            }
+            if pieces.len() > crate::edgestrip::MAX_PIECES {
+                return Err(format!("Полоса вдоль края вышла бы из {} кусков — больше {}. Выберите край короче", pieces.len(), crate::edgestrip::MAX_PIECES));
+            }
+            let limit = crate::limits::DEFS.iter().find(|d| d.id == "brushes").and_then(|d| d.limit).unwrap_or(21_845) as usize;
+            let now = world.resource::<Brushes>().info.len();
+            if now + pieces.len() > limit {
+                return Err(format!("На карте можно не больше {} блоков, а с полосой их стало бы {}", crate::limits::fmt_n(limit as f64), crate::limits::fmt_n((now + pieces.len()) as f64)));
+            }
+            let (solids, made) = {
+                let mut ed = world.resource_mut::<Editor>();
+                let nl = ed.doc.line_break().to_string();
+                // the strip is a thing of its own: a click takes all of it
+                let owner = SolidOwner::New { id: ed.doc.alloc_id(), kv: vec![("classname".into(), "func_detail".into()), ("rh_cut".into(), "1".into())], conn: String::new() };
+                let mut solids: Vec<SolidChange> = Vec::new();
+                let mut made = Vec::new();
+                for p in &pieces {
+                    let sid = ed.doc.alloc_id();
+                    let side_ids: Vec<u64> = (0..p.p.len() + 2).map(|_| ed.doc.alloc_id()).collect();
+                    solids.push((sid, Some(crate::road::tri_text(sid, &side_ids, p, &nl)), owner.clone()));
+                    made.push(sid);
+                }
+                (solids, made)
+            };
+            let (made, parts) = apply_hand_edit(world, "Полоса вдоль края", solids, &made)?;
+            select(world, made.clone(), false, None, None);
+            let mut v = info(world)?;
+            v["strip"] = json!({"pieces": made.len(), "length": e.length(), "edges": edges.len()});
+            Ok(with_release(v, parts))
+        }
+        "join_swap" => {
+            let next = r.brush.filter(|b| world.resource::<BrushSel>().ids.contains(b)).or_else(|| crate::join::next_giver(world));
+            let Some(next) = next else { return Err(crate::cmds::fill(crate::join::PICK_TWO)) };
+            world.resource_mut::<BrushSel>().cutter = Some(next);
+            world.resource_mut::<Brushes>().rev += 1;
+            info(world)
+        }
         "to_world" | "tie" => {
             let ids: Vec<u64> = r.ids.clone().unwrap_or_else(|| world.resource::<BrushSel>().ids.iter().copied().collect());
             if ids.is_empty() {
@@ -4619,6 +4771,8 @@ pub fn info(world: &mut World) -> ActionResult {
         "built": v.built,
         "released": v.released,
         "cutter": v.cutter,
+        "join": v.join.as_ref().map(|j| json!({"giver": j.giver, "overlap": j.overlap, "edges": j.edges.len(), "reach": j.reach.len()})),
+        "strip_edges": v.edges.iter().map(|e| json!({"length": e.length(), "depth": e.depth, "pts": e.pts.len(), "a": e.pts.first(), "b": e.pts.last()})).collect::<Vec<_>>(),
         "holes": v.holes,
         "hole_kinds": v.holes.iter().map(|h| v.hole_kind(&h.0)).collect::<Vec<_>>(),
         "cuts": v.cuts,
@@ -5353,7 +5507,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         return serde_json::Value::Null;
     }
     if let Some(r) = &v.road {
-        crate::shape::road_card(ui, actions, r);
+        crate::shape::road_card(ui, set, actions, r);
         return serde_json::Value::Null;
     }
     let mut report = serde_json::Value::Null;
@@ -5542,6 +5696,36 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.tool_req = Some(crate::actions::ToolReq::ShapeCut);
         }
     });
+    if let Some(j) = &v.join {
+        ui.horizontal(|ui| {
+            let b = theme::chip(ui, set, Some(Icon::Join), "Состыковать", None, false)
+                .on_hover_text(crate::cmds::fill("Последний выбранный обрежется по другому и встанет к нему встык: жёлтое уйдёт. Оба блока останутся. {key:edit.undo} вернёт как было"));
+            theme::mark(ui.ctx(), "brush:join", b.rect);
+            if b.clicked() {
+                actions.push(req("join"));
+            }
+            let b = ui.button("Поменять").on_hover_text("Уступит другой блок");
+            theme::mark(ui.ctx(), "brush:join_swap", b.rect);
+            if b.clicked() {
+                actions.push(req("join_swap"));
+            }
+        });
+        if !j.overlap && !j.reach.is_empty() {
+            let b = theme::chip(ui, set, Some(Icon::Reach), "Дотянуть", None, false)
+                .on_hover_text(crate::cmds::fill("Последний выбранный вытянется гранью до другого по жёлтым линиям и встанет к нему встык; меняется только тот конец. {key:edit.undo} вернёт как было"));
+            theme::mark(ui.ctx(), "brush:reach", b.rect);
+            if b.clicked() {
+                actions.push(req("reach"));
+            }
+        }
+        let note = match (j.overlap, j.reach.is_empty()) {
+            (true, _) => "жёлтое срежется: последний выбранный встанет встык к другому",
+            (false, false) => "блоки не касаются: «Дотянуть» вытянет последний выбранный до другого по жёлтым линиям",
+            (false, true) => "блоки не заходят друг в друга — срезать нечего",
+        };
+        let r = ui.label(egui::RichText::new(note).color(egui::Color32::from_rgb(235, 200, 40)));
+        theme::mark(ui.ctx(), "brush:join_note", r.rect);
+    }
     if !v.cuts.is_empty() {
         ui.add_space(6.0);
         theme::section(ui, "Проёмы");
@@ -5762,6 +5946,9 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             actions.push(req("merge"));
         }
     }
+    if !v.edges.is_empty() && v.outline.is_none() && v.round.is_none() && v.text.is_none() {
+        edge_strip_rows(ui, set, actions, v);
+    }
     if v.count >= 2 && v.cutter.is_some() {
         ui.horizontal(|ui| {
             let b = ui.button("Вычесть").on_hover_text("Красный блок вырезается из остальных выбранных и пропадает; остальные распадаются на ровные куски вокруг выреза");
@@ -5796,6 +5983,63 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     ui.add_space(8.0);
     ui.label(theme::faint(crate::cmds::fill(if simple { "{mouse:double} или Ctrl + {mouse:left} — вся постройка; [ и ] — охват меньше и больше. Землю здесь не выбрать: она правится в «Земля»." } else { "{mouse:double} или Ctrl + {mouse:left} — вся постройка; [ и ] — охват меньше и больше. Земля (дисплейсменты) только для чтения." })));
     report
+}
+
+/// «Полоса вдоль края» on the card of plain blocks: the strip's width, height and shift, its material, and a
+/// row per outer edge; the pointer over a row lights that edge in the view.
+fn edge_strip_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
+    ui.add_space(4.0);
+    theme::section(ui, "Полоса вдоль края");
+    let id = |k: &str| egui::Id::new(("edge_strip", k));
+    let deep = v.edges[0].depth.round().max(1.0);
+    let mut w: f64 = ui.data(|d| d.get_temp(id("w"))).unwrap_or(64.0);
+    // the height starts as the block's own under the edge, so it is kept per block height
+    let hid = egui::Id::new(("edge_strip", "h", deep as i64));
+    let mut h: f64 = ui.data(|d| d.get_temp(hid)).unwrap_or(deep);
+    let mut sh: f64 = ui.data(|d| d.get_temp(id("s"))).unwrap_or(0.0);
+    ui.horizontal(|ui| {
+        ui.label("ширина");
+        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut w).range(crate::edgestrip::WIDTH).speed(2.0))).on_hover_text("Насколько полоса выходит от края наружу");
+        theme::mark(ui.ctx(), "brush:strip:width", r.rect);
+        ui.label("высота");
+        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut h).range(crate::edgestrip::HEIGHT).speed(1.0))).on_hover_text("Толщина полосы сверху вниз; сразу — как у блока под краем");
+        theme::mark(ui.ctx(), "brush:strip:height", r.rect);
+    });
+    ui.horizontal(|ui| {
+        ui.label("выше края");
+        let r = ui.add(egui::DragValue::new(&mut sh).range(crate::edgestrip::SHIFT).speed(1.0).suffix(" ед.")).on_hover_text("0 — вровень с краем; больше — полоса выше (бордюр, ограждение), меньше — ниже");
+        theme::mark(ui.ctx(), "brush:strip:shift", r.rect);
+    });
+    ui.data_mut(|d| {
+        d.insert_temp(id("w"), w.round());
+        d.insert_temp(hid, h.round());
+        d.insert_temp(id("s"), sh.round());
+    });
+    let main = v.mats.first().map(|m| m.0.to_uppercase()).unwrap_or_else(|| BOX_MATERIAL.to_string());
+    let cur = v.strip_mat.clone().unwrap_or(main);
+    fn pick(name: String) -> Action {
+        Action::Brush(BrushReq { op: "strip_mat".into(), material: Some(name), ..Default::default() })
+    }
+    let tip = "Материал новой полосы";
+    if let Some(k) = crate::ui::matrow::row(ui, "материал", "brush:strip:mat", &crate::road::EDGE_MATS, &cur, tip, pick) {
+        actions.push(pick(crate::road::EDGE_MATS[k].1.to_string()));
+    }
+    for (k, e) in v.edges.iter().enumerate() {
+        let row = ui.horizontal(|ui| {
+            ui.label(format!("край {} · {}", k + 1, crate::water::metres(e.length())));
+            let b = theme::chip(ui, set, Some(Icon::EdgeStrip), "Построить", None, false).on_hover_text(crate::cmds::fill("Полоса пойдёт вдоль подсвеченного края, повторяя его изгиб. {key:edit.undo} уберёт её"));
+            theme::mark(ui.ctx(), format!("brush:strip:{k}"), b.rect);
+            if b.clicked() {
+                actions.push(Action::Brush(BrushReq { op: "edge_strip".into(), side: Some(k), size: Some([w.round(), h.round(), sh.round()]), material: Some(cur.clone()), ..Default::default() }));
+            }
+        });
+        theme::mark(ui.ctx(), format!("brush:strip_row:{k}"), row.response.rect);
+        if row.response.contains_pointer() {
+            *EDGE_HOVER.lock().unwrap_or_else(|e| e.into_inner()) = Some((k, Instant::now()));
+            ui.ctx().request_repaint();
+        }
+    }
+    ui.label(theme::faint("Наведите на строку — край подсветится. Полоса строится один раз по нынешнему краю: если блок потом менять, она за ним не пойдёт."));
 }
 
 fn names_list(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &BrushView) {

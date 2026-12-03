@@ -92,6 +92,10 @@ pub enum Cmd {
     RoadPoints,
     TerrainNew,
     TerrainImage,
+    GroundSelect,
+    GroundMaterial,
+    GroundDelete,
+    GroundLay,
     Sky,
     WorldPanel,
     LitGame,
@@ -266,6 +270,10 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Minimap, id: "view.minimap", label: "Карта сверху", words: "миникарта план", icon: Icon::Minimap, need: Need::Map, keys: &[k(K::KeyM)], hammer: None },
     Def { cmd: Cmd::TerrainImage, id: "terrain.image", label: "Рельеф из картинки высот…", words: "рельеф земля картинка высоты карта высот heightmap png raw r16 горы импорт экспорт", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::TerrainNew, id: "terrain.new", label: "Новый рельеф", words: "рельеф земля новая участок холм нарисовать прямоугольник displacement terrain new", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroundSelect, id: "ground.select", label: "Выбрать всю землю", words: "земля рельеф вся выбрать выделить грунт пол поверхность ground terrain select all", icon: Icon::GroundAll, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroundMaterial, id: "ground.material", label: "Материал всей земли…", words: "земля рельеф материал текстура вид трава грязь камень песок покрасить всю сменить ground terrain material texture", icon: Icon::GroundMaterial, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroundDelete, id: "ground.delete", label: "Удалить всю землю…", words: "земля рельеф удалить убрать стереть всю ground terrain delete remove", icon: Icon::Delete, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::GroundLay, id: "ground.lay", label: "Положить землю…", words: "земля рельеф положить вернуть восстановить ровная новая пол ground terrain restore lay flat", icon: Icon::GroundLay, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::WaterCreate, id: "water.create", label: "Создать воду", words: "вода озеро пруд лужа река water lake pond создать нарисовать", icon: Icon::KindWater, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::WaterPoints, id: "water.points", label: "Вода по точкам", words: "вода река ручей озеро пруд точки линия контур русло берег water river lake points", icon: Icon::WaterPoints, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::FlatPoints, id: "ground.flat_points", label: "Ровная площадка по точкам", words: "ровная площадка выровнять земля контур точки плоско двор площадь flat level area points", icon: Icon::FlatPoints, need: Need::Map, keys: &[], hammer: None },
@@ -881,6 +889,9 @@ pub fn brush_verb(c: Cmd) -> bool {
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
+    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect) && crate::groundsel::selected(world) {
+        return (ready, world.resource::<crate::groundsel::GroundSel>().ids.len(), props);
+    }
     if sel == 0 && brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
         return (ready, brushes, props);

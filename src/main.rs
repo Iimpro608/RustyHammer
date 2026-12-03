@@ -106,6 +106,7 @@ mod ladder;
 mod rope;
 mod sculpt;
 mod water;
+mod groundsel;
 mod points;
 mod shape;
 mod objhist;
@@ -588,6 +589,7 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    groundsel::add(&mut app);
     shape::add(&mut app);
     bounds::add(&mut app);
     leak::add(&mut app);

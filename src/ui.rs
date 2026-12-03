@@ -167,6 +167,13 @@ enum Tab {
     Opt,
 }
 
+/// Shows the card tab (the selection's settings).
+pub fn open_card(world: &mut World) {
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        u.tab = Tab::Props;
+    }
+}
+
 #[derive(Component)]
 pub struct Ghost;
 
@@ -960,7 +967,7 @@ fn hotkeys(
     view: Res<ViewState>,
     set: Res<Settings>,
     finder: Res<Finder>,
-    bsel: Option<Res<crate::brushes::BrushSel>>,
+    (bsel, gsel): (Option<Res<crate::brushes::BrushSel>>, Option<Res<crate::groundsel::GroundSel>>),
     faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
@@ -999,7 +1006,7 @@ fn hotkeys(
         return;
     }
     let jp = |k| keys.just_pressed(k);
-    let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty());
+    let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty()) || gsel.as_ref().is_some_and(|g| !g.ids.is_empty());
     // drawing by points takes Enter, Backspace and Esc before anything else on the map
     if shape.is_some_and(|s| s.armed) && !ctrl && !alt && !ui.popup_open && ui.extra.ctx.is_none() {
         let op = if jp(KeyCode::Escape) {
@@ -1022,6 +1029,8 @@ fn hotkeys(
         // the topmost thing goes first: a menu or the command search over the large catalogue closes alone
         if ui.extra.ctx.is_some() {
             ui.extra.ctx = None;
+        } else if gsel.as_ref().is_some_and(|g| g.ask || g.lay.is_some()) {
+            // the ground's question answers Esc itself
         } else if ui.popup_open {
             // egui closes its own menu on Esc
         } else if ui.extra.palette.is_some() {
@@ -2259,6 +2268,9 @@ fn click_pick(world: &mut World, p: Vec2, r: Ray3d, shift: bool) {
         if crate::brushes::click(world, r.origin, *r.direction, shift, ctrl) {
             return;
         }
+        if crate::groundsel::click(world, r.origin, *r.direction, shift) {
+            return;
+        }
         if crate::modes::current(world) != crate::modes::Mode::All {
             // nothing of this mode under the click: what was picked stays as it was, nothing else is taken
             let other = overlay::candidates_any(world, p, Some(r)).0.first().and_then(|id| crate::modes::ent_thing(world, *id));
@@ -3375,7 +3387,7 @@ fn ui_system(
                 }
                 if simple {
                     theme::rule(ui);
-                    if theme::tool_tile_key(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0, h, keycap::cmd(Cmd::Delete).as_deref()) {
+                    if theme::tool_tile_key(ui, set, Icon::Delete, "Удалить", &cmds::tip(Cmd::Delete, st), false, has_sel || brush_count > 0 || crate::groundsel::shown(ui.ctx()), h, keycap::cmd(Cmd::Delete).as_deref()) {
                         run.push(Cmd::Delete);
                     }
                     for id in &st.pinned {

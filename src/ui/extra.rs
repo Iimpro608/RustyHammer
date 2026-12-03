@@ -1476,7 +1476,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &m
         if pr.items.is_empty() && pr.at_rev.is_some() {
             ui.label(theme::dim("Ничего не найдено."));
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(360.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(theme::fit_h(360.0, 260.0)).show(ui, |ui| {
             for k in &kinds {
                 let Some(list) = by_kind.get(k) else { continue };
                 if pr.off.contains(k) {
@@ -1667,7 +1667,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             }
             resp.clicked()
         };
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(380.0).show(ui, |ui| match u.extra.stats_tab {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(theme::fit_h(380.0, 150.0)).show(ui, |ui| match u.extra.stats_tab {
             0 => {
                 for (l, n) in &st.by_layer {
                     if row(ui, l.label(), *n, None) {
@@ -2163,7 +2163,7 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
                 s.hotkeys = "hammer".into();
             }
         });
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(500.0).show(ui, |ui| sheet_grid(ui, s, "sheet"));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(theme::fit_h(500.0, 110.0)).show(ui, |ui| sheet_grid(ui, s, "sheet"));
     });
     if !open {
         u.extra.keys_open = false;

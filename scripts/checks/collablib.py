@@ -146,10 +146,11 @@ class Server:
 
 
 class Ed:
-    def __init__(self, who):
+    def __init__(self, who, scale=1.0):
         self.who = who
         e = env(who)
-        json.dump({'ui_scale': 1.0, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
+        e['WF_SCALE'] = str(scale)
+        json.dump({'ui_scale': scale, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
         err = f'{W}/{who}_{int(time.time() * 1000)}.err'
 
         def spawn(port):

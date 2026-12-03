@@ -35,7 +35,7 @@ impl Group {
             Group::Build => "Строить",
             Group::Ground => "Земля",
             Group::Light => "Свет",
-            Group::Game => "Игровое",
+            Group::Game => "Объекты",
             Group::Opt => "Оптимизация",
         }
     }
@@ -57,7 +57,7 @@ impl Group {
             Group::Build => Icon::GroupBuild,
             Group::Ground => Icon::GroupGround,
             Group::Light => Icon::GroupLight,
-            Group::Game => Icon::EntSpawn,
+            Group::Game => Icon::GroupObjects,
             Group::Opt => Icon::Stats,
         }
     }
@@ -81,7 +81,7 @@ impl Group {
             Group::Build => "Стены, комнаты, грани и материалы",
             Group::Ground => "Рельеф и вода",
             Group::Light => "Источники света и как карта выглядит в игре",
-            Group::Game => "Двери, кнопки и связи",
+            Group::Game => "Всё, что ставят на карту для игры: где появляется игрок, свет, вещи, существа, оружие, звук, зоны, двери и кнопки",
             Group::Opt => "Что нагружает карту и лимиты",
         }
     }
@@ -139,7 +139,6 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.move", Group::Things, Cmd::ToolMove, Icon::Move, "Стрелки", "Только стрелки, без рамки", false, true),
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "{mouse:drag} по кольцу вокруг вещи — повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа, потом {mouse:left} по земле — поставить", true, true),
-    t("tool.thing", Group::Things, Cmd::ToolThing, Icon::EntSpawn, "Игровые", "Точка появления, звук, огонь, дым, пар, искры, свечение — {mouse:left} по месту", true, false),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl + {mouse:wheel} — размер", true, false),
     t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; {mouse:wheel} — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
@@ -178,7 +177,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("ground.road_points", Group::Ground, Cmd::RoadPoints, Icon::RoadPoints, "Дорога", "{mouse:left} по земле — точки дороги; земля под ней выровняется сама", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "{mouse:left} — поставить источник света", true, false),
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
-    // doors, buttons and links go here as Group::Game rows
+    t("tool.thing", Group::Game, Cmd::ToolThing, Icon::GroupObjects, "Объекты", "Каталог всего, что ставят для игры: игрок, свет, вещи, существа, оружие, звук, зоны, двери — выберите и {mouse:left} по месту", true, false),
     t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
     t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
@@ -207,6 +206,13 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
 
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
     TOOLS.iter().filter(move |d| d.group == group)
+}
+
+/// The tool of a group that has only one.
+pub fn single(group: Group) -> Option<&'static ToolDef> {
+    let mut it = of(group);
+    let first = it.next()?;
+    it.next().is_none().then_some(first)
 }
 
 /// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
@@ -291,7 +297,8 @@ impl Groups {
         }
         self.open = Some(g);
         self.more = false;
-        if let Some(d) = self.last.get(&g).and_then(|id| def(id)) {
+        // a group of one tool is that tool: its tile takes it at once
+        if let Some(d) = self.last.get(&g).and_then(|id| def(id)).or_else(|| single(g)) {
             run.push(d.cmd);
             self.mode_req = d.mode;
         }
@@ -319,6 +326,10 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         return None;
     }
     let open = g.shown()?;
+    // its only tool is the tile itself: a row would repeat it
+    if single(open).is_some() {
+        return None;
+    }
     let tile = g.tiles.get(&open).copied()?;
     let all: Vec<&ToolDef> = of(open).collect();
     let (front, back): (Vec<&ToolDef>, Vec<&ToolDef>) = if simple {

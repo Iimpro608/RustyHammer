@@ -142,6 +142,10 @@ class Ed:
         # a row of the «Строить» card may lie below the fold of its scroll area: marks are not clipped
         if r and name.startswith(('build:', 'prop:')) and name != 'build:view':
             r = self.scroll_to(r, name)
+        elif r and name.startswith('thing:') and name != 'thing:panel':
+            if self.scroll_to(r, name, area='thing:panel') != r:
+                # the wheel scrolls smoothly: the tile is clicked where it comes to rest
+                r = self.wait_rect(name)
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
 
     def scroll_to(self, r, name, area='build:view', tries=30):

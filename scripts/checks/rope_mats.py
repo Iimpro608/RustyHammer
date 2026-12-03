@@ -31,11 +31,8 @@ def steps():
 
 
 def take_tool():
-    if not ed.rect('tool:Игровые'):
-        ed.click('group:things', frames=6)
-    if not ed.rect('tool:Игровые') and ed.rect('group:more:things'):
-        ed.click('group:more:things', frames=6)
-    ed.click('tool:Игровые', frames=6)
+    if ed.ui().get('tool') != 'Thing':
+        ed.click('group:game', frames=6)
     ed.click('thing:find', frames=4)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'верёвка'}, frames=6)
     ed.click('thing:kind:rope', frames=6)

@@ -40,22 +40,36 @@ pub struct Kind {
     pub variants: &'static [(&'static str, &'static str)],
 }
 
-/// Sections of «Игровые объекты», by what the things do.
+/// Sections of the catalogue «Объекты», by what the things do. «light» and «props» also lead to the light tool
+/// and the model catalogue; «other» ends with «Любой объект игры».
 pub static GROUPS: &[(&str, &str)] = &[
-    ("player", "Где появляется игрок"),
-    ("weapons", "Оружие и патроны"),
-    ("health", "Здоровье и броня"),
-    ("npc", "Люди и существа"),
+    ("player", "Игрок и появление"),
+    ("light", "Свет"),
+    ("props", "Предметы и модели"),
+    ("npc", "Существа"),
+    ("weapons", "Оружие и припасы"),
     ("sound", "Звук"),
+    ("zones", "Области и срабатывания"),
+    ("doors", "Двери и кнопки"),
     ("fire", "Огонь, дым, пар, искры"),
-    ("light", "Свечение и отражения"),
     ("rope", "Верёвки и провода"),
-    ("zones", "Телепорт и зоны"),
     ("text", "Надписи"),
+    ("other", "Прочее"),
 ];
 
-/// A thing of another class from the game's descriptions, for «Другие объекты (для опытных)».
+/// A thing of any class from the game's descriptions: «Любой объект игры».
 pub const OTHER: &str = "other";
+
+/// Kinds of the «Двери и кнопки» section: a click puts a block of the kind's size and makes it this mechanism
+/// (`mech::MECHS`), one step.
+pub fn mech_of(k: &Kind) -> Option<&'static str> {
+    k.key.strip_prefix("mech_")
+}
+
+/// A box size turned by `yaw` to the nearest quarter: a door turned 90° is deep where it was wide.
+pub fn turned(size: [f32; 3], yaw: f32) -> [f32; 3] {
+    if ((yaw / 90.0).round() as i64).rem_euclid(2) == 1 { [size[1], size[0], size[2]] } else { size }
+}
 
 /// Sound a new «Звук в точке» starts with: a base-game file with loop points.
 pub const DEFAULT_SOUND: &str = "ambient/water/water_flow_loop1.wav";
@@ -247,7 +261,7 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntHealth,
         mount: Mount::Floor,
         keys: &[("spawnflags", "0")],
-        group: "health",
+        group: "weapons",
         variants: &[("item_healthkit", "большая: +25 здоровья"), ("item_healthvial", "малая: +10 здоровья")],
     },
     Kind {
@@ -258,7 +272,7 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntArmor,
         mount: Mount::Floor,
         keys: &[("spawnflags", "0")],
-        group: "health",
+        group: "weapons",
         variants: &[],
     },
     Kind {
@@ -269,7 +283,7 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntCharger,
         mount: Mount::Surface(0.0),
         keys: &[("spawnflags", "0")],
-        group: "health",
+        group: "weapons",
         variants: &[("item_healthcharger", "здоровья"), ("item_suitcharger", "брони")],
     },
     Kind {
@@ -346,6 +360,84 @@ pub static KINDS: &[Kind] = &[
         mount: Mount::Zone([128.0, 128.0, 96.0]),
         keys: &[("spawnflags", "1"), ("StartDisabled", "0"), ("wait", "5")],
         group: "text",
+        variants: &[],
+    },
+    // a block of this size (wide, deep, high) made into the mechanism after `mech_`; any block becomes one in its card
+    Kind {
+        key: "mech_slide",
+        class: "func_door",
+        label: "Дверь, которая едет",
+        what: "Уезжает вверх, когда игрок нажмёт E: ворота, решётка. Куда едет — в её карточке.",
+        icon: Icon::EntDoorSlide,
+        mount: Mount::Zone([64.0, 8.0, 112.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_swing",
+        class: "func_door_rotating",
+        label: "Дверь на петлях",
+        what: "Поворачивается на петлях, когда игрок нажмёт E: дверь, калитка, ворота.",
+        icon: Icon::EntDoorSwing,
+        mount: Mount::Zone([64.0, 8.0, 112.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_button",
+        class: "func_button",
+        label: "Кнопка",
+        what: "Игрок нажимает E, глядя на неё; что она делает — в её карточке, «Что происходит».",
+        icon: Icon::EntButton,
+        mount: Mount::Zone([16.0, 16.0, 48.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_lever",
+        class: "func_rot_button",
+        label: "Рычаг",
+        what: "Нажали E — рычаг повернулся: «включили»; ещё раз — назад.",
+        icon: Icon::MechLever,
+        mount: Mount::Zone([8.0, 8.0, 48.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_mover",
+        class: "func_movelinear",
+        label: "Подвижная платформа",
+        what: "Едет из одного места в другое по сигналу кнопки или зоны.",
+        icon: Icon::EntMover,
+        mount: Mount::Zone([128.0, 128.0, 16.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_spin",
+        class: "func_rotating",
+        label: "Крутится",
+        what: "Крутится всё время: вентилятор, лопасти, мельница.",
+        icon: Icon::MechSpin,
+        mount: Mount::Zone([96.0, 8.0, 96.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_break",
+        class: "func_breakable",
+        label: "Ломается",
+        what: "Разлетается на куски от ударов, выстрелов и взрывов: доски, ящик, окно.",
+        icon: Icon::EntBreak,
+        mount: Mount::Zone([64.0, 64.0, 64.0]),
+        keys: &[],
+        group: "doors",
         variants: &[],
     },
     // put down by clicks of its own, see `ui::rope`
@@ -857,6 +949,21 @@ mod tests {
         assert!(!kv.contains_key("classname") && !kv.contains_key("origin"));
         assert_eq!(with_flag(64, 16, true), 80);
         assert_eq!(with_flag(80, 16, false), 64);
+    }
+
+    #[test]
+    fn doors_and_buttons_are_mechanisms_and_every_kind_has_a_section() {
+        for k in KINDS {
+            assert!(GROUPS.iter().any(|(g, _)| *g == k.group), "{} in no section", k.key);
+            if let Some(m) = mech_of(k) {
+                let mech = crate::mech::mech(m).unwrap_or_else(|| panic!("{m} is no mechanism"));
+                assert_eq!(mech.class, k.class, "{m}");
+                assert!(matches!(k.mount, Mount::Zone(_)), "{m} is put as a block");
+            }
+        }
+        assert_eq!(turned([64.0, 8.0, 112.0], 90.0), [8.0, 64.0, 112.0]);
+        assert_eq!(turned([64.0, 8.0, 112.0], 180.0), [64.0, 8.0, 112.0]);
+        assert_eq!(turned([64.0, 8.0, 112.0], -90.0), [8.0, 64.0, 112.0]);
     }
 
     fn wav(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {

@@ -59,14 +59,14 @@ pub fn action(world: &mut World, r: GameReq) -> ActionResult {
     }
 }
 
-/// Classes whose name or description has every word of `q`, the ones with it in the name first.
+/// Classes whose name, Russian name or description has every word of `q`, the ones with it in a name first.
 pub fn search<'a>(f: &'a crate::fgd::Fgd, q: &str) -> Vec<&'a crate::fgd::Class> {
     let words: Vec<String> = q.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut v: Vec<(u8, &crate::fgd::Class)> = f
         .list()
         .into_iter()
         .filter_map(|c| {
-            let name = c.name.to_lowercase();
+            let name = format!("{} {}", c.name.to_lowercase(), crate::names::class_ru(&c.name).to_lowercase());
             let desc = c.desc.to_lowercase();
             if !words.iter().all(|w| name.contains(w.as_str()) || desc.contains(w.as_str())) {
                 return None;

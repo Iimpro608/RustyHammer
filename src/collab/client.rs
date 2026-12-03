@@ -38,6 +38,8 @@ const RETRY_EVERY: Duration = Duration::from_secs(3);
 /// Ask for the next range of ids while this many are left.
 const LEASE_LOW: u64 = proto::LEASE / 2;
 const NOTE_FOR: Duration = Duration::from_secs(8);
+pub(super) const BAD_LOGIN: &str = "Неверное имя или пароль.";
+pub(super) const CHANGED_FINGERPRINT: &str = "Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -171,12 +173,14 @@ pub struct Collab {
     pub mode: Mode,
     pub server_name: String,
     pub role: Role,
+    pub(super) last_role_note: Option<String>,
     pub trust: Option<TrustAsk>,
     pub journal: JournalView,
     pub people: Option<People>,
     pub admin_done: Option<(bool, String, Option<String>)>,
     pub admin_done_count: u64,
     pub uploaded: Option<(bool, String)>,
+    pub(super) password_done: Option<(bool, String)>,
     login: Option<Login>,
     fingerprint: Option<String>,
     journal_requests: VecDeque<JournalFilter>,
@@ -248,12 +252,14 @@ impl Default for Collab {
             mode: Mode::Code,
             server_name: String::new(),
             role: Role::Editor,
+            last_role_note: None,
             trust: None,
             journal: JournalView::default(),
             people: None,
             admin_done: None,
             admin_done_count: 0,
             uploaded: None,
+            password_done: None,
             login: None,
             fingerprint: None,
             journal_requests: VecDeque::new(),
@@ -418,7 +424,7 @@ pub fn is_shared_copy(world: &World, a: &crate::actions::Action) -> bool {
 
 /// Whether this editor works on a shared map now (connected or trying to get back).
 pub fn active(world: &World) -> bool {
-    world.get_resource::<Collab>().is_some_and(|c| !matches!(c.phase, Phase::Off | Phase::Refused))
+    world.get_resource::<Collab>().is_some_and(|c| !matches!(c.phase, Phase::Off | Phase::Refused | Phase::NoMap))
 }
 
 static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -640,7 +646,11 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
                 return Err("Введите код приглашения".into());
             }
             let fingerprint = world.resource::<Settings>().servers.iter().find(|s| s.addr == addr).map(|s| s.fingerprint.clone());
-            join(world, Collab { addr, name: user.clone(), login: Some(Login { user, password, invite }), mode: Mode::Accounts, fingerprint, ..Default::default() })
+            let reply = join(world, Collab { addr: addr.clone(), name: user.clone(), login: Some(Login { user: user.clone(), password, invite }), mode: Mode::Accounts, fingerprint, ..Default::default() })?;
+            let mut settings = world.resource_mut::<Settings>();
+            settings.server_addr = addr;
+            settings.server_user = user;
+            Ok(reply)
         }
         CollabReq::Trust { yes } => {
             let mut c = world.resource_mut::<Collab>();
@@ -674,7 +684,9 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
         }
         CollabReq::Password { old, new } => {
             let mut c = server_session(world, false)?;
+            validate_password(&old).map_err(|err| format!("Проверьте старый пароль. {err}."))?;
             validate_password(&new)?;
+            c.password_done = None;
             c.admin_requests.push_back(AdminRequest::Password(new.clone()));
             c.send(&ToServer::Password { old, new });
             Ok(json!({"requested": true}))
@@ -693,10 +705,9 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
         }
         CollabReq::UploadOpen => {
             server_session(world, true)?;
-            let ed = world.get_resource::<Editor>().filter(|_| crate::app::has_map(world)).ok_or("Сначала откройте карту")?;
-            let path = ed.doc.path.clone();
-            let bytes = ed.doc.render().into_bytes();
-            upload(world, &path, bytes)
+            let name = open_map_name(world).ok_or("Сначала откройте карту")?;
+            let bytes = world.resource::<Editor>().doc.render().into_bytes();
+            upload(world, std::path::Path::new(&name), bytes)
         }
         CollabReq::Leave => {
             let was = std::mem::take(&mut *world.resource_mut::<Collab>());
@@ -797,6 +808,19 @@ fn upload_size(size: u64) -> Result<(), String> {
         return Err(format!("Карта слишком велика: файл должен быть меньше {} МБ", proto::MAX_FRAME_UP >> 20));
     }
     Ok(())
+}
+
+pub(super) fn open_map_name(world: &World) -> Option<String> {
+    if !crate::app::has_map(world) { return None; }
+    let path = &world.resource::<Editor>().doc.path;
+    let c = world.resource::<Collab>();
+    // A downloaded map has a random cache filename. Its name on the server belongs on the upload.
+    if c.cache.as_ref() == Some(path) {
+        if let Some(name) = c.map_name.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
+            return Some(if name.to_ascii_lowercase().ends_with(".vmf") { name.into() } else { format!("{name}.vmf") });
+        }
+    }
+    Some(path.file_name().unwrap_or_default().to_string_lossy().into_owned())
 }
 
 fn upload(world: &mut World, path: &std::path::Path, bytes: Vec<u8>) -> Result<Value, String> {
@@ -900,6 +924,7 @@ pub fn status(world: &World) -> Value {
     if let Value::Object(fields) = server {
         result.as_object_mut().unwrap().extend(fields);
     }
+    super::srvwin::add_status(world, &mut result);
     result
 }
 
@@ -1069,7 +1094,7 @@ fn poll_connect(world: &mut World) {
         }
         Ok(Connected::Trust(fingerprint)) => {
             if c.lost_since.is_some() {
-                c.refuse("Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.".into());
+                c.refuse(CHANGED_FINGERPRINT.into());
             } else {
                 c.trust = Some(TrustAsk { addr: c.addr.clone(), fingerprint, changed_from: c.fingerprint.clone() });
                 c.phase = Phase::Trust;
@@ -1132,12 +1157,20 @@ fn version_refusal(build: &str) -> String {
     format!("На сервере версия {build}, у вас {}: нужна та же версия Rusty Hammer, что на сервере ({build}).", proto::build())
 }
 
+fn role_changed(world: &mut World, role: Role) {
+    let text = format!("Ваша роль теперь: {}.", role.word());
+    let mut c = world.resource_mut::<Collab>();
+    c.last_role_note = Some(text.clone());
+    c.note(text.clone());
+    crate::ui::modebar::say(world, text, None);
+}
+
 fn refusal(why: &str, text: &str, build: Option<&str>) -> String {
     match why {
         "version" => build.map(version_refusal).unwrap_or_else(|| "Нужна та же версия Rusty Hammer, что на сервере.".into()),
-        "login" => "Неверное имя или пароль".into(),
+        "login" => BAD_LOGIN.into(),
         "blocked" => "Вход для вашего имени заблокирован. Обратитесь к хозяину сервера.".into(),
-        "kicked" => "Хозяин отключил вас от сервера".into(),
+        "kicked" => "Хозяин отключил вас от сервера.".into(),
         "invite" => "Код приглашения неверный, просрочен или уже использован".into(),
         "name_taken" => "Это имя уже занято. Выберите другое имя.".into(),
         "bad_name" => format!("{}. Можно использовать буквы, цифры, пробел, точку, дефис и подчёркивание.", name_length()),
@@ -1211,6 +1244,10 @@ fn on_msg(world: &mut World, m: ToClient) {
         ToClient::Welcome { you, line, seq, lease, peers, holds, packs, caught_up } => {
             logged_in(world);
             let you = clean_peer(you);
+            let c = world.resource::<Collab>();
+            if c.mode == Mode::Accounts && c.me.is_some() && c.role != you.role {
+                role_changed(world, you.role);
+            }
             {
                 let mut c = world.resource_mut::<Collab>();
                 c.me = Some(you.clone());
@@ -1425,17 +1462,17 @@ fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::AdminDone { ok, text, invite } => {
             let mut c = world.resource_mut::<Collab>();
-            let request = c.admin_requests.pop_front();
-            if ok {
-                match request {
-                    Some(AdminRequest::Act) => c.ask_people(),
-                    Some(AdminRequest::Password(new)) => {
-                        if let Some(login) = &mut c.login { login.password = new; }
-                    }
-                    _ => {}
+            let text = sanitize(&text, 300);
+            match c.admin_requests.pop_front() {
+                Some(AdminRequest::Act) if ok => c.ask_people(),
+                Some(AdminRequest::Password(new)) => {
+                    if let Some(login) = c.login.as_mut().filter(|_| ok) { login.password = new; }
+                    c.password_done = Some((ok, text.clone()));
                 }
+                Some(AdminRequest::Upload) => c.uploaded = Some((ok, text.clone())),
+                _ => {}
             }
-            c.admin_done = Some((ok, sanitize(&text, 300), invite.as_ref().map(|s| sanitize(s, 32))));
+            c.admin_done = Some((ok, text, invite.as_ref().map(|s| sanitize(s, 32))));
             c.admin_done_count += 1;
         }
         ToClient::Role { peer, role } => {
@@ -1448,7 +1485,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                     if !could_edit && role.can_edit() { c.resend(); }
                     if role == Role::Viewer { c.my_holds.clear(); }
                     if role != Role::Owner { c.people = None; }
-                    c.note(format!("Ваша роль теперь: {}", role.word()));
+                    role_changed(world, role);
                 }
             } else if let Some(p) = c.peers.get_mut(&peer) {
                 p.peer.role = role;

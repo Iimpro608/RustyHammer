@@ -84,7 +84,8 @@ def look(where):
 
 
 def open_by(mark, where):
-    r = e.mark(mark)
+    # the File menu scrolls when it is taller than the window, «О программе» last in it
+    r = e.reach(mark, 'file:menu') if mark.startswith('file:') else e.mark(mark)
     if not e.check(finite(r), f'{where}: «О программе» is on screen ({mark} {r})'):
         return None
     e.click(centre(r), frames=8)

@@ -1013,142 +1013,149 @@ pub fn system(
 pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, settings: &Settings, ready: bool, wf: bool) {
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
-        let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
-            let key = super::keycap::menu(c);
-            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
-            theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
-            super::keycap::note_menu(ui.ctx(), format!("file:{}", cmds::def(c).id), &key);
-            r.clicked()
-        };
-        let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
-        theme::mark(ui.ctx(), "file:new", r.rect);
-        if r.clicked() {
-            s.new_map = true;
-            s.new_map_error = None;
-            ui.close();
-        }
-        if item(ui, Cmd::FileOpen, "Открыть…", !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
-            ui.close();
-        }
-        let rm = ui.menu_button("Недавние", |ui| {
-            ui.set_min_width(320.0);
-            let list = s.recent.clone();
-            if list.is_empty() {
-                ui.label(theme::faint("Пока пусто"));
+        // a large interface on a small screen leaves less height than the whole menu takes, and «О программе» is last
+        let tall = (ui.ctx().content_rect().height() - 70.0).max(160.0);
+        // a popup gives its contents less height than the window has: without the minimum the list scrolled
+        // even where the whole menu fits
+        let shown = egui::ScrollArea::vertical().id_salt("file_menu").max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
+            let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
+                let key = super::keycap::menu(c);
+                let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
+                theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
+                super::keycap::note_menu(ui.ctx(), format!("file:{}", cmds::def(c).id), &key);
+                r.clicked()
+            };
+            let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
+            theme::mark(ui.ctx(), "file:new", r.rect);
+            if r.clicked() {
+                s.new_map = true;
+                s.new_map_error = None;
+                ui.close();
             }
-            for (k, e) in list.iter().take(12).enumerate() {
-                let exists = e.path.exists();
-                let r = ui.add_enabled(exists, egui::Button::new(e.name()).shortcut_text(time::when(time::from_unix(e.opened)))).on_hover_text(e.path.display().to_string());
-                theme::mark(ui.ctx(), format!("file:recent:{k}"), r.rect);
-                if r.clicked() {
-                    actions.push(Action::App(AppReq::Open { path: e.path.clone(), force: false }));
-                    ui.close();
+            if item(ui, Cmd::FileOpen, "Открыть…", !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
+                ui.close();
+            }
+            let rm = ui.menu_button("Недавние", |ui| {
+                ui.set_min_width(320.0);
+                let list = s.recent.clone();
+                if list.is_empty() {
+                    ui.label(theme::faint("Пока пусто"));
                 }
+                for (k, e) in list.iter().take(12).enumerate() {
+                    let exists = e.path.exists();
+                    let r = ui.add_enabled(exists, egui::Button::new(e.name()).shortcut_text(time::when(time::from_unix(e.opened)))).on_hover_text(e.path.display().to_string());
+                    theme::mark(ui.ctx(), format!("file:recent:{k}"), r.rect);
+                    if r.clicked() {
+                        actions.push(Action::App(AppReq::Open { path: e.path.clone(), force: false }));
+                        ui.close();
+                    }
+                }
+                if !list.is_empty() {
+                    ui.separator();
+                    if ui.button("Очистить список").clicked() {
+                        actions.push(Action::Recent(app::RecentReq { remove: None, clear: true }));
+                        ui.close();
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "file:recent", rm.response.rect);
+            ui.separator();
+            if item(ui, Cmd::Save, "Сохранить", ready && !actions.busy()) {
+                actions.push(Action::Save { path: None });
+                ui.close();
             }
-            if !list.is_empty() {
+            if item(ui, Cmd::FileSaveAs, "Сохранить как…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
+                ui.close();
+            }
+            let full = !settings.simple;
+            if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
+                actions.push(Action::SaveVersion(app::history::VersionReq {}));
+                ui.close();
+            }
+            if item(ui, Cmd::FileBackups, "Копии карты…", ready) {
+                actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
+                ui.close();
+            }
+            if full {
                 ui.separator();
-                if ui.button("Очистить список").clicked() {
-                    actions.push(Action::Recent(app::RecentReq { remove: None, clear: true }));
+                if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
+                    actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
                     ui.close();
                 }
+                if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
+                    actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
+                    ui.close();
+                }
+                if item(ui, Cmd::Project, "Проект…", ready) {
+                    actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+                    ui.close();
+                }
+            }
+            if s.mode == Some(MapMode::Plain) {
+                let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
+                theme::mark(ui.ctx(), "file:ready", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                    ui.close();
+                }
+                let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
+                theme::mark(ui.ctx(), "file:sendpack", r.rect);
+                if r.clicked() {
+                    actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
+                    ui.close();
+                }
+                let r = ui
+                    .add_enabled(ready && !s.dialog_open(), egui::Button::new("Отдать карту товарищу…"))
+                    .on_hover_text("Один файл: карта и все наборы, из которых она берёт модели и текстуры. Товарищ перетащит его в окно своего редактора — и карта откроется со всеми вещами");
+                theme::mark(ui.ctx(), "file:share", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false }));
+                    ui.close();
+                }
+                let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
+                theme::mark(ui.ctx(), "file:buildset", r.rect);
+                if r.clicked() {
+                    super::buildset::open();
+                    ui.close();
+                }
+            }
+            let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
+            theme::mark(ui.ctx(), "file:bounds", r.rect);
+            if r.clicked() {
+                crate::bounds::set_open(true);
+                ui.close();
+            }
+            ui.separator();
+            if wf {
+                let r = ui.button("Рабочая копия Вдовьего поля");
+                theme::mark(ui.ctx(), "file:wf", r.rect);
+                if r.clicked() {
+                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
+                    ui.close();
+                }
+                // a beginner meets it on the start screen when the copy fails to open
+                let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
+                if let Some(r) = &r {
+                    theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
+                }
+                if r.is_some_and(|r| r.clicked()) {
+                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
+                    ui.close();
+                }
+            }
+            if item(ui, Cmd::FileClose, "Закрыть карту", ready) {
+                actions.push(Action::App(AppReq::Close { force: false }));
+                ui.close();
+            }
+            ui.separator();
+            if item(ui, Cmd::About, "О программе", true) {
+                s.about = true;
+                ui.close();
             }
         });
-        theme::mark(ui.ctx(), "file:recent", rm.response.rect);
-        ui.separator();
-        if item(ui, Cmd::Save, "Сохранить", ready && !actions.busy()) {
-            actions.push(Action::Save { path: None });
-            ui.close();
-        }
-        if item(ui, Cmd::FileSaveAs, "Сохранить как…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
-            ui.close();
-        }
-        let full = !settings.simple;
-        if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
-            actions.push(Action::SaveVersion(app::history::VersionReq {}));
-            ui.close();
-        }
-        if item(ui, Cmd::FileBackups, "Копии карты…", ready) {
-            actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
-            ui.close();
-        }
-        if full {
-            ui.separator();
-            if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
-                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
-                ui.close();
-            }
-            if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
-                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
-                ui.close();
-            }
-            if item(ui, Cmd::Project, "Проект…", ready) {
-                actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
-                ui.close();
-            }
-        }
-        if s.mode == Some(MapMode::Plain) {
-            let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
-            theme::mark(ui.ctx(), "file:ready", r.rect);
-            if r.clicked() {
-                actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
-                ui.close();
-            }
-            let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
-            theme::mark(ui.ctx(), "file:sendpack", r.rect);
-            if r.clicked() {
-                actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
-                ui.close();
-            }
-            let r = ui
-                .add_enabled(ready && !s.dialog_open(), egui::Button::new("Отдать карту товарищу…"))
-                .on_hover_text("Один файл: карта и все наборы, из которых она берёт модели и текстуры. Товарищ перетащит его в окно своего редактора — и карта откроется со всеми вещами");
-            theme::mark(ui.ctx(), "file:share", r.rect);
-            if r.clicked() {
-                actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false }));
-                ui.close();
-            }
-            let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
-            theme::mark(ui.ctx(), "file:buildset", r.rect);
-            if r.clicked() {
-                super::buildset::open();
-                ui.close();
-            }
-        }
-        let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
-        theme::mark(ui.ctx(), "file:bounds", r.rect);
-        if r.clicked() {
-            crate::bounds::set_open(true);
-            ui.close();
-        }
-        ui.separator();
-        if wf {
-            let r = ui.button("Рабочая копия Вдовьего поля");
-            theme::mark(ui.ctx(), "file:wf", r.rect);
-            if r.clicked() {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
-                ui.close();
-            }
-            // a beginner meets it on the start screen when the copy fails to open
-            let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
-            if let Some(r) = &r {
-                theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
-            }
-            if r.is_some_and(|r| r.clicked()) {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
-                ui.close();
-            }
-        }
-        if item(ui, Cmd::FileClose, "Закрыть карту", ready) {
-            actions.push(Action::App(AppReq::Close { force: false }));
-            ui.close();
-        }
-        ui.separator();
-        if item(ui, Cmd::About, "О программе", true) {
-            s.about = true;
-            ui.close();
-        }
+        theme::mark(ui.ctx(), "file:menu", shown.inner_rect);
     });
     theme::mark(ui.ctx(), "menu:Файл", m.response.rect);
 }

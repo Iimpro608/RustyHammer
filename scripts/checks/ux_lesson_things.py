@@ -54,5 +54,5 @@ for k, (kind, word, cls, x) in enumerate([('fire', 'огонь', 'env_fire', -19
         L.back_show(2, 'Новая вещь', test=lambda: len(at('ambient_generic', 0, 192)) == 1, what='the sound')
 e.check(len(of('info_player_start')) == spawns0 + 1, f'one more spawn point than the new map had ({spawns0} -> {len(of("info_player_start"))})')
 e.shot('things_done')
-L.end_card(nxt='mech', guide=['tool.thing'])
+L.end_card(nxt='prefab', guide=['tool.thing'])
 sys.exit(L.finish())

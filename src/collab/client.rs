@@ -982,6 +982,11 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
             if skip[i] || ed.doc.net_state(&it.key).same(&it.after) {
                 continue;
             }
+            // the server checks the same; a server of another build might not
+            if let Err(e) = super::server::valid_state(&it.key, &it.after) {
+                errors.push(e);
+                continue;
+            }
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
                     brushes.extend(t);

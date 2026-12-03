@@ -75,10 +75,28 @@ impl Host {
     /// Why the server ended, if it said so: an ordinary journal line (it starts with its time) is no reason,
     /// and a server that crashed writes none.
     fn last_words(&self) -> Option<String> {
-        let l = self.tail.iter().rev().find(|l| !l.trim().is_empty())?;
-        let journal = l.len() > 16 && l.as_bytes()[..8].iter().all(u8::is_ascii_digit) && l.as_bytes()[8] == b'-';
-        (!journal).then(|| l.clone())
+        last_words(&self.tail)
     }
+}
+
+fn last_words(tail: &[String]) -> Option<String> {
+    let l = tail.iter().rev().find(|l| !l.trim().is_empty())?;
+    let journal = l.len() > 16 && l.as_bytes()[..8].iter().all(u8::is_ascii_digit) && l.as_bytes()[8] == b'-';
+    (!journal).then(|| l.clone())
+}
+
+/// The server's line with the room code stays out of what is kept and shown as its last words.
+fn kept_line(l: &str) -> bool {
+    !l.trim_start().starts_with("код комнаты:")
+}
+
+/// `<stem>-копия-<stamp>.vmf` in `dir`, or with -2, -3… when a copy of that second is already there.
+fn free_copy_path(dir: &std::path::Path, stem: &str, stamp: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}-копия-{stamp}.vmf"));
+    if !first.exists() {
+        return first;
+    }
+    (2..).map(|n| dir.join(format!("{stem}-копия-{stamp}-{n}.vmf"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
 impl Drop for Host {
@@ -241,8 +259,9 @@ fn save_copy(world: &mut World) -> Option<PathBuf> {
         if n.is_empty() { "общая".to_string() } else { n }
     };
     let dir = crate::app::newmap::maps_dir().join(&stem);
-    let path = dir.join(format!("{stem}-копия-{}.vmf", crate::doc::chrono_stamp()));
-    let r = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| super::client::request(world, CollabReq::SaveCopy { path: path.clone() }));
+    let r = std::fs::create_dir_all(&dir).map_err(|e| e.to_string());
+    let path = free_copy_path(&dir, &stem, &crate::doc::chrono_stamp());
+    let r = r.and_then(|_| super::client::request(world, CollabReq::SaveCopy { path: path.clone() }));
     let mut room = world.resource_mut::<Room>();
     match r {
         Ok(_) => {
@@ -361,7 +380,7 @@ fn drive(world: &mut World) {
     };
     for l in &lines {
         // the log may be sent along with a bug report; the code stays in the window only
-        if l.starts_with("код комнаты:") {
+        if !kept_line(l) {
             crate::wlog!("сервер общей правки: код комнаты: (скрыт)");
         } else {
             crate::wlog!("сервер общей правки: {l}");
@@ -374,7 +393,9 @@ fn drive(world: &mut World) {
             if let Some(rest) = l.split("слушаю ").nth(1) {
                 h.port = rest.trim().rsplit(':').next().and_then(|p| p.parse().ok());
             }
-            h.tail.push(l);
+            if kept_line(&l) {
+                h.tail.push(l);
+            }
             if h.tail.len() > 20 {
                 h.tail.remove(0);
             }
@@ -1137,5 +1158,36 @@ fn held_labels(world: &mut World, ctx: &egui::Context) {
         painter.rect_stroke(r, 4, egui::Stroke::new(1.5, color32(*col)), egui::StrokeKind::Outside);
         painter.galley(r.min + egui::vec2(6.0, 3.0), gal, egui::Color32::WHITE);
         theme::mark(ctx, format!("together:held:{k}"), r);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_of_the_same_second_gets_a_name_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("rh_copy_names_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = free_copy_path(&dir, "karta", "20261203-061500");
+        std::fs::write(&a, "x").unwrap();
+        let b = free_copy_path(&dir, "karta", "20261203-061500");
+        assert_ne!(a, b);
+        std::fs::write(&b, "y").unwrap();
+        let c = free_copy_path(&dir, "karta", "20261203-061500");
+        assert!(c != a && c != b && c.to_string_lossy().ends_with("-3.vmf"), "{c:?}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_room_code_is_never_the_last_words() {
+        let lines = ["общая правка: порт 127.0.0.1:41414", "код комнаты: KQ7M3XPA"];
+        let tail: Vec<String> = lines.iter().map(|s| s.to_string()).filter(|l| kept_line(l)).collect();
+        assert_eq!(tail.len(), 1);
+        assert!(last_words(&tail).is_some_and(|w| !w.contains("KQ7M3XPA")));
+        let journal = vec!["20261203-052353 пришёл user с 127.0.0.1".to_string()];
+        assert_eq!(last_words(&journal), None);
     }
 }

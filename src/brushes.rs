@@ -4874,12 +4874,14 @@ fn text_fields(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::A
         }
         if t.mode == Mode::Raised && t.back.is_some() {
             egui::Grid::new("text_plate").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
-                if let Some(m) = metre_field(ui, "text_pad", "Поля таблички", "Насколько табличка шире букв с каждой стороны", t.plate_pad(), 0.0..=tb::MAX_PAD) {
-                    actions.push(edit(tb::Text { pad: Some(m.round()), ..t.clone() }));
-                }
-                if let Some(z) = metre_field(ui, "text_plate", "Толщина таблички", "Насколько табличка выступает из грани; буквы стоят на ней", t.plate_depth(), 1.0..=tb::MAX_PLATE) {
-                    actions.push(edit(tb::Text { plate: Some(z.round().max(1.0)), ..t.clone() }));
-                }
+                let w = t.clone();
+                metre_field(ui, actions, first, "text_pad", "Поля таблички", "Насколько табличка шире букв с каждой стороны", t.plate_pad(), 0.0..=tb::MAX_PAD, move |m| {
+                    Some(edit(tb::Text { pad: Some(m.round()), ..w.clone() }))
+                });
+                let w = t.clone();
+                metre_field(ui, actions, first, "text_plate", "Толщина таблички", "Насколько табличка выступает из грани; буквы стоят на ней", t.plate_depth(), 1.0..=tb::MAX_PLATE, move |z| {
+                    Some(edit(tb::Text { plate: Some(z.round().max(1.0)), ..w.clone() }))
+                });
             });
         }
     }

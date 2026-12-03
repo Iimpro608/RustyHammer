@@ -63,6 +63,18 @@ def click_mark(name):
 crossed = lambda a, b: a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
+def panels_settled(limit=1.0):
+    """A panel placed against another reads that one's rect of the frame before, so a map just opened may show
+    them crossed for a frame or two: what counts is that they come apart within `limit` seconds."""
+    t0, first = time.time(), None
+    while True:
+        ps, over = panels_apart(rects())
+        if first is None:
+            first = over
+        if not over or time.time() - t0 > 3.0:
+            return ps, over, round(time.time() - t0, 2), first
+        time.sleep(0.05)
+
 def panels_apart(rs):
     """The text audit compares lines inside one box; two panels over the view are two boxes, so it never sees
     one covering the other. Each pair of them must lie apart."""
@@ -84,7 +96,8 @@ if 'starter:panel' not in ps:
     e.settle(30)
     until(lambda: rects().get('starter:panel'), 20)
     look('new_map')
-    ps, over = panels_apart(rects())
+    ps, over, took, first = panels_settled()
+    over = over if took <= 1.0 else over or first
     e.shot('fit_new_map_panels')
     e.call(cmd='app', op='open', path=back, force=True)
     until(lambda: e.call(cmd='app', op='state').get('map') == back and e.call(cmd='status').get('loaded'), 120)
@@ -93,7 +106,7 @@ if 'starter:panel' not in ps:
     e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
     e.settle(10)
 e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
-        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}')
+        f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}' + (f' (apart after {took} s, first {first})' if 'took' in dir() else ''))
 
 # ---------------------------------------------------------------- a toast clear of the panels at the bottom
 # saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown

@@ -650,6 +650,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
             ui.set_max_width(MENU_W);
             ui.spacing_mut().item_spacing.y = 0.0;
             let icons = &u.icons;
+            // the menu is pushed up from the bottom edge, so it may take the work area's whole height
+            let bottom = ui.cursor().top() + crate::ui::theme::work_rect().height() - 16.0;
+            crate::ui::theme::fit_scroll(ui, "ctx_menu", bottom, |ui| {
             match ground {
                 None if structure => {
                     let v = cx.brush.cloned().unwrap_or_default();
@@ -901,6 +904,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     }
                 }
             }
+            });
         });
     });
     if let Some((id, c)) = u.extra.light_edit.take() {
@@ -1509,9 +1513,9 @@ pub fn problem_callout(ctx: &egui::Context, u: &mut UiState, pr: &Problems, ents
     let mut ignore = false;
     let mut hover = false;
     let col = severity_color(p.kind);
-    egui::Area::new(egui::Id::new("problem_callout")).order(egui::Order::Middle).fixed_pos(at).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new("problem_callout")).order(egui::Order::Middle).fixed_pos(at).constrain_to(view_rect).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).inner_margin(8).stroke(egui::Stroke::new(1.0, col)).show(ui, |ui| {
-            ui.set_max_width(300.0);
+            ui.set_max_width(300.0_f32.min(view_rect.width() - 28.0).max(160.0));
             ui.horizontal(|ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons::paint(ui.painter(), ir, p.kind.icon(), col, &u.icons);
@@ -1556,7 +1560,7 @@ pub fn problems_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, bu: &m
     let mut ignore_kind: Option<Trouble> = None;
     let mut ignore_item: Option<work::Problem> = None;
     let mut restore = false;
-    egui::Window::new("Проблемы").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([500.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Проблемы").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("problems")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size(crate::ui::theme::fit_size([500.0, 480.0])).resizable(true).show(ctx, |ui| {
         let pr = cx.problems;
         let icons = &u.icons;
         ui.horizontal(|ui| {
@@ -1762,7 +1766,7 @@ pub fn stats_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
         layer,
         expr,
     };
-    egui::Window::new("Статистика карты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("stats")).open(&mut open).default_pos(view_corner(u, false)).default_size([480.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Статистика карты").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("stats")).open(&mut open).default_pos(view_corner(u, false)).default_size(crate::ui::theme::fit_size([480.0, 480.0])).resizable(true).show(ctx, |ui| {
         let Some(st) = u.extra.stats.clone() else {
             ui.spinner();
             return;
@@ -1888,7 +1892,7 @@ pub fn history_window(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     let mut open = true;
     let mut goto = None;
-    egui::Window::new("История").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size([360.0, 480.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("История").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("history")).open(&mut open).pivot(egui::Align2::RIGHT_TOP).default_pos(view_corner(u, true)).default_size(crate::ui::theme::fit_size([360.0, 480.0])).resizable(true).show(ctx, |ui| {
         let h = cx.hist;
         ui.label(theme::dim(format!("Шагов: {} · отменено и можно вернуть: {}", h.undo.len(), h.redo.len())));
         ui.label(theme::faint("Нажмите шаг — вернуть карту к нему; дальше идти тоже можно"));
@@ -2279,7 +2283,7 @@ pub fn keys_window(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Клавиши").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size([560.0, 560.0]).resizable(true).show(ctx, |ui| {
+    egui::Window::new("Клавиши").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("keys_sheet")).open(&mut open).default_pos(view_corner(u, false)).default_size(crate::ui::theme::fit_size([560.0, 560.0])).resizable(true).show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(theme::dim("Набор клавиш"));
             if ui.selectable_label(s.hotkeys != "hammer", "Обычные").clicked() {

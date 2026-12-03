@@ -506,12 +506,7 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         (None, None) if s.outline.is_some() => ("Выберите на карточке, что сделать с формой".into(), false),
         (None, None) => (if s.kind == Kind::Points { "Ставьте точки: {mouse:left} по каждой точке на грани блока".to_string() } else { format!("{}: зажмите {{mouse:left}} в середине формы на грани и тяните", s.kind.label()) }, false),
     };
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("shape_hint")));
-    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
-    let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
-    painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
-    painter.galley(at, g, theme::TEXT);
+    theme::cursor_hint(ctx, "shape_hint", egui::pos2(c.x / zoom, c.y / zoom), crate::cmds::fill(&text), if warn { theme::WARN } else { theme::TEXT }, "shapecut:hint");
 }
 
 /// Plain words for what each limit means, for the card.

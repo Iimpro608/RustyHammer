@@ -606,7 +606,7 @@ pub fn cursor_label(mut contexts: EguiContexts, u: Option<Res<UiState>>, buttons
     }
     let ctx = contexts.ctx_mut()?.clone();
     let Some(at) = ctx.pointer_hover_pos() else { return Ok(()) };
-    let r = egui::Area::new(egui::Id::new("foliage_count")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 14.0)).interactable(false).show(&ctx, |ui| {
+    let r = egui::Area::new(egui::Id::new("foliage_count")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 14.0)).constrain_to(theme::view_rect()).interactable(false).show(&ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             if !words.is_empty() {
                 ui.add(egui::Label::new(egui::RichText::new(&words).size(13.0).color(theme::TEXT)).extend());

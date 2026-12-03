@@ -1018,7 +1018,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = st.open;
     let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
-    egui::Window::new("Лимиты движка").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_width(640.0).default_height(560.0).resizable(true).show(&ctx, |ui| {
+    egui::Window::new("Лимиты движка").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(crate::ui::theme::fit_size([640.0, 560.0])).resizable(true).show(&ctx, |ui| {
         let last = st.last.clone();
         ui.horizontal_wrapped(|ui| {
             match last.as_deref() {

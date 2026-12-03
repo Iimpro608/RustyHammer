@@ -196,12 +196,13 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         }
         None => ("Лестница: зажмите {mouse:left} у низа стены и тяните вверх".to_string(), false),
     };
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ladder_hint")));
-    let g = painter.layout(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT }, 360.0);
+    let g = painter.layout(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT }, 360.0_f32.min(theme::hint_wrap()));
+    let at = theme::beside_cursor(egui::pos2(c.x / zoom, c.y / zoom), g.size() + egui::vec2(10.0, 10.0), egui::vec2(13.0, 15.0)) + egui::vec2(5.0, 5.0);
     let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
     painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
     painter.galley(at, g, theme::TEXT);
+    theme::mark(ctx, "ladder:hint", r);
 }
 
 /// What a ladder is, said once on the tool's card and on a ladder's own card.

@@ -6,7 +6,7 @@
 //! answers, changes of others to the same things are not drawn over it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,9 +17,10 @@ use bevy::prelude::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::proto::{self, Fact, Frame, Item, Peer, ToClient, ToServer};
+use super::proto::{self, AdminAct, Fact, Frame, Item, JournalEntry, Login, Mode, Peer, People, Role, ToClient, ToServer};
 use crate::doc::NetKey;
 use crate::editor::{self, Editor, Selection};
+use crate::settings::{SavedServer, Settings};
 
 /// Local changes go out at most this often; a drag shows to others at this rate.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
@@ -42,14 +43,16 @@ const NOTE_FOR: Duration = Duration::from_secs(8);
 pub enum Phase {
     Off,
     Connecting,
+    Trust,
     /// Connected, waiting for the server to let us in.
     Hello,
     /// The map came and is opening.
     Loading,
     Live,
+    NoMap,
     /// The connection broke; trying again while the person keeps working.
     Lost,
-    /// Not let in (wrong code, other version, server stopped): no more tries.
+    /// The server or the person ended this session.
     Refused,
 }
 
@@ -58,25 +61,87 @@ impl Phase {
         match self {
             Phase::Off => "off",
             Phase::Connecting => "connecting",
+            Phase::Trust => "trust",
             Phase::Hello => "hello",
             Phase::Loading => "loading",
             Phase::Live => "live",
+            Phase::NoMap => "nomap",
             Phase::Lost => "lost",
             Phase::Refused => "refused",
         }
     }
 }
 
-enum In {
+pub(super) enum In {
     Msg(ToClient),
     Map(Vec<u8>),
+    Transferring,
     Lost(String),
 }
 
-struct Link {
-    tx: Sender<Vec<u8>>,
-    rx: Mutex<Receiver<In>>,
-    stream: TcpStream,
+pub(super) struct Link {
+    pub(super) tx: Sender<Vec<u8>>,
+    pub(super) rx: Mutex<Receiver<In>>,
+    pub(super) stream: TcpStream,
+}
+
+pub(super) enum Connected {
+    Ready(Link),
+    Trust(String),
+}
+
+pub struct TrustAsk {
+    pub addr: String,
+    pub fingerprint: String,
+    pub changed_from: Option<String>,
+}
+
+/// Earlier than this change, by this account, involving this thing.
+pub type JournalFilter = (Option<u64>, Option<String>, Option<u64>);
+
+pub struct JournalView {
+    pub entries: Vec<JournalEntry>,
+    pub more: bool,
+    pub asked: JournalFilter,
+    pub at: Instant,
+}
+
+impl Default for JournalView {
+    fn default() -> Self {
+        Self { entries: Vec::new(), more: false, asked: Default::default(), at: Instant::now() }
+    }
+}
+
+impl JournalView {
+    fn live(&mut self, seq: u64, at: u64, user: String, items: &[Item]) {
+        if self.asked != (None, None, None) || self.entries.first().is_some_and(|e| e.seq >= seq) {
+            return;
+        }
+        let things: Vec<_> = items.iter().take(proto::JOURNAL_THINGS).map(|it| {
+            let label = match &it.key {
+                NetKey::Ent(id) | NetKey::Head(id) => format!("Вещь {id}"),
+                NetKey::Solid(id) => format!("Блок {id}"),
+                NetKey::World(key) => format!("Настройка мира {}", sanitize(key, 60)),
+                NetKey::Aside(_) => "Группы".into(),
+                NetKey::Cordons => "Области сборки".into(),
+            };
+            proto::ThingRef { key: it.key.clone(), label }
+        }).collect();
+        let more = (items.len() - things.len()) as u32;
+        self.entries.insert(0, JournalEntry { seq, at, user, what: describe(items), things, more, reverts: None });
+        if self.entries.len() > proto::JOURNAL_PAGE as usize {
+            self.entries.pop();
+            self.more = true;
+        }
+        self.at = Instant::now();
+    }
+}
+
+enum AdminRequest {
+    Act,
+    Password(String),
+    People,
+    Upload,
 }
 
 impl Drop for Link {
@@ -103,6 +168,21 @@ struct Sent {
 pub struct Collab {
     pub phase: Phase,
     pub addr: String,
+    pub mode: Mode,
+    pub server_name: String,
+    pub role: Role,
+    pub trust: Option<TrustAsk>,
+    pub journal: JournalView,
+    pub people: Option<People>,
+    pub admin_done: Option<(bool, String, Option<String>)>,
+    pub admin_done_count: u64,
+    pub uploaded: Option<(bool, String)>,
+    login: Option<Login>,
+    fingerprint: Option<String>,
+    journal_requests: VecDeque<JournalFilter>,
+    // Replies have no request id. Even People and Upload can get AdminDone if the owner's role changed.
+    admin_requests: VecDeque<AdminRequest>,
+    role_notice: Option<Instant>,
     code: String,
     pub name: String,
     /// The shared map's file name on the server.
@@ -121,7 +201,7 @@ pub struct Collab {
     /// Who last changed each thing, for «X changed it after you».
     pub last_by: HashMap<u64, u32>,
     link: Option<Link>,
-    connecting: Option<Mutex<Receiver<Result<Link, String>>>>,
+    connecting: Option<Mutex<Receiver<Result<Connected, String>>>>,
     pub cache: Option<PathBuf>,
     /// Messages that came while the map was opening.
     waiting: Vec<ToClient>,
@@ -165,6 +245,20 @@ impl Default for Collab {
         Collab {
             phase: Phase::Off,
             addr: String::new(),
+            mode: Mode::Code,
+            server_name: String::new(),
+            role: Role::Editor,
+            trust: None,
+            journal: JournalView::default(),
+            people: None,
+            admin_done: None,
+            admin_done_count: 0,
+            uploaded: None,
+            login: None,
+            fingerprint: None,
+            journal_requests: VecDeque::new(),
+            admin_requests: VecDeque::new(),
+            role_notice: None,
             code: String::new(),
             name: String::new(),
             map_name: String::new(),
@@ -211,6 +305,71 @@ impl Default for Collab {
 }
 
 impl Collab {
+    fn author(&self) -> &str {
+        if self.mode == Mode::Accounts {
+            if let Some(account) = self.me.as_ref().map(|p| p.user.as_str()).filter(|s| !s.is_empty()) {
+                return account;
+            }
+        }
+        &self.name
+    }
+
+    fn resend(&self) {
+        if self.role.can_edit() {
+            for s in &self.sent {
+                self.send(&ToServer::Op { op: s.op, items: s.items.clone(), base: s.base });
+            }
+        }
+    }
+
+    fn ask_people(&mut self) {
+        self.admin_requests.push_back(AdminRequest::People);
+        self.send(&ToServer::People);
+    }
+
+    fn open_link(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let (addr, mode, fingerprint) = (self.addr.clone(), self.mode, self.fingerprint.clone());
+        std::thread::Builder::new().name("together-connect".into()).spawn(move || {
+            let _ = tx.send(connect(&addr, mode, fingerprint.as_deref()));
+            crate::idle::wake();
+        }).ok();
+        self.connecting = Some(Mutex::new(rx));
+    }
+
+    fn refuse(&mut self, text: String) {
+        self.link = None;
+        self.connecting = None;
+        self.retry_at = None;
+        self.phase = Phase::Refused;
+        self.login = None;
+        self.admin_requests.clear();
+        self.note(text.clone());
+        self.refusal = Some(text);
+    }
+
+    fn retry(&mut self, text: String, delay: Duration) {
+        self.link = None;
+        self.connecting = None;
+        self.phase = Phase::Lost;
+        self.lost_since.get_or_insert_with(Instant::now);
+        self.retry_at = Some(Instant::now() + delay);
+        self.peers.clear();
+        self.holds.clear();
+        self.my_holds.clear();
+        self.journal_requests.clear();
+        self.admin_requests.clear();
+        self.map_seq = None;
+        self.note(text);
+    }
+
+    fn saved_server(&self) -> Option<SavedServer> {
+        Some(SavedServer {
+            addr: self.addr.clone(), fingerprint: self.fingerprint.clone()?, user: self.name.clone(),
+            server_name: self.server_name.clone(), last: crate::app::time::unix(std::time::SystemTime::now()),
+        })
+    }
+
     fn send(&self, m: &ToServer) {
         if let Some(l) = &self.link {
             let _ = l.tx.send(proto::encode_json(m));
@@ -218,7 +377,7 @@ impl Collab {
     }
 
     pub fn note(&mut self, s: impl Into<String>) {
-        let s = s.into();
+        let s = sanitize(&s.into(), 300);
         crate::wlog!("общая правка: {s}");
         self.notes.push_back((Instant::now(), s));
         while self.notes.len() > 6 {
@@ -263,6 +422,11 @@ pub fn active(world: &World) -> bool {
 }
 
 static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static VIEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn viewer() -> bool {
+    VIEWER.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// [`active`] for code that has no world at hand.
 pub fn shared() -> bool {
@@ -304,7 +468,7 @@ pub fn not_shared_text(what: &str) -> String {
     format!("«{what}» в общей правке пока не работает: у остальных карта разошлась бы с вашей")
 }
 
-#[derive(Deserialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Clone, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CollabReq {
     /// Connect to a server and work on its map: `addr` is host:port, `code` the room code.
@@ -314,6 +478,20 @@ pub enum CollabReq {
         #[serde(default)]
         name: Option<String>,
     },
+    Server {
+        addr: String,
+        user: String,
+        password: String,
+        #[serde(default)]
+        invite: Option<String>,
+    },
+    Trust { yes: bool },
+    Journal { before: Option<u64>, user: Option<String>, thing: Option<u64>, limit: Option<u32> },
+    People,
+    Admin { act: AdminAct },
+    Password { old: String, new: String },
+    Upload { path: PathBuf },
+    UploadOpen,
     Leave,
     Status,
     /// Ask the server to save now.
@@ -326,19 +504,32 @@ pub enum CollabReq {
     Drop,
 }
 
-pub fn add(app: &mut App) {
-    app.init_resource::<Collab>().add_systems(Update, pump.after(crate::actions::run_actions)).add_systems(PostUpdate, draw_others);
+// Actions can be printed for diagnostics. Login fields and invitation codes stay out of that output.
+impl std::fmt::Debug for CollabReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let op = match self {
+            Self::Join { .. } => "Join",
+            Self::Server { .. } => "Server",
+            Self::Trust { .. } => "Trust",
+            Self::Journal { .. } => "Journal",
+            Self::People => "People",
+            Self::Admin { .. } => "Admin",
+            Self::Password { .. } => "Password",
+            Self::Upload { .. } => "Upload",
+            Self::UploadOpen => "UploadOpen",
+            Self::Leave => "Leave",
+            Self::Status => "Status",
+            Self::Save => "Save",
+            Self::Digest => "Digest",
+            Self::SaveCopy { .. } => "SaveCopy",
+            Self::Drop => "Drop",
+        };
+        f.write_str(op)
+    }
 }
 
-fn open_link(addr: String) -> Receiver<Result<Link, String>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("together-connect".into())
-        .spawn(move || {
-            let _ = tx.send(connect(&addr));
-        })
-        .ok();
-    rx
+pub fn add(app: &mut App) {
+    app.init_resource::<Collab>().add_systems(Update, pump.after(crate::actions::run_actions)).add_systems(PostUpdate, draw_others);
 }
 
 /// `host:port`, or a host alone for the usual port.
@@ -357,7 +548,25 @@ pub fn parse_addr(addr: &str) -> Result<std::net::SocketAddr, String> {
     with_port.to_socket_addrs().map_err(|_| format!("Адрес «{a}» не найден"))?.next().ok_or_else(|| format!("Адрес «{a}» не найден"))
 }
 
-fn connect(addr: &str) -> Result<Link, String> {
+fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connected, String> {
+    if mode == Mode::Accounts {
+        let addrs = addr.to_socket_addrs().map_err(|_| format!("Адрес «{addr}» не найден"))?;
+        let mut error = format!("Адрес «{addr}» не найден");
+        for sa in addrs {
+            match TcpStream::connect_timeout(&sa, Duration::from_secs(6)) {
+                Ok(socket) => {
+                    let _ = socket.set_nodelay(true);
+                    return super::tls::open(socket, addr, fingerprint);
+                }
+                Err(e) => error = match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => format!("По адресу {addr} никто не ждёт: сервер не запущен или указан другой порт"),
+                    std::io::ErrorKind::TimedOut => format!("{addr} не отвечает: проверьте адрес и что сервер запущен"),
+                    _ => format!("Не удалось подключиться к {addr}: проверьте адрес и сеть"),
+                },
+            }
+        }
+        return Err(error);
+    }
     let sa = parse_addr(addr)?;
     let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(6)).map_err(|e| match e.kind() {
         std::io::ErrorKind::ConnectionRefused => format!("По адресу {sa} никто не ждёт: общая правка там не начата или указан другой порт"),
@@ -406,7 +615,7 @@ fn connect(addr: &str) -> Result<Link, String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Link { tx: out_tx, rx: Mutex::new(in_rx), stream })
+    Ok(Connected::Ready(Link { tx: out_tx, rx: Mutex::new(in_rx), stream }))
 }
 
 /// Control-port and UI requests.
@@ -414,24 +623,86 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
     match req {
         CollabReq::Join { addr, code, name } => {
             let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(default_name);
-            if addr.trim().is_empty() {
-                return Err("Не указан адрес".into());
+            join(world, Collab { addr, code, name, ..Default::default() })
+        }
+        CollabReq::Server { addr, user, password, invite } => {
+            let addr = server_addr(&addr)?;
+            let user = user.trim().to_string();
+            if !(proto::MIN_USER..=proto::MAX_USER).contains(&user.chars().count()) {
+                return Err(name_length());
             }
-            if crate::app::has_map(world) && world.resource::<Editor>().needs_save() && !active(world) {
-                return Err("На карте есть несохранённые правки: сохраните её, прежде чем подключаться к общей".into());
+            if !user.chars().all(|c| c.is_alphanumeric() || " -_.".contains(c)) {
+                return Err("В имени допустимы буквы, цифры, пробел, точка, дефис и подчёркивание".into());
             }
+            validate_password(&password)?;
+            let invite = invite.map(|i| proto::norm_code(&i));
+            if invite.as_deref() == Some("") {
+                return Err("Введите код приглашения".into());
+            }
+            let fingerprint = world.resource::<Settings>().servers.iter().find(|s| s.addr == addr).map(|s| s.fingerprint.clone());
+            join(world, Collab { addr, name: user.clone(), login: Some(Login { user, password, invite }), mode: Mode::Accounts, fingerprint, ..Default::default() })
+        }
+        CollabReq::Trust { yes } => {
             let mut c = world.resource_mut::<Collab>();
-            if !matches!(c.phase, Phase::Off | Phase::Refused) {
-                return Err("Уже подключено: сначала «Отключиться»".into());
+            let ask = c.trust.take().ok_or("Сервер сейчас не ждёт подтверждения")?;
+            if yes {
+                c.fingerprint = Some(ask.fingerprint);
+                c.phase = Phase::Connecting;
+                let saved = c.saved_server().unwrap();
+                world.resource_mut::<Settings>().remember_server(saved);
+                world.resource_mut::<Collab>().open_link();
+            } else {
+                c.refuse("Подключение отменено: сервер не подтверждён".into());
             }
-            *c = Collab { addr: addr.clone(), code, name, session: proto::random_hex(12), phase: Phase::Connecting, ..Default::default() };
-            c.connecting = Some(Mutex::new(open_link(addr.clone())));
-            c.note(format!("подключаюсь к {addr}"));
-            Ok(json!({"connecting": addr}))
+            Ok(json!({"trusted": yes}))
+        }
+        CollabReq::Journal { before, user, thing, limit } => {
+            let mut c = server_session(world, false)?;
+            c.journal_requests.push_back((before, user.clone(), thing));
+            c.send(&ToServer::Journal { before, user, thing, limit: limit.map(|n| n.min(proto::JOURNAL_PAGE)) });
+            Ok(json!({"requested": true}))
+        }
+        CollabReq::People => {
+            server_session(world, true)?.ask_people();
+            Ok(json!({"requested": true}))
+        }
+        CollabReq::Admin { act } => {
+            let mut c = server_session(world, true)?;
+            c.admin_requests.push_back(AdminRequest::Act);
+            c.send(&ToServer::Admin { act });
+            Ok(json!({"requested": true}))
+        }
+        CollabReq::Password { old, new } => {
+            let mut c = server_session(world, false)?;
+            validate_password(&new)?;
+            c.admin_requests.push_back(AdminRequest::Password(new.clone()));
+            c.send(&ToServer::Password { old, new });
+            Ok(json!({"requested": true}))
+        }
+        CollabReq::Upload { path } => {
+            server_session(world, true)?;
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vmf")) {
+                return Err("Выберите файл карты .vmf".into());
+            }
+            let file = std::fs::File::open(&path).map_err(|_| "Не удалось открыть файл карты")?;
+            let size = file.metadata().map_err(|_| "Не удалось узнать размер карты")?.len();
+            upload_size(size)?;
+            let mut body = Vec::with_capacity(size as usize);
+            file.take(proto::MAX_FRAME_UP as u64).read_to_end(&mut body).map_err(|_| "Не удалось прочитать файл карты")?;
+            upload(world, &path, body)
+        }
+        CollabReq::UploadOpen => {
+            server_session(world, true)?;
+            let ed = world.get_resource::<Editor>().filter(|_| crate::app::has_map(world)).ok_or("Сначала откройте карту")?;
+            let path = ed.doc.path.clone();
+            let bytes = ed.doc.render().into_bytes();
+            upload(world, &path, bytes)
         }
         CollabReq::Leave => {
             let was = std::mem::take(&mut *world.resource_mut::<Collab>());
             was.send(&ToServer::Bye);
+            crate::objhist::set_author(None);
+            VIEWER.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Some(ed) = world.get_resource_mut::<Editor>() {
                 let mut ed = ed;
                 ed.doc.track_net(false);
@@ -458,6 +729,104 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
     }
 }
 
+fn join(world: &mut World, mut next: Collab) -> Result<Value, String> {
+    if next.addr.trim().is_empty() {
+        return Err("Не указан адрес".into());
+    }
+    if crate::app::has_map(world) && world.resource::<Editor>().needs_save() && !active(world) {
+        return Err("На карте есть несохранённые правки: сохраните её, прежде чем подключаться к общей".into());
+    }
+    if !matches!(world.resource::<Collab>().phase, Phase::Off | Phase::Refused) {
+        return Err("Уже подключено: сначала «Отключиться»".into());
+    }
+    next.phase = Phase::Connecting;
+    next.session = proto::random_hex(12);
+    next.open_link();
+    next.note(format!("подключаюсь к {}", next.addr));
+    let reply = json!({"connecting": next.addr});
+    *world.resource_mut::<Collab>() = next;
+    Ok(reply)
+}
+
+fn server_addr(addr: &str) -> Result<String, String> {
+    let addr = addr.trim();
+    if addr.is_empty() {
+        return Err("Не указан адрес".into());
+    }
+    if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+        return Ok(sa.to_string());
+    }
+    let ip = addr.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(addr);
+    if let Ok(ip) = ip.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, proto::DEFAULT_PORT).to_string());
+    }
+    let (host, port) = match addr.rsplit_once(':') {
+        Some((host, p)) => (host, p.parse::<u16>().map_err(|_| "Проверьте номер порта")?),
+        None => (addr, proto::DEFAULT_PORT),
+    };
+    if host.is_empty() || !host.chars().all(|c| c.is_alphanumeric() || "-._".contains(c)) {
+        return Err("Проверьте адрес сервера".into());
+    }
+    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
+fn name_length() -> String {
+    format!("Имя должно содержать от {} до {} знаков", proto::MIN_USER, proto::MAX_USER)
+}
+
+fn validate_password(password: &str) -> Result<(), String> {
+    if !(proto::MIN_PASSWORD..=proto::MAX_PASSWORD).contains(&password.chars().count()) {
+        return Err(format!("Пароль должен содержать от {} до {} знаков", proto::MIN_PASSWORD, proto::MAX_PASSWORD));
+    }
+    Ok(())
+}
+
+fn server_session(world: &mut World, owner: bool) -> Result<Mut<'_, Collab>, String> {
+    let c = world.resource_mut::<Collab>();
+    if c.mode != Mode::Accounts || !matches!(c.phase, Phase::Live | Phase::NoMap) || c.link.is_none() {
+        return Err("Сначала подключитесь к серверу".into());
+    }
+    if owner && c.role != Role::Owner {
+        return Err("Это может сделать только хозяин сервера".into());
+    }
+    Ok(c)
+}
+
+fn upload_size(size: u64) -> Result<(), String> {
+    if size >= u64::from(proto::MAX_FRAME_UP) {
+        return Err(format!("Карта слишком велика: файл должен быть меньше {} МБ", proto::MAX_FRAME_UP >> 20));
+    }
+    Ok(())
+}
+
+fn upload(world: &mut World, path: &std::path::Path, bytes: Vec<u8>) -> Result<Value, String> {
+    let len = bytes.len() as u64;
+    upload_size(len)?;
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("карта");
+    let name = format!("{}.vmf", sanitize(name, 76));
+    let mut c = server_session(world, true)?;
+    let tx = &c.link.as_ref().unwrap().tx;
+    tx.send(proto::encode_json(&ToServer::Upload { name, bytes: len })).map_err(|_| "Связь с сервером оборвалась")?;
+    tx.send(proto::encode(proto::KIND_MAP, &bytes)).map_err(|_| "Связь с сервером оборвалась")?;
+    c.admin_requests.push_back(AdminRequest::Upload);
+    c.uploaded = None;
+    Ok(json!({"requested": true, "bytes": len}))
+}
+
+fn sanitize(text: &str, limit: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(limit)
+        .collect()
+}
+
+/// The first eight groups for reading aloud, and the first four for a saved-server row.
+pub fn fingerprint_words(fingerprint: &str) -> (String, String) {
+    let words: Vec<_> = fingerprint.as_bytes().chunks_exact(4).take(8)
+        .map(|g| String::from_utf8_lossy(g).to_ascii_uppercase()).collect();
+    (words.join(" "), words[..words.len().min(4)].join(" "))
+}
+
 pub fn request_save(world: &mut World) -> Result<Value, String> {
     let c = world.resource::<Collab>();
     if c.phase != Phase::Live {
@@ -481,11 +850,24 @@ pub fn status(world: &World) -> Value {
     for v in held.values_mut() {
         v.sort_unstable();
     }
-    json!({
+    let settings = world.get_resource::<Settings>();
+    let trust = c.trust.as_ref().map(|t| {
+        let (words, short) = fingerprint_words(&t.fingerprint);
+        json!({"addr": t.addr, "fingerprint": t.fingerprint, "words": words, "short": short,
+            "changed_from": t.changed_from.as_ref().map(|s| fingerprint_words(s).0)})
+    });
+    let servers = settings.into_iter().flat_map(|s| &s.servers).map(|s| {
+        json!({"addr": s.addr, "user": s.user, "server_name": s.server_name, "short": fingerprint_words(&s.fingerprint).1})
+    }).collect::<Vec<_>>();
+    let entries: Vec<_> = c.journal.entries.iter().map(|e| {
+        let things: Vec<_> = e.things.iter().map(|t| json!({"label": t.label, "id": t.key.held_id()})).collect();
+        json!({"seq": e.seq, "at": e.at, "user": e.user, "what": e.what, "things": things, "more": e.more, "reverts": e.reverts})
+    }).collect();
+    let mut result = json!({
         "phase": c.phase.code(),
         "addr": c.addr,
-        "me": c.me.as_ref().map(|p| json!({"id": p.id, "name": p.name, "color": p.color})),
-        "peers": c.peers.values().map(|p| json!({"id": p.peer.id, "name": p.peer.name, "color": p.peer.color, "look": p.look.map(|l| json!({"pos": l.0, "ang": l.1}))})).collect::<Vec<_>>(),
+        "me": c.me,
+        "peers": c.peers.values().map(|p| json!({"id": p.peer.id, "name": p.peer.name, "color": p.peer.color, "user": p.peer.user, "role": p.peer.role, "look": p.look.map(|l| json!({"pos": l.0, "ang": l.1}))})).collect::<Vec<_>>(),
         "held_by_others": held,
         "my_holds": c.my_holds.iter().collect::<Vec<_>>(),
         "seq": c.seq,
@@ -505,7 +887,20 @@ pub fn status(world: &World) -> Value {
         "room": world.get_resource::<super::room::Room>().map(|r| r.json()),
         "cache": c.cache.as_ref().map(|p| p.display().to_string()),
         "map": ed.map(|e| e.doc.path.display().to_string()),
-    })
+    });
+    let server = json!({
+        "mode": c.mode, "server_name": c.server_name, "role": c.role, "viewer": viewer(),
+        "trust": trust, "servers": servers,
+        "journal": {"entries": entries, "more": c.journal.more, "asked": c.journal.asked},
+        "people": c.people,
+        "admin_done": c.admin_done.as_ref().map(|(ok, text, invite)| json!({"ok": ok, "text": text, "invite": invite})),
+        "admin_done_count": c.admin_done_count,
+        "uploaded": c.uploaded.as_ref().map(|(ok, text)| json!({"ok": ok, "text": text})),
+    });
+    if let Value::Object(fields) = server {
+        result.as_object_mut().unwrap().extend(fields);
+    }
+    result
 }
 
 /// Why an undo or redo step cannot go back now: someone else changed one of its things since, or holds
@@ -599,7 +994,11 @@ pub fn pump(world: &mut World) {
                 world.resource_mut::<Collab>().heard = Instant::now();
                 on_msg(world, m);
             }
-            Ok(In::Map(b)) => on_map(world, b),
+            Ok(In::Map(b)) => {
+                world.resource_mut::<Collab>().heard = Instant::now();
+                on_map(world, b);
+            }
+            Ok(In::Transferring) => world.resource_mut::<Collab>().heard = Instant::now(),
             Ok(In::Lost(why)) => {
                 lost(world, &why);
                 break;
@@ -615,9 +1014,13 @@ pub fn pump(world: &mut World) {
     let phase = world.resource::<Collab>().phase;
     if phase == Phase::Live {
         flush(world, false);
-        watch_holds(world);
+        if world.resource::<Collab>().role.can_edit() {
+            watch_holds(world);
+            watch_moving(world);
+        }
         watch_look(world);
-        watch_moving(world);
+    }
+    if matches!(phase, Phase::Live | Phase::NoMap) {
         let silent = {
             let mut c = world.resource_mut::<Collab>();
             if c.pinged.elapsed() >= PING_EVERY {
@@ -634,11 +1037,10 @@ pub fn pump(world: &mut World) {
         lost(world, "сервер молчит");
     }
     let mut c = world.resource_mut::<Collab>();
+    VIEWER.store(c.phase == Phase::Live && c.role == Role::Viewer, std::sync::atomic::Ordering::Relaxed);
     if c.phase == Phase::Lost && c.connecting.is_none() && c.retry_at.is_some_and(|t| Instant::now() >= t) {
         c.retry_at = None;
-        c.phase = Phase::Lost;
-        let addr = c.addr.clone();
-        c.connecting = Some(Mutex::new(open_link(addr)));
+        c.open_link();
     }
     while c.notes.front().is_some_and(|(t, _)| t.elapsed() > NOTE_FOR * 4) {
         c.notes.pop_front();
@@ -646,60 +1048,114 @@ pub fn pump(world: &mut World) {
 }
 
 fn poll_connect(world: &mut World) {
-    let r = {
+    let result = {
         let c = world.resource::<Collab>();
         let Some(rx) = &c.connecting else { return };
-        let r = rx.lock().unwrap().try_recv();
-        r
+        match rx.lock().unwrap().try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Не удалось начать подключение".into()),
+        }
     };
     let mut c = world.resource_mut::<Collab>();
-    match r {
-        Ok(Ok(link)) => {
-            c.connecting = None;
+    c.connecting = None;
+    match result {
+        Ok(Connected::Ready(link)) => {
             c.link = Some(link);
             c.heard = Instant::now();
-            if c.phase == Phase::Connecting {
+            if c.lost_since.is_none() || c.mode == Mode::Accounts {
                 c.phase = Phase::Hello;
             }
         }
-        Ok(Err(e)) => {
-            c.connecting = None;
-            if c.doc_epoch.is_some() {
+        Ok(Connected::Trust(fingerprint)) => {
+            if c.lost_since.is_some() {
+                c.refuse("Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.".into());
+            } else {
+                c.trust = Some(TrustAsk { addr: c.addr.clone(), fingerprint, changed_from: c.fingerprint.clone() });
+                c.phase = Phase::Trust;
+            }
+        }
+        Err(text) => {
+            if c.lost_since.is_some() {
                 c.phase = Phase::Lost;
                 c.retry_at = Some(Instant::now() + RETRY_EVERY);
             } else {
-                c.note(e.clone());
-                c.refusal = Some(e);
-                c.phase = Phase::Refused;
+                c.refuse(text);
             }
         }
-        Err(mpsc::TryRecvError::Empty) => {}
-        Err(mpsc::TryRecvError::Disconnected) => c.connecting = None,
     }
 }
 
 fn lost(world: &mut World, why: &str) {
     let mut c = world.resource_mut::<Collab>();
     c.link = None;
-    if matches!(c.phase, Phase::Refused | Phase::Off) {
+    if matches!(c.phase, Phase::Refused | Phase::Off | Phase::Trust) {
         return;
     }
-    if c.doc_epoch.is_none() && c.phase != Phase::Loading {
-        let t = format!("Связь с сервером оборвалась до того, как карта пришла: {why}");
-        c.note(t.clone());
-        c.refusal = Some(t);
-        c.phase = Phase::Refused;
+    if c.doc_epoch.is_none() && c.lost_since.is_none() && !matches!(c.phase, Phase::Loading | Phase::NoMap) && c.me.is_none() {
+        let t = format!("Связь с сервером оборвалась до того, как карта пришла: {}", sanitize(why, 300));
+        c.refuse(t);
         return;
     }
-    if c.phase != Phase::Lost {
-        c.note(format!("связь потеряна ({why}): работайте дальше, правки уйдут, когда связь вернётся"));
-        c.lost_since = Some(Instant::now());
+    c.retry(format!("связь потеряна ({}): работайте дальше, правки уйдут, когда связь вернётся", sanitize(why, 300)), RETRY_EVERY);
+}
+
+fn logged_in(world: &mut World) {
+    let mut c = world.resource_mut::<Collab>();
+    if let Some(login) = &mut c.login {
+        login.invite = None;
     }
-    c.phase = Phase::Lost;
-    c.retry_at = Some(Instant::now() + RETRY_EVERY);
-    c.peers.clear();
-    c.holds.clear();
-    c.my_holds.clear();
+    if let Some(saved) = c.saved_server() {
+        world.resource_mut::<Settings>().remember_server(saved);
+    }
+}
+
+fn clean_peer(mut peer: Peer) -> Peer {
+    peer.name = sanitize(&peer.name, 32);
+    peer.user = sanitize(&peer.user, 32);
+    peer
+}
+
+fn clean_entry(mut entry: JournalEntry) -> JournalEntry {
+    entry.user = sanitize(&entry.user, 32);
+    entry.what = sanitize(&entry.what, 300);
+    entry.reverts = entry.reverts.map(|s| sanitize(&s, 32));
+    entry.more = entry.more.saturating_add(entry.things.len().saturating_sub(proto::JOURNAL_THINGS) as u32);
+    entry.things.truncate(proto::JOURNAL_THINGS);
+    for thing in &mut entry.things {
+        thing.label = sanitize(&thing.label, 80);
+    }
+    entry
+}
+
+fn version_refusal(build: &str) -> String {
+    format!("На сервере версия {build}, у вас {}: нужна та же версия Rusty Hammer, что на сервере ({build}).", proto::build())
+}
+
+fn refusal(why: &str, text: &str, build: Option<&str>) -> String {
+    match why {
+        "version" => build.map(version_refusal).unwrap_or_else(|| "Нужна та же версия Rusty Hammer, что на сервере.".into()),
+        "login" => "Неверное имя или пароль".into(),
+        "blocked" => "Вход для вашего имени заблокирован. Обратитесь к хозяину сервера.".into(),
+        "kicked" => "Хозяин отключил вас от сервера".into(),
+        "invite" => "Код приглашения неверный, просрочен или уже использован".into(),
+        "name_taken" => "Это имя уже занято. Выберите другое имя.".into(),
+        "bad_name" => format!("{}. Можно использовать буквы, цифры, пробел, точку, дефис и подчёркивание.", name_length()),
+        "weak_password" => format!("Пароль должен содержать от {} до {} знаков", proto::MIN_PASSWORD, proto::MAX_PASSWORD),
+        "nomap" => "На сервере пока нет карты: её отправит хозяин".into(),
+        _ => {
+            let text = sanitize(text, 300);
+            if !text.trim().is_empty() { return text; }
+            match why {
+                "code" => "Неверный код комнаты",
+                "full" => "На сервере сейчас нет свободных мест",
+                "wait" => "Слишком много попыток входа. Попробуйте позже.",
+                "ids" => "Сервер не смог выдать номера для новых вещей",
+                "hello" => "Сервер не смог принять данные для входа",
+                _ => "Сервер отказал в подключении",
+            }.into()
+        }
+    }
 }
 
 fn on_msg(world: &mut World, m: ToClient) {
@@ -709,45 +1165,57 @@ fn on_msg(world: &mut World, m: ToClient) {
         return;
     }
     match m {
-        ToClient::Challenge { proto: p, build, nonce, map, .. } => {
+        ToClient::Challenge { proto: p, build, nonce, map, mode, server_name } => {
             let mut c = world.resource_mut::<Collab>();
+            let build = sanitize(&build, 80);
             c.server_build = Some(build.clone());
-            c.map_name = map.clone();
+            c.server_name = sanitize(&server_name, 32);
+            c.map_name = sanitize(&map, 80);
             if p != proto::PROTO {
-                let t = format!("У вас и у хозяина разные версии Rusty Hammer (у хозяина {build}, у вас {}). Поставьте всем одну и ту же версию.", proto::build());
-                c.note(t.clone());
-                c.refusal = Some(t);
-                c.phase = Phase::Refused;
-                c.link = None;
+                c.refuse(version_refusal(&build));
+                return;
+            }
+            if mode != c.mode {
+                let text = match mode {
+                    Mode::Code => "Это комната с кодом: подключайтесь через «Подключиться к комнате…»",
+                    Mode::Accounts => "Это сервер с именами и паролями: подключайтесь через «Подключиться к серверу…»",
+                };
+                c.refuse(text.into());
                 return;
             }
             if build != proto::build() {
-                c.note(format!("у хозяина другая сборка ({build}, у вас {}): править можно, но лучше одинаковые", proto::build()));
+                let place = if mode == Mode::Accounts { "на сервере" } else { "у хозяина" };
+                c.note(format!("{place} другая сборка ({build}, у вас {}): править можно, но лучше одинаковые", proto::build()));
             }
             let resume = (c.doc_epoch.is_some() && !c.line.is_empty()).then(|| proto::Resume { line: c.line.clone(), seq: c.seq });
-            let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof: proto::proof(&nonce, &c.code), session: c.session.clone(), resume, login: None };
+            let proof = if mode == Mode::Code { proto::proof(&nonce, &c.code) } else { String::new() };
+            let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof, session: c.session.clone(), resume, login: c.login.clone() };
             c.send(&hello);
-            crate::wlog!("общая правка: карта {map}");
+            crate::wlog!("общая правка: карта {}", c.map_name);
         }
         ToClient::Refuse { why, text } => {
             let mut c = world.resource_mut::<Collab>();
-            c.note(text.clone());
-            c.link = None;
-            // the server going away is a lost connection; everything else is final
-            if why == "stopped" && c.doc_epoch.is_some() {
-                c.phase = Phase::Lost;
-                c.lost_since.get_or_insert_with(Instant::now);
-                c.retry_at = Some(Instant::now() + RETRY_EVERY * 3);
-            } else {
-                c.refusal = Some(text);
-                c.phase = Phase::Refused;
+            match why.as_str() {
+                "reload" => {
+                    c.line.clear();
+                    c.journal = JournalView::default();
+                    c.retry("Карту на сервере заменили. Получаю новую карту.".into(), RETRY_EVERY);
+                }
+                "stopped" => c.retry("Сервер остановлен. Пробую подключиться снова.".into(), RETRY_EVERY * 3),
+                _ => {
+                    let text = refusal(&why, &text, c.server_build.as_deref());
+                    c.refuse(text);
+                }
             }
         }
         ToClient::Welcome { you, line, seq, lease, peers, holds, packs, caught_up } => {
+            logged_in(world);
+            let you = clean_peer(you);
             {
                 let mut c = world.resource_mut::<Collab>();
                 c.me = Some(you.clone());
-                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new() })).collect();
+                c.role = you.role;
+                c.peers = peers.into_iter().filter(|p| p.id != you.id).map(clean_peer).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new() })).collect();
                 for (p, ids) in &holds {
                     if let Some(pv) = c.peers.get_mut(p) {
                         pv.shown = ids.iter().take(SHOWN).copied().collect();
@@ -761,7 +1229,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 }
                 c.lease_asked = false;
                 if !packs.is_empty() {
-                    let names: Vec<String> = packs.iter().map(|p| p.name.clone()).collect();
+                    let names: Vec<String> = packs.iter().take(8).map(|p| sanitize(&p.name, 32)).collect();
                     c.note(format!("карта использует наборы: {}", names.join(", ")));
                 }
                 if c.lost_since.take().is_some() {
@@ -775,7 +1243,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                         if sess == session {
                             ack(world, op, s);
                         } else {
-                            apply_remote(world, &items, by);
+                            apply_remote(world, &items, by, "", 0);
                         }
                         world.resource_mut::<Collab>().seq = s;
                     }
@@ -783,10 +1251,9 @@ fn on_msg(world: &mut World, m: ToClient) {
                         let mut c = world.resource_mut::<Collab>();
                         c.seq = c.seq.max(seq);
                         // what the server never got goes again, in the same order
-                        for s in &c.sent {
-                            c.send(&ToServer::Op { op: s.op, items: s.items.clone(), base: s.base });
-                        }
+                        c.resend();
                         c.phase = Phase::Live;
+                        crate::objhist::set_author(Some(c.author().to_owned()));
                         c.lease.take()
                     };
                     if let (Some(l), Some(mut ed)) = (lease, world.get_resource_mut::<Editor>()) {
@@ -796,6 +1263,8 @@ fn on_msg(world: &mut World, m: ToClient) {
                 None => {
                     let mut c = world.resource_mut::<Collab>();
                     c.map_seq = Some(seq);
+                    // Until the replacement arrives the document still belongs to the previous line.
+                    c.doc_epoch = None;
                 }
             }
         }
@@ -804,26 +1273,37 @@ fn on_msg(world: &mut World, m: ToClient) {
             c.map_seq = Some(seq);
             c.map_asides = asides;
         }
-        ToClient::Applied { seq, by, items, .. } => {
-            apply_remote(world, &items, by);
-            world.resource_mut::<Collab>().seq = seq;
+        ToClient::Applied { seq, by, items, user, at } => {
+            apply_remote(world, &items, by, &user, at);
+            let mut c = world.resource_mut::<Collab>();
+            c.seq = seq;
+            if c.mode == Mode::Accounts {
+                c.journal.live(seq, at, sanitize(&user, 32), &items);
+            }
         }
         ToClient::Ack { op, seq } => ack(world, op, seq),
         ToClient::Reject { op, why, text, facts } => {
             {
                 let mut c = world.resource_mut::<Collab>();
+                let viewer_notice = "Вы зритель: менять карту нельзя";
+                let show_role = why == "role" && c.role_notice.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                if show_role {
+                    c.role_notice = Some(Instant::now());
+                    c.note(viewer_notice);
+                }
                 let Some(pos) = c.sent.iter().position(|s| s.op == op) else { return };
                 let s = c.sent.remove(pos).unwrap();
                 c.untrack(&s.items);
                 c.rejected += 1;
-                let what = describe(&s.items);
-                let line = format!("не прошло: {what} — {text}");
-                c.refused.push(line.clone());
+                if why != "role" {
+                    let line = format!("не прошло: {} — {}", describe(&s.items), sanitize(&text, 300));
+                    if why != "old" { c.note(line.clone()); }
+                    c.refused.push(line);
+                } else if show_role {
+                    c.refused.push(viewer_notice.into());
+                }
                 if c.refused.len() > 50 {
                     c.refused.remove(0);
-                }
-                if why != "old" {
-                    c.note(line);
                 }
             }
             apply_facts(world, &facts);
@@ -861,6 +1341,7 @@ fn on_msg(world: &mut World, m: ToClient) {
             world.resource_mut::<Collab>().note(format!("занято: {}", who.join(", ")));
         }
         ToClient::Joined { peer } => {
+            let peer = clean_peer(peer);
             let mut c = world.resource_mut::<Collab>();
             c.note(format!("пришёл {}", peer.name));
             c.peers.insert(peer.id, PeerView { peer, look: None, moving: None, shown: Vec::new() });
@@ -889,6 +1370,8 @@ fn on_msg(world: &mut World, m: ToClient) {
             }
         }
         ToClient::Saved { seq, file, digest: _, ok, text } => {
+            let text = sanitize(&text, 300);
+            let file = sanitize(&file, 300);
             {
                 let mut c = world.resource_mut::<Collab>();
                 c.saved = Some((seq, ok, file, text.clone()));
@@ -904,7 +1387,73 @@ fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::Facts { facts } => apply_facts(world, &facts),
         ToClient::Ping => {}
-        ToClient::NoMap | ToClient::Uploaded { .. } | ToClient::Journal { .. } | ToClient::People { .. } | ToClient::AdminDone { .. } | ToClient::Role { .. } => {}
+        ToClient::NoMap => {
+            logged_in(world);
+            let mut c = world.resource_mut::<Collab>();
+            c.phase = Phase::NoMap;
+            c.role = Role::Owner;
+            c.lost_since = None;
+            c.line.clear();
+        }
+        ToClient::Uploaded { ok, text } => {
+            let mut c = world.resource_mut::<Collab>();
+            if matches!(c.admin_requests.front(), Some(AdminRequest::Upload)) {
+                c.admin_requests.pop_front();
+            }
+            c.uploaded = Some((ok, sanitize(&text, 300)));
+        }
+        ToClient::Journal { entries, more } => {
+            let mut c = world.resource_mut::<Collab>();
+            let asked = c.journal_requests.pop_front().unwrap_or_default();
+            let overflow = entries.len() > proto::JOURNAL_PAGE as usize;
+            let entries = entries.into_iter().take(proto::JOURNAL_PAGE as usize).map(clean_entry).collect();
+            c.journal = JournalView { entries, more: more || overflow, asked, at: Instant::now() };
+        }
+        ToClient::People { mut people } => {
+            for u in &mut people.users {
+                u.name = sanitize(&u.name, 32);
+            }
+            for i in &mut people.invites {
+                i.hint = sanitize(&i.hint, 4);
+                i.for_user = i.for_user.as_ref().map(|name| sanitize(name, 32));
+            }
+            let mut c = world.resource_mut::<Collab>();
+            if matches!(c.admin_requests.front(), Some(AdminRequest::People)) {
+                c.admin_requests.pop_front();
+            }
+            c.people = Some(people);
+        }
+        ToClient::AdminDone { ok, text, invite } => {
+            let mut c = world.resource_mut::<Collab>();
+            let request = c.admin_requests.pop_front();
+            if ok {
+                match request {
+                    Some(AdminRequest::Act) => c.ask_people(),
+                    Some(AdminRequest::Password(new)) => {
+                        if let Some(login) = &mut c.login { login.password = new; }
+                    }
+                    _ => {}
+                }
+            }
+            c.admin_done = Some((ok, sanitize(&text, 300), invite.as_ref().map(|s| sanitize(s, 32))));
+            c.admin_done_count += 1;
+        }
+        ToClient::Role { peer, role } => {
+            let mut c = world.resource_mut::<Collab>();
+            if let Some(me) = c.me.as_mut().filter(|p| p.id == peer) {
+                me.role = role;
+                if c.role != role {
+                    let could_edit = c.role.can_edit();
+                    c.role = role;
+                    if !could_edit && role.can_edit() { c.resend(); }
+                    if role == Role::Viewer { c.my_holds.clear(); }
+                    if role != Role::Owner { c.people = None; }
+                    c.note(format!("Ваша роль теперь: {}", role.word()));
+                }
+            } else if let Some(p) = c.peers.get_mut(&peer) {
+                p.peer.role = role;
+            }
+        }
     }
 }
 
@@ -914,6 +1463,10 @@ fn ack(world: &mut World, op: u64, seq: u64) {
         let s = c.sent.remove(pos).unwrap();
         c.untrack(&s.items);
         c.accepted += 1;
+        if c.mode == Mode::Accounts {
+            let user = sanitize(c.author(), 32);
+            c.journal.live(seq, crate::app::time::unix(std::time::SystemTime::now()), user, &s.items);
+        }
     }
     c.seq = c.seq.max(seq);
 }
@@ -948,16 +1501,24 @@ fn apply_facts(world: &mut World, facts: &[Fact]) {
     apply_states(world, &items, None);
 }
 
-fn apply_remote(world: &mut World, items: &[Item], by: u32) {
+fn apply_remote(world: &mut World, items: &[Item], by: u32, user: &str, at: u64) {
     world.resource_mut::<Collab>().applied_remote += 1;
-    apply_states(world, items, Some(by));
+    let done = apply_states(world, items, Some(by));
+    if done.is_empty() {
+        return;
+    }
+    // changes caught up after a break carry no name or time: the person's shown name and now will do
+    let who = if user.trim().is_empty() { world.resource::<Collab>().name_of(by) } else { sanitize(user, 32) };
+    let at = if at == 0 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) } else { at };
+    crate::objhist::remote(world, &done, &who, at);
 }
 
 /// Puts others' states into the document and the scene. A thing with a change of this editor on its way
 /// keeps this editor's state: the server's answer to that change settles it.
-fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
+fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetKey, crate::doc::NetState, crate::doc::NetState)> {
+    let mut done = Vec::new();
     if world.get_resource::<Editor>().is_none() {
-        return;
+        return done;
     }
     let mut ents = Vec::new();
     let mut brushes = Vec::new();
@@ -988,6 +1549,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
                 errors.push(e);
                 continue;
             }
+            let before = ed.doc.net_state(&it.key);
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
                     brushes.extend(t);
@@ -995,6 +1557,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
                     if let NetKey::Ent(id) = it.key {
                         ents.push(id);
                     }
+                    done.push((it.key.clone(), before, ed.doc.net_state(&it.key)));
                 }
                 Err(e) => errors.push(e),
             }
@@ -1012,7 +1575,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
         }
     }
     if !errors.is_empty() {
-        let t = format!("изменение с сервера не легло на карту ({}): переподключитесь, чтобы взять карту заново", errors[0]);
+        let t = format!("изменение с сервера не легло на карту ({}): переподключитесь, чтобы взять карту заново", sanitize(&errors[0], 160));
         world.resource_mut::<Collab>().note(t);
     }
     for id in &ents {
@@ -1057,6 +1620,7 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) {
             }
         }
     }
+    done
 }
 
 /// Materials on brushes that came from elsewhere are loaded before the brushes are drawn: a tool here
@@ -1119,7 +1683,7 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
             .ok();
     }
     // changes of this editor the server has not confirmed go back onto the fresh map after it opens
-    let mut replay: Vec<Item> = Vec::new();
+    let mut replay = std::mem::take(&mut world.resource_mut::<Collab>().replay);
     {
         let mut c = world.resource_mut::<Collab>();
         for s in std::mem::take(&mut c.sent) {
@@ -1174,10 +1738,7 @@ fn after_load(world: &mut World) {
             let mut c = world.resource_mut::<Collab>();
             c.writing = None;
             let t = format!("карта с сервера не записалась на диск: {e}");
-            c.note(t.clone());
-            c.refusal = Some(t);
-            c.phase = Phase::Refused;
-            c.link = None;
+            c.refuse(t);
             return;
         }
     }
@@ -1187,10 +1748,7 @@ fn after_load(world: &mut World) {
     }
     if let Some(e) = loaded.error.clone() {
         let mut c = world.resource_mut::<Collab>();
-        c.note(format!("карта с сервера не открылась: {e}"));
-        c.refusal = Some(e);
-        c.phase = Phase::Refused;
-        c.link = None;
+        c.refuse(format!("Карта с сервера не открылась: {}", sanitize(&e, 240)));
         return;
     }
     let Some(ed) = world.get_resource::<Editor>() else { return };
@@ -1213,6 +1771,7 @@ fn after_load(world: &mut World) {
         let mut c = world.resource_mut::<Collab>();
         c.doc_epoch = Some(epoch);
         c.phase = Phase::Live;
+        crate::objhist::set_author(Some(c.author().to_owned()));
         c.flushed = Instant::now();
         (std::mem::take(&mut c.waiting), std::mem::take(&mut c.replay))
     };
@@ -1264,6 +1823,9 @@ fn after_load(world: &mut World) {
 
 /// Sends what changed here since the last time, as one change.
 fn flush(world: &mut World, now: bool) {
+    if !world.resource::<Collab>().role.can_edit() {
+        return;
+    }
     let due = now || world.resource::<Collab>().flushed.elapsed() >= FLUSH_EVERY;
     if !due {
         return;
@@ -1459,5 +2021,160 @@ fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents
                 gizmos.cube(g * tf, col.with_alpha(0.45));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprints_for_comparison() {
+        let fp = "0123456789abcdef0123456789abcdef".repeat(2);
+        assert_eq!(fingerprint_words(&fp), ("0123 4567 89AB CDEF 0123 4567 89AB CDEF".into(), "0123 4567 89AB CDEF".into()));
+        assert_eq!(server_addr(" Example.Org ").unwrap(), "example.org:41414");
+        assert_eq!(server_addr("[::1]:1234").unwrap(), "[::1]:1234");
+        assert_eq!(server_addr("::1").unwrap(), "[::1]:41414");
+    }
+
+    #[test]
+    fn server_requests_use_the_control_port_envelope() {
+        for mut fields in [
+            json!({"op":"server","addr":"localhost","user":"Ян","password":"пример"}),
+            json!({"op":"trust","yes":true}), json!({"op":"journal"}), json!({"op":"people"}),
+            json!({"op":"admin","act":{"a":"invite","role":"viewer"}}),
+            json!({"op":"password","old":"пример","new":"пароль"}),
+            json!({"op":"upload","path":"дом.vmf"}), json!({"op":"upload_open"}),
+        ] {
+            fields["cmd"] = json!("collab");
+            assert!(matches!(serde_json::from_value(fields), Ok(crate::actions::Action::Collab(_))));
+        }
+    }
+
+    #[test]
+    fn saved_servers_keep_twelve_recent_addresses() {
+        let mut set: Settings = serde_json::from_str("{}").unwrap();
+        assert!(set.servers.is_empty());
+        for last in (0..15).rev() {
+            set.remember_server(SavedServer { addr: format!("server{last}:41414"), last, user: "Анна".into(), server_name: String::new(), fingerprint: String::new() });
+        }
+        assert_eq!(set.servers.len(), 12);
+        assert_eq!(set.servers.last().unwrap().last, 3);
+        let mut again = set.servers[8].clone();
+        again.last = 16;
+        again.fingerprint = "ab".repeat(32);
+        set.remember_server(again.clone());
+        assert_eq!(set.servers[0], again);
+        assert_eq!(set.servers.iter().filter(|s| s.addr == again.addr).count(), 1);
+        assert_eq!(set.servers.len(), 12);
+    }
+
+    #[test]
+    fn sanitizes_unicode_by_character() {
+        assert_eq!(sanitize("Ж\r\nя\u{7f}\0\u{202e}🚪z", 3), "Жя🚪");
+        assert_eq!(sanitize("имя", 0), "");
+    }
+
+    #[test]
+    fn live_journal_respects_the_page_filter_and_confirmed_sequence() {
+        let mut world = World::new();
+        let mut c = Collab { mode: Mode::Accounts, name: "Ирина".into(), ..Default::default() };
+        let item = Item { key: NetKey::Ent(84), before: crate::doc::NetState::Ent(None), after: crate::doc::NetState::Ent(None) };
+        c.sent.push_back(Sent { op: 3, base: 0, items: vec![item.clone()] });
+        world.insert_resource(c);
+        ack(&mut world, 3, 1);
+        ack(&mut world, 3, 1);
+        let change = ToClient::Applied { seq: 2, by: 5, user: "Ян\n".into(), at: 100, items: vec![item.clone()] };
+        on_msg(&mut world, change);
+        let journal = &status(&world)["journal"]["entries"];
+        assert_eq!(journal.as_array().unwrap().len(), 2);
+        assert_eq!(journal[0]["user"], "Ян");
+        assert_eq!(journal[0]["at"], 100);
+        assert_eq!(journal[0]["things"][0]["id"], 84);
+        assert_eq!(journal[1]["user"], "Ирина");
+
+        world.resource_mut::<Collab>().journal_requests.push_back((None, Some("Ян".into()), None));
+        on_msg(&mut world, ToClient::Journal { entries: vec![], more: false });
+        on_msg(&mut world, ToClient::Applied { seq: 3, by: 5, user: "Ян".into(), at: 101, items: vec![item] });
+        let j = &world.resource::<Collab>().journal;
+        assert_eq!(j.asked.1.as_deref(), Some("Ян"));
+        assert!(j.entries.is_empty());
+    }
+
+    #[test]
+    fn wrong_mode_and_protocol_stop_before_login() {
+        let mut world = World::new();
+        for (wanted, received, version, reason) in [
+            (Mode::Accounts, Mode::Code, proto::PROTO, "Подключиться к комнате"),
+            (Mode::Code, Mode::Accounts, proto::PROTO, "Подключиться к серверу"),
+            (Mode::Accounts, Mode::Accounts, proto::PROTO + 1, "На сервере версия другая"),
+        ] {
+            world.insert_resource(Collab { mode: wanted, ..Default::default() });
+            on_msg(&mut world, ToClient::Challenge { proto: version, mode: received, build: "другая".into(), nonce: String::new(), map: String::new(), server_name: String::new() });
+            let c = world.resource::<Collab>();
+            assert_eq!(c.phase, Phase::Refused);
+            assert!(c.refusal.as_deref().unwrap().contains(reason));
+        }
+    }
+
+    #[test]
+    fn changed_certificate_stops_retry_with_unsent_work() {
+        let mut world = World::new();
+        let mut c = Collab { mode: Mode::Accounts, phase: Phase::Lost, fingerprint: Some("ab".repeat(32)), lost_since: Some(Instant::now()), ..Default::default() };
+        c.sent.push_back(Sent { op: 9, base: 1, items: Vec::new() });
+        let (tx, rx) = mpsc::channel();
+        tx.send(Ok(Connected::Trust("cd".repeat(32)))).ok().unwrap();
+        c.connecting = Some(Mutex::new(rx));
+        world.insert_resource(c);
+        poll_connect(&mut world);
+        let c = world.resource::<Collab>();
+        assert_eq!(c.phase, Phase::Refused);
+        assert!(c.refusal.as_ref().unwrap().contains("Отпечаток сервера изменился"));
+        assert!(c.trust.is_none() && c.retry_at.is_none());
+        assert_eq!(c.sent.front().unwrap().op, 9);
+    }
+
+    #[test]
+    fn invite_owner_upload_and_reconnect() {
+        let mut world = World::new();
+        world.insert_resource(Settings::default());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tx, out) = mpsc::channel();
+        let (_, rx) = mpsc::channel();
+        let login = Login { user: "Анна".into(), password: "первый пароль".into(), invite: Some("ABCDEFGH2345".into()) };
+        let name = login.user.clone();
+        let link = Link { stream, tx, rx: Mutex::new(rx) };
+        world.insert_resource(Collab { mode: Mode::Accounts, phase: Phase::Hello, link: Some(link), name, login: Some(login.clone()), fingerprint: Some("ab".repeat(32)), ..Default::default() });
+        let challenge = ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce: "abc".into(), map: String::new(), mode: Mode::Accounts, server_name: "Дом\n".into() };
+        let next = || proto::read_frame::<ToServer>(&mut out.try_recv().unwrap().as_slice(), proto::MAX_FRAME_UP).unwrap();
+        on_msg(&mut world, challenge.clone());
+        assert!(matches!(next(), Frame::Msg(ToServer::Hello { proof, name, login: Some(sent), .. }) if proof.is_empty() && name == login.user && sent == login));
+        on_msg(&mut world, ToClient::NoMap);
+        assert_eq!(world.resource::<Collab>().phase, Phase::NoMap);
+        assert_eq!(world.resource::<Settings>().servers[0].server_name, "Дом");
+        let public = format!("{} {}", status(&world), world.resource::<Settings>().json());
+        assert!(!public.contains(&login.password) && !public.contains(login.invite.as_ref().unwrap()));
+        request(&mut world, CollabReq::Admin { act: AdminAct::Invite { role: Role::Viewer } }).unwrap();
+        assert!(matches!(next(), Frame::Msg(ToServer::Admin { .. })));
+        on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Готово".into(), invite: Some("CODE".into()) });
+        assert!(matches!(next(), Frame::Msg(ToServer::People)));
+        on_msg(&mut world, ToClient::People { people: People::default() });
+        request(&mut world, CollabReq::Password { old: login.password, new: "второй пароль".into() }).unwrap();
+        assert!(matches!(next(), Frame::Msg(ToServer::Password { .. })));
+        on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Готово".into(), invite: None });
+        assert_eq!(world.resource::<Collab>().admin_done_count, 2);
+        upload(&mut world, std::path::Path::new("дом.vmf"), b"map".to_vec()).unwrap();
+        assert!(matches!(next(), Frame::Msg(ToServer::Upload { name, bytes: 3 }) if name == "дом.vmf"));
+        assert!(matches!(next(), Frame::Map(b) if b.as_slice() == b"map"));
+        on_msg(&mut world, ToClient::Uploaded { ok: true, text: "Карта\nпринята".into() });
+        on_msg(&mut world, ToClient::Refuse { why: "reload".into(), text: String::new() });
+        let c = world.resource::<Collab>();
+        assert_eq!(c.phase, Phase::Lost);
+        assert!(c.retry_at.is_some() && c.line.is_empty());
+        let login = c.login.as_ref().unwrap();
+        assert!(login.invite.is_none());
+        assert_eq!(login.password, "второй пароль");
+        assert_eq!(status(&world)["uploaded"]["text"], "Картапринята");
     }
 }

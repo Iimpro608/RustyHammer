@@ -1005,6 +1005,8 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
             .constrain_to(area(ctx))
             .show(ctx, |ui| {
                 let state = match phase {
+                    Phase::Trust => "жду подтверждения отпечатка сервера".to_string(),
+                    Phase::NoMap => "на сервере пока нет карты".to_string(),
                     Phase::Live => "на связи".to_string(),
                     Phase::Lost => format!("нет связи {} с — пробую снова", lost_for.unwrap_or(0)),
                     Phase::Connecting | Phase::Hello => "подключаюсь…".to_string(),

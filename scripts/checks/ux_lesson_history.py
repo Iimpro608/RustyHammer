@@ -64,5 +64,5 @@ e.check(c2 and math.hypot(c2[0] - c0[0], c2[1] - c0[1]) < 8, f'the crate stands 
 e.check(d2 and math.hypot(d2[0] - d1[0], d2[1] - d1[1]) < 1, f'the drum stayed where it was dragged ({d1} vs {d2})')
 e.check(L.labels('Вернуть к виду*') == 1, 'one undo step for the return')
 e.shot('history_back')
-L.end_card(nxt='game')
+L.end_card(nxt='keys')
 sys.exit(L.finish())

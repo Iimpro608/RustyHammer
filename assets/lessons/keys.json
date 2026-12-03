@@ -1,0 +1,147 @@
+{
+  "id": "keys",
+  "title": "Клавиши: шпаргалка и свои сочетания",
+  "about": "Посмотрите все клавиши, назначьте свои и верните прежние",
+  "minutes": 3,
+  "part": "Карта и игра",
+  "picture": "view_settings",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "steps": [
+    {
+      "say": "Нажмите {key:view.keys}.\nОткроется шпаргалка: все клавиши редактора на одном листе.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "keys:sheet"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Shift",
+                "F1"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Закройте шпаргалку, нажмите {key:view.settings} и выберите слева «Клавиши».\nЗдесь можно назначить удобные сочетания клавиш.",
+      "point": [
+        "settings:section:keys"
+      ],
+      "done": {
+        "mark": "settings:keys_find"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Shift",
+                "F1"
+              ]
+            },
+            {
+              "chord": [
+                "Control",
+                ","
+              ]
+            },
+            {
+              "mark": "settings:section:keys"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Впишите в поиск «копия рядом» и нажмите на её клавишу справа в строке.\nРедактор будет ждать новое сочетание.",
+      "point": [
+        "settings:keys_find",
+        "keybind:key:sel.duplicate"
+      ],
+      "done": {
+        "mark": "keybind:wait"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "settings:keys_find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "копия рядом"
+            },
+            {
+              "mark": "keybind:key:sel.duplicate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Ctrl+J.\n«Копия рядом» будет вызываться этим сочетанием.",
+      "point": [
+        "keybind:wait"
+      ],
+      "done": {
+        "bound": "sel.duplicate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Control",
+                "J"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите справа в этой строке «Как было».\nВернётся исходное сочетание по умолчанию.",
+      "point": [
+        "keybind:reset:sel.duplicate"
+      ],
+      "done": {
+        "unbound": "sel.duplicate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "keybind:reset:sel.duplicate"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "{key:view.keys} — шпаргалка всех клавиш",
+    "«Настройки» → «Клавиши»: нажмите на клавишу команды и новое сочетание; «Как было» вернёт"
+  ],
+  "guide": [],
+  "next": "game"
+}

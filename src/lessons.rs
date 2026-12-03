@@ -1431,7 +1431,8 @@ pub fn system(
         .constrain_to(view)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
-                ui.set_max_width(380.0);
+                // the view's corner less the margins: a large interface leaves a narrow view
+                ui.set_max_width((view.width() - 50.0).clamp(220.0, 380.0));
                 ui.label(theme::faint(format!("{} · шаг {at} из {of}", lesson.title)));
                 if let Some(n) = note {
                     let b = ui.colored_label(theme::ACCENT, n);
@@ -1607,7 +1608,7 @@ fn corner_card<R>(ctx: &egui::Context, u: &UiState, id: &str, add: impl FnOnce(&
         .constrain_to(view)
         .show(ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
-                ui.set_max_width(400.0);
+                ui.set_max_width((view.width() - 50.0).clamp(220.0, 400.0));
                 add(ui)
             })
         });

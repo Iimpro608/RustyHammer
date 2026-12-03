@@ -19,6 +19,7 @@ use crate::{AppPaths, Loaded, Loader};
 const LOGO: &[u8] = include_bytes!("../../assets/app/rusty_hammer.png");
 const LOGO_SMALL: &[u8] = include_bytes!("../../assets/app/rusty_hammer_small.png");
 const FONT_LICENSE: &str = include_str!("../../assets/FiraSans-License.txt");
+const MONO_LICENSE: &str = include_str!("../../assets/fonts/Hack-License.txt");
 const THIRD_PARTY: &str = include_str!("../../assets/app/THIRD_PARTY.txt");
 
 #[derive(Default)]
@@ -882,6 +883,11 @@ fn about(ctx: &egui::Context, s: &mut Session) {
                 ui.label("Fira Sans — SIL Open Font License 1.1");
                 egui::CollapsingHeader::new("Текст лицензии шрифта").id_salt("about_font").show(ui, |ui| {
                     ui.label(egui::RichText::new(FONT_LICENSE).size(11.0).color(TEXT_DIM));
+                });
+                // the letters of «Надпись» in the «Ровный» font
+                ui.label("Hack — MIT, Bitstream Vera License");
+                egui::CollapsingHeader::new("Текст лицензии шрифта Hack").id_salt("about_font_mono").show(ui, |ui| {
+                    ui.label(egui::RichText::new(MONO_LICENSE).size(11.0).color(TEXT_DIM));
                 });
                 theme::section(ui, "Библиотеки");
                 for (n, what, lic) in MAIN_PARTS {

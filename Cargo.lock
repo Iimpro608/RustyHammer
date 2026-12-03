@@ -5311,6 +5311,7 @@ dependencies = [
  "source-vpk",
  "source-vtf",
  "texture2ddecoder",
+ "ttf-parser",
  "winit",
 ]
 

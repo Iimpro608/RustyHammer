@@ -275,6 +275,8 @@ icon_table! {
     BlockOutline "act_block_outline" 18 "Блок по точкам: углы контура, их можно тянуть";
     BlockPipe "act_block_pipe" 18 "Труба: полый круглый блок из ровных кусков";
     BlockDome "act_block_dome" 18 "Купол: половина шара из ровных кусков";
+    BlockFigure "act_block_figure" 18 "Фигуры: блок сразу нужной формы — звезда, арка, пирамида, шар";
+    BlockText "act_block_text" 18 "Надпись: буквы из блоков — выпуклые, вырезанные или стоящие сами";
     // files, projects and the program
     FileOpen "file_open" 18 "Открыть карту";
     FileSaveAs "file_save_as" 18 "Сохранить как";
@@ -1097,6 +1099,14 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.add(egui::Shape::ellipse_stroke(pt(0.0, -0.6), egui::vec2(u * 0.75, u * 0.25), s));
             p.add(egui::Shape::ellipse_stroke(pt(0.0, -0.6), egui::vec2(u * 0.4, u * 0.12), s));
             p.add(egui::Shape::line(vec![pt(-0.75, -0.6), pt(-0.75, 0.6), pt(0.0, 0.8), pt(0.75, 0.6), pt(0.75, -0.6)], s));
+        }
+        Icon::BlockFigure => {
+            p.add(egui::Shape::closed_line(vec![pt(0.0, -0.8), pt(0.25, -0.25), pt(0.8, -0.2), pt(0.35, 0.15), pt(0.5, 0.75), pt(0.0, 0.4), pt(-0.5, 0.75), pt(-0.35, 0.15), pt(-0.8, -0.2), pt(-0.25, -0.25)], s));
+        }
+        Icon::BlockText => {
+            // a raised «Т» on a plate
+            p.add(egui::Shape::closed_line(vec![pt(-0.8, -0.8), pt(0.8, -0.8), pt(0.8, 0.8), pt(-0.8, 0.8)], s));
+            p.add(egui::Shape::closed_line(vec![pt(-0.5, -0.5), pt(0.5, -0.5), pt(0.5, -0.25), pt(0.12, -0.25), pt(0.12, 0.55), pt(-0.12, 0.55), pt(-0.12, -0.25), pt(-0.5, -0.25)], s));
         }
         Icon::BlockDome => {
             p.add(egui::Shape::line(vec![pt(-0.8, 0.6), pt(-0.6, 0.0), pt(-0.3, -0.45), pt(0.0, -0.6), pt(0.3, -0.45), pt(0.6, 0.0), pt(0.8, 0.6)], s));

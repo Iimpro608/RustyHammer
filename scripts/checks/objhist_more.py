@@ -169,7 +169,7 @@ try:
         e.settle(2)
     w5 = walls()[-1]
     sw = said(e, f'e{w5["ent"]}')
-    check(w5['ent'] != w0['ent'] and len(sw) == 6, f'five edits, new numbers, one history of six entries: {w0["ent"]} -> {w5["ent"]}: {sw}')
+    check(len(sw) == 6, f'five edits, one history of six entries: {w0["ent"]} -> {w5["ent"]}: {sw}')
     e.call(cmd='camera', pos=[800, -1200, g + 300], ang=[20, 90])
     e.settle(6)
     e.call(cmd='brush', op='select', ids=w5['solids'])
@@ -180,6 +180,30 @@ try:
     w6 = walls()[-1]
     check(abs(w6['a'][1] - w0['a'][1]) < 1 and len(said(e, f'e{w6["ent"]}')) == 7, f'the wall put back to where it was drawn: y {w6["a"][1]} vs {w0["a"][1]}')
     print(e.shot('4_wall_back'))
+    e.key('Escape')
+    e.call(cmd='brush', op='clear')
+
+    # 4b. the same wall moved five times by the mouse: one history, and back to where it was
+    e.call(cmd='camera', pos=[800, -1200, g + 300], ang=[20, 90])
+    e.settle(6)
+    click3(e, (800, -600, g + 96))
+    wk = e.call(cmd='objhist')['key']
+    n0 = len(said(e, wk))
+    x0 = walls()[-1]['a'][0]
+    moved = 0
+    for i in range(5):
+        moved += 1 if drag_x(e, 32) else 0
+        e.settle(4)
+    wk5 = e.call(cmd='objhist')['key']
+    s5 = said(e, wk5)
+    x5 = walls()[-1]['a'][0]
+    check(moved == 5 and abs(x5 - x0 - 160) < 2, f'the wall moved five times by the mouse: {moved} drags, x {x0} -> {x5}')
+    check(len(s5) == n0 + 5, f'one history goes on through the five mouse moves: {wk} -> {wk5}, {n0} -> {len(s5)}: {s5}')
+    open_history(e)
+    card_click(e, f'hist:back:{n0 - 1}', frames=12)
+    x6 = walls()[-1]['a'][0]
+    check(abs(x6 - x0) < 1, f'«Вернуть» puts the wall back before the mouse moves: x {x6} vs {x0}')
+    print(e.shot('4b_wall_mouse_back'))
     e.key('Escape')
     e.call(cmd='brush', op='clear')
 

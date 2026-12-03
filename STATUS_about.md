@@ -19,6 +19,12 @@
   в описании ярлыка — версия и сборка; простую dev-сборку без `-AllowDev` не ставит.
 - Проверка `scripts/checks/ux_about.py`.
 
+## Проверено (сборка 20261203-153221-ff5e05c, опубликована `publish_dev.ps1` в папку песочницы)
+- ux_about 47/0 при 1.0 и 1.5 (1280×800); ux_mousehints 117/0, ux_keyhints 111/0 (1.0, 1280×800); text_fit 8/0 при
+  1.0 и 1.5 (1280×800); cargo test 627/0.
+- install.ps1 -FromDev в песочницу: `versions\0.9.0-20261203-153221-ff5e05c`, install.json с version/build/line,
+  ярлыки с версией; повторная установка той же сборки только переключает; uninstall.ps1 всё убрал.
+
 ## Следующий шаг
 - Сводящему: публиковать через `scripts/publish_dev.ps1` (вместо publish_n2.ps1 из общего scratchpad), релиз —
   `install.ps1 -FromDev <папка сборки>`.

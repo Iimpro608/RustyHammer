@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::editor::ViewState;
 use crate::{Autosave, CamCtl, MainCam};
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
 pub struct SavedServer {
     pub addr: String,
     pub user: String,

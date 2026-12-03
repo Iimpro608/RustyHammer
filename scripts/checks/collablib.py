@@ -12,8 +12,8 @@ sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 SB = 'C:/rh_sandbox'
 BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hammer.exe'
-CONTROL = range(28040, 28060)
-SERVE = range(28060, 28080)
+CONTROL = range(42100, 42120)
+SERVE = range(42120, 42140)
 CODE = 'KQ7M3XPA'
 
 W = EXE = SHOTS = MAP = None

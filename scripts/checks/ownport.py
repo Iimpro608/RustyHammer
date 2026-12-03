@@ -293,13 +293,22 @@ class _Mutex:
             time.sleep(0.1)
 
     def __exit__(self, *exc):
-        try:
-            with open(self.path, encoding='utf-8') as f:
-                mine = f.read() == self.me
-            if mine:
-                os.remove(self.path)
-        except OSError:
-            pass
+        # on Windows the file cannot be opened or removed while another taker has it open to read its owner: a
+        # removal given up on leaves the mutex held by a live process, and every taker on the machine waits on it
+        end = time.time() + 10
+        while True:
+            try:
+                with open(self.path, encoding='utf-8') as f:
+                    mine = f.read() == self.me
+                if mine:
+                    os.remove(self.path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if time.time() > end:
+                    return
+                time.sleep(0.05)
 
 
 _seq = 0

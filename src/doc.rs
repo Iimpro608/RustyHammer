@@ -2233,6 +2233,29 @@ mod tests {
             assert_eq!(d.render(), text, "written back as it was");
         }
     }
+
+    #[test]
+    fn cordons_drawn_in_one_shared_document_reach_another() {
+        let block = "cordons\n{\n\t\"active\" \"1\"\n\tcordon\n\t{\n\t\t\"name\" \"a\"\n\t\t\"active\" \"1\"\n\t\tbox\n\t\t{\n\t\t\t\"mins\" \"(0 0 0)\"\n\t\t\t\"maxs\" \"(64 64 64)\"\n\t\t}\n\t}\n}\n";
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+        let mut a = Doc::from_text(PathBuf::from("m.vmf"), world.to_string()).unwrap();
+        let mut b = Doc::from_text(PathBuf::from("m.vmf"), world.to_string()).unwrap();
+        a.track_net(true);
+        a.set_cordons(Some(block.to_string()));
+        let ch = a.take_net();
+        assert_eq!(ch.len(), 1);
+        let (key, before, after) = &ch[0];
+        assert_eq!(*key, NetKey::Cordons);
+        assert!(b.net_state(key).same(before));
+        b.apply_net(key, after).unwrap();
+        assert_eq!(b.cordons_text(), a.cordons_text());
+        assert!(b.render().contains("\"maxs\" \"(64 64 64)\""));
+        // and taken out again
+        a.set_cordons(None);
+        let ch = a.take_net();
+        b.apply_net(&ch[0].0, &ch[0].2).unwrap();
+        assert_eq!(b.cordons_text(), None);
+    }
 }
 
 #[cfg(test)]

@@ -81,5 +81,5 @@
     "«Проём…» — дыра насквозь в стене или блоке"
   ],
   "guide": ["tool.block", "tool.clip"],
-  "next": "shapes"
+  "next": "opening"
 }

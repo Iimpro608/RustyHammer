@@ -671,6 +671,8 @@ pub enum Action {
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
     Water(crate::water::WaterReq),
+    /// The ground as one thing: select it, one material on it, delete it, lay it again.
+    GroundSel(crate::groundsel::GroundReq),
     /// Things by points: op arm (what water|flat, width, depth, bank), make (pts [[x,y,z,width]…], closed, level),
     /// enter, pop, cancel, info, probe (at).
     Shape(crate::shape::ShapeReq),
@@ -1547,6 +1549,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         }
         action = Action::Brush(r);
     }
+    if let Some(a) = crate::groundsel::route(world, &action, p.reply.is_none()) {
+        action = a;
+    }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
     }
@@ -1573,6 +1578,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
+        Action::GroundSel(req) => crate::groundsel::op(world, req),
         Action::Shape(req) => crate::shape::op(world, req),
         Action::Objhist(req) => crate::objhist::op(world, req),
         Action::World(req) => crate::world::op(world, req),

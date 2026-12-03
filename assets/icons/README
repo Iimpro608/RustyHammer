@@ -42,6 +42,9 @@ act_replace_mat             18  Заменить материал везде н�
 act_clip_copy               18  Копировать в буфер (Ctrl+C)
 act_paste                   18  Вставить у курсора (Ctrl+V)
 act_delete                  18  Удалить
+act_ground_all              18  Выбрать всю землю
+act_ground_material         18  Материал всей земли
+act_ground_lay              18  Положить землю туда, где её нет
 act_group                   18  Сгруппировать
 act_ungroup                 18  Разгруппировать
 act_random_yaw              18  Случайный поворот

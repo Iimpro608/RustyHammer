@@ -294,6 +294,7 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
     match a {
         Action::Decal(r) if !matches!(r.op.as_str(), "info" | "materials") => Some("Наклейка"),
         Action::Disp(r) if !matches!(r.op.as_str(), "" | "info" | "auto" | "shapes" | "path" | "seams") => Some("Рельеф"),
+        Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),
         Action::Assets(A::Import { .. } | A::Card { .. } | A::Create { .. } | A::PastePicture { .. } | A::PickPicture | A::Pick | A::PickResult { .. } | A::Windows { .. }) => Some("Своя текстура"),
         _ => None,

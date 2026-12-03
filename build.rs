@@ -5,7 +5,8 @@
 //! Build identifier (`WF_BUILD_ID` for the code, `WF_BUILD_TIME` yyyymmdd-hhmmss local, `WF_BUILD_KIND`):
 //! - a published build: scripts/publish_dev.ps1 sets WF_BUILD_ID=<yyyymmdd-hhmmss>-<short hash> and names the
 //!   folder with the same string; here it must name HEAD of a clean tree, or the build stops;
-//! - a plain cargo build: dev-<short hash>, with -dirty when tracked files differ from HEAD.
+//! - a plain cargo build: dev-<short hash>, with -dirty when tracked files differ from HEAD or assets/ or
+//!   scripts/ hold files git does not know (ignored ones do not count).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -87,7 +88,10 @@ fn build_id() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let hash = git(&["rev-parse", "--short=7", "HEAD"]);
-    let dirty = git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty());
+    // a new file in a folder the publisher copies would ship under a clean commit's name; ignored files do not count
+    let tracked = git(&["status", "--porcelain", "--untracked-files=no"]);
+    let shipped = git(&["status", "--porcelain", "--untracked-files=all", "--", "assets", "scripts"]);
+    let dirty = tracked.zip(shipped).map(|(t, s)| !t.is_empty() || s.lines().any(|l| l.starts_with("??")));
     let given = std::env::var("WF_BUILD_ID").ok().filter(|s| !s.trim().is_empty());
     let (id, time, kind) = match given {
         Some(id) => {
@@ -100,7 +104,7 @@ fn build_id() {
                 panic!("WF_BUILD_ID={id} names commit {h}, but this tree is at {head}");
             }
             if dirty != Some(false) {
-                panic!("WF_BUILD_ID={id}: the tree has uncommitted changes to tracked files; a published build is made from a commit");
+                panic!("WF_BUILD_ID={id}: the tree has uncommitted changes, or new files in assets/ or scripts/; a published build is made from a commit");
             }
             let stamp = stamp.to_string();
             (id, stamp, "published")

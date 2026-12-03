@@ -578,11 +578,5 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         None => (base, false),
     };
     let zoom = u.zoom.max(0.1);
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("blockpts_hint")));
-    let g = painter.layout_no_wrap(crate::cmds::fill(&text), egui::FontId::proportional(13.0), if warn { theme::WARN } else { theme::TEXT });
-    let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
-    painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
-    painter.galley(at, g, theme::TEXT);
-    theme::mark(ctx, "outline:hint", r);
+    theme::cursor_hint(ctx, "blockpts_hint", egui::pos2(c.x / zoom, c.y / zoom), crate::cmds::fill(&text), if warn { theme::WARN } else { theme::TEXT }, "outline:hint");
 }

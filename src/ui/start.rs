@@ -566,7 +566,8 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     y += ts * 1.25;
     theme::mark(ctx, "start:subtitle", p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, "Редактор карт для движка Source", egui::FontId::proportional(16.0), TEXT_DIM));
     y += 46.0;
-    let bh = 62.0;
+    // the emblem is as small as it gets: on a window shorter still (a large interface) the buttons get lower
+    let bh = ((full.bottom() - m * 0.55 - 8.0 - 24.0 - y) / buttons - 12.0).clamp(40.0, 62.0);
     let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     let primary_open = !s.recent.is_empty() || !wf;
     if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
@@ -858,7 +859,7 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         return;
     }
     let mut open = true;
-    egui::Window::new("О программе").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
+    crate::ui::theme::fit_window(ctx, egui::Window::new("О программе").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)), egui::Id::new("app_about")).show(ctx, |ui| {
         ui.set_width(540.0);
         ui.set_max_width(540.0);
         ui.horizontal(|ui| {
@@ -935,11 +936,14 @@ pub fn system(
         theme::setup(&ctx);
         u.icons = icons::load(&ctx);
         u.fonts_set = true;
+    } else if u.icons.stale(&ctx) {
+        u.icons = icons::load(&ctx);
     }
     if s.start {
-        if (ctx.zoom_factor() - settings.ui_scale).abs() > 1e-3 {
-            ctx.set_zoom_factor(settings.ui_scale);
-        }
+        // the start screen has no bars: its windows fit the whole window, at the zoom of this pass
+        theme::set_work_rect(ctx.content_rect());
+        super::textaudit::set_screen(ctx.content_rect(), theme::zoom(&ctx));
+        u.zoom = theme::zoom(&ctx);
         let rects = theme::take_marks(&ctx);
         screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
         u.over_ui = true;
@@ -956,7 +960,9 @@ pub fn system(
             "typing": u.typing,
             "egui_focused": ctx.input(|i| i.focused),
             "caret": ctx.text_edit_focused(),
+            "texts": super::textaudit::report(),
         });
+        super::geometry_report(&ctx, &mut actions.ui_report);
         if crate::input::port_only() {
             crate::ui::check_strip(&ctx, ctx.content_rect());
         }
@@ -972,6 +978,8 @@ pub fn system(
 pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, settings: &Settings, ready: bool, wf: bool) {
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
+        let bottom = ui.ctx().content_rect().bottom();
+        theme::fit_scroll(ui, "file_menu", bottom, |ui| {
         let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
             let key = super::keycap::menu(c);
             let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
@@ -1108,6 +1116,7 @@ pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, sett
             s.about = true;
             ui.close();
         }
+        });
     });
     theme::mark(ui.ctx(), "menu:Файл", m.response.rect);
 }

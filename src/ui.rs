@@ -495,6 +495,8 @@ pub fn add(app: &mut App) {
         .init_resource::<Problems>()
         .init_resource::<explain::Explain>()
         .init_resource::<terrain::SurfaceHover>()
+        .add_systems(PreUpdate, apply_ui_zoom.after(bevy_egui::EguiPreUpdateSet::InitContexts).before(bevy_egui::EguiPreUpdateSet::ProcessInput))
+        .add_systems(EguiPrimaryContextPass, zoom_watch.run_if(|| std::env::args().any(|a| a == "--control")))
         .add_systems(Update, terrain::hover.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, terrain::label.after(ui_system))
         .add_systems(EguiPrimaryContextPass, foliage::cursor_label.after(ui_system))
@@ -528,6 +530,84 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, (start::system.after(ui_system), files_win::system.after(start::system), newmap::system.after(start::system), buildset::system.after(ui_system), nogame::system.after(ui_system), bounds::system.after(ui_system), starter::system.after(ui_system), heightmap::system.after(ui_system), foreign::system.after(ui_system), leak::system.after(ui_system), ready::system.after(ui_system), cubemaps::system.after(ui_system), sendpack::system.after(ui_system), crate::lessons::system.after(start::system), guide::system.after(start::system)))
         .add_systems(Update, files_win::refresh.after(actions::run_actions));
 }
+
+/// Passes laid out at another zoom than the one the editor reads for them, for the control port.
+static ZOOM_GLITCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// «Размер интерфейса» put into egui before the input of the frame is read. `set_zoom_factor` waits for the next
+/// pass to begin, after bevy_egui has already turned the cursor into points at the old zoom: for that frame the
+/// pointer stood where the old layout had it. The cursor egui keeps from the last move is in points too, and a
+/// press without a move would land there; it is moved along to where the same window pixel is now.
+fn apply_ui_zoom(
+    mut q: Query<(Entity, &mut bevy_egui::EguiContext, &mut bevy_egui::input::EguiContextPointerPosition), With<bevy_egui::PrimaryEguiContext>>,
+    mut events: MessageWriter<bevy_egui::input::EguiInputEvent>,
+    settings: Res<Settings>,
+    cursor: Res<crate::input::Pointer>,
+    mut ui: Option<ResMut<UiState>>,
+) {
+    for (context, mut ctx, mut pointer) in &mut q {
+        let ctx = ctx.get_mut();
+        let old = ctx.zoom_factor();
+        let new = settings.ui_scale;
+        if (old - new).abs() <= 1e-3 {
+            continue;
+        }
+        ctx.options_mut(|o| o.zoom_factor = new);
+        if let Some(u) = ui.as_mut() {
+            u.zoom = new;
+        }
+        // with the cursor out of the window egui has no pointer to move
+        if cursor.pos.is_some() {
+            pointer.position = (pointer.position.to_vec2() * (old / new)).to_pos2();
+            events.write(bevy_egui::input::EguiInputEvent { context, event: egui::Event::PointerMoved(pointer.position) });
+        }
+        ZOOM_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The window, what a press would land on and every window shown, in window pixels, for the control port's
+/// checks of a large interface.
+pub(crate) fn geometry_report(ctx: &egui::Context, out: &mut serde_json::Value) {
+    let zoom = theme::zoom(ctx);
+    let px = |r: egui::Rect| [r.min.x * zoom, r.min.y * zoom, r.max.x * zoom, r.max.y * zoom];
+    out["zoom"] = serde_json::json!(zoom);
+    out["zoom_glitch_frames"] = serde_json::json!(ZOOM_GLITCH.load(std::sync::atomic::Ordering::Relaxed));
+    out["zoom_changes"] = serde_json::json!(ZOOM_CHANGES.load(std::sync::atomic::Ordering::Relaxed));
+    out["window_size"] = serde_json::json!([ctx.content_rect().width() * zoom, ctx.content_rect().height() * zoom]);
+    out["hit"] = ctx.viewport(|v| {
+        serde_json::json!({
+            "click": v.hits.click.map(|w| px(w.interact_rect)),
+            "drag": v.hits.drag.map(|w| px(w.interact_rect)),
+            "layer": v.hits.click.map(|w| format!("{:?}", w.layer_id.order)),
+        })
+    });
+    out["areas"] = ctx.memory(|m| {
+        let mut v: Vec<serde_json::Value> = m
+            .areas()
+            .visible_layer_ids()
+            .into_iter()
+            .filter(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground))
+            .filter_map(|l| m.area_rect(l.id).map(|r| (l, r)))
+            .filter(|(_, r)| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
+            .map(|(l, r)| serde_json::json!({"order": format!("{:?}", l.order), "id": format!("{:?}", l.id), "rect": px(r)}))
+            .collect();
+        v.sort_by_key(|a| a["id"].to_string());
+        serde_json::Value::Array(v)
+    });
+}
+
+/// Counts the passes where egui's pointer is not where the window's cursor is (only under `--control`).
+fn zoom_watch(mut contexts: EguiContexts, pointer: Res<crate::input::Pointer>) {
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    if let (Some(p), Some(c)) = (ctx.input(|i| i.pointer.latest_pos()), pointer.pos) {
+        if (p.to_vec2() * theme::zoom(ctx) - egui::vec2(c.x, c.y)).length() > 1.0 {
+            ZOOM_GLITCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Times «Размер интерфейса» reached egui, for the control port.
+static ZOOM_CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Clicks in the view mean something only while a map is open, not on the start screen.
 fn map_open(ed: Option<Res<crate::editor::Editor>>, s: Res<crate::app::Session>) -> bool {
@@ -2722,12 +2802,11 @@ fn ui_system(
         theme::setup(&ctx);
         ui_st.icons = icons::load(&ctx);
         ui_st.fonts_set = true;
-    }
-    if (ctx.zoom_factor() - settings.ui_scale).abs() > 1e-3 {
-        ctx.set_zoom_factor(settings.ui_scale);
+    } else if ui_st.icons.stale(&ctx) {
+        ui_st.icons = icons::load(&ctx);
     }
     // the 3D view works in window pixels, the interface in points
-    let zoom = ctx.zoom_factor();
+    let zoom = theme::zoom(&ctx);
     let u = &mut *ui_st;
     u.simple = settings.simple;
     let simple = u.simple;
@@ -2797,9 +2876,11 @@ fn ui_system(
             let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
-                // a large interface on a small screen leaves less height than the list of places takes
+                // a large interface on a small screen leaves less height than the list of places takes;
+                // the bookmarks and «Запомнить вид» below stay in sight
                 let tall = (ui.ctx().content_rect().height() - 140.0).max(160.0);
-                egui::ScrollArea::vertical().id_salt("places_menu").max_height(tall).show(ui, |ui| {
+                let room = (ui.ctx().content_rect().bottom() - 110.0 - ui.cursor().top() - 8.0).max(120.0);
+                egui::ScrollArea::vertical().id_salt("places_menu").max_height(tall.min(room)).show(ui, |ui| {
                     for (key, _, _) in &places.0 {
                         let r = ui.button(crate::place_label(key));
                         theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
@@ -2862,6 +2943,8 @@ fn ui_system(
             theme::mark(ui.ctx(), "menu:Слои", m.0.rect);
             let m = ui.menu_button("Вид", |ui| {
                 ui.set_min_width(260.0);
+                let bottom = ui.ctx().content_rect().bottom();
+                theme::fit_scroll(ui, "view_menu", bottom, |ui| {
                 theme::section(ui, "Растительность");
                 let mut d = settings.foliage_distance;
                 if ui.add(egui::Slider::new(&mut d, 0.0..=16000.0).step_by(250.0).suffix(" ед.")).on_hover_text("Деревья и кусты дальше не рисуются; 0 — все").changed() {
@@ -2929,6 +3012,7 @@ fn ui_system(
                     actions.push(Action::Show { ids: None });
                     ui.close();
                 }
+                });
             });
             theme::mark(ui.ctx(), "menu:Вид", m.response.rect);
             let m = ui.menu_button("2D", |ui| {
@@ -3225,6 +3309,7 @@ fn ui_system(
 
     u.extra.marks.insert("status", status_r.response.rect);
     theme::set_work_rect(egui::Rect::from_x_y_ranges(ctx.content_rect().x_range(), top_r.response.rect.bottom()..=status_r.response.rect.top()));
+    textaudit::set_screen(ctx.content_rect(), theme::zoom(&ctx));
 
     // tool strip
     let tools_r = egui::Panel::left("tools").exact_size(if simple { 88.0 } else { 78.0 }).resizable(false).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(0, 6))).show(&mut root, |ui| {
@@ -3394,7 +3479,7 @@ fn ui_system(
     }
 
     // right panel
-    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=760.0).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
+    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=(ctx.content_rect().width() - 400.0).clamp(300.0, 760.0)).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
         if view.mode == crate::modes::Mode::Opt {
             let cur = if u.tab == Tab::Opt { 0 } else { 1 };
@@ -3419,7 +3504,13 @@ fn ui_system(
         }
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
-        tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex);
+        // a tall tool card on a short window (a large interface) scrolls, so the catalogue under it keeps room
+        // for its header and a row of models; above 640 points the cards are laid out as they always were
+        let room = ui.available_height();
+        // the plants card scrolls by itself
+        let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
+        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
+        theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();
             let playing = sounds.playing.as_ref().map(|p| p.0.clone());
@@ -3436,14 +3527,16 @@ fn ui_system(
         prefabs::dialog(ui.ctx(), u, &mut actions);
         things::cursor_hint(ui.ctx(), u);
         if u.tool == Tool::Block {
-            prop::frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+            theme::fit_scroll(ui, "block_card", bottom, |ui| {
+                prop::frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+                });
             });
             ui.add_space(6.0);
         }
         if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {
-            decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions);
+            theme::fit_scroll(ui, "decal_card", bottom, |ui| decal::card(ui, u, &mut face_ui, &lib.vfs, &mut actions));
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
@@ -3660,7 +3753,7 @@ fn ui_system(
     }
     if mm.show {
         let mut open = true;
-        egui::Window::new("Карта сверху").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size([560.0, 560.0]).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
+        egui::Window::new("Карта сверху").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(theme::fit_size([560.0, 560.0])).resizable(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
             ui.horizontal(|ui| {
                 if mm.busy || mm.queued {
                     ui.spinner();
@@ -3859,7 +3952,7 @@ fn ui_system(
         } else {
             "Сборка не удалась"
         };
-        egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).collapsible(true).resizable(true).default_width(520.0).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-360.0, -40.0)).show(&ctx, |ui| {
+        egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).collapsible(true).resizable(true).default_width(520.0_f32.min(ctx.content_rect().width() - 380.0).max(240.0)).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-360.0, -40.0)).show(&ctx, |ui| {
             let lines = b.proc.lines();
             if running {
                 ui.horizontal(|ui| {
@@ -3949,7 +4042,7 @@ fn ui_system(
     }
     if settings.layers_pinned && !simple && ready {
         let mut open = true;
-        egui::Window::new("Слои").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("layers_pinned")).open(&mut open).resizable(false).collapsible(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)).show(&ctx, |ui| {
+        crate::ui::theme::fit_window(&ctx, egui::Window::new("Слои").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("layers_pinned")).open(&mut open).resizable(false).collapsible(true).default_pos(view_rect.left_top() + egui::vec2(12.0, 12.0)), egui::Id::new("layers_pinned")).show(&ctx, |ui| {
             layers_list(ui, &view, &ents, &mut actions);
         });
         if !open {
@@ -4037,9 +4130,9 @@ fn ui_system(
             "playing": sounds.playing.as_ref().map(|p| p.0.clone()),
             "palette": u.extra.palette.as_ref().map(|p| p.query.clone()),
             "menu": u.extra.ctx.as_ref().map(|m| match m.target {
-                extra::CtxTarget::Things => serde_json::json!({"target": "things", "at": [m.at.x, m.at.y]}),
-                extra::CtxTarget::Structure => serde_json::json!({"target": "structure", "at": [m.at.x, m.at.y]}),
-                extra::CtxTarget::Ground(p) => serde_json::json!({"target": "ground", "at": [m.at.x, m.at.y], "point": to_source(p)}),
+                extra::CtxTarget::Things => serde_json::json!({"target": "things", "at": [m.at.x * zoom, m.at.y * zoom]}),
+                extra::CtxTarget::Structure => serde_json::json!({"target": "structure", "at": [m.at.x * zoom, m.at.y * zoom]}),
+                extra::CtxTarget::Ground(p) => serde_json::json!({"target": "ground", "at": [m.at.x * zoom, m.at.y * zoom], "point": to_source(p)}),
             }),
             "finder": finder.active().then(|| serde_json::json!({"label": finder.label, "keys": finder.keys, "count": finder.ids.len(), "cur": finder.cur, "sites": u.extra.finder_sites})),
             "problems": problems.items.len(),
@@ -4062,6 +4155,8 @@ fn ui_system(
         actions.ui_report["keys_now"] = keypanel::json(&u.keys_now, settings.keys_panel);
         actions.ui_report["bind"] = keybind::json(&u.extra.bind, &settings);
         actions.ui_report["texts"] = textaudit::report();
+        actions.ui_report["ui_scale"] = serde_json::json!(settings.ui_scale);
+        geometry_report(&ctx, &mut actions.ui_report);
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         actions.ui_report["tool_mode"] = serde_json::json!(mode);
         actions.ui_report["cat_rows"] = serde_json::json!(cat_rows);

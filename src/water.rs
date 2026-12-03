@@ -707,10 +707,10 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
     if !d.armed {
         return;
     }
-    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 210.0, r.top() + 12.0));
+    let (pos, w) = theme::over_view(view, 420.0);
     egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(w);
             ui.label(egui::RichText::new("Создать воду").strong());
             ui.label(theme::dim(crate::cmds::fill("Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.")));
             ui.horizontal(|ui| {

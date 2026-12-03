@@ -105,8 +105,37 @@ fn walk(s: &egui::Shape, clip: egui::Rect, want: bool, out: &mut Painted) {
     }
 }
 
+static SCREEN: Mutex<Option<(egui::Rect, f32)>> = Mutex::new(None);
+
+/// The window in points, as the pass that painted the texts laid it out, and its window pixels per point: the
+/// report gives rects in window pixels, as the marks.
+pub fn set_screen(r: egui::Rect, zoom: f32) {
+    *SCREEN.lock().unwrap() = Some((r, zoom));
+}
+
+fn zoom() -> f32 {
+    SCREEN.lock().unwrap().map_or(1.0, |s| s.1)
+}
+
+/// Shown text running past the window: a box drawn bigger than the window (a window taller than the work area,
+/// a hint at the edge) clips it to itself, not to the screen, so the side audit never sees it.
+fn offscreen(texts: &[Text], screen: egui::Rect) -> Vec<Value> {
+    texts
+        .iter()
+        .filter(|t| t.clip.is_finite() && t.rect.is_finite())
+        .map(|t| (t, t.rect.intersect(t.clip)))
+        .filter(|(_, v)| v.width() > SLACK && v.height() > SLACK)
+        .filter(|(_, v)| v.right() > screen.right() + SLACK || v.bottom() > screen.bottom() + SLACK || v.left() < screen.left() - SLACK || v.top() < screen.top() - SLACK)
+        .map(|(t, v)| json!({"text": t.text, "rect": r4(v), "screen": r4(screen)}))
+        .collect()
+}
+
 fn audit_painted(p: &Painted) -> Value {
     let mut v = audit_with(&p.texts, &p.covers);
+    let screen = SCREEN.lock().unwrap().map(|s| s.0);
+    if let Some(s) = screen {
+        v["offscreen"] = json!(offscreen(&p.texts, s));
+    }
     v["lines"] = json!(p.lines);
     v["lines_full"] = json!(p.full);
     v
@@ -154,7 +183,8 @@ fn audit_with(texts: &[Text], covers: &[(usize, egui::Rect)]) -> Value {
 }
 
 fn r4(r: egui::Rect) -> [f32; 4] {
-    [r.left().round(), r.top().round(), r.right().round(), r.bottom().round()]
+    let z = zoom();
+    [(r.left() * z).round(), (r.top() * z).round(), (r.right() * z).round(), (r.bottom() * z).round()]
 }
 
 #[cfg(test)]

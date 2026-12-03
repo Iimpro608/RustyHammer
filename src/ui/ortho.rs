@@ -187,7 +187,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
         let h = (view_rect.height() * 0.42).clamp(200.0, 420.0);
         let pos = egui::pos2(view_rect.left() + 12.0 + k as f32 * (w + 8.0), view_rect.bottom() - h - 44.0);
         let mut open = true;
-        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
+        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size(crate::ui::theme::fit_size([w, h])).default_pos(pos).collapsible(true);
         if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
             win = win.current_pos(pos);
         }

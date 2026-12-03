@@ -338,6 +338,15 @@ pub struct IconSet {
     pub tex: HashMap<&'static str, egui::TextureHandle>,
     pub dir: Option<PathBuf>,
     pub errors: Vec<String>,
+    /// Screen pixels per point the drawings were rasterized for.
+    pub ppp: f32,
+}
+
+impl IconSet {
+    /// Rasterized for another scale than the interface is drawn at now: load them again, or they blur.
+    pub fn stale(&self, ctx: &egui::Context) -> bool {
+        (self.ppp - ctx.pixels_per_point()).abs() > 0.01
+    }
 }
 
 /// Where `assets/icons` is: WF_ICONS, beside the program or any folder above it (cargo's target folder sits
@@ -357,15 +366,20 @@ pub fn icon_dir() -> Option<PathBuf> {
     c.iter().find(|d| d.join("README").is_file()).or_else(|| c.iter().find(|d| d.is_dir())).cloned()
 }
 
+/// Side of an icon's raster at 100 %; a larger interface gets as many more pixels.
 const RASTER: u32 = 64;
 
-fn load_svg(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+fn raster_for(ppp: f32) -> u32 {
+    ((RASTER as f32 * ppp.max(1.0)).round() as u32).min(RASTER * 4)
+}
+
+fn load_svg(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
     let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
     let size = tree.size();
-    let mut pm = resvg::tiny_skia::Pixmap::new(RASTER, RASTER).ok_or("pixmap")?;
-    let s = (RASTER as f32 / size.width()).min(RASTER as f32 / size.height());
+    let mut pm = resvg::tiny_skia::Pixmap::new(side, side).ok_or("pixmap")?;
+    let s = (side as f32 / size.width()).min(side as f32 / size.height());
     resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
-    Ok(egui::ColorImage::from_rgba_premultiplied([RASTER as usize, RASTER as usize], pm.data()))
+    Ok(egui::ColorImage::from_rgba_premultiplied([side as usize, side as usize], pm.data()))
 }
 
 pub(crate) fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
@@ -379,14 +393,15 @@ pub(crate) fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
 }
 
 pub fn load(ctx: &egui::Context) -> IconSet {
-    let mut set = IconSet { dir: icon_dir(), ..Default::default() };
+    let mut set = IconSet { dir: icon_dir(), ppp: ctx.pixels_per_point(), ..Default::default() };
+    let side = raster_for(set.ppp);
     let Some(dir) = set.dir.clone() else { return set };
     for icon in Icon::ALL {
         let id = icon.id();
         let svg = dir.join(format!("{id}.svg"));
         let png = dir.join(format!("{id}.png"));
         let r = if svg.is_file() {
-            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| load_svg(&b)).map_err(|e| format!("{}: {e}", svg.display()))
+            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| load_svg(&b, side)).map_err(|e| format!("{}: {e}", svg.display()))
         } else if png.is_file() {
             std::fs::read(&png).map_err(|e| e.to_string()).and_then(|b| load_png(&b)).map_err(|e| format!("{}: {e}", png.display()))
         } else {
@@ -1226,7 +1241,7 @@ mod tests {
             if id.starts_with('_') {
                 continue;
             }
-            if let Err(err) = super::load_svg(&std::fs::read(e.path()).unwrap()) {
+            if let Err(err) = super::load_svg(&std::fs::read(e.path()).unwrap(), super::RASTER) {
                 bad.push(format!("{name}: {err}"));
             }
             if !ids.contains(id) {

@@ -38,6 +38,9 @@ pub enum Cmd {
     Hollow,
     MergeBrushes,
     SubtractBrush,
+    JoinBrushes,
+    ReachBrush,
+    EdgeStrip,
     ToWorld,
     TieEntity,
     Undo,
@@ -213,6 +216,9 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::SubtractBrush, id: "brush.subtract", label: "Вычесть блок из остальных", words: "вычесть вырезать проём дыра subtract carve hole", icon: Icon::KindBlock, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::JoinBrushes, id: "brush.join", label: "Состыковать блоки: встык, без нахлёста", words: "состыковать стык встык сварка сварить соединить примкнуть подогнать развилка развязка перекрёсток дороги нахлёст обрезать join weld fit junction fork", icon: Icon::Join, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::ReachBrush, id: "brush.reach", label: "Дотянуть блок до другого: вытянуть гранью и поставить встык", words: "дотянуть вытянуть продлить удлинить достать дотянуть до стены упереть примкнуть стык встык extend reach stretch", icon: Icon::Reach, need: Need::Sel, keys: &[], hammer: None },
+    Def { cmd: Cmd::EdgeStrip, id: "brush.edge_strip", label: "Полоса вдоль края: тротуар, ограждение, вторая полоса", words: "полоса край вдоль тротуар бордюр ограждение отбойник обочина кайма вторая полоса дорога кромка пешеходная strip edge sidewalk pavement curb barrier border lane", icon: Icon::EdgeStrip, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::ToWorld, id: "brush.to_world", label: "Блоки в мир", words: "мир worldspawn отвязать move to world", icon: Icon::AlignWorld, need: Need::Sel, keys: &[], hammer: Some(&[ctrl_shift(K::KeyW)]) },
     Def { cmd: Cmd::TieEntity, id: "brush.tie", label: "Блоки в сущность (func_detail)", words: "привязать сущность деталь tie entity func_detail", icon: Icon::Group, need: Need::Sel, keys: &[], hammer: Some(&[ctrl(K::KeyT)]) },
     Def { cmd: Cmd::ToolTerrain, id: "tool.terrain", label: "Рельеф: лепить землю", words: "рельеф земля холм яма поднять опустить сгладить выровнять шум краска кисть terrain sculpt displacement", icon: Icon::ToolTerrain, need: Need::Map, keys: &[], hammer: None },
@@ -784,6 +790,16 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Hollow => Action::Brush(crate::brushes::BrushReq { op: "hollow".into(), ..Default::default() }),
         Cmd::MergeBrushes => Action::Brush(crate::brushes::BrushReq { op: "merge".into(), ..Default::default() }),
         Cmd::SubtractBrush => Action::Brush(crate::brushes::BrushReq { op: "subtract".into(), ..Default::default() }),
+        Cmd::JoinBrushes => Action::Brush(crate::brushes::BrushReq { op: "join".into(), ..Default::default() }),
+        Cmd::ReachBrush => Action::Brush(crate::brushes::BrushReq { op: "reach".into(), ..Default::default() }),
+        Cmd::EdgeStrip => {
+            // a road takes a band in its record; any other block a strip along its longest outer edge
+            let road = world.get_resource::<crate::brushes::BrushView>().and_then(|v| v.road.as_ref().map(|r| r.rec));
+            match road {
+                Some(rec) => Action::Shape(crate::shape::ShapeReq { op: "band_add".into(), rec: Some(rec), left: Some(false), ..Default::default() }),
+                None => Action::Brush(crate::brushes::BrushReq { op: "edge_strip".into(), side: Some(0), ..Default::default() }),
+            }
+        }
         Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
         Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
         Cmd::Copy => Action::Copy { ids: None },
@@ -859,7 +875,7 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.

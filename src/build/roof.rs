@@ -37,9 +37,21 @@ pub struct Roof {
     pub attic: String,
     /// Windows, hatches and dormers in its slopes.
     pub holes: Vec<RoofHole>,
+    /// Own glass of its windows and dormers, and an own face for a dormer's front round its window; empty: the
+    /// ready glass, and the front as the gables outside.
+    pub glass: String,
+    pub frame: String,
 }
 
 impl Roof {
+    pub fn glass_mat(&self) -> &str {
+        if self.glass.is_empty() { roofhole::GLASS } else { &self.glass }
+    }
+
+    pub fn frame_mat(&self) -> &str {
+        if self.frame.is_empty() { &self.out } else { &self.frame }
+    }
+
     /// Where opening `h` is wanted in plan (before it is kept inside its slope).
     pub fn hole_at(&self, h: &RoofHole) -> V2 {
         roofhole::at_fraction(&self.rect, h.fx, h.fy)
@@ -578,11 +590,11 @@ fn pieces(r: &Roof, slopes: Vec<Slope>, start: usize) -> Result<Vec<Vec<SideSpec
                 // a pane per piece of the hole, so its corners are its neighbours'
                 "window" => {
                     for c in inside {
-                        out.push(prune(roofhole::pane(&c.iter().map(|q| q.0).collect::<Vec<_>>(), *under, p.top))?);
+                        out.push(prune(roofhole::pane(&c.iter().map(|q| q.0).collect::<Vec<_>>(), *under, p.top, r.glass_mat()))?);
                     }
                 }
                 "dormer" => {
-                    let m = roofhole::DormerMats { roof: &r.roof, under: &under_mat, edge: &r.edge, out: &r.out, inn: &inn_mat };
+                    let m = roofhole::DormerMats { roof: &r.roof, under: &under_mat, edge: &r.edge, out: &r.out, inn: &inn_mat, glass: r.glass_mat(), frame: r.frame_mat() };
                     for b in roofhole::dormer(p, h, *under, lift, r.pitch, &m)? {
                         out.push(prune(b)?);
                     }
@@ -704,7 +716,7 @@ mod tests {
             out: "O".into(),
             inn: "I".into(),
             attic: String::new(),
-            holes: vec![],
+            holes: vec![], glass: String::new(), frame: String::new(),
         }
     }
 

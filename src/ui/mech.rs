@@ -522,12 +522,28 @@ pub fn brush_first(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed
         Kind::Spin => spin_card(ui, u, actions, id, &h),
         _ => brush_mech(ui, u, actions, id, &h, v),
     }
+    if matches!(kind, Kind::Door | Kind::Button | Kind::Mover | Kind::Spin) {
+        look_row(ui, actions, v, if matches!(kind, Kind::Door) { "Створка" } else { "Вид" });
+    }
     if matches!(kind, Kind::Door | Kind::Mover | Kind::Spin | Kind::Breakable) {
         count_block(ui, u, actions, ed, id, &h);
     }
     links(ui, u, actions, ed, id, &h);
     theme::rule(ui);
     true
+}
+
+/// Ready looks for a moving thing's blocks: a door's leaf, a lift's platform, a button.
+pub const LOOKS: [(&str, &str); 4] = [("Доски", "WOOD/WOODWALL003A"), ("Брус", "WOOD/WOODBEAM001A"), ("Металл", "METAL/METALWALL001A"), ("Стекло", mech::GLASS_LOOK)];
+
+/// The material of every side of the thing's blocks: ready ones and any from the material window.
+fn look_row(ui: &mut egui::Ui, actions: &mut Actions, v: &crate::brushes::BrushView, label: &str) {
+    let first = v.mats.first().map(|(m, _)| m.as_str()).unwrap_or("");
+    let cur = if v.mats.iter().all(|(m, _)| m.eq_ignore_ascii_case(first)) { first } else { "" };
+    let tip = crate::cmds::fill("Все стороны его блоков получат этот материал; как он двигается, не меняется. {key:edit.undo} — назад");
+    if let Some(k) = super::matrow::row(ui, label, "mech:look", &LOOKS, cur, &tip, |n| Action::Mech(MechReq::Look { material: n })) {
+        actions.push(Action::Mech(MechReq::Look { material: LOOKS[k].1.into() }));
+    }
 }
 
 /// Under the card of plain blocks: make them a mechanism.
@@ -917,15 +933,14 @@ fn breakable(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         ui.label(theme::faint("точнее:"));
         number(ui, &mut u.mech, actions, id, "health", health, 1.0..=10000.0, "", "Сколько урона выдержит; удар монтировкой — около 25");
     });
-    let glass_look = v.mats.iter().all(|(m, _)| {
-        let m = m.to_ascii_lowercase();
-        m.contains("glass") || m.contains("window")
-    });
-    if code == 0 && !glass_look {
-        let r = ui.button("Сделать похожим на стекло").on_hover_text("Все стороны получат прозрачное оконное стекло");
-        named(ui, "mech:break:glasslook", &r);
-        if r.clicked() {
-            actions.push(Action::Mech(MechReq::Look { material: mech::GLASS_LOOK.into() }));
+    if code == 0 {
+        // the sides' one material, when they share it, lights its chip
+        let first = v.mats.first().map(|(m, _)| m.as_str()).unwrap_or("");
+        let cur = if v.mats.iter().all(|(m, _)| m.eq_ignore_ascii_case(first)) { first } else { "" };
+        let ready: Vec<(&str, &str)> = std::iter::once((crate::build::roofhole::GLASSES[0].0, mech::GLASS_LOOK)).chain(crate::build::roofhole::GLASSES[1..].iter().copied()).collect();
+        let tip = crate::cmds::fill("Все стороны блока получат это стекло. {key:edit.undo} — назад");
+        if let Some(k) = super::matrow::row(ui, "Стекло", "mech:break:glass", &ready, cur, &tip, |n| Action::Mech(MechReq::Look { material: n })) {
+            actions.push(Action::Mech(MechReq::Look { material: ready[k].1.into() }));
         }
     }
     let back = crate::mechfix::Restore::of(h);

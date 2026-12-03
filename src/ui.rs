@@ -3447,7 +3447,7 @@ fn ui_system(
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
-            prop::scroll(ui, "build", "build:view", |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs)));
+            prop::scroll(ui, "build", "build:view", |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs), &mut actions));
             if std::mem::take(&mut build_ui.want_ladder) {
                 actions.tool_req = Some(ToolReq::Ladder);
             }

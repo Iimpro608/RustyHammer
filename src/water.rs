@@ -46,6 +46,9 @@ pub struct WaterReq {
     /// draw: arm or disarm drawing a new water rectangle.
     #[serde(default)]
     pub on: Option<bool>,
+    /// material: the one water material of the whole map.
+    #[serde(default)]
+    pub material: Option<String>,
 }
 
 /// What the card shows about a selection made only of water.
@@ -63,6 +66,9 @@ pub struct WaterView {
     pub open_at: Vec<[f64; 3]>,
     /// Set when the water was made by points («Река по точкам»).
     pub shape: Option<crate::shape::CardInfo>,
+    /// The map's water material, and the ground paints a bank can take: (texture, name).
+    pub material: String,
+    pub paints: Vec<(String, String)>,
 }
 
 /// Drawing new water: armed by «Создать воду», a drag on the ground gives the rectangle.
@@ -76,11 +82,13 @@ pub struct WaterDraw {
     pub start: Option<[f64; 3]>,
     pub cur: Option<[f64; 3]>,
     pub last: Option<String>,
+    /// The look picked while the map has no water yet: its first water takes it.
+    pub look: Option<String>,
 }
 
 impl Default for WaterDraw {
     fn default() -> Self {
-        Self { armed: false, depth: 128.0, level: None, rim: None, start: None, cur: None, last: None }
+        Self { armed: false, depth: 128.0, level: None, rim: None, start: None, cur: None, last: None, look: None }
     }
 }
 
@@ -273,7 +281,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
             "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
         ));
     }
-    Some(WaterView { first: ids.first().copied(), count: ids.len(), level, bottom, size, warnings, open_at, shape: None })
+    Some(WaterView { first: ids.first().copied(), count: ids.len(), level, bottom, size, warnings, open_at, shape: None, ..Default::default() })
 }
 
 /// Lowest ground along the edge of a rectangle (every 32 units), probing from `from` down.
@@ -377,10 +385,30 @@ fn select(world: &mut World, ids: Vec<u64>) {
     let _ = crate::brushes::op(world, BrushReq { op: "select".into(), ids: Some(ids), ..Default::default() });
 }
 
+/// Every water side of a water brush in material `m`.
+fn recolour(t: &str, m: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    for l in t.split_inclusive('\n') {
+        let body = l.trim_start();
+        match body.strip_prefix("\"material\" \"").and_then(|r| r.split_once('"')) {
+            // a water brush may carry other faces too: only its water changes
+            Some((old, rest)) if crate::layers::of_world(old) == crate::layers::Layer::Water => {
+                out.push_str(&l[..l.len() - body.len()]);
+                out.push_str(&format!("\"material\" \"{m}\"{rest}"));
+            }
+            _ => out.push_str(l),
+        }
+    }
+    out
+}
+
 /// The map's water material: the one most of its water brushes show on top.
 pub(crate) fn water_material(world: &World) -> String {
-    let b = world.resource::<Brushes>();
-    let ed = world.resource::<Editor>();
+    material_of(world.resource::<Brushes>(), world.resource::<Editor>(), world.get_resource::<WaterDraw>().and_then(|d| d.look.as_deref()))
+}
+
+/// The same from the brushes; `first` is the material picked for the first water of a map that has none.
+pub(crate) fn material_of(b: &Brushes, ed: &Editor, first: Option<&str>) -> String {
     let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (id, i) in &b.info {
         if !i.geo.water || i.geo.disp {
@@ -389,13 +417,13 @@ pub(crate) fn water_material(world: &World) -> String {
         let Some(t) = ed.doc.solid(*id) else { continue };
         for l in t.lines() {
             if let Some(m) = l.trim().strip_prefix("\"material\" \"").and_then(|r| r.strip_suffix('"')) {
-                if !m.to_ascii_uppercase().starts_with("TOOLS/") {
+                if crate::layers::of_world(m) == crate::layers::Layer::Water {
                     *n.entry(m.to_string()).or_default() += 1;
                 }
             }
         }
     }
-    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).unwrap_or_else(|| FALLBACK_MATERIAL.into())
+    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).unwrap_or_else(|| first.unwrap_or(FALLBACK_MATERIAL).into())
 }
 
 pub fn box_text(sid: u64, side_ids: &[u64], lo: [f64; 3], hi: [f64; 3], top: &str, nl: &str) -> String {
@@ -551,6 +579,51 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
                 d.depth = dep.max(MIN_DEPTH);
             }
             info(world)
+        }
+        "material" => {
+            // the engine shows one water height and reflection at a time and pays for every water material
+            // a map has: the editor keeps one for all of its water
+            let m = crate::vfs::normalize(r.material.as_deref().ok_or("material")?.trim().trim_end_matches(".vmt")).to_ascii_lowercase();
+            if m.is_empty() || m.contains(['"', '\n']) {
+                return Err("нет такого материала".into());
+            }
+            // the editor tells water by its material's name, as the rest of the map is read
+            if crate::layers::of_world(&m) != crate::layers::Layer::Water {
+                return Err("это не вода: выберите материал воды (в его имени есть water)".into());
+            }
+            crate::brushes::ensure_material(world, &m);
+            let solids = {
+                let b = world.resource::<Brushes>();
+                let ed = world.resource::<Editor>();
+                let mut out = Vec::new();
+                let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| i.geo.water && !i.geo.disp).map(|(id, _)| *id).collect();
+                ids.sort_unstable();
+                for id in ids {
+                    let Some(t) = ed.doc.solid(id) else { continue };
+                    let new = recolour(t, &m);
+                    if new != t {
+                        out.push((id, Some(new), ed.doc.solid_owner(id).cloned().ok_or("owner")?));
+                    }
+                }
+                out
+            };
+            if solids.is_empty() {
+                let none = !world.resource::<Brushes>().info.values().any(|i| i.geo.water && !i.geo.disp);
+                if none {
+                    world.resource_mut::<WaterDraw>().look = Some(m.clone());
+                    let mut v = info(world)?;
+                    v["material"] = json!(m);
+                    v["changed"] = json!(0);
+                    return Ok(v);
+                }
+                return Err("вся вода карты уже такая".into());
+            }
+            let n = solids.len();
+            editor::apply_mixed_stroke(world, "Материал воды", vec![], solids, None)?;
+            let mut v = info(world)?;
+            v["material"] = json!(m);
+            v["changed"] = json!(n);
+            Ok(v)
         }
         "info" => info(world),
         other => Err(format!("unknown water op {other}")),
@@ -799,6 +872,52 @@ pub(crate) fn settled(ui: &egui::Ui, name: &str, r: &egui::Response, v: &mut f64
     false
 }
 
+/// Ready looks of water; the engine takes one for the whole map.
+pub const LOOKS: [(&str, &str); 4] = [("Обычная", "nature/water_coast01"), ("Чистая", "nature/water_canals_water_clear"), ("Мутная", "nature/water_canals_water_murky"), ("Тёмная", "nature/sewer_waterdarkfog")];
+
+/// The water's look: one material for every water of the map, said so on the row.
+pub(crate) fn look_row(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, cur: &str) {
+    let tip = crate::cmds::fill("Меняется у всей воды карты сразу. {key:edit.undo} — назад");
+    let then = |n: String| Action::Water(WaterReq { op: "material".into(), material: Some(n), ..Default::default() });
+    if let Some(k) = crate::ui::matrow::row(ui, "Вода", "water:look", &LOOKS, cur, &tip, then) {
+        actions.push(Action::Water(WaterReq { op: "material".into(), material: Some(LOOKS[k].1.into()), ..Default::default() }));
+    }
+    ui.label(theme::faint("Вид воды один на всю карту: выбор меняет всю воду."));
+}
+
+/// The ground paint of the bank and the bed: the editor's pick or one of the ground's own paints.
+fn bank_paint(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView, s: &crate::shape::CardInfo) {
+    if let Some(m) = bank_combo(ui, &w.paints, s.paint.as_deref()) {
+        actions.push(Action::Shape(crate::shape::ShapeReq { op: "set".into(), rec: Some(s.rec), part: Some("bank".into()), material: Some(m), ..Default::default() }));
+    }
+}
+
+/// The bank paint among the ground's `paints` (texture, name); `cur` None is the editor's pick. Returns the
+/// paint chosen, empty for the editor's pick.
+pub(crate) fn bank_combo(ui: &mut egui::Ui, paints: &[(String, String)], cur: Option<&str>) -> Option<String> {
+    let name = |tex: &str| paints.iter().find(|(t, _)| t.eq_ignore_ascii_case(tex)).map_or_else(|| crate::ui::matrow::short(tex), |(_, n)| n.clone());
+    let shown = cur.map_or_else(|| "сам подберу".to_string(), name);
+    let mut pick: Option<String> = None;
+    let c = egui::ComboBox::from_id_salt("shape_paint").selected_text(shown).width(160.0).show_ui(ui, |ui| {
+        let r = ui.selectable_label(cur.is_none(), "сам подберу").on_hover_text("Земля без травы из красок этой земли: грязь, песок, гравий");
+        theme::mark(ui.ctx(), "shape:paint:auto", r.rect);
+        if r.clicked() && cur.is_some() {
+            pick = Some(String::new());
+        }
+        for (k, (tex, n)) in paints.iter().enumerate() {
+            let on = cur.is_some_and(|p| p.eq_ignore_ascii_case(tex));
+            let r = ui.selectable_label(on, n).on_hover_text(tex.as_str());
+            theme::mark(ui.ctx(), format!("shape:paint:{k}"), r.rect);
+            if r.clicked() && !on {
+                pick = Some(tex.clone());
+            }
+        }
+    });
+    theme::mark(ui.ctx(), "shape:paint", c.response.rect);
+    c.response.on_hover_text("Чем покрашена земля у воды. Это краски самой земли, как у кисти «Краска»");
+    pick
+}
+
 /// The card's part for water made by points: its own width, depth, bank and level, each a rebuild.
 fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView, s: &crate::shape::CardInfo) {
     let set = |actions: &mut crate::actions::Actions, r: crate::shape::ShapeReq| actions.push(Action::Shape(crate::shape::ShapeReq { op: "set".into(), ..r }));
@@ -839,6 +958,9 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
             }
         });
         ui.end_row();
+        ui.label("Берег и дно");
+        bank_paint(ui, actions, w, s);
+        ui.end_row();
         ui.label("Уровень воды");
         ui.horizontal(|ui| {
             let mut v = ui.ctx().data(|d| d.get_temp::<f64>(egui::Id::new("shape_level").with("typed"))).unwrap_or(w.level);
@@ -859,6 +981,7 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
         });
         ui.end_row();
     });
+    look_row(ui, actions, &w.material);
     ui.add_space(4.0);
     let b = ui.button("Править точки").on_hover_text(crate::cmds::fill("Вид сверху на всю воду: точки можно тащить, {mouse:left} по линии — новая точка"));
     theme::mark(ui.ctx(), "shape:points", b.rect);
@@ -935,6 +1058,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
             }
         }
     });
+    look_row(ui, actions, &w.material);
     if let Some([sx, sy]) = w.size {
         theme::section(ui, "Размер");
         ui.horizontal(|ui| {

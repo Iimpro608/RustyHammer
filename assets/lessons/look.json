@@ -3,6 +3,7 @@
   "title": "Осмотреться",
   "about": "Повернуть вид, полетать над картой и подлететь к вещи",
   "minutes": 2,
+  "part": "Первые шаги",
   "picture": "view_tour",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [

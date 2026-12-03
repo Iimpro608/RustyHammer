@@ -3,6 +3,7 @@
   "title": "Поставить и подвинуть вещь",
   "about": "Бочка из каталога, перенос и фонарь рядом",
   "minutes": 4,
+  "part": "Первые шаги",
   "picture": "tool_place",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "tools": ["tool.place", "tool.light"],

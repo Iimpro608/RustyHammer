@@ -3,6 +3,7 @@
   "title": "Дверь, кнопка и связь",
   "about": "Блок становится дверью, другой — кнопкой; кнопка открывает дверь в игре",
   "minutes": 4,
+  "part": "Механизмы",
   "picture": "kind_block",
   "map": { "size": "small", "ground": "dirt", "time": "day" },
   "setup": [

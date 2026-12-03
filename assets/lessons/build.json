@@ -3,6 +3,7 @@
   "title": "Стена, комната и дом",
   "about": "Стена, комната, дверь, окно, крыша, лестница и ограда",
   "minutes": 6,
+  "part": "Строить дом",
   "picture": "build_room",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "tools": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"],
@@ -62,5 +63,5 @@
     "«Крыша», «Лестница» к двери и «Ограда»"
   ],
   "guide": ["build.wall", "build.room", "build.opening", "build.roof", "build.stairs"],
-  "next": "blocks"
+  "next": "new"
 }

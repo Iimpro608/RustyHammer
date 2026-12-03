@@ -3,6 +3,7 @@
   "title": "Копия и удаление вещи",
   "about": "Выбрать бочку, сделать копию рядом и убрать лишнее",
   "minutes": 2,
+  "part": "Первые шаги",
   "picture": "act_copy",
   "map": { "size": "small", "ground": "grass", "time": "day" },
   "setup": [

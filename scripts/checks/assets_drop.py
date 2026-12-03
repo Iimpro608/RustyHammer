@@ -27,6 +27,12 @@ PLANK_Z = 96
 
 
 
+def said(ed):
+    """What the editor says now: the toast, or the note by the pointer (a refusal said there is not toasted again)."""
+    u = ed.call(cmd='ui')
+    return ' · '.join(t for t in (u.get('toast') or '', (u.get('mode_note') or {}).get('text') or '') if t)
+
+
 def into_view(ed, name):
     """The card is longer than the panel: scrolled until `name` is in sight."""
     r = ed.wait_rect(name)
@@ -228,11 +234,11 @@ try:
     ed.click('card:scatter', frames=2)
     time.sleep(0.3)
     ed.ctrl('z', frames=4)
-    t_z = ed.call(cmd='ui').get('toast') or ''
+    t_z = said(ed)
     ed.key('Delete', frames=4)
-    t_del = ed.call(cmd='ui').get('toast') or ''
+    t_del = said(ed)
     ed.inp({'move': center_px(ed, 901)}, {'wait': 2}, {'click': 'left'}, frames=4)
-    t_click = ed.call(cmd='ui').get('toast') or ''
+    t_click = said(ed)
     busy = ed.call(cmd='drop', op='status')
     ed.shot('4_wait')
     check(busy.get('active') is True, f'the pile still falls: {busy.get("steps")} steps')

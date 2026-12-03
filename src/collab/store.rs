@@ -37,6 +37,14 @@ const MAX_PATH: usize = 180;
 const MAX_DEPTH: usize = 16;
 /// `Got` is sent each time this many more bytes of a file are in.
 const REPORT_EVERY: u64 = 1 << 20;
+/// Lines of one map's list.
+pub const MAX_ENTRIES: usize = 20_000;
+/// Files one connection may have coming at once.
+const MAX_INCOMING: usize = 64;
+/// A file left half-sent this long is dropped.
+const PART_KEEP: Duration = Duration::from_secs(7 * 86400);
+/// Sent bytes are counted per minute for the hourly limit.
+const BUCKET: Duration = Duration::from_secs(60);
 
 fn refused(path: &str, why: &str, text: impl Into<String>) -> Refused {
     Refused { path: path.chars().take(MAX_PATH).collect(), why: why.into(), text: text.into() }
@@ -51,8 +59,10 @@ pub fn clean_path(raw: &str) -> Result<String, Refused> {
     if p.is_empty() || p.len() > MAX_PATH {
         return bad("слишком длинный или пустой путь");
     }
-    if p.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
-        return bad("в пути есть недопустимые знаки");
+    // ASCII only: no two spellings of one name on disk (Unicode forms, look-alike digits in device names), and
+    // the game reads such paths anyway; `~` would make an 8.3 short name of another file
+    if !p.bytes().all(|c| c.is_ascii_graphic() || c == b' ') || p.chars().any(|c| matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '~')) {
+        return bad("в пути есть недопустимые знаки: можно латинские буквы, цифры, «_», «-», «.» и «/»");
     }
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() < 2 || parts.len() > MAX_DEPTH {
@@ -148,6 +158,8 @@ pub struct Store {
     /// Bytes each person sent lately, for the hourly limit.
     sent: HashMap<String, VecDeque<(Instant, u64)>>,
     dropped: Vec<ContentEntry>,
+    /// Half-sent files on disk that nobody is sending now: hash → bytes they take.
+    kept: HashMap<[u8; 32], u64>,
 }
 
 fn blob_rel(h: &[u8; 32]) -> PathBuf {
@@ -165,14 +177,43 @@ impl Store {
             Ok(t) => serde_json::from_str(&t).map_err(|e| format!("{}: {e}", dir.join("manifest.json").display()))?,
             Err(_) => Manifest::default(),
         };
-        let mut s = Store { dir, limits, manifest, dirty: false, incoming: HashMap::new(), waiting: HashMap::new(), sent: HashMap::new(), dropped: Vec::new() };
+        let mut s = Store { dir, limits, manifest, dirty: false, incoming: HashMap::new(), waiting: HashMap::new(), sent: HashMap::new(), dropped: Vec::new(), kept: HashMap::new() };
         // a line whose file is gone (removed by hand) cannot be served: it goes
         let lost: Vec<String> = s.manifest.entries.iter().filter(|(_, e)| e.refused.is_none() && !proto::hash_bytes(&e.hash).is_some_and(|h| s.has_blob(&h, e.bytes))).map(|(p, _)| p.clone()).collect();
         for p in lost {
             s.manifest.entries.remove(&p);
             s.dirty = true;
         }
+        s.sweep();
         Ok(s)
+    }
+
+    /// Files no line names, half-sent files left too long, anything else in the store's folders: deleted.
+    /// What stays half-sent counts against the map's limit.
+    fn sweep(&mut self) {
+        let named: std::collections::HashSet<String> = self.manifest.entries.values().filter(|e| e.refused.is_none()).map(|e| e.hash.clone()).collect();
+        for sub in std::fs::read_dir(self.dir.join("blobs")).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(sub.path()).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if !named.contains(&name) {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+        for f in std::fs::read_dir(self.dir.join("parts")).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            let h = name.strip_suffix(".part").and_then(proto::hash_bytes);
+            let meta = f.metadata().ok();
+            let old = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_none_or(|a| a > PART_KEEP);
+            match (h, meta) {
+                (Some(h), Some(m)) if m.is_file() && !old && !named.contains(&proto::hash_hex(&h)) => {
+                    self.kept.insert(h, m.len());
+                }
+                _ => {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
     }
 
     fn blob(&self, h: &[u8; 32]) -> PathBuf {
@@ -222,15 +263,50 @@ impl Store {
     fn total(&self) -> u64 {
         let mut seen = std::collections::HashSet::new();
         let listed: u64 = self.manifest.entries.values().filter(|e| e.refused.is_none() && seen.insert(e.hash.clone())).map(|e| e.bytes).sum();
-        listed + self.incoming.values().map(|i| i.bytes).sum::<u64>()
+        let coming: u64 = self.incoming.values().map(|i| i.bytes).sum();
+        let kept: u64 = self.kept.iter().filter(|(h, _)| !self.incoming.contains_key(*h)).map(|(_, n)| *n).sum();
+        listed.saturating_add(coming).saturating_add(kept)
     }
 
+    /// Bytes a person sent in the last hour and still has to send of files under way.
     fn sent_lately(&mut self, user: &str) -> u64 {
         let q = self.sent.entry(user.to_string()).or_default();
         while q.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
             q.pop_front();
         }
-        q.iter().map(|(_, n)| n).sum()
+        let sent: u64 = q.iter().map(|(_, n)| n).sum();
+        let owed: u64 = self.incoming.values().filter(|i| i.user == user).map(|i| i.bytes - i.have).sum();
+        sent.saturating_add(owed)
+    }
+
+    fn count_sent(&mut self, user: &str, n: u64) {
+        let q = self.sent.entry(user.to_string()).or_default();
+        match q.back_mut() {
+            Some((t, sum)) if t.elapsed() < BUCKET => *sum += n,
+            _ => q.push_back((Instant::now(), n)),
+        }
+        while q.front().is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(3600)) {
+            q.pop_front();
+        }
+    }
+
+    fn rows(&self) -> usize {
+        self.manifest.entries.len() + self.waiting.values().map(|w| w.len()).sum::<usize>()
+    }
+
+    /// Puts a path among those waiting for a file coming; false when it is there already.
+    fn wait_for(&mut self, h: [u8; 32], path: &str, user: &str, now: u64) -> bool {
+        let w = self.waiting.entry(h).or_default();
+        if w.iter().any(|(p, ..)| p == path) {
+            return false;
+        }
+        w.push((path.into(), user.into(), now));
+        true
+    }
+
+    /// Drops a person's files coming (their role went down): what was sent stays for the next time.
+    pub fn stop_sending(&mut self, conn: u32) {
+        self.gone(conn);
     }
 
     fn put(&mut self, e: ContentEntry) -> ContentEntry {
@@ -244,6 +320,7 @@ impl Store {
     pub fn offer(&mut self, conn: u32, user: &str, files: Vec<FileOffer>, missing: Vec<String>, now: u64) -> (Vec<Want>, Vec<Refused>, Vec<ContentEntry>) {
         let (mut want, mut no, mut added) = (Vec::new(), Vec::new(), Vec::new());
         let mut lately = self.sent_lately(user);
+        let ext = |p: &str| p.rsplit_once('.').map(|(_, e)| e.to_string()).unwrap_or_default();
         for f in files.into_iter().take(proto::OFFER_MAX) {
             let path = match clean_path(&f.path) {
                 Ok(p) => p,
@@ -266,9 +343,20 @@ impl Store {
                 no.push(refused(&path, "empty", format!("{path}: пустой файл")));
                 continue;
             }
+            if self.manifest.entries.get(&path).is_none() && self.rows() >= MAX_ENTRIES {
+                no.push(refused(&path, "full", format!("{path}: в списке содержимого карты уже {MAX_ENTRIES} файлов")));
+                continue;
+            }
             if f.bytes > self.limits.file {
                 no.push(refused(&path, "big", format!("{path}: файл {} — больше предела сервера {} на один файл", mb(f.bytes), mb(self.limits.file))));
                 self.note_refused(&path, user, now, format!("файл {} больше предела сервера {}", mb(f.bytes), mb(self.limits.file)), &mut added);
+                continue;
+            }
+            // a file the server has, or one coming, under another name: only of the same kind, whose first bytes
+            // were checked for that kind
+            let same_kind = self.manifest.entries.values().find(|e| e.hash == f.hash && e.refused.is_none()).map(|e| ext(&e.path)).or_else(|| self.incoming.get(&h).map(|i| ext(&i.path)));
+            if same_kind.as_ref().is_some_and(|k| *k != ext(&path)) {
+                no.push(refused(&path, "kind", format!("{path}: тот же файл уже есть на сервере под другим видом")));
                 continue;
             }
             if self.has_blob(&h, f.bytes) {
@@ -276,30 +364,36 @@ impl Store {
                 continue;
             }
             if let Some(i) = self.incoming.get(&h) {
-                // the same file under another path, or already coming from someone: it fills both lines
+                // already coming, from this editor or another: the path waits for it
                 if i.conn == conn && i.bytes == f.bytes {
                     want.push(Want { hash: f.hash.clone(), from: i.have });
                 }
-                if i.bytes == f.bytes {
+                if i.bytes == f.bytes && self.wait_for(h, &path, user, now) {
                     added.push(coming(&path, &f.hash, f.bytes, user, now));
-                    self.waiting.entry(h).or_default().push((path, user.into(), now));
                 }
                 continue;
             }
-            if self.total() + f.bytes > self.limits.total {
+            if self.incoming.values().filter(|i| i.conn == conn).count() >= MAX_INCOMING {
+                no.push(refused(&path, "busy", format!("{path}: сначала дойдут файлы, что уже отправляются")));
+                continue;
+            }
+            // its own half on disk is part of the file, not more of it
+            let used = self.total() - self.kept.get(&h).copied().unwrap_or(0);
+            if used.saturating_add(f.bytes) > self.limits.total {
                 no.push(refused(&path, "full", format!("{path}: на сервере кончилось место для содержимого карты (предел {})", mb(self.limits.total))));
                 self.note_refused(&path, user, now, "на сервере кончилось место для содержимого карты".into(), &mut added);
                 continue;
             }
-            if lately + f.bytes > self.limits.hour {
+            if lately.saturating_add(f.bytes) > self.limits.hour {
                 no.push(refused(&path, "hour", format!("{path}: за последний час вы уже прислали {} — предел {} в час, остальное позже", mb(lately), mb(self.limits.hour))));
                 continue;
             }
             match self.begin(conn, user, &path, h, f.bytes) {
                 Ok(have) => {
-                    lately += f.bytes - have;
-                    added.push(coming(&path, &f.hash, f.bytes, user, now));
-                    self.waiting.entry(h).or_default().push((path, user.into(), now));
+                    lately = lately.saturating_add(f.bytes - have);
+                    if self.wait_for(h, &path, user, now) {
+                        added.push(coming(&path, &f.hash, f.bytes, user, now));
+                    }
                     want.push(Want { hash: f.hash, from: have });
                 }
                 Err(e) => no.push(refused(&path, "disk", format!("{path}: сервер не может записать файл ({e})"))),
@@ -307,7 +401,7 @@ impl Store {
         }
         for m in missing.into_iter().take(proto::OFFER_MAX) {
             let Ok(path) = clean_path(&m) else { continue };
-            if !self.manifest.entries.contains_key(&path) && !self.waiting.values().flatten().any(|(p, ..)| *p == path) {
+            if self.rows() < MAX_ENTRIES && !self.manifest.entries.contains_key(&path) && !self.waiting.values().flatten().any(|(p, ..)| *p == path) {
                 added.push(self.put(ContentEntry { path, hash: String::new(), bytes: 0, user: user.into(), at: now, refused: Some("файла нет у того, кто поставил вещь".into()), coming: false }));
             }
         }
@@ -316,7 +410,7 @@ impl Store {
 
     /// A file that will not come, as a line of the list: everyone sees why and who placed the thing.
     fn note_refused(&mut self, path: &str, user: &str, now: u64, why: String, added: &mut Vec<ContentEntry>) {
-        if !self.manifest.entries.contains_key(path) && !self.waiting.values().flatten().any(|(p, ..)| p == path) {
+        if self.rows() < MAX_ENTRIES && !self.manifest.entries.contains_key(path) && !self.waiting.values().flatten().any(|(p, ..)| p == path) {
             added.push(self.put(ContentEntry { path: path.into(), hash: String::new(), bytes: 0, user: user.into(), at: now, refused: Some(why), coming: false }));
         }
     }
@@ -325,8 +419,13 @@ impl Store {
     fn begin(&mut self, conn: u32, user: &str, path: &str, h: [u8; 32], bytes: u64) -> Result<u64, String> {
         let pf = self.part_file(&h);
         let mut file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&pf).map_err(|e| e.to_string())?;
+        self.kept.remove(&h);
         let mut have = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if have > bytes {
+        // a part as long as the whole, or one whose start is not of this kind (it came under another name):
+        // sent again from the start, so it is checked as it comes
+        let mut head = [0u8; 64];
+        let n = if have > 0 { file.read(&mut head).map_err(|e| e.to_string())? } else { 0 };
+        if have >= bytes || (have > 0 && !looks_like(path, &head[..n])) {
             file.set_len(0).map_err(|e| e.to_string())?;
             have = 0;
         }
@@ -361,7 +460,9 @@ impl Store {
             return Err((h, "этот файл сервер сейчас не ждёт".into()));
         };
         if offset != i.have || i.have + data.len() as u64 > i.bytes || data.is_empty() {
+            let have = i.have;
             self.incoming.remove(&h);
+            self.kept.insert(h, have);
             self.lose(&h, "файл пришёл с ошибкой — придёт, когда его отправят снова");
             return Err((h, "куски файла пришли не по порядку".into()));
         }
@@ -371,15 +472,18 @@ impl Store {
             return Err((h, format!("{path}: внутри не то, что обещает имя файла — не принят")));
         }
         if let Err(e) = i.file.write_all(data) {
+            // a write cut short leaves bytes past what is counted: they go, so a resume appends at the right place
+            let have = i.have;
+            let _ = i.file.set_len(have);
             self.incoming.remove(&h);
+            self.kept.insert(h, have);
             self.lose(&h, "сервер не смог записать файл");
             return Err((h, format!("сервер не может записать файл ({e})")));
         }
         i.sha.update(data);
         i.have += data.len() as u64;
         let user = i.user.clone();
-        let n = data.len() as u64;
-        self.sent.entry(user).or_default().push_back((Instant::now(), n));
+        self.count_sent(&user, data.len() as u64);
         let i = self.incoming.get_mut(&h).unwrap();
         if i.have < i.bytes {
             let due = i.have - i.reported >= REPORT_EVERY;
@@ -418,7 +522,11 @@ impl Store {
             .filter(|(p, ..)| self.manifest.entries.get(p).is_none_or(|e| e.refused.is_some()))
             .map(|(path, user, at)| ContentEntry { path, hash: hex.clone(), bytes: i.bytes, user, at, refused: None, coming: false })
             .collect();
-        let lines = lines.into_iter().map(|e| self.put(e)).collect();
+        let lines: Vec<ContentEntry> = lines.into_iter().map(|e| self.put(e)).collect();
+        // every path that waited was taken off the list meanwhile: the file is not kept
+        if !self.manifest.entries.values().any(|e| e.hash == hex) {
+            let _ = std::fs::remove_file(self.blob(&h));
+        }
         Ok((h, PartDone::Stored(lines)))
     }
 
@@ -426,6 +534,7 @@ impl Store {
         self.incoming.remove(h);
         self.lose(h, "файл не принят сервером");
         if remove_file {
+            self.kept.remove(h);
             let _ = std::fs::remove_file(self.part_file(h));
         }
     }
@@ -436,6 +545,7 @@ impl Store {
         for h in mine {
             if let Some(i) = self.incoming.remove(&h) {
                 let _ = i.file.sync_data();
+                self.kept.insert(h, i.have);
             }
             self.lose(&h, "тот, кто отправлял файл, отключился — файл придёт, когда он вернётся");
         }
@@ -459,7 +569,15 @@ impl Store {
     /// Takes a line off the list; a file no line names any more is deleted.
     pub fn unshare(&mut self, path: &str) -> Option<ContentEntry> {
         let p = clean_path(path).ok()?;
-        let e = self.manifest.entries.remove(&p)?;
+        // a path still waiting for its file stops waiting: the file, when it comes, does not fill it
+        let mut pending = None;
+        for (h, lines) in self.waiting.iter_mut() {
+            if let Some(k) = lines.iter().position(|(q, ..)| *q == p) {
+                let (path, user, at) = lines.remove(k);
+                pending = Some(coming(&path, &proto::hash_hex(h), 0, &user, at));
+            }
+        }
+        let Some(e) = self.manifest.entries.remove(&p) else { return pending };
         self.dirty = true;
         if e.refused.is_none() && !self.manifest.entries.values().any(|o| o.hash == e.hash) {
             if let Some(h) = proto::hash_bytes(&e.hash) {
@@ -486,7 +604,8 @@ fn coming(path: &str, hash: &str, bytes: u64, user: &str, at: u64) -> ContentEnt
 }
 
 pub fn mb(b: u64) -> String {
-    if b >= 1 << 20 { format!("{:.1} МБ", b as f64 / (1u64 << 20) as f64) } else { format!("{} КБ", b.div_ceil(1024)) }
+    // a size is not split over two lines
+    if b >= 1 << 20 { format!("{:.1}\u{a0}МБ", b as f64 / (1u64 << 20) as f64) } else { format!("{}\u{a0}КБ", b.div_ceil(1024)) }
 }
 
 #[cfg(test)]
@@ -494,15 +613,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn left_halves_count_against_the_map_and_names_do_not_change_kind() {
+        let d = temp("left");
+        let mut s = Store::open(&d, Limits { file: 1 << 20, total: 3 * proto::PART_MAX as u64, hour: 1 << 30 }).unwrap();
+        let a = [b"IDST".to_vec(), vec![1u8; 2 * proto::PART_MAX]].concat();
+        let (want, ..) = s.offer(1, "a", vec![offer("models/a.mdl", &a)], vec![], 0);
+        assert_eq!(want.len(), 1);
+        // the same path offered twice waits once
+        let (_, _, added) = s.offer(1, "a", vec![offer("models/a.mdl", &a)], vec![], 0);
+        assert!(added.is_empty());
+        let first = proto::encode_part(&sha256(&a), 0, &a[..proto::PART_MAX]);
+        assert!(s.part(1, &first[5..]).is_ok());
+        s.gone(1);
+        drop(s);
+        // a restart: the half left still takes its room
+        let mut s = Store::open(&d, Limits { file: 1 << 20, total: 3 * proto::PART_MAX as u64, hour: 1 << 30 }).unwrap();
+        let b = [b"IDST".to_vec(), vec![2u8; 2 * proto::PART_MAX + 100]].concat();
+        let (_, no, _) = s.offer(2, "b", vec![offer("models/b.mdl", &b)], vec![], 0);
+        assert_eq!(no[0].why, "full");
+        // the half goes on under its own kind
+        let (want, ..) = s.offer(3, "a", vec![offer("models/a.mdl", &a)], vec![], 0);
+        assert_eq!(want[0].from, proto::PART_MAX as u64);
+        // the coming file under a name of another kind is refused
+        let (_, no, _) = s.offer(2, "b", vec![offer("materials/a.vtf", &a)], vec![], 0);
+        assert_eq!(no[0].why, "kind");
+        // a half resumed under another kind starts over, so its first bytes are checked
+        s.gone(3);
+        let (want, ..) = s.offer(2, "b", vec![offer("materials/a.vtf", &a)], vec![], 0);
+        assert_eq!(want[0].from, 0);
+        // a file nobody names any more is gone after a restart
+        std::fs::create_dir_all(d.join("content/blobs/ab")).unwrap();
+        std::fs::write(d.join("content/blobs/ab").join("ab".repeat(32)), b"x").unwrap();
+        drop(s);
+        let _s = Store::open(&d, Limits::default()).unwrap();
+        assert!(!d.join("content/blobs/ab").join("ab".repeat(32)).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
     fn paths_are_plain_names_inside_the_shared_folders() {
         assert_eq!(clean_path("Models/Props/Crate.MDL").unwrap(), "models/props/crate.mdl");
         assert_eq!(clean_path("models/props/crate.dx90.vtx").unwrap(), "models/props/crate.dx90.vtx");
-        assert_eq!(clean_path("sound/ambient/дождь.wav").unwrap(), "sound/ambient/дождь.wav");
+        assert_eq!(clean_path("sound/ambient/rain-01.wav").unwrap(), "sound/ambient/rain-01.wav");
         for bad in [
             "../models/x.mdl", "models/../../x.mdl", "models/./x.mdl", "/models/x.mdl", "models//x.mdl", "c:/models/x.mdl",
             "models\\x.mdl", "models/x.mdl ", "models/x.", "models/con.mdl", "models/lpt1.vvd", "models/x\u{0}.mdl",
             "materials/x.lua", "materials/x.exe", "lua/autorun/x.lua", "scripts/x.txt", "models/x.vtf", "maps/x.bsp",
             "models", "models/", "materials/x", "",
+            // one name, two spellings: composed and decomposed letters, a superscript digit, an 8.3 short name
+            "sound/ambient/дождь.wav", "models/caf\u{e9}.mdl", "models/cafe\u{301}.mdl", "models/com\u{b9}.mdl", "models/longna~1.mdl",
         ] {
             assert!(clean_path(bad).is_err(), "{bad:?}");
         }

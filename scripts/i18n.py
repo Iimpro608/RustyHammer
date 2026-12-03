@@ -291,11 +291,30 @@ def cmd_static(args):
           f"ui {len(ui)} (patterns {sum(v['pattern'] for v in ui.values())}), log-only {len(all_) - len(ui)}")
 
 
+def side_by_side_ok(key, en):
+    """Blanks side by side in a key load only when the English keeps them together, {1}{2}, as in lang.rs."""
+    pieces = key.split('{}')
+    while True:
+        m = next((m for m in range(len(pieces) - 2, 0, -1) if pieces[m] == ''), None)
+        if m is None:
+            return True
+        a, b = m - 1, m
+        pair = '{%d}{%d}' % (a, b)
+        if '{}' in en or en.count(pair) != 1:
+            return False
+        en = en.replace(pair, '{%d}' % a)
+        if '{%d}' % b in en or '{%d|' % b in en:
+            return False
+        for j in range(b + 1, len(pieces) - 1):
+            en = en.replace('{%d}' % j, '{%d}' % (j - 1)).replace('{%d|' % j, '{%d|' % (j - 1))
+        del pieces[m]
+
+
 def cmd_missing(args):
     root = ROOT if '--src' not in args else args[args.index('--src') + 1]
     d = load_dict()
     ui = ui_strings(root)
-    miss = [(k, v) for k, v in ui.items() if k not in d]
+    miss = [(k, v) for k, v in ui.items() if k not in d or (d.get(k) and not side_by_side_ok(k, d[k]))]
     pl = load_file().get('plural', {})
     miss += [(k, {'where': [w], 'plural': True}) for k, w in plurals(root).items() if k not in pl]
     for k, v in sorted(miss, key=lambda kv: kv[1]['where'][0]):

@@ -840,6 +840,8 @@ pub struct FaceUi {
     own_rev: u64,
     /// Where the browser's materials come from: "" all, "game", "project", or a library pack's folder name.
     pub pack: String,
+    /// No map and no project behind the browser: see [`browser_body`].
+    pub bare: bool,
 }
 
 /// Folders of materials that never go on a brush.
@@ -1193,19 +1195,58 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
     let mut open = true;
     let mut pick: Option<String> = None;
     egui::Window::new("Материалы").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size([620.0, 560.0]).collapsible(false).show(ctx, |ui| {
+        pick = browser_body(ui, v, f, actions, vfs);
+    });
+    if let Some(n) = pick {
+        if f.replace_pick {
+            f.remember(&n);
+            f.replace_to = Some(n);
+            f.replace_pick = false;
+            f.browser = false;
+        } else if f.target {
+            f.remember(&n);
+            f.picked = Some(n);
+            f.target = false;
+            f.browser = false;
+        } else if v.paint.is_some() || f.paint_pick {
+            f.paint_pick = false;
+            f.browser = false;
+            actions.push(Action::Face(FaceReq { op: "paint_mode".into(), on: Some(true), material: Some(n), ..default() }));
+        } else {
+            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        }
+    }
+    if !open {
+        f.browser = false;
+        f.target = false;
+        f.paint_pick = false;
+        f.replace_pick = false;
+    }
+}
+
+/// What the material window holds: search, sources, the grid of pictures. Returns the material clicked. With
+/// `f.bare` there is no map and no project yet (the «Новая карта» card): nothing of a map or of importing.
+pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) -> Option<String> {
+    let mut pick: Option<String> = None;
+    {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(300.0));
             theme::mark(ui.ctx(), "mat:search", r.rect);
-            let c = ui.selectable_label(f.only_map, "Только с этой карты");
-            theme::mark(ui.ctx(), "mat:only_map", c.rect);
-            if c.clicked() {
-                f.only_map = !f.only_map;
+            if !f.bare {
+                let c = ui.selectable_label(f.only_map, "Только с этой карты");
+                theme::mark(ui.ctx(), "mat:only_map", c.rect);
+                if c.clicked() {
+                    f.only_map = !f.only_map;
+                }
             }
         });
         ui.horizontal(|ui| {
             let packs = crate::content::library::packs();
             // a pack switched off or removed since it was chosen: back to all of them, as the label already says
             if !matches!(f.pack.as_str(), "" | "game" | "project") && !packs.iter().any(|p| p.id == f.pack && p.m.on) {
+                f.pack.clear();
+            }
+            if f.bare && f.pack == "project" {
                 f.pack.clear();
             }
             let label = |code: &str| match code {
@@ -1215,7 +1256,10 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                 id => packs.iter().find(|p| p.id == id).map(|p| format!("Набор «{}»", p.m.name)).unwrap_or_else(|| "Все наборы".into()),
             };
             let c = egui::ComboBox::from_id_salt("mat_pack").selected_text(label(&f.pack)).width(220.0).show_ui(ui, |ui| {
-                let mut codes: Vec<String> = vec!["".into(), "game".into(), "project".into()];
+                let mut codes: Vec<String> = vec!["".into(), "game".into()];
+                if !f.bare {
+                    codes.push("project".into());
+                }
                 codes.extend(packs.iter().filter(|p| p.m.on).map(|p| p.id.clone()));
                 for code in codes {
                     let r = ui.selectable_label(f.pack == code, label(&code));
@@ -1226,6 +1270,9 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                 }
             });
             theme::mark(ui.ctx(), "mat:pack", c.response.rect);
+            if f.bare {
+                return;
+            }
             let b = ui.button("Своя текстура из картинки…").on_hover_text("PNG, JPG или TGA с диска станет текстурой для стен и полов. Картинку можно и просто перетащить в окно.");
             theme::mark(ui.ctx(), "mat:own_picture", b.rect);
             if b.clicked() {
@@ -1276,7 +1323,11 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         }
         let n_own = own.iter().filter(|n| hit(n)).count();
         let lead = if n_own > 0 { format!("{n_own} своих · ") } else { String::new() };
-        ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
+        if f.bare {
+            ui.label(theme::faint(format!("{lead}всего {}", list.len())));
+        } else {
+            ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
+        }
         let tile = egui::vec2(112.0, 132.0);
         let cols = ((ui.available_width() / (tile.x + 6.0)).floor() as usize).max(1);
         let rows = list.len().div_ceil(cols);
@@ -1311,32 +1362,8 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                 });
             }
         });
-    });
-    if let Some(n) = pick {
-        if f.replace_pick {
-            f.remember(&n);
-            f.replace_to = Some(n);
-            f.replace_pick = false;
-            f.browser = false;
-        } else if f.target {
-            f.remember(&n);
-            f.picked = Some(n);
-            f.target = false;
-            f.browser = false;
-        } else if v.paint.is_some() || f.paint_pick {
-            f.paint_pick = false;
-            f.browser = false;
-            actions.push(Action::Face(FaceReq { op: "paint_mode".into(), on: Some(true), material: Some(n), ..default() }));
-        } else {
-            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
-        }
     }
-    if !open {
-        f.browser = false;
-        f.target = false;
-        f.paint_pick = false;
-        f.replace_pick = false;
-    }
+    pick
 }
 
 #[cfg(test)]

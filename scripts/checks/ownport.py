@@ -261,14 +261,10 @@ class _Mutex:
         except ValueError:
             # created but not written yet; a file left half-written by a killed owner goes after a while
             return txt if time.time() - st.st_mtime > MUTEX_S else None
-<<<<<<< HEAD
-        return None if _owner_alive(pid, created) else txt
-=======
         # this process never holds it twice: a file of its own here is one its exit failed to remove
-        if h.get('pid') == os.getpid() and txt == self.me:
+        if pid == os.getpid() and txt == self.me:
             return txt
-        return txt if _created(h['pid']) != h['created'] else None
->>>>>>> 36c1dd9 (ownport: take.lock не остаётся за живым процессом)
+        return None if _owner_alive(pid, created) else txt
 
     def __enter__(self):
         t0 = last = time.time()

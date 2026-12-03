@@ -27,6 +27,7 @@
       "say": "Нажмите Esc, зажмите {mouse:left} на бочке и тяните — она поедет по земле.",
       "point": ["view"],
       "done": { "moved": 96, "model": "barrel|drum|бочк" },
+      "ghost": [{"cmd": "arrow", "from": [-224, 160], "to": [-32, 160]}],
       "show": [{ "cmd": "select", "model": "barrel|drum|бочк" }, { "cmd": "move", "delta": [192, 0, 0] }]
     },
     {

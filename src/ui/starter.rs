@@ -138,7 +138,7 @@ pub fn system(
                         theme::mark(ui.ctx(), "starter:close", r.rect);
                         close = r.clicked();
                         ui.add_space(8.0);
-                        let r = ui.button(egui::RichText::new("Учиться по шагам…").size(13.5)).on_hover_text("Урок на этой карте: дом, мини-замок, сцена на природе или блоки с нуля");
+                        let r = ui.button(egui::RichText::new("Учиться по шагам…").size(13.5)).on_hover_text("Урок на этой карте: дом, блоки, земля, свет и другое");
                         theme::mark(ui.ctx(), "starter:lessons", r.rect);
                         learn = r.clicked();
                     });

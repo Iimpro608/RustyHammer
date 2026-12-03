@@ -288,6 +288,10 @@ icon_table! {
     FileBackups "file_backups" 18 "Резервные копии и автокопии";
     FileExport "file_export" 18 "Выбранное — в отдельный VMF";
     FileImport "file_import" 18 "Вставить карту VMF группой";
+    MapSmall "map_small" 40 "Новая карта: малая — деревня или поляна";
+    MapMedium "map_medium" 40 "Новая карта: средняя — несколько мест и дороги";
+    MapLarge "map_large" 40 "Новая карта: большая — целый край";
+    MapCustom "map_custom" 40 "Новая карта: свой размер — ширина и длина";
     Project "app_project" 18 "Проект: игра, контент, инструменты";
     About "app_about" 18 "О программе";
     Folder "ui_folder" 14 "Папка";

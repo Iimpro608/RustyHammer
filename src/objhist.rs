@@ -839,11 +839,17 @@ impl ObjHist {
             match doc.head(e) {
                 Some(h) => {
                     let t = head_text(&h);
+                    let same = self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(&t));
+                    // a house part written again keeps its entity: its last head is the state before
+                    let was = self.part_heads.get(&e).filter(|w| self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(w))).cloned();
                     if h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY) {
                         self.part_heads.insert(e, t.clone());
                     }
-                    let same = self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(&t));
-                    let b = if same { Back::Lines(Vec::new()) } else { Back::None };
+                    let b = match was {
+                        _ if same => Back::Lines(Vec::new()),
+                        Some(w) => encode(&t, &w),
+                        None => Back::None,
+                    };
                     let e = self.entry(k, &g.label, Kind::Change, b, &t);
                     if self.things.contains_key(&key) {
                         self.push_entry(key, e);

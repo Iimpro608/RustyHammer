@@ -624,7 +624,8 @@ fn take_back_copies(world: &mut World, made: &[u64], stroke: u64, kept: Option<(
 
 fn finish(world: &mut World, run: Run) {
     let (blo, bhi) = (run.bounds.0 - Vec3::splat(16.0), run.bounds.1 + Vec3::splat(16.0));
-    let inside = |p: Vec3| p.cmpge(blo).all() && p.cmple(bhi).all();
+    // no cap above: on a map without walls or sky the top of the world is the ground itself
+    let inside = |p: Vec3| p.cmpge(blo).all() && p.x <= bhi.x && p.z <= bhi.z;
     let mut states = Vec::new();
     let mut outside = Vec::new();
     let mut shown = Vec::new();

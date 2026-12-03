@@ -293,7 +293,7 @@ elif PHASE == 'proof':
             until(lambda: lesson().get('step') != n, 10)
         say = lesson().get('say') or ''
         e.check('F7' in say and 'Ctrl+K' not in say, f'the lesson step names F7 ({say})')
-        card = [t for t in lines() if 'поиск команд' in t or 'найдёт любую команду' in t]
+        card = [t for t in lines() if 'поиск команд' in t or 'найдёт любую команду' in t or 'ищет команды' in t]
         e.check(card and 'F7' in card[0], f'and the card on screen says so ({card})')
         e.shot('proof_lesson')
     # «Отменить» on F8 instead of Ctrl+Z: the card of «Срезать угол» says F8 brings the corner back

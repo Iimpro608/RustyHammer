@@ -3436,10 +3436,16 @@ fn ui_system(
         prefabs::dialog(ui.ctx(), u, &mut actions);
         things::cursor_hint(ui.ctx(), u);
         if u.tool == Tool::Block {
-            prop::frame().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+            // «Надпись» with a plate is taller than a 900-high window: without a scroll its last rows fall off
+            let card_below = has_sel || brush_view.is_some_and(|v| v.count > 0);
+            let h = (ui.available_height() * if card_below { 0.62 } else { 1.0 }).max(220.0);
+            let out = egui::ScrollArea::vertical().id_salt("block_panel").max_height(h).show(ui, |ui| {
+                prop::frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
+                })
             });
+            theme::mark(ui.ctx(), "block:panel", out.inner_rect);
             ui.add_space(6.0);
         }
         if let (Tool::Decal, Some(lib)) = (&u.tool, lib.as_deref()) {

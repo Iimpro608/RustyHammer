@@ -530,6 +530,10 @@ fn read_loop(id: u32, stream: Box<dyn std::io::Read + Send>, tx: Sender<Ev>, aut
                 let _ = tx.send(Ev::Gone(id, "map frame from an editor".into()));
                 return;
             }
+            Ok(Frame::Part(_)) => {
+                let _ = tx.send(Ev::Gone(id, "part frame".into()));
+                return;
+            }
             Err(e) => {
                 let _ = tx.send(Ev::Gone(id, e.to_string()));
                 return;
@@ -1019,6 +1023,7 @@ impl Core {
                 let facts = keys.into_iter().take(proto::MAX_ITEMS).map(|key| Fact { state: self.doc.net_state(&key), key }).collect();
                 self.send(id, &ToClient::Facts { facts });
             }
+            (ToServer::Offer { .. } | ToServer::Fetch { .. } | ToServer::Unshare { .. }, Some(_)) => {}
         }
     }
 

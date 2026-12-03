@@ -41,5 +41,5 @@ for k, code in enumerate(('dusk', 'moon_night', 'misty_morning')):
 e.check(L.wait_mark('lesson:ack', tries=20) is not None, 'the last step has «Понятно»')
 L.click('lesson:ack', frames=10)
 L.done(5, '«Понятно»')
-L.end_card(nxt='mech', guide=['tool.light', 'world.panel'])
+L.end_card(nxt='things', guide=['tool.light', 'world.panel'])
 sys.exit(L.finish())

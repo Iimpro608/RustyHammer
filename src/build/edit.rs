@@ -423,6 +423,50 @@ pub fn as_wall(world: &World, sid: u64) -> Result<Wall, String> {
     Ok(Wall { a: [fix(a[0]), fix(a[1])], b: [fix(b[0]), fix(b[1])], bottom: fix(z0), base, top: fix(z1), t: fix(t), mats, openings: vec![], crenel: 0.0 })
 }
 
+/// The built part brush `solid` belongs to, the card slot of its side facing `n` (outward, Source axes)
+/// and the words for it: (part entity, slot as `EditSet::mats` names it, words). None for a side no slot
+/// paints for sure: the hidden undersides, and the upright sides of a roof with gables, where the edge and
+/// the gable fill both stand.
+pub fn face_slot(parts: &[Found], solid: u64, n: [f64; 3]) -> Option<(u64, &'static str, &'static str)> {
+    let f = parts.iter().find(|f| f.solids.contains(&solid))?;
+    let up = n[2];
+    let (slot, words) = match &f.built.part {
+        Part::Roof(_) => roof_side(up, &f.built.part)?,
+        Part::Slab(s) if up < -0.7 && s.kind != "found" && (s.kind == "ceiling" || s.bottom != geom::NODRAW) => ("ceil", "потолок"),
+        _ if up < -0.7 => return None,
+        Part::Wall(w) => {
+            let u = geom::unit2(sub2(w.b, w.a));
+            if up > 0.7 || dot2([n[0], n[1]], u).abs() > 0.7 {
+                ("edge", "торец стены")
+            } else if dot2([n[0], n[1]], geom::left(u)) > 0.0 {
+                ("in", "стена изнутри")
+            } else {
+                ("out", "стена снаружи")
+            }
+        }
+        Part::Slab(s) if s.kind == "found" => if up > 0.7 { ("stone_top", "верх фундамента") } else { ("stone", "фундамент") },
+        Part::Slab(s) if up > 0.7 => if s.kind == "ceiling" { ("floor", "верх потолка") } else { ("floor", "пол") },
+        Part::Slab(_) => ("edge", "край перекрытия"),
+        Part::Stair(_) if up > 0.7 => ("floor", "ступени"),
+        Part::Stair(_) => ("edge", "бока лестницы"),
+        Part::Ramp(_) if up > 0.2 => ("floor", "пандус"),
+        Part::Ramp(_) => ("edge", "бока пандуса"),
+        Part::Fence(_) => ("edge", "забор"),
+    };
+    Some((f.ent, slot, words))
+}
+
+fn roof_side(up: f64, p: &Part) -> Option<(&'static str, &'static str)> {
+    match p {
+        _ if up > 0.2 => Some(("roof", "крыша")),
+        // a shut attic leaves the underside undrawn
+        Part::Roof(r) if up < -0.2 && r.attic != "shut" => Some(("under", "низ крыши")),
+        _ if up < -0.2 => None,
+        Part::Roof(r) if !r.fill => Some(("edge", "край крыши")),
+        _ => None,
+    }
+}
+
 /// Picks `ent` (or its room) and puts its values on the card.
 pub fn select(world: &mut World, ent: u64, room: bool) -> Result<(), String> {
     let parts = world.resource::<BuiltCache>().parts.clone();

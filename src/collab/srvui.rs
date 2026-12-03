@@ -322,7 +322,7 @@ fn trust_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
             ui.label("Сейчас:");
         } else {
             ui.strong("Первое подключение к этому серверу");
-            ui.label("Отпечаток сервера — как его подпись. Сверьте его с тем, что скажет хозяин сервера (он видит отпечаток в окне сервера и в файле «отпечаток.txt»). Совпадает — нажмите «Доверять». Редактор запомнит его и в следующий раз проверит сам.");
+            ui.label("Отпечаток сервера — как его подпись. Сверьте его с тем, что скажет хозяин сервера (он видит отпечаток в окне сервера и в файле «data/tls/fingerprint.txt»). Совпадает — нажмите «Доверять». Редактор запомнит его и в следующий раз проверит сам.");
         }
         fingerprint(ui, &ask.fingerprint);
         if button(ui, "together:trust:copy", "Копировать", false) {
@@ -571,6 +571,16 @@ mod tests {
         assert_eq!(r.json()["dialog"], "trust");
         let ctx = egui::Context::default();
         theme::setup(&ctx);
+        for scale in [1.0, 1.25, 1.5] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / scale);
+            for _ in 0..3 {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                    trust_window(&mut world, &ctx, &mut r);
+                }).textures_delta.clear();
+            }
+            let modal = ctx.memory(|m| m.area_rect("together_trust")).unwrap();
+            assert!(screen.contains_rect(modal), "{scale}: {modal:?}");
+        }
         let key = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         ctx.run_ui(egui::RawInput { events: vec![key], ..Default::default() }, |_| trust_window(&mut world, &ctx, &mut r)).textures_delta.clear();
         assert_eq!(world.resource::<Collab>().phase, Phase::Refused);

@@ -6,7 +6,7 @@
 //! answers, changes of others to the same things are not drawn over it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::proto::{self, AdminAct, Fact, Frame, Item, JournalEntry, Login, Mode, Peer, People, Role, ToClient, ToServer};
+use super::tls;
 use crate::doc::NetKey;
 use crate::editor::{self, Editor, Selection};
 use crate::settings::{SavedServer, Settings};
@@ -34,6 +35,7 @@ const SHOWN: usize = 300;
 const PING_EVERY: Duration = Duration::from_secs(5);
 /// Nothing from the server for this long: the connection is taken as lost.
 const SILENT: Duration = Duration::from_secs(20);
+const READ_TIMEOUT: Duration = Duration::from_secs(40);
 const RETRY_EVERY: Duration = Duration::from_secs(3);
 /// Ask for the next range of ids while this many are left.
 const LEASE_LOW: u64 = proto::LEASE / 2;
@@ -74,22 +76,21 @@ impl Phase {
     }
 }
 
-pub(super) enum In {
+enum In {
     Msg(ToClient),
     Map(Vec<u8>),
-    Transferring,
     Lost(String),
 }
 
-pub(super) struct Link {
-    pub(super) tx: Sender<Vec<u8>>,
-    pub(super) rx: Mutex<Receiver<In>>,
-    pub(super) stream: TcpStream,
+struct Link {
+    tx: Sender<Vec<u8>>,
+    rx: Mutex<Receiver<In>>,
+    stream: TcpStream,
 }
 
-pub(super) enum Connected {
+enum Connected {
     Ready(Link),
-    Trust(String),
+    Trust { fingerprint: String, changed_from: Option<String> },
 }
 
 pub struct TrustAsk {
@@ -554,7 +555,30 @@ pub fn parse_addr(addr: &str) -> Result<std::net::SocketAddr, String> {
     with_port.to_socket_addrs().map_err(|_| format!("Адрес «{a}» не найден"))?.next().ok_or_else(|| format!("Адрес «{a}» не найден"))
 }
 
-fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connected, String> {
+fn server_net_error(addr: &str, kind: ErrorKind) -> String {
+    match kind {
+        ErrorKind::ConnectionRefused => format!("По адресу {addr} никто не ждёт: сервер не запущен или указан другой порт"),
+        ErrorKind::TimedOut | ErrorKind::WouldBlock => format!("{addr} не отвечает: проверьте адрес и что сервер запущен"),
+        _ => format!("Не удалось подключиться к {addr}: проверьте адрес и сеть"),
+    }
+}
+
+fn tls_net_error(addr: &str, detail: &str) -> String {
+    // TLS keeps the OS error as text. Its numeric suffix also works with a localized OS message.
+    let code = detail.strip_suffix(')').and_then(|s| s.rsplit_once("(os error ")).and_then(|(_, n)| n.parse().ok());
+    let kind = if let Some(code) = code {
+        std::io::Error::from_raw_os_error(code).kind()
+    } else if detail.contains("timed out") || detail.contains("вовремя") {
+        ErrorKind::TimedOut
+    } else if detail.contains("refused") {
+        ErrorKind::ConnectionRefused
+    } else {
+        ErrorKind::Other
+    };
+    server_net_error(addr, kind)
+}
+
+fn connect(addr: &str, mode: Mode, known: Option<&str>) -> Result<Connected, String> {
     if mode == Mode::Accounts {
         let addrs = addr.to_socket_addrs().map_err(|_| format!("Адрес «{addr}» не найден"))?;
         let mut error = format!("Адрес «{addr}» не найден");
@@ -562,13 +586,15 @@ fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connecte
             match TcpStream::connect_timeout(&sa, Duration::from_secs(6)) {
                 Ok(socket) => {
                     let _ = socket.set_nodelay(true);
-                    return super::tls::open(socket, addr, fingerprint);
+                    return match tls::connect(socket, known, READ_TIMEOUT) {
+                        Ok(s) if known.is_none() => Ok(Connected::Trust { fingerprint: s.fingerprint, changed_from: None }),
+                        Ok(s) => link(s.reader, s.writer, s.raw),
+                        Err(tls::ConnectError::Changed { was, now }) => Ok(Connected::Trust { fingerprint: now, changed_from: Some(was) }),
+                        Err(tls::ConnectError::NotTls(_)) => Err(format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…».")),
+                        Err(tls::ConnectError::Net(e)) => Err(tls_net_error(addr, &e)),
+                    };
                 }
-                Err(e) => error = match e.kind() {
-                    std::io::ErrorKind::ConnectionRefused => format!("По адресу {addr} никто не ждёт: сервер не запущен или указан другой порт"),
-                    std::io::ErrorKind::TimedOut => format!("{addr} не отвечает: проверьте адрес и что сервер запущен"),
-                    _ => format!("Не удалось подключиться к {addr}: проверьте адрес и сеть"),
-                },
+                Err(e) => error = server_net_error(addr, e.kind()),
             }
         }
         return Err(error);
@@ -580,15 +606,21 @@ fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connecte
         _ => format!("Не подключиться к {sa}: {e}"),
     })?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(40)));
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let read_half = stream.try_clone().map_err(|e| e.to_string())?;
-    let mut write_half = stream.try_clone().map_err(|e| e.to_string())?;
+    let write_half = stream.try_clone().map_err(|e| e.to_string())?;
+    link(read_half, write_half, stream)
+}
+
+fn link(reader: impl Read + Send + 'static, mut writer: impl Write + Send + 'static, stream: TcpStream) -> Result<Connected, String> {
     let (in_tx, in_rx) = mpsc::channel();
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let raw = stream.try_clone().map_err(|e| e.to_string())?;
+    let link = Link { tx: out_tx, rx: Mutex::new(in_rx), stream };
     std::thread::Builder::new()
         .name("together-in".into())
         .spawn(move || {
-            let mut r = std::io::BufReader::with_capacity(256 << 10, read_half);
+            let mut r = std::io::BufReader::with_capacity(256 << 10, reader);
             loop {
                 match proto::read_frame::<ToClient>(&mut r, proto::MAX_FRAME_DOWN) {
                     Ok(Frame::Msg(m)) => {
@@ -603,6 +635,7 @@ fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connecte
                     }
                     Err(e) => {
                         let _ = in_tx.send(In::Lost(e.to_string()));
+                        crate::idle::wake();
                         return;
                     }
                 }
@@ -614,14 +647,17 @@ fn connect(addr: &str, mode: Mode, fingerprint: Option<&str>) -> Result<Connecte
         .name("together-out".into())
         .spawn(move || {
             while let Ok(buf) = out_rx.recv() {
-                if write_half.write_all(&buf).is_err() {
-                    let _ = write_half.shutdown(std::net::Shutdown::Both);
-                    return;
+                // The TLS writer copies each write into its queue. A map can be hundreds of MB.
+                for chunk in buf.chunks(256 << 10) {
+                    if writer.write_all(chunk).is_err() {
+                        let _ = raw.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
                 }
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Connected::Ready(Link { tx: out_tx, rx: Mutex::new(in_rx), stream }))
+    Ok(Connected::Ready(link))
 }
 
 /// Control-port and UI requests.
@@ -645,7 +681,7 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             if invite.as_deref() == Some("") {
                 return Err("Введите код приглашения".into());
             }
-            let fingerprint = world.resource::<Settings>().servers.iter().find(|s| s.addr == addr).map(|s| s.fingerprint.clone());
+            let fingerprint = world.resource::<Settings>().servers.iter().find(|s| s.addr == addr && !s.fingerprint.is_empty()).map(|s| s.fingerprint.clone());
             let reply = join(world, Collab { addr: addr.clone(), name: user.clone(), login: Some(Login { user: user.clone(), password, invite }), mode: Mode::Accounts, fingerprint, ..Default::default() })?;
             let mut settings = world.resource_mut::<Settings>();
             settings.server_addr = addr;
@@ -844,11 +880,11 @@ fn sanitize(text: &str, limit: usize) -> String {
         .collect()
 }
 
-/// The first eight groups for reading aloud, and the first four for a saved-server row.
+/// The full fingerprint for comparison and its first four groups for a saved-server row.
 pub fn fingerprint_words(fingerprint: &str) -> (String, String) {
-    let words: Vec<_> = fingerprint.as_bytes().chunks_exact(4).take(8)
-        .map(|g| String::from_utf8_lossy(g).to_ascii_uppercase()).collect();
-    (words.join(" "), words[..words.len().min(4)].join(" "))
+    let words = tls::grouped(fingerprint);
+    let short = words.split_whitespace().take(4).collect::<Vec<_>>().join(" ");
+    (words, short)
 }
 
 pub fn request_save(world: &mut World) -> Result<Value, String> {
@@ -1023,7 +1059,6 @@ pub fn pump(world: &mut World) {
                 world.resource_mut::<Collab>().heard = Instant::now();
                 on_map(world, b);
             }
-            Ok(In::Transferring) => world.resource_mut::<Collab>().heard = Instant::now(),
             Ok(In::Lost(why)) => {
                 lost(world, &why);
                 break;
@@ -1052,13 +1087,15 @@ pub fn pump(world: &mut World) {
                 c.pinged = Instant::now();
                 c.send(&ToServer::Ping);
             }
-            c.heard.elapsed() >= SILENT
+            // A whole map can be ahead of the next ping. The reader still times out on a stalled socket.
+            c.heard.elapsed() >= SILENT && !c.admin_requests.iter().any(|r| matches!(r, AdminRequest::Upload))
         };
         if silent {
             lost(world, "сервер молчит");
         }
     }
-    if matches!(phase, Phase::Hello | Phase::Loading) && world.resource::<Collab>().heard.elapsed() >= Duration::from_secs(120) {
+    let c = world.resource::<Collab>();
+    if matches!(phase, Phase::Hello | Phase::Loading) && c.map_seq.is_none() && c.heard.elapsed() >= Duration::from_secs(120) {
         lost(world, "сервер молчит");
     }
     let mut c = world.resource_mut::<Collab>();
@@ -1092,11 +1129,11 @@ fn poll_connect(world: &mut World) {
                 c.phase = Phase::Hello;
             }
         }
-        Ok(Connected::Trust(fingerprint)) => {
+        Ok(Connected::Trust { fingerprint, changed_from }) => {
             if c.lost_since.is_some() {
                 c.refuse(CHANGED_FINGERPRINT.into());
             } else {
-                c.trust = Some(TrustAsk { addr: c.addr.clone(), fingerprint, changed_from: c.fingerprint.clone() });
+                c.trust = Some(TrustAsk { addr: c.addr.clone(), fingerprint, changed_from });
                 c.phase = Phase::Trust;
             }
         }
@@ -1261,9 +1298,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                 c.holds = holds.into_iter().filter(|(p, _)| *p != you.id).flat_map(|(p, ids)| ids.into_iter().map(move |i| (i, p))).collect();
                 c.my_holds.clear();
                 c.line = line;
-                if lease != [0, 0] {
-                    c.lease = Some(lease);
-                }
+                c.lease = (lease != [0, 0]).then_some(lease);
                 c.lease_asked = false;
                 if !packs.is_empty() {
                     let names: Vec<String> = packs.iter().take(8).map(|p| sanitize(&p.name, 32)).collect();
@@ -1535,7 +1570,8 @@ fn describe(items: &[Item]) -> String {
 /// Takes the server's states of things this editor has no change of its own in flight for.
 fn apply_facts(world: &mut World, facts: &[Fact]) {
     let items: Vec<Item> = facts.iter().map(|f| Item { key: f.key.clone(), before: f.state.clone(), after: f.state.clone() }).collect();
-    apply_states(world, &items, None);
+    let done = apply_states(world, &items, None);
+    crate::objhist::remote(world, &done, "", crate::app::time::unix(std::time::SystemTime::now()));
 }
 
 fn apply_remote(world: &mut World, items: &[Item], by: u32, user: &str, at: u64) {
@@ -1557,6 +1593,8 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
     if world.get_resource::<Editor>().is_none() {
         return done;
     }
+    // a step of this editor still waiting to be recorded reads the document as it is before this batch
+    crate::objhist::observe(world);
     let mut ents = Vec::new();
     let mut brushes = Vec::new();
     let mut errors = Vec::new();
@@ -1567,7 +1605,6 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
             items.iter().map(|it| c.sent_keys.contains_key(&it.key) || ed.doc.net_touched(&it.key)).collect()
         };
         let mut ed = world.resource_mut::<Editor>();
-        let mut any = false;
         // brushes before keys: a brush entity made in the editor lives in its brushes
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by_key(|i| match items[*i].key {
@@ -1578,7 +1615,12 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
         });
         for i in order {
             let it = &items[i];
-            if skip[i] || ed.doc.net_state(&it.key).same(&it.after) {
+            // A missing independent head carries no edit: a file entity can still have its own keys.
+            if skip[i] || matches!((&it.key, &it.after), (NetKey::Head(_), crate::doc::NetState::Head(None))) {
+                continue;
+            }
+            let before = crate::objhist::history_state(&ed.doc, &it.key);
+            if before.same(&it.after) {
                 continue;
             }
             // the server checks the same; a server of another build might not
@@ -1586,20 +1628,18 @@ fn apply_states(world: &mut World, items: &[Item], by: Option<u32>) -> Vec<(NetK
                 errors.push(e);
                 continue;
             }
-            let before = ed.doc.net_state(&it.key);
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
                     brushes.extend(t);
-                    any = true;
                     if let NetKey::Ent(id) = it.key {
                         ents.push(id);
                     }
-                    done.push((it.key.clone(), before, ed.doc.net_state(&it.key)));
+                    done.push((it.key.clone(), before, crate::objhist::history_state(&ed.doc, &it.key)));
                 }
                 Err(e) => errors.push(e),
             }
         }
-        if any {
+        if !done.is_empty() {
             ed.revision += 1;
         }
     }
@@ -1733,6 +1773,8 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
             replay.push(Item { key, before, after });
         }
     }
+    let line = world.resource::<Collab>().line.clone();
+    world.insert_resource(crate::objhist::SharedLine(line));
     {
         let mut c = world.resource_mut::<Collab>();
         c.replay = replay;
@@ -2068,7 +2110,8 @@ mod tests {
     #[test]
     fn fingerprints_for_comparison() {
         let fp = "0123456789abcdef0123456789abcdef".repeat(2);
-        assert_eq!(fingerprint_words(&fp), ("0123 4567 89AB CDEF 0123 4567 89AB CDEF".into(), "0123 4567 89AB CDEF".into()));
+        let group = "0123 4567 89AB CDEF";
+        assert_eq!(fingerprint_words(&fp), ([group; 4].join(" "), group.into()));
         assert_eq!(server_addr(" Example.Org ").unwrap(), "example.org:41414");
         assert_eq!(server_addr("[::1]:1234").unwrap(), "[::1]:1234");
         assert_eq!(server_addr("::1").unwrap(), "[::1]:41414");
@@ -2092,6 +2135,9 @@ mod tests {
     fn saved_servers_keep_twelve_recent_addresses() {
         let mut set: Settings = serde_json::from_str("{}").unwrap();
         assert!(set.servers.is_empty());
+        let old: Settings = serde_json::from_value(json!({"fps_limit": 45, "servers": [{"addr": "old:41414"}]})).unwrap();
+        assert_eq!(old.fps_limit, 45);
+        assert_eq!(old.servers[0], SavedServer { addr: "old:41414".into(), ..Default::default() });
         for last in (0..15).rev() {
             set.remember_server(SavedServer { addr: format!("server{last}:41414"), last, user: "Анна".into(), server_name: String::new(), fingerprint: String::new() });
         }
@@ -2138,6 +2184,74 @@ mod tests {
         assert!(j.entries.is_empty());
     }
 
+    fn world_with_map(map: &str) -> World {
+        let doc = crate::doc::Doc::from_text("map.vmf".into(), map.into()).unwrap();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        let mut world = World::new();
+        world.insert_resource(Editor {
+            doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(),
+            found: Default::default(), unrecorded: None, forget: Vec::new(), recorded: Default::default(), opened_recorded: None,
+        });
+        world.init_resource::<Collab>();
+        world
+    }
+
+    #[test]
+    fn rejected_brush_entity_head_is_recorded_with_unknown_author() {
+        use crate::doc::NetState;
+        use crate::objhist::{self, Key, ObjHist};
+
+        let mut world = world_with_map("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n}\n");
+        let doc = &world.resource::<Editor>().doc;
+        let key = NetKey::Head(9);
+        assert_eq!(doc.net_state(&key), NetState::Head(None));
+        let before = objhist::state(doc, Key::E(9));
+        let mut head = doc.head(9).unwrap();
+        head.set("targetname", "door");
+        world.init_resource::<ObjHist>();
+        world.resource_mut::<Collab>().sent.push_back(Sent { op: 1, base: 0, items: Vec::new() });
+        let facts = vec![Fact { key, state: NetState::Head(Some(head)) }];
+        let now = || crate::app::time::unix(std::time::SystemTime::now());
+        let start = now();
+        on_msg(&mut world, ToClient::Reject { op: 1, why: "old".into(), text: String::new(), facts: facts.clone() });
+        let doc = &world.resource::<Editor>().doc;
+        let after = objhist::state(doc, Key::E(9));
+        assert_ne!(before, after);
+        let history = world.resource::<ObjHist>();
+        assert_eq!(history.states(doc, Key::E(9)), [before, after]);
+        let entry = history.things[&Key::E(9)].last().unwrap();
+        assert!(entry.u.is_none() && (start..=now()).contains(&entry.t));
+        apply_facts(&mut world, &facts);
+        assert_eq!(world.resource::<Editor>().revision, 1);
+    }
+
+    #[test]
+    fn viewer_gets_ids_on_promotion_and_login_refusal_ends_the_session() {
+        let mut world = world_with_map("world\n{\n\t\"id\" \"1\"\n}\n");
+        let mut c = world.resource_mut::<Collab>();
+        c.mode = Mode::Accounts;
+        c.phase = Phase::Hello;
+        c.lease = Some([10, 20]);
+        let you = Peer { id: 1, name: "Ян".into(), color: [0; 3], user: "Ян".into(), role: Role::Viewer };
+        on_msg(&mut world, ToClient::Welcome {
+            you, line: "map".into(), seq: 1, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![],
+            caught_up: None,
+        });
+        let mut c = world.resource_mut::<Collab>();
+        assert_eq!(c.phase, Phase::Hello);
+        assert_eq!(c.map_seq.take(), Some(1));
+        assert!(c.lease.is_none());
+        c.phase = Phase::Live;
+        on_msg(&mut world, ToClient::Role { peer: 1, role: Role::Editor });
+        on_msg(&mut world, ToClient::Lease { range: [100, 140] });
+        assert_eq!(world.resource::<Editor>().doc.lease_left(), Some(40));
+        on_msg(&mut world, ToClient::Refuse { why: "login".into(), text: String::new() });
+        let c = world.resource::<Collab>();
+        assert_eq!(c.phase, Phase::Refused);
+        assert_eq!(c.refusal.as_deref(), Some("Неверное имя или пароль."));
+        assert!(c.retry_at.is_none());
+    }
+
     #[test]
     fn wrong_mode_and_protocol_stop_before_login() {
         let mut world = World::new();
@@ -2155,12 +2269,63 @@ mod tests {
     }
 
     #[test]
+    fn plain_room_on_an_account_address_explains_how_to_join() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let room = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            proto::write_json(&mut s, &ToClient::Ping).unwrap();
+        });
+        let err = connect(&addr, Mode::Accounts, None).err().unwrap();
+        assert_eq!(err, format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…»."));
+        room.join().unwrap();
+        assert_eq!(tls_net_error(&addr, "connection refused"), server_net_error(&addr, ErrorKind::ConnectionRefused));
+        assert_eq!(tls_net_error(&addr, "рукопожатие TLS не закончилось вовремя"), server_net_error(&addr, ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn tls_trust_then_duplex_frames() {
+        let cert = rcgen::generate_simple_self_signed(vec!["rusty-hammer.server".into()]).unwrap();
+        let expected = tls::fingerprint(cert.cert.der().as_ref());
+        let config = tls::server_config(cert.cert.der().to_vec(), cert.signing_key.serialize_der()).unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let wait = Duration::from_secs(10);
+        let peer = std::thread::spawn(move || {
+            let accept = || tls::accept(listener.accept().unwrap().0, config.clone(), wait);
+            let mut first = accept().unwrap();
+            assert_eq!(first.reader.read(&mut [0]).unwrap(), 0, "sent data before trust");
+            assert!(accept().is_err());
+            let mut s = accept().unwrap();
+            let map = proto::encode(proto::KIND_MAP, &vec![42; 250_000]);
+            s.writer.write_all(&map[..3]).unwrap();
+            assert!(matches!(proto::read_frame(&mut s.reader, 1024).unwrap(), Frame::Msg(ToServer::Ping)));
+            s.writer.write_all(&map[3..]).unwrap();
+            proto::write_json(&mut s.writer, &ToClient::Ping).unwrap();
+            let Frame::Map(upload) = proto::read_frame::<ToServer>(&mut s.reader, proto::MAX_FRAME_UP).unwrap() else { panic!() };
+            assert_eq!(upload, vec![57; 550_000]);
+        });
+        let dial = |known| connect(&addr, Mode::Accounts, known).unwrap();
+        assert!(matches!(dial(None), Connected::Trust { fingerprint, changed_from: None } if fingerprint == expected));
+        let old = "0".repeat(64);
+        assert!(matches!(dial(Some(&old)), Connected::Trust { fingerprint, changed_from: Some(was) } if fingerprint == expected && was == old));
+        let Connected::Ready(link) = dial(Some(&expected)) else { panic!() };
+        let rx = link.rx.lock().unwrap();
+        link.tx.send(proto::encode_json(&ToServer::Ping)).unwrap();
+        assert!(matches!(rx.recv_timeout(wait), Ok(In::Map(b)) if b == vec![42; 250_000]));
+        assert!(matches!(rx.recv_timeout(wait), Ok(In::Msg(ToClient::Ping))));
+        link.tx.send(proto::encode(proto::KIND_MAP, &vec![57; 550_000])).unwrap();
+        assert!(matches!(rx.recv_timeout(wait), Ok(In::Lost(_))));
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn changed_certificate_stops_retry_with_unsent_work() {
         let mut world = World::new();
         let mut c = Collab { mode: Mode::Accounts, phase: Phase::Lost, fingerprint: Some("ab".repeat(32)), lost_since: Some(Instant::now()), ..Default::default() };
         c.sent.push_back(Sent { op: 9, base: 1, items: Vec::new() });
         let (tx, rx) = mpsc::channel();
-        tx.send(Ok(Connected::Trust("cd".repeat(32)))).ok().unwrap();
+        tx.send(Ok(Connected::Trust { fingerprint: "cd".repeat(32), changed_from: c.fingerprint.clone() })).ok().unwrap();
         c.connecting = Some(Mutex::new(rx));
         world.insert_resource(c);
         poll_connect(&mut world);

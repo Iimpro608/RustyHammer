@@ -314,7 +314,7 @@ fn main() {
         // the shared-editing server alone: no window, no graphics, no data folder of its own
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|a| a == "--serve") {
-            std::process::exit(collab::server::run_headless(&args[1..]));
+            std::process::exit(collab::headless::run_headless(&args[1..]));
         }
         // read by the publishing and install scripts, which name their folders by it
         match args.first().map(String::as_str) {

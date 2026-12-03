@@ -11,7 +11,6 @@
 //! The file is a log of small gzip members appended by a background thread, rewritten compact on open.
 //! A missing, foreign or broken file never stops a map from opening: it is dropped with one line.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -217,7 +216,15 @@ static AUTHOR: Mutex<Option<String>> = Mutex::new(None);
 /// The name assigned by the shared map, or none while editing alone.
 #[allow(dead_code)]
 pub fn set_author(name: Option<String>) {
-    *AUTHOR.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    *AUTHOR.lock().unwrap_or_else(|e| e.into_inner()) = name.as_deref().and_then(author_name);
+}
+
+fn author_name(name: &str) -> Option<String> {
+    let mut name: String = name.trim().chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(32).collect();
+    name.truncate(name.trim_end().len());
+    (!name.is_empty()).then_some(name)
 }
 
 /// Things just made as copies, each with what it was copied from in words; the step that made them takes
@@ -384,10 +391,13 @@ struct Step {
     undone: bool,
 }
 
-enum Stashed {
-    Entry(Entry),
-    Whole(Vec<Entry>),
+struct Stashed {
+    /// (step, hash) of the row the list follows. A new thing has no earlier row.
+    base: Option<(u64, u64)>,
+    list: Vec<Entry>,
 }
+
+type SolidEdit<'a> = (u64, Option<&'a str>, Option<&'a str>, &'a SolidOwner);
 
 type Fp = (usize, usize, usize, usize, usize, usize, usize, u64);
 
@@ -482,8 +492,7 @@ pub struct ObjHist {
     /// The next flush writes the whole history anew.
     rewrite: bool,
     broken_said: bool,
-    /// The last head of each house part with a history: a part written again comes back under a new number,
-    /// and is told from the others by its kind, its room and its place.
+    /// Last recipe head. House parts can also come back under a new number after a rebuild.
     part_heads: HashMap<u64, String>,
     since_compact: usize,
     /// The file starts with its header line: the first append to a new file writes it.
@@ -515,31 +524,39 @@ impl ObjHist {
         }
     }
 
-    fn pop_entry(&mut self, key: Key) -> Option<Entry> {
-        let e = self.things.get_mut(&key)?.pop()?;
-        self.log(json!({"p": key}));
-        Some(e)
-    }
-
     fn drop_thing(&mut self, key: Key) -> Option<Vec<Entry>> {
         let l = self.things.remove(&key)?;
         self.log(json!({"d": key}));
         Some(l)
     }
 
+    fn take_tail(&mut self, key: Key, at: usize) -> Vec<Entry> {
+        if at == 0 {
+            return self.drop_thing(key).unwrap_or_default();
+        }
+        let tail = self.things.get_mut(&key).unwrap().split_off(at);
+        for _ in &tail {
+            self.log(json!({"p": key}));
+        }
+        tail
+    }
+
     fn undo_step(&mut self, k: u64) {
         let Some(mut st) = self.steps.remove(&k) else { return };
         if !st.undone {
             for key in st.appended.iter().rev() {
-                if self.things.get(key).and_then(|l| l.last()).is_some_and(|e| e.step == k) {
-                    if let Some(e) = self.pop_entry(*key) {
-                        st.stash.push((*key, Stashed::Entry(e)));
-                    }
-                }
+                let Some(list) = self.things.get(key) else { continue };
+                let Some(at) = list.iter().position(|e| e.step == k) else { continue };
+                // Undoing an earlier local step can also take away the remote rows this step started from.
+                let anchor = list[..at].iter().rposition(|e| e.step != 0).or(at.checked_sub(1));
+                let base = anchor.map(|i| (list[i].step, list[i].h));
+                let mut restore = list[anchor.map_or(0, |i| i + 1)..at].to_vec();
+                restore.extend(self.take_tail(*key, at));
+                st.stash.push((*key, Stashed { base, list: restore }));
             }
             for key in st.made.iter().rev() {
                 if let Some(l) = self.drop_thing(*key) {
-                    st.stash.push((*key, Stashed::Whole(l)));
+                    st.stash.push((*key, Stashed { base: None, list: l }));
                 }
             }
             st.undone = true;
@@ -547,13 +564,24 @@ impl ObjHist {
         self.steps.insert(k, st);
     }
 
-    fn redo_step(&mut self, k: u64) {
+    fn redo_step(&mut self, k: u64, doc: &Doc) {
         let Some(mut st) = self.steps.remove(&k) else { return };
         if st.undone {
-            for (key, s) in std::mem::take(&mut st.stash).into_iter().rev() {
-                match s {
-                    Stashed::Entry(e) => self.push_entry(key, e),
-                    Stashed::Whole(l) => self.put_whole(key, l),
+            for (key, Stashed { base, mut list }) in std::mem::take(&mut st.stash).into_iter().rev() {
+                // Redo writes the local after-state. Keep later remote rows up to the state actually restored.
+                if let Some(at) = list.iter().rposition(|e| e.step == k).filter(|at| at + 1 < list.len()) {
+                    let now = state(doc, key).map(|t| hash(&t));
+                    let keep = list[at..].iter().rposition(|e| Some(e.h) == now).unwrap_or(0);
+                    list.truncate(at + keep + 1);
+                }
+                let anchor = base.and_then(|b| self.things.get(&key)?.iter().rposition(|e| (e.step, e.h) == b));
+                if let Some(at) = anchor {
+                    self.take_tail(key, at + 1);
+                    for e in list {
+                        self.push_entry(key, e);
+                    }
+                } else {
+                    self.put_whole(key, list);
                 }
             }
             st.undone = false;
@@ -564,7 +592,7 @@ impl ObjHist {
     /// Reads the undo stacks against what was seen last time: new steps, steps undone and redone. Only the
     /// stacks' changed tops are looked at: what lies below them is as it was (a step below the top never
     /// changes; trimming takes whole steps off the bottom).
-    fn sync(&mut self, h: &History, doc: &Doc) {
+    fn sync(&mut self, h: &History, doc: &Doc, shared: bool) {
         let top_sig = h.undo.last().map_or(0, payload);
         let (mut ku, off_u) = unchanged(&h.undo, &self.seen_u);
         let (kr, off_r) = unchanged(&h.redo, &self.seen_r);
@@ -625,7 +653,7 @@ impl ObjHist {
             let k = match known.get(f) {
                 Some(k) => {
                     if in_r.contains(k) {
-                        self.redo_step(*k);
+                        self.redo_step(*k, doc);
                     }
                     *k
                 }
@@ -641,7 +669,7 @@ impl ObjHist {
                         }
                     };
                     let t0 = Instant::now();
-                    self.record(k, g, doc);
+                    self.record(k, g, doc, shared);
                     let us = t0.elapsed().as_micros() as u64;
                     self.stats.max_us = self.stats.max_us.max(us);
                     self.stats.total_us += us;
@@ -667,14 +695,13 @@ impl ObjHist {
     }
 
     /// The entries one undo step gives each thing it touched.
-    fn record(&mut self, k: u64, g: &Group, doc: &Doc) {
-        let mut st = Step { label: g.label.clone(), ..Default::default() };
-        let u = AUTHOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    fn record(&mut self, k: u64, g: &Group, doc: &Doc, shared: bool) {
+        let u = if shared && crate::collab::client::shared() { AUTHOR.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
         let t = crate::app::time::unix(SystemTime::now());
         let entry = |kind, b, after: &str| Entry { t, u: u.clone(), w: g.label.clone(), k: kind, b, h: hash(after), f: None, step: k };
         let copies: HashMap<Key, String> = std::mem::take(&mut *COPIES.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
         // net change of each brush and entity over the step: first before, last after
-        let mut solids: Vec<(u64, Option<&str>, Option<&str>, &SolidOwner)> = Vec::new();
+        let mut solids: Vec<SolidEdit<'_>> = Vec::new();
         let mut at: HashMap<u64, usize> = HashMap::new();
         for c in &g.solids {
             match at.get(&c.id) {
@@ -723,33 +750,65 @@ impl ObjHist {
                 }
             }
         }
+        let mut st = self.record_changes(k, doc, &solids, ents, &copies, entry);
+        st.label = g.label.clone();
+        self.reattach(doc, &st);
+        self.steps.insert(k, st);
+        self.cap_total();
+    }
+
+    fn record_changes(
+        &mut self, k: u64, doc: &Doc, all_solids: &[SolidEdit<'_>], ents: Vec<(u64, Option<String>, Option<String>)>,
+        copies: &HashMap<Key, String>, entry: impl Fn(Kind, Back, &str) -> Entry,
+    ) -> Step {
+        let mut st = Step::default();
         // pieces rebuilt from a recipe (a road's or river's record changed in the same step, or a part whose entity
         // carries one) are that thing's, not things of their own
         let recipe_step = ents.iter().any(|(_, b, a)| [b, a].iter().any(|t| t.as_deref().is_some_and(|t| t.contains("\nrh_shape\t") || t.starts_with("rh_shape\t"))));
         let mut recipe_owner: HashMap<u64, bool> = HashMap::new();
         let mut owners: Vec<u64> = Vec::new();
-        for e in solids.iter().filter_map(|s| s.3.entity()) {
-            if !owners.contains(&e) {
+        let mut solids = Vec::new();
+        for &s in all_solids {
+            let owner = s.3;
+            let own = owner.entity().is_some_and(|e| *recipe_owner.entry(e).or_insert_with(|| {
                 owners.push(e);
+                match owner {
+                    SolidOwner::New { kv, .. } => kv.iter().any(|(k, _)| k.starts_with("rh_")),
+                    // a part gone in this step is no longer in the map: known by its history
+                    _ => doc.get(e).is_some_and(|x| x.kv.iter().any(|(k, _)| k.starts_with("rh_"))) || self.part_heads.contains_key(&e),
+                }
+            }));
+            if !own && !recipe_step {
+                solids.push(s);
+            } else if k == 0 && (own || s.2.is_none()) {
+                // A child can have rows of its own from before it joined a recipe.
+                let key = Key::S(s.0);
+                self.drop_thing(key);
+                self.tails.remove(&key);
             }
         }
-        solids.retain(|(_, _, _, owner)| {
-            let Some(e) = owner.entity() else { return !recipe_step };
-            let own = *recipe_owner.entry(e).or_insert_with(|| match owner {
-                SolidOwner::New { kv, .. } => kv.iter().any(|(k, _)| k.starts_with("rh_")),
-                // a part gone in this step is no longer in the map: known by its history
-                _ => doc.get(e).is_some_and(|x| x.kv.iter().any(|(k, _)| k.starts_with("rh_"))) || self.part_heads.contains_key(&e),
-            });
-            !(own || recipe_step)
-        });
-        // a plain brush entity (a road's container, hand-made detail) is told by its brushes' own entries
-        owners.retain(|e| recipe_owner.get(e) == Some(&true));
+        // A plain brush entity has per-brush rows, but losing its last brush also ends its head history.
+        owners.retain(|e| recipe_owner[e] || (k == 0 && self.things.contains_key(&Key::E(*e)) && doc.head(*e).is_none()));
+        let gone = |h: &mut Self, key, st: &mut Step| {
+            if k == 0 {
+                h.drop_thing(key);
+                if let Key::E(id) = key {
+                    h.part_heads.remove(&id);
+                }
+            } else if h.things.contains_key(&key) {
+                h.push_entry(key, entry(Kind::Gone, Back::None, ""));
+                st.appended.push(key);
+            }
+        };
         let made: Vec<usize> = (0..solids.len()).filter(|i| solids[*i].1.is_none() && solids[*i].2.is_some()).collect();
         let parents: Vec<usize> = (0..solids.len()).filter(|i| solids[*i].1.is_some()).collect();
-        let joined = made.len() == 1 && parents.len() >= 2 && parents.iter().all(|i| solids[*i].2.is_none());
+        let joined = k != 0 && made.len() == 1 && parents.len() >= 2 && parents.iter().all(|i| solids[*i].2.is_none());
         let pieces: Vec<Key> = made.iter().map(|i| Key::S(solids[*i].0)).collect();
         // a piece of a cut is the parent it shares the most lines with
         let parent_of = |c: &str| -> Option<usize> {
+            if k == 0 || parents.is_empty() {
+                return None;
+            }
             let mine: HashSet<&str> = c.lines().map(str::trim).filter(|l| !l.starts_with("\"id\"")).collect();
             parents
                 .iter()
@@ -764,6 +823,9 @@ impl ObjHist {
         let mut split_parents: HashMap<usize, Vec<Key>> = HashMap::new();
         for (id, before, after, _) in solids.iter() {
             let key = Key::S(*id);
+            if k == 0 {
+                self.tails.remove(&key);
+            }
             match (before, after) {
                 (None, Some(a)) => {
                     if joined {
@@ -785,13 +847,7 @@ impl ObjHist {
                     }
                     st.made.push(key);
                 }
-                (Some(_), None) => {
-                    if self.things.contains_key(&key) {
-                        let e = entry(Kind::Gone, Back::None, "");
-                        self.push_entry(key, e);
-                        st.appended.push(key);
-                    }
-                }
+                (Some(_), None) => gone(self, key, &mut st),
                 _ => {}
             }
         }
@@ -812,6 +868,12 @@ impl ObjHist {
         for (id, before, after) in ents {
             let key = Key::E(id);
             owners.retain(|o| *o != id);
+            if k == 0 {
+                self.tails.remove(&key);
+            }
+            if let Some(a) = &after {
+                self.remember_head(id, a);
+            }
             match (before, after) {
                 (None, Some(a)) => {
                     let mut e = entry(Kind::Made, Back::None, &a);
@@ -819,14 +881,14 @@ impl ObjHist {
                     self.put_whole(key, vec![e]);
                     st.made.push(key);
                 }
-                (Some(_), None) => {
-                    if self.things.contains_key(&key) {
-                        let e = entry(Kind::Gone, Back::None, "");
-                        self.push_entry(key, e);
-                        st.appended.push(key);
-                    }
-                }
+                (Some(_), None) => gone(self, key, &mut st),
                 (Some(b), Some(a)) if a != b => {
+                    if k == 0 && !self.things.contains_key(&key) {
+                        let mut first = entry(Kind::Made, Back::None, &b);
+                        first.u = None;
+                        self.push_entry(key, first);
+                        self.stats.entries += 1;
+                    }
                     let e = entry(Kind::Change, encode(&a, &b), &a);
                     self.push_entry(key, e);
                     st.appended.push(key);
@@ -835,14 +897,21 @@ impl ObjHist {
             }
         }
         // a built part (house, road, river) is its entity: its brushes are rebuilt with new numbers each time
-        let again: HashMap<u64, u64> = self.pair_parts(g, doc, &owners);
+        let again = self.pair_parts(all_solids, doc, &owners);
+        // The old part must still be available while its replacement takes over its history.
+        if k == 0 && !again.is_empty() {
+            owners.sort_by_key(|id| !again.contains_key(id));
+        }
         for e in owners {
             let key = Key::E(e);
+            if k == 0 {
+                self.tails.remove(&key);
+            }
             if let (Some(old), Some(h)) = (again.get(&e), doc.head(e)) {
                 // the same part written again: its history goes on under the new number
                 let t = head_text(&h);
                 let was = self.part_heads.get(old).cloned().unwrap_or_default();
-                let mut list: Vec<Entry> = self.things.get(&Key::E(*old)).map(|l| l.iter().filter(|x| x.step != k).cloned().collect()).unwrap_or_default();
+                let mut list: Vec<Entry> = self.things.get(&Key::E(*old)).map(|l| l.iter().filter(|x| k == 0 || x.step != k).cloned().collect()).unwrap_or_default();
                 list.push(entry(Kind::Change, encode(&t, &was), &t));
                 thin(&mut list);
                 self.put_whole(key, list);
@@ -856,42 +925,40 @@ impl ObjHist {
                     let same = self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(&t));
                     // a house part written again keeps its entity: its last head is the state before
                     let was = self.part_heads.get(&e).filter(|w| self.things.get(&key).and_then(|l| l.last()).is_some_and(|x| x.h == hash(w))).cloned();
-                    if h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY) {
-                        self.part_heads.insert(e, t.clone());
-                    }
+                    self.remember_head(e, &t);
                     let b = match was {
                         _ if same => Back::Lines(Vec::new()),
                         Some(w) => encode(&t, &w),
                         None => Back::None,
                     };
-                    let e = entry(Kind::Change, b, &t);
                     if self.things.contains_key(&key) {
-                        self.push_entry(key, e);
+                        self.push_entry(key, entry(Kind::Change, b, &t));
                         st.appended.push(key);
                     } else {
-                        self.put_whole(key, vec![e]);
+                        let kind = if k == 0 { Kind::Made } else { Kind::Change };
+                        self.put_whole(key, vec![entry(kind, b, &t)]);
                         st.made.push(key);
                     }
                 }
-                None => {
-                    if self.things.contains_key(&key) {
-                        let e = entry(Kind::Gone, Back::None, "");
-                        self.push_entry(key, e);
-                        st.appended.push(key);
-                    }
-                }
+                None => gone(self, key, &mut st),
             }
         }
         self.stats.entries += (st.made.len() + st.appended.len()) as u64;
-        self.reattach(doc, &st);
-        self.steps.insert(k, st);
-        self.cap_total();
+        st
+    }
+
+    fn remember_head(&mut self, id: u64, text: &str) {
+        if text.lines().map_while(|l| l.split_once('\t')).any(|(k, _)| RECIPES.contains(&k)) {
+            self.part_heads.insert(id, text.to_owned());
+        } else {
+            self.part_heads.remove(&id);
+        }
     }
 
     /// House parts gone in this step paired with parts made in it, new to old, as the house branch pairs them
     /// to keep their numbers: the same kind of part in the same room, the one overlapping the most. A part
     /// moved further than its own thickness overlaps nothing: then the nearest one.
-    fn pair_parts(&self, g: &Group, doc: &Doc, owners: &[u64]) -> HashMap<u64, u64> {
+    fn pair_parts(&self, solids: &[SolidEdit<'_>], doc: &Doc, owners: &[u64]) -> HashMap<u64, u64> {
         let part = |t: &str| {
             head_of(t).and_then(|h| h.kv.into_iter().find(|(k, _)| k == crate::build::parts::KEY)).and_then(|(_, v)| crate::build::parts::parse(&v)).map(|b| (std::mem::discriminant(&b.part), b.group))
         };
@@ -902,8 +969,8 @@ impl ObjHist {
         let made: Vec<u64> = owners.iter().copied().filter(|e| !self.things.contains_key(&Key::E(*e)) && doc.head(*e).is_some_and(|h| h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY))).collect();
         let bbox = |e: u64, before: bool| {
             let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
-            for c in g.solids.iter().filter(|c| c.owner.entity() == Some(e)) {
-                let Some(t) = (if before { c.before.as_deref() } else { c.after.as_deref() }) else { continue };
+            for (_, b0, a0, _) in solids.iter().filter(|s| s.3.entity() == Some(e)) {
+                let Some(t) = (if before { b0 } else { a0 }) else { continue };
                 for p in crate::reshape::corners(t) {
                     for i in 0..3 {
                         b[i] = b[i].min(p[i]);
@@ -1238,7 +1305,9 @@ impl ObjHist {
             if !self.bound {
                 self.bound = true;
                 let b = Bound { id: self.id.clone(), path: norm(&self.map), name: name_of(&self.map), seen: crate::app::time::unix(SystemTime::now()) };
-                send(Job::Bind(store_dir(), b));
+                if let Some(dir) = file.parent() {
+                    send(Job::Bind(dir.into(), b));
+                }
             }
             if self.rewrite || self.since_compact > COMPACT_AFTER {
                 self.out.clear();
@@ -1272,7 +1341,8 @@ impl ObjHist {
     fn saved_as(&mut self, path: PathBuf, opened: u64) {
         self.flush(false);
         self.id = new_id();
-        self.file = Some(store_dir().join(format!("{}.rhhist", self.id)));
+        let name = format!("{}.rhhist", self.id);
+        self.file = Some(self.file.as_ref().map_or_else(|| store_dir().join(&name), |file| file.with_file_name(&name)));
         self.map = path.clone();
         self.path = path;
         self.opened = opened;
@@ -1393,18 +1463,27 @@ fn matched(doc: &Doc, mut things: HashMap<Key, Vec<Entry>>) -> (HashMap<Key, Vec
     (things, tails, n, total)
 }
 
+/// The server line of the snapshot in `Collab::cache`, set when accepting a download.
+#[derive(Resource)]
+pub(crate) struct SharedLine(pub String);
+
 fn history_map(world: &World, path: &Path) -> PathBuf {
     let Some(c) = world.get_resource::<crate::collab::client::Collab>() else { return path.into() };
-    if !c.cache.as_deref().is_some_and(|p| crate::app::recent::same_path(p, path)) {
+    if !crate::collab::client::active(world) || !c.cache.as_deref().is_some_and(|p| crate::app::recent::same_path(p, path)) {
         return path.into();
     }
-    if let Some(room) = world.get_resource::<crate::collab::room::Room>() {
-        if let Some(hosted) = room.json()["hosting"]["map"].as_str() {
-            return hosted.into();
-        }
-    }
-    // Each download has a fresh filename. Bind the guest's index entry to the server and map instead.
-    let room = format!("{}\n{}", c.addr.trim().to_lowercase(), c.map_name);
+    let Some(line) = world.get_resource::<SharedLine>().filter(|l| !l.0.is_empty()) else { return path.into() };
+    let addr = c.addr.trim();
+    let port = crate::collab::proto::DEFAULT_PORT;
+    let addr = if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        socket.to_string()
+    } else if let Ok(ip) = addr.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        std::net::SocketAddr::new(ip, port).to_string()
+    } else {
+        let (host, port) = addr.rsplit_once(':').and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h, port))).unwrap_or((addr, port));
+        format!("{}:{port}", host.to_ascii_lowercase())
+    };
+    let room = json!([addr, line.0, c.map_name]).to_string();
     store_dir().join(format!("shared-{:016x}", crate::crashcopy::fnv64(room.as_bytes())))
 }
 
@@ -1466,8 +1545,8 @@ pub fn load(world: &mut World) {
             let ed = world.resource::<Editor>();
             for k in things.keys() {
                 if let Key::E(e) = k {
-                    if let Some(h) = ed.doc.head(*e).filter(|h| h.kv.iter().any(|(k, _)| k == crate::build::parts::KEY)) {
-                        fresh.part_heads.insert(*e, head_text(&h));
+                    if let Some(h) = ed.doc.head(*e) {
+                        fresh.remember_head(*e, &head_text(&h));
                     }
                 }
             }
@@ -1544,68 +1623,70 @@ fn replay(things: &mut HashMap<Key, Vec<Entry>>, line: &str) -> bool {
 
 // ------------------------------------------------------------------------------------------ systems
 
-fn net_text(state: &NetState) -> Option<Cow<'_, str>> {
+/// File-backed brush entities travel as Ent, but a received Head can still change their keyvalues.
+pub(crate) fn history_state(doc: &Doc, key: &NetKey) -> NetState {
+    match key {
+        NetKey::Head(id) => NetState::Head(doc.head(*id)),
+        _ => doc.net_state(key),
+    }
+}
+
+fn net_head_text(state: &NetState) -> Option<String> {
     match state {
-        NetState::Ent(e) => e.as_ref().map(|e| Cow::Owned(kv_text(&e.kv, &e.conn()))),
-        NetState::Head(h) => h.as_ref().map(|h| Cow::Owned(head_text(h))),
-        NetState::Solid(t, _) => t.as_deref().map(Cow::Borrowed),
+        NetState::Ent(e) => e.as_ref().map(|e| kv_text(&e.kv, &e.conn())),
+        NetState::Head(h) => h.as_ref().map(head_text),
         _ => None,
     }
 }
 
-/// Applied keys with their actual `Doc::net_state` immediately before and after application.
-/// The server timestamp is in Unix seconds.
-#[allow(dead_code)]
+/// Applied keys with their history_state before and after. An empty name means unknown author.
 pub fn remote(world: &mut World, changes: &[(NetKey, NetState, NetState)], user: &str, at: u64) {
     if changes.is_empty() || off() {
         return;
     }
     // A local step from this frame must precede the incoming edit on the same thing.
     observe(world);
-    let mut h = world.resource_mut::<ObjHist>();
-    let mut changed = false;
+    let mut solids: Vec<SolidEdit<'_>> = Vec::new();
+    let mut ents: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
+    let mut solid_at = HashMap::<u64, usize>::new();
+    let mut ent_at = HashMap::<u64, usize>::new();
     for (key, before, after) in changes {
-        if !before.fits(key) || !after.fits(key) {
-            continue;
-        }
-        let key = match key {
-            NetKey::Ent(id) | NetKey::Head(id) => Key::E(*id),
-            NetKey::Solid(id) => Key::S(*id),
-            _ => continue,
-        };
-        let (before, after) = (net_text(before), net_text(after));
-        if before == after {
-            continue;
-        }
-        h.tails.remove(&key);
-        if let Key::E(id) = key {
-            if let Some(text) = after.as_ref().filter(|t| t.lines().any(|l| l.split_once('\t').is_some_and(|(k, _)| k == crate::build::parts::KEY))) {
-                h.part_heads.insert(id, text.to_string());
-            } else {
-                h.part_heads.remove(&id);
+        match (key, before, after) {
+            (NetKey::Solid(id), NetState::Solid(b, old), NetState::Solid(a, new)) => {
+                let owner = if a.is_some() { new } else { old };
+                if let Some(&i) = solid_at.get(id) {
+                    solids[i].2 = a.as_deref();
+                    solids[i].3 = owner;
+                } else {
+                    solid_at.insert(*id, solids.len());
+                    solids.push((*id, b.as_deref(), a.as_deref(), owner));
+                }
             }
+            (NetKey::Ent(id) | NetKey::Head(id), _, _) if before.fits(key) && after.fits(key) => {
+                if let Some(&i) = ent_at.get(id) {
+                    ents[i].2 = net_head_text(after);
+                } else {
+                    ent_at.insert(*id, ents.len());
+                    ents.push((*id, net_head_text(before), net_head_text(after)));
+                }
+            }
+            _ => {}
         }
-        changed = true;
-        let Some(after) = after else {
-            h.drop_thing(key);
-            continue;
-        };
-        let (k, b, w) = match &before {
-            Some(b) => (Kind::Change, encode(&after, b), "Правка"),
-            None => (Kind::Made, Back::None, "Создание"),
-        };
-        let e = Entry { t: at, u: Some(user.into()), w: w.into(), k, b, h: hash(&after), f: None, step: 0 };
-        if before.is_none() {
-            h.put_whole(key, vec![e]);
-        } else {
-            h.push_entry(key, e);
-        }
-        h.stats.entries += 1;
     }
-    if changed {
+    solids.retain(|s| s.1 != s.2);
+    ents.retain(|(_, b, a)| b != a);
+    if solids.is_empty() && ents.is_empty() {
+        return;
+    }
+    let u = author_name(user);
+    let entry = |k, b, after: &str| Entry {
+        t: at, u: u.clone(), w: if k == Kind::Made { "Создание" } else { "Правка" }.into(), k, b, h: hash(after), f: None, step: 0,
+    };
+    world.resource_scope(|world, mut h: Mut<ObjHist>| {
+        h.record_changes(0, &world.resource::<Editor>().doc, &solids, ents, &HashMap::new(), entry);
         h.cap_total();
         h.rev += 1;
-    }
+    });
 }
 
 /// Reads new undo steps into the histories; once a frame, only when the history moved.
@@ -1617,10 +1698,11 @@ pub fn observe(world: &mut World) {
     let Some(h) = world.get_resource::<History>() else { return };
     let trig = (ed.revision, h.undo.len(), h.redo.len(), ed.doc.opened);
     let (path, opened) = (ed.doc.path.clone(), ed.doc.opened);
+    let shared = crate::collab::client::active(world);
     {
         let mut oh = world.resource_mut::<ObjHist>();
-        // the same map written under another name: the history goes on in a copy of its own
-        if oh.opened == opened && oh.path != path && !crate::collab::client::shared() {
+        // Saving under another name or keeping a download after leaving the room forks its history.
+        if oh.opened == opened && (oh.path != path || oh.map != path) && !shared {
             oh.saved_as(path, opened);
         }
         if let (Some(why), false) = (BROKEN.get(), oh.broken_said) {
@@ -1640,7 +1722,7 @@ pub fn observe(world: &mut World) {
             let h = world.resource::<History>();
             let ed = world.resource::<Editor>();
             let t0 = Instant::now();
-            oh.sync(h, &ed.doc);
+            oh.sync(h, &ed.doc, shared);
             let us = t0.elapsed().as_micros() as u64;
             oh.stats.sync_last_us = us;
             oh.stats.sync_max_us = oh.stats.sync_max_us.max(us);
@@ -1699,8 +1781,8 @@ pub fn said(e: &Entry) -> String {
         ("Масштаб", "сменён размер"),
     ];
     let w = e.w.trim();
-    let base = if w == "Правка" && e.u.is_some() {
-        if matches!(e.b, Back::Move(_)) { "передвинул(а)" } else { "изменил(а)" }.into()
+    let base = if w == "Правка" {
+        if matches!(e.b, Back::Move(_)) { "передвинут" } else { "изменён" }.into()
     } else if let Some(at) = w.strip_prefix("Вернуть к виду от ") {
         format!("возвращён к виду от {at}")
     } else {
@@ -1720,16 +1802,13 @@ pub fn said(e: &Entry) -> String {
         (Kind::Made, _) => match &e.f {
             Some(f) if w.starts_with("Вставк") => format!("вставлен, скопирован с {f}"),
             Some(f) => format!("скопирован с {f}"),
-            None if w == "Создание" && e.u.is_some() => "создал(а)".into(),
+            None if w == "Создание" => "создан".into(),
             None => format!("создан: {}", lower_first(w)),
         },
         (Kind::Gone, _) => "удалён".into(),
         (Kind::Joined(from), _) => format!("собран из {} частей", from.len()),
         (Kind::Split(sibs), _) => format!("{base} — частей: {}", sibs.len() + 1),
-        (_, Back::Mat(was, now)) => {
-            let verb = if w == "Правка" && e.u.is_some() { "сменил(а) материал" } else { "сменён материал" };
-            format!("{verb}: {} → {}", short(was), short(now))
-        }
+        (_, Back::Mat(was, now)) => format!("сменён материал: {} → {}", short(was), short(now)),
         (_, Back::Move(d)) if !w.starts_with("Вернуть") && !w.starts_with("Восстановление") => {
             let m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / crate::tools::UNITS_PER_M as f64;
             format!("{base} на {} м", format!("{m:.1}").replace('.', ","))
@@ -2020,7 +2099,8 @@ pub struct CardHist {
 
 fn card_name(name: &str) -> String {
     if name.chars().nth(16).is_some() {
-        name.chars().take(15).chain(['…']).collect()
+        let prefix: String = name.chars().take(15).collect();
+        format!("{}…", prefix.trim_end())
     } else {
         name.into()
     }
@@ -2048,7 +2128,7 @@ pub fn to_card(world: &mut World) {
                 .map(|(i, e)| {
                     let can = states.get(i).is_some_and(Option::is_some);
                     let why = if can && i + 1 < list.len() { h.cut_siblings(&ed.doc, key, i).err() } else { None };
-                    Row { at: i, who: e.u.as_deref().map(card_name), when: when(e), said: said(e), can, why }
+                    Row { at: i, who: e.u.clone(), when: when(e), said: said(e), can, why }
                 })
                 .collect();
             (rows, states, restorable(&ed.doc, key))
@@ -2089,13 +2169,17 @@ pub fn card_section(ui: &mut bevy_egui::egui::Ui, h: &mut CardHist, set: &crate:
                 .scope(|ui| {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(who) = &r.who {
-                            ui.label(format!("{who} ·"));
+                            let short = card_name(who);
+                            let label = ui.label(format!("{short} ·"));
+                            if short != *who {
+                                label.on_hover_text(who);
+                            }
                         }
                         ui.label(theme::dim(&r.when));
                         ui.label(&r.said);
                     });
                     if Some(r.at) != newest && r.can {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let on = h.pinned == Some(r.at);
                             let s = theme::chip(ui, set, Some(crate::icons::Icon::HistShow), "Показать, каким был", None, on);
                             theme::mark(ui.ctx(), format!("hist:show:{}", r.at), s.rect);
@@ -2288,30 +2372,39 @@ mod tests {
         assert_eq!(things[&key][1], entry);
         assert_eq!(card_name("Александр"), "Александр");
         assert_eq!(card_name("абвгдеёжзийклмнопр"), "абвгдеёжзийклмн…");
+        assert_eq!(card_name("Имя из 14 букв и фамилия"), "Имя из 14 букв…");
     }
 
     #[test]
     fn shared_downloads_find_the_same_history_after_rejoining() {
         let mut world = World::new();
         let mut c = crate::collab::client::Collab::default();
-        c.addr = "example.test:1000".into();
+        c.phase = crate::collab::client::Phase::Loading;
+        c.addr = "192.168.1.5".into();
         c.map_name = "стройка.vmf".into();
         let first = Path::new("one/shared-0123.vmf");
         c.cache = Some(first.into());
         world.insert_resource(c);
+        world.insert_resource(SharedLine("abc".into()));
         let map = history_map(&world, first);
+        assert_ne!(map, first);
         let next = Path::new("two/shared-4567.vmf");
         world.resource_mut::<crate::collab::client::Collab>().cache = Some(next.into());
+        world.resource_mut::<crate::collab::client::Collab>().addr = "192.168.1.5:41414".into();
         assert_eq!(history_map(&world, next), map);
         assert_eq!(history_map(&world, first), first);
+        world.insert_resource(SharedLine("def".into()));
+        assert_ne!(history_map(&world, next), map);
+        world.insert_resource(SharedLine("abc".into()));
         world.resource_mut::<crate::collab::client::Collab>().map_name = "другая.vmf".into();
         assert_ne!(history_map(&world, next), map);
+        world.resource_mut::<crate::collab::client::Collab>().phase = crate::collab::client::Phase::Off;
+        assert_eq!(history_map(&world, next), next);
     }
 
-    fn history_world() -> World {
-        let doc = Doc::from_text("m.vmf".into(), "world\n{\n\t\"id\" \"1\"\n}\n".into()).unwrap();
+    fn world_with(doc: Doc) -> World {
         let mut world = World::new();
-        world.insert_resource(ObjHist { path: doc.path.clone(), opened: doc.opened, ..Default::default() });
+        world.insert_resource(ObjHist { path: doc.path.clone(), map: doc.path.clone(), opened: doc.opened, ..Default::default() });
         world.init_resource::<History>();
         let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
         world.insert_resource(Editor {
@@ -2322,12 +2415,16 @@ mod tests {
         world
     }
 
+    fn history_world() -> World {
+        world_with(Doc::from_text("m.vmf".into(), "world\n{\n\t\"id\" \"1\"\n}\n".into()).unwrap())
+    }
+
     fn apply(world: &mut World, key: NetKey, state: NetState) -> (NetKey, NetState, NetState) {
         let mut ed = world.resource_mut::<Editor>();
-        let before = ed.doc.net_state(&key);
+        let before = history_state(&ed.doc, &key);
         ed.doc.apply_net(&key, &state).unwrap();
         ed.revision += 1;
-        let after = ed.doc.net_state(&key);
+        let after = history_state(&ed.doc, &key);
         (key, before, after)
     }
 
@@ -2358,7 +2455,9 @@ mod tests {
         assert_eq!((entries[1].u.as_deref(), entries[1].t, entries[1].step), (Some("Петя"), 20, 0));
         assert_eq!(h.states(doc, Key::E(5)), vec![Some(was), state(doc, Key::E(5))]);
         let current = state(doc, Key::E(6)).unwrap();
-        assert_eq!(undo_text(&current, &h.things[&Key::E(6)][0].b), Some(old_head));
+        let entries = &h.things[&Key::E(6)];
+        assert_eq!((entries[0].k.clone(), entries[0].u.as_deref()), (Kind::Made, None));
+        assert_eq!(h.states(doc, Key::E(6)), [Some(old_head), Some(current)]);
         assert_eq!(h.things.len(), 3);
         assert!(h.steps.is_empty());
         let rows = op(&mut world, HistReq { op: "list".into(), key: Some("e5".into()), at: None }).unwrap();
@@ -2366,6 +2465,61 @@ mod tests {
         let gone = apply(&mut world, NetKey::Solid(7), NetState::Solid(None, SolidOwner::World));
         remote(&mut world, &[gone], "Петя", 30);
         assert!(!world.resource::<ObjHist>().things.contains_key(&Key::S(7)));
+        assert!(!world.resource::<ObjHist>().things.contains_key(&Key::E(6)));
+    }
+
+    #[test]
+    fn facts_capture_file_backed_heads_without_an_author() {
+        let text = format!("world\n{{\n\"id\" \"1\"\n}}\nentity\n{{\n\"id\" \"6\"\n\"classname\" \"func_detail\"\n{BOX}}}\n");
+        let mut world = world_with(Doc::from_text("m.vmf".into(), text).unwrap());
+        let key = NetKey::Head(6);
+        let doc = &world.resource::<Editor>().doc;
+        assert!(matches!(doc.net_state(&key), NetState::Head(None)));
+        let mut head = doc.head(6).unwrap();
+        let was = head_text(&head);
+        head.set("targetname", "деталь");
+        let change = apply(&mut world, key, NetState::Head(Some(head)));
+        remote(&mut world, &[change], "", 20);
+        let doc = &world.resource::<Editor>().doc;
+        let h = world.resource::<ObjHist>();
+        let key = Key::E(6);
+        assert_eq!(h.states(doc, key), [Some(was), state(doc, key)]);
+        assert!(h.things[&key].iter().all(|e| e.u.is_none()));
+        assert_eq!(said(&h.things[&key][0]), "создан");
+        assert_eq!(said(&h.things[&key][1]), "изменён");
+    }
+
+    #[test]
+    fn remote_recipe_children_share_one_history_until_the_last_child_goes() {
+        for recipe in RECIPES {
+            let mut world = history_world();
+            let owner = SolidOwner::New { id: 6, kv: vec![(recipe.into(), "один".into())], conn: String::new() };
+            let a = apply(&mut world, NetKey::Solid(7), NetState::Solid(Some(BOX.into()), owner.clone()));
+            let b = apply(&mut world, NetKey::Solid(17), NetState::Solid(Some(BOX.replace("\"id\" \"7\"", "\"id\" \"17\"")), owner));
+            remote(&mut world, &[a, b], "Ирина", 10);
+            let key = Key::E(6);
+            let h = world.resource::<ObjHist>();
+            assert_eq!(h.things.len(), 1);
+            assert_eq!(h.things[&key].len(), 1);
+            assert_eq!(h.things[&key][0].k, Kind::Made);
+            let was = h.part_heads[&6].clone();
+            let child = Entry { h: hash(BOX), ..h.things[&key][0].clone() };
+            world.resource_mut::<ObjHist>().push_entry(Key::S(7), child);
+            let mut head = world.resource::<Editor>().doc.head(6).unwrap();
+            head.set(recipe, "два");
+            let gone = apply(&mut world, NetKey::Solid(7), NetState::Solid(None, SolidOwner::World));
+            let named = apply(&mut world, NetKey::Head(6), NetState::Head(Some(head)));
+            remote(&mut world, &[gone, named], "Петя", 20);
+            let h = world.resource::<ObjHist>();
+            let doc = &world.resource::<Editor>().doc;
+            assert!(!h.things.contains_key(&Key::S(7)));
+            assert_eq!(h.states(doc, key), [Some(was), state(doc, key)]);
+            assert_eq!(Some(h.part_heads[&6].clone()), state(doc, key));
+            let last = apply(&mut world, NetKey::Solid(17), NetState::Solid(None, SolidOwner::World));
+            remote(&mut world, &[last], "", 30);
+            let h = world.resource::<ObjHist>();
+            assert!(h.things.is_empty() && h.part_heads.is_empty());
+        }
     }
 
     #[test]
@@ -2386,7 +2540,11 @@ mod tests {
             let c = crate::editor::SolidChange { id: 7, before: before.map(str::to_string), after: Some(after.into()), owner: SolidOwner::World };
             world.resource_mut::<History>().undo.push(Group { label: label.into(), solids: vec![c], ..Default::default() });
         };
-        set_author(Some("Ирина".into()));
+        let name = "И\0р\nина ".repeat(200);
+        set_author(Some(name));
+        let stored = AUTHOR.lock().unwrap().clone().unwrap();
+        assert_eq!(stored.chars().count(), 32);
+        assert!(!stored.chars().any(char::is_control));
         local(&mut world, "Создать блок", None, BOX);
         let moved = crate::brushedit::transform(BOX, &crate::brushedit::Rigid::translate([32.0, 0.0, 0.0]));
         let change = apply(&mut world, NetKey::Solid(7), solid(&moved));
@@ -2399,7 +2557,7 @@ mod tests {
         let all = vec![Some(BOX.into()), Some(moved.clone()), Some(painted.clone())];
         assert_eq!(states(&world), all);
         let entries = &world.resource::<ObjHist>().things[&key];
-        assert_eq!(entries.iter().map(|e| e.u.as_deref()).collect::<Vec<_>>(), [Some("Ирина"), Some("Петя"), None]);
+        assert_eq!(entries.iter().map(|e| e.u.as_deref()).collect::<Vec<_>>(), [None, Some("Петя"), None]);
         assert_eq!(entries.iter().map(|e| e.step).collect::<Vec<_>>(), [1, 0, 2]);
 
         let g = world.resource_mut::<History>().undo.pop().unwrap();
@@ -2412,6 +2570,25 @@ mod tests {
         apply(&mut world, NetKey::Solid(7), solid(&painted));
         observe(&mut world);
         assert_eq!(states(&world), all);
+        // The second local step starts at the remote state, even after undoing and redoing the first.
+        for (redo, text, expected) in [
+            (false, Some(moved.as_str()), &all[..2]), (false, None, &all[..0]),
+            (true, Some(BOX), &all[..1]), (true, Some(painted.as_str()), &all[..]),
+        ] {
+            {
+                let mut history = world.resource_mut::<History>();
+                if redo {
+                    let g = history.redo.pop().unwrap();
+                    history.undo.push(g);
+                } else {
+                    let g = history.undo.pop().unwrap();
+                    history.redo.push(g);
+                }
+            }
+            apply(&mut world, NetKey::Solid(7), NetState::Solid(text.map(str::to_owned), SolidOwner::World));
+            observe(&mut world);
+            assert_eq!(states(&world), expected);
+        }
         world.resource_mut::<ObjHist>().flush(true);
         let (from_file, note) = read_file(&file);
         assert_eq!(note, None);
@@ -2420,6 +2597,84 @@ mod tests {
         assert_eq!(reopened.states(doc, key), all);
         assert_eq!(reopened.things[&key][1].u.as_deref(), Some("Петя"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn leaving_with_the_download_open_forks_before_recording_a_solo_step() {
+        let mut world = history_world();
+        let dir = scratch("leave");
+        let shared = dir.join("shared.rhhist");
+        let made = apply(&mut world, NetKey::Solid(7), NetState::Solid(Some(BOX.into()), SolidOwner::World));
+        remote(&mut world, &[made], "Петя", 10);
+        {
+            let mut h = world.resource_mut::<ObjHist>();
+            h.file = Some(shared.clone());
+            h.map = dir.join("shared-line");
+            h.id = new_id();
+            h.bound = true;
+            h.rewrite = true;
+        }
+        let painted = BOX.replace("BRICK/BRICKWALL001", "METAL");
+        apply(&mut world, NetKey::Solid(7), NetState::Solid(Some(painted.clone()), SolidOwner::World));
+        let c = crate::editor::SolidChange { id: 7, before: Some(BOX.into()), after: Some(painted), owner: SolidOwner::World };
+        world.resource_mut::<History>().undo.push(Group { label: "Покрасить".into(), solids: vec![c], ..Default::default() });
+        observe(&mut world);
+        let mut h = world.resource_mut::<ObjHist>();
+        h.flush(true);
+        let solo = h.file.as_ref().unwrap();
+        assert_ne!(*solo, shared);
+        assert_eq!(h.map, h.path);
+        let key = Key::S(7);
+        let (old, note) = read_file(&shared);
+        assert_eq!(note, None);
+        assert_eq!(old[&key].len(), 1);
+        let (fork, note) = read_file(solo);
+        assert_eq!(note, None);
+        assert_eq!(fork[&key][0], old[&key][0]);
+        assert_eq!(fork[&key].len(), 2);
+        assert_eq!(fork[&key][1].u, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_and_redo_with_remote_rows_after_the_local_edit() {
+        let solid = |text: &str| NetState::Solid(Some(text.into()), SolidOwner::World);
+        let key = Key::S(7);
+        let states = |w: &World| w.resource::<ObjHist>().states(&w.resource::<Editor>().doc, key);
+        let moved = crate::brushedit::transform(BOX, &crate::brushedit::Rigid::translate([32.0, 0.0, 0.0]));
+        let painted = moved.replace("BRICK/BRICKWALL001", "METAL");
+        for returned in [false, true] {
+            let mut world = history_world();
+            let made = apply(&mut world, NetKey::Solid(7), solid(BOX));
+            remote(&mut world, &[made], "Ирина", 10);
+            apply(&mut world, NetKey::Solid(7), solid(&moved));
+            let c = crate::editor::SolidChange { id: 7, before: Some(BOX.into()), after: Some(moved.clone()), owner: SolidOwner::World };
+            world.resource_mut::<History>().undo.push(Group { label: "Переместить".into(), solids: vec![c], ..Default::default() });
+            observe(&mut world);
+            let paint = apply(&mut world, NetKey::Solid(7), solid(&painted));
+            remote(&mut world, &[paint], "Петя", 20);
+            if returned {
+                let reset = apply(&mut world, NetKey::Solid(7), solid(&moved));
+                remote(&mut world, &[reset], "", 21);
+            }
+            let before_undo = states(&world);
+            assert!(before_undo.iter().all(Option::is_some));
+            let g = world.resource_mut::<History>().undo.pop().unwrap();
+            world.resource_mut::<History>().redo.push(g);
+            apply(&mut world, NetKey::Solid(7), solid(BOX));
+            observe(&mut world);
+            assert_eq!(states(&world), [Some(BOX.into())]);
+            let g = world.resource_mut::<History>().redo.pop().unwrap();
+            world.resource_mut::<History>().undo.push(g);
+            apply(&mut world, NetKey::Solid(7), solid(&moved));
+            observe(&mut world);
+            if returned {
+                assert_eq!(states(&world), before_undo);
+                assert_eq!(world.resource::<ObjHist>().things[&key][2].u.as_deref(), Some("Петя"));
+            } else {
+                assert_eq!(states(&world), [Some(BOX.into()), Some(moved.clone())]);
+            }
+        }
     }
 
     #[test]
@@ -2560,5 +2815,20 @@ mod tests {
         assert_eq!(said(&e), "скопирован с «дуб»");
         let e = Entry { w: "Вставка".into(), ..e };
         assert_eq!(said(&e), "вставлен, скопирован с «дуб»");
+    }
+
+    #[test]
+    fn remote_wording_is_the_same_with_and_without_a_name() {
+        for u in [None, Some("Ирина".into())] {
+            let mut e = Entry { t: 1, u, w: "Правка".into(), k: Kind::Change, b: Back::None, h: 1, f: None, step: 0 };
+            assert_eq!(said(&e), "изменён");
+            e.b = Back::Move([crate::tools::UNITS_PER_M as f64, 0.0, 0.0]);
+            assert_eq!(said(&e), "передвинут на 1,0 м");
+            e.b = Back::Mat("wood".into(), "stone".into());
+            assert_eq!(said(&e), "сменён материал: wood → stone");
+            e.k = Kind::Made;
+            e.w = "Создание".into();
+            assert_eq!(said(&e), "создан");
+        }
     }
 }

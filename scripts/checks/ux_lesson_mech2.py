@@ -71,5 +71,5 @@ ends = ropes[0].get('points') if ropes else []
 ok = bool(ends) and math.hypot(ends[0][0] + 32, ends[0][1] - 208) < 24 and math.hypot(ends[-1][0] - 224, ends[-1][1] - 208) < 24 and all(abs(p[2] - Z - 160) < 24 for p in (ends[0], ends[-1]))
 e.check(ok, f'the rope runs from pole top to pole top ({ends})')
 e.shot('mech2_rope')
-L.end_card(nxt='game')
+L.end_card(nxt='areas')
 sys.exit(L.finish())

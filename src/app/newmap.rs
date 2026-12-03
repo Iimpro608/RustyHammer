@@ -28,10 +28,47 @@ pub struct SizePreset {
 }
 
 pub const SIZES: [SizePreset; 3] = [
-    SizePreset { key: "small", label: "Малая", about: "4096 × 4096 · деревня или поляна", side: 4096.0, sky: 3072.0 },
-    SizePreset { key: "medium", label: "Средняя", about: "8192 × 8192 · несколько мест и дороги", side: 8192.0, sky: 4096.0 },
-    SizePreset { key: "large", label: "Большая", about: "16384 × 16384 · целый край", side: 16384.0, sky: 6144.0 },
+    SizePreset { key: "small", label: "Малая", about: "деревня, поляна", side: 4096.0, sky: 3072.0 },
+    SizePreset { key: "medium", label: "Средняя", about: "пара мест, дороги", side: 8192.0, sky: 4096.0 },
+    SizePreset { key: "large", label: "Большая", about: "целый край", side: 16384.0, sky: 6144.0 },
 ];
+
+/// A size of one's own: width and length given separately.
+pub const CUSTOM: &str = "custom";
+/// Narrowest side of a map of one's own: two ground squares.
+pub const MIN_SIDE: f64 = 2.0 * TILE;
+/// Widest side: whole ground squares on the grid with the sky walls still inside the engine's ±16 384.
+pub const MAX_SIDE: f64 = 2.0 * (((ENGINE_LIMIT - WALL) / TILE) as u64 as f64) * TILE;
+/// More ground squares than «Большая» has: slower to open, build and light, so the card warns first.
+pub const HEAVY_TILES: usize = 1024;
+
+/// A side as the ground grid takes it: whole squares, within the limits.
+pub fn snap_side(units: f64) -> f64 {
+    ((units / TILE).round() * TILE).clamp(MIN_SIDE, MAX_SIDE)
+}
+
+/// Sky height of a map of one's own: as the preset of the nearest size.
+pub fn sky_for(width: f64, length: f64) -> f64 {
+    let s = width.max(length);
+    SIZES.iter().find(|p| s <= p.side).unwrap_or(&SIZES[SIZES.len() - 1]).sky
+}
+
+/// Metres as the card shows them: «78 м», «97,5 м».
+pub fn metres(units: f64) -> String {
+    let m = units / crate::build::UNITS_PER_M;
+    // tenths only where they matter: «97,5 м», but «156 м», not «156,1 м»
+    let t = if m >= 100.0 || (m - m.round()).abs() < 0.05 { format!("{m:.0}") } else { format!("{m:.1}") };
+    format!("{} м", t.replace('.', ","))
+}
+
+/// «участок», «участка», «участков» after a count.
+pub fn tiles_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, x) if x != 11 => "участок",
+        (2..=4, x) if !(12..=14).contains(&x) => "участка",
+        _ => "участков",
+    }
+}
 
 pub struct GroundPreset {
     pub key: &'static str,
@@ -126,12 +163,21 @@ impl TimePreset {
 pub struct NewMapReq {
     #[serde(default)]
     pub name: String,
-    /// small, medium, large
+    /// small, medium, large, custom
     #[serde(default)]
     pub size: Option<String>,
-    /// grass, dirt, mud, sand, rock, snow
+    /// A size of one's own (size `custom`, or implied): east-west and north-south, in units, rounded to whole
+    /// ground squares.
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub length: Option<f64>,
+    /// grass, dirt, mud, sand, rock, snow, custom
     #[serde(default)]
     pub ground: Option<String>,
+    /// The ground of one's own (ground `custom`, or implied): any material of the game or a pack.
+    #[serde(default)]
+    pub material: Option<String>,
     /// night, dusk, day
     #[serde(default)]
     pub time: Option<String>,
@@ -156,6 +202,14 @@ pub fn maps_dir() -> PathBuf {
     }
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| super::data::dir());
     home.join("Documents").join("RustyHammer").join("maps")
+}
+
+/// The content a new map is read with, as its project will have it: the game and the packs, no own resources yet.
+/// The card's material window lists exactly what the map will find.
+pub fn content_vfs() -> Result<crate::vfs::Vfs, String> {
+    use super::project::{Kind, Located, Project, build_vfs, content};
+    let l = Located { file: maps_dir().join("new_map.rhproj"), kind: Kind::Private, exists: false, proj: Project::default() };
+    build_vfs(&content(&l))
 }
 
 /// A map name as the engine takes it: latin lower case, digits, `_`.
@@ -199,28 +253,94 @@ fn pick<'a, T>(list: &'a [T], key: Option<&str>, k: impl Fn(&T) -> &str, what: &
     }
 }
 
-pub struct Spec<'a> {
-    pub size: &'a SizePreset,
-    pub ground: &'a GroundPreset,
-    pub time: &'a TimePreset,
+pub struct Spec {
+    /// A preset's key or [`CUSTOM`].
+    pub size_key: &'static str,
+    /// Playable ground east-west (x) and north-south (y), and the sky above it.
+    pub width: f64,
+    pub length: f64,
+    pub sky: f64,
+    /// The preset, None for a ground of one's own.
+    pub ground: Option<&'static GroundPreset>,
+    pub time: &'static TimePreset,
     pub name: String,
-    /// What the ground squares are written with: the preset's material, or the map's own blend.
+    /// What the ground squares are written with: the preset's material, the map's own blend, or the one chosen.
     pub material: String,
 }
 
-impl<'a> Spec<'a> {
-    pub fn of(r: &NewMapReq) -> Result<Spec<'static>, String> {
-        let size = pick(&SIZES, r.size.as_deref(), |s| s.key, "size")?;
-        let ground = pick(&GROUNDS, r.ground.as_deref(), |g| g.key, "ground")?;
+/// Why a material cannot be the ground, in words for the card.
+pub fn ground_refusal(material: &str) -> Option<&'static str> {
+    let m = material.trim().replace('\\', "/").to_ascii_lowercase();
+    if m.is_empty() {
+        Some("Выберите материал земли")
+    } else if m.starts_with("tools/") {
+        Some("Служебный материал (невидимый, небо, зажим) не годится для земли — выберите другой")
+    } else {
+        None
+    }
+}
+
+/// The squares of one side: as many whole ones as fit, cut evenly so the corners meet exactly.
+fn squares(side: f64) -> usize {
+    ((side / TILE).ceil() as usize).max(1)
+}
+
+impl Spec {
+    pub fn of(r: &NewMapReq) -> Result<Spec, String> {
+        let custom_size = r.size.as_deref() == Some(CUSTOM) || (r.size.is_none() && (r.width.is_some() || r.length.is_some()));
+        let (size_key, width, length, sky) = if custom_size {
+            let (Some(w), Some(l)) = (r.width, r.length) else { return Err("size custom: width and length".into()) };
+            if !(w.is_finite() && l.is_finite()) {
+                return Err("size custom: width and length".into());
+            }
+            let (w, l) = (snap_side(w), snap_side(l));
+            (CUSTOM, w, l, sky_for(w, l))
+        } else {
+            let s = pick(&SIZES, r.size.as_deref(), |s| s.key, "size")?;
+            (s.key, s.side, s.side, s.sky)
+        };
+        let custom_ground = r.ground.as_deref() == Some(CUSTOM) || (r.ground.is_none() && r.material.is_some());
+        let ground = if custom_ground { None } else { Some(pick(&GROUNDS, r.ground.as_deref(), |g| g.key, "ground")?) };
         let time = pick(&TIMES, r.time.as_deref(), |t| t.key, "time")?;
         let name = if r.name.trim().is_empty() { "Новая карта".to_string() } else { r.name.trim().to_string() };
-        let material = if ground.own.is_some() { own_material(&name, ground.key) } else { ground.material.to_string() };
-        Ok(Spec { size, ground, time, name, material })
+        let material = match ground {
+            Some(g) if g.own.is_some() => own_material(&name, g.key),
+            Some(g) => g.material.to_string(),
+            None => {
+                let m = r.material.clone().unwrap_or_default();
+                if let Some(why) = ground_refusal(&m) {
+                    return Err(why.into());
+                }
+                crate::vfs::normalize(m.trim()).trim_start_matches("materials/").trim_end_matches(".vmt").to_string()
+            }
+        };
+        Ok(Spec { size_key, width, length, sky, ground, time, name, material })
     }
 
     pub fn tiles(&self) -> usize {
-        let n = (self.size.side / TILE).ceil() as usize;
-        n * n
+        squares(self.width) * squares(self.length)
+    }
+
+    /// The ground's low and high corners. Squares lie on the world's grid of TILE, as «Границы мира» looks
+    /// for them, so an odd count leaves the centre half a square off 0.
+    pub fn span(&self) -> ([f64; 2], [f64; 2]) {
+        let lo = |side: f64| -((squares(side) / 2) as f64) * TILE;
+        let (x, y) = (lo(self.width), lo(self.length));
+        ([x, y], [x + squares(self.width) as f64 * TILE, y + squares(self.length) as f64 * TILE])
+    }
+
+    pub fn ground_key(&self) -> &'static str {
+        self.ground.map_or(CUSTOM, |g| g.key)
+    }
+
+    pub fn ground_label(&self) -> String {
+        self.ground.map_or_else(|| crate::ui::matrow::short(&self.material), |g| g.label.to_string())
+    }
+
+    /// Blend alpha of a flat square: the preset's, 0 for a material of one's own, so a blend shows the texture
+    /// its picture in the material window shows.
+    pub fn alpha(&self) -> f64 {
+        self.ground.map_or(0.0, |g| g.alpha)
     }
 }
 
@@ -270,25 +390,27 @@ pub fn shell_boxes(lo: [f64; 3], hi: [f64; 3]) -> Vec<([f64; 3], [f64; 3], &'sta
 /// The whole VMF of a new map.
 pub fn vmf_text(spec: &Spec) -> Result<String, String> {
     let nl = "\r\n";
-    let h = spec.size.side / 2.0;
-    if h + WALL > ENGINE_LIMIT {
+    let (lo2, hi2) = spec.span();
+    if lo2.iter().chain(&hi2).any(|v| v.abs() + WALL > ENGINE_LIMIT) || spec.sky + WALL > ENGINE_LIMIT {
         return Err("карта больше предела движка".into());
     }
     let mut ids = Ids(1);
     let mut world = String::new();
     // ground: squares of TILE, corners shared exactly, so neighbouring displacements stitch
-    let n = (spec.size.side / TILE).ceil() as usize;
-    let cut = |i: usize| -h + spec.size.side * i as f64 / n as f64;
-    for i in 0..n {
-        for j in 0..n {
+    let (nx, ny) = (squares(spec.width), squares(spec.length));
+    let cut_x = |i: usize| lo2[0] + (hi2[0] - lo2[0]) * i as f64 / nx as f64;
+    let cut_y = |j: usize| lo2[1] + (hi2[1] - lo2[1]) * j as f64 / ny as f64;
+    let alpha = spec.alpha();
+    for i in 0..nx {
+        for j in 0..ny {
             let sid = ids.next();
             let sides = ids.six();
-            let t = crate::water::box_text(sid, &sides, [cut(i), cut(j), -GROUND_DEPTH], [cut(i + 1), cut(j + 1), 0.0], &spec.material, nl);
+            let t = crate::water::box_text(sid, &sides, [cut_x(i), cut_y(j), -GROUND_DEPTH], [cut_x(i + 1), cut_y(j + 1), 0.0], &spec.material, nl);
             let d = crate::disp_make::with_disp_rows(&t, 0, POWER, None)?;
-            world.push_str(&if spec.ground.alpha != 0.0 { crate::disp_make::set_alphas(&d, spec.ground.alpha) } else { d });
+            world.push_str(&if alpha != 0.0 { crate::disp_make::set_alphas(&d, alpha) } else { d });
         }
     }
-    let (lo, hi) = ([-h, -h, -GROUND_DEPTH], [h, h, spec.size.sky]);
+    let (lo, hi) = ([lo2[0], lo2[1], -GROUND_DEPTH], [hi2[0], hi2[1], spec.sky]);
     for (a, b, mat) in shell_boxes(lo, hi) {
         world.push_str(&box_of(&mut ids, a, b, mat, nl));
     }
@@ -309,7 +431,7 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
         all.extend(kv);
         out.push_str(&kv_block("entity", &all, nl, 0));
     };
-    let above = format!("0 0 {}", (spec.size.sky * 0.5).round());
+    let above = format!("0 0 {}", (spec.sky * 0.5).round());
     ent(vec![("classname", "info_player_start".into()), ("angles", "0 0 0".into()), ("spawnflags", "0".into()), ("origin", "0 0 8".into())]);
     ent(vec![
         ("classname", "light_environment".into()),
@@ -322,7 +444,7 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
         ("angles", "0 35 0".into()),
         ("pitch", num(-t.height)),
         ("SunSpreadAngle", "5".into()),
-        ("origin", format!("-64 0 {}", (spec.size.sky * 0.5).round())),
+        ("origin", format!("-64 0 {}", (spec.sky * 0.5).round())),
     ]);
     // the disc in the sky, where the light comes from, as «Мир» adds it
     ent(vec![
@@ -336,7 +458,7 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
         ("overlaysize", "6".into()),
         ("overlaycolor", t.glow.into()),
         ("HDRColorScale", "1".into()),
-        ("origin", format!("-128 0 {}", (spec.size.sky * 0.5).round())),
+        ("origin", format!("-128 0 {}", (spec.sky * 0.5).round())),
     ]);
     ent(vec![
         ("classname", "env_fog_controller".into()),
@@ -364,7 +486,7 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
         ("color", t.shadow.into()),
         ("distance", "75".into()),
         ("disableallshadows", "0".into()),
-        ("origin", format!("64 0 {}", (spec.size.sky * 0.5).round())),
+        ("origin", format!("64 0 {}", (spec.sky * 0.5).round())),
     ]);
     out.push_str(&kv_block("cameras", &[("activecamera", "-1".into())], nl, 0));
     out.push_str(&kv_block("cordons", &[("active", "0".into())], nl, 0));
@@ -380,7 +502,7 @@ fn project_text(name: &str) -> Result<String, String> {
 /// The ground's own blend into the project's content folder (as content_dir() finds it for a project with no
 /// `content` set), named by the ground's label.
 fn write_own(folder: &Path, spec: &Spec) -> Result<(), String> {
-    let Some(own) = &spec.ground.own else { return Ok(()) };
+    let Some(own) = spec.ground.and_then(|g| g.own.as_ref()) else { return Ok(()) };
     let root = folder.join("content");
     let rel = format!("materials/{}.vmt", spec.material);
     let file = root.join(&rel);
@@ -388,7 +510,7 @@ fn write_own(folder: &Path, spec: &Spec) -> Result<(), String> {
         std::fs::create_dir_all(d).map_err(|e| format!("не создать папку {}: {e}", d.display()))?;
     }
     crate::doc::write_atomic(&file, &own.vmt(), None)?;
-    crate::content::set_title(&root, &rel, spec.ground.label);
+    crate::content::set_title(&root, &rel, &spec.ground_label());
     Ok(())
 }
 
@@ -399,8 +521,8 @@ pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
     let name = spec.name.clone();
     let path = target(&dir, &name);
     let info = json!({
-        "path": path.display().to_string(), "size": spec.size.key, "side": spec.size.side, "sky": spec.size.sky,
-        "ground": spec.ground.key, "material": spec.material, "own_material": spec.ground.own.is_some(), "time": spec.time.key,
+        "path": path.display().to_string(), "size": spec.size_key, "width": spec.width, "length": spec.length, "sky": spec.sky,
+        "ground": spec.ground_key(), "material": spec.material, "own_material": spec.ground.is_some_and(|g| g.own.is_some()), "time": spec.time.key,
         "skyname": spec.time.sky, "tiles": spec.tiles(),
     });
     if r.dry {
@@ -414,8 +536,12 @@ pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
     crate::doc::write_atomic(&folder.join(format!("{stem}.{}", super::project::EXT)), &project_text(&name)?, None)?;
     write_own(folder, &spec)?;
     // the first view: from above a corner, the whole ground in sight
-    let h = spec.size.side / 2.0;
-    let view = ([(-h * 0.62) as f32, (-h * 0.62) as f32, (h * 0.42).min(spec.size.sky * 0.8) as f32], [28.0, 45.0]);
+    let (lo, hi) = spec.span();
+    let (hx, hy) = (spec.width / 2.0, spec.length / 2.0);
+    let (cx, cy) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
+    // along the diagonal to the centre, so a long map is seen along its length
+    let yaw = hy.atan2(hx).to_degrees() as f32;
+    let view = ([(cx - hx * 0.62) as f32, (cy - hy * 0.62) as f32, (hx.max(hy) * 0.42).min(spec.sky * 0.8) as f32], [28.0, yaw]);
     super::recent::touch(super::recent::Entry {
         path: path.clone(),
         opened: super::time::unix(std::time::SystemTime::now()),
@@ -424,7 +550,7 @@ pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
         view: Some(view),
         ..Default::default()
     });
-    crate::wlog!("новая карта {}: {} × {}, {}, {}", path.display(), spec.size.side, spec.size.side, spec.ground.label, spec.time.label);
+    crate::wlog!("новая карта {}: {} × {}, {}, {}", path.display(), spec.width, spec.length, spec.ground_label(), spec.time.label);
     Ok((path, info))
 }
 
@@ -485,6 +611,80 @@ mod tests {
             assert!(vmf_text(&spec).unwrap().contains(&format!("\"material\" \"rh_zima_u_reki/ground_{}\"", g.key)));
             let _ = std::fs::remove_dir_all(&folder);
         }
+    }
+
+    #[test]
+    fn own_size_and_ground() {
+        let r = NewMapReq { size: Some(CUSTOM.into()), width: Some(5300.0), length: Some(2000.0), material: Some("Nature/GrassFloor002a".into()), ..Default::default() };
+        let spec = Spec::of(&r).unwrap();
+        // whole squares: 5300 → 10, 2000 → 4
+        assert_eq!((spec.width, spec.length, spec.tiles()), (5120.0, 2048.0, 40));
+        assert_eq!((spec.ground_key(), spec.material.as_str(), spec.alpha()), (CUSTOM, "nature/grassfloor002a", 0.0));
+        let t = vmf_text(&spec).unwrap();
+        assert_eq!(t.matches("dispinfo").count(), 40);
+        // the top of each square; its other sides are nodraw
+        assert_eq!(t.matches("\"material\" \"nature/grassfloor002a\"").count(), 40);
+        let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), t.clone()).unwrap();
+        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        for l in t.lines().filter(|l| l.contains("\"plane\"")) {
+            for v in l.split(['(', ')']).skip(1).step_by(2) {
+                let p: Vec<f64> = v.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        // the sky shell's outside: the ground plus the walls
+        assert_eq!(lo, [-2560.0 - WALL, -1024.0 - WALL, -GROUND_DEPTH - WALL]);
+        assert_eq!(hi, [2560.0 + WALL, 1024.0 + WALL, sky_for(5120.0, 2048.0) + WALL]);
+        assert!(d.points().any(|(_, e)| e.get("classname") == Some("info_player_start")));
+        // a material of one's own and nothing written beside the project
+        let folder = std::env::temp_dir().join(format!("nm_custom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        write_own(&folder, &spec).unwrap();
+        assert!(!folder.exists());
+    }
+
+    /// An odd number of squares lies on the grid, so «Границы мира» finds every square and the shell.
+    #[test]
+    fn odd_size_is_found_by_the_bounds() {
+        let spec = Spec::of(&NewMapReq { width: Some(3.0 * TILE), length: Some(6.0 * TILE), ..Default::default() }).unwrap();
+        assert_eq!(spec.span(), ([-TILE, -3.0 * TILE], [2.0 * TILE, 3.0 * TILE]));
+        let d = crate::doc::Doc::from_text(PathBuf::from("x.vmf"), vmf_text(&spec).unwrap()).unwrap();
+        let f = crate::bounds::find(&d, &mut Default::default());
+        assert_eq!(f.tiles.len(), 18);
+        let s = f.shell.unwrap();
+        assert_eq!((s.lo[0], s.lo[1], s.hi[0], s.hi[1]), (-TILE, -3.0 * TILE, 2.0 * TILE, 3.0 * TILE));
+    }
+
+    #[test]
+    fn own_size_limits() {
+        assert_eq!(MAX_SIDE, 31744.0);
+        assert!(MAX_SIDE / 2.0 + WALL <= ENGINE_LIMIT);
+        // odd counts too stay inside the limit on the grid
+        let odd = Spec::of(&NewMapReq { width: Some(MAX_SIDE - TILE), length: Some(MAX_SIDE), ..Default::default() }).unwrap();
+        let (lo, hi) = odd.span();
+        assert!(lo.iter().chain(&hi).all(|v| v.abs() + WALL <= ENGINE_LIMIT), "{lo:?} {hi:?}");
+        assert!(vmf_text(&odd).is_ok());
+        assert_eq!(snap_side(10.0), MIN_SIDE);
+        assert_eq!(snap_side(1e9), MAX_SIDE);
+        let big = Spec::of(&NewMapReq { width: Some(1e9), length: Some(1e9), ..Default::default() }).unwrap();
+        assert!(vmf_text(&big).is_ok());
+        assert!(big.tiles() > HEAVY_TILES && big.tiles() <= 16_384, "{}", big.tiles());
+        assert!(Spec::of(&NewMapReq { size: Some(CUSTOM.into()), width: Some(4096.0), ..Default::default() }).is_err());
+        assert!(Spec::of(&NewMapReq { ground: Some(CUSTOM.into()), ..Default::default() }).is_err());
+        assert!(Spec::of(&NewMapReq { material: Some("TOOLS/TOOLSNODRAW".into()), ..Default::default() }).is_err());
+        let large = Spec::of(&NewMapReq { size: Some("large".into()), ..Default::default() }).unwrap();
+        assert_eq!(large.tiles(), HEAVY_TILES);
+    }
+
+    #[test]
+    fn card_words() {
+        assert_eq!(metres(4096.0), "78 м");
+        assert_eq!(metres(5120.0), "97,5 м");
+        assert_eq!(metres(8192.0), "156 м");
+        assert_eq!([1, 2, 5, 11, 22, 64, 1024].map(|n| tiles_word(n)), ["участок", "участка", "участков", "участков", "участка", "участка", "участка"]);
     }
 
     #[test]

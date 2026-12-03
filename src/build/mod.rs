@@ -1873,6 +1873,20 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 let shared = room::kept_shared(&c.parts, &gone);
                 let held: Vec<u64> = gone.iter().copied().filter(|e| !shared.iter().any(|x| x.0 == *e)).collect();
                 let mut gone = plinth::deleted(&c.parts, &held);
+                // the plinth picked itself goes although walls stand on it: they reach down to where it reached
+                let mut lowered = Vec::new();
+                if let Part::Slab(s) = &f.built.part {
+                    if s.kind == "found" && !room_gone && !gone.contains(&e) {
+                        gone.push(e);
+                        for w in plinth::riders(&c.parts, e) {
+                            let Some(x) = c.parts.iter().find(|x| x.ent == w) else { continue };
+                            let Part::Wall(mut wall) = x.built.part.clone() else { continue };
+                            wall.bottom = wall.bottom.min(s.z0);
+                            lowered.push((w, Built { part: Part::Wall(wall), group: x.built.group.clone() }));
+                        }
+                    }
+                }
+                let plinth_gone = gone.contains(&e) && matches!(&f.built.part, Part::Slab(s) if s.kind == "found") && !room_gone;
                 gone.extend(shared.iter().map(|x| x.0));
                 let walls_gone = gone.clone();
                 let alone: HashMap<u64, Built> = plinth::kept_alone(&c.parts, &gone).into_iter().collect();
@@ -1920,7 +1934,12 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 }
                 same.extend(shared.iter().map(|x| Some(x.0)));
                 add.extend(shared.into_iter().map(|x| x.1));
-                let label = if room_gone { "Убрать комнату" } else { "Убрать постройку" };
+                for (w, b) in lowered {
+                    gone.push(w);
+                    add.push(b);
+                    same.push(Some(w));
+                }
+                let label = if room_gone { "Убрать комнату" } else if plinth_gone { "Убрать цоколь" } else { "Убрать постройку" };
                 let mut p = plan(&c.parts, &gone, add)?;
                 for (i, e) in same.into_iter().enumerate() {
                     p.from[i] = e;

@@ -56,7 +56,8 @@ def wheel_to(name, shown):
         r = rects().get(name)
         if r and inside(r):
             return True
-        e.inp({'move': centre(shown[-1])}, {'wait': 2}, {'wheel': -2}, frames=4)
+        # marks are not clipped: a row past the scroll's fold still reads as shown, the first one is in sight
+        e.inp({'move': centre(shown[0])}, {'wait': 2}, {'wheel': -2}, frames=4)
     return False
 
 

@@ -47,5 +47,5 @@
     "«Срезать угол» — {mouse:drag} по ребру блока срезает или скругляет угол"
   ],
   "guide": ["tool.block", "tool.bevel"],
-  "next": "faces"
+  "next": "points"
 }

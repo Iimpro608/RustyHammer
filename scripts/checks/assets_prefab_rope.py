@@ -100,13 +100,16 @@ try:
         check(len(of(P, 'move_rope')) == 1 and len(of(P, 'keyframe_rope')) == 1, f'the rope is in the prefab: {[e["class"] for e in P]}')
 
     # put down twice by clicks
-    ed.key('Escape', frames=3)
-    hold_and_put(ed, screen, slug, 120, 380, 0)
-    ed.settle(6)
-    ed.key('Escape', frames=3)
-    rep = hold_and_put(ed, screen, slug, 120, 120, 0)
-    ed.settle(6)
-    print('  second put:', rep, flush=True)
+    # the camera hangs under the roof, so the view shows only about x 60..375, y 140..375 of the floor, and its
+    # right part is under the side panel: both spots on the left, clear of the pair and the light
+    v = ed.view()
+    for n, (x, y) in enumerate(((110, 350), (110, 270))):
+        sx, sy = screen(x, y)
+        check(v[0] + 20 < sx < v[2] - 20 and v[1] + 20 < sy < v[3] - 20, f'the spot of copy {n + 1} is in the view: {[sx, sy]} {v}')
+        ed.key('Escape', frames=3)
+        rep = hold_and_put(ed, screen, slug, x, y, 0)
+        ed.settle(6)
+        check(rep.get('held') == slug and rep.get('ghost') is not None, f'copy {n + 1} is in hand over the floor: {rep}')
     ed.shot('1_two_copies')
     ed.key('Escape', frames=3)
     ed.ctrl('s', frames=10)

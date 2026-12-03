@@ -220,6 +220,7 @@ mod tests {
         ("files_win.rs", "if r.lost_focus() {", "the project's paths, not the map"),
         ("foliage.rs", "let enter = r.lost_focus()", "a plant set's name"),
         ("packs.rs", "packs:rename_ok", "a content pack's name"),
+        ("newmap.rs", "num_focus |=", "the size of a map not made yet: Enter only keeps «Создать» from firing"),
         ("prefabs.rs", "lost_focus() && ui.input", "a prefab's name in the catalogue"),
     ];
 

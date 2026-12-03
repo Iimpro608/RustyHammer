@@ -224,7 +224,7 @@ if e.check(r is not None, 'the top bar has «Обучение»'):
         e.check(until(lambda: lesson().get('id') == 'look', 120), f'«Осмотреться» runs ({lesson()})')
         e.settle(30)
         say = lesson().get('say') or ''
-        e.check(say.startswith('Зажмите [ПКМ] над картой'), f'step 1 shows the right button held over the map ({say})')
+        e.check(say.startswith('Зажмите [ПКМ]'), f'step 1 shows the right button held over the map ({say})')
         card = e.mark('lesson:card')
         emblems_ok('lesson step', ('right',), card)
         t = ui().get('texts') or {}

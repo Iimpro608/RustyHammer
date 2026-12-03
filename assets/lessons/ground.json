@@ -71,5 +71,5 @@
     "«Растения» — деревья и трава кистью"
   ],
   "guide": ["tool.terrain", "terrain.paint", "water.create"],
-  "next": "light"
+  "next": "road"
 }

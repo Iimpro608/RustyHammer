@@ -1,0 +1,174 @@
+{
+  "id": "turn",
+  "title": "Повернуть вещь и набросать кучу",
+  "about": "Кольцо «Вращать» крутит ящик на месте, «Набросать» рассыпает копии вокруг",
+  "minutes": 3,
+  "part": "Первые шаги",
+  "picture": "tool_rotate",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_junk/wood_crate001a.mdl",
+      "pos": [
+        160,
+        96,
+        20
+      ],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "tools": [
+    "tool.rotate"
+  ],
+  "steps": [
+    {
+      "say": "Нажмите {mouse:left} по ящику перед вами.\nСправа откроется его карточка.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "wood_crate"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            160,
+            96,
+            20
+          ],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate"
+        }
+      ]
+    },
+    {
+      "say": "Слева в ряду «Вещи» возьмите «Вращать» или нажмите {key:tool.rotate}.\nВокруг ящика появятся цветные кольца поворота.",
+      "point": [
+        "tool:Вращать",
+        "group:things"
+      ],
+      "done": {
+        "row": "tool.rotate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "tool.rotate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Зажмите {mouse:left} на лежащем кольце вокруг ящика и тяните.\nЯщик начнёт поворачиваться шагами по 5°.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Поворот"
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [
+              224,
+              96
+            ],
+            [
+              215,
+              128
+            ],
+            [
+              192,
+              151
+            ],
+            [
+              160,
+              160
+            ],
+            [
+              128,
+              151
+            ]
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate"
+        },
+        {
+          "cmd": "rotate",
+          "delta": [
+            0,
+            45,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Набросать» на карточке справа.\nКопии упадут кучей вокруг ящика.",
+      "point": [
+        "card:scatter"
+      ],
+      "done": {
+        "label": "Набросать",
+        "model": "wood_crate"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            160,
+            96,
+            20
+          ],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate"
+        },
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "card:scatter"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Вращать» ({key:tool.rotate}) — {mouse:drag} по кольцу: повернуть, наклонить, завалить на бок",
+    "«Набросать» на карточке — кучка копий падает вокруг вещи по физике"
+  ],
+  "guide": [
+    "tool.rotate"
+  ],
+  "next": "build"
+}

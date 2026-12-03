@@ -31,5 +31,5 @@
     "{key:edit.undo} вернёт её на прежнее место"
   ],
   "guide": [],
-  "next": "build"
+  "next": "turn"
 }

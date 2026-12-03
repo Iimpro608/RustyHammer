@@ -449,7 +449,8 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     if a != Axis::Top {
         let font = egui::FontId::proportional(10.5);
         let long = format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется");
-        let fits = painter.layout_no_wrap(long.clone(), font.clone(), theme::TEXT_FAINT).size().x + 12.0 <= rect.width();
+        // at 100 % the long one stays, cut by the view as it was
+        let fits = painter.ctx().zoom_factor() <= 1.0 || painter.layout_no_wrap(long.clone(), font.clone(), theme::TEXT_FAINT).size().x + 12.0 <= rect.width();
         painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, if fits { long } else { format!("блоки — рамками, {nb} в виде") }, font, theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);

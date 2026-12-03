@@ -494,7 +494,7 @@ fn bar(
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                 // the bar's width with short names on one row, from the last frame it was laid out that way
-                let short_id = egui::Id::new("light_bar_short");
+                let short_id = egui::Id::new(("light_bar_short", lit.mode as u8, settings.simple));
                 let narrow = short && ui.ctx().data(|d| d.get_temp::<f32>(short_id)).is_some_and(|w| w > room.width() - 8.0);
                 let bar_row = |ui: &mut egui::Ui| {
                     let name = |m: Mode, s: &'static str| if short { s } else { m.label() };

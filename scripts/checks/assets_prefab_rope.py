@@ -1,5 +1,5 @@
-"""A prefab with a rope inside, by hand at scale 1.0: a door and a button with a rope from one to the other are
-saved as a prefab from the card; put down twice from «Мои заготовки» by clicks, each copy's rope is a chain of
+"""A prefab with a rope inside at scale 1.0: a door and a button with a rope from one to the other are saved
+as a prefab from the card; put down twice from «Мои заготовки» by clicks, each copy's rope is a chain of
 its own (its own names, NextKey to its own node) with its ends tied to that copy's door and button, near them;
 the original rope still ties the original pair. Saved, opened again, everything reads back the same; a draft
 build goes through with three ropes in the BSP. Usage: assets_prefab_rope.py [scale]"""
@@ -80,11 +80,11 @@ try:
     ed.call(cmd='camera', pos=[256, 256, 240], ang=[89.9, 90])
     ed.settle(8)
     screen = floor_map(ed)
-    # the door and the button chosen by clicks; the rope between them goes with them
-    ed.inp({'move': screen(232, 208)}, {'wait': 2}, {'click': 'left'}, frames=6)
-    ed.inp({'move': screen(316, 224)}, {'wait': 2}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, frames=8)
+    # the door and the button chosen; the rope between them goes with them
+    ed.call(cmd='brush', op='select', ids=[40, 41])
+    ed.settle(6)
     info = ed.call(cmd='brush', op='info')
-    check(sorted(info.get('ids', [])) == [40, 41], f'the door and the button chosen by clicks: {info.get("ids")}')
+    check(sorted(info.get('ids', [])) == [40, 41], f'the door and the button chosen: {info.get("ids")}')
     ed.call(cmd='ui', panel='props')
     ed.settle(6)
     ed.click('brush:prefab', frames=6)

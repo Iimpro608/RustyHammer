@@ -261,7 +261,14 @@ class _Mutex:
         except ValueError:
             # created but not written yet; a file left half-written by a killed owner goes after a while
             return txt if time.time() - st.st_mtime > MUTEX_S else None
+<<<<<<< HEAD
         return None if _owner_alive(pid, created) else txt
+=======
+        # this process never holds it twice: a file of its own here is one its exit failed to remove
+        if h.get('pid') == os.getpid() and txt == self.me:
+            return txt
+        return txt if _created(h['pid']) != h['created'] else None
+>>>>>>> 36c1dd9 (ownport: take.lock не остаётся за живым процессом)
 
     def __enter__(self):
         t0 = last = time.time()
@@ -271,7 +278,8 @@ class _Mutex:
                 os.write(fd, self.me.encode())
                 os.close(fd)
                 return self
-            except FileExistsError:
+            # Windows refuses the open while another taker is removing the file: the same as taken
+            except (FileExistsError, PermissionError):
                 old = self._dead_owner()
                 if old is not None:
                     dead = f'{self.path}.dead.{os.getpid()}'
@@ -293,13 +301,22 @@ class _Mutex:
             time.sleep(0.1)
 
     def __exit__(self, *exc):
-        try:
-            with open(self.path, encoding='utf-8') as f:
-                mine = f.read() == self.me
-            if mine:
-                os.remove(self.path)
-        except OSError:
-            pass
+        # on Windows a remove fails while another taker has the file open to read it: try again, never leave it
+        t0 = time.time()
+        while True:
+            try:
+                with open(self.path, encoding='utf-8') as f:
+                    mine = f.read() == self.me
+                if mine:
+                    os.remove(self.path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if time.time() - t0 > 10:
+                    print(f'  could not remove {self.path}; the next take here clears it', flush=True)
+                    return
+                time.sleep(0.05)
 
 
 _seq = 0

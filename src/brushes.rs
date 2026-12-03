@@ -480,7 +480,12 @@ fn text_fits(world: &World, more: isize) -> Result<(), String> {
 }
 
 /// A block inside a door, a breakable and the like keeps a back wall: cut through it, it would come back as a
-/// plain block when the text is deleted.
+/// plain block when the text is deleted. World and func_detail blocks come back as world.
+fn built_in(world: &World, owner: &SolidOwner) -> bool {
+    let kv = world.resource::<Editor>().doc.owner_kv(owner);
+    kv.is_some_and(|kv| !kv.iter().any(|(k, v)| k == "classname" && v == "func_detail"))
+}
+
 const THROUGH_OWNED: &str = "Насквозь можно вырезать только в обычном блоке — этот блок часть другой постройки. Сделайте глубину меньше толщины блока";
 
 /// Said when a text was cut, moved apart or reshaped and its words no longer rebuild it.
@@ -3059,7 +3064,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                     (ed.doc.solid(id).map(String::from).ok_or_else(|| format!("{id}: no such brush"))?, ed.doc.solid_owner(id).cloned().ok_or("no owner")?)
                 };
                 crate::textblock::on_host(&mut t, &text)?;
-                if owner != SolidOwner::World && t.host.as_ref().is_some_and(|h| t.d >= h.t) {
+                if built_in(world, &owner) && t.host.as_ref().is_some_and(|h| t.d >= h.t) {
                     return Err(THROUGH_OWNED.into());
                 }
                 Some((id, text, owner))
@@ -3127,7 +3132,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 return Err(w);
             }
             let wall = if cur.host.is_some() { text_wall(world, &cur, e) } else { None };
-            let owned = wall.and_then(|w| world.resource::<Editor>().doc.solid_owner(w).cloned()).is_some_and(|o| o != SolidOwner::World);
+            let owned = wall.and_then(|w| world.resource::<Editor>().doc.solid_owner(w).cloned()).is_some_and(|o| built_in(world, &o));
             if owned && t.host.as_ref().is_some_and(|h| t.d >= h.t) {
                 return Err(THROUGH_OWNED.into());
             }

@@ -14,7 +14,8 @@
     {
       "say": "Нажмите {mouse:left} по высокому блоку справа — это будет дверь.",
       "point": ["view"],
-      "done": { "mark": "mech:make:slide" }
+      "done": { "mark": "mech:make:slide" },
+      "ghost": [{"cmd": "ring", "at": [192, -4, 48], "ground": true}]
     },
     {
       "say": "Справа нажмите «Сделать дверью: едет».",
@@ -25,12 +26,14 @@
     {
       "say": "Выберите маленький блок рядом с ним ({mouse:left} по нему) и нажмите справа «Кнопка».",
       "point": ["mech:make:button", "view"],
-      "done": { "label": "Кнопка", "n": 1 }
+      "done": { "label": "Кнопка", "n": 1 },
+      "ghost": [{"cmd": "ring", "at": [96, -4, 48], "ground": true}]
     },
     {
       "say": "В «Что происходит» нажмите «Добавить действие», нажмите {mouse:left} по двери и выберите «Открыть».",
       "point": ["mech:add", "mech:act:Open", "view"],
-      "done": { "label": "Связь", "n": 1 }
+      "done": { "label": "Связь", "n": 1 },
+      "ghost": [{"cmd": "arrow", "from": [96, -8, 48], "to": [192, -8, 48], "ground": true}]
     }
   ],
   "learned": [

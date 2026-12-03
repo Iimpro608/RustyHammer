@@ -26,12 +26,14 @@
       "say": "Найдите на земле бочку и нажмите по ней {mouse:left} — она выделится.",
       "point": ["view"],
       "done": { "picked": "oildrum" },
+      "ghost": [{"cmd": "ring", "at": [640, 480, 24], "ground": true}],
       "show": [{ "cmd": "select", "model": "oildrum" }]
     },
     {
       "say": "Нажмите F — вид сам подлетит к выбранной бочке.",
       "point": ["view"],
       "done": { "near": "oildrum", "within": 600 },
+      "ghost": [{"cmd": "ring", "at": [640, 480, 24], "ground": true}],
       "show": [{ "cmd": "look", "focus": true }]
     },
     {

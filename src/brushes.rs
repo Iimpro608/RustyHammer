@@ -5253,9 +5253,13 @@ fn size_and_place(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &
         } else if one.is_none() && v.count > 1 && v.water.is_none() && v.road.is_none() {
             let size = [0, 1, 2].map(|k| v.hi[k] - v.lo[k]);
             let first = v.ids.first().copied();
-            let all = |s: [f64; 3]| Some(Action::Brush(BrushReq { op: "resize_all".into(), size: Some(s), ..Default::default() }));
-            metre_field(ui, actions, first, "width", "Ширина", "Ширина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[0], 1.0..=32768.0, move |w| all([w, size[1], size[2]]));
-            metre_field(ui, actions, first, "depth", "Глубина", "Глубина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[1], 1.0..=32768.0, move |d| all([size[0], d, size[2]]));
+            // a typed number is written after the pick may have moved on: it names its blocks
+            let ids = v.ids.clone();
+            let all = move |s: [f64; 3]| Some(Action::Brush(BrushReq { op: "resize_all".into(), ids: Some(ids.clone()), size: Some(s), ..Default::default() }));
+            let a = all.clone();
+            metre_field(ui, actions, first, "width", "Ширина", "Ширина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[0], 1.0..=32768.0, move |w| a([w, size[1], size[2]]));
+            let a = all.clone();
+            metre_field(ui, actions, first, "depth", "Глубина", "Глубина всего выбранного вместе, все куски сразу; середина остаётся на месте", size[1], 1.0..=32768.0, move |d| a([size[0], d, size[2]]));
             // a pipe, a dome and an outline block have their own height above
             let own_height = v.round.as_ref().and_then(|r| r.live()).is_some() || v.outline.as_ref().is_some_and(|o| o.editable);
             if !own_height {

@@ -363,11 +363,42 @@ Each finding first got a unit test on 57f7a1a; 9 of the new tests failed there, 
   build clean, no leak, 449 brushes for 449 blocks. Blocks: «ВХОД 24» raised 50, standing 50; «Склад №3»
   cut 99 + its back wall; the hostile line 93. Typing 30 characters: frames p50 4.2 ms, p99 4.8 ms, max
   7.9 ms, none over 50 ms.
-- Seen, not fixed: after Ctrl+Y of a text edit only the letters the edit added stay selected, so the card
-  shows «Блоки» until the text is clicked again. The status command keeps reporting the first map after
-  «Сохранить как» (the file itself is saved under the new name).
+- Seen then, fixed in 86a75f1: Ctrl+Y selection of a text edit; status after «Сохранить как» (`file`).
 - Regressions: free_stale 12 / 0, free_outline 179 / 0, free_pipe 79 / 0, free_dome 55 / 0, free_bar 48 / 0.
 - Not run: scale 1.5 (by decision), the game. No outside review of this round yet.
+
+## Plate, colour and recipe checks (round of 03.12, 86a75f1)
+- «Фон» under raised letters is a plate: card and panel have «Поля таблички» (margin past the letters,
+  default 15 % of the height, at least 2) and «Толщина таблички» (default 2); letters stand on it. Recipe
+  keys `bm=` / `bt=`, written only when set.
+- Colour: 11 flat paints, plus «свой…» — a colour picker and «Взять этот цвет»; the colour is written once into
+  «Мои текстуры» as `cvet_<rrggbb>` (flat VTF + LightmappedGeneric VMT), works for letters and plate alike.
+- Ctrl+Y of a text edit picks the whole text again. Height of figure, dome, pipe wall in metres.
+- Refused when read back: NaN / inf / out-of-range gap and turn, a frame not unit and square or off the map
+  (±32768), figure sizes over 65536. Characters the font cannot show in a line (tab, newline, combining
+  marks, right-to-left, bidi controls) are refused with «В шрифте нет …».
+- Delete of a block together with the text cut into it: both go, nothing comes back. A through-cut is
+  refused in a block of an entity other than func_detail (door, breakable): it could not come back with its
+  owner. A world or func_detail block cut through comes back as world on Delete.
+- A text over the map's block limit (limits table, 21 845) is refused with a plain line.
+- A text goes with a block only when it lies on the block's face (raised on it, or a cut text on its back
+  wall); bounding boxes that merely touch no longer carry it.
+- `status` has `file`: where Ctrl+S writes (after «Сохранить как» the new file); `map` stays the opened map.
+- Seen, not fixed: the colour picker shows egui's own «U8» label and R/G/B fields.
+- Not done: switching a cut text to raised — a raised text has no block of its own to give back the face;
+  make a new one.
+
+### Proof (03.12, scale 1.0, real input)
+- free_text 97 ok / 0 fail (second run; the first failed only typing speed, p99 77 ms, with three other
+  editors on the machine; second p50 7.5 ms, p99 25.5 ms, none over 50 ms). New: Ctrl+Y picks 66 of 66
+  pieces; plate grey, 0.5 m margin (26 past the letters each side), 0.1 m thick, letters on it; own colour
+  `cvet_c8783c` with its VMT; through-cut on the func_detail wall; wall and its cut text deleted together,
+  nothing put back; a text on a block in front of the wall stays when the wall moves. Frames card_plate and
+  own_colour looked at.
+- free_figure 189 / 0 (star and arch volume bound 0.6 %), free_pipe 79 / 0. cargo test 436 passed / 0 failed (2 ignored).
+- ownport.py (36c1dd9): take.lock left behind by a remove that failed while another taker read the file
+  (Windows sharing violation, swallowed) — the same process then waited on its own lock and blocked every
+  launch. Remove is retried; a file of one's own is taken over.
 
 ## Running the checks
 `s6c17.py` / `s6c18.py` (nmlib) on one's own build: `WF_NM_SB=<sandbox> SBH_EXE=<exe> python s6c17.py`.

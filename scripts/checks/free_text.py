@@ -250,7 +250,7 @@ try:
     until(lambda: undo_n(e) == m0 + 1)
     own = mats([text(e, i) for i in picked(e) if 'cvet_seryi' not in text(e, i)])
     hexed = all(re.search(r'/cvet_[0-9a-f]{6}$', m) for m in own)
-    vmt_ok = hexed and all(glob.glob(F.SB + '/lad/**/materials/' + m.lower() + '.vmt', recursive=True) for m in own)
+    vmt_ok = hexed and all(glob.glob(F.SB + '/**/materials/' + m.lower() + '.vmt', recursive=True) for m in own)
     check(len(own) == 1 and hexed and vmt_ok, f'own colour: the letters get a flat colour of their own, made into «Мои текстуры»: {own}')
     for k in range(4):
         keys(e, 'z', ctrl=True)

@@ -6,5 +6,6 @@ pub mod proto;
 pub mod room;
 pub mod server;
 pub mod sha;
+pub mod tls;
 
 pub use client::active;

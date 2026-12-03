@@ -8,6 +8,7 @@ use bevy_egui::egui;
 use super::client::{self, Collab, CollabReq, Phase};
 use super::proto::{Mode, Role};
 use super::room::{Dlg, Room};
+use crate::icons::Icon;
 use crate::settings::{SavedServer, Settings};
 use crate::ui::theme;
 
@@ -166,7 +167,7 @@ fn button(ui: &mut egui::Ui, id: &str, text: &str, accent: bool) -> bool {
 }
 
 fn field(ui: &mut egui::Ui, id: &str, text: &mut String, password_mask: Option<bool>, hint: &str) {
-    let edit = egui::TextEdit::singleline(text).id_salt(id).password(password_mask.unwrap_or(false)).hint_text(hint).desired_width(195.0);
+    let edit = egui::TextEdit::singleline(text).id_salt(id).password(password_mask.unwrap_or(false)).hint_text(hint).desired_width(if password_mask.is_some() { 195.0 } else { ui.available_width().clamp(195.0, 260.0) });
     let mut out = edit.show(ui);
     // The field's undo history lives in the context and would survive closing or clearing the form.
     if password_mask.is_some() { out.state.clear_undoer(); }
@@ -222,7 +223,7 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
         heading(ui, "Подключиться к серверу");
         let status_height = if f.waiting { 30.0 } else if r.error.is_some() { 100.0 } else { 0.0 };
         let height = (ctx.content_rect().height() - 108.0 - status_height).max(100.0);
-        egui::ScrollArea::vertical().id_salt("server_form").max_height(height).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("server_form").auto_shrink([false, true]).max_height(height).show(ui, |ui| {
             ui.add_enabled_ui(!f.waiting, |ui| {
                 forget = saved_rows(ui, saved, f);
                 let b = ui.checkbox(&mut f.invite_on, "У меня код приглашения");
@@ -388,7 +389,13 @@ fn upload_window(world: &mut World, ctx: &egui::Context, r: &mut Room, empty: bo
             if let Some(name) = &map {
                 let label = if empty { format!("Отправить «{name}»") } else { "Отправить".into() };
                 ui.add_enabled_ui(can_upload && !r.server.uploading, |ui| {
-                    go = button(ui, "together:upload:go", &label, true);
+                    let text = egui::RichText::new(label).color(theme::ACCENT);
+                    let icons = &world.resource::<crate::ui::UiState>().icons;
+                    let image = icons.tex.get(Icon::UploadMap.id())
+                        .map(|t| egui::Image::new((t.id(), egui::vec2(16.0, 16.0))).tint(theme::ACCENT));
+                    let b = ui.add(egui::Button::opt_image_and_text(image, Some(text.into())).wrap());
+                    marked(ui, "together:upload:go", &b);
+                    go = b.clicked();
                 });
             } else if empty {
                 open = button(ui, "together:upload:open", "Открыть карту…", true);

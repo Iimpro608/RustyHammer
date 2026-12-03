@@ -244,6 +244,14 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
             bottom = bottom.min(tiles.top() - 8.0);
         }
     }
+    // a narrow view (a large interface) has no room for the light switch beside the panel: it stands above
+    // it, and when it cannot fit there either the panel keeps to its title line for now
+    let day = egui::Id::new("daylight");
+    let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
+    let w = mine.map_or(316.0, |r| r.width());
+    let full_h = 24.0 + t.rows.len().min(MAX_ROWS) as f32 * 16.0;
+    let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
+    let open = s.keys_panel && !crowded;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);
@@ -254,14 +262,14 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
                 crate::icons::paint(ui.painter(), ir, Icon::KeysNow, theme::OVER_VIEW_DIM, &u.icons);
                 ui.label(egui::RichText::new(format!("{} · клавиши", t.title)).size(12.0).color(theme::OVER_VIEW_DIM));
                 let (fr, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                crate::icons::paint(ui.painter(), fr, if s.keys_panel { Icon::Down } else { Icon::Up }, theme::OVER_VIEW_DIM, &u.icons);
+                crate::icons::paint(ui.painter(), fr, if open { Icon::Down } else { Icon::Up }, theme::OVER_VIEW_DIM, &u.icons);
             });
             let b = ui.interact(head.response.rect, egui::Id::new("keys_now_head"), egui::Sense::click()).on_hover_text(if s.keys_panel { "Свернуть" } else { "Показать, какие клавиши работают сейчас" });
             theme::mark(ui.ctx(), "keys:toggle", b.rect);
             if b.clicked() {
                 s.keys_panel = !s.keys_panel;
             }
-            if !s.keys_panel {
+            if !open {
                 return;
             }
             egui::Grid::new("keys_now_grid").num_columns(2).spacing([10.0, 1.0]).min_row_height(15.0).show(ui, |ui| {

@@ -48,6 +48,18 @@ def esc(n=2):
     e.settle(3)
 
 
+def wheel_to(name, shown):
+    """A menu taller than the window scrolls: the wheel over one of its shown rows brings `name` up."""
+    if not shown:
+        return False
+    for _ in range(12):
+        r = rects().get(name)
+        if r and inside(r):
+            return True
+        e.inp({'move': centre(shown[-1])}, {'wait': 2}, {'wheel': -2}, frames=4)
+    return False
+
+
 def all_inside(where, names, scroll_area=None):
     """Each named control inside the window; one below a scrolling column's fold is brought up by the wheel."""
     rs = rects()
@@ -59,6 +71,8 @@ def all_inside(where, names, scroll_area=None):
         if inside(r):
             continue
         if scroll_area and e.reach(n, scroll_area) and inside(rects().get(n)):
+            continue
+        if not scroll_area and wheel_to(n, [rs[k] for k in names if k in rs and inside(rs[k])]):
             continue
         out.append((n, [round(x) for x in r]))
     e.check(not out, f'{SIZE} {where}: {len(names)} controls inside the {W:.0f}x{H:.0f} window, outside: {out}')

@@ -2777,14 +2777,18 @@ fn ui_system(
             let menus = ui.allocate_ui_with_layout(egui::vec2(menus_w, ui.available_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| egui::MenuBar::new().config(keep_open).ui(ui, |ui| {
             start::file_menu(ui, &mut actions, &mut session, &settings, ready, start::wf_ok(&paths));
             let m = ui.menu_button("Места", |ui| {
-                for (key, _, _) in &places.0 {
-                    let r = ui.button(crate::place_label(key));
-                    theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
-                    if r.clicked() {
-                        actions.push(Action::Teleport { name: Some(key.clone()) });
-                        ui.close();
+                // a large interface on a small screen leaves less height than the list of places takes
+                let tall = (ui.ctx().content_rect().height() - 140.0).max(160.0);
+                egui::ScrollArea::vertical().id_salt("places_menu").max_height(tall).show(ui, |ui| {
+                    for (key, _, _) in &places.0 {
+                        let r = ui.button(crate::place_label(key));
+                        theme::mark(ui.ctx(), format!("place:{key}"), r.rect);
+                        if r.clicked() {
+                            actions.push(Action::Teleport { name: Some(key.clone()) });
+                            ui.close();
+                        }
                     }
-                }
+                });
                 if places.0.is_empty() {
                     ui.label(kb("Нет списка мест (build/shots.json)"));
                 }
@@ -2908,13 +2912,17 @@ fn ui_system(
             });
             theme::mark(ui.ctx(), "menu:Вид", m.response.rect);
             let m = ui.menu_button("2D", |ui| {
-                for (c, a) in [(Cmd::ViewTop, ortho::Axis::Top), (Cmd::ViewFront, ortho::Axis::Front), (Cmd::ViewSide, ortho::Axis::Side)] {
+                for (c, a, k) in [(Cmd::ViewTop, ortho::Axis::Top, "top"), (Cmd::ViewFront, ortho::Axis::Front, "front"), (Cmd::ViewSide, ortho::Axis::Side, "side")] {
                     let mut on = u.extra.ortho.get(a).on;
-                    if ui.checkbox(&mut on, cmds::def(c).label).changed() {
+                    let r = ui.checkbox(&mut on, cmds::def(c).label);
+                    theme::mark(ui.ctx(), format!("view2d:{k}"), r.rect);
+                    if r.changed() {
                         u.extra.ortho.set(a, on);
                     }
                 }
-                if ui.button("Разложить в ряд").clicked() {
+                let r = ui.button("Разложить в ряд");
+                theme::mark(ui.ctx(), "view2d:arrange", r.rect);
+                if r.clicked() {
                     u.extra.ortho.arrange();
                     ui.close();
                 }
@@ -4095,7 +4103,8 @@ fn ui_system(
 pub(crate) fn check_strip(ctx: &egui::Context, r: egui::Rect) {
     let r = if r.is_finite() { r } else { ctx.content_rect() };
     let text = "Окно проверки: мышь и клавиатура отключены".to_string();
-    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("check_strip")));
+    // under menus and windows: a large interface brings tall menus down to it
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("check_strip")));
     let g = p.layout_no_wrap(text, egui::FontId::proportional(11.0), egui::Color32::from_gray(20));
     let band = egui::Rect::from_center_size(egui::pos2(r.center().x, r.bottom() - 11.0), g.size() + egui::vec2(16.0, 4.0));
     p.rect_filled(band, 3.0, theme::WARN.gamma_multiply(0.85));

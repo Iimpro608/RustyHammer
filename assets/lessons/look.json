@@ -11,33 +11,35 @@
   ],
   "steps": [
     {
-      "say": "Зажмите {mouse:right} и ведите мышь вбок — вид повернётся.",
+      "say": "Зажмите {mouse:right} над картой и поведите мышь вбок.\nВид повернётся вслед за вашей рукой.",
       "point": ["view"],
       "done": { "turn": 40 },
+      "ghost": [{"cmd": "swipe", "dir": [1, 0]}],
       "show": [{ "cmd": "look", "by": [0, 60] }]
     },
     {
       "say": "Держите {mouse:right} и нажмите W — полетите вперёд.\nS — назад, A и D — вбок.",
       "point": ["view"],
       "done": { "fly": 300 },
+      "ghost": [{"cmd": "swipe", "dir": [0, -1]}],
       "show": [{ "cmd": "look", "fly": 400 }]
     },
     {
-      "say": "Найдите на земле бочку и нажмите по ней {mouse:left} — она выделится.",
+      "say": "Найдите бочку на земле и нажмите по ней {mouse:left}.\nВокруг неё появится выделение.",
       "point": ["view"],
       "done": { "picked": "oildrum" },
       "ghost": [{"cmd": "ring", "at": [640, 480, 24], "ground": true}],
       "show": [{ "cmd": "select", "model": "oildrum" }]
     },
     {
-      "say": "Нажмите F — вид подлетит к выбранной бочке.",
+      "say": "Нажмите клавишу F.\nВид сам подлетит к выбранной бочке.",
       "point": ["view"],
       "done": { "near": "oildrum", "within": 600 },
       "ghost": [{"cmd": "ring", "at": [640, 480, 24], "ground": true}],
       "show": [{ "cmd": "look", "focus": true }]
     },
     {
-      "say": "Ошиблись — {key:edit.undo} отменит.\n{key:view.palette} — поиск команд, {key:view.help} — справочник.",
+      "say": "Запомните, что {key:edit.undo} отменяет ошибку.\n{key:view.palette} ищет команды по словам, {key:view.help} подскажет про инструменты.",
       "point": ["top:help"],
       "done": { "ack": true }
     }

@@ -21,6 +21,8 @@ use crate::ui::{UiState, theme};
 const BUILT_IN: &[&str] = &[
     include_str!("../assets/lessons/look.json"),
     include_str!("../assets/lessons/place.json"),
+    include_str!("../assets/lessons/copy.json"),
+    include_str!("../assets/lessons/drop.json"),
     include_str!("../assets/lessons/build.json"),
     include_str!("../assets/lessons/blocks.json"),
     include_str!("../assets/lessons/shapes.json"),
@@ -183,6 +185,10 @@ pub struct Done {
     /// The step only tells something: «Понятно» on the card moves on.
     #[serde(default)]
     pub ack: bool,
+    /// Only what lies where the step's picture shows it counts for `house`, `opening`, `model` and `class`:
+    /// the picture is the place, so a wall drawn elsewhere does not pass.
+    #[serde(default)]
+    pub in_ghost: bool,
     #[serde(default = "one")]
     pub n: usize,
 }
@@ -211,12 +217,17 @@ fn v2(v: Option<&Value>) -> Option<[f64; 2]> {
 
 /// Doors of the built walls: (centre on the wall line, sill height).
 fn doors(parts: &[Value]) -> Vec<([f64; 2], f64)> {
+    openings_of(parts, "door")
+}
+
+/// Openings of a kind in the built walls: (centre on the wall line, sill height).
+fn openings_of(parts: &[Value], kind: &str) -> Vec<([f64; 2], f64)> {
     let mut out = Vec::new();
     for w in parts.iter().filter(|p| p.get("kind").and_then(|k| k.as_str()) == Some("wall")) {
         let (Some(a), Some(b), Some(base)) = (v2(w.get("a")), v2(w.get("b")), w.get("base").and_then(|x| x.as_f64())) else { continue };
         let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-6);
         for o in w.get("ops").and_then(|o| o.as_array()).into_iter().flatten() {
-            if o.get("kind").and_then(|k| k.as_str()) != Some("door") {
+            if o.get("kind").and_then(|k| k.as_str()) != Some(kind) {
                 continue;
             }
             let at = o.get("at").and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -275,6 +286,26 @@ fn part_ok(world: &World, p: &Value, parts: &[Value]) -> bool {
         }
         _ => true,
     }
+}
+
+/// Where a built part stands on the map, seen from above: the middle of a wall or stair, the centre of a roof
+/// or floor outline.
+fn part_at(p: &Value) -> Option<[f64; 2]> {
+    if let (Some(a), Some(b)) = (v2(p.get("a")), v2(p.get("b"))) {
+        return Some([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    }
+    let poly: Vec<[f64; 2]> = p.get("poly").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|q| v2(Some(q))).collect()).unwrap_or_default();
+    (!poly.is_empty()).then(|| [poly.iter().map(|q| q[0]).sum::<f64>() / poly.len() as f64, poly.iter().map(|q| q[1]).sum::<f64>() / poly.len() as f64])
+}
+
+/// Whether a point of the map (from above) lies in the step's picture: inside the outline of any of its
+/// parts, with room for a hand that missed by a little (a ring stands for a place, so it is wider).
+fn in_picture(ghost: &[Ghost], p: [f64; 2]) -> bool {
+    ghost.iter().filter(|g| g.kind != GhostKind::Swipe && !g.pts.is_empty()).any(|g| {
+        let pad = if g.kind == GhostKind::Ring { 128.0 } else { 96.0 };
+        let (lo, hi) = g.pts.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+        p[0] >= lo[0] - pad && p[0] <= hi[0] + pad && p[1] >= lo[1] - pad && p[1] <= hi[1] + pad
+    })
 }
 
 fn one() -> usize {
@@ -336,6 +367,12 @@ pub struct Lessons {
     pub run: Option<Run>,
     /// A lesson waiting for its map to open.
     pub pending: Option<String>,
+    /// «Назад» on a map opened again, where undo has nothing of the lesson: a fresh map is on its way, built
+    /// up to this step from the lesson's own «Показать»; the map being left is not the one to wait for.
+    rebuild: Option<(usize, Option<std::path::PathBuf>)>,
+    /// «Показать» of the earlier steps still to run on a rebuilt map, one step at a time (a ground stroke
+    /// takes frames of its own).
+    replay: Vec<Vec<Value>>,
     /// The picker was opened from «С чего начать» on an empty map: the lesson runs on that map.
     pub here: bool,
     /// «Показать» was pressed: the step's requests, resolved against the map before they run.
@@ -385,6 +422,9 @@ pub enum GhostKind {
     Arrow,
     Fill,
     Ring,
+    /// An arrow across the middle of the view, for a move of the view itself: `pts[0]` is the direction on
+    /// screen (x right, y down).
+    Swipe,
 }
 
 /// Per patch: vertex heights and blend alphas.
@@ -512,12 +552,24 @@ fn holds(world: &mut World, d: &Done) -> bool {
         let info = crate::build::op(world, crate::build::HouseReq { op: "info".into(), ..Default::default() });
         let parts = info.ok().and_then(|v| v.get("parts").and_then(|p| p.as_array()).cloned()).unwrap_or_default();
         if let Some(k) = &d.house {
-            let c = parts.iter().filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str())).filter(|p| !d.ground || part_ok(world, p, &parts)).filter(|p| !d.to_door || stair_to_door(p, &parts)).count();
+            let ghost = &world.resource::<Lessons>().ghost;
+            let c = parts
+                .iter()
+                .filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some(k.as_str()))
+                .filter(|p| !d.ground || part_ok(world, p, &parts))
+                .filter(|p| !d.to_door || stair_to_door(p, &parts))
+                .filter(|p| !d.in_ghost || part_at(p).is_some_and(|q| in_picture(ghost, q)))
+                .count();
             if c < n {
                 return false;
             }
         }
         if let Some(k) = &d.opening {
+            let ghost = &world.resource::<Lessons>().ghost;
+            let placed = d.in_ghost && openings_of(&parts, k).iter().all(|(c, _)| !in_picture(ghost, *c));
+            if placed {
+                return false;
+            }
             let c: usize = parts
                 .iter()
                 .filter(|p| p.get("kind").and_then(|x| x.as_str()) == Some("wall"))
@@ -546,7 +598,8 @@ fn holds(world: &mut World, d: &Done) -> bool {
             .map(|(_, o)| o)
             .collect();
         // a model's origin is at or a little under its foot: well above the ground it is hanging
-        let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).count();
+        let ghost = &world.resource::<Lessons>().ghost;
+        let c = hits.iter().filter(|o| !d.ground || rests(world, o[2], &[[o[0], o[1]]])).filter(|o| !d.in_ghost || in_picture(ghost, [o[0], o[1]])).count();
         if c < n {
             return false;
         }
@@ -885,6 +938,11 @@ fn ghost_of(world: &World, reqs: &[Value]) -> Vec<Ghost> {
                     out.push(line(vec![a, b], GhostKind::Arrow));
                 }
             }
+            ("swipe", _) => {
+                if let Some(d) = v2(v.get("dir")) {
+                    out.push(line(vec![[d[0], d[1], 0.0]], GhostKind::Swipe));
+                }
+            }
             ("ring", _) => {
                 if let Some(a) = pt("at") {
                     out.push(line(vec![a], GhostKind::Ring));
@@ -1082,6 +1140,11 @@ fn track(world: &mut World, at: (usize, usize)) {
 pub fn check(world: &mut World) {
     let here = (crate::app::has_map(world) && !world.resource::<Session>().start).then(|| world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone())).flatten();
     world.resource_mut::<Lessons>().open_map = here;
+    // a map being opened comes with an empty undo: where the steps began is lost with the old one
+    if !world.get_resource::<crate::Loaded>().is_some_and(|x| x.done) {
+        world.resource_mut::<Lessons>().depth.clear();
+        return;
+    }
     drive_stroke(world);
     if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
         run_requests(world, reqs);
@@ -1090,7 +1153,9 @@ pub fn check(world: &mut World) {
     let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
         let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
-        if open && loaded && world.get_resource::<crate::editor::Editor>().is_some() {
+        let left = world.resource::<Lessons>().rebuild.as_ref().map(|r| r.1.clone());
+        let fresh = left.is_none_or(|old| old.is_none() || world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone()) != old);
+        if open && loaded && fresh && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
             l.ended = None;
@@ -1103,8 +1168,16 @@ pub fn check(world: &mut World) {
                 if !was.is_some_and(|p| p.ready) {
                     run_requests(world, setup);
                 }
-                world.resource_mut::<Lessons>().depth.clear();
-                world.resource_mut::<Lessons>().run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note: None, stray: None, stay: false });
+                let mut l = world.resource_mut::<Lessons>();
+                l.depth.clear();
+                let (step, note) = match l.rebuild.take() {
+                    Some((to, _)) => {
+                        l.replay = l.list[i].steps[..to].iter().filter(|s| s.available()).map(|s| s.show.clone()).filter(|s| !s.is_empty()).collect();
+                        (to, Some("Карта собрана заново до этого шага."))
+                    }
+                    None => (step, None),
+                };
+                l.run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note, stray: None, stay: note.is_some() });
                 save_progress(world);
             }
         }
@@ -1121,6 +1194,14 @@ pub fn check(world: &mut World) {
         world.resource_mut::<Lessons>().run = None;
         return;
     }
+    if !world.resource::<Lessons>().replay.is_empty() {
+        if world.resource::<Lessons>().stroke.is_none() {
+            let next = world.resource_mut::<Lessons>().replay.remove(0);
+            run_requests(world, next);
+        }
+        return;
+    }
+
     let Some(step) = world.resource::<Lessons>().list.get(li).and_then(|l| l.steps.get(si)).cloned() else {
         finish(world);
         return;
@@ -1139,8 +1220,22 @@ pub fn check(world: &mut World) {
             // back over the steps this build leaves out, to the last one that was on screen
             Go::Back => (0..si).rev().find(|&s| steps[s].available()).unwrap_or(si),
         };
-        if let Some(d) = world.resource::<Lessons>().depth.get(to).copied().flatten() {
-            undo_to(world, d);
+        match world.resource::<Lessons>().depth.get(to).copied().flatten() {
+            Some(d) => undo_to(world, d),
+            // the map was opened again since that step began: undo has nothing of it
+            None if to < si => {
+                let here = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+                let req = {
+                    let mut l = world.resource_mut::<Lessons>();
+                    l.rebuild = Some((to, here));
+                    l.pending = Some(l.list[li].id.clone());
+                    l.run = None;
+                    new_map_req(&l.list[li], true)
+                };
+                world.resource_mut::<Actions>().push(Action::NewMap(req));
+                return;
+            }
+            None => {}
         }
         enter(world, to, None);
         if let Some(r) = world.resource_mut::<Lessons>().run.as_mut() {
@@ -1188,9 +1283,9 @@ pub fn check(world: &mut World) {
         }
         world.resource_mut::<Lessons>().moved = m;
     }
-    let ok = holds(world, &step.done);
     let ghost = ghost_of(world, step.ghost.as_deref().unwrap_or(&step.show));
     world.resource_mut::<Lessons>().ghost = ghost;
+    let ok = holds(world, &step.done);
     // a change of the map that is not the one the step waits for: say what it was and how to take it back
     let since = world.resource::<Lessons>().depth.get(si).copied().flatten().unwrap_or(len);
     let stray = (!ok && !step.done.ack && len > since)
@@ -1209,6 +1304,8 @@ pub fn check(world: &mut World) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
         Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
+    } else if step.done.in_ghost && holds(world, &Done { in_ghost: false, ..step.done.clone() }) {
+        Some("Сделано, но не там, где показано. {key:edit.undo} и повторите в отмеченном месте.")
     } else if step.done.ground && holds(world, &Done { ground: false, ..step.done.clone() }) {
         Some("Сделано, но не на земле — висит в воздухе. {key:edit.undo} и повторите на земле.")
     } else {
@@ -1291,14 +1388,21 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
             return;
         }
     }
+    actions.push(Action::NewMap(new_map_req(x, false)));
+}
+
+/// A fresh map for a lesson, in a folder of its own. `force` leaves the map open now without asking to save
+/// it: «Назад» drops only the step being taken back.
+fn new_map_req(x: &Lesson, force: bool) -> crate::app::newmap::NewMapReq {
     let stamp = chrono_free_stamp();
-    actions.push(Action::NewMap(crate::app::newmap::NewMapReq {
+    crate::app::newmap::NewMapReq {
         name: format!("Урок {} {stamp}", x.title.split_whitespace().next().unwrap_or("урок")),
         size: x.map.size.clone(),
         ground: x.map.ground.clone(),
         time: x.map.time.clone(),
+        force,
         ..Default::default()
-    }));
+    }
 }
 
 /// Day of the month, hours and minutes from the system clock, so each lesson map gets its own folder.
@@ -1533,6 +1637,19 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     let soft = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 64);
     let mut shown = 0;
     for gh in ghost {
+        if gh.kind == GhostKind::Swipe {
+            let Some(d) = gh.pts.first().map(|d| egui::vec2(d[0] as f32, d[1] as f32).normalized()).filter(|d| d.is_finite()) else { continue };
+            let c = view.center() - egui::vec2(0.0, view.height() * 0.12);
+            // the arrow slides along its way, so it reads as a motion of the hand
+            let run = 70.0 + 40.0 * k;
+            let (a, b) = (c - d * run, c + d * run);
+            p.add(egui::Shape::line_segment([a, b], egui::Stroke::new(5.0, col)));
+            let n = egui::vec2(-d.y, d.x);
+            p.add(egui::Shape::convex_polygon(vec![b + d * 6.0, b - d * 20.0 + n * 13.0, b - d * 20.0 - n * 13.0], col, egui::Stroke::NONE));
+            p.circle_filled(a, 7.0, col);
+            shown += 1;
+            continue;
+        }
         let Some(pts): Option<Vec<egui::Pos2>> = gh.pts.iter().map(|q| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*q))).ok().map(|s| egui::pos2(s.x / zoom, s.y / zoom))).collect() else { continue };
         shown += 1;
         match gh.kind {
@@ -1566,6 +1683,7 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
                     p.circle_filled(*c, 4.0, col);
                 }
             }
+            GhostKind::Swipe => {}
         }
     }
     if shown > 0 {

@@ -80,5 +80,5 @@ st = e.call(cmd='list', limit=500) or {}
 lights = [t for t in st.get('entities', st.get('items', [])) if (t.get('class') or t.get('classname') or '') in ('light', 'light_spot')]
 e.check(len(lights) >= 1, f'a lamp is on the map ({len(lights)})')
 e.shot('place_lamp')
-L.end_card(nxt='build', guide=['tool.place', 'tool.light'])
+L.end_card(nxt='copy', guide=['tool.place', 'tool.light'])
 sys.exit(L.finish())

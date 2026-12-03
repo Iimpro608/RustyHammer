@@ -30,12 +30,15 @@ try:
     e.call(cmd='project', op='set', game=W + '/nogame', tools={'vbsp': W + '/nowhere/vbsp.exe'})
     s = e.call(cmd='build_settings')
     keys = sorted(m['key'] for m in s['missing'])
-    check(keys == ['game', 'vbsp'], f'missing: {keys}')
+    # without tools++ beside the editor vvis and vrad come from the game's bin, so they go with the game folder
+    from_game = '++' not in good['tools']['vvis']
+    want = ['game', 'vbsp'] + (['vrad', 'vvis'] if from_game else [])
+    check(keys == want, f'missing: {keys} (compilers from the game: {from_game})')
 
     e.click('tool:Собрать', frames=10)
     e.wait_rect('build:go')
     plan = e.call(cmd='compile', op='status')['plan']
-    check(plan and len(plan.get('missing') or []) == 2, f'the build dialog names both: {plan and plan.get("missing")}')
+    check(plan and len(plan.get('missing') or []) == len(want), f'the build dialog names each: {plan and plan.get("missing")}')
     check(e.rect('build:settings') is not None, 'the build dialog has «Настройки сборки…»')
     print(e.shot('dialog_missing'))
     e.click('build:settings', frames=8)

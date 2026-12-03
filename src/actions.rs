@@ -674,6 +674,8 @@ pub enum Action {
     /// Things by points: op arm (what water|flat, width, depth, bank), make (pts [[x,y,z,width]…], closed, level),
     /// enter, pop, cancel, info, probe (at).
     Shape(crate::shape::ShapeReq),
+    /// Each thing's own history: `list` (the picked thing or `key`), `restore` entry `at`, `stats`, `flush`.
+    Objhist(crate::objhist::HistReq),
     /// The «Мир» panel: op info, set (part, keys), moon (height, bearing), preset (preset), add (part),
     /// overview (on); stroke joins changes into one undo step.
     World(crate::world::WorldReq),
@@ -871,7 +873,7 @@ impl Action {
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
-        "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape",
+        "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
     ];
 
     /// Undo, saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
@@ -1568,6 +1570,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
         Action::Shape(req) => crate::shape::op(world, req),
+        Action::Objhist(req) => crate::objhist::op(world, req),
         Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
@@ -2142,6 +2145,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
             });
             let new_ids: Vec<u64> = states.iter().map(|s| s.0).collect();
+            {
+                let doc = &world.resource::<Editor>().doc;
+                crate::objhist::copied(ids.iter().zip(&new_ids).map(|(o, n)| (crate::objhist::Key::E(*n), crate::objhist::thing_name(doc, crate::objhist::Key::E(*o)))).collect::<Vec<_>>());
+            }
             let counted = {
                 let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
                 ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())

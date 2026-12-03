@@ -188,6 +188,8 @@ pub fn let_go(world: &mut World) {
     u.rope.drag = None;
     u.ladder.drag = None;
     u.outline.armed = false;
+    u.hist.pinned = None;
+    u.hist.hover = None;
     if let Some(e) = u.outline.edit.as_mut() {
         e.drag = None;
     }

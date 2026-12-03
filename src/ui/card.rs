@@ -126,6 +126,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             if !first && b.road.is_none() {
                 super::mech::brush_block(ui, u, actions, ed, b);
             }
+            crate::objhist::card_section(ui, &mut u.hist, &u.icons, actions);
         });
         return;
     }
@@ -573,6 +574,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         _ => {}
     }
     super::mech::point_block(ui, u, actions, ed, id);
+    crate::objhist::card_section(ui, &mut u.hist, &u.icons, actions);
 }
 
 fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {

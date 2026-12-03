@@ -50,6 +50,12 @@
 - Sweep names: each number parsed and written back the same (no sign, no leading zero), the pid a u32, the slot
   within what the generator tries (stand-ins 0–49, work folders 0–99).
 
+## Safety net: only a map with something to light (fifth commit)
+- The light check also counts faces that take a lightmap (lump 7, else 58; texinfo lump 6 flags without
+  SKY/SKY2D/NODRAW/NOLIGHT; every displacement). A map of only the sky shell and nodraw with a sun (ground deleted)
+  has none, gets 0 bytes of light from vrad rightly and is no longer refused. Checks: cargo test --release 650 passed;
+  newmap_gamefolder all ok (B still refused).
+
 ## Known limits
 - Races that need a hostile local process (another program swapping folders under a running build) are outside
   what this protects against.

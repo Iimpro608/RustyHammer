@@ -512,13 +512,24 @@ pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool,
     let Some(own) = &g.own else { return Ok(false) };
     let rel = format!("materials/{material}.vmt");
     let file = root.join(&rel);
-    if file.is_file() {
+    if file.exists() {
         return Ok(false);
     }
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("не создать папку {}: {e}", d.display()))?;
     }
-    crate::doc::write_atomic(&file, &own.vmt(), None)?;
+    // created only if absent, so a file that appears meanwhile (another editor, the owner) is never replaced
+    let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(format!("не записать {}: {e}", file.display())),
+    };
+    use std::io::Write;
+    if let Err(e) = f.write_all(own.vmt().as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&file);
+        return Err(format!("не записать {}: {e}", file.display()));
+    }
     crate::content::set_title(root, &rel, g.label);
     Ok(true)
 }
@@ -647,6 +658,24 @@ mod tests {
         assert_eq!(preset_of(&m).map(|g| g.key), Some("snow"));
         assert_eq!(preset_of("nature/blendrockdirt008c").map(|g| g.key), Some("rock"));
         assert!(preset_of("rh_x/ground_lava").is_none() && preset_of("nature/ground_snow").is_none() && preset_of("").is_none());
+    }
+
+    #[test]
+    fn names_file_is_kept_when_unreadable() {
+        let g = GROUNDS.iter().find(|g| g.key == "sand").unwrap();
+        let root = std::env::temp_dir().join(format!("nm_names_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let names = root.join("names.json");
+        std::fs::write(&names, "{ broken").unwrap();
+        assert!(ensure_own(&root, "rh_a/ground_sand", g).unwrap());
+        assert!(root.join("materials/rh_a/ground_sand.vmt").is_file());
+        assert_eq!(std::fs::read_to_string(&names).unwrap(), "{ broken");
+        std::fs::write(&names, "{\"materials/x.vmt\": \"Икс\"}").unwrap();
+        assert!(ensure_own(&root, "rh_b/ground_sand", g).unwrap());
+        let t = std::fs::read_to_string(&names).unwrap();
+        assert!(t.contains("Икс") && t.contains("materials/rh_b/ground_sand.vmt") && t.contains(g.label), "{t}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

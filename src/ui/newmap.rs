@@ -130,17 +130,16 @@ fn game_failed() -> Option<String> {
 }
 
 /// Pictures of the ground tiles: the texture a ready ground shows, or an own material's base, read in the background.
-/// One set for every ground row (the new map card, the ground card, «Положить землю»): the textures are the game's.
-#[derive(Default)]
+/// One reader and one set of pictures per content (the new map card reads the game alone, a map adds its own
+/// resources), so two rows on screen at once never take each other's.
 struct Pics {
-    /// The content the reader reads from: a map's content adds its project's own materials.
-    from: Option<Arc<Vfs>>,
-    tx: Option<mpsc::Sender<String>>,
-    rx: Option<Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>>,
+    from: std::sync::Weak<Vfs>,
+    tx: mpsc::Sender<String>,
+    rx: Mutex<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>,
     got: HashMap<String, Option<egui::TextureHandle>>,
 }
 
-static PICS: Mutex<Option<Pics>> = Mutex::new(None);
+static PICS: Mutex<Vec<Pics>> = Mutex::new(Vec::new());
 
 /// The texture a ready ground shows: its own blend's ground, else the blend's second texture at alpha 255 and
 /// the first at 0.
@@ -162,38 +161,33 @@ fn texture_of(vfs: &Vfs, key: &str) -> Option<String> {
 }
 
 impl Pics {
-    fn get(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, key: String) -> Option<egui::TextureId> {
-        if self.from.as_ref().is_none_or(|f| !Arc::ptr_eq(f, vfs)) {
-            // another content: the ready grounds look the same in any, an own material may not be in it
-            self.got.retain(|k, t| k.starts_with("g:") && t.is_some());
-            self.from = Some(vfs.clone());
-            let (tx, rx) = mpsc::channel::<String>();
-            let (btx, brx) = mpsc::channel();
-            let vfs = vfs.clone();
-            crate::bg::spawn(move || {
-                while let Ok(key) = rx.recv() {
-                    let img = texture_of(&vfs, &key).and_then(|p| vfs.read(&p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
-                    if btx.send((key, img)).is_err() {
-                        break;
-                    }
+    fn new(vfs: &Arc<Vfs>) -> Pics {
+        let (tx, rx) = mpsc::channel::<String>();
+        let (btx, brx) = mpsc::channel();
+        // the reader does not keep the content alive: a map closed lets it go
+        let weak = Arc::downgrade(vfs);
+        crate::bg::spawn(move || {
+            while let Ok(key) = rx.recv() {
+                let Some(vfs) = weak.upgrade() else { break };
+                let img = texture_of(&vfs, &key).and_then(|p| vfs.read(&p)).and_then(|b| crate::texture::load_small_rgba(&b, 96)).map(|(w, h, px, _)| (w, h, px));
+                if btx.send((key, img)).is_err() {
+                    break;
                 }
-            });
-            self.tx = Some(tx);
-            self.rx = Some(Mutex::new(brx));
-        }
-        if let Some(rx) = &self.rx {
-            let got: Vec<_> = rx.lock().map(|r| r.try_iter().collect()).unwrap_or_default();
-            for (key, img) in got {
-                let t = img.map(|(w, h, px)| ctx.load_texture(format!("ground_pic_{key}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR));
-                self.got.insert(key, t);
             }
+        });
+        Pics { from: Arc::downgrade(vfs), tx, rx: Mutex::new(brx), got: HashMap::new() }
+    }
+
+    fn get(&mut self, ctx: &egui::Context, key: String) -> Option<egui::TextureId> {
+        let got: Vec<_> = self.rx.lock().map(|r| r.try_iter().collect()).unwrap_or_default();
+        for (key, img) in got {
+            let t = img.map(|(w, h, px)| ctx.load_texture(format!("ground_pic_{key}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR));
+            self.got.insert(key, t);
         }
         match self.got.get(&key) {
             Some(t) => t.as_ref().map(|t| t.id()),
             None => {
-                if let Some(tx) = &self.tx {
-                    let _ = tx.send(key.clone());
-                }
+                let _ = self.tx.send(key.clone());
                 // asked once: a missing texture stays a colour
                 self.got.insert(key, None);
                 None
@@ -204,7 +198,16 @@ impl Pics {
 
 fn pic(ctx: &egui::Context, vfs: Option<&Arc<Vfs>>, key: String) -> Option<egui::TextureId> {
     let vfs = vfs?;
-    PICS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Pics::default).get(ctx, vfs, key)
+    let mut all = PICS.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|p| p.from.strong_count() > 0);
+    let k = match all.iter().position(|p| std::ptr::eq(p.from.as_ptr(), Arc::as_ptr(vfs))) {
+        Some(k) => k,
+        None => {
+            all.push(Pics::new(vfs));
+            all.len() - 1
+        }
+    };
+    all[k].get(ctx, key)
 }
 
 /// A tile of the ground row was clicked: a ready ground (index into GROUNDS) or «Свой…».

@@ -41,43 +41,59 @@ fn ready_alpha(material: &str) -> Option<f64> {
 }
 
 /// The material of ready ground `key` for the open map. Sand and snow are the map's own blends, as «Новая карта»
-/// makes them: the file goes into the map's resources folder (beside the map when it has no project) unless it is
-/// there already, under any name a new map gives it.
+/// makes them: `<own folder>/ground_<key>` in the resources folder of the map's file as it is now (beside the map
+/// when it has no project; after «Сохранить как» the new place), written there unless that very file is there.
 fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static GroundPreset), String> {
     let g = GROUNDS.iter().find(|g| g.key == key).ok_or_else(|| format!("ground: {} (not {key})", GROUNDS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")))?;
     if g.own.is_none() {
         return Ok((g.material.to_string(), g));
     }
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
-    let Some(root) = vfs.project_root() else {
-        return Err(format!("«{}» — это свой материал карты, его файл кладётся в папку ресурсов карты, а у этой карты её нет. Сохраните карту в файл и выберите снова.", g.label));
-    };
     let map = world.resource::<Editor>().doc.path.clone();
-    let own = match world.get_resource::<crate::app::project::ProjectState>().and_then(|p| p.cur.clone()) {
-        Some(l) => crate::content::own_name(&l, &map),
-        None => format!("rh_{}", crate::content::import::slug(&map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())),
-    };
-    let want = format!("{own}/ground_{key}");
-    let tail = format!("/ground_{key}.vmt");
-    let have = vfs.project_files().into_iter().map(|(rel, _)| rel).filter(|r| r.starts_with("materials/rh_") && r.ends_with(&tail)).map(|r| r["materials/".len()..r.len() - 4].to_string()).filter(|m| crate::app::newmap::preset_of(m).is_some_and(|p| p.key == key)).collect::<Vec<_>>();
-    if have.iter().any(|m| *m == want) {
-        return Ok((want, g));
+    let map = std::path::absolute(&map).unwrap_or(map);
+    if map.file_stem().is_none_or(|s| s.is_empty()) {
+        return Err(format!("«{}» — это свой материал карты, его файл кладётся в папку рядом с картой. Сохраните карту в файл и выберите снова.", g.label));
     }
-    if let Some(m) = have.into_iter().next() {
-        return Ok((m, g));
+    let l = crate::app::project::locate(&world.resource::<crate::AppPaths>().0, &map);
+    let root = l.content_dir();
+    let want = format!("{}/ground_{key}", crate::content::own_name(&l, &map));
+    let rel = format!("materials/{want}.vmt");
+    // the content in memory still reads the folder of the file the map was opened from
+    let moved = vfs.project_root().is_none_or(|r| !same_dir(&r, &root));
+    if moved {
+        crate::wlog!("земля: папка ресурсов карты теперь {}", root.display());
+        vfs.set_project(Some(root.clone()));
     }
-    if crate::app::newmap::ensure_own(&root, &want, g)? {
+    let known = vfs.exists(&rel);
+    let written = crate::app::newmap::ensure_own(&root, &want, g)?;
+    if written {
         crate::wlog!("земля: свой материал {want} в {}", root.display());
+    }
+    if moved || written || root.join(&rel).is_file() != vfs.is_project(&rel) {
         crate::content::rescan(world);
+    }
+    if !known || written {
+        crate::brushes::material_arrived(world, &want);
     }
     Ok((want, g))
 }
 
-/// The material a request names: a ready ground by its key, or any material.
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let n = |p: &std::path::Path| crate::vfs::normalize(&p.to_string_lossy()).trim_end_matches('/').to_string();
+    n(a) == n(b)
+}
+
+/// The material a request names: a ready ground by its key, or any material that can be ground.
 fn wanted(world: &mut World, r: &GroundReq) -> Result<String, String> {
     match r.ground.as_deref().filter(|k| !k.is_empty()) {
         Some(k) => ground_material(world, k).map(|(m, _)| m),
-        None => r.material.clone().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).ok_or_else(|| "material или ground".into()),
+        None => {
+            let m = r.material.clone().map(|m| m.trim().to_string()).unwrap_or_default();
+            if let Some(why) = crate::app::newmap::ground_refusal(&m) {
+                return Err(why.into());
+            }
+            Ok(m)
+        }
     }
 }
 
@@ -156,9 +172,10 @@ pub struct GroundSel {
 }
 
 impl GroundReq {
-    /// The ready ground asked for is one of the map's own blends.
+    /// The ready ground asked for, or the material picked, is one of the maps' own blends.
     pub fn own_blend(&self) -> bool {
         self.ground.as_deref().is_some_and(|k| GROUNDS.iter().any(|g| g.key == k && g.own.is_some()))
+            || self.material.as_deref().and_then(crate::app::newmap::preset_of).is_some_and(|g| g.own.is_some())
     }
 }
 
@@ -1183,6 +1200,8 @@ mod tests {
         for (k, g) in GROUNDS.iter().enumerate() {
             let req = GroundReq { op: "material".into(), ground: Some(g.key.into()), ..Default::default() };
             assert_eq!(req.own_blend(), g.own.is_some(), "{}", g.key);
+            let picked = GroundReq { op: "material".into(), material: Some(if g.own.is_some() { own_material("Чужая", g.key) } else { g.material.into() }), ..Default::default() };
+            assert_eq!(picked.own_blend(), g.own.is_some(), "{}", g.key);
             let m = if g.own.is_some() { own_material("Старое поле", g.key) } else { g.material.to_string() };
             assert_eq!(lit_tile(&m), (Some(k), None), "{}", g.key);
             assert_eq!(lit_tile(&m.to_ascii_uppercase()), (Some(k), None), "{}", g.key);

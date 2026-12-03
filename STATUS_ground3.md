@@ -32,6 +32,21 @@ were missing on a map.
   `content` beside it, no project file made); `lay` lays Песок and checks the own blend at alpha 255 and its file;
   `open` checks the sand survives the reopen.
 
+## After review (second commit)
+- The blend goes into the resources folder of the map's file as it is now: the project is found again from the
+  absolute path, so after «Сохранить как» into another folder the file lands beside the new map and the content in
+  memory reads that folder from then on. A relative path never puts `content` beside the settings.
+- Only that map's own `<own folder>/ground_<key>` is used: two maps with no project in one folder each get theirs.
+  The file is checked on disk, the resources are read again when disk and memory disagree.
+- The VMT is created only if absent (create_new), never replaced. `names.json` that cannot be read is left alone
+  (the name is skipped); updates go through a temporary file.
+- A material that comes (back) is loaded and the chunks drawn with the stand-in take it (`brushes::material_arrived`).
+- «Свой…» refuses `tools/*` as «Новая карта» does; a picked `rh_*/ground_*` is refused in a joint session too.
+- Tile pictures: one reader and cache per content, so the new map card and the ground card don't replace each other.
+- Checks: `cargo test --release` 644/0 (new `names_file_is_kept_when_unreadable`); tgs 56/0 at 1.0 (two draft
+  builds), 54/0 at 1.25 and 1.5 (new: second projectless map in one folder, «Сохранить как» into another folder,
+  nothing in the settings folder); t1 8/0, tnm 37/0, ux_lesson_ground 16/0 at 1.0.
+
 ## Known limits
 - Undo takes the map back; a VMT already written stays in the resources folder (as with «Новая карта»).
 - In a joint session Песок/Снег on the ground is refused with the usual text (the others would lack the file).

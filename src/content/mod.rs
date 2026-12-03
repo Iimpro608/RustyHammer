@@ -83,11 +83,29 @@ pub fn material_title(m: &str) -> Option<String> {
         .or_else(|| library::note_of(&m).map(|n| n.title).filter(|t| !t.is_empty()))
 }
 
+/// A name the owner reads for a file of the folder. A names file that cannot be read is left as it is (the name is
+/// skipped): rewriting it would lose every other name in it.
 pub(crate) fn set_title(root: &Path, rel: &str, title: &str) {
-    let mut m = titles(root);
+    let f = root.join(TITLES);
+    let mut m: BTreeMap<String, String> = match std::fs::read_to_string(&f) {
+        Ok(t) => match serde_json::from_str(&t) {
+            Ok(m) => m,
+            Err(e) => {
+                crate::wlog!("ресурсы: {} не прочитан ({e}), имя «{title}» не записано", f.display());
+                return;
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            crate::wlog!("ресурсы: {} не прочитан ({e}), имя «{title}» не записано", f.display());
+            return;
+        }
+    };
     m.insert(rel.to_string(), title.trim().to_string());
     if let Ok(t) = serde_json::to_string_pretty(&m) {
-        let _ = std::fs::write(root.join(TITLES), t);
+        if let Err(e) = crate::doc::write_atomic(&f, &t, None) {
+            crate::wlog!("ресурсы: {e}");
+        }
     }
 }
 

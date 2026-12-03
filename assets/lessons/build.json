@@ -15,25 +15,25 @@
     {
       "say": "Возьмите «Стену», зажмите {mouse:left} и протяните линию по земле.\nВдоль линии вырастет ровная стена.",
       "point": ["tool:Стена", "view"],
-      "done": { "house": "wall", "n": 1, "ground": true },
+      "done": { "house": "wall", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "wall", "a": [-320, -520], "b": [320, -520] }]
     },
     {
       "say": "Возьмите «Комнату» и протяните {mouse:drag} прямоугольник по земле.\nВстанут четыре стены сразу.",
       "point": ["tool:Комната", "view"],
-      "done": { "house": "wall", "n": 5, "ground": true },
+      "done": { "house": "wall", "n": 4, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "room", "a": [-320, -160], "b": [-32, 128] }]
     },
     {
       "say": "Возьмите «Проём», выберите справа «Дверь» и нажмите {mouse:left} по стене.\nВ комнате появится дверной проём.",
       "point": ["build:op:door", "tool:Проём"],
-      "done": { "opening": "door", "n": 1, "ground": true },
+      "done": { "opening": "door", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "opening", "kind": "door", "near": [-176, -160] }]
     },
     {
       "say": "Выберите справа «Окно» и нажмите {mouse:left} по стене сбоку от двери.\nРядом со входом появится оконный проём.",
       "point": ["build:op:window"],
-      "done": { "opening": "window", "n": 1, "ground": true },
+      "done": { "opening": "window", "n": 1, "ground": true, "in_ghost": true },
       "show": [{ "cmd": "house", "op": "opening", "kind": "window", "near": [-80, -160] }]
     },
     {

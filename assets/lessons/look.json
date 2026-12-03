@@ -14,12 +14,14 @@
       "say": "Зажмите {mouse:right} над картой и поведите мышь вбок.\nВид повернётся вслед за вашей рукой.",
       "point": ["view"],
       "done": { "turn": 40 },
+      "ghost": [{"cmd": "swipe", "dir": [1, 0]}],
       "show": [{ "cmd": "look", "by": [0, 60] }]
     },
     {
       "say": "Держите {mouse:right} и нажмите W — полетите вперёд.\nS — назад, A и D — вбок.",
       "point": ["view"],
       "done": { "fly": 300 },
+      "ghost": [{"cmd": "swipe", "dir": [0, -1]}],
       "show": [{ "cmd": "look", "fly": 400 }]
     },
     {

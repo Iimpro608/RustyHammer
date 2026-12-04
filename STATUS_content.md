@@ -104,6 +104,12 @@
   next2 (`JoinBrushes`, `ReachBrush`, `EdgeStrip` и ещё 4, `Action::GroundSel`) — сводящему решить, правка ли
   это для зрителя. В `brushes.rs` рядом встанут `material_arrived` (next2) и `forget_material` (здесь).
 
+## Следующий шаг
+1. Перебазировать `content` на последнюю голову `server` (с переименованием «Онлайн»).
+2. В проверках нажимать `menu:Онлайн` вместо `menu:Править вместе` (content_textfit, room_content).
+3. Пересобрать и прогнать в окне 1280x800 (`WF_WINDOW`): server_content, server_basic, server_editors,
+   collab_all, content_textfit (1.0 / 1.25 / 1.5), room_content, server_content_eds (с `WF_TOOLSPP`), cargo test.
+
 ## Не сделано / осталось
 - Ссылки и точки повторной обработки (junction) внутри папки набора или хранилища не проверяются: их может
   сделать только сам владелец компьютера.

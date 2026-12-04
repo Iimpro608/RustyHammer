@@ -333,6 +333,19 @@ impl Names {
         (plain, t)
     }
 
+    /// A thing brought from another map keeps its names when this map has neither of them and no wire
+    /// whose star would reach it; they are taken from then on. False: it needs names of its own.
+    pub fn keep(&mut self, h: &Head) -> bool {
+        let Some(t) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { return true };
+        let plain = shown_name(h);
+        if self.taken.contains(&t) || self.shown.contains(&plain) || self.wild(&t) {
+            return false;
+        }
+        self.taken.insert(t);
+        self.shown.insert(plain);
+        true
+    }
+
     /// A copy of a named thing gets names of its own: «Кнопка у входа 2» and its map name.
     pub fn fresh_copy(&mut self, h: &mut Head) {
         if h.get("targetname").is_none_or(|n| n.is_empty()) {

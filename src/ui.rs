@@ -3729,7 +3729,7 @@ fn ui_system(
             finder: &finder,
             problems: &problems,
             places: &places,
-            clip: !clip.ents.is_empty(),
+            clip: !clip.is_empty(),
             groups: &groups,
             brush: brush_view,
         };
@@ -4030,7 +4030,7 @@ fn ui_system(
             finder: &finder,
             problems: &problems,
             places: &places,
-            clip: !clip.ents.is_empty(),
+            clip: !clip.is_empty(),
             groups: &groups,
             brush: brush_view,
         };

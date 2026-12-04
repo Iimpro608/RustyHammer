@@ -165,8 +165,8 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Ничего не выбрано").color(TEXT_DIM).size(15.0));
         ui.label(theme::faint(crate::cmds::fill("{mouse:left} по вещи или значку на карте — выбрать")));
-        if !clip.ents.is_empty() {
-            ui.label(theme::faint(format!("в буфере {} — {} у курсора", clip.ents.len(), cmds::kt(Cmd::Paste))));
+        if !clip.is_empty() {
+            ui.label(theme::faint(format!("в буфере {} — {} у курсора", clip.count(), cmds::kt(Cmd::Paste))));
         }
     });
 }
@@ -372,9 +372,9 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
     egui::Frame::new().fill(Color32::from_rgb(33, 35, 39)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             if ui.button(cmds::fill("Копировать ({key:sel.copy})")).clicked() {
-                actions.push(Action::Copy { ids: None });
+                actions.push(Action::Copy { ids: None, brushes: None });
             }
-            if ui.add_enabled(!c.clip.ents.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.ents.len()))).on_hover_text(cmds::fill("{key:edit.paste} вставляет у курсора")).clicked() {
+            if ui.add_enabled(!c.clip.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.count()))).on_hover_text(cmds::fill("{key:edit.paste} вставляет у курсора")).clicked() {
                 actions.push(Action::Paste { pos: None });
             }
         });

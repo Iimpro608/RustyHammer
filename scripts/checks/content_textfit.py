@@ -1,6 +1,6 @@
 """The map's shared content in the editor at interface scale 1.0, 1.25 and 1.5: the line «Загружается содержимое:
 3 из 12» while files come, and the owner's window «Общее содержимое карты» opened by real clicks on the menu
-«Править вместе», with sizes, who added each file and a file that did not come. No text runs out of its box and no
+«Онлайн», with sizes, who added each file and a file that did not come. No text runs out of its box and no
 two lines of a box lie over each other (`ui` → `texts`). The files are put on the server by a headless editor.
 
     python -I scripts/checks/content_textfit.py [scales...]      (WF_COLLAB_EXE, RH_SERVER_EXE)
@@ -66,7 +66,7 @@ for scale in SCALES:
             t = ed.call(cmd='ui').get('texts') or {}
             check(not t.get('cut') and not t.get('overlap'), f'{scale}: the line fits ({t.get("cut")}, {t.get("overlap")})')
         until('scene', lambda: ed.call(cmd='status').get('loaded'), 120)
-        ed.click('menu:Править вместе')
+        ed.click('menu:Онлайн')
         item = ed.rect('together:content')
         ed.click('together:content')
         shown = until('list window', lambda: ed.rect('content:list'), 8)

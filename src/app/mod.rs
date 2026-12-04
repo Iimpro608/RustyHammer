@@ -166,6 +166,8 @@ pub enum AppReq {
         #[serde(default)]
         force: bool,
     },
+    #[serde(skip)]
+    OpenShared { path: PathBuf },
     /// The Widows Field working copy (made by edits.py when missing), as the start screen button does.
     WorkingCopy {
         #[serde(default)]
@@ -277,6 +279,7 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
     match req {
         AppReq::State => AppOut::Done(Ok(state_json(world))),
         AppReq::Open { path, force } => open(world, path, force),
+        AppReq::OpenShared { path } => open(world, path, true),
         AppReq::WorkingCopy { force, rebuild } => {
             if dirty(world) && !force {
                 return ask(world, if rebuild { After::Rebuild } else { After::WorkingCopy });
@@ -295,7 +298,6 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
         }
         AppReq::Dialog { kind } => AppOut::Done(native_dialog(world, kind)),
         AppReq::DialogResult { kind, path } => {
-            world.resource_mut::<Session>().dialog_kind = None;
             match (kind, path) {
                 (_, None) => AppOut::Done(Ok(json!({"cancelled": true}))),
                 (DialogKind::Open, Some(p)) => open(world, p, false),
@@ -367,7 +369,7 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
 
 fn run_after(world: &mut World, after: After) -> AppOut {
     match after {
-        After::Open { path } => open(world, path, true),
+        After::Open { path } => AppOut::Then(Action::App(AppReq::Open { path, force: true })),
         After::WorkingCopy => AppOut::Then(Action::Open { path: None, fresh: false, force: true }),
         After::Rebuild => AppOut::Then(Action::Open { path: None, fresh: true, force: true }),
         After::Close => close_after_shot(world),
@@ -630,10 +632,28 @@ fn poll_dialog(world: &mut World) {
             Err(mpsc::TryRecvError::Disconnected) => None,
         }
     };
-    world.resource_mut::<Session>().dialog = None;
+    let mut s = world.resource_mut::<Session>();
+    s.dialog = None;
+    s.dialog_kind = None;
     if let Some((kind, path)) = got {
         world.resource_mut::<Actions>().push(Action::App(AppReq::DialogResult { kind, path }));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn collab_import_picker_clears_status_when_the_result_is_queued() {
+    let mut w = World::new();
+    w.init_resource::<Session>();
+    w.insert_resource(Actions::new(std::time::Duration::ZERO));
+    let (tx, rx) = mpsc::channel();
+    let mut s = w.resource_mut::<Session>();
+    s.dialog = Some(Mutex::new(rx));
+    s.dialog_kind = Some(DialogKind::Import);
+    tx.send((DialogKind::Import, Some("picked.vmf".into()))).unwrap();
+    poll_dialog(&mut w);
+    let s = w.resource::<Session>();
+    assert!(s.dialog.is_none() && s.dialog_kind.is_none());
 }
 
 /// A .vmf dropped on the window opens like a pick in the file dialog; resources go into the project.

@@ -139,7 +139,7 @@ pub(super) fn sync(world: &World, r: &mut Room) {
 
 pub(super) fn show(world: &mut World, ctx: &egui::Context, r: &mut Room, dlg: Dlg) {
     match dlg {
-        Dlg::Server => server_window(world, ctx, r),
+        Dlg::Server => server_window(world, ctx, r, theme::work_rect().intersect(ctx.viewport_rect())),
         Dlg::Trust => trust_window(world, ctx, r),
         Dlg::Upload | Dlg::NoMap => upload_window(world, ctx, r, dlg == Dlg::NoMap),
         Dlg::Password => password_window(world, ctx, r),
@@ -182,11 +182,8 @@ fn spinner(ui: &mut egui::Ui, text: &str) {
 }
 
 fn saved_rows(ui: &mut egui::Ui, saved: &[SavedServer], f: &mut LoginForm) -> Option<usize> {
-    if saved.is_empty() { return None; }
-    theme::section(ui, "Запомненные серверы");
-    let height = (ui.ctx().content_rect().height() - if f.invite_on { 315.0 } else { 232.0 }).clamp(54.0, 294.0);
     let mut forget = None;
-    let rows = egui::ScrollArea::vertical().id_salt("server_addresses").max_height(height).show(ui, |ui| {
+    egui::ScrollArea::vertical().id_salt("server_addresses").min_scrolled_height(0.0).show(ui, |ui| {
         for (k, s) in saved.iter().enumerate() {
             let name = if s.server_name.is_empty() { &s.addr } else { &s.server_name };
             let mut job = egui::text::LayoutJob::default();
@@ -210,11 +207,10 @@ fn saved_rows(ui: &mut egui::Ui, saved: &[SavedServer], f: &mut LoginForm) -> Op
             });
         }
     });
-    theme::mark(ui.ctx(), "together:srv:list", rows.inner_rect);
     forget
 }
 
-fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
+fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room, area: egui::Rect) {
     let c = world.resource::<Collab>();
     let phase = c.phase;
     let saved = &world.resource::<Settings>().servers;
@@ -222,42 +218,40 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
     let mut forget = None;
     let mut go = false;
     let mut cancel = false;
-    egui::Modal::new("together_server".into()).show(ctx, |ui| {
+    let id = egui::Id::new("together_server");
+    let frame = egui::Frame::popup(&ctx.global_style());
+    egui::Modal::new(id).area(egui::Modal::default_area(id).constrain_to(area)).frame(frame).show(ctx, |ui| {
+        ui.set_max_height(area.height() - frame.total_margin().sum().y);
         heading(ui, "Подключиться к серверу");
-        let status_height = if f.waiting { 30.0 } else if r.error.is_some() { 100.0 } else { 0.0 };
-        let height = (ctx.content_rect().height() - 108.0 - status_height).max(100.0);
-        egui::ScrollArea::vertical().id_salt("server_form").auto_shrink([false, true]).max_height(height).show(ui, |ui| {
-            ui.add_enabled_ui(!f.waiting, |ui| {
-                forget = saved_rows(ui, saved, f);
-                let b = ui.checkbox(&mut f.invite_on, "У меня код приглашения");
-                marked(ui, "together:srv:invite_on", &b);
-                egui::Grid::new("server_login_fields").spacing([8.0, 5.0]).show(ui, |ui| {
-                    ui.label("Адрес сервера");
-                    field(ui, "together:srv:addr", &mut f.addr, None, "например 203.0.113.5:41414");
-                    ui.end_row();
-                    if f.invite_on {
-                        ui.label("Код приглашения");
-                        field(ui, "together:srv:invite", &mut f.invite, None, "");
-                        ui.end_row();
-                    }
-                    ui.label(if f.invite_on { "Придумайте имя" } else { "Имя" });
-                    field(ui, "together:srv:user", &mut f.user, None, "");
-                    ui.end_row();
-                    ui.label(if f.invite_on { "Придумайте пароль" } else { "Пароль" });
-                    field(ui, "together:srv:pass", &mut f.pass, Some(!f.show), "");
-                    let b = ui.toggle_value(&mut f.show, "показать");
-                    marked(ui, "together:srv:show", &b);
-                    ui.end_row();
-                    if f.invite_on {
-                        ui.label("Повторите пароль");
-                        field(ui, "together:srv:pass2", &mut f.repeat, Some(!f.show), "");
-                        ui.end_row();
-                    }
-                });
+        ui.add_enabled_ui(!f.waiting, |ui| {
+            let b = ui.checkbox(&mut f.invite_on, "У меня код приглашения");
+            marked(ui, "together:srv:invite_on", &b);
+            egui::Grid::new("server_login_fields").spacing([8.0, 5.0]).show(ui, |ui| {
+                ui.label("Адрес сервера");
+                field(ui, "together:srv:addr", &mut f.addr, None, "например 203.0.113.5:41414");
+                ui.end_row();
                 if f.invite_on {
-                    ui.label(theme::dim("Код даёт хозяин сервера. Имя и пароль вы придумываете сами: потом входите с ними"));
+                    ui.label("Код приглашения");
+                    field(ui, "together:srv:invite", &mut f.invite, None, "");
+                    ui.end_row();
+                }
+                ui.label(if f.invite_on { "Придумайте имя" } else { "Имя" });
+                field(ui, "together:srv:user", &mut f.user, None, "");
+                ui.end_row();
+                ui.label(if f.invite_on { "Придумайте пароль" } else { "Пароль" });
+                field(ui, "together:srv:pass", &mut f.pass, Some(!f.show), "");
+                let b = ui.toggle_value(&mut f.show, "показать");
+                marked(ui, "together:srv:show", &b);
+                ui.end_row();
+                if f.invite_on {
+                    ui.label("Повторите пароль");
+                    field(ui, "together:srv:pass2", &mut f.repeat, Some(!f.show), "");
+                    ui.end_row();
                 }
             });
+            if f.invite_on {
+                ui.label(theme::dim("Код даёт хозяин сервера. Имя и пароль вы придумываете сами: потом входите с ними"));
+            }
         });
         if f.waiting {
             let progress = match phase {
@@ -267,7 +261,7 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
             };
             spinner(ui, progress);
         } else if let Some(err) = &r.error {
-            ui.colored_label(theme::WARN, err);
+            ui.add(egui::Label::new(egui::RichText::new(err).color(theme::WARN)).truncate());
         }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!f.waiting, |ui| {
@@ -275,6 +269,12 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
             });
             cancel = button(ui, "together:srv:cancel", if f.waiting { "Прервать" } else { "Отмена" }, false);
         });
+        if !saved.is_empty() {
+            theme::section(ui, "Запомненные серверы");
+            let rows = ui.add_enabled_ui(!f.waiting, |ui| saved_rows(ui, saved, f));
+            marked(ui, "together:srv:list", &rows.response);
+            forget = rows.inner;
+        }
     });
     if let Some(k) = forget {
         let mut settings = world.resource_mut::<Settings>();
@@ -374,12 +374,12 @@ fn upload_window(world: &mut World, ctx: &egui::Context, r: &mut Room, empty: bo
         heading(ui, if empty { "На сервере ещё нет карты" } else { "Отправить карту на сервер" });
         if let Some(name) = &map {
             if empty {
-                ui.label(format!("Отправьте открытую карту «{name}», чтобы на сервере можно было начать общую правку."));
+                ui.label(format!("Отправьте открытую карту «{name}», чтобы участники могли её менять."));
             } else {
                 ui.label(format!("Карта на сервере заменится той, что открыта у вас сейчас: «{name}». Прежняя останется в копиях на сервере. Все, кто подключён, переподключатся и получат новую карту."));
             }
         } else {
-            ui.label("Откройте карту (Файл → Открыть…), потом «Править вместе» → «Отправить карту на сервер…»");
+            ui.label("Откройте карту (Файл → Открыть…), потом «Онлайн» → «Отправить карту на сервер…»");
         }
         if r.server.uploading {
             spinner(ui, "Отправляю карту…");
@@ -496,11 +496,20 @@ fn password_window(world: &mut World, ctx: &egui::Context, r: &mut Room) {
 }
 
 #[cfg(test)]
+pub(super) fn layout_input(scale: f32) -> (egui::RawInput, egui::Rect) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / scale);
+    let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+    let work = egui::Rect::from_x_y_ranges(screen.x_range(), 38.0..=screen.bottom() - 26.0);
+    (input, work)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn invitation_and_saved_list_fit_at_large_ui_scale() {
+    fn login_fields_and_actions_fit_above_saved_servers_at_each_scale() {
         let mut world = World::new();
         world.init_resource::<Collab>();
         let mut settings = Settings::default();
@@ -514,23 +523,54 @@ mod tests {
         let mut r = Room::default();
         open_server(&world, &mut r);
         assert_eq!(r.server.login.addr, "сервер-11.example.test:41414");
-        r.server.login.invite_on = true;
-        let ctx = egui::Context::default();
-        theme::setup(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / 1.5);
-        for _ in 0..3 {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
-                theme::take_marks(&ctx);
-                server_window(&mut world, &ctx, &mut r);
-            }).textures_delta.clear();
+        let long_error = "Ошибка подключения. ".repeat(30);
+        for count in [12, 3, 2, 1, 0] {
+            world.resource_mut::<Settings>().servers.truncate(count);
+            for scale in [1.0, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                theme::setup(&ctx);
+                let (input, work) = layout_input(scale);
+                for invite in [false, true] {
+                    r.server.login.invite_on = invite;
+                    for error in [None, Some(client::BAD_LOGIN), Some(long_error.as_str())] {
+                        r.error = error.map(str::to_owned);
+                        for _ in 0..3 {
+                            ctx.run_ui(input.clone(), |_| {
+                                theme::take_marks(&ctx);
+                                server_window(&mut world, &ctx, &mut r, work);
+                            }).textures_delta.clear();
+                        }
+                        let visible = |mark: &str| {
+                            let rect = theme::marked(&ctx, &format!("together:srv:{mark}"))
+                                .unwrap_or_else(|| panic!("{scale} {count} {invite} {error:?}: {mark}"));
+                            assert!(work.contains_rect(rect), "{scale} {mark} {rect:?}");
+                            rect
+                        };
+                        let field_h = visible("addr").height();
+                        for mark in ["user", "pass", "invite", "pass2"] {
+                            if invite || matches!(mark, "user" | "pass") {
+                                assert!((visible(mark).height() - field_h).abs() < 1.0, "{scale} {mark}");
+                            }
+                        }
+                        for mark in ["invite_on", "show", "go", "cancel"] {
+                            assert!(visible(mark).height() >= ctx.global_style().spacing.interact_size.y - 1.0, "{scale} {mark}");
+                        }
+                        let modal = ctx.memory(|m| m.area_rect("together_server")).unwrap();
+                        assert!(modal.width() <= 460.0 && work.expand(0.5).contains_rect(modal), "{scale} {modal:?}");
+                        if count > 0 {
+                            let list = visible("list");
+                            assert!(modal.contains_rect(list) && list.top() >= visible("go").bottom(), "{scale} {list:?}");
+                            visible("saved:0");
+                            visible("forget:0");
+                        }
+                        if count == 12 {
+                            assert!(theme::marked(&ctx, "together:srv:saved:11").is_none());
+                            assert!((modal.height() - work.height()).abs() < 1.0, "{scale} {modal:?}");
+                        }
+                    }
+                }
+            }
         }
-        for mark in ["saved:0", "forget:0", "addr", "user", "invite", "pass", "pass2", "show", "go", "cancel"] {
-            let rect = theme::marked(&ctx, &format!("together:srv:{mark}")).unwrap();
-            assert!(screen.contains_rect(rect), "{mark} {rect:?}");
-        }
-        assert!(theme::marked(&ctx, "together:srv:saved:11").is_none());
-        let modal = ctx.memory(|m| m.area_rect("together_server")).unwrap();
-        assert!(modal.width() <= 460.0 && screen.contains_rect(modal), "{modal:?}");
     }
 
     #[test]

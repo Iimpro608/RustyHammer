@@ -1,4 +1,4 @@
-//! «Править вместе» in the editor: a room on the open map (its server runs as a child process of this
+//! «Онлайн» in the editor: a room on the open map (its server runs as a child process of this
 //! editor, so closing the editor closes the room), joining someone else's, the people in it and what to
 //! tell friends.
 
@@ -52,7 +52,7 @@ struct MenuView {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pick {
+pub(crate) enum Pick {
     Start,
     Join,
     Server,
@@ -188,56 +188,59 @@ fn pick_id() -> egui::Id {
     egui::Id::new("collab_menu_pick")
 }
 
-/// The «Править вместе» menu of the top bar.
+pub(crate) fn menu_items(ctx: &egui::Context, mut item: impl FnMut(&'static str, &'static str, bool, &'static str, Pick)) {
+    let v = ctx.data(|d| d.get_temp::<MenuView>(menu_id())).unwrap_or_default();
+    if !v.on {
+        item("server", "Подключиться к серверу…", true, "К постоянному серверу по адресу, имени и паролю", Pick::Server);
+        item("start", "Комната на моём компьютере…", v.map, if v.map { "Друзья смогут открыть вашу карту по адресу и коду комнаты" } else { "Сначала откройте карту" }, Pick::Start);
+        item("join", "Войти в комнату друга…", true, "Введите адрес и код комнаты, открытой на компьютере друга", Pick::Join);
+        return;
+    }
+    item("people", "Люди и адрес", true, "Кто подключён и по какому адресу", Pick::People);
+    item("content", "Общее содержимое…", v.online, "Модели, материалы и звуки, которые люди поставили на карту и которые приходят всем: размер и кто добавил", Pick::Content);
+    if v.server {
+        item("journal", "Кто что сделал", v.online, "Посмотреть историю изменений карты", Pick::Journal);
+        if v.owner {
+            item("admin", "Люди сервера и приглашения…", v.online, "Посмотреть роли и пригласить людей", Pick::Admin);
+            item("upload", "Отправить карту на сервер…", v.online, "Передать открытую карту всем участникам", Pick::Upload);
+        }
+        item("password", "Сменить пароль…", v.online, "Изменить свой пароль на этом сервере", Pick::Password);
+    }
+    if v.hosting {
+        item("stop", "Закрыть комнату…", true, "Карта сохранится, друзья отключатся", Pick::Stop);
+    } else {
+        item("copy", "Сохранить копию себе", v.map, "Карта, как она у вас сейчас, — в отдельный файл", Pick::Copy);
+        item("leave", "Отключиться…", true, "Выйти из режима «Онлайн»", Pick::Leave);
+    }
+}
+
+pub(crate) fn choose(ctx: &egui::Context, pick: Pick) {
+    ctx.data_mut(|d| d.insert_temp(pick_id(), Some(pick)));
+}
+
+/// The «Онлайн» menu of the top bar.
 pub fn menu(ui: &mut egui::Ui) {
-    let v = ui.ctx().data(|d| d.get_temp::<MenuView>(menu_id())).unwrap_or_default();
-    let mut pick = None;
-    let m = ui.menu_button("Править вместе", |ui| {
+    let m = ui.menu_button("Онлайн", |ui| {
         ui.set_min_width(240.0);
-        let mut item = |ui: &mut egui::Ui, mark: &str, text: &str, enabled: bool, tip: &str, p: Pick| {
+        menu_items(&ui.ctx().clone(), |mark, text, enabled, tip, p| {
             let r = ui.add_enabled(enabled, egui::Button::new(text)).on_hover_text(tip).on_disabled_hover_text(tip);
             theme::mark(ui.ctx(), format!("together:{mark}"), r.rect);
             if r.clicked() {
-                pick = Some(p);
+                choose(ui.ctx(), p);
                 ui.close();
             }
-        };
-        if !v.on {
-            item(ui, "start", "Начать общую правку…", v.map, if v.map { "Друзья подключатся к этой карте и будут править её вместе с вами" } else { "Сначала откройте карту" }, Pick::Start);
-            item(ui, "join", "Подключиться к комнате…", true, "К общей правке, которую начал друг на своём компьютере: адрес и код комнаты", Pick::Join);
-            item(ui, "server", "Подключиться к серверу…", true, "К постоянному серверу: адрес, имя и пароль", Pick::Server);
-        } else {
-            item(ui, "people", "Люди и адрес", true, "Кто подключён и по какому адресу", Pick::People);
-            item(ui, "content", "Общее содержимое…", v.online, "Модели, материалы и звуки, которые люди поставили на карту и которые приходят всем: размер и кто добавил", Pick::Content);
-            if v.server {
-                item(ui, "journal", "Кто что сделал", v.online, "Посмотреть историю изменений карты", Pick::Journal);
-                if v.owner {
-                    item(ui, "admin", "Люди сервера и приглашения…", v.online, "Посмотреть роли и пригласить людей", Pick::Admin);
-                    item(ui, "upload", "Отправить карту на сервер…", v.online, "Передать открытую карту всем участникам", Pick::Upload);
-                }
-                item(ui, "password", "Сменить пароль…", v.online, "Изменить свой пароль на этом сервере", Pick::Password);
-            }
-            if v.hosting {
-                item(ui, "stop", "Закончить общую правку…", true, "Карта сохранится, друзья отключатся", Pick::Stop);
-            } else {
-                item(ui, "copy", "Сохранить копию себе", v.map, "Карта, как она у вас сейчас, — в отдельный файл", Pick::Copy);
-                item(ui, "leave", "Отключиться…", true, "Выйти из общей правки", Pick::Leave);
-            }
-        }
+        });
     });
-    theme::mark(ui.ctx(), "menu:Править вместе", m.response.rect);
-    if let Some(p) = pick {
-        ui.ctx().data_mut(|d| d.insert_temp(pick_id(), Some(p)));
-    }
+    theme::mark(ui.ctx(), "menu:Онлайн", m.response.rect);
 }
 
 /// The join window, from the start screen.
 pub fn open_join(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Join)));
+    choose(ctx, Pick::Join);
 }
 
 pub fn open_server(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Server)));
+    choose(ctx, Pick::Server);
 }
 
 fn default_name(world: &World) -> String {
@@ -298,7 +301,7 @@ fn save_copy(world: &mut World) -> Option<PathBuf> {
     match r {
         Ok(_) => {
             room.copy_note = Some(format!("Копия сохранена: {}", path.display()));
-            crate::wlog!("общая правка: копия {}", path.display());
+            crate::wlog!("Онлайн: копия {}", path.display());
             Some(path)
         }
         Err(e) => {
@@ -339,7 +342,7 @@ fn start_room(world: &mut World) {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            world.resource_mut::<Room>().error = Some(format!("Сервер общей правки не запустился: {e}"));
+            world.resource_mut::<Room>().error = Some(format!("Не удалось открыть комнату: {e}"));
             return;
         }
     };
@@ -359,7 +362,7 @@ fn start_room(world: &mut World) {
             })
             .ok();
     }
-    crate::wlog!("общая правка: сервер запущен (pid {}) для {}", child.id(), map.display());
+    crate::wlog!("Онлайн: сервер запущен (pid {}) для {}", child.id(), map.display());
     let name = world.resource::<Room>().name.trim().to_string();
     if !name.is_empty() {
         world.resource_mut::<crate::settings::Settings>().collab_name = name;
@@ -416,9 +419,9 @@ fn drive(world: &mut World) {
     for l in &lines {
         // the log may be sent along with a bug report; the code stays in the window only
         if !kept_line(l) {
-            crate::wlog!("сервер общей правки: код комнаты: (скрыт)");
+            crate::wlog!("Сервер комнаты: код комнаты: (скрыт)");
         } else {
-            crate::wlog!("сервер общей правки: {l}");
+            crate::wlog!("Сервер комнаты: {l}");
         }
     }
     let (join, code) = {
@@ -475,7 +478,7 @@ fn drive(world: &mut World) {
             let mut r = world.resource_mut::<Room>();
             let h = r.host.as_mut().unwrap();
             let _ = h.child.kill();
-            r.error = Some("Сервер общей правки не закончил сохранение за две минуты и остановлен. Правки остались в его журнале и вернутся при следующем запуске общей правки этой карты.".into());
+            r.error = Some("Сервер комнаты не успел сохранить карту за две минуты и остановился. Правки остались в журнале. Они вернутся, когда вы снова откроете комнату с этой картой.".into());
         }
         (_, Some(status)) => ended(world, stopping.is_some(), status.code()),
         _ => {}
@@ -485,7 +488,7 @@ fn drive(world: &mut World) {
 /// The server process is gone: asked to (the map is saved, or says why not) or by itself.
 fn ended(world: &mut World, asked: bool, code: Option<i32>) {
     let h = world.resource_mut::<Room>().host.take().unwrap();
-    crate::wlog!("общая правка: сервер закончил работу (код {code:?})");
+    crate::wlog!("Онлайн: сервер закончил работу (код {code:?})");
     if super::active(world) {
         let _ = super::client::request(world, CollabReq::Leave);
     }
@@ -494,15 +497,15 @@ fn ended(world: &mut World, asked: bool, code: Option<i32>) {
     r.panel = false;
     if !asked {
         r.ended = Some(match h.last_words() {
-            Some(w) => format!("Сервер общей правки остановился: {w}"),
-            None => "Сервер общей правки неожиданно закрылся".to_string(),
+            Some(w) => format!("Сервер комнаты остановился: {w}"),
+            None => "Сервер комнаты неожиданно закрылся".to_string(),
         });
         return;
     }
     if saved {
         r.dlg = None;
         if r.copy_note.as_ref().is_none_or(|n| !n.starts_with("Последние правки")) {
-            r.copy_note = Some(format!("Общая правка закончена, карта сохранена: {}", h.map.display()));
+            r.copy_note = Some(format!("Комната закрыта. Карта сохранена: {}", h.map.display()));
         }
         drop(r);
         world.resource_mut::<Actions>().push(Action::Open { path: Some(h.map.clone()), fresh: false, force: true });
@@ -512,7 +515,7 @@ fn ended(world: &mut World, asked: bool, code: Option<i32>) {
     } else {
         r.dlg = Some(Dlg::Stop);
         r.error = Some(format!(
-            "Карта не сохранена: {}. Правки остались в журнале общей правки и вернутся, когда вы снова начнёте общую правку этой карты.",
+            "Карта не сохранена: {}. Правки остались в журнале. Они вернутся, когда вы снова откроете комнату с этой картой.",
             h.tail.iter().rev().find(|l| !l.trim().is_empty()).map(|l| l.get(16..).filter(|_| h.last_words().is_none()).unwrap_or(l).to_string()).unwrap_or_else(|| "без объяснений".into())
         ));
     }
@@ -732,8 +735,8 @@ fn start_window(world: &mut World, ctx: &egui::Context) {
         let room = &mut *room;
         egui::Modal::new(egui::Id::new("together_start")).show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.label(egui::RichText::new("Начать общую правку").strong().size(16.0));
-            ui.label(format!("Друзья подключатся к карте «{map_name}» и будут править её вместе с вами. Карту хранит и сохраняет этот редактор: пока идёт общая правка, не закрывайте его."));
+            ui.label(egui::RichText::new("Комната на моём компьютере").strong().size(16.0));
+            ui.label(format!("Друзья смогут менять карту «{map_name}» со своих компьютеров. Карта сохраняется у вас. Держите редактор открытым, пока друзья работают."));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("Ваше имя");
@@ -753,9 +756,9 @@ fn start_window(world: &mut World, ctx: &egui::Context) {
                     if b.clicked() {
                         save = true;
                     }
-                    ui.label(theme::dim("сначала — общая правка начинается с сохранённой карты"));
+                    ui.label(theme::dim("Перед открытием комнаты сохраните карту"));
                 } else {
-                    let b = ui.add(egui::Button::new(egui::RichText::new("Начать").color(theme::ACCENT)));
+                    let b = ui.add(egui::Button::new(egui::RichText::new("Открыть комнату").color(theme::ACCENT)));
                     theme::mark(ui.ctx(), "together:start:go", b.rect);
                     if b.clicked() {
                         go = true;
@@ -798,8 +801,8 @@ fn join_window(world: &mut World, ctx: &egui::Context) {
         let busy = room.joining && matches!(phase, Phase::Connecting | Phase::Hello | Phase::Loading);
         egui::Modal::new(egui::Id::new("together_join")).show(ctx, |ui| {
             ui.set_max_width(440.0);
-            ui.label(egui::RichText::new("Подключиться к общей правке").strong().size(16.0));
-            ui.label(theme::dim("Адрес и код комнаты скажет тот, кто начал общую правку."));
+            ui.label(egui::RichText::new("Войти в комнату друга").strong().size(16.0));
+            ui.label(theme::dim("Адрес и код скажет тот, кто открыл комнату."));
             ui.add_space(6.0);
             egui::Grid::new("together_join_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Адрес");
@@ -897,12 +900,12 @@ fn leave_window(world: &mut World, ctx: &egui::Context) {
         let room = world.resource::<Room>();
         egui::Modal::new(egui::Id::new("together_leave")).show(ctx, |ui| {
             ui.set_max_width(420.0);
-            let title = if server { "Отключиться от сервера?" } else { "Отключиться от общей правки?" };
+            let title = if server { "Отключиться от сервера?" } else { "Выйти из комнаты?" };
             ui.label(egui::RichText::new(title).strong().size(16.0));
             if server {
                 if has_map { ui.label("Открытая карта останется у вас. Её можно сохранить в отдельный файл."); }
             } else {
-                ui.label("Общую карту хранит тот, кто её начал. Свою копию карты, как она у вас сейчас, можно сохранить и править дальше одному.");
+                ui.label("Карта хранится у того, кто открыл комнату. Свою копию карты, как она у вас сейчас, можно сохранить и править дальше одному.");
             }
             if let Some(n) = &room.copy_note {
                 ui.label(theme::dim(n));
@@ -960,7 +963,7 @@ fn stop_window(world: &mut World, ctx: &egui::Context) {
         let people = world.resource::<Collab>().peers.len();
         egui::Modal::new(egui::Id::new("together_stop")).show(ctx, |ui| {
             ui.set_max_width(440.0);
-            let title = if quit { "Закрыть редактор и общую правку?" } else { "Закончить общую правку?" };
+            let title = if quit { "Закрыть редактор и комнату?" } else { "Закрыть комнату?" };
             ui.label(egui::RichText::new(title).strong().size(16.0));
             if h.is_some() {
                 let who = if people > 0 { format!("Друзья ({people}) отключатся; их копии останутся у них. ") } else { String::new() };
@@ -986,8 +989,7 @@ fn stop_window(world: &mut World, ctx: &egui::Context) {
                 None => {
                     ui.horizontal(|ui| {
                         if h.is_some() {
-                            let text = if quit { "Сохранить и закрыть" } else { "Сохранить и закончить" };
-                            let b = ui.add(egui::Button::new(egui::RichText::new(text).color(theme::ACCENT)));
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Сохранить и закрыть").color(theme::ACCENT)));
                             theme::mark(ui.ctx(), "together:stop:go", b.rect);
                             if b.clicked() {
                                 stop = true;
@@ -1036,7 +1038,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
     let title = if server {
         format!("Сервер: {}", if c.server_name.is_empty() { &addr } else { &c.server_name })
     } else {
-        "Общая правка".into()
+        "Онлайн".into()
     };
     let me = c.me.as_ref().map(|p| (p.name.clone(), p.color)).or_else(|| (phase == Phase::NoMap).then(|| (c.name.clone(), [226, 176, 92])));
     let peers: Vec<_> = c.peers.values().map(|p| (p.peer.name.clone(), p.peer.color, p.peer.role)).collect();
@@ -1097,7 +1099,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                 }
                 if let Some((port, code)) = &host {
                     theme::section(ui, "Позвать друзей");
-                    ui.label(theme::dim("Скажите им адрес и код. В Rusty Hammer выберите «Править вместе» → «Подключиться к комнате…»."));
+                    ui.label(theme::dim("Передайте друзьям адрес и код. Пусть они выберут «Онлайн» → «Войти в комнату друга…»."));
                     addr_rows(ui, room, *port);
                     copy_row(ui, room, "code", "код комнаты", code, "");
                 } else if !addr.is_empty() {
@@ -1117,10 +1119,10 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                     if server && role == Role::Owner && matches!(phase, Phase::Live | Phase::NoMap) {
                         let b = theme::chip(ui, icons, Some(Icon::Invite), "Пригласить…", None, false);
                         theme::mark(ui.ctx(), "together:panel:invite", b.rect);
-                        if b.clicked() { ctx.data_mut(|d| d.insert_temp(pick_id(), Some(Pick::Admin))); }
+                        if b.clicked() { choose(ctx, Pick::Admin); }
                     }
                     if room.host.is_some() {
-                        let b = ui.button("Закончить общую правку…");
+                        let b = ui.button("Закрыть комнату…");
                         theme::mark(ui.ctx(), "together:panel:stop", b.rect);
                         if b.clicked() {
                             stop = true;
@@ -1167,12 +1169,11 @@ fn banner(world: &mut World, ctx: &egui::Context) {
             "Нет связи с сервером ({addr}) уже {} с. Пробую подключиться снова.", lost_for.unwrap_or(0)
         )),
         (Phase::Lost, _) => Some(format!(
-            "Нет связи с общей правкой ({addr}) уже {} с. Пробую снова каждые 3 с. Работайте дальше: правки уйдут, когда связь вернётся.",
+            "Нет связи с сервером ({addr}) уже {} с. Пробую снова каждые 3 с. Работайте дальше: правки уйдут, когда связь вернётся.",
             lost_for.unwrap_or(0)
         )),
         (Phase::Refused, _) if had_map => Some(format!(
-            "Общая правка закончилась: {}. Карта на экране — ваша копия; «Сохранить копию себе», чтобы она не пропала.",
-            refusal
+            "{refusal}\nЧтобы оставить карту себе, нажмите «Сохранить копию себе»."
         )),
         (_, Some(e)) => Some(format!("{e}. Карта на экране — ваша копия.")),
         _ => None,
@@ -1274,7 +1275,7 @@ mod tests {
 
     #[test]
     fn the_room_code_is_never_the_last_words() {
-        let lines = ["общая правка: порт 127.0.0.1:41414", "код комнаты: KQ7M3XPA"];
+        let lines = ["Онлайн: порт 127.0.0.1:41414", "код комнаты: KQ7M3XPA"];
         let tail: Vec<String> = lines.iter().map(|s| s.to_string()).filter(|l| kept_line(l)).collect();
         assert_eq!(tail.len(), 1);
         assert!(last_words(&tail).is_some_and(|w| !w.contains("KQ7M3XPA")));

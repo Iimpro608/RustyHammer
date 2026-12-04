@@ -1524,7 +1524,7 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
     use crate::app::{AppReq, DialogKind};
     match a {
         Action::Open { .. } | Action::NewMap(_) => true,
-        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::OpenShared { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
         _ => false,
     }
 }
@@ -1560,8 +1560,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
     }
-    if crate::collab::active(world) && replaces_map(&action) && !crate::collab::client::is_shared_copy(world, &action) {
-        finish(world, p, Err("Идёт общая правка: сначала «Править вместе» → «Закончить общую правку» или «Отключиться»".into()));
+    if matches!(&action, Action::App(crate::app::AppReq::OpenShared { .. })) {
+        if !client::is_shared_copy(world, &action) { return None; }
+    } else if crate::collab::active(world) && replaces_map(&action) {
+        finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
         return None;
     }
     if let Some(text) = crate::drop::refuses(world, &action) {

@@ -21,8 +21,9 @@ MODEL = 'models/rh_share/crate.mdl'
 SRC = 'models/props_junk/wood_crate001a'
 MAT = 'rh_share/wall'
 HUGE = 'rh_share/huge'
-# B's draft build: tools++ from WF_TOOLSPP, or the game's own compilers in a stand-in game folder
-BUILD = 'tools++' if os.environ.get('WF_TOOLSPP') else 'game compilers' if os.environ.get('WF_GAME_COMPILERS') == '1' else None
+# B's draft build: tools++ from WF_TOOLSPP, or with WF_TOOLSPP=none the game's own compilers (in a stand-in game folder)
+_tp = os.environ.get('WF_TOOLSPP')
+BUILD = 'game compilers' if _tp == 'none' else 'tools++' if _tp else None
 
 
 def sha(b):
@@ -206,7 +207,7 @@ try:
         else:
             check(False, f'no BSP at {bsp}')
     else:
-        print('not run: B\'s build (no compilers: set WF_TOOLSPP or WF_GAME_COMPILERS=1)', flush=True)
+        print('not run: B\'s build (no compilers: set WF_TOOLSPP to tools++ or to none)', flush=True)
 
     # --- B restarts: nothing comes again, the model is there
     B.kill()

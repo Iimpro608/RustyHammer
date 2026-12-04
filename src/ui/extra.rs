@@ -1125,12 +1125,12 @@ pub fn brush_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
         egui::Frame::new().fill(Color32::from_rgba_unmultiplied(24, 25, 28, 230)).corner_radius(6).inner_margin(3).stroke(egui::Stroke::new(1.0, theme::LINE)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let r = theme::chip(ui, &u.icons, Some(Icon::BuildOpening), "Проём…", None, false).on_hover_text("Дыра насквозь через стену: окно, дверь, арка, круг");
+                let r = theme::chip(ui, &u.icons, Some(Icon::Cutout), "Проём…", None, false).on_hover_text("Дыра насквозь через стену: окно, дверь, арка, круг");
                 theme::mark(ui.ctx(), "bar:cut", r.rect);
                 if super::cutout::taken(&r) {
                     out.push(Cmd::ToolCutout);
                 }
-                let r = theme::chip(ui, &u.icons, Some(Icon::ToolFaces), "Наклейка…", None, false).on_hover_text("Картинка на стену или пол: знак, надпись, пятно");
+                let r = theme::chip(ui, &u.icons, Some(Icon::ToolDecal), "Наклейка…", None, false).on_hover_text("Картинка на стену или пол: знак, надпись, пятно");
                 theme::mark(ui.ctx(), "bar:decal", r.rect);
                 if super::cutout::taken(&r) {
                     out.push(Cmd::ToolDecal);

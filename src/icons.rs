@@ -1311,6 +1311,7 @@ mod tests {
         (super::Icon::Mirror, &["sel.mirror_x", "sel.mirror_y"], "«Зеркально» по одной из двух осей"),
         (super::Icon::Spread, &["sel.spread_x", "sel.spread_y"], "«Расставить поровну» по одной из двух осей"),
         (super::Icon::GroupObjects, &["group.game", "tool.thing"], "в группе «Объекты игры» один инструмент, её кнопка и строка — каталог объектов"),
+        (super::Icon::Heavy, &["group.opt", "view.heavy"], "«Оптимизация» открывается «Что тяжёлым»: её команда — Cmd::Heavy"),
     ];
 
     /// Every function of the command table, the tool rows, the tool groups and «Проблемы» has an icon of its own.
@@ -1326,10 +1327,22 @@ mod tests {
             by.entry(d.icon.id()).or_default().insert(d.id.into());
         }
         for t in TOOLS {
-            by.entry(t.icon.id()).or_default().insert(if t.mode.is_some() { t.id.into() } else { id_of(t.cmd) });
+            if t.mode.is_some() {
+                // a row may share an id only with its own command, and then draws the same
+                assert!(crate::cmds::DEFS.iter().all(|d| d.id != t.id || (d.cmd == t.cmd && d.icon == t.icon)), "tool row {} has another command's id", t.id);
+                by.entry(t.icon.id()).or_default().insert(t.id.into());
+            } else {
+                let own = crate::cmds::DEFS.iter().find(|d| d.cmd == t.cmd).map(|d| d.icon);
+                assert!(own.is_none_or(|i| i == t.icon), "tool row {} draws {} but its command {}", t.id, t.icon.id(), own.unwrap().id());
+                by.entry(t.icon.id()).or_default().insert(id_of(t.cmd));
+            }
         }
         for g in Group::ALL.into_iter().chain([Group::Opt]) {
-            by.entry(g.icon().id()).or_default().insert(id_of(g.cmd()));
+            let own = crate::cmds::DEFS.iter().find(|d| d.cmd == g.cmd()).map(|d| d.icon);
+            let key = format!("group.{}", g.code());
+            if own != Some(g.icon()) || id_of(g.cmd()) != key {
+                by.entry(g.icon().id()).or_default().insert(key);
+            }
         }
         for t in crate::work::Trouble::ALL {
             by.entry(t.icon().id()).or_default().insert(format!("trouble.{}", t.code()));

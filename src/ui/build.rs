@@ -320,10 +320,10 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
             (Icon::BuildStairs, Kind::Stairs.name(), "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога"),
             (Icon::BuildFence, Kind::Fence.name(), "{mouse:drag} по земле — жерди или частокол"),
             (Icon::BuildFound, Kind::Found.name(), "Зажмите {mouse:left} и протяните прямоугольник — каменное основание, стены встанут на него"),
-            (Icon::BuildFound, Kind::Tower.name(), "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня"),
-            (Icon::BuildStairs, Kind::Ramp.name(), "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос"),
-            (Icon::BuildOpening, Kind::Arch.name(), "{mouse:drag} поперёк прохода — арка на двух опорах"),
-            (Icon::Select, Kind::Edit.name(), "{mouse:left} по постройке — её маркеры и значения на карточке"),
+            (Icon::BuildTower, Kind::Tower.name(), "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня"),
+            (Icon::BuildRamp, Kind::Ramp.name(), "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос"),
+            (Icon::BuildArch, Kind::Arch.name(), "{mouse:drag} поперёк прохода — арка на двух опорах"),
+            (Icon::BuildEdit, Kind::Edit.name(), "{mouse:left} по постройке — её маркеры и значения на карточке"),
         ];
         let tips: Vec<String> = kinds.iter().map(|k| crate::cmds::fill(k.2)).collect();
         let kinds: Vec<(Icon, &str, &str)> = kinds.iter().zip(&tips).map(|(k, t)| (k.0, k.1, t.as_str())).collect();
@@ -333,7 +333,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         }
         ui.add_space(prop::GAP);
         prop::row(ui, "Ещё", "", |ui| {
-            let r = theme::chip(ui, set, Some(Icon::BuildStairs), "Приставная лестница", None, false).on_hover_text("Лестница, по которой лезут вверх по стене: на крышу, на стену замка, на площадку");
+            let r = theme::chip(ui, set, Some(Icon::Ladder), "Приставная лестница", None, false).on_hover_text("Лестница, по которой лезут вверх по стене: на крышу, на стену замка, на площадку");
             theme::mark(ui.ctx(), "build:ladder", r.rect);
             if super::cutout::taken(&r) {
                 b.want_ladder = true;

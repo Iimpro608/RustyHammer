@@ -1879,14 +1879,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
-                    } else if info.rest_lift > 0.0 {
-                        o.y += crate::ground::flat_rest(world, lo, hi, p.y, &HashSet::new()) - p.y;
-                    }
-                    if kit.is_none() {
-                        let free = hit.map_or(Vec3::ZERO, |h| Vec3::new(h.0.x - p.x, 0.0, h.0.z - p.z));
-                        o += crate::stick::ground_axes(world, ctrl, lo + free, hi + free, free, o);
-                    } else {
                         crate::stick::clear();
+                    } else {
+                        let free = hit.map_or(Vec3::ZERO, |h| Vec3::new(h.0.x - p.x, 0.0, h.0.z - p.z));
+                        let side = crate::stick::ground_axes(world, ctrl, lo + free, hi + free, free, o);
+                        o += side;
+                        // it rests on whatever is under the place it was pulled to
+                        if info.rest_lift > 0.0 {
+                            o.y += crate::ground::flat_rest(world, lo + side, hi + side, p.y, &HashSet::new()) - p.y;
+                        }
                     }
                     crate::kit::set_last(kit);
                     ghost_origin = Some(o);
@@ -1895,6 +1896,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     }
                 }
             } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                crate::stick::clear();
                 // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);

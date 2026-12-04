@@ -434,8 +434,8 @@ fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
         }
         _ => {
             let Some(p0) = d.grip.src.first().copied() else { return };
-            let s = to_source(d.off).map(|v| v.round() as f64);
-            if s == [0.0; 3] && d.free_off.length() < 0.5 {
+            let stepped = to_source(d.off).map(|v| v.round() as f64);
+            if stepped == [0.0; 3] && d.free_off.length() < 0.5 {
                 crate::stick::clear();
                 return;
             }
@@ -447,9 +447,10 @@ fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
             }
             let planes = crate::stick::around(b, p, p, &skip);
             let (by, caught) = crate::stick::snap(&planes, p, p, sides, reach, None);
-            let q = [0, 1, 2].map(|k| p[k] + by[k]);
+            let q = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { p[k] + by[k] } else { p0[k] + stepped[k] });
             if !caught.is_empty() {
-                let fine = [0, 1, 2].map(|k| s[k] + by[k]);
+                // an axis that caught nothing keeps its step
+                let fine = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { s[k] + by[k] } else { stepped[k] });
                 d.fine_off = Some(fine);
                 d.off = bevy(fine) - bevy([0.0; 3]);
             }

@@ -3088,7 +3088,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     let sn = hit.map(|(p, _)| snap(&walls, p, ctrl || !use_grid, chain, grid, reach));
     // a corner off the built walls lines up with the faces of the blocks around it
     let sn = match (sn, hit) {
-        (Some(s), Some((p, z))) if s.kind == SnapKind::Grid => Some(Snap { p: stick_corner(world, ctrl, s.p, [p[0], p[1], z]), ..s }),
+        (Some(s), Some((p, z))) if s.kind == SnapKind::Grid && matches!(kind, Kind::Wall | Kind::Room) => Some(Snap { p: stick_corner(world, ctrl, s.p, [p[0], p[1], z]), ..s }),
         _ => {
             crate::stick::clear();
             sn

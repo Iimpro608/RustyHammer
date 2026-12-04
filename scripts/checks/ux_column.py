@@ -4,6 +4,9 @@ By real input on a new map, at the scale the editor was started with (WF_SCALE):
 - every group with more than one tool opens a column by a click on its tile; in «Полный» and in «Простой» with
   «Остальные» open every tool of the group is a line of it, whole inside the window, right of the strip, no two
   lines over each other; a line the column scrolls past is brought into sight by the wheel;
+- in a window of 1280×800 or more every line is in sight without scrolling — on the empty new map, where the
+  «С чего начать» tiles give way to the column, and once a thing stands on it; with a tool in hand the column
+  also ends above the keys panel;
 - a click on a line takes that tool and lights it;
 - with «Прозрачные панели» on: the pointer over the view for longer than the delay fades the column and the side
   panel, judged by the clock; the pointer back over a panel brings it up at once; a caret in the catalogue
@@ -106,14 +109,26 @@ def column(code, mode):
     screen = [0, 0, win[0], win[1]]
     e.check(inside(col, screen), f'{mode} «{code}»: the column {col} lies inside the window {win}')
     e.check(strip is not None and col[0] >= strip[2] - TOL, f'{mode} «{code}»: the column {col} is right of the strip {strip}')
-    e.shot(f'col_{mode}_{code}')
+    e.shot(f'col_{MAP}_{mode}_{code}')
+    # a window of 1280×800 or more: the choice of a tool needs no scrolling, whatever stands in the corner
+    first = rects()
+    unseen = [n for _, n in tools if first.get(f'tool:{n}') is None or not inside(first[f'tool:{n}'], col)]
+    if FITS:
+        e.check(not unseen, f'{mode} «{code}», {MAP} map: every line is in sight without scrolling (out of sight {len(unseen)}: {unseen})')
+    elif unseen:
+        print(f'{mode} «{code}», {MAP} map: {len(unseen)} line(s) out of sight below 1280×800: {unseen}')
+    if MAP == 'empty':
+        e.check('starter:panel' not in first, f'{mode} «{code}»: the starter tiles give way to the open column')
     lines, missing, outside, hidden = {}, [], [], []
+    # lines measured after the column scrolled stand at another offset: the layout is judged on the ones before
+    scrolled = set()
     for tid, name in tools:
         r = rects().get(f'tool:{name}')
         if r is None:
             missing.append(name)
             continue
-        if not inside(r, col):
+        if scrolled or not inside(r, col):
+            scrolled.add(name)
             # below the fold of a scrolling column: the wheel brings it up
             for _ in range(20):
                 c = rects().get(f'group:row:{code}')
@@ -131,6 +146,7 @@ def column(code, mode):
     e.check(not missing, f'{mode} «{code}»: every tool has its line ({len(tools) - len(missing)}/{len(tools)}, missing {missing})')
     e.check(not hidden, f'{mode} «{code}»: every line can be brought into the column ({hidden})')
     e.check(not outside, f'{mode} «{code}»: every line is whole inside the window and right of the strip ({outside})')
+    lines = {n: v for n, v in lines.items() if n not in scrolled}
     # a column, not a row: at most three stacks of lines, each line under the one before it
     xs = sorted({round(r[0]) for _, r in lines.values()})
     # «Простой» puts the five everyday tools first, so only «Полный» keeps the group's order
@@ -160,16 +176,33 @@ def column(code, mode):
         col, keys = e.mark(f'group:row:{code}'), rects().get('keys:panel')
         if col and keys:
             e.check(not overlap(col, keys), f'{mode} «{code}»: the column {col} ends above the keys panel {keys}')
-        e.shot(f'col_{mode}_{code}_picked')
+        if col:
+            now = rects()
+            unseen = [n for _, n in tools if now.get(f'tool:{n}') is None or not inside(now[f'tool:{n}'], col)]
+            if FITS:
+                e.check(not unseen, f'{mode} «{code}», {MAP} map, a tool in hand: every line is in sight without scrolling (out of sight {len(unseen)}: {unseen})')
+            elif unseen:
+                print(f'{mode} «{code}», {MAP} map, a tool in hand: {len(unseen)} line(s) out of sight below 1280×800: {unseen}')
+        e.shot(f'col_{MAP}_{mode}_{code}_picked')
 
 
+ww, wh = (int(v) for v in os.environ.get('WF_WINDOW', '1280x800').lower().split('x'))
+FITS = ww >= 1280 and wh >= 800
 e.call(cmd='settings', set={'fade_panels': False})
-for simple in (False, True):
-    mode = 'simple' if simple else 'full'
-    e.call(cmd='settings', set={'simple': simple})
-    e.settle(6)
-    for code in groups:
-        column(code, mode)
+# the new map is empty and shows «С чего начать»; then a thing on it, and the map is an ordinary one
+for MAP in ('empty', 'loaded'):
+    if MAP == 'loaded':
+        fresh()
+        c = (e.call(cmd='status').get('camera') or {}).get('pos') or [0, 0, 0]
+        e.call(cmd='place', model='models/props_borealis/bluebarrel001.mdl', pos=[c[0] + 2500, c[1] - 2500, 0], ground=True)
+        e.settle(10)
+        e.check(until(lambda: 'starter:panel' not in rects(), 5), 'a thing on the map: no starter tiles')
+    for simple in (False, True):
+        mode = 'simple' if simple else 'full'
+        e.call(cmd='settings', set={'simple': simple})
+        e.settle(6)
+        for code in groups:
+            column(code, mode)
 fresh()
 
 # ---------------------------------------------------------------- fading

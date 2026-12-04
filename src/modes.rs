@@ -141,7 +141,7 @@ pub static MODES: &[ModeDef] = &[
         mode: Mode::Opt,
         code: "opt",
         label: "Оптимизация",
-        icon: Icon::Stats,
+        icon: Icon::Heavy,
         about: "Что нагружает карту, лимиты и как облегчить",
         words: "оптимизация тяжёлое лимиты нагрузка fps optimize",
         groups: &[Group::Opt],

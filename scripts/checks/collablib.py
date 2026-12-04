@@ -10,7 +10,7 @@ from assetslib import box, WALL  # noqa: E402,F401
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-SB = 'C:/rh_sandbox'
+SB = os.environ.get('WF_SANDBOX') or 'C:/rh_sandbox'
 BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hammer.exe'
 CONTROL = range(42100, 42120)
 SERVE = range(42120, 42140)
@@ -146,10 +146,11 @@ class Server:
 
 
 class Ed:
-    def __init__(self, who):
+    def __init__(self, who, scale=1.0):
         self.who = who
         e = env(who)
-        json.dump({'ui_scale': 1.0, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
+        e['WF_SCALE'] = str(scale)
+        json.dump({'ui_scale': scale, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
         err = f'{W}/{who}_{int(time.time() * 1000)}.err'
 
         def spawn(port):

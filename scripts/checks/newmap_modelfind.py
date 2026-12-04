@@ -321,5 +321,6 @@ try:
         check(False, f'a BSP: {bsp}')
 finally:
     e.stop()
+nmlib.other_disk_checks()
 print('tools:', 'game' if game_tools else 'tools++', 'scale', scale)
 finish()

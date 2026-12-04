@@ -211,6 +211,27 @@ def check(c, msg):
         FAILS.append(msg)
 
 
+def other_disk_checks():
+    """With WF_GAME_OTHER_DISK=1 (links fail but on the game's disk, as with the game on another disk): every stand-in
+    went where WF_STANDIN_WANT says ('near': WF_GAME_DISK_DIR, 'copy': VPKs copied) and nothing of ours is left."""
+    if os.environ.get('WF_GAME_OTHER_DISK') != '1':
+        return
+    want = os.environ.get('WF_STANDIN_WANT', 'near')
+    near = os.path.normcase(os.path.normpath(os.environ.get('WF_GAME_DISK_DIR', '')))
+    text = ''
+    for f in glob.glob(W + '/lad/**/rusty-hammer.log', recursive=True):
+        text += open(f, encoding='utf-8', errors='replace').read()
+    made = [l for l in text.splitlines() if 'папка игры для сборки:' in l]
+    for l in made:
+        print('  ', l.split('] ', 1)[-1])
+    if want == 'near':
+        ok = made and all(near in os.path.normcase(os.path.normpath(l.split(': ', 1)[1].rsplit(' (', 1)[0])) and 'near: true' in l for l in made)
+    else:
+        ok = made and all('Copy' in l for l in made)
+    check(bool(ok), f'with the game on another disk every stand-in is made {want}: {len(made)} made')
+    check(not os.path.exists(near) or not os.listdir(near), f'nothing of ours is left on the game\'s disk: {near}')
+
+
 def finish():
     if FAILS:
         print(f'{len(FAILS)} FAILED:', *FAILS, sep='\n  ')

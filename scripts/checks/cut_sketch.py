@@ -1,0 +1,324 @@
+"""«Проём / вырез»: the sketch stays until it is cut or cancelled, the ruler keeps its measurements, lines say
+their length and angle. Real input through the control port; the results are asserted in the document.
+
+- «Отверстие» on a wall: a hole put down survives a click on another block, a turn of the camera with the right
+  button, flying with W, unrelated keys, the ruler taken and «Проём / вырез» taken back from the strip. Dragged
+  from inside it moves, from its edge it grows; Enter cuts it: closed convex pieces, the volume taken out is the
+  hole's, a ray through its middle passes the wall, one step of undo.
+- «Своя форма» by points on a second wall: a point dragged, a point put on a line and taken away with Delete,
+  the camera turned; «Вырезать» beside the sketch cuts that very outline. A crossing outline is refused in
+  words and nothing is cut; Esc drops a sketch.
+- The ruler: a level line says «ровно · ровно по оси», a line up to the wall's top says its slope; both stay
+  after another tool is taken and are gone from the saved map; «Убрать» takes one, «Убрать замеры» the rest.
+- A fence by points with a right-angle corner says «поворот 90°».
+- Saved and opened again the pieces are there; a draft build goes through with no leak.
+
+    WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> [WF_CUT_SCALE=1.25] python cut_sketch.py
+"""
+import json, math, os, re
+import fixlib as F
+import freegeo as G
+from fixlib import check
+
+SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
+TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
+
+
+def px(e, *pts):
+    return e.call(cmd='house', op='screen', pts=[list(p) for p in pts])['px']
+
+
+def click3(e, p, frames=8, button='left'):
+    q = px(e, p)[0]
+    e.inp({'move': [q[0] + 6, q[1] + 4]}, {'wait': 3}, {'move': q}, {'wait': 4}, {'click': button}, frames=frames)
+    e.settle(6)
+
+
+def drag3(e, a, b, frames=14):
+    a, b = px(e, a, b)
+    e.inp({'move': [a[0] + 5, a[1] + 5]}, {'wait': 3}, {'move': a}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': b, 'frames': frames}}, {'wait': 4}, {'release': 'left'}, frames=8)
+    e.settle(6)
+
+
+def text(e, i):
+    ok, r = e.try_call(cmd='brush', op='text', brush=i)
+    return r['text'] if ok else None
+
+
+def picked(e):
+    return e.call(cmd='brush', op='info')['ids']
+
+
+def ui(e):
+    return e.call(cmd='ui')
+
+
+def sk(e):
+    return ui(e).get('shape') or {}
+
+
+def same(a, b):
+    return a is not None and b is not None and len(a) == len(b) and all(abs(p[0] - q[0]) < 1e-6 and abs(p[1] - q[1]) < 1e-6 for p, q in zip(a, b))
+
+
+def centre(o):
+    return [sum(p[0] for p in o) / len(o), sum(p[1] for p in o) / len(o)]
+
+
+def passes(texts, x, z):
+    """Nothing solid along the wall's thickness at (x, z), every unit of it."""
+    return not any(G.inside(t, [x, y, z]) for t in texts for y in range(-32, 33))
+
+
+def said(a, b):
+    """What the label of a line from a to b must read, worked out here on its own."""
+    dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    run, n = math.hypot(dx, dy), lambda x, k: f'{x:.{k}f}'.replace('.', ',')
+    length = math.hypot(run, dz)
+    deg = lambda x: f'{n(abs(x), 1)}°' if abs(x) < 9.95 and abs(abs(x) - round(abs(x))) >= 0.05 else f'{round(abs(x))}°'
+    out = [f'{n(length / 52.4934, 2)} м ({round(length)} ед.)']
+    second = []
+    if run < 1:
+        second.append('отвесно')
+    else:
+        s = math.degrees(math.atan2(dz, run))
+        second.append('ровно' if abs(dz) < 0.5 else f'уклон {deg(s)} {"вверх" if s > 0 else "вниз"}')
+        h = math.degrees(math.atan2(dy, dx)) % 90
+        off = min(h, 90 - h)
+        second.append('ровно по оси' if off < 0.05 else f'к оси {deg(off)}')
+    return out[0] + '\n' + ' · '.join(second)
+
+
+def unchanged(e, o0, what):
+    s = sk(e)
+    check(s.get('placed') and same(s.get('outline'), o0), f'{what}: the sketch is still there with the same points ({s.get("placed")}, {s.get("outline") == o0})')
+
+
+exe = F.setup({'ui_scale': float(SCALE)})
+e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
+try:
+    e.new_map('cut', size='small')
+    W1 = e.call(cmd='brush', op='box', lo=[-128, -32, 0], hi=[128, 32, 192])['created']
+    W2 = e.call(cmd='brush', op='box', lo=[256, -32, 0], hi=[512, 32, 192])['created']
+    e.key('Escape')
+    whole1, whole2 = G.volume(text(e, W1)), G.volume(text(e, W2))
+    CAM = dict(pos=[192, -820, 220], ang=[6, 90])
+    e.call(cmd='camera', **CAM)
+    e.settle(8)
+
+    # ---------------------------------------------------------------- A: «Отверстие» that stays
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    click3(e, (72, -32, 136))
+    check(picked(e) == [W1], f'a click picks the first wall: {picked(e)}')
+    e.click('brush:hole', frames=8)
+    drag3(e, (0, -32, 96), (32, -32, 96))
+    s = sk(e)
+    o0 = s.get('outline')
+    check(s.get('placed') and s.get('size') == 64 and s.get('brush') == W1, f'a hole 64 across put down on the first wall: {s.get("placed")} {s.get("size")} {s.get("brush")}')
+    check(e.rect('shape:bar:go') is not None and e.rect('shape:bar:cancel') is not None, '«Вырезать» and «Отмена» stand beside it')
+    check(ui(e).get('tool_row') == 'tool.hole', f'the row in hand is still tool.hole: {ui(e).get("tool_row")}')
+    print(e.shot('a0_placed'))
+    u0, t1 = e.status()['undo'], text(e, W1)
+
+    click3(e, (384, -32, 96))
+    unchanged(e, o0, 'a click on another block')
+    check('Набросок ждёт' in (sk(e).get('last') or ''), f'and the pointer says what to do: {sk(e).get("last")}')
+    q = px(e, (0, -32, 150))[0]
+    cam0 = json.dumps(e.status().get('camera'))
+    e.inp({'move': q}, {'wait': 2}, {'press': 'right'}, {'drag': {'to': [q[0] + 120, q[1] + 30], 'frames': 12}}, {'wait': 2}, {'release': 'right'}, frames=6)
+    check(json.dumps(e.status().get('camera')) != cam0, 'the right button did turn the camera')
+    unchanged(e, o0, 'the camera turned with the right button')
+    e.call(cmd='camera', **CAM)
+    e.settle(6)
+    cam0 = json.dumps(e.status().get('camera'))
+    e.inp({'move': q}, {'press': 'right'}, {'key_down': 'W'}, {'sleep': 250}, {'key_up': 'W'}, {'release': 'right'}, frames=6)
+    check(json.dumps(e.status().get('camera')) != cam0, 'W did fly the camera')
+    unchanged(e, o0, 'flying with W')
+    e.call(cmd='camera', **CAM)
+    e.settle(6)
+    for k in ('Shift', 'Control', 'F7'):
+        e.key(k)
+    unchanged(e, o0, 'unrelated keys')
+    e.key('R', frames=8)
+    check(ui(e).get('tool_row') == 'tool.measure', f'R takes the ruler: {ui(e).get("tool_row")}')
+    if not e.rect('tool:Проём / вырез'):
+        e.click('group:build', frames=6)
+    # another tool of «Строить» first, so the tile itself has to bring the hole back
+    e.click('tool:Стена', frames=8)
+    check(ui(e).get('tool_row') == 'build.wall', f'«Стена» in hand: {ui(e).get("tool_row")}')
+    check(e.rect('tool:Отверстие') == e.rect('tool:Проём / вырез'), 'the old tile name «Отверстие» marks the merged tile')
+    e.click('tool:Проём / вырез', frames=8)
+    check(ui(e).get('tool_row') == 'tool.hole', f'«Проём / вырез» brings back the way used last: {ui(e).get("tool_row")}')
+    unchanged(e, o0, 'the ruler taken and the tool taken back')
+    check(e.status()['undo'] == u0 and text(e, W1) == t1, 'nothing was cut by any of it')
+    print(e.shot('a1_kept'))
+
+    # move it from inside, grow it from its edge
+    drag3(e, (0, -32, 96), (-32, -32, 96))
+    s = sk(e)
+    c0, c1 = centre(o0), centre(s.get('outline') or o0)
+    check(abs(math.dist(c0, c1) - 32) < 0.6 and s.get('size') == 64, f'dragged from inside it moves 32 and keeps its size: {math.dist(c0, c1):.2f} {s.get("size")}')
+    # its edge, 32 left of the new middle at x -32, pulled out to 48
+    drag3(e, (-64, -32, 96), (-80, -32, 96))
+    s = sk(e)
+    check(s.get('size') == 96 and s.get('why') is None and (s.get('preview') or 0) > 0, f'dragged from its edge it grows to 96 and shows its pieces: {s.get("size")} {s.get("why")}')
+    print(e.shot('a2_moved'))
+    e.key('Enter', frames=10)
+    e.settle(10)
+    parts = picked(e)
+    texts = [text(e, i) for i in parts]
+    check(len(parts) > 3 and all(texts) and all(G.fault(t) is None for t in texts), f'Enter cuts: the wall is closed convex pieces ({len(parts)})')
+    removed = whole1 - sum(G.volume(t) for t in texts)
+    check(64 * 2.8 * 48 * 48 < removed < 64 * 3.2 * 48 * 48, f'the volume taken out is a round hole 96 across through 64: {removed:.0f}')
+    check(passes(texts, -32, 96) and not passes(texts, 80, 96), 'a line through its middle passes the wall, one beside it does not')
+    check(e.status()['undo'] == u0 + 1, f'one step of undo: {u0} -> {e.status()["undo"]}')
+    check(not sk(e).get('placed'), 'the sketch is gone once cut')
+    print(e.shot('a3_cut'))
+
+    # ---------------------------------------------------------------- A: «Своя форма» by points
+    e.key('Escape')
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    click3(e, (460, -32, 170))
+    check(picked(e) == [W2], f'a click picks the second wall: {picked(e)}')
+    e.click('brush:shapecut', frames=8)
+    e.click('shape:kind:points', frames=6)
+    P = [(330, -32, 40), (440, -32, 40), (440, -32, 150), (330, -32, 150)]
+    for p in P:
+        click3(e, p, frames=6)
+    click3(e, P[0], frames=8)
+    s = sk(e)
+    check(s.get('placed') and len(s.get('outline') or []) == 4, f'four corners and a click on the first close the outline: {s.get("placed")} {len(s.get("outline") or [])}')
+    drag3(e, (440, -32, 150), (460, -32, 170))
+    o = sk(e).get('outline') or []
+    check(len(o) == 4 and any(abs(p[0] - 460) < 0.5 or abs(p[1] - 460) < 0.5 for p in o), f'a corner dragged to its new place: {o}')
+    o4 = o
+    drag3(e, (385, -32, 40), (385, -32, 24))
+    o = sk(e).get('outline') or []
+    check(len(o) == 5, f'a press on a line puts a fifth point there and drags it: {len(o)}')
+    q = px(e, (385, -32, 24))[0]
+    e.inp({'move': [q[0] + 3, q[1]]}, {'wait': 3}, {'move': q}, {'wait': 4}, frames=4)
+    check((sk(e).get('hot') or '').startswith('point:'), f'the point is under the mouse: {sk(e).get("hot")}')
+    e.key('Delete', frames=6)
+    o5 = sk(e).get('outline') or []
+    check(same(o5, o4) and sk(e).get('brush') == W2 and text(e, W2) is not None, f'Delete takes that very point away, not the block: {o5} vs {o4}')
+    e.inp({'move': q}, {'press': 'right'}, {'drag': {'to': [q[0] - 100, q[1] + 20], 'frames': 10}}, {'release': 'right'}, frames=6)
+    unchanged(e, o5, 'own shape: the camera turned')
+    e.call(cmd='camera', **CAM)
+    e.settle(8)
+    u1, t2 = e.status()['undo'], text(e, W2)
+    print(e.shot('a4_points'))
+    e.click('shape:bar:go', frames=10)
+    e.settle(10)
+    parts2 = picked(e)
+    texts2 = [text(e, i) for i in parts2]
+    check(len(parts2) > 1 and all(G.fault(t) is None for t in texts2), f'«Вырезать» beside the sketch cuts: closed convex pieces ({len(parts2)})')
+    removed2 = whole2 - sum(G.volume(t) for t in texts2)
+    area = abs(sum(o5[i][0] * o5[(i + 1) % 4][1] - o5[(i + 1) % 4][0] * o5[i][1] for i in range(4))) / 2
+    check(abs(removed2 - area * 64) < 1.0, f'the volume taken out is the drawn outline through the wall: {removed2:.0f} vs {area * 64:.0f}')
+    check(passes(texts2, 385, 95) and not passes(texts2, 300, 95), 'a line through the outline passes, one beside it does not')
+    check(e.status()['undo'] == u1 + 1 and t2 != text(e, W2), 'one step of undo')
+    print(e.shot('a5_points_cut'))
+
+    # a crossing outline is refused in words; Esc drops a sketch
+    e.key('Escape')
+    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    e.settle(8)
+    W3 = e.call(cmd='brush', op='box', lo=[-512, -32, 0], hi=[-256, 32, 192])['created']
+    e.key('Escape')
+    e.call(cmd='tool', name='shapecut')
+    e.settle(6)
+    e.click('shape:kind:points', frames=6)
+    for p in [(-480, -32, 40), (-300, -32, 150), (-300, -32, 40), (-480, -32, 150)]:
+        click3(e, p, frames=6)
+    e.key('Enter', frames=8)
+    s = sk(e)
+    u2 = e.status()['undo']
+    check(s.get('placed') and 'пересекаются' in (s.get('why') or ''), f'a crossing outline stays drawn and says why: {s.get("why")}')
+    e.key('Enter', frames=8)
+    check(e.status()['undo'] == u2 and 'Не вырезано' in (sk(e).get('last') or ''), f'Enter on it cuts nothing and says so: {sk(e).get("last")}')
+    print(e.shot('a6_refused'))
+    e.key('Escape', frames=6)
+    check(not sk(e).get('placed') and not sk(e).get('outline') and e.status()['undo'] == u2, 'Esc drops the sketch, nothing cut')
+
+    # ---------------------------------------------------------------- C, D: the ruler
+    e.key('Escape')
+    e.key('Escape')
+    e.call(cmd='camera', pos=[0, -900, 500], ang=[30, 90])
+    e.settle(8)
+    Z = 0
+    r = e.call(cmd='save')
+    path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
+    before = open(path, encoding='utf-8', errors='replace').read()
+    e.key('R', frames=6)
+    click3(e, (-200, -300, Z))
+    click3(e, (56, -300, Z))
+    m = ui(e).get('measures') or []
+    check(len(m) == 1 and m[0]['text'] == said(m[0]['a'], m[0]['b']) and '\nровно' in m[0]['text'], f'a level line says so: {m and m[0]}')
+    click3(e, (-100, -300, Z))
+    click3(e, (-100, 0, 192))
+    m = ui(e).get('measures') or []
+    rise = m[1]['b'][2] - m[1]['a'][2] if len(m) == 2 else 0
+    check(len(m) == 2 and rise > 100 and m[1]['text'] == said(m[1]['a'], m[1]['b']) and 'уклон' in m[1]['text'] and 'вверх' in m[1]['text'],
+          f'a line up to the top of the wall says its slope: {m and m[-1]}')
+    print(e.shot('c0_ruler'))
+    e.call(cmd='tool', name='select')
+    e.settle(6)
+    m = ui(e).get('measures') or []
+    check(len(m) == 2 and all(x.get('at') for x in m), f'both measurements stay on the map with «Выбор» in hand: {len(m)}')
+    check(e.rect('measure:label:0') is not None and e.rect('measure:label:1') is not None, 'their labels are on screen')
+    print(e.shot('c1_ruler_kept'))
+    check(not e.status().get('unsaved'), 'measuring does not count as a change to the map')
+    e.call(cmd='save')
+    after = open(path, encoding='utf-8', errors='replace').read()
+    strip = lambda t: re.sub(r'"(mapversion|timestamp)" "[^"]*"', '', t)
+    check(strip(after) == strip(before), f'saved with two measurements the map is the same as before them ({len(before)} / {len(after)} bytes)')
+    e.key('R', frames=6)
+    e.click('measure:del:0', frames=6)
+    check(len(ui(e).get('measures') or []) == 1, '«Убрать» takes one measurement')
+    e.click('measure:clear', frames=6)
+    check(len(ui(e).get('measures') or []) == 0, '«Убрать замеры» takes the rest')
+
+    # ---------------------------------------------------------------- D: a right-angle turn
+    e.key('Escape')
+    e.key('Escape')
+    e.call(cmd='shape', op='arm', what='fence')
+    e.settle(6)
+    # clear of the key panel in the lower left corner
+    for p in [(-120, -420, Z), (136, -420, Z), (136, -164, Z)]:
+        click3(e, p, frames=6)
+    i = e.call(cmd='shape', op='info')
+    tilts, pts = i.get('tilts') or [], i.get('pts') or []
+    turn = None
+    if len(pts) >= 3:
+        h = [math.atan2(pts[k + 1][1] - pts[k][1], pts[k + 1][0] - pts[k][0]) for k in (0, 1)]
+        turn = abs((math.degrees(h[1] - h[0]) + 180) % 360 - 180)
+    check(turn is not None and abs(turn - 90) < 1.5, f'the corner clicked is a right angle: {turn}')
+    check(len(tilts) >= 2 and f'поворот {round(turn or 0)}°' in tilts[1] and tilts[0].startswith('ровно'), f'a fence corner says its turn: {tilts}')
+    lab = e.rect('shape:len:1')
+    check(lab is not None, 'the second segment label is on screen')
+    print(e.shot('d0_fence'))
+    e.key('Escape')
+    e.key('Escape')
+
+    # ---------------------------------------------------------------- saved, opened again, built
+    r = e.call(cmd='save')
+    path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
+    saved = G.solids_of(open(path, encoding='utf-8', errors='replace').read())
+    check(all(i in saved for i in parts + parts2), f'the saved map has every piece: {len(parts) + len(parts2)} in {len(saved)}')
+    # one measurement left on the map when it is opened again
+    e.key('R', frames=6)
+    click3(e, (-200, -300, Z))
+    click3(e, (56, -300, Z))
+    check(len(ui(e).get('measures') or []) == 1, 'a measurement on the map before opening it again')
+    e.call(cmd='open', path=path)
+    e.wait_loaded()
+    e.settle(6)
+    check(ui(e).get('measures') == [], f'opening a map drops the measurements: {ui(e).get("measures")}')
+    again = sum(G.volume(text(e, i) or '') for i in parts + parts2)
+    check(abs(again - (whole1 - removed + whole2 - removed2)) < 0.5, 'opened again: the same pieces')
+    G.draft_build(e, F, check)
+finally:
+    e.stop()
+F.finish()

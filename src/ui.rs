@@ -23,6 +23,8 @@ pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod shapecut;
 pub(crate) mod cutline;
+pub(crate) mod linelabel;
+pub(crate) mod cutpick;
 pub(crate) mod blockpts;
 pub(crate) mod figdraw;
 pub(crate) mod textdraw;
@@ -137,7 +139,7 @@ impl Tool {
             Tool::Scatter => ("Рассыпать", "{mouse:drag} по земле — рассыпать; мазок — один шаг отмены"),
             Tool::Erase => ("Стереть", "{mouse:drag} по земле — стереть; мазок — один шаг отмены"),
             Tool::Foliage => ("Растения", "{mouse:drag} по земле — сажать; Shift — стереть, Alt + {mouse:left} — взять модель, {mouse:wheel} — размер"),
-            Tool::Measure => ("Линейка", "{mouse:left} по двум точкам — расстояние между ними"),
+            Tool::Measure => ("Линейка", "{mouse:left} по двум точкам — расстояние и наклон; замер останется на карте, пока его не уберёте"),
             Tool::Figure => ("Фигура игрока", "{mouse:left} — поставить"),
             Tool::Faces => ("Грани", "{mouse:left} по грани — выбрать, Shift — добавить, Alt — пипетка"),
             Tool::Terrain => ("Рельеф", "{mouse:drag} по земле; {mouse:wheel} — размер, Shift + {mouse:wheel} — сила"),
@@ -147,7 +149,7 @@ impl Tool {
             Tool::Clip => ("Резать", "{mouse:left} дважды по грани блока — линия разреза; мышь вверх-вниз — наклон; Enter — оставить обе части, {mouse:left} по части — убрать её"),
             Tool::Bevel => ("Срезать угол", "{mouse:drag} от ребра блока поперёк грани — на сколько срезать; {mouse:right} — отмена, Esc — хватит"),
             Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера; Ctrl — без сетки, {mouse:right} — отмена, Esc — хватит"),
-            Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; {mouse:right} — сбросить, Esc — хватит"),
+            Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; Enter — вырезать, Esc — отмена"),
             Tool::Ladder => ("Лестница", "{mouse:drag} по стене снизу вверх; {mouse:left} по модели лестницы — путь под неё; Esc — хватит"),
             Tool::Decal => ("Наклейка", "{mouse:left} по стене, полу или земле — положить картинку, {mouse:drag} — размер; кружок — повернуть; Esc — хватит"),
         }
@@ -263,6 +265,9 @@ pub struct UiState {
     pub terrain: crate::sculpt::SculptUi,
     stroke: Option<(u64, Vec3)>,
     pub measure: (Option<Vec3>, Option<Vec3>),
+    /// Finished ruler measurements (Bevy), shown on the map whatever tool is in hand until removed. An aid
+    /// of the editor only: nothing of them goes into the map file, and another map opened drops them.
+    pub measures: Vec<(Vec3, Vec3)>,
     /// Where the base of a new block was pressed (Bevy).
     pub block: Option<Vec3>,
     /// What «Блок» draws: the shape, a cylinder's sides and the height.
@@ -302,6 +307,8 @@ pub struct UiState {
     /// «Вырезать форму»: the outline on a block's face and what it gives.
     pub shape: shapecut::ShapeUi,
     pub shape_refresh: bool,
+    /// The way of «Проём / вырез» used last, by its id in [`cutpick::KINDS`].
+    pub cut_kind: &'static str,
     /// «Приставная лестница»: the ladder being dragged, and the selected one's problems.
     pub ladder: ladder::LadderUi,
     /// «Верёвка»: the points being put, the point of a selected rope being dragged.
@@ -374,6 +381,9 @@ impl UiState {
     /// the one before it.
     pub fn drop_tool(&mut self) {
         self.tool = Tool::Select;
+        self.shape.reset();
+        self.measure = (None, None);
+        self.measures.clear();
         self.tg.open = None;
         self.tg.more = false;
         self.tg.mode_req = None;
@@ -440,6 +450,7 @@ impl UiState {
             terrain: Default::default(),
             stroke: None,
             measure: (None, None),
+            measures: Vec::new(),
             block: None,
             block_shape: "block",
             block_shape_now: "block",
@@ -463,6 +474,7 @@ impl UiState {
             cut: Default::default(),
             shape: Default::default(),
             shape_refresh: false,
+            cut_kind: "build.opening",
             ladder: Default::default(),
             rope: Default::default(),
             decal: Default::default(),
@@ -675,17 +687,12 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
             ToolReq::Clip => Tool::Clip,
             ToolReq::Bevel => Tool::Bevel,
             ToolReq::Hole => {
-                ui.shape.reset();
-                ui.shape.hole = true;
-                if !matches!(ui.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
-                    ui.shape.kind = crate::shapecut::Kind::Circle;
-                }
+                ui.shape.take(true);
                 Tool::ShapeCut
             }
             ToolReq::Cutout => Tool::Cutout,
             ToolReq::ShapeCut => {
-                ui.shape.reset();
-                ui.shape.hole = false;
+                ui.shape.take(false);
                 Tool::ShapeCut
             }
             ToolReq::Ladder => Tool::Ladder,
@@ -1191,6 +1198,10 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::ShapeCut && !u.shape.points.is_empty() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
+    // a sketch put down: Enter cuts it; Delete and Backspace take the point under the mouse, never the block
+    if u.tool == Tool::ShapeCut && u.shape.placed() {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace, KeyCode::Delete]);
+    }
     if u.tool == Tool::Block && u.outline.busy() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
@@ -1235,6 +1246,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
+        KeyCode::Delete if u.tool == Tool::ShapeCut && u.shape.placed() => u.shape.pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if rope::placing(u) => u.rope.enter = true,
         KeyCode::Backspace if rope::placing(u) => u.rope.pop = true,
         KeyCode::Delete if matches!(u.area_tool, Some(Some(_))) => u.area_delete = true,
@@ -2184,10 +2196,13 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.resource_mut::<Actions>().push(Action::Figure { pos: Some(to_source(p)), clear: false });
                 } else {
                     let mut u = world.resource_mut::<UiState>();
-                    u.measure = match u.measure {
-                        (Some(a), None) => (Some(a), Some(p)),
-                        _ => (Some(p), None),
-                    };
+                    match u.measure {
+                        (Some(a), None) => {
+                            u.measures.push((a, p));
+                            u.measure = (None, None);
+                        }
+                        _ => u.measure = (Some(p), None),
+                    }
                 }
             }
         }
@@ -2721,18 +2736,22 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    let c = Color::srgb(1.0, 0.95, 0.4);
+    let mut ruler = |a: Vec3, b: Vec3, c: Color| {
+        gizmos.sphere(Isometry3d::from_translation(a), 4.0, c);
+        gizmos.sphere(Isometry3d::from_translation(b), 4.0, c);
+        gizmos.line(a, b, c);
+        let foot = Vec3::new(b.x, a.y, b.z);
+        gizmos.line(a, foot, c.with_alpha(0.4));
+        gizmos.line(foot, b, c.with_alpha(0.4));
+    };
+    // finished measurements stay on the map whatever tool is in hand
+    for (a, b) in &ui.measures {
+        ruler(*a, *b, if ui.tool == Tool::Measure { c } else { c.with_alpha(0.75) });
+    }
     if ui.tool == Tool::Measure {
-        let c = Color::srgb(1.0, 0.95, 0.4);
         if let Some(a) = ui.measure.0 {
-            gizmos.sphere(Isometry3d::from_translation(a), 4.0, c);
-            let b = ui.measure.1.or(ui.hit.map(|h| h.0));
-            if let Some(b) = b {
-                gizmos.sphere(Isometry3d::from_translation(b), 4.0, c);
-                gizmos.line(a, b, c);
-                let foot = Vec3::new(b.x, a.y, b.z);
-                gizmos.line(a, foot, c.with_alpha(0.4));
-                gizmos.line(foot, b, c.with_alpha(0.4));
-            }
+            ruler(a, ui.measure.1.or(ui.hit.map(|h| h.0)).unwrap_or(a), c);
         }
     }
 }
@@ -3558,6 +3577,9 @@ fn ui_system(
         }
         if u.tool == Tool::Build {
             build_ui.expert = !u.simple;
+            if build_ui.kind == crate::build::Kind::Opening {
+                cutpick::bar(ui, u, build_ui.kind);
+            }
             prop::scroll(ui, "build", "build:view", |ui| build::card(ui, &u.icons, &mut build_ui, &mut face_ui, lib.as_deref().map(|l| &l.vfs), &mut actions));
             if std::mem::take(&mut build_ui.want_ladder) {
                 actions.tool_req = Some(ToolReq::Ladder);
@@ -3656,26 +3678,30 @@ fn ui_system(
     let big = u.browser.big;
 
     // markers, sprites and the ruler's label over the 3D view
+    let mut measure_report = None;
     if let (Ok((cam, gt)), Some(ed), false) = (cam_q.single(), ed.as_ref(), big) {
         overlay::draw_markers(&ctx, u, view_rect, cam, gt, ed, &ents, &view, &sel, &settings, lib.as_deref(), lit.mode != crate::lit::Mode::Flat);
         hidden_ui::ghosts(&ctx, u, view_rect, cam, gt, &ents, &view, hide_steps);
         foreign::outlines(&ctx, u, view_rect, cam, gt, &view);
-        if u.tool == Tool::Measure {
-            if let Some(a) = u.measure.0 {
-                if let Some(b) = u.measure.1.or(u.hit.map(|h| h.0)) {
-                    let mid = (a + b) * 0.5;
-                    if let Ok(sp) = cam.world_to_viewport(gt, mid) {
-                        let m = tools::measure(to_source(a), to_source(b));
-                        let n = |k: &str, p: usize| crate::names::num(m[k].as_f64().unwrap_or(0.0), p);
-                        let txt = format!("{} ед. = {} м\nвысота {} ед. = {} м", n("distance", 0), n("distance_m", 2), n("height", 0), n("height_m", 2));
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "measure".into()));
-                        let g = painter.layout_no_wrap(txt, egui::FontId::proportional(14.0), egui::Color32::from_rgb(255, 240, 150));
-                        let rr = egui::Rect::from_center_size(egui::pos2(sp.x / zoom, sp.y / zoom - 18.0), g.size() + egui::vec2(12.0, 8.0));
-                        theme::over_view_box(&painter, rr, 4.0);
-                        painter.galley(rr.min + egui::vec2(6.0, 4.0), g, egui::Color32::WHITE);
-                    }
+        {
+            // every finished measurement keeps its words; the one being taken follows the pointer
+            let live = (u.tool == Tool::Measure).then(|| u.measure.0.and_then(|a| u.measure.1.or(u.hit.map(|h| h.0)).map(|b| (a, b)))).flatten();
+            let cursor = u.cursor.map(|c| egui::pos2(c.x / zoom, c.y / zoom));
+            let all: Vec<(bool, Vec3, Vec3)> = u.measures.iter().map(|(a, b)| (true, *a, *b)).chain(live.map(|(a, b)| (false, a, b))).collect();
+            let mut report = Vec::new();
+            for (k, (done, a, b)) in all.into_iter().enumerate() {
+                let src3 = |v: Vec3| to_source(v).map(|x| x as f64);
+                let txt = linelabel::words(src3(a), src3(b), None);
+                let mut at = None;
+                if let Ok(sp) = cam.world_to_viewport(gt, (a + b) * 0.5) {
+                    let col = if done { egui::Color32::from_rgb(255, 240, 150) } else { egui::Color32::WHITE };
+                    let r = linelabel::paint(&ctx, "measure", egui::pos2(sp.x / zoom, sp.y / zoom - 18.0), txt.clone(), col, cursor);
+                    theme::mark(&ctx, format!("measure:label:{k}"), r);
+                    at = Some([r.center().x, r.center().y]);
                 }
+                report.push(serde_json::json!({"a": to_source(a), "b": to_source(b), "text": txt, "at": at, "done": done}));
             }
+            measure_report = Some((serde_json::json!(report), serde_json::json!(u.measure.0.map(to_source))));
         }
         if let (Tool::Block, Some((lo, hi))) = (&u.tool, u.block_box) {
             let top = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, hi[2] as f32]));
@@ -4196,6 +4222,10 @@ fn ui_system(
         actions.ui_report["ground_grid"] = serde_json::json!({"on": settings.ground_grid, "lines": ggrid.drawn, "spacing_m": ggrid.spacing_m, "area": ggrid.area});
         actions.ui_report["viewbar"] = std::mem::take(&mut u.extra.viewbar);
         actions.ui_report["build_kind"] = serde_json::json!(build_ui.kind.code());
+        if let Some((all, first)) = measure_report.take() {
+            actions.ui_report["measures"] = all;
+            actions.ui_report["measure_first"] = first;
+        }
         actions.ui_report["work_mode"] = serde_json::json!(view.mode.def().code);
         actions.ui_report["mode_tools"] = serde_json::json!(if view.mode == crate::modes::Mode::All { Vec::new() } else { crate::modes::tools(view.mode, simple && !u.mode_more).iter().map(|d| d.id).collect::<Vec<_>>() });
         actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
@@ -4554,8 +4584,12 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 prop::title(ui, "Линейка");
-                match u.measure {
-                    (Some(a), Some(b)) => {
+                let last = u.measures.last().copied();
+                match (u.measure.0, last) {
+                    (Some(_), _) => {
+                        prop::note(ui, cmds::fill("Поставьте вторую точку: {mouse:left} по нужному месту"));
+                    }
+                    (None, Some((a, b))) => {
                         let m = tools::measure(to_source(a), to_source(b));
                         for (k, l) in [("distance", "Расстояние"), ("horizontal", "По земле"), ("height", "Высота")] {
                             let (un, mt) = (m[k].as_f64().unwrap_or(0.0), m[format!("{k}_m").as_str()].as_f64().unwrap_or(0.0));
@@ -4569,12 +4603,39 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
                                 });
                             });
                         }
+                        let g = linelabel::angles(to_source(a).map(|x| x as f64), to_source(b).map(|x| x as f64), None);
+                        let tilt = [linelabel::slope_words(&g), linelabel::plan_words(&g)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                        prop::row(ui, "Наклон", "Насколько линия ровная и как она идёт по сторонам карты", |ui| {
+                            let r = ui.add(egui::Label::new(egui::RichText::new(&tilt).size(13.5)).wrap());
+                            theme::mark(ui.ctx(), "measure:tilt", r.rect);
+                        });
                     }
-                    (Some(_), None) => {
-                        prop::note(ui, cmds::fill("Поставьте вторую точку: {mouse:left} по нужному месту"));
-                    }
-                    _ => {
+                    (None, None) => {
                         prop::note(ui, cmds::fill("Поставьте первую точку: {mouse:left} по нужному месту"));
+                    }
+                }
+                if !u.measures.is_empty() {
+                    prop::section(ui, &format!("Замеры на карте: {}", u.measures.len()));
+                    prop::note(ui, "Замеры видны, пока их не уберёте, и с другим инструментом в руке. В карту они не записываются.");
+                    let mut drop: Option<usize> = None;
+                    for (i, (a, b)) in u.measures.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let words = linelabel::words(to_source(*a).map(|x| x as f64), to_source(*b).map(|x| x as f64), None).replace('\n', " · ");
+                            ui.add(egui::Label::new(theme::dim(format!("{}. {words}", i + 1))).wrap());
+                            let r = ui.small_button("Убрать").on_hover_text("Убрать этот замер с карты");
+                            theme::mark(ui.ctx(), format!("measure:del:{i}"), r.rect);
+                            if r.clicked() {
+                                drop = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = drop {
+                        u.measures.remove(i);
+                    }
+                    let r = ui.button("Убрать замеры").on_hover_text("Убрать с карты все замеры линейки");
+                    theme::mark(ui.ctx(), "measure:clear", r.rect);
+                    if r.clicked() {
+                        u.measures.clear();
                     }
                 }
                 prop::note(ui, format!("1 м ≈ {:.1} ед.; игрок — 72 × 32 ед.", UNITS_PER_M));

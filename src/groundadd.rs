@@ -694,58 +694,62 @@ fn window(mut contexts: EguiContexts, mut u: ResMut<AddUi>, mut actions: ResMut<
     egui::Window::new("Добавить землю").id(egui::Id::new("ground_add")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).open(&mut open).show(&ctx, |ui| {
         ui.set_max_width(460.0);
         theme::mark(ui.ctx(), "ground:add:window", ui.max_rect());
-        ui.label("Где:");
-        ui.horizontal_wrapped(|ui| {
-            for p in Place::ALL {
-                let can = p.tier() || has_sel;
-                let b = ui.add_enabled(can, egui::Button::new(p.words()).selected(u.place == p)).on_disabled_hover_text("Сначала выберите землю, к которой добавить");
-                theme::mark(ui.ctx(), format!("ground:add:place:{}", p.code()), b.rect);
-                if b.clicked() {
-                    u.place = p;
+        // on big letters the body scrolls and the buttons stay in sight under it
+        let bottom = theme::bottom_room(ui.ctx()) - 56.0;
+        theme::fit_scroll(ui, "ground_add", bottom, |ui| {
+            ui.label("Где:");
+            ui.horizontal_wrapped(|ui| {
+                for p in Place::ALL {
+                    let can = p.tier() || has_sel;
+                    let b = ui.add_enabled(can, egui::Button::new(p.words()).selected(u.place == p)).on_disabled_hover_text("Сначала выберите землю, к которой добавить");
+                    theme::mark(ui.ctx(), format!("ground:add:place:{}", p.code()), b.rect);
+                    if b.clicked() {
+                        u.place = p;
+                    }
                 }
+            });
+            let about = match u.place {
+                Place::Below | Place::Above => "Отдельный ярус: своя коробка неба над и под ним, от других ярусов зазор — игра не рисует один ярус из другого. Попасть туда — переходом между ярусами.",
+                _ => "Вплотную к выбранной земле, край к краю, на её высоте; небо вокруг вырастет.",
+            };
+            ui.label(theme::faint(about));
+            ui.add_space(4.0);
+            for (a, label) in [(0usize, "Длина ↔"), (1, "Ширина ↕")] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([74.0, 22.0], egui::Label::new(label));
+                    let r = ui.add(egui::DragValue::new(&mut u.size_m[a]).speed(0.25).range(9.0..=605.0).max_decimals(1).suffix(" м"));
+                    theme::mark(ui.ctx(), format!("ground:add:size:{a}"), r.rect);
+                    let n = squares_of(u.size_m[a]);
+                    ui.label(theme::faint(format!("→ {} кусков, {}", n, crate::app::newmap::metres(n as f64 * TILE))));
+                });
+            }
+            if !u.place.tier() && u.place != Place::At {
+                ui.horizontal(|ui| {
+                    ui.add_sized([74.0, 22.0], egui::Label::new("Выше на"));
+                    let r = ui.add(egui::DragValue::new(&mut u.rise_m).speed(0.1).range(-200.0..=200.0).max_decimals(1).suffix(" м"));
+                    theme::mark(ui.ctx(), "ground:add:rise", r.rect);
+                    ui.label(theme::faint("0 — вровень; минус — ниже"));
+                });
+            }
+            ui.add_space(4.0);
+            ui.label("Какая земля:");
+            let (clicked, own) = crate::ui::newmap::ground_row(ui, "ground:add", 440.0, 88.0, 44.0, false, if u.own.is_some() { Some(crate::app::newmap::GROUNDS.len()) } else { Some(u.pick) }, u.own.as_deref(), lib.as_ref().map(|l| &l.vfs));
+            if let Some(resp) = own {
+                resp.on_hover_text("Свой материал: любой из окна материалов — игры, наборов или свой");
+            }
+            match clicked {
+                Some(crate::ui::newmap::GroundClick::Ready(k)) => {
+                    u.pick = k;
+                    u.own = None;
+                }
+                Some(crate::ui::newmap::GroundClick::Own) => crate::ui::matrow::ask("ground:add", |m| Action::GroundSel(crate::groundsel::GroundReq { op: "add_own".into(), material: Some(m), ..Default::default() })),
+                None => {}
+            }
+            if let Some(n) = &u.note {
+                let r = ui.label(egui::RichText::new(n.as_str()).color(theme::WARN));
+                theme::mark(ui.ctx(), "ground:add:note", r.rect);
             }
         });
-        let about = match u.place {
-            Place::Below | Place::Above => "Отдельный ярус: своя коробка неба над и под ним, от других ярусов зазор — игра не рисует один ярус из другого. Попасть туда — переходом между ярусами.",
-            _ => "Вплотную к выбранной земле, край к краю, на её высоте; небо вокруг вырастет.",
-        };
-        ui.label(theme::faint(about));
-        ui.add_space(4.0);
-        for (a, label) in [(0usize, "Длина ↔"), (1, "Ширина ↕")] {
-            ui.horizontal(|ui| {
-                ui.add_sized([74.0, 22.0], egui::Label::new(label));
-                let r = ui.add(egui::DragValue::new(&mut u.size_m[a]).speed(0.25).range(9.0..=605.0).max_decimals(1).suffix(" м"));
-                theme::mark(ui.ctx(), format!("ground:add:size:{a}"), r.rect);
-                let n = squares_of(u.size_m[a]);
-                ui.label(theme::faint(format!("→ {} кусков, {}", n, crate::app::newmap::metres(n as f64 * TILE))));
-            });
-        }
-        if !u.place.tier() && u.place != Place::At {
-            ui.horizontal(|ui| {
-                ui.add_sized([74.0, 22.0], egui::Label::new("Выше на"));
-                let r = ui.add(egui::DragValue::new(&mut u.rise_m).speed(0.1).range(-200.0..=200.0).max_decimals(1).suffix(" м"));
-                theme::mark(ui.ctx(), "ground:add:rise", r.rect);
-                ui.label(theme::faint("0 — вровень; минус — ниже"));
-            });
-        }
-        ui.add_space(4.0);
-        ui.label("Какая земля:");
-        let (clicked, own) = crate::ui::newmap::ground_row(ui, "ground:add", 440.0, 88.0, 44.0, false, if u.own.is_some() { Some(crate::app::newmap::GROUNDS.len()) } else { Some(u.pick) }, u.own.as_deref(), lib.as_ref().map(|l| &l.vfs));
-        if let Some(resp) = own {
-            resp.on_hover_text("Свой материал: любой из окна материалов — игры, наборов или свой");
-        }
-        match clicked {
-            Some(crate::ui::newmap::GroundClick::Ready(k)) => {
-                u.pick = k;
-                u.own = None;
-            }
-            Some(crate::ui::newmap::GroundClick::Own) => crate::ui::matrow::ask("ground:add", |m| Action::GroundSel(crate::groundsel::GroundReq { op: "add_own".into(), material: Some(m), ..Default::default() })),
-            None => {}
-        }
-        if let Some(n) = &u.note {
-            let r = ui.label(egui::RichText::new(n.as_str()).color(theme::WARN));
-            theme::mark(ui.ctx(), "ground:add:note", r.rect);
-        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let b = ui.button(egui::RichText::new("Положить").strong());

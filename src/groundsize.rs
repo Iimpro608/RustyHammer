@@ -786,7 +786,9 @@ fn overlay(mut contexts: EguiContexts, u: Res<SizeUi>, ui: Option<Res<crate::ui:
     let ctx = contexts.ctx_mut()?;
     let zoom = st.zoom.max(0.1);
     let view = theme::work_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ground_size_grips")));
+    // under windows and panels, as the block grips are; only the tip of the one under the pointer goes on top
+    let grips = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("ground_size_grips"))).with_clip_rect(view);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("ground_size_tip")));
     let dragging = u.drag.map(|d| d.side);
     for (s, v) in &u.pts {
         let c = egui::pos2(v.x / zoom, v.y / zoom);
@@ -796,7 +798,7 @@ fn overlay(mut contexts: EguiContexts, u: Res<SizeUi>, ui: Option<Res<crate::ui:
         let on = u.hover == Some(*s) || dragging == Some(*s);
         let fill = if on { theme::ACCENT } else { egui::Color32::from_rgb(240, 190, 90) };
         let r = egui::Rect::from_center_size(c, egui::vec2(GRIP * 2.0, GRIP * 2.0));
-        painter.rect(r, 3.0, fill, egui::Stroke::new(1.5, egui::Color32::BLACK), egui::StrokeKind::Inside);
+        grips.rect(r, 3.0, fill, egui::Stroke::new(1.5, egui::Color32::BLACK), egui::StrokeKind::Inside);
         theme::mark(ctx, format!("ground:edge:{}", s.code()), r);
     }
     let Some(p) = &u.piece else { return Ok(()) };

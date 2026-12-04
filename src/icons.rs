@@ -64,6 +64,8 @@ icon_table! {
     GroundAll "act_ground_all" 18 "Выбрать всю землю";
     GroundMaterial "act_ground_material" 18 "Материал всей земли";
     GroundLay "act_ground_lay" 18 "Положить землю туда, где её нет";
+    GroundAdd "act_ground_add" 18 "Добавить землю: рядом или ярусом";
+    SkyPick "act_sky_pick" 18 "Выбрать небо карты";
     Group "act_group" 18 "Сгруппировать";
     Ungroup "act_ungroup" 18 "Разгруппировать";
     RandomYaw "act_random_yaw" 18 "Случайный поворот";

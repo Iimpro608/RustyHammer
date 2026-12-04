@@ -494,7 +494,8 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     let mut tab = TAB.lock().unwrap();
     let mut edit = card.clone();
     let (mut create, mut cancel) = (false, false);
-    egui::Window::new("Своя текстура из картинки").id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(500.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+    let title = if card.editing.is_some() { "Изменить свою текстуру" } else { "Своя текстура из картинки" };
+    egui::Window::new(title).id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(500.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
         theme::mark(ui.ctx(), "card:window", ui.max_rect());
         ui.horizontal(|ui| {
             let key = format!("img:{}", card.image.display());
@@ -523,24 +524,27 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         // only the choices scroll: «Создать» stays in sight on a small window
         let body = (theme::work_rect().height() - 300.0).max(160.0);
         let scroll = egui::ScrollArea::vertical().id_salt("card_body").max_height(body).auto_shrink([false, true]).show(ui, |ui| {
-            ui.label("Для чего");
-            ui.horizontal_wrapped(|ui| {
-                for (u, code, label, tip) in [
-                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
-                    (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
-                    (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
-                ] {
-                    let on = edit.usage == u;
-                    let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
-                    theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
-                    if b.on_hover_text(crate::cmds::fill(tip)).clicked() {
-                        edit.usage = u;
-                        if u == Use::Ground && edit.surface == "rock" {
-                            edit.surface = "dirt".into();
+            // what a made texture is for stays as it was: another use is another texture
+            if card.editing.is_none() {
+                ui.label("Для чего");
+                ui.horizontal_wrapped(|ui| {
+                    for (u, code, label, tip) in [
+                        (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
+                        (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
+                        (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
+                    ] {
+                        let on = edit.usage == u;
+                        let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
+                        theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
+                        if b.on_hover_text(crate::cmds::fill(tip)).clicked() {
+                            edit.usage = u;
+                            if u == Use::Ground && edit.surface == "rock" {
+                                edit.surface = "dirt".into();
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             if edit.usage == Use::Wall {
                 ui.add_space(6.0);
                 ui.label("Как ляжет на грань");
@@ -685,7 +689,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let ready = !edit.title.trim().is_empty() && (edit.usage != Use::Ground || edit.second.is_some());
-            let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new("Создать").size(16.0)).min_size(vec2(140.0, 36.0)));
+            let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new(if card.editing.is_some() { "Сохранить" } else { "Создать" }).size(16.0)).min_size(vec2(140.0, 36.0)));
             theme::mark(ui.ctx(), "card:create", b.rect);
             create = b.clicked();
             let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(15.0)).min_size(vec2(100.0, 36.0)));

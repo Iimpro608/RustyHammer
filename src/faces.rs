@@ -1287,6 +1287,16 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                     actions.push(a);
                 }
             }
+            // the picked face wears a texture made from a picture: its card opens again
+            if let Some(m) = v.material.as_ref().filter(|m| crate::content::can_edit(m)) {
+                let b = ui.button("Изменить свою текстуру…").on_hover_text("Открыть карточку текстуры выбранной грани: рельеф, блеск, свечение, звук шагов. Текстура поменяется везде, где лежит.");
+                theme::mark(ui.ctx(), "mat:edit_own", b.rect);
+                if b.clicked() {
+                    if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "edit_own", "material": m})) {
+                        actions.push(a);
+                    }
+                }
+            }
         });
         let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
         let pack = f.pack.clone();

@@ -26,6 +26,9 @@ pub struct TexNote {
     /// The picture is stretched once over a whole face when it is put on one.
     #[serde(default)]
     pub fit: bool,
+    /// How its card was set, to open the card again the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<super::import::Look>,
 }
 
 fn yes() -> bool {

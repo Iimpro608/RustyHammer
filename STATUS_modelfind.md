@@ -53,7 +53,11 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
 - `icons::tests::one_icon_one_function` walks the command table, the tool rows (a row with a mode is its own
   function, a plain row is its command), the tool groups and every «Проблемы» kind; one icon for two functions
   fails. Allowed with a reason (`SAME_FUNCTION`): «Выровнять» ×7, «Зеркально» ×2, «Расставить поровну» ×2 (axes of
-  one action), «Объекты игры» = its only tool, the catalogue. A stale allowance fails too.
+  one action), «Объекты игры» = its only tool, the catalogue, «Оптимизация» = «Что тяжёлое» (its command).
+  A stale allowance fails too, and so does a plain tool row whose icon is not its command's.
+- The same functions outside the tables got the new icons too: the build card (башня, клин, арка, править,
+  приставная), «Проём…» and «Наклейка…» chips, the optimisation panel, «Править при свете» and «Ровный»,
+  the Props/World tabs, the «С чего начать» forest and sky tiles, the «Оптимизация» mode.
 - `icons::tests::no_two_files_draw_the_same`: no two files byte-equal or with the same drawing body.
 - Found 21 icons serving more than one function (60 rows); 4 allowed, 17 resolved with 27 new drawings:
   tool_foliage, tool_ladder, tool_cutout, tool_decal, build_ramp, build_tower, build_arch, build_edit,
@@ -63,7 +67,9 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
   Three takes each, picked on a sheet at 16/24 px beside neighbours.
 - Not covered: the vector-only pairs drawn by one `paint_vector` arm (ToolBuild/BuildRoom,
   KindTerrain/ViewTerrain) have no files, so the file test does not see that they look alike; icons outside the four
-  tables (cards, menus, mechanisms) are not walked.
+  tables (cards, menus, modes, mechanisms) are not walked. Left as they were: «Готовый дом» and «Комната» share
+  build_room on the build card; lesson pictures are vector-only (the ladder/decal lesson shows the stairs);
+  `terrain.paint` uses the eyedropper. The file test compares text, not the rendered picture.
 
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,

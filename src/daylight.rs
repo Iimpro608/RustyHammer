@@ -115,7 +115,7 @@ fn switch(
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                 let items = [
-                    (Icon::GroupLight, "Править при свете", "Карта освещена ровно, всё видно. Только в вашем редакторе: на саму карту и игру не влияет"),
+                    (Icon::Daylight, "Править при свете", "Карта освещена ровно, всё видно. Только в вашем редакторе: на саму карту и игру не влияет"),
                     (Icon::Night, "Как в игре", "Свет самой карты — луна, фонари, туман и небо: так её увидит игрок"),
                 ];
                 let r = ui.scope(|ui| theme::segmented(ui, set, &items, if even { 0 } else { 1 }));

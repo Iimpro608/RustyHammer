@@ -43,9 +43,11 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
 - `newmap_addonpack.py`, game compilers and tools++: green.
 - Game on another disk (`WF_GAME_OTHER_DISK=1`, game compilers): `newmap_modelfind` and `newmap_addonpack`
   green both with the stand-in on the game's disk (23–38 ms) and with the VPKs copied (0.2–1.2 s); nothing left.
-- `assets_addons`, `assets_workshop`, `newmap_noproblems`: green. `newmap_workshop` on gm_construct_rainy: opens,
-  walk, save and reopen fine; the draft leaks after the walk moved a block (as pass 1 saw on other maps);
-  gm_bigcity not run (GPU slots).
+- `assets_addons`, `assets_workshop`, `newmap_noproblems`: green. `newmap_workshop` on gm_construct_rainy: the draft
+  leaked because the check moved a world block (4155, a wall slab): the untouched map builds clean (`--plain`), the
+  published dev build 0c57136 leaks the same way at the same hole. A chunky world block (4589) on the outer shell
+  leaked too, so the check now moves only `func_detail` blocks (never seal the map); with that the walk is clean
+  (block 18555 moved, draft built, no findings). gm_bigcity not run.
 
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,

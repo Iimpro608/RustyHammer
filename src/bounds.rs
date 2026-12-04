@@ -45,14 +45,14 @@ pub fn overlay() -> Option<([f64; 3], [f64; 3])> {
 
 #[derive(Clone, Debug, Default)]
 pub struct Info {
-    lo: [f64; 3],
-    hi: [f64; 3],
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
     sides: Vec<u64>,
-    mats: Vec<String>,
-    disp: bool,
+    pub mats: Vec<String>,
+    pub disp: bool,
 }
 
-fn parse(text: &str) -> Option<Info> {
+pub fn parse(text: &str) -> Option<Info> {
     let mut i = Info { lo: [f64::MAX; 3], hi: [f64::MIN; 3], ..Default::default() };
     let mut stack: Vec<String> = Vec::new();
     let mut name = String::new();
@@ -110,13 +110,42 @@ pub struct Tile {
     pub hi: [f64; 3],
 }
 
+impl Shell {
+    /// The slab brushes of the shell.
+    pub fn slab_ids(&self) -> Vec<u64> {
+        self.slabs.iter().map(|s| s.1).collect()
+    }
+
+    /// Point `p` lies inside the playable box.
+    pub fn holds(&self, p: [f64; 3]) -> bool {
+        (0..3).all(|a| p[a] >= self.lo[a] - EPS && p[a] <= self.hi[a] + EPS)
+    }
+}
+
+/// A thing in the map that is neither a sky box nor a ground square: a brush (by brush id) or a point entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub id: u64,
+    pub solid: bool,
+    /// Terrain that is not a square of the grid (drawn with «Новый рельеф», cliffs).
+    pub ground: bool,
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Found {
+    /// The biggest sky box: the map's main one, the one «Границы мира» moves.
     pub shell: Option<Shell>,
+    /// Every sky box of the map, the main one among them: a map with tiers has one per tier.
+    pub shells: Vec<Shell>,
     pub tiles: Vec<Tile>,
     pub material: String,
     /// Everything that is neither shell nor ground square.
     pub content: Option<([f64; 3], [f64; 3])>,
+    /// The same, one by one.
+    #[serde(skip)]
+    pub items: Vec<Item>,
     /// Farthest point of the map from the centre along any axis.
     pub reach: f64,
 }
@@ -146,6 +175,7 @@ pub fn find(doc: &Doc, cache: &mut InfoCache) -> Found {
     let mut floors: Vec<(u64, Info)> = Vec::new();
     let mut tiles: Vec<(Tile, String)> = Vec::new();
     let mut content = None;
+    let mut items = Vec::new();
     for (sid, owner) in doc.solids() {
         let Some(text) = doc.solid(sid) else { continue };
         let ver = doc.solid_ver(sid);
@@ -174,19 +204,23 @@ pub fn find(doc: &Doc, cache: &mut InfoCache) -> Found {
             continue;
         }
         grow(&mut content, i.lo, i.hi);
+        items.push(Item { id: sid, solid: true, ground: i.disp, lo: i.lo, hi: i.hi });
     }
-    for (_, e) in doc.points() {
+    for (id, e) in doc.points() {
         if let Some(o) = e.vec3("origin") {
             let p = o.map(f64::from);
             grow(&mut content, p, p);
+            items.push(Item { id, solid: false, ground: false, lo: p, hi: p });
         }
     }
-    let shell = shell_of(&sky, &floors);
-    // tool-only brushes that are not the shell are ordinary content
-    let in_shell = |id: u64| shell.as_ref().is_some_and(|s| s.slabs.iter().any(|x| x.1 == id));
+    let shells = shells_of(&sky, &floors);
+    let shell = shells.first().cloned();
+    // tool-only brushes that are not a shell are ordinary content
+    let in_shell = |id: u64| shells.iter().any(|s| s.slabs.iter().any(|x| x.1 == id));
     for (id, i) in sky.iter().chain(&floors) {
         if !in_shell(*id) {
             grow(&mut content, i.lo, i.hi);
+            items.push(Item { id: *id, solid: true, ground: false, lo: i.lo, hi: i.hi });
         }
     }
     let mut count: HashMap<&str, usize> = HashMap::new();
@@ -195,7 +229,7 @@ pub fn find(doc: &Doc, cache: &mut InfoCache) -> Found {
     }
     let material = count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|x| x.0.to_string()).unwrap_or_else(|| "NATURE/BLENDDIRTGRASS001A".into());
     let mut all = content;
-    if let Some(s) = &shell {
+    for s in &shells {
         let w = s.wall;
         grow(&mut all, s.lo.map(|v| v - w), s.hi.map(|v| v + w));
     }
@@ -203,7 +237,51 @@ pub fn find(doc: &Doc, cache: &mut InfoCache) -> Found {
         grow(&mut all, t.lo, t.hi);
     }
     let reach = all.map(|(l, h)| l.iter().chain(h.iter()).fold(0f64, |a, v| a.max(v.abs()))).unwrap_or(0.0);
-    Found { shell, tiles: tiles.into_iter().map(|t| t.0).collect(), material, content, reach }
+    Found { shell, shells, tiles: tiles.into_iter().map(|t| t.0).collect(), material, content, items, reach }
+}
+
+fn area(s: &Shell) -> f64 {
+    (s.hi[0] - s.lo[0]) * (s.hi[1] - s.lo[1])
+}
+
+fn touch(a: &Info, b: &Info) -> bool {
+    (0..3).all(|k| a.lo[k] <= b.hi[k] + EPS && b.lo[k] <= a.hi[k] + EPS)
+}
+
+/// The sky boxes among the tool brushes: sky slabs that touch make one group, each group with the nodraw floor
+/// touching it is tried as a box of its own.
+fn shells_of(sky: &[(u64, Info)], floors: &[(u64, Info)]) -> Vec<Shell> {
+    let mut group: Vec<usize> = (0..sky.len()).collect();
+    fn root(g: &mut [usize], mut i: usize) -> usize {
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    for a in 0..sky.len() {
+        for b in a + 1..sky.len() {
+            if touch(&sky[a].1, &sky[b].1) {
+                let (ra, rb) = (root(&mut group, a), root(&mut group, b));
+                group[ra] = rb;
+            }
+        }
+    }
+    let mut by: HashMap<usize, Vec<(u64, Info)>> = HashMap::new();
+    for i in 0..sky.len() {
+        let r = root(&mut group, i);
+        by.entry(r).or_default().push(sky[i].clone());
+    }
+    let mut out: Vec<Shell> = by
+        .into_values()
+        .filter_map(|g| {
+            let near: Vec<(u64, Info)> = floors.iter().filter(|(_, f)| g.iter().any(|(_, s)| touch(s, f))).cloned().collect();
+            shell_of(&g, &near)
+        })
+        .collect();
+    // the main box first, then from the top down
+    out.sort_by(|a, b| area(b).total_cmp(&area(a)).then(b.hi[2].total_cmp(&a.hi[2])));
+    out
 }
 
 /// Five sky slabs and a nodraw floor closing one box, as «Новая карта» makes them.
@@ -257,6 +335,23 @@ fn shell_of(sky: &[(u64, Info)], floors: &[(u64, Info)]) -> Option<Shell> {
     Some(Shell { lo: [olo[0] + wall, olo[1] + wall, olo[2]], hi: ohi.map(|v| v - wall), wall, slabs })
 }
 
+/// The ground squares inside sky box `s`.
+pub fn tiles_of<'a>(f: &'a Found, s: &Shell) -> Vec<&'a Tile> {
+    f.tiles.iter().filter(|t| s.holds([(t.lo[0] + t.hi[0]) / 2.0, (t.lo[1] + t.hi[1]) / 2.0, t.hi[2]])).collect()
+}
+
+/// The box of everything in sky box `s` but the ground squares.
+pub fn content_of(f: &Found, s: &Shell) -> Option<([f64; 3], [f64; 3])> {
+    let mut b = None;
+    for i in &f.items {
+        let mid = [(i.lo[0] + i.hi[0]) / 2.0, (i.lo[1] + i.hi[1]) / 2.0, (i.lo[2] + i.hi[2]) / 2.0];
+        if s.holds(mid) {
+            grow(&mut b, i.lo, i.hi);
+        }
+    }
+    b
+}
+
 fn snap(v: f64, step: f64) -> f64 {
     (v / step).round() * step
 }
@@ -276,6 +371,8 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
     let s = f.shell.as_ref()?;
     let far = ((LIMIT - s.wall) / TILE).floor() * TILE;
     let mut note = None;
+    let content = content_of(f, s);
+    let tiles = tiles_of(f, s);
     let mut out = Fit { lo: lo.map(|v| snap(v, TILE)), hi: hi.map(|v| snap(v, TILE)), top: snap(top, SKY_STEP), note: None };
     for a in 0..2 {
         if out.lo[a] < -far || out.hi[a] > far {
@@ -283,7 +380,7 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
         }
         out.lo[a] = out.lo[a].max(-far);
         out.hi[a] = out.hi[a].min(far);
-        if let Some((cl, ch)) = f.content {
+        if let Some((cl, ch)) = content {
             let need_lo = (cl[a] / TILE).floor() * TILE;
             let need_hi = (ch[a] / TILE).ceil() * TILE;
             if out.lo[a] > need_lo || out.hi[a] < need_hi {
@@ -296,8 +393,8 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
             out.hi[a] = out.lo[a] + TILE;
         }
     }
-    let ground_top = f.tiles.iter().map(|t| t.hi[2]).fold(s.lo[2], f64::max);
-    let things_top = f.content.map(|c| c.1[2]).unwrap_or(s.lo[2]);
+    let ground_top = tiles.iter().map(|t| t.hi[2]).fold(s.lo[2], f64::max);
+    let things_top = content.map(|c| c.1[2]).unwrap_or(s.lo[2]);
     let low = ((ground_top.max(things_top) + HEADROOM) / SKY_STEP).ceil() * SKY_STEP;
     let high = ((LIMIT - s.wall) / SKY_STEP).floor() * SKY_STEP;
     if out.top < low {
@@ -323,18 +420,19 @@ fn changes(doc: &mut Doc, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, Solid
         let t = crate::water::box_text(*sid, sides, a, z, mat, nl).replace(NODRAW, mat);
         out.push((*sid, Some(t), SolidOwner::World));
     }
-    if f.tiles.is_empty() {
+    let tiles: Vec<Tile> = tiles_of(f, s).into_iter().cloned().collect();
+    if tiles.is_empty() {
         return out;
     }
     let inside = |t: &Tile| t.lo[0] >= lo[0] - EPS && t.hi[0] <= hi[0] + EPS && t.lo[1] >= lo[1] - EPS && t.hi[1] <= hi[1] + EPS;
-    for t in &f.tiles {
+    for t in &tiles {
         if !inside(t) {
             out.push((t.id, None, SolidOwner::World));
         }
     }
-    let (z0, z1) = (f.tiles[0].lo[2], f.tiles[0].hi[2]);
-    let taken: std::collections::HashSet<(i64, i64)> = f.tiles.iter().map(|t| ((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64)).collect();
-    let edge = Edge::of(doc, f);
+    let (z0, z1) = (tiles[0].lo[2], tiles[0].hi[2]);
+    let taken: std::collections::HashSet<(i64, i64)> = tiles.iter().map(|t| ((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64)).collect();
+    let edge = Edge::of(doc, &tiles, &f.material);
     let (i0, i1) = ((lo[0] / TILE).round() as i64, (hi[0] / TILE).round() as i64);
     let (j0, j1) = ((lo[1] / TILE).round() as i64, (hi[1] / TILE).round() as i64);
     for i in i0..i1 {
@@ -358,23 +456,27 @@ fn changes(doc: &mut Doc, f: &Found, b: &Fit) -> Vec<(u64, Option<String>, Solid
 
 /// The ground as it was before the move: a new square at the edge carries the nearest edge's heights outward,
 /// so there is no step, and takes the material of the square it grows from.
-struct Edge {
+pub struct Edge {
     lo: [f64; 2],
     hi: [f64; 2],
     cells: HashMap<(i64, i64), (crate::terrain::Patch, String)>,
     power: u32,
+    /// Lightmap density of the old squares, kept by the new ones.
+    scale: u32,
 }
 
 impl Edge {
-    fn of(doc: &Doc, f: &Found) -> Edge {
-        let mut e = Edge { lo: [f64::MAX; 2], hi: [f64::MIN; 2], cells: HashMap::new(), power: 0 };
-        for t in &f.tiles {
+    /// The ground of squares `tiles`; `material` for a square whose own cannot be read.
+    pub fn of(doc: &Doc, tiles: &[Tile], material: &str) -> Edge {
+        let mut e = Edge { lo: [f64::MAX; 2], hi: [f64::MIN; 2], cells: HashMap::new(), power: 0, scale: 16 };
+        for t in tiles {
             for k in 0..2 {
                 e.lo[k] = e.lo[k].min(t.lo[k]);
                 e.hi[k] = e.hi[k].max(t.hi[k]);
             }
             let Some(text) = doc.solid(t.id) else { continue };
-            let mat = parse(text).and_then(|i| i.mats.into_iter().find(|m| !m.starts_with("TOOLS/"))).unwrap_or_else(|| f.material.clone());
+            e.scale = crate::app::newmap::light_scale_of(text);
+            let mat = parse(text).and_then(|i| i.mats.into_iter().find(|m| !m.starts_with("TOOLS/"))).unwrap_or_else(|| material.to_string());
             if let Some(p) = crate::terrain::patches_of(t.id, text).into_iter().next() {
                 e.power = e.power.max(p.power);
                 e.cells.insert(((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64), (p, mat));
@@ -396,13 +498,14 @@ impl Edge {
         self.cells.get(&((cx / TILE).floor() as i64, (cy / TILE).floor() as i64)).map(|c| (c, cx, cy))
     }
 
-    fn material(&self, at: [f64; 2]) -> Option<&str> {
+    pub fn material(&self, at: [f64; 2]) -> Option<&str> {
         self.near(at[0], at[1]).map(|(c, _, _)| c.1.as_str())
     }
 
-    /// The square 	ext (flat box, top side 0) as a displacement at the old ground's power, its heights taken
+    /// The square `text` (flat box, top side 0) as a displacement at the old ground's power, its heights taken
     /// straight across from the old edge.
-    fn square(&self, text: &str, id: u64, top: f64) -> Option<String> {
+    pub fn square(&self, text: &str, id: u64, top: f64) -> Option<String> {
+        let text = &crate::app::newmap::with_light_scale(text, self.scale);
         let flat = crate::disp_make::with_disp_rows(text, 0, self.power, None).ok()?;
         let p = crate::terrain::patches_of(id, &flat).into_iter().next()?;
         let d: Vec<f64> = p

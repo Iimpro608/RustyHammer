@@ -1820,8 +1820,16 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     }
     let pointer = ray.map(|r| r.0).filter(|_| !over_ui);
     let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
+    if crate::groundadd::input(world, ray.map(|r| r.1), left.0, esc, over_ui) {
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
+        return;
+    }
     if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
         // the label of what is under the cursor would cover the handles; theirs is drawn with them
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
+        return;
+    }
+    if crate::groundsize::input(world, pointer, ray.map(|r| r.0), left.0, left.1, left.2, esc) {
         world.resource_mut::<UiState>().overlay.hover = Vec::new();
         return;
     }
@@ -2982,6 +2990,12 @@ fn ui_system(
                         // the first frames with the sky are slow; without a word it looks like a hang
                         u.toast = Some(("Небо карты включается — несколько секунд вид может идти рывками".into(), std::time::Instant::now()));
                     }
+                }
+                let r = ui.button("Выбрать небо…").on_hover_text("Какое небо у карты: закат, облака, ночь");
+                theme::mark(ui.ctx(), "view:sky_pick", r.rect);
+                if r.clicked() {
+                    u.extra.cmds.push(Cmd::SkyPick);
+                    ui.close();
                 }
                 theme::section(ui, "На виде");
                 // the same states as the switches on the top bar; marks carry the state for the checks

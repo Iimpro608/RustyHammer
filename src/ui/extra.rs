@@ -254,6 +254,13 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::WorldPanel => {
             u.tab = if u.tab != super::Tab::World { super::Tab::World } else { super::Tab::Props };
         }
+        Cmd::SkyPick => {
+            u.tab = super::Tab::World;
+            drop(u);
+            if let Some(mut w) = world.get_resource_mut::<crate::world::WorldUi>() {
+                w.sky_pick = true;
+            }
+        }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),
         Cmd::ViewFront => u.extra.ortho.toggle(ortho::Axis::Front),
         Cmd::ViewSide => u.extra.ortho.toggle(ortho::Axis::Side),
@@ -888,7 +895,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     ui.separator();
                     if on_ground {
                         ui.separator();
-                        for c in [Cmd::GroundSelect, Cmd::GroundMaterial, Cmd::GroundDelete] {
+                        for c in [Cmd::GroundSelect, Cmd::GroundAdd, Cmd::GroundMaterial, Cmd::GroundDelete] {
                             close |= cmd_item(ui, icons, c, true, &mut out);
                         }
                     }

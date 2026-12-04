@@ -8,6 +8,11 @@ near a neighbour's top (770.5) takes that level. Save, restart: the block is exa
 Moving while dragging: with the arrow held, the right button held and moved turns the view, W flies, the
 wheel comes nearer; the drag goes on and the block lands where the pointer points from the new viewpoint.
 A plain right click drops the drag; with the setting off a right press drops it at once.
+
+Then, on a second block and wall: with a step of 64 the block is still caught from where the pointer is; a crate
+from the catalogue put down near the wall lies against it; a room's first corner lands on the wall's corner;
+the cut line pressed and held while the view flies is drawn to where the pointer now is, and the wheel moves
+the view; the shape cut stays in hand while the view turns and its release ends it.
 usage: stick_fly.py [scale]   (SB8_DIR / SB8_PORT pick the sandbox; it needs a project with no step stored)"""
 import os, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
@@ -21,6 +26,10 @@ A_LO, A_HI = [-8400, 11440, 649], [-8336, 11504, 713]
 WALL_LO, WALL_HI = [-8325.5, 11400, 649], [-8309.5, 11620, 760]
 # behind the block: its top is the level a raised corner takes
 BACK_LO, BACK_HI = [-8400, 11540, 649], [-8336, 11600, 770.5]
+# the second pair, for the parts after the first save: a block and a wall off whole units
+C_LO, C_HI = [-8800, 11440, 649], [-8736, 11504, 713]
+W2_LO, W2_HI = [-8725.5, 11400, 649], [-8709.5, 11620, 760]
+CRATE = 'models/props_junk/wood_crate001a.mdl'
 
 
 def until(what, f, secs=15):
@@ -134,6 +143,138 @@ def shown_x(e):
 def set_setting(e, k, v):
     e.call(cmd='settings', set={k: v})
     e.settle(4)
+
+
+def on_screen(e, p):
+    return px(e, p)[0]
+
+
+def held_fly(e):
+    """Turns the view and flies a little with the right button held; returns the camera before and after."""
+    c0 = cam_now(e)
+    e.inp({'press': 'right'}, {'wait': 2}, {'raw': [40, 0]}, {'wait': 2}, {'raw': [30, 10]}, {'wait': 3}, frames=4)
+    e.inp({'key_down': 'w'}, {'sleep': 150}, {'key_up': 'w'}, {'wait': 2}, {'release': 'right'}, {'wait': 4}, frames=6)
+    return c0, cam_now(e)
+
+
+def more(e):
+    """The parts said in words: a coarse step, a thing from the catalogue, a room's corner, the cut line and the
+    shape cut while the view moves. Blocks of their own, away from the first ones."""
+    global CAM
+    keep = dict(CAM)
+    CAM = dict(pos=[-8770, 11300, 800], ang=[35, 90])
+    c = e.call(cmd='brush', op='box', lo=C_LO, hi=C_HI)['created']
+    e.call(cmd='brush', op='box', lo=W2_LO, hi=W2_HI)['created']
+    e.call(cmd='brush', op='clear')
+    e.call(cmd='camera', **CAM)
+    e.settle(8)
+    frame(e, [(C_LO[0] + C_HI[0]) / 2, (C_LO[1] + C_HI[1]) / 2, C_HI[2]])
+
+    # 9. a step of 64: the block 1.5 short of the wall is still caught, from where the pointer is
+    step0 = e.call(cmd='view').get('grid')
+    e.call(cmd='view', grid=64)
+    e.settle(4)
+    pick(e, c)
+    (cue, _), _ = arrow_drag(e, c, 9)
+    lo, hi = until('the coarse-step move', lambda: (lambda b: b if b[1][0] != C_HI[0] else None)(bounds(e, c)), 10) or bounds(e, c)
+    check(hi[0] == W2_LO[0], f'step 64: the block still lies flush on the wall: {hi[0]} (wall {W2_LO[0]}), cue {cue}')
+    e.call(cmd='undo')
+    e.settle(6)
+    e.call(cmd='view', grid=step0 or 1)
+    e.call(cmd='brush', op='clear')
+    e.settle(4)
+
+    # 10. a thing from the catalogue put down 1.5 short of the wall lies against it
+    e.call(cmd='tool', name='place', model=CRATE)
+    e.settle(10)
+    y = 11560
+    p0 = on_screen(e, [W2_LO[0] - 21.5, y, C_LO[2]])
+    e.inp({'move': p0}, {'wait': 8}, frames=6)
+    cue = until('the crate ghost', lambda: (lambda s: s if (s or {}).get('words') else None)(e.ui().get('stick')), 8)
+    ghost = e.ui().get('ghost')
+    n0 = len(e.call(cmd='list', model=CRATE)['entities'])
+    e.inp({'click': 'left'}, {'wait': 6}, frames=8)
+    e.settle(6)
+    ents = sorted(e.call(cmd='list', model=CRATE)['entities'], key=lambda x: x['id'])
+    got = ents[-1].get('origin') if len(ents) > n0 else None
+    print('  crate', cue, ghost, got)
+    check(bool(cue) and any(k['axis'] == 0 and k['at'] == W2_LO[0] and k['how'] == 'Flush' for k in cue.get('catches', [])) and abs(cue['hi'][0] - W2_LO[0]) < 1e-3,
+          f'a thing from the catalogue lies against the wall: {cue}')
+    check(got is not None and ghost is not None and all(abs(got[k] - ghost[k]) < 0.01 for k in range(3)), f'and goes down where its ghost showed: {got} {ghost}')
+    e.key('Escape')
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+
+    # 11. a room's first corner on the wall's corner, from 1.5 units off
+    e.call(cmd='tool', name='build')
+    until('the build card', lambda: (e.ui().get('rects') or {}).get('seg:Комната'), 5)
+    r = (e.ui().get('rects') or {}).get('seg:Комната')
+    if r:
+        e.inp({'move': [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]}, {'wait': 3}, {'click': 'left'}, frames=6)
+    e.settle(6)
+    corner = [W2_LO[0] - 1.5, W2_LO[1] - 1.3, C_LO[2]]
+    q0 = on_screen(e, corner)
+    e.inp({'move': q0}, {'wait': 8}, frames=6)
+    sn = (e.call(cmd='house', op='info').get('snap') or {})
+    cue = e.ui().get('stick')
+    q1 = on_screen(e, [W2_LO[0] - 180, W2_LO[1] - 120, C_LO[2]])
+    e.inp({'press': 'left'}, {'wait': 3}, {'drag': {'to': q1, 'frames': 12}}, {'wait': 4}, frames=4)
+    dr = (e.call(cmd='house', op='info').get('drawing') or {})
+    print(e.shot('11_room'))
+    e.inp({'release': 'left'}, {'wait': 8}, frames=8)
+    e.settle(8)
+    print('  room', sn, dr, cue)
+    check(sn.get('p') == [W2_LO[0], W2_LO[1]] and (dr.get('start') == [W2_LO[0], W2_LO[1]]),
+          f'the room starts on the wall\'s corner: snap {sn}, drawing {dr}')
+    check(bool(cue) and {k['axis'] for k in cue.get('catches', [])} == {0, 1}, f'the corner cue names both lines: {cue}')
+    e.key('Escape')
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+
+    # 12. the cut line: pressed on the top, not moved, the view flown: the line is drawn to where the pointer
+    # now is; the wheel moves the view too
+    e.call(cmd='brush', op='select', brush=c)
+    e.call(cmd='tool', name='clip')
+    e.settle(8)
+    top = on_screen(e, [(C_LO[0] + C_HI[0]) / 2 - 20, (C_LO[1] + C_HI[1]) / 2, C_HI[2]])
+    e.inp({'move': top}, {'wait': 4}, {'press': 'left'}, {'wait': 4}, frames=4)
+    cam0, cam1 = held_fly(e)
+    e.inp({'wheel': 1}, {'wait': 4}, frames=6)
+    cam2 = cam_now(e)
+    cl0 = e.ui().get('cutline') or {}
+    e.inp({'release': 'left'}, {'wait': 6}, frames=6)
+    e.settle(6)
+    cl = e.ui().get('cutline') or {}
+    print('  cut line', cam0, cam1, cam2, cl0, cl)
+    check(cam1.get('ang') != cam0.get('ang') and cam2.get('pos') != cam1.get('pos'), f'the view turned and the wheel moved it while the line was held: {cam0} {cam1} {cam2}')
+    check(cl.get('stage') == 2 and cl.get('a') and cl.get('b') and cl['a'] != cl['b'], f'the line runs from the press to where the pointer is after flying: {cl}')
+    e.key('Escape')
+    e.key('Escape')
+    e.settle(4)
+    e.call(cmd='camera', **CAM)
+    e.settle(6)
+
+    # 13. the shape cut: drawn out from the middle, the view turned meanwhile, released: the shape is made
+    e.call(cmd='brush', op='select', brush=c)
+    e.call(cmd='tool', name='shapecut')
+    e.settle(8)
+    mid = on_screen(e, [(C_LO[0] + C_HI[0]) / 2, (C_LO[1] + C_HI[1]) / 2, C_HI[2]])
+    e.inp({'move': mid}, {'wait': 4}, {'press': 'left'}, {'wait': 3}, {'drag': {'to': [mid[0] + 25, mid[1]], 'frames': 8}}, {'wait': 4}, frames=4)
+    s0 = e.ui().get('shape') or {}
+    cam0, cam1 = held_fly(e)
+    s1 = e.ui().get('shape') or {}
+    e.inp({'release': 'left'}, {'wait': 6}, frames=6)
+    e.settle(6)
+    s2 = e.ui().get('shape') or {}
+    print('  shape', s0.get('centre'), s0.get('pointer'), s1.get('centre'), s1.get('pointer'), s2)
+    check(cam1.get('ang') != cam0.get('ang'), f'the view turned while the shape was drawn: {cam0} {cam1}')
+    check(s0.get('centre') is not None and s1.get('centre') == s0.get('centre'), f'the shape stayed in hand while the view moved: {s0.get("centre")} {s1.get("centre")}')
+    check(s2.get('centre') is None and (s2.get('preview') or s2.get('outline') or s2.get('why')), f'the release ends the drawing: {s2}')
+    e.key('Escape')
+    e.key('Escape')
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    CAM = keep
 
 
 install_copy(os.environ.get('STEP_EXE') or BUILT)
@@ -288,6 +429,9 @@ try:
     e.key('Escape')
     e.settle(4)
     final = bounds(e, a)
+    more(e)
+    e.call(cmd='camera', **CAM)
+    e.settle(6)
     time.sleep(2.5)
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=10)
     until('saved', lambda: not e.call(cmd='status').get('unsaved'), 90)

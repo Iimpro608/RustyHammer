@@ -48,6 +48,9 @@ struct Press {
     at: Vec2,
     tilt: f64,
     stage: u8,
+    /// The view at the press: flown or turned meanwhile, the pointer has moved over the face though it
+    /// stands still in the window.
+    view: Option<Transform>,
 }
 
 /// One block the plane crosses: its two halves and their edges.
@@ -84,6 +87,11 @@ pub struct CutUi {
 }
 
 impl CutUi {
+    /// The left button is down on the line.
+    pub fn held(&self) -> bool {
+        self.press.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.a.is_some()
     }
@@ -245,14 +253,15 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
     }
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         let tilt = world.resource::<UiState>().cutl.tilt;
-        world.resource_mut::<UiState>().cutl.press = Some(Press { at: screen, tilt, stage });
+        let view = super::flyhold::view(world);
+        world.resource_mut::<UiState>().cutl.press = Some(Press { at: screen, tilt, stage, view });
         match stage {
             0 => match pick_face(world, o, d) {
                 Some(Ok((f, p))) => {
                     let q = snap(f.plane.uv(p), step);
                     let mut u = world.resource_mut::<UiState>();
                     u.cutl.reset();
-                    u.cutl.press = Some(Press { at: screen, tilt: 0.0, stage: 0 });
+                    u.cutl.press = Some(Press { at: screen, tilt: 0.0, stage: 0, view });
                     u.cutl.face = Some(f);
                     u.cutl.a = Some(q);
                     u.cutl.pointer = Some(q);
@@ -276,7 +285,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
     let press = world.resource::<UiState>().cutl.press;
     // the pointer runs in window pixels, the distances above are interface points
     let zoom = world.resource::<UiState>().zoom.max(0.1);
-    let moved = press.is_some_and(|p| p.at.distance(screen) / zoom > DRAG_PX);
+    let flown = press.is_some_and(|p| p.stage == 0 && super::flyhold::moved(world, p.view));
+    let moved = press.is_some_and(|p| p.at.distance(screen) / zoom > DRAG_PX) || flown;
     if buttons.pressed(MouseButton::Left) && moved {
         if let Some(p) = press.filter(|p| p.stage == 2) {
             let raw = p.tilt + ((p.at.y - screen.y) / zoom) as f64 * TILT_PER_PX;

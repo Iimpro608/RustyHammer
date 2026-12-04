@@ -297,6 +297,9 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             _ => None,
         },
     };
+    // turned away from the face while drawing: the outline keeps the last point on it, and the release
+    // still ends the drag there
+    let here = here.or_else(|| world.resource::<UiState>().shape.centre.and(world.resource::<UiState>().shape.pointer));
     world.resource_mut::<UiState>().shape.pointer = here;
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         let drawing_points = kind == Kind::Points && face.is_some() && !world.resource::<UiState>().shape.points.is_empty();

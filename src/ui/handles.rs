@@ -225,6 +225,9 @@ pub struct Drag {
     copy: bool,
     /// Alt still held from that press: it lifts only once let go and pressed again.
     alt_from_press: bool,
+    /// The move as the pointer has it, before the step: neighbours are looked for from here, so one is
+    /// caught whatever the step.
+    free: Vec3,
 }
 
 enum Target {
@@ -772,6 +775,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         against: false,
         copy: false,
         alt_from_press: false,
+        free: Vec3::ZERO,
     };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
@@ -852,6 +856,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         Part::Z if d.by_px.is_some() => {
             let (p0, unit, dir) = d.by_px.unwrap();
             let mut v = (p - p0).dot(dir) * unit;
+            d.free = Vec3::Y * v;
             if snap_on {
                 v = on_grid(abs, d.pivot.y, v, grid);
             }
@@ -861,6 +866,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             let i = AXES.iter().position(|a| *a == d.part).unwrap();
             if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
                 let mut v = s - d.s0;
+                d.free = axis(i) * v;
                 if snap_on {
                     v = on_grid(abs, d.pivot.dot(axis(i)), v, grid);
                 }
@@ -870,6 +876,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         Part::XY | Part::XZ | Part::YZ => {
             if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
                 let mut t = h - d.anchor;
+                d.free = t;
                 if snap_on {
                     t = Vec3::new(on_grid(abs, d.pivot.x, t.x, grid), on_grid(abs, d.pivot.y, t.y, grid), on_grid(abs, d.pivot.z, t.z, grid));
                 }
@@ -891,12 +898,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                 }
                 if let Some((p0, unit, dir)) = d.by_px {
                     let mut v = (p - p0).dot(dir) * unit;
+                    d.free = d.base + Vec3::Y * v;
                     if snap_on {
                         v = snap(v, grid);
                     }
                     d.t = d.base + Vec3::Y * v;
                 } else if let Some(s) = axis_param(ray, d.pivot + d.base, Vec3::Y) {
                     let mut v = s - d.s0;
+                    d.free = d.base + Vec3::Y * v;
                     if snap_on {
                         v = snap(v, grid);
                     }
@@ -922,6 +931,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                         }
                     }
                     let mut t = d.base + m;
+                    d.free = t;
                     if snap_on {
                         t.x = on_grid(abs, d.pivot.x, t.x, grid);
                         t.z = on_grid(abs, d.pivot.z, t.z, grid);
@@ -1081,11 +1091,15 @@ fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     let t = to_source(d.t).map(|v| v as f64);
     let t = if blocks { t.map(f64::round) } else { t };
     // a press that has not moved yet must not pull anything onto a wall
-    if t.iter().all(|v| v.abs() < 1e-6) {
+    if t.iter().all(|v| v.abs() < 1e-6) && to_source(d.free).iter().all(|v| v.abs() < 0.5) {
         crate::stick::clear();
         return;
     }
-    let (lo, hi) = ([0, 1, 2].map(|k| lo0[k] + t[k]), [0, 1, 2].map(|k| hi0[k] + t[k]));
+    // looked for from where the pointer is; an axis that catches nothing keeps its step
+    let free = to_source(d.free).map(|v| v as f64);
+    let free = if blocks { free.map(f64::round) } else { free };
+    let free = [0, 1, 2].map(|k| if axes.contains(&k) { free[k] } else { t[k] });
+    let (lo, hi) = ([0, 1, 2].map(|k| lo0[k] + free[k]), [0, 1, 2].map(|k| hi0[k] + free[k]));
     let mid = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, ((lo[2] + hi[2]) / 2.0) as f32]));
     let Some(reach) = crate::stick::reach_in(world, mid) else { return };
     let mut sides = [[false; 2]; 3];
@@ -1096,12 +1110,12 @@ fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     let planes = crate::stick::around(b, lo, hi, &skip);
     let ground = sides[2][0].then(|| b.ground_z((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2] + reach.max(8.0), reach.max(64.0), &skip)).flatten();
     let (by, caught) = crate::stick::snap(&planes, lo, hi, sides, reach, ground);
-    let (lo1, hi1) = ([0, 1, 2].map(|k| lo[k] + by[k]), [0, 1, 2].map(|k| hi[k] + by[k]));
+    let mv = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { free[k] + by[k] } else { t[k] });
+    let (lo1, hi1) = ([0, 1, 2].map(|k| lo0[k] + mv[k]), [0, 1, 2].map(|k| hi0[k] + mv[k]));
     crate::stick::show(caught.clone(), lo1, hi1);
     if caught.is_empty() {
         return;
     }
-    let mv = [0, 1, 2].map(|k| t[k] + by[k]);
     d.t = Vec3::from_array(crate::scene::to_bevy32(mv.map(|v| v as f32)));
     if blocks {
         crate::stick::set_move(Some(mv));

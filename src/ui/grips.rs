@@ -65,6 +65,9 @@ pub struct GripDrag {
     /// Laid on a neighbour's face: the exact distance of a side, the exact move of corners, Source.
     fine: Option<f64>,
     fine_off: Option<[f64; 3]>,
+    /// The pull and the corner move as the pointer has them, before the step.
+    free_dist: f32,
+    free_off: Vec3,
 }
 
 #[derive(Default)]
@@ -266,14 +269,16 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
                 Kind::Face(_) | Kind::Stretch(_) => match d.head_on {
                     Some((p0, upp)) => {
                         let p = ray.map(|r| r.0).unwrap_or(p0);
-                        d.dist = (((p0.y - p.y) * upp) / grid).round() * grid;
+                        d.free_dist = (p0.y - p.y) * upp;
+                        d.dist = (d.free_dist / grid).round() * grid;
                     }
                     None => {
                         // measured from where the press met the line: the press is up to a reach away from
                         // the grip's centre, and a plain click must not move the face a grid step
                         if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
                             let t0 = *d.t0.get_or_insert(t);
-                            d.dist = ((t - t0) / grid).round() * grid;
+                            d.free_dist = t - t0;
+                            d.dist = (d.free_dist / grid).round() * grid;
                         }
                     }
                 },
@@ -292,6 +297,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
                         } else {
                             step.y = 0.0;
                         }
+                        d.free_off = d.base + step;
                         d.off = d.base + (step / grid).round() * grid;
                     }
                 }
@@ -363,7 +369,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
     };
     // taken at the press: a quick hand is already a step further by the next frame
     let t0 = matches!(grip.kind, Kind::Face(_) | Kind::Stretch(_)).then(|| line_param(r, grip.center, grip.normal)).flatten();
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0, up: alt, head_on, refused: None, checked: None, fine: None, fine_off: None });
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0, up: alt, head_on, refused: None, checked: None, fine: None, fine_off: None, free_dist: 0.0, free_off: Vec3::ZERO });
     true
 }
 
@@ -388,7 +394,7 @@ fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
                 return;
             };
             // a press that has not moved yet must not pull the side onto a wall
-            if d.dist.abs() < 0.5 {
+            if d.dist.abs() < 0.5 && d.free_dist.abs() < 0.5 {
                 crate::stick::clear();
                 return;
             }
@@ -398,7 +404,8 @@ fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
             let Some((mut lo, mut hi)) = bx else { return };
             // a convex block's side facing straight along an axis is its extent that way
             let plane = if up { hi[k] } else { lo[k] };
-            let face = plane + sign * d.dist as f64;
+            // looked for from where the pointer is, so a neighbour is caught whatever the step
+            let face = plane + sign * (d.free_dist as f64).round();
             if up {
                 hi[k] = face;
             } else {
@@ -424,10 +431,11 @@ fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
         _ => {
             let Some(p0) = d.grip.src.first().copied() else { return };
             let s = to_source(d.off).map(|v| v.round() as f64);
-            if s == [0.0; 3] {
+            if s == [0.0; 3] && d.free_off.length() < 0.5 {
                 crate::stick::clear();
                 return;
             }
+            let s = to_source(d.free_off).map(|v| v.round() as f64);
             let p = [p0[0] + s[0], p0[1] + s[1], p0[2] + s[2]];
             let mut sides = [[false; 2]; 3];
             for k in if d.up { &[2][..] } else { &[0, 1][..] } {

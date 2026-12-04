@@ -2015,12 +2015,11 @@ fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option
         Err(e) => {
             let mut s = st.lock().unwrap();
             s.lines.push(format!("программы игры не увидят свои материалы и модели карты: {e}"));
-            // a hard link cannot cross disks: with the game on another disk than the temporary folder and the
-            // output folder the stand-in is not made, and every model of an addon package goes missing
-            s.notes.push(
-                "Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты могут не попасть в карту. Чаще всего так бывает, когда игра стоит на другом диске: укажите в «Настройки сборки» папку сборки на том же диске, что и игра, и соберите снова."
-                    .into(),
-            );
+            // every place was tried, the last one copying the game's VPKs: what is left is a full or locked disk
+            s.notes.push(format!(
+                "Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты могут не попасть в карту. Ей нужен примерно 1 ГБ свободного места во временной папке ({}). Освободите место и соберите снова.",
+                std::env::temp_dir().display()
+            ));
             None
         }
     }

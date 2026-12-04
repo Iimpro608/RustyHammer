@@ -21,10 +21,18 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
   words «её файла нет ни в игре». Now «Проблемы» lists it per thing (`no_model`, marker in the view, which file and
   «из дополнения «…»»), «Проверить карту» has a row (`broken_model`), and after a build vbsp's line about a model
   the editor reads says what is wrong with it (`refused_model`).
-- The stand-in fails when the game is on another disk than %TEMP% and the build folder (VPK hard links cannot cross
-  disks; a gameinfo line to the VPK is ignored by GMod's vbsp — tested). Not fixable without writing on the game's
-  disk; the build window now says so and what to do (build folder on the game's disk).
-
+- The stand-in failed when the game is on another disk than %TEMP% and the build folder (VPK hard links cannot
+  cross disks; a gameinfo line to the VPK is ignored by GMod's vbsp — tested). `gameview::make` now tries, in
+  order: %TEMP%/rh_gameview; `<Steam library>/rh_gameview` (beside `steamapps`, outside the game's tree);
+  `<game disk root>/rh_gameview`; the build's work folder; and last %TEMP% with the VPKs copied. Junctions cross
+  disks without admin rights, so only the VPKs need the same disk. A folder of ours on the game's disk is made
+  only when reached and removed with the stand-in. The build window's note is left for when every way fails
+  (full disk), and says so.
+  Costs here (SSD, GMod's 6 VPKs, 888 MB): hard links 20 ms, 20 junctions 38 ms, whole stand-in 38 ms;
+  copying the VPKs 1.1 s (warm cache, same disk; from a hard disk expect ~10 s) and 0.9 GB free in %TEMP%.
+  Checks on a one-disk machine: `WF_GAME_OTHER_DISK=1` refuses links everywhere but on the game's disk,
+  `WF_GAME_DISK_DIR` stands for the folders there; `nmlib.other_disk_checks()` asserts where each stand-in went
+  (`WF_STANDIN_WANT=near|copy`) and that nothing is left.
 - A loose .mdl whose .vvd / .vtx come from a package: parts are unpacked one by one, not by the .mdl's origin.
 
 ## Checks
@@ -37,7 +45,9 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,
   only `.sw.vtx`, refused even with `.dx90.vtx`): the words now say «на месте, но программа сборки её не приняла».
-- The cross-disk case could not be reproduced: this machine has one disk.
+- A real second disk: this machine has one; the other-disk path is run through the switch above. Whether a
+  Steam library root or a disk root takes a new folder without admin rights is not tried on a real D:
+  (the copy covers both refusing).
 - `no_model` is skipped while only the project folder and library packs are loaded (`file_count()` counts the
   game's index); a marker stays until the next rescan after a missing part is added.
 - A model named `x.mdl.mdl`: `model_gap` names `x.vvd`. An addon that shadows a stock path is said «из игры».

@@ -88,10 +88,11 @@ try:
     check((ui.get('shape') or {}).get('preview', 0) > 0, f'a hole put down shows its pieces: {(ui.get("shape") or {}).get("preview")}')
     check(ui.get('tool_row') == 'tool.hole', f'the tile lit is «Отверстие»: {ui.get("tool_row")}')
     check((ui.get('keys_now') or {}).get('state') == 'hole', f'the key panel speaks of the hole: {ui.get("keys_now")}')
-    # «Вырезать форму…» from the card: the hole put down is set aside, not shown under the other way, and
-    # comes back as it was when «Отверстие» is taken again
+    # «Своя форма» on the row of ways: the hole put down is set aside, not shown under the other way, and
+    # comes back as it was when «Отверстие» is taken again (the block's own buttons are below the cut's
+    # settings by then, past the bottom of the panel)
     hole_outline = shape_ui(e).get('outline')
-    e.click('brush:shapecut', frames=8)
+    e.click('cutkind:tool.shapecut', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.shapecut', 5)
     ui = e.call(cmd='ui')
     s = ui.get('shape') or {}
@@ -101,18 +102,18 @@ try:
     e.inp({'move': [a[0] + 5, a[1] + 5]}, {'wait': 3}, {'move': a}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': b, 'frames': 14}}, {'wait': 4}, {'release': 'left'}, frames=8)
     F.until(lambda: (shape_ui(e).get('preview') or 0) > 0, 5)
     check((shape_ui(e).get('preview') or 0) > 0, f'a shape put down in «Вырезать форму»: {shape_ui(e).get("preview")}')
-    e.click('brush:hole', frames=8)
+    e.click('cutkind:tool.hole', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.hole', 5)
     s = shape_ui(e)
     check(s.get('hole') is True and s.get('outline') == hole_outline and s.get('placed') and (s.get('preview') or 0) > 0,
           f'back in «Отверстие» its own hole is there as it was left: {s.get("outline") == hole_outline} {s.get("placed")} {s.get("preview")}')
-    e.click('brush:shapecut', frames=8)
+    e.click('cutkind:tool.shapecut', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.shapecut', 5)
     s = shape_ui(e)
     check(s.get('hole') is False and s.get('placed') and (s.get('preview') or 0) > 0, f'and «Вырезать форму» keeps its own shape too: {s.get("placed")} {s.get("preview")}')
     e.key('Escape', frames=6)
     check(not shape_ui(e).get('outline'), 'Esc drops the shape')
-    e.click('brush:hole', frames=8)
+    e.click('cutkind:tool.hole', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.hole', 5)
     check(shape_ui(e).get('outline') == hole_outline, 'and only the shape: the hole is still there')
     check(e.status()['undo'] == u0 and text(e, W1) == text_w1, 'switching cut nothing')

@@ -52,12 +52,13 @@ try:
             ctrl_tab()
             if key == 'wf' and not times['wf']:
                 # over a second: the window has to say it is busy, not look frozen
-                t1, mid = time.time(), {}
-                while time.time() - t1 < 3 and not mid.get('loading'):
-                    mid = ed.call(cmd='tabs', op='state')
-                marks = ((ed.ui() or {}).get('rects') or {}) if mid.get('loading') else {}
+                # only `status` and a window shot are answered while a load runs: the frame is the proof
+                t1, busy = time.time(), False
+                while time.time() - t1 < 3 and not busy:
+                    busy = not ed.call(cmd='status').get('loaded', True)
                 ed.shot('switching_to_wf')
-                check(mid.get('loading') and 'tab:opening' in marks, f'while Widows Field loads the strip says «Открываю…» ({sorted(k for k in marks if k.startswith("tab"))})')
+                still = not ed.call(cmd='status').get('loaded', True)
+                check(busy and still, f'the frame of the switch is taken while Widows Field loads (look for «Открываю…» on the strip): {busy}, {still}')
             s, wall = on_screen(path)
             ed.settle(4)
             sw = ed.call(cmd='tabs', op='state').get('last_switch_s')

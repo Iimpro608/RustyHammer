@@ -17,6 +17,18 @@ const MARGIN: f32 = 6.0;
 pub const TOOLS: &str = "tools";
 pub const SIDE: &str = "side";
 
+static DRIVEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells whether the editor runs with a control port; an unset setting means off then.
+pub fn set_driven(port: bool) {
+    DRIVEN.store(port, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether panels fade, from the setting: unset — on, except under a control port.
+pub fn on(setting: Option<bool>) -> bool {
+    setting.unwrap_or_else(|| !DRIVEN.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[derive(Clone, Copy, Default)]
 struct State {
     /// Where the panel was last drawn, in points.
@@ -92,4 +104,20 @@ pub fn json(ctx: &Context) -> serde_json::Value {
 /// Fill of a panel frame at opacity `a`.
 pub fn fill(c: egui::Color32, a: f32) -> egui::Color32 {
     if a >= 1.0 { c } else { c.gamma_multiply(a) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_is_on_except_under_the_port() {
+        set_driven(false);
+        assert!(on(None));
+        set_driven(true);
+        assert!(!on(None));
+        assert!(on(Some(true)));
+        assert!(!on(Some(false)));
+        set_driven(false);
+    }
 }

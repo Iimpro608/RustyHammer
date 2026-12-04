@@ -3461,7 +3461,8 @@ fn ui_system(
     theme::mark(&ctx, "strip", tools_r.response.rect);
     // panels over the map step back while the pointer is elsewhere; a lesson step keeps them up, since it may
     // point into them
-    let fade_on = settings.fade_panels.unwrap_or_else(|| cli.control_port.is_none());
+    fade::set_driven(cli.control_port.is_some());
+    let fade_on = fade::on(settings.fade_panels);
     let fade_hold = crate::lessons::pointing(&ctx);
     {
         let mut run = Vec::new();

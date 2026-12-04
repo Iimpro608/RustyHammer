@@ -300,7 +300,7 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             prop::switch(ui, &mark, &mut s.keys_panel, "");
         }
         "fade_panels" => {
-            let mut on = s.fade_panels.unwrap_or(true);
+            let mut on = super::fade::on(s.fade_panels);
             if prop::switch(ui, &mark, &mut on, "").changed() {
                 s.fade_panels = Some(on);
             }

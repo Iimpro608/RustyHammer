@@ -58,7 +58,7 @@ fn moving_pace(
     }
     *last = Some(Instant::now());
     // only what the camera draws: a moving texture taken off its last face still sits in the cache, one behind the camera moves nobody
-    let moving_ids: Vec<_> = mats.iter().filter(|(_, m)| m.params.motion.truncate() != Vec3::ZERO).map(|(id, _)| id).collect();
+    let moving_ids: Vec<_> = mats.iter().filter(|(_, m)| m.params.motion.truncate() != Vec3::ZERO || m.params.anim.x > 1.0).map(|(id, _)| id).collect();
     let moving = !moving_ids.is_empty() && shown.iter().any(|(h, v)| v.get() && moving_ids.contains(&h.0.id()));
     let want = UpdateMode::reactive(if moving { MOVING_WAIT } else { FOCUSED_WAIT });
     if settings.focused_mode != want {

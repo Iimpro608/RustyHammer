@@ -544,7 +544,9 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             });
         });
         if let Some((w, h)) = card.size {
-            let (tw, th) = (crate::content::vtf::target_side(w), crate::content::vtf::target_side(h));
+            // an animation keeps its frames smaller: each is a whole texture in the map
+            let side = if card.anim.on && card.anim.count() > 1 { crate::content::vtf::anim_side } else { crate::content::vtf::target_side };
+            let (tw, th) = (side(w), side(h));
             let text = if (tw, th) == (w, h) {
                 format!("Картинка {w}×{h} — подходит как есть.")
             } else {
@@ -625,6 +627,9 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text(tip);
                 theme::mark(ui.ctx(), "card:glow", r.rect);
                 motion_choice(ui, &mut edit.motion);
+                if card.anim.offered() {
+                    anim_choice(ui, &mut edit);
+                }
             }
             if edit.usage == Use::Wall {
                 ui.add_space(4.0);
@@ -748,7 +753,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone);
+            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone, c.anim.fps) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone, edit.anim.fps);
             if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
@@ -763,9 +768,13 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.grain = edit.grain;
                 c.motion = edit.motion;
                 c.tone = edit.tone;
+                c.anim.fps = edit.anim.fps;
                 c.error = None;
             }
         }
+    }
+    if edit.anim.on != card.anim.on {
+        content::set_anim(card.id, edit.anim.on);
     }
     if create {
         push(&mut actions, json!({"cmd": "assets", "op": "create", "id": card.id}));
@@ -774,6 +783,39 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         push(&mut actions, json!({"cmd": "assets", "op": "cancel", "id": card.id}));
     }
     Ok(())
+}
+
+/// «Одна анимация»: whether the frames play, their pace and what they add to the map.
+fn anim_choice(ui: &mut egui::Ui, edit: &mut content::Card) {
+    ui.add_space(6.0);
+    let mut all = edit.anim.clone();
+    all.on = true;
+    let n = all.count();
+    let tip = if edit.anim.frames.is_empty() {
+        "Кадры картинки сменяют друг друга по кругу, как в ней самой: огонь, мигающая вывеска, экран"
+    } else {
+        "Картинки, перетащенные вместе, станут кадрами одной текстуры — по порядку имён файлов. Все должны быть одного размера"
+    };
+    let r = ui.checkbox(&mut edit.anim.on, format!("Одна анимация: {}", crate::names::count(n, "кадр", "кадра", "кадров"))).on_hover_text(tip);
+    theme::mark(ui.ctx(), "card:anim", r.rect);
+    if let (Some(note), None) = (&edit.note, &edit.copy_of) {
+        ui.add(egui::Label::new(egui::RichText::new(note).color(theme::WARN)).wrap());
+    }
+    if !edit.anim.on {
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        let s = ui.add(egui::Slider::new(&mut edit.anim.fps, content::ANIM_FPS_RANGE.0..=content::ANIM_FPS_RANGE.1).step_by(1.0).fixed_decimals(0));
+        theme::mark(ui.ctx(), "card:anim:fps", s.rect);
+        ui.label(theme::faint("кадров в секунду"));
+    });
+    if let Some((w, h)) = edit.size {
+        // DXT: half a byte a point, a whole one with transparency or glow; the smaller copies add a third
+        let per = if edit.alpha || edit.glow { 1.0 } else { 0.5 };
+        let bytes = (crate::content::vtf::anim_side(w) * crate::content::vtf::anim_side(h)) as f64 * per * 4.0 / 3.0 * n as f64;
+        ui.label(theme::faint(format!("Каждый кадр — целая текстура: добавит к карте около {}", content::mb(bytes as u64))));
+    }
 }
 
 /// The colour of a copy of a game texture; the sample at the top of the card shows it at once.

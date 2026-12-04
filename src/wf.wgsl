@@ -17,6 +17,7 @@ struct WfParams {
     extra: vec4<f32>,
     // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
     motion: vec4<f32>,
+    anim: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -232,6 +233,16 @@ fn heat(l: f32) -> vec3<f32> {
     return mix(c4, c5, (x - 0.8) / 0.2);
 }
 
+// an animated picture keeps its frames stacked top to bottom: wrap v inside one frame, then step down to the current one.
+// Half a texel off the frame's edges, so the filter never mixes in the next frame.
+fn framed(uv1: vec2<f32>, a: vec4<f32>, t: f32) -> vec2<f32> {
+    if (a.x <= 1.0) {
+        return uv1;
+    }
+    let f = floor(fract(t * a.y / a.x) * a.x);
+    let edge = 0.5 * a.x / f32(textureDimensions(t1).y);
+    return vec2<f32>(uv1.x, (clamp(fract(uv1.y), edge, 1.0 - edge) + f) / a.x);
+}
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = vec3<f32>(in.uv, 1.0);
@@ -246,7 +257,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         uv1 = vec2<f32>(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + vec2<f32>(0.5) + fract(p.motion.xy * globals.time);
     }
     let uv2 = vec2<f32>(dot(p.xf2a.xyz, uv), dot(p.xf2b.xyz, uv));
-    var c = textureSample(t1, s1, uv1);
+    // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
+    let n1 = max(p.anim.x, 1.0);
+    var c = textureSampleGrad(t1, s1, framed(uv1, p.anim, globals.time), dpdx(uv1) * vec2<f32>(1.0, 1.0 / n1), dpdy(uv1) * vec2<f32>(1.0, 1.0 / n1));
     let c2 = textureSample(t2, s2, uv2);
     // every sample and derivative before the first discard: they need all four pixels of a quad
     let relief = textureSample(t3, s3, uv1).rgb * 2.0 - vec3<f32>(1.0);

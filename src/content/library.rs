@@ -276,7 +276,12 @@ fn keep_sources(old: &Path, dst: &Path) -> bool {
                 continue;
             }
             let Ok(rel) = p.strip_prefix(old) else { continue };
-            let Ok(m) = p.with_extension("").strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
+            // the frames after an animation's first picture lie in «<texture>.frames/» and go with that texture
+            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames")) {
+                Some(d) => d.with_extension(""),
+                None => p.with_extension(""),
+            };
+            let Ok(m) = of.strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
             // a texture gone from either side is no match; one that would not read keeps the old folder
             let vtf = |root: &Path| match std::fs::read(root.join("materials").join(&m).with_extension("vtf")) {
                 Ok(b) => Ok(Some(b)),
@@ -1206,10 +1211,17 @@ mod tests {
         std::fs::create_dir_all(old.join("sources/m")).unwrap();
         std::fs::write(old.join("sources/m/a.png"), "pa").unwrap();
         std::fs::write(old.join("sources/m/b.png"), "pb").unwrap();
+        // the frames of an animation go with their texture
+        std::fs::create_dir_all(old.join("sources/m/a.frames")).unwrap();
+        std::fs::write(old.join("sources/m/a.frames/000.png"), "fa").unwrap();
+        std::fs::create_dir_all(old.join("sources/m/b.frames")).unwrap();
+        std::fs::write(old.join("sources/m/b.frames/000.png"), "fb").unwrap();
         assert!(keep_sources(&old, &new));
         assert_eq!(std::fs::read_to_string(new.join("sources/m/a.png")).unwrap(), "pa");
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/a.frames/000.png")).unwrap(), "fa");
         // b came back from the archive as another picture: its old source would make the old one again
         assert!(!new.join("sources/m/b.png").exists());
+        assert!(!new.join("sources/m/b.frames/000.png").exists());
         let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(new));
     }
 

@@ -409,6 +409,29 @@ def clear_stale(env, since=None):
 PORT_ONLY = {'WF_CHECK_INPUT_ONLY': '1'}
 
 
+def _real_maps():
+    home = os.environ.get('USERPROFILE') or os.path.expanduser('~')
+    return os.path.normcase(os.path.abspath(os.path.join(home, 'Documents', 'RustyHammer')))
+
+
+def maps_dir(env):
+    """Where an editor started with env puts new maps («Новая карта», lessons). Without WF_MAPS_DIR it would be the
+    owner's Documents/RustyHammer/maps, so a sandbox folder is chosen beside the sandbox's other data; with no
+    sandbox at all the check may not start an editor."""
+    d = env.get('WF_MAPS_DIR')
+    if not d:
+        base = env.get('WF_EDIT_DIR') or env.get('WF_DATA_DIR') or env.get('WF_AUTOSAVE_DIR')
+        lad = env.get('LOCALAPPDATA')
+        if not base and lad and not _owners(os.path.join(lad, 'RustyHammer')):
+            base = lad
+        if not base:
+            raise NotOurs('the editor would put new maps into Documents/RustyHammer: set WF_MAPS_DIR to the sandbox')
+        d = os.path.join(os.path.dirname(os.path.abspath(base)), 'maps')
+    if os.path.normcase(os.path.abspath(d)).startswith(_real_maps()):
+        raise NotOurs(f'WF_MAPS_DIR {d} is the owner\'s folder: a check keeps its maps in its sandbox')
+    return d
+
+
 def _env_of(popen, clear=True, watch=True):
     """Runs popen() with the port-only input flag added to its env; unless not clear, stale copies are cleared
     just before the real start. With watch, the editor ends itself once this process is gone."""
@@ -418,6 +441,7 @@ def _env_of(popen, clear=True, watch=True):
     def spy(*a, **kw):
         env = dict(kw.get('env') or os.environ)
         env.update({k: v for k, v in PORT_ONLY.items() if k not in env})
+        env['WF_MAPS_DIR'] = maps_dir(env)
         if watch:
             env.setdefault('WF_CHECK_PARENT', str(os.getpid()))
         kw['env'] = env

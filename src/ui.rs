@@ -3276,7 +3276,8 @@ fn ui_system(
     let cur_path = ed.as_ref().map(|e| e.doc.path.clone());
     let doc_dirty = ed.as_ref().is_some_and(|e| e.doc.is_dirty());
     let tabs_r = egui::Panel::top("tabs").exact_size(tabstrip::HEIGHT).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 })).show(&mut root, |ui| {
-        tabstrip::show(ui, &u.icons, cur_path.as_deref(), doc_dirty, !loaded.done, &mut actions);
+        let opening = session.opening.as_deref().filter(|_| !loaded.done);
+        tabstrip::show(ui, &u.icons, cur_path.as_deref(), doc_dirty, !loaded.done, opening, &mut actions);
     });
     tabstrip::ask_close(&ctx, &mut actions);
     let top_r = tabs_r;

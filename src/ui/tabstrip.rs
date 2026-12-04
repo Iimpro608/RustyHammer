@@ -14,7 +14,9 @@ use crate::tabs::{self, TabsReq};
 pub const HEIGHT: f32 = 30.0;
 const TITLE_MAX: f32 = 190.0;
 
-pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: bool, loading: bool, actions: &mut Actions) {
+/// `opening`: the map being loaded, while it loads — a big map takes a few seconds, and the strip says so.
+#[allow(clippy::too_many_arguments)]
+pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: bool, loading: bool, opening: Option<&Path>, actions: &mut Actions) {
     let list = tabs::list();
     egui::ScrollArea::horizontal().id_salt("tabs_strip").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
@@ -22,7 +24,8 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
             for (i, t) in list.iter().enumerate() {
                 let on = current.is_some_and(|c| same_path(c, &t.path));
                 let unsaved = if on { dirty } else { t.parked };
-                tab(ui, set, i, &t.title(), &t.path, on, unsaved, loading, actions);
+                let busy = opening.is_some_and(|o| same_path(o, &t.path));
+                tab(ui, set, i, &t.title(), &t.path, on, unsaved, busy, loading, actions);
             }
             ui.add_space(4.0);
             let r = theme::icon_button_sized(ui, set, Icon::TabNew, "Открыть ещё одну карту в новой вкладке", false, !loading, 24.0);
@@ -30,12 +33,21 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
             if r.clicked() {
                 actions.push(Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }));
             }
+            if let Some(o) = opening {
+                let name = o.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                ui.add_space(8.0);
+                let r = ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                    ui.label(egui::RichText::new(format!("Открываю {name}…")).color(TEXT_DIM).size(13.0));
+                });
+                theme::mark(ui.ctx(), "tab:opening", r.response.rect);
+            }
         });
     });
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, on: bool, unsaved: bool, loading: bool, actions: &mut Actions) {
+fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
     let font = FontId::proportional(13.0);
     let color = if on { TEXT } else { TEXT_DIM };
     let galley = ui.painter().layout_no_wrap(title.to_string(), font, color);
@@ -60,7 +72,9 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, on:
         p.hline(rect.left()..=rect.right(), rect.bottom() - 0.5, egui::Stroke::new(1.0, LINE));
     }
     let dot_rect = Rect::from_center_size(egui::pos2(rect.left() + pad + dot_w / 2.0, rect.center().y), vec2(8.0, 8.0));
-    if unsaved && !icons::paint(p, dot_rect, Icon::TabUnsaved, ACCENT, set) {
+    if busy {
+        egui::Spinner::new().size(10.0).color(ACCENT).paint_at(ui, dot_rect.expand(1.0));
+    } else if unsaved && !icons::paint(p, dot_rect, Icon::TabUnsaved, ACCENT, set) {
         p.circle_filled(dot_rect.center(), 3.5, ACCENT);
     }
     let text_rect = Rect::from_min_size(egui::pos2(rect.left() + pad + dot_w, rect.center().y - galley.size().y / 2.0), vec2(text_w, galley.size().y));

@@ -2518,7 +2518,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let doc_path = world.resource::<Editor>().doc.path.clone();
             let out = match (r.same, apply) {
                 (true, true) => {
-                    let n = crate::lay_back(world, "Восстановление несохранённого", crate::Changes { states: r.states, solids: r.solids, heads: r.heads, world: r.world })?;
+                    let n = crate::lay_back(world, "Восстановление несохранённого", crate::Changes { states: r.states, solids: r.solids, heads: r.heads, world: r.world, cordons: None })?;
                     crate::crashcopy::adopt(&r.file, &doc_path);
                     crate::wlog!("несохранённая работа восстановлена: {} изменений", n);
                     json!({"restored": n})

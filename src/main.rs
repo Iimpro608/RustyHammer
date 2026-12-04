@@ -1103,11 +1103,13 @@ pub struct Changes {
     /// Keys and outputs of brush entities, before and after.
     pub heads: Vec<(u64, doc::Head, doc::Head)>,
     pub world: Vec<(String, String)>,
+    /// The build areas' block as the copy has it, when it differs from the map's.
+    pub cordons: Option<Option<String>>,
 }
 
 impl Changes {
     pub fn count(&self) -> usize {
-        self.states.len() + self.solids.len() + self.heads.len() + self.world.len()
+        self.states.len() + self.solids.len() + self.heads.len() + self.world.len() + usize::from(self.cordons.is_some())
     }
 }
 
@@ -1156,7 +1158,8 @@ pub fn changes_between(auto: &doc::Doc, cur: &doc::Doc, world_kv: Vec<(String, S
         .filter_map(|(id, h)| cur.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
         .collect();
     let world = world_kv.into_iter().filter(|(k, v)| cur.world_key(k).as_deref() != Some(v.as_str())).collect();
-    Changes { states, solids, heads, world }
+    let cordons = Some(auto.cordons_text()).filter(|c| *c != cur.cordons_text());
+    Changes { states, solids, heads, world, cordons }
 }
 
 /// Puts changes worked out by [`changes_between`] over the open map as one undo step.
@@ -1177,16 +1180,44 @@ pub fn lay_back(world: &mut World, label: &str, c: Changes) -> Result<usize, Str
     for m in &mats {
         brushes::ensure_material(world, m);
     }
-    if !c.states.is_empty() || !c.solids.is_empty() {
-        editor::apply_mixed(world, label, c.states, c.solids)?;
+    let from = world.resource::<editor::History>().undo.len();
+    let r = (|| {
+        if !c.states.is_empty() || !c.solids.is_empty() {
+            editor::apply_mixed(world, label, c.states, c.solids)?;
+        }
+        if !c.heads.is_empty() {
+            editor::apply_full(world, label, Vec::new(), c.heads, None)?;
+        }
+        for (k, v) in c.world {
+            editor::apply_world_key(world, label, &k, v)?;
+        }
+        if let Some(after) = c.cordons {
+            let mut ed = world.resource_mut::<editor::Editor>();
+            let before = ed.doc.cordons_text();
+            ed.doc.set_cordons(after.clone());
+            ed.revision += 1;
+            world.resource_mut::<editor::History>().undo.push(editor::Group { label: label.to_string(), cordons: Some((before, after)), ..Default::default() });
+        }
+        Ok::<(), String>(())
+    })();
+    // whatever went in is one step: one Ctrl+Z takes all of it back
+    let mut h = world.resource_mut::<editor::History>();
+    if h.undo.len() > from + 1 {
+        let rest: Vec<editor::Group> = h.undo.drain(from + 1..).collect();
+        let g = &mut h.undo[from];
+        for r in rest {
+            g.changes.extend(r.changes);
+            g.solids.extend(r.solids);
+            g.forget.extend(r.forget);
+            g.world.extend(r.world);
+            g.heads.extend(r.heads);
+            g.shells.extend(r.shells);
+            if r.cordons.is_some() {
+                g.cordons = r.cordons;
+            }
+        }
     }
-    if !c.heads.is_empty() {
-        editor::apply_full(world, label, Vec::new(), c.heads, None)?;
-    }
-    for (k, v) in c.world {
-        editor::apply_world_key(world, label, &k, v)?;
-    }
-    Ok(n)
+    r.map(|()| n)
 }
 
 /// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),
@@ -1229,7 +1260,7 @@ pub fn check_autosave(world: &mut World) {
                 continue;
             }
         };
-        let Changes { states, solids, heads, world: world_keys } = changes_between(&auto, &ed.doc, id.world);
+        let Changes { states, solids, heads, world: world_keys, .. } = changes_between(&auto, &ed.doc, id.world);
         if states.is_empty() && solids.is_empty() && world_keys.is_empty() && heads.is_empty() {
             crashcopy::remove(&f.file);
             continue;

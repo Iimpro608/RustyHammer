@@ -324,6 +324,16 @@ const LINE_PX: f32 = 13.0;
 /// Inner margin of the column's frame and the gap between two columns.
 const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
+/// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards, the starter
+/// tiles of an empty map and the chip of hidden things.
+const CORNER: [(&str, egui::Order); 6] = [
+    ("keys_now", egui::Order::Middle),
+    ("lesson_card", egui::Order::Tooltip),
+    ("lesson_end", egui::Order::Foreground),
+    ("lesson_offer", egui::Order::Foreground),
+    ("starter_tiles", egui::Order::Middle),
+    ("hidden_chip", egui::Order::Middle),
+];
 
 #[derive(Clone, Copy)]
 enum Item {
@@ -484,10 +494,20 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let col_w = col_w.max(110.0);
     let work = theme::work_rect();
     let left = strip.right() + 4.0;
-    // the room over the 3D view, and from the top bar down to the status line
+    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them
+    let low = CORNER
+        .iter()
+        .filter_map(|(id, order)| {
+            let id = egui::Id::new(*id);
+            let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
+            r.filter(|r| shown && r.left() < left + col_w && r.top() > work.top() + LINE_H * 4.0)
+        })
+        .fold(work.bottom(), |b, r| b.min(r.top() - 4.0));
+    // the room over the 3D view, and from the top bar down to the status line or the cards
     let room_w = work.right().min(right) - left - 4.0 - 2.0 * PAD;
-    let room_h = (work.height() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
-    let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().max(1.0) as usize;
+    let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    // past three columns it reads as a sheet rather than a list: it scrolls instead
+    let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
     let tallest = |cols: &[Vec<Item>]| cols.iter().map(|c| c.iter().map(Item::h).sum::<f32>()).fold(0.0, f32::max);
     let mut cols = columns(&items, 1);
     while tallest(&cols) > room_h && cols.len() < fit {
@@ -497,7 +517,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let body_h = tallest(&cols);
     let scroll = body_h > room_h;
     let outer_h = body_h.min(room_h) + 2.0 * PAD;
-    let top = tile.top().min(work.bottom() - 4.0 - outer_h).max(work.top() + 4.0);
+    let top = tile.top().min(low - 4.0 - outer_h).max(work.top() + 4.0);
     let held = holding(tool, mode).map(|h| h.id);
     let code = open.code();
     let r = egui::Area::new(egui::Id::new("tool_group_row"))

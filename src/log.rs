@@ -163,7 +163,8 @@ pub fn ru(e: &str) -> String {
 /// For the status line: `ru`, and when no Russian wording is known the English text stays in the log only.
 pub fn ru_ui(e: &str) -> String {
     let t = ru(e);
-    if t.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')) {
+    // a mapped wording differs from the port's text; in the English interface it comes back already translated
+    if t != e || t.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')) {
         t
     } else {
         "действие не выполнено, подробности в журнале программы".into()

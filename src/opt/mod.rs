@@ -1243,13 +1243,16 @@ pub fn verdict_text(rep: &Report) -> String {
             rep.faces as f64 / 655.36
         );
     }
-    let mut s = format!("Больше всего занято: {} — {pct:.0} % предела движка.", m.title().to_lowercase());
+    // each sentence goes through the dictionary on its own: glued together they match no key, and the split
+    // at paint time cuts the keys' own dots and spaces off
+    use crate::lang::tr;
+    let mut s = tr(&format!("Больше всего занято: {} — {pct:.0} % предела движка.", m.title().to_lowercase())).into_owned();
     if let Some((_, p)) = top {
-        s += &format!(" Больше всех берёт «{}» — {} %.", title(p), format!("{:.1}", m.of(p) / m.limit() * 100.0).replace('.', ","));
+        s += &tr(&format!(" Больше всех берёт «{}» — {} %.", title(p), format!("{:.1}", m.of(p) / m.limit() * 100.0).replace('.', ",")));
         if m == Measure::Seams && p.world < p.solids.len() {
-            s += " Кнопка «Облегчить» в его строке уберёт эти швы из предела.";
+            s += &tr(" Кнопка «Облегчить» в его строке уберёт эти швы из предела.");
         } else if p.world * 2 > p.cost.brushes {
-            s += " Это мировые блоки: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.";
+            s += &tr(" Это мировые блоки: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.");
         }
     }
     s

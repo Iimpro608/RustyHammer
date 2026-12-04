@@ -356,6 +356,10 @@ impl UiState {
     }
 
 
+    pub(crate) fn refresh_card(&mut self) {
+        self.num.id = u64::MAX;
+    }
+
     /// Something is being carried by its handles.
     pub fn carrying(&self) -> bool {
         self.hd.drag.is_some()
@@ -511,7 +515,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .init_resource::<crate::objhist::GhostModel>()
-        .add_systems(Update, (crate::objhist::to_card.after(crate::objhist::observe), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
+        .add_systems(Update, (crate::objhist::to_card.after(crate::collab::client::observe_history), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
         .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, (crate::drop::on_close, close_requests).chain(), sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
@@ -1719,6 +1723,11 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     frame::top(world);
     keypanel::update(world);
     let tool = world.resource::<UiState>().tool.clone();
+    if crate::collab::client::viewer(world) && !matches!(tool, Tool::Select | Tool::Measure | Tool::Figure) {
+        modebar::put_down_edits(world);
+        crate::collab::client::viewer_refusal(world);
+        return;
+    }
     let place_model = match &tool {
         Tool::Place(m) => Some(m.clone()),
         _ => None,
@@ -2766,6 +2775,7 @@ fn sound_tidy(world: &mut World) {
 #[allow(clippy::too_many_arguments)]
 fn ui_system(
     mut contexts: EguiContexts,
+    mut collab: ResMut<crate::collab::client::Collab>,
     mut ui_st: ResMut<UiState>,
     mut actions: ResMut<Actions>,
     world_res: WorldRes,
@@ -2911,6 +2921,7 @@ fn ui_system(
                 ui.label(theme::faint("Мои закладки"));
                 let mut del = None;
                 for b in &u.extra.bookmarks {
+                    crate::lang::keep(&b.name);
                     ui.horizontal(|ui| {
                         if ui.button(&b.name).clicked() {
                             actions.push(Action::Bookmark { save: None, go: Some(b.name.clone()), delete: None });
@@ -4047,6 +4058,12 @@ fn ui_system(
         };
         let mut top = (world_ui.open && world_ui.zones_on).then(|| crate::zones::Top { list: crate::zones::list(ed), picked: crate::zones::selected(ed, &sel), w: &mut world_ui, listen: listen.as_deref() });
         ortho::windows(&ctx, u, &mut cx, cam_info, &mm, mm_tex, brush_boxes.as_deref().map(|b| (b.0.as_slice(), b.1.as_slice())).unwrap_or((&[], &[])), brush_set.as_deref(), view_rect, top.as_mut());
+        if collab.viewer() && u.extra.ortho.editing() {
+            u.extra.ortho.drop_drags();
+            if collab.refuse_viewer() {
+                modebar::say_ui(u, crate::collab::client::VIEWER_TEXT.into(), None);
+            }
+        }
         extra::palette(&ctx, u, &mut cx, ready);
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);

@@ -76,6 +76,12 @@ icon_table! {
     Redo "act_redo" 18 "Вернуть";
     Save "act_save" 18 "Сохранить";
     Build "act_build" 18 "Собрать тестовую карту";
+    ServerJoin "act_server_join" 22 "Онлайн: подключиться к постоянному серверу";
+    RoomJoin "act_room_join" 22 "Онлайн: войти в комнату друга";
+    Journal "act_journal" 18 "Кто что сделал";
+    PeopleAdmin "act_people_admin" 18 "Люди сервера и приглашения";
+    UploadMap "act_upload_map" 16 "Отправить карту на сервер";
+    Invite "act_invite" 14 "Пригласить";
     More "act_more" 18 "Ещё: редкие действия";
     Play "act_play" 14 "Прослушать звук";
     Stop "act_stop" 14 "Остановить звук";
@@ -1258,12 +1264,19 @@ mod tests {
         assert_eq!(have, super::readme(), "assets/icons/README is out of date: write icons::readme() to it");
     }
 
-    /// Every drawn icon rasterizes, every id has a drawing, and no drawing is left without an id.
+    /// A registered _a drawing can have _b and _c alternatives. They must rasterize too.
     /// Files starting with "_" (the contact sheet) are not icons.
     #[test]
     fn drawn_set_complete() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
         let ids: std::collections::HashSet<&str> = super::Icon::ALL.iter().map(|i| i.id()).collect();
+        let mut alternatives = std::collections::HashSet::new();
+        for id in &ids {
+            if let Some(base) = id.strip_suffix("_a") {
+                assert!(dir.join(format!("{id}.svg")).is_file(), "missing selected drawing: {id}");
+                alternatives.extend([format!("{base}_b"), format!("{base}_c")]);
+            }
+        }
         let mut bad = Vec::new();
         let mut extra = Vec::new();
         let mut have = std::collections::HashSet::new();
@@ -1276,7 +1289,7 @@ mod tests {
             if let Err(err) = super::load_svg(&std::fs::read(e.path()).unwrap(), super::RASTER) {
                 bad.push(format!("{name}: {err}"));
             }
-            if !ids.contains(id) {
+            if !ids.contains(id) && !alternatives.contains(id) {
                 extra.push(name.clone());
             }
             have.insert(id.to_string());

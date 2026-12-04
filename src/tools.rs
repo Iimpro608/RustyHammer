@@ -387,8 +387,7 @@ impl Groups {
 }
 
 pub fn groups_file(doc_path: &std::path::Path) -> PathBuf {
-    let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    doc_path.with_file_name(format!(".{stem}.wfgroups.json"))
+    crate::doc::groups_file(doc_path)
 }
 
 /// Groups of this file whose members still exist as the same thing.

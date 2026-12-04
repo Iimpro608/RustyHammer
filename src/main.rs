@@ -122,6 +122,7 @@ mod paint;
 mod autopaint;
 mod shapes;
 mod sky3d;
+mod slots;
 mod erosion;
 mod trail;
 mod texture;

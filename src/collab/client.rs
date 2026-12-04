@@ -616,7 +616,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
     match a {
         Undo | Redo => !crate::hidden::hide_step(world, matches!(a, Redo)),
         Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
-        Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
+        Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Slot { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
         CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
         Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) => true,
         Save { path } => path.is_none(),

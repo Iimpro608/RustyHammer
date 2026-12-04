@@ -123,8 +123,15 @@ try:
     check(until('B sees the hold', lambda: B.st()['held_by_others'].get('Аня'), 10) is not None, 'B sees what A holds')
     check(bool(until('label on B', lambda: B.rect('together:held:0'), 10)), '«занято: Аня» is drawn on the block in B')
     B.shot('6_held_label')
+    A.call(cmd='camera', pos=[32, -400, 160], ang=[15, 90])
+    A.settle(6)
     hd = until('handles', lambda: (A.call(cmd='ui').get('handles') or {}).get('tips'), 10)
-    tip = [t for t in hd if t][0]
+    v = A.call(cmd='ui')['view_rect']
+    # a tip the hand can reach: in the view and clear of the «Онлайн» panel over its right side
+    online = A.rect('together:panel') or [v[2], v[1], v[2], v[3]]
+    tip = next((t for t in hd if t and v[0] + 20 < t[0] < min(v[2], online[0]) - 140 and v[1] + 20 < t[1] < v[3] - 20), None) \
+        or [t for t in hd if t][0]
+    print(f'     drag from tip {tip} of {hd}, view {v}')
     A.inp({'move': tip}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [tip[0] + 120, tip[1]], 'frames': 12}}, {'wait': 4}, frames=3)
     mv = until('B sees the drag', lambda: B.st().get('moving'), 5)
     check(bool(mv), f'B gets A\'s drag while the mouse is down: {mv}')

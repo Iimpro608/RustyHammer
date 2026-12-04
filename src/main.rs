@@ -319,7 +319,7 @@ fn main() {
         // the shared-editing server alone: no window, no graphics, no data folder of its own
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|a| a == "--serve") {
-            std::process::exit(collab::server::run_headless(&args[1..]));
+            std::process::exit(collab::headless::run_headless(&args[1..]));
         }
         // read by the publishing and install scripts, which name their folders by it
         match args.first().map(String::as_str) {
@@ -610,6 +610,8 @@ fn main() {
     input::add(&mut app);
     collab::client::add(&mut app);
     collab::room::add(&mut app);
+    collab::content::add(&mut app);
+    collab::srvwin::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
         idle::add(&mut app);
@@ -658,7 +660,7 @@ fn main() {
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Update, drop::tick.after(actions::run_actions))
-        .add_systems(Update, objhist::observe.after(actions::run_actions).before(editor::trim_history))
+        .add_systems(Update, collab::client::observe_history.after(actions::run_actions).before(editor::trim_history))
         .add_systems(Last, objhist_on_exit.after(crate::drop::on_exit))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);

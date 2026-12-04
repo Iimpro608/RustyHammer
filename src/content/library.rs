@@ -188,7 +188,10 @@ pub fn rev() -> u64 {
 
 /// Enabled packs for the content index and the compilers: id, name, folder.
 pub fn mounted() -> Vec<(String, String, PathBuf)> {
-    packs().into_iter().filter(|p| p.m.on).map(|p| (p.id, p.m.name, p.dir)).collect()
+    let mut on: Vec<Pack> = packs().into_iter().filter(|p| p.m.on).collect();
+    // a server's files that differ from this computer's own are looked up first while connected to it
+    on.sort_by_key(|p| !(p.id.starts_with("server-") && p.id.ends_with("-alt")));
+    on.into_iter().map(|p| (p.id, p.m.name, p.dir)).collect()
 }
 
 /// How a material made from a picture lies on a face, when a pack says so.

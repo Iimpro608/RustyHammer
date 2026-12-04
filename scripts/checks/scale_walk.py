@@ -327,7 +327,7 @@ if START:
 rs, ar = state()
 e.shot('walk_start')
 audit('main screen', hits=True, cap=60)
-for m in ['menu:Файл', 'menu:Места', 'menu:Слои', 'menu:Вид', 'menu:2D', 'menu:Править вместе']:
+for m in ['menu:Файл', 'menu:Места', 'menu:Слои', 'menu:Вид', 'menu:2D', 'menu:Онлайн']:
     r = rects().get(m)
     if not e.check(r is not None, f'{TAG} {m} is on the top bar'):
         continue
@@ -620,8 +620,8 @@ for item in ('file:bounds', 'file:buildset', 'file:sendpack', 'file:ready'):
 for item, cancel in (('together:start', 'together:start:cancel'), ('together:join', 'together:join:cancel')):
     reset_tool()
     before, ab = state()
-    r = rects().get('menu:Править вместе')
-    if not e.check(r is not None, f'{TAG} «Править вместе» is on the top bar'):
+    r = rects().get('menu:Онлайн')
+    if not e.check(r is not None, f'{TAG} «Онлайн» is on the top bar'):
         break
     e.click(centre(r), frames=6)
     r = e.mark(item)

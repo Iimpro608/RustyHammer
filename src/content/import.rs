@@ -146,6 +146,8 @@ const TEX_KEYS: &[&str] = &[
     "$basetexture", "$basetexture2", "$bumpmap", "$bumpmap2", "$normalmap", "$envmapmask", "$detail", "$blendmodulatetexture", "$phongexponenttexture",
     "$lightwarptexture", "$selfillummask", "$texture2", "$basetexture3", "$basetexture4", "$iris", "$ambientoccltexture",
     "$detail2", "$dudvmap", "$normalmap2", "$corneatexture", "$phongwarptexture", "$tintmasktexture", "$flowmap", "$flow_noise_texture", "$envmap", "$hdrcompressedtexture", "$hdrbasetexture",
+    "$emissiveblendtexture", "$emissiveblendbasetexture", "$emissiveblendflowtexture", "$bumpmask", "$refracttinttexture", "$fleshinteriortexture",
+    "$fleshinteriornoisetexture", "$fleshbordertexture1d", "$fleshnormaltexture", "$fleshsubsurfacetexture", "$fleshcubetexture",
 ];
 
 /// Texture paths (under materials/, no extension) a .vmt names, and a material it includes (patch shader).

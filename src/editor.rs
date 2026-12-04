@@ -40,7 +40,12 @@ pub struct Editor {
 impl Editor {
     /// Re-mark one entity after a change or an undo; `prev` is its state just before.
     pub(crate) fn retouch(&mut self, id: u64, prev: &Option<Ent>) {
-        let found = self.found.entry(id).or_insert_with(|| prev.clone());
+        self.found.entry(id).or_insert_with(|| prev.clone());
+        self.refresh_touch(id);
+    }
+
+    pub(crate) fn refresh_touch(&mut self, id: u64) {
+        let Some(found) = self.found.get(&id) else { return };
         if self.doc.get(id) == found.as_ref() {
             self.touched.remove(&id);
         } else {
@@ -576,12 +581,18 @@ pub fn apply_stroke(world: &mut World, label: &str, states: Vec<(u64, Option<Ent
 
 /// [`apply_stroke`] with keyvalues and outputs of brush entities in the same step: (id, before, after).
 pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)>, heads: Vec<(u64, crate::doc::Head, crate::doc::Head)>, stroke: Option<u64>) -> Result<Vec<u64>, String> {
+    if states.is_empty() && heads.is_empty() {
+        return Ok(Vec::new());
+    }
+    crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut brushes = Vec::new();
     let mut states = states;
+    let wait = crate::collab::client::waiting_for_ids(world);
     {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut states);
+        if wait { check_existing(&ed.doc, &states, &[])?; }
         for (id, after) in states {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -666,6 +677,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
     if heads.is_empty() {
         return Ok(());
     }
+    crate::collab::client::allow_edit(world)?;
     let mut brushes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -698,6 +710,13 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
 
 /// Point entities changed as part of the last undo step: what goes with an edit the person made.
 pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result<(), String> {
+    if states.is_empty() {
+        return Ok(());
+    }
+    crate::collab::client::allow_edit(world)?;
+    if crate::collab::client::waiting_for_ids(world) {
+        check_existing(&world.resource::<Editor>().doc, &states, &[])?;
+    }
     let mut changes = Vec::new();
     {
         let mut ed = world.resource_mut::<Editor>();
@@ -743,6 +762,22 @@ pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>
     apply_mixed_stroke(world, label, ents, solids, None)
 }
 
+fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
+    let wait = crate::collab::client::WAIT_IDS;
+    if ents.iter().any(|(id, e)| e.is_some() && !doc.has_slot(*id)) {
+        return Err(wait.into());
+    }
+    let existing: HashSet<_> = solids.iter().filter_map(|(id, _, _)| doc.solid(*id).or_else(|| doc.solid_orig(*id)))
+        .flat_map(crate::doc::text_ids).collect();
+    for (id, text, _) in solids {
+        let Some(text) = text else { continue };
+        if doc.solid_owner(*id).is_none() || crate::doc::text_ids(text).iter().any(|i| !existing.contains(i)) {
+            return Err(wait.into());
+        }
+    }
+    Ok(())
+}
+
 /// Like apply_mixed; changes with the same `stroke` as the last step join it (a dragged number is one undo).
 pub fn apply_mixed_stroke(
     world: &mut World,
@@ -751,13 +786,19 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
+    if ents.is_empty() && solids.is_empty() {
+        return Ok(());
+    }
+    crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
     let mut sch = Vec::new();
     let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
+    let wait = crate::collab::client::waiting_for_ids(world);
     {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
+        if wait { check_existing(&ed.doc, &ents, &solids)?; }
         for (id, after) in ents {
             let before = ed.doc.get(id).cloned();
             if before.is_some() && after.is_none() && !ed.doc.is_point(id) {
@@ -869,26 +910,13 @@ pub fn apply_mixed_stroke(
 
 /// A world keyvalue (the sky) changed as one undo step.
 pub fn apply_world_key(world: &mut World, label: &str, key: &str, value: String) -> Result<(), String> {
-    let before = {
-        let mut ed = world.resource_mut::<Editor>();
-        let before = ed.doc.world_key(key);
-        if before.as_deref() == Some(value.as_str()) {
-            return Ok(());
-        }
-        ed.doc.set_world_key(key, Some(value.clone()))?;
-        ed.revision += 1;
-        before
-    };
-    let mut h = world.resource_mut::<History>();
-    h.redo.clear();
-    h.branch += 1;
-    h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: vec![(key.to_string(), before, Some(value))], heads: Vec::new(), cordons: None, shells: Vec::new() });
-    Ok(())
+    apply_world_key_stroke(world, label, key, Some(value), None)
 }
 
 /// A world keyvalue set (or dropped) as part of the last undo step when that step has the same stroke and
 /// label, else as a step of its own.
 pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: Option<String>, stroke: Option<u64>) -> Result<(), String> {
+    crate::collab::client::allow_edit(world)?;
     let before = {
         let mut ed = world.resource_mut::<Editor>();
         let before = ed.doc.world_key(key);
@@ -940,6 +968,10 @@ enum Back {
 }
 
 pub fn undo(world: &mut World, redo: bool) -> Option<String> {
+    if let Err(text) = crate::collab::client::allow_edit(world) {
+        world.resource_mut::<History>().failed = Some(text);
+        return None;
+    }
     let g = {
         let mut h = world.resource_mut::<History>();
         h.failed = None;
@@ -1371,7 +1403,6 @@ mod tests {
         let ed = w.resource::<Editor>();
         assert!(ed.doc.solid(51).is_none());
         assert!(!ed.doc.render().contains("\"door\""), "{}", ed.doc.render());
-        drop(ed);
         // and redo brings it back named
         undo(&mut w, true);
         assert_eq!(w.resource::<History>().failed, None);
@@ -1404,7 +1435,6 @@ mod tests {
         let h = w.resource::<History>();
         assert!(h.redo.is_empty(), "redo would put «a» back over «b»");
         assert!(h.branch > b0);
-        drop(h);
         undo(&mut w, false);
         let mut e = w.resource::<Editor>().doc.get(9).cloned().unwrap();
         assert_eq!(e.get("targetname"), Some("mine"));

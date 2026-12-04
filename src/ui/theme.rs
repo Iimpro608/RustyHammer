@@ -43,6 +43,9 @@ pub const RADIUS: u8 = 5;
 
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // The usual monospace style below also uses Fira. Fingerprints need equal-width hex digits.
+    let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+    fonts.families.insert(egui::FontFamily::Name("fingerprint".into()), mono);
     fonts.font_data.insert("fira".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/FiraSans-Regular.ttf"))));
     fonts.font_data.insert("mouse".into(), Arc::new(crate::mouse::font_data()));
     for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {

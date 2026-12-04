@@ -1,0 +1,26 @@
+# Служба systemd для сервера Rusty Hammer.
+# Поправьте User и пути (/home/rhuser/rh-server) под себя, затем:
+#   sudo cp rh-server.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rh-server
+[Unit]
+Description=Rusty Hammer map server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rhuser
+WorkingDirectory=/home/rhuser/rh-server
+ExecStart=/home/rhuser/rh-server/rh-server
+# остановка: сервер получает SIGTERM, сохраняет карту и выходит
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

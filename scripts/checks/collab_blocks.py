@@ -1,4 +1,4 @@
-"""«Править вместе», срез 2: blocks and built parts, face materials, groups, links, a house carried with what is in
+"""«Онлайн», срез 2: blocks and built parts, face materials, groups, links, a house carried with what is in
 it, and copies named at the same moment, between a headless server and two editors.
 
 Real input in A builds a room with a ceiling, cuts a door into a wall, takes the house with the lamp inside and

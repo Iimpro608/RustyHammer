@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::proto::{self, CatchUp, Fact, Frame, Item, Peer, ToClient, ToServer};
+use super::proto::{self, CatchUp, Fact, Frame, Item, Peer, Role, ToClient, ToServer};
 use crate::doc::{Doc, NetKey, NetState};
 
 pub const COLORS: [[u8; 3]; 10] = [
@@ -44,20 +44,93 @@ const MAX_QUEUED: usize = 512 << 20;
 /// Changes kept in memory for editors that come back after a lost connection.
 const LOG_BYTES: usize = 256 << 20;
 const LOG_ITEMS: usize = 100_000;
+/// Connections from one address that have not logged in yet, on a server with accounts.
+const MAX_WAITING_PER_IP: usize = 4;
 /// Ranges of ids one editor session can ask for.
 const MAX_LEASES: usize = 64;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     pub map: PathBuf,
     pub bind: IpAddr,
     pub port: u16,
     pub code: String,
     pub autosave: Duration,
-    /// Where the previous versions of the map go; the editor's usual backup folder when none.
-    pub backups: Option<PathBuf>,
+    /// Where the previous versions of the map go.
+    pub backups: PathBuf,
+    pub keep_backups: usize,
     /// When `port` is taken, take one of the next few instead.
     pub any_port: bool,
+    /// Save after this many accepted changes even while people keep working; 0: by time only.
+    pub save_every: u64,
+    pub access: Access,
+    pub server_name: String,
+    /// Limits of the map's shared content (`store.rs`).
+    pub content: super::store::Limits,
+}
+
+/// How people get in.
+#[derive(Clone)]
+pub enum Access {
+    /// A room: one code, plain TCP.
+    Code,
+    /// A standing server: TLS, accounts.
+    #[allow(dead_code, reason = "Only rh-server constructs this variant")]
+    Accounts { gate: Arc<dyn Gate>, tls: Arc<rustls::ServerConfig> },
+}
+
+/// Who a login turned out to be.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    pub user: String,
+    pub role: Role,
+}
+
+/// The accounts of a standing server, as the core sees them. Calls come from connection threads and the
+/// core alike; an implementation locks inside.
+pub trait Gate: Send + Sync {
+    /// Checks a login (and redeems an invitation in it). Slow on purpose (argon2): called off the core
+    /// thread. Err is (`refuse.why`, sentence).
+    fn login(&self, ip: IpAddr, login: &proto::Login) -> Result<Who, (String, String)>;
+    /// Role and whether blocked, of an existing account.
+    fn role(&self, user: &str) -> Option<(Role, bool)>;
+    fn people(&self, online: &[String]) -> proto::People;
+    /// The account side of an owner's action: Ok(sentence, new invitation code). Kick and Revert are the
+    /// core's alone and are not passed here.
+    fn admin(&self, by: &str, act: &proto::AdminAct) -> Result<(String, Option<String>), String>;
+    fn password(&self, user: &str, old: &str, new: &str) -> Result<(), String>;
+    /// `n` more changes accepted from `user`.
+    fn counted(&self, user: &str, n: u64);
+}
+
+/// A connection's frame limit, small until it has logged in; and whether it may send a whole map (an owner).
+#[derive(Default)]
+pub struct Gauge {
+    max: std::sync::atomic::AtomicU32,
+    owner: AtomicBool,
+    /// May send content files (an editor or an owner); a viewer's part frames end its connection.
+    parts: AtomicBool,
+}
+type Limit = Arc<Gauge>;
+
+impl Gauge {
+    fn set(&self, max: u32, owner: bool) {
+        self.max.store(max, Ordering::SeqCst);
+        self.owner.store(owner, Ordering::SeqCst);
+    }
+}
+
+/// Unix seconds now.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+static LOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sends every log line of this process to one file instead of `server.log` beside each map.
+#[allow(dead_code, reason = "Only rh-server redirects the shared log")]
+pub fn log_to(path: PathBuf) {
+    let _ = LOG_FILE.set(path);
 }
 
 /// What the person who started the server sees of it.
@@ -92,11 +165,22 @@ impl Handle {
     }
 }
 
+/// What a connection's reader found of its hello.
+enum Verdict {
+    /// The room code was right or not.
+    Code(bool),
+    Account(Result<Who, (String, String)>),
+}
+
 enum Ev {
-    New(u32, TcpStream, IpAddr, Arc<AtomicBool>, String),
+    New(u32, TcpStream, Box<dyn Write + Send>, IpAddr, Arc<AtomicBool>, String, Limit),
     Msg(u32, ToServer),
-    /// A hello whose room-code proof its reader already checked.
-    Hello(u32, ToServer, bool),
+    /// A hello its reader already checked.
+    Hello(u32, ToServer, Verdict),
+    /// A map's text from an editor (an announced upload).
+    Map(u32, Vec<u8>),
+    /// A piece of a content file.
+    Part(u32, Vec<u8>),
     Gone(u32, String),
     Stop,
 }
@@ -107,17 +191,23 @@ struct Conn {
     stream: TcpStream,
     ip: IpAddr,
     authed: Arc<AtomicBool>,
+    limit: Limit,
     since: Instant,
     seen: Instant,
     peer: Option<Peer>,
     session: Option<String>,
     looks: (Instant, u32),
+    /// Refused or sent away: nothing it still sends counts.
+    closing: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SessionRec {
     leases: Vec<[u64; 2]>,
     max_op: u64,
+    /// On a server with accounts: whose session this is; another account cannot take it over.
+    #[serde(default)]
+    user: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -146,7 +236,17 @@ struct Entry {
     peer: u32,
     op: u64,
     items: Vec<Item>,
+    /// The account (in a room: the name given) and the time, for «кто что сделал».
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reverts: Option<String>,
 }
+
+/// The session the server's own changes go under.
+const SERVER_SESSION: &str = "server";
 
 struct Core {
     doc: Doc,
@@ -180,6 +280,23 @@ struct Core {
     disk: Option<crate::doc::Stamp>,
     status: Arc<Mutex<Status>>,
     lock: Option<std::fs::File>,
+    gate: Option<Arc<dyn Gate>>,
+    /// «Кто что сделал», kept for good on a server with accounts.
+    history: Option<super::history::History>,
+    /// A server with accounts and no map yet: only an owner's upload is taken.
+    nomap: bool,
+    /// An owner announced a map: connection, file name, bytes.
+    upload: Option<(u32, String, u64)>,
+    /// The map's shared content; none when its folder cannot be made.
+    store: Option<super::store::Store>,
+}
+
+/// What a server with accounts holds until an owner sends a map.
+const EMPTY_MAP: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+
+fn history_line(e: &Entry) -> super::history::Line {
+    let (what, things, more) = super::history::summarize(&e.items);
+    super::history::Line { seq: e.seq, at: e.at, user: e.user.clone(), session: e.session.clone(), what, things, more, reverts: e.reverts.clone(), items: e.items.clone() }
 }
 
 /// The aside that carries the groups file.
@@ -199,7 +316,8 @@ fn map_name(st: &NetState) -> Option<String> {
 fn log_line(dir: &Path, s: &str) {
     let line = format!("{} {s}", crate::doc::chrono_stamp());
     eprintln!("{line}");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("server.log")) {
+    let file = LOG_FILE.get().cloned().unwrap_or_else(|| dir.join("server.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -237,11 +355,12 @@ fn lock_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Starts a server for `opts.map`: reads it, replays the journal, binds the port. Errors are sentences.
+/// On a server with accounts a missing map is not an error: the server waits for an owner to send one.
 pub fn start(opts: Options) -> Result<Handle, String> {
     let map = std::path::absolute(&opts.map).unwrap_or(opts.map.clone());
     let dir = side_dir(&map);
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не создать папку {}: {e}", dir.display()))?;
-    let lock = lock_file(&dir.join("server.lock")).map_err(|_| "Эта карта уже открыта для общей правки (другое окно или сервер на этом компьютере). Закройте его или подключитесь к нему.".to_string())?;
+    let lock = lock_file(&dir.join("server.lock")).map_err(|_| "Эта карта уже открыта в режиме «Онлайн» в другом окне или на сервере этого компьютера. Закройте его или подключитесь к нему.".to_string())?;
     let tries = if opts.any_port && opts.port != 0 { 20 } else { 1 };
     let mut bound = Err("порт не выбран".to_string());
     for k in 0..tries {
@@ -256,7 +375,7 @@ pub fn start(opts: Options) -> Result<Handle, String> {
                 bound = Err(match e.kind() {
                     std::io::ErrorKind::AddrInUse if tries > 1 => format!("Порты {}–{p} заняты другими программами", opts.port),
                     std::io::ErrorKind::AddrInUse => format!("Порт {p} уже занят другой программой. Выберите другой номер порта."),
-                    std::io::ErrorKind::PermissionDenied => format!("Windows не дала открыть порт {p}. Выберите другой номер порта."),
+                    std::io::ErrorKind::PermissionDenied => format!("Система не дала открыть порт {p}. Выберите другой номер порта."),
                     _ => format!("Порт {p} не открылся: {e}"),
                 });
                 if !busy {
@@ -274,16 +393,16 @@ pub fn start(opts: Options) -> Result<Handle, String> {
         st.port = port;
         st.bind = opts.bind.to_string();
     }
-    log_line(&dir, &format!("общая правка: порт {}:{port}, карта {}, изменение {}", opts.bind, map.display(), core.seq));
+    log_line(&dir, &format!("Онлайн: порт {}:{port}, карта {}, изменение {}", opts.bind, if core.nomap { "ещё не прислана".to_string() } else { map.display().to_string() }, core.seq));
     let (tx, rx) = mpsc::channel::<Ev>();
     let live = Arc::new(AtomicUsize::new(0));
     {
         let tx = tx.clone();
         let live = live.clone();
-        let code = opts.code.clone();
+        let (code, access) = (opts.code.clone(), opts.access.clone());
         std::thread::Builder::new()
             .name("together-accept".into())
-            .spawn(move || accept_loop(listener, tx, live, code))
+            .spawn(move || accept_loop(listener, tx, live, code, access))
             .map_err(|e| e.to_string())?;
     }
     let status = core.status.clone();
@@ -294,52 +413,117 @@ pub fn start(opts: Options) -> Result<Handle, String> {
     Ok(Handle { port, status, stop: tx, thread: Some(thread) })
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<Ev>, live: Arc<AtomicUsize>, code: String) {
+fn accept_loop(listener: TcpListener, tx: Sender<Ev>, live: Arc<AtomicUsize>, code: String, access: Access) {
     let mut next = 1u32;
+    let shaking: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let Ok(addr) = stream.peer_addr() else { continue };
         if live.load(Ordering::SeqCst) >= proto::MAX_CONNECTIONS {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = proto::write_json(&mut stream, &ToClient::Refuse { why: "full".into(), text: "К этой карте уже подключено слишком много людей.".into() });
+            // a TLS client cannot read plain words; it sees the connection close
+            if matches!(access, Access::Code) {
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = proto::write_json(&mut stream, &ToClient::Refuse { why: "full".into(), text: "К этой карте уже подключено слишком много людей.".into() });
+            }
             continue;
+        }
+        let ip = addr.ip();
+        // one address must not take every place while its handshakes crawl
+        if matches!(access, Access::Accounts { .. }) {
+            let mut h = shaking.lock().unwrap();
+            let n = h.entry(ip).or_insert(0);
+            if *n >= MAX_WAITING_PER_IP {
+                continue;
+            }
+            *n += 1;
         }
         live.fetch_add(1, Ordering::SeqCst);
         let _ = stream.set_nodelay(true);
         let id = next;
         next = next.wrapping_add(1).max(1);
-        let authed = Arc::new(AtomicBool::new(false));
-        let Ok(read_half) = stream.try_clone() else {
-            live.fetch_sub(1, Ordering::SeqCst);
-            continue;
+        let tx = tx.clone();
+        let lv = live.clone();
+        let (code, access) = (code.clone(), access.clone());
+        let sh = shaking.clone();
+        let shaken = move || {
+            let mut h = sh.lock().unwrap();
+            if let Some(n) = h.get_mut(&ip) {
+                *n -= 1;
+                if *n == 0 {
+                    h.remove(&ip);
+                }
+            }
         };
-        let nonce = proto::random_hex(16);
-        {
-            let tx = tx.clone();
-            let authed = authed.clone();
-            let (nonce, code) = (nonce.clone(), code.clone());
-            let _ = std::thread::Builder::new().name("together-read".into()).spawn(move || read_loop(id, read_half, tx, authed, nonce, code));
-        }
-        if tx.send(Ev::New(id, stream, addr.ip(), authed, nonce)).is_err() {
-            return;
+        let spawned = std::thread::Builder::new().name("together-read".into()).spawn(move || {
+            let authed = Arc::new(AtomicBool::new(false));
+            let limit: Limit = Arc::new(Gauge::default());
+            limit.set(proto::MAX_FRAME_HELLO, false);
+            let nonce = proto::random_hex(16);
+            let gate = match &access {
+                Access::Code => None,
+                Access::Accounts { gate, .. } => Some(gate.clone()),
+            };
+            let (reader, writer, raw): (Box<dyn std::io::Read + Send>, Box<dyn Write + Send>, TcpStream) = match &access {
+                Access::Code => {
+                    let (Ok(r), Ok(w)) = (stream.try_clone(), stream.try_clone()) else {
+                        lv.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    };
+                    let _ = r.set_read_timeout(Some(QUIET));
+                    (Box::new(r), Box::new(w), stream)
+                }
+                Access::Accounts { tls, .. } => {
+                    let r = super::tls::accept(stream, tls.clone(), QUIET);
+                    shaken();
+                    match r {
+                        Ok(s) => (Box::new(s.reader), Box::new(s.writer), s.raw),
+                        Err(_) => {
+                            lv.fetch_sub(1, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+            };
+            if tx.send(Ev::New(id, raw, writer, ip, authed.clone(), nonce.clone(), limit.clone())).is_err() {
+                return;
+            }
+            read_loop(id, reader, tx, authed, limit, nonce, code, gate, ip);
+        });
+        if spawned.is_err() {
+            live.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
 
-/// Reads one connection. The room-code proof costs on purpose; it is checked here, so a stream of wrong
-/// codes slows only its own connection, not the changes of everyone else.
-fn read_loop(id: u32, stream: TcpStream, tx: Sender<Ev>, authed: Arc<AtomicBool>, nonce: String, code: String) {
-    let _ = stream.set_read_timeout(Some(QUIET));
+/// Reads one connection. The room-code proof and the password cost on purpose; they are checked here, so
+/// a stream of wrong ones slows only its own connection, not the changes of everyone else.
+#[allow(clippy::too_many_arguments)]
+fn read_loop(id: u32, stream: Box<dyn std::io::Read + Send>, tx: Sender<Ev>, authed: Arc<AtomicBool>, limit: Limit, nonce: String, code: String, gate: Option<Arc<dyn Gate>>, ip: IpAddr) {
     let mut r = std::io::BufReader::with_capacity(64 << 10, stream);
+    // the map frame comes right after its announcement, before the core has seen either
+    let mut armed: Option<u32> = None;
     loop {
-        let max = if authed.load(Ordering::SeqCst) { proto::MAX_FRAME_UP } else { proto::MAX_FRAME_HELLO };
+        let max = armed.map_or_else(|| limit.max.load(Ordering::SeqCst), |n| n.max(limit.max.load(Ordering::SeqCst)));
         match proto::read_frame::<ToServer>(&mut r, max) {
             Ok(Frame::Msg(m)) => {
+                // the map must be the very next frame after its announcement
+                armed = None;
                 let ev = match &m {
-                    ToServer::Hello { proof, .. } if !authed.load(Ordering::SeqCst) => {
-                        let want = proto::proof(&nonce, &code);
-                        let same = want.len() == proof.len() && want.bytes().zip(proof.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-                        Ev::Hello(id, m, same)
+                    ToServer::Hello { proof, login, .. } if !authed.load(Ordering::SeqCst) => match (&gate, login) {
+                        (None, _) => {
+                            let want = proto::proof(&nonce, &code);
+                            let same = want.len() == proof.len() && want.bytes().zip(proof.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+                            Ev::Hello(id, m, Verdict::Code(same))
+                        }
+                        (Some(g), Some(l)) => {
+                            let v = g.login(ip, l);
+                            Ev::Hello(id, m, Verdict::Account(v))
+                        }
+                        (Some(_), None) => Ev::Hello(id, m, Verdict::Account(Err(("login".into(), "Этот сервер пускает по имени и паролю: обновите Rusty Hammer".into())))),
+                    },
+                    ToServer::Upload { bytes, .. } if authed.load(Ordering::SeqCst) && limit.owner.load(Ordering::SeqCst) && *bytes > 0 && *bytes < proto::MAX_FRAME_DOWN as u64 => {
+                        armed = Some(*bytes as u32 + 1);
+                        Ev::Msg(id, m)
                     }
                     _ => Ev::Msg(id, m),
                 };
@@ -347,8 +531,23 @@ fn read_loop(id: u32, stream: TcpStream, tx: Sender<Ev>, authed: Arc<AtomicBool>
                     return;
                 }
             }
+            Ok(Frame::Map(b)) if armed.take().is_some() => {
+                if tx.send(Ev::Map(id, b)).is_err() {
+                    return;
+                }
+            }
             Ok(Frame::Map(_)) => {
                 let _ = tx.send(Ev::Gone(id, "map frame from an editor".into()));
+                return;
+            }
+            Ok(Frame::Part(b)) if authed.load(Ordering::SeqCst) && limit.parts.load(Ordering::SeqCst) => {
+                armed = None;
+                if tx.send(Ev::Part(id, b)).is_err() {
+                    return;
+                }
+            }
+            Ok(Frame::Part(_)) => {
+                let _ = tx.send(Ev::Gone(id, "part frame from a viewer".into()));
                 return;
             }
             Err(e) => {
@@ -359,12 +558,12 @@ fn read_loop(id: u32, stream: TcpStream, tx: Sender<Ev>, authed: Arc<AtomicBool>
     }
 }
 
-fn write_loop(mut stream: TcpStream, rx: Receiver<Arc<Vec<u8>>>, queued: Arc<AtomicUsize>) {
-    let _ = stream.set_write_timeout(Some(QUIET));
+fn write_loop(mut stream: Box<dyn Write + Send>, raw: TcpStream, rx: Receiver<Arc<Vec<u8>>>, queued: Arc<AtomicUsize>) {
+    let _ = raw.set_write_timeout(Some(QUIET));
     while let Ok(buf) = rx.recv() {
         let n = buf.len();
-        if stream.write_all(&buf).is_err() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        if stream.write_all(&buf).and_then(|_| stream.flush()).is_err() {
+            let _ = raw.shutdown(std::net::Shutdown::Both);
             return;
         }
         queued.fetch_sub(n, Ordering::SeqCst);
@@ -397,11 +596,16 @@ fn read_journal(path: &Path) -> (Vec<Entry>, u64, bool) {
 
 impl Core {
     fn open(map: PathBuf, dir: PathBuf, opts: Options) -> Result<Core, String> {
-        let bytes = std::fs::read(&map).map_err(|e| format!("Карта не читается: {} ({e})", map.display()))?;
-        let text = String::from_utf8(bytes).map_err(|_| "В карте есть текст не в кодировке UTF-8: её нельзя открыть для общей правки без потерь".to_string())?;
+        let gate = match &opts.access {
+            Access::Code => None,
+            Access::Accounts { gate, .. } => Some(gate.clone()),
+        };
+        let nomap = gate.is_some() && !map.exists();
+        let bytes = if nomap { EMPTY_MAP.as_bytes().to_vec() } else { std::fs::read(&map).map_err(|e| format!("Карта не читается: {} ({e})", map.display()))? };
+        let text = String::from_utf8(bytes).map_err(|_| "В карте есть текст не в кодировке UTF-8: её нельзя открыть в режиме «Онлайн» без потерь".to_string())?;
         let sha = super::sha::hex(text.as_bytes());
         let mut doc = Doc::from_text(map.clone(), text).map_err(|e| format!("Карта повреждена: {e}"))?;
-        if let Ok(g) = std::fs::read_to_string(crate::tools::groups_file(&map)) {
+        if let Ok(g) = std::fs::read_to_string(crate::doc::groups_file(&map)) {
             doc.set_aside(GROUPS, Some(g));
         }
         let mut notes = Vec::new();
@@ -420,7 +624,7 @@ impl Core {
                 // the map was written by something else since: it is the truth now, the journal belongs to the old file
                 let kept = dir.join(format!("journal.{}.old", crate::doc::chrono_stamp()));
                 let _ = std::fs::rename(&journal_path, &kept);
-                notes.push(format!("Карту изменили не через общую правку; прежний журнал отложен в {}", kept.display()));
+                notes.push(format!("Карту изменили вне режима «Онлайн». Прежний журнал отложен в {}", kept.display()));
                 state.line.clear();
                 state.saved.as_ref().map_or(0, |s| s.seq) + 1
             }
@@ -489,7 +693,14 @@ impl Core {
         doc.track_net(false);
         let status = Arc::new(Mutex::new(Status { map: map.display().to_string(), code: opts.code.clone(), seq, saved_seq: base_seq, note: notes.clone(), ..Default::default() }));
         let disk = crate::doc::stamp(&map);
-        let core = Core {
+        let store = match super::store::Store::open(&dir, opts.content) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                notes.push(format!("Общее содержимое карты недоступно: {e}"));
+                None
+            }
+        };
+        let mut core = Core {
             doc,
             map,
             dir,
@@ -515,7 +726,21 @@ impl Core {
             disk,
             status,
             lock: None,
+            gate,
+            history: None,
+            nomap,
+            upload: None,
+            store,
         };
+        if core.gate.is_some() {
+            let mut h = super::history::History::open(&core.dir.join("history"))?;
+            // the journal is written first: a stop between the two leaves the history behind it
+            let behind: Vec<&Entry> = core.log.iter().map(|(e, _)| e).filter(|e| e.seq > h.last_seq()).collect();
+            for e in behind {
+                h.push(&history_line(e))?;
+            }
+            core.history = Some(h);
+        }
         for n in &notes {
             log_line(&core.dir, n);
         }
@@ -537,9 +762,11 @@ impl Core {
         loop {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(Ev::Stop) => break,
-                Ok(Ev::New(id, stream, ip, authed, nonce)) => self.on_new(id, stream, ip, authed, nonce),
-                Ok(Ev::Msg(id, m)) => self.on_msg(id, m, false),
-                Ok(Ev::Hello(id, m, ok)) => self.on_msg(id, m, ok),
+                Ok(Ev::New(id, stream, writer, ip, authed, nonce, limit)) => self.on_new(id, stream, writer, ip, authed, nonce, limit, &live),
+                Ok(Ev::Msg(id, m)) => self.on_msg(id, m, None),
+                Ok(Ev::Hello(id, m, v)) => self.on_msg(id, m, Some(v)),
+                Ok(Ev::Map(id, b)) => self.on_upload(id, b),
+                Ok(Ev::Part(id, b)) => self.on_part(id, &b),
                 Ok(Ev::Gone(id, why)) => self.drop_conn(id, &why, &live),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -553,14 +780,19 @@ impl Core {
             self.save_now("при остановке");
         }
         let ids: Vec<u32> = self.conns.keys().copied().collect();
+        let text = if self.gate.is_some() { "Сервер остановлен. Карта сохранена на сервере; редактор подключится снова, когда сервер вернётся." } else { "Хозяин закрыл комнату. Карта сохранена у него." };
         for id in ids {
-            self.send(id, &ToClient::Refuse { why: "stopped".into(), text: "Хозяин остановил общую правку. Карта сохранена у него.".into() });
+            self.send(id, &ToClient::Refuse { why: "stopped".into(), text: text.into() });
             if let Some(c) = self.conns.get(&id) {
                 let _ = c.stream.shutdown(std::net::Shutdown::Read);
             }
         }
         let _ = self.journal.sync_data();
-        log_line(&self.dir, "общая правка остановлена");
+        if let Some(h) = &mut self.history {
+            h.sync();
+        }
+        self.flush_content();
+        log_line(&self.dir, "Онлайн: сервер остановлен");
     }
 
     fn tick(&mut self, live: &Arc<AtomicUsize>, last_ping: &mut Instant) {
@@ -568,6 +800,10 @@ impl Core {
             let _ = self.journal.sync_data();
             self.journal_dirty = false;
         }
+        if let Some(h) = &mut self.history {
+            h.sync();
+        }
+        self.flush_content();
         let now = Instant::now();
         let stale: Vec<(u32, &'static str)> = self
             .conns
@@ -629,23 +865,37 @@ impl Core {
         st.saved_seq = self.state.saved.as_ref().map_or(0, |s| s.seq);
     }
 
-    fn on_new(&mut self, id: u32, stream: TcpStream, ip: IpAddr, authed: Arc<AtomicBool>, nonce: String) {
+    #[allow(clippy::too_many_arguments)]
+    fn on_new(&mut self, id: u32, stream: TcpStream, writer: Box<dyn Write + Send>, ip: IpAddr, authed: Arc<AtomicBool>, nonce: String, limit: Limit, live: &Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        if let Ok(w) = stream.try_clone() {
+        if let Ok(raw) = stream.try_clone() {
             let q = queued.clone();
-            let _ = std::thread::Builder::new().name("together-write".into()).spawn(move || write_loop(w, rx, q));
+            let _ = std::thread::Builder::new().name("together-write".into()).spawn(move || write_loop(writer, raw, rx, q));
         }
         let now = Instant::now();
-        self.conns.insert(id, Conn { tx, queued, stream, ip, authed, since: now, seen: now, peer: None, session: None, looks: (now, 0) });
-        let name = self.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        self.send(id, &ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce, map: name });
+        let waiting = self.conns.values().filter(|c| c.ip == ip && c.peer.is_none()).count();
+        self.conns.insert(id, Conn { tx, queued, stream, ip, authed, limit, since: now, seen: now, peer: None, session: None, looks: (now, 0), closing: false });
+        // a few at once is a reconnect racing its old connection; more is someone trying passwords in parallel
+        if self.gate.is_some() && waiting >= MAX_WAITING_PER_IP {
+            self.drop_conn(id, "too many unnamed connections from one address", live);
+            return;
+        }
+        let name = if self.nomap { String::new() } else { self.map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() };
+        let mode = if self.gate.is_some() { proto::Mode::Accounts } else { proto::Mode::Code };
+        self.send(id, &ToClient::Challenge { proto: proto::PROTO, build: proto::build(), nonce, map: name, mode, server_name: self.opts.server_name.clone() });
     }
 
     /// Says why and closes; the reader then reports the connection gone.
     fn refuse(&mut self, id: u32, why: &str, text: &str) {
+        if self.conns.get(&id).is_none_or(|c| c.closing) {
+            return;
+        }
         self.send(id, &ToClient::Refuse { why: why.into(), text: text.into() });
         if let Some(c) = self.conns.get_mut(&id) {
+            c.closing = true;
+            c.limit.set(proto::MAX_FRAME_HELLO, false);
+            c.limit.parts.store(false, Ordering::SeqCst);
             // the writer drains what is queued, then the closed channel ends it
             let (dead, _) = mpsc::channel();
             let tx = std::mem::replace(&mut c.tx, dead);
@@ -663,6 +913,13 @@ impl Core {
     fn drop_conn(&mut self, id: u32, why: &str, live: &Arc<AtomicUsize>) {
         let Some(c) = self.conns.remove(&id) else { return };
         live.fetch_sub(1, Ordering::SeqCst);
+        if self.upload.as_ref().is_some_and(|u| u.0 == id) {
+            self.upload = None;
+        }
+        if let Some(s) = &mut self.store {
+            s.gone(id);
+        }
+        self.tell_dropped();
         let _ = c.stream.shutdown(std::net::Shutdown::Both);
         if let Some(s) = &c.session {
             self.reached.insert(s.clone(), self.seq);
@@ -686,13 +943,25 @@ impl Core {
         }
     }
 
-    /// `code_ok`: for a hello, whether its reader found the room code right.
-    fn on_msg(&mut self, id: u32, m: ToServer, code_ok: bool) {
+    /// `verdict`: for a hello, what its reader found of the room code or the login.
+    fn on_msg(&mut self, id: u32, m: ToServer, verdict: Option<Verdict>) {
         let Some(c) = self.conns.get_mut(&id) else { return };
+        if c.closing {
+            return;
+        }
         c.seen = Instant::now();
         let peer = c.peer.clone();
+        let role = peer.as_ref().map_or(Role::Viewer, |p| p.role);
+        let owner = self.gate.is_some() && role == Role::Owner;
+        // a server without a map yet takes only what an owner needs to send one
+        if self.nomap && peer.is_some() && !matches!(m, ToServer::Ping | ToServer::Bye | ToServer::Upload { .. } | ToServer::People | ToServer::Admin { .. } | ToServer::Password { .. }) {
+            return;
+        }
         match (m, peer) {
-            (ToServer::Hello { proto: p, build, name, session, resume, .. }, None) => self.on_hello(id, p, build, name, code_ok, session, resume),
+            (ToServer::Hello { proto: p, build, name, session, resume, .. }, None) => match verdict {
+                Some(v) => self.on_hello(id, p, build, name, v, session, resume),
+                None => self.refuse(id, "hello", "Ошибка подключения: представьтесь заново"),
+            },
             (ToServer::Ping, _) => {}
             (ToServer::Bye, _) => {
                 if let Some(c) = self.conns.get(&id) {
@@ -701,6 +970,11 @@ impl Core {
             }
             (_, None) => self.refuse(id, "hello", "Сначала нужно представиться"),
             (ToServer::Hello { .. }, Some(_)) => {}
+            (ToServer::Op { op, items, .. }, Some(_)) if !role.can_edit() => {
+                self.send(id, &ToClient::Reject { op, why: "role".into(), text: "Вы — зритель: смотреть можно, менять нельзя".into(), facts: self.facts_of(&items) });
+            }
+            // a viewer holds nothing and drags nothing; asking is not an error worth a word
+            (ToServer::Hold { .. } | ToServer::Moving { .. } | ToServer::Lease | ToServer::Save, Some(_)) if !role.can_edit() => {}
             (ToServer::Op { op, items, base }, Some(p)) => self.on_op(id, p, op, items, base),
             (ToServer::Hold { ids }, Some(p)) => self.on_hold(id, p, ids),
             (ToServer::Look { pos, ang }, Some(p)) => {
@@ -734,46 +1008,146 @@ impl Core {
                 log_line(&self.dir, &format!("{} просит сохранить", p.name));
                 self.save_now(&format!("по просьбе {}", p.name));
             }
+            (ToServer::Upload { .. } | ToServer::Journal { .. } | ToServer::People | ToServer::Admin { .. } | ToServer::Password { .. }, Some(_)) if self.gate.is_none() => {
+                self.send(id, &ToClient::AdminDone { ok: false, text: "В комнате на компьютере хозяина этого нет: только на сервере с именами и паролями".into(), invite: None });
+            }
+            (ToServer::Journal { before, user, thing, limit }, Some(_)) => {
+                let limit = limit.unwrap_or(proto::JOURNAL_PAGE).clamp(1, proto::JOURNAL_PAGE) as usize;
+                let (entries, more) = self.history.as_ref().map(|h| h.query(before, user.as_deref(), thing, limit)).unwrap_or_default();
+                self.send(id, &ToClient::Journal { entries, more });
+            }
+            // two password hashes take a while: off this thread, so the editing of everyone else goes on
+            (ToServer::Password { old, new }, Some(p)) => {
+                static BUSY: AtomicUsize = AtomicUsize::new(0);
+                let (Some(g), Some(c)) = (self.gate.clone(), self.conns.get(&id)) else { return };
+                if BUSY.fetch_add(1, Ordering::SeqCst) >= 4 {
+                    BUSY.fetch_sub(1, Ordering::SeqCst);
+                    return self.done(id, false, "Сервер занят: попробуйте сменить пароль через минуту", None);
+                }
+                let (tx, queued, dir) = (c.tx.clone(), c.queued.clone(), self.dir.clone());
+                let _ = std::thread::Builder::new().name("password".into()).spawn(move || {
+                    let _busy = Busy(&BUSY);
+                    let (ok, text) = match g.password(&p.user, &old, &new) {
+                        Ok(()) => {
+                            log_line(&dir, &format!("{} сменил(а) пароль", p.user));
+                            (true, "Пароль изменён".to_string())
+                        }
+                        Err(e) => (false, e),
+                    };
+                    let buf = Arc::new(proto::encode_json(&ToClient::AdminDone { ok, text, invite: None }));
+                    queued.fetch_add(buf.len(), Ordering::SeqCst);
+                    if tx.send(buf.clone()).is_err() {
+                        queued.fetch_sub(buf.len(), Ordering::SeqCst);
+                    }
+                });
+            }
+            (ToServer::Upload { .. } | ToServer::People | ToServer::Admin { .. }, Some(_)) if !owner => {
+                self.send(id, &ToClient::AdminDone { ok: false, text: "Это может только хозяин сервера".into(), invite: None });
+            }
+            (ToServer::Upload { name, bytes }, Some(p)) => self.on_announce(id, &p, name, bytes),
+            (ToServer::People, Some(_)) => {
+                let online: Vec<String> = self.conns.values().filter_map(|c| c.peer.as_ref().map(|p| p.user.clone())).collect();
+                let people = self.gate.as_ref().map(|g| g.people(&online)).unwrap_or_default();
+                self.send(id, &ToClient::People { people });
+            }
+            (ToServer::Admin { act }, Some(p)) => self.on_admin(id, &p, act),
             (ToServer::Facts { keys }, Some(_)) => {
                 let facts = keys.into_iter().take(proto::MAX_ITEMS).map(|key| Fact { state: self.doc.net_state(&key), key }).collect();
                 self.send(id, &ToClient::Facts { facts });
+            }
+            (ToServer::Offer { files, .. }, Some(_)) if !role.can_edit() => {
+                let refused = files.into_iter().take(proto::OFFER_MAX).map(|f| proto::Refused { path: f.path.chars().take(180).collect(), why: "role".into(), text: "Вы — зритель: добавлять содержимое нельзя".into() }).collect();
+                self.send(id, &ToClient::Wanted { want: Vec::new(), refused });
+            }
+            (ToServer::Offer { files, missing }, Some(p)) => self.on_offer(id, &p, files, missing),
+            (ToServer::Fetch { hash, from, len }, Some(_)) => {
+                let Some(s) = &self.store else { return self.send(id, &ToClient::NoPart { hash, text: "Общее содержимое на этом сервере недоступно".into() }) };
+                match s.fetch(&hash, from, len) {
+                    Ok(frames) => {
+                        if let Some(c) = self.conns.get(&id) {
+                            for f in frames {
+                                c.push(Arc::new(f));
+                            }
+                        }
+                    }
+                    Err(text) => {
+                        let hash: String = hash.chars().take(64).collect();
+                        self.send(id, &ToClient::NoPart { hash, text })
+                    }
+                }
+            }
+            (ToServer::Unshare { .. }, Some(_)) if !owner => {
+                self.send(id, &ToClient::AdminDone { ok: false, text: "Убрать общее содержимое может только хозяин сервера".into(), invite: None });
+            }
+            (ToServer::Unshare { path }, Some(p)) => {
+                let gone = self.store.as_mut().and_then(|s| s.unshare(&path));
+                match gone {
+                    Some(e) => {
+                        log_line(&self.dir, &format!("{} убрал(а) из содержимого карты {}", p.name, e.path));
+                        self.done(id, true, format!("Убрано: {}", e.path), None);
+                        self.broadcast(&ToClient::Unshared { paths: vec![e.path], by: p.name.clone() }, None);
+                    }
+                    None => self.done(id, false, "Такого файла нет в содержимом карты", None),
+                }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_hello(&mut self, id: u32, p: u32, build: String, name: String, code_ok: bool, session: String, resume: Option<proto::Resume>) {
+    fn on_hello(&mut self, id: u32, p: u32, build: String, name: String, verdict: Verdict, session: String, resume: Option<proto::Resume>) {
         let ip = self.conns[&id].ip;
         if p != proto::PROTO {
-            let text = format!(
-                "У вас и у хозяина разные версии Rusty Hammer (у хозяина {}, у вас {}). Поставьте всем одну и ту же версию.",
-                proto::build(),
-                build.chars().take(40).collect::<String>()
-            );
+            let theirs = build.chars().take(40).collect::<String>();
+            let text = if self.gate.is_some() {
+                format!("На сервере Rusty Hammer {} (протокол {}), у вас {theirs}. Поставьте ту же версию, что на сервере.", proto::build(), proto::PROTO)
+            } else {
+                format!("У вас и у хозяина разные версии Rusty Hammer (у хозяина {}, у вас {theirs}). Поставьте всем одну и ту же версию.", proto::build())
+            };
             return self.refuse(id, "version", &text);
         }
-        let now = Instant::now();
-        if let Some((n, t)) = self.wrong.get(&ip) {
-            if *n >= MAX_WRONG && now - *t < Duration::from_secs(60) {
-                return self.refuse(id, "wait", "Слишком много попыток с неверным кодом. Подождите минуту и проверьте код у хозяина.");
+        let who = match verdict {
+            Verdict::Code(code_ok) => {
+                let now = Instant::now();
+                if let Some((n, t)) = self.wrong.get(&ip) {
+                    if *n >= MAX_WRONG && now - *t < Duration::from_secs(60) {
+                        return self.refuse(id, "wait", "Слишком много попыток с неверным кодом. Подождите минуту и проверьте код у хозяина.");
+                    }
+                }
+                if !code_ok {
+                    let e = self.wrong.entry(ip).or_insert((0, now));
+                    if now - e.1 >= Duration::from_secs(60) {
+                        *e = (0, now);
+                    }
+                    e.0 += 1;
+                    log_line(&self.dir, &format!("неверный код от {ip}"));
+                    return self.refuse(id, "code", "Неверный код комнаты. Спросите код у того, кто открыл комнату.");
+                }
+                self.wrong.remove(&ip);
+                None
             }
-        }
-        if !code_ok {
-            let e = self.wrong.entry(ip).or_insert((0, now));
-            if now - e.1 >= Duration::from_secs(60) {
-                *e = (0, now);
+            Verdict::Account(Err((why, text))) => {
+                log_line(&self.dir, &format!("не пущен вход с {ip}: {text}"));
+                return self.refuse(id, &why, &text);
             }
-            e.0 += 1;
-            log_line(&self.dir, &format!("неверный код от {ip}"));
-            return self.refuse(id, "code", "Неверный код комнаты. Спросите код у того, кто начал общую правку.");
-        }
-        self.wrong.remove(&ip);
+            // the password was checked on the reader; a block, a reset or a new role may have come since
+            Verdict::Account(Ok(w)) => match self.gate.as_ref().and_then(|g| g.role(&w.user)) {
+                Some((role, false)) => Some(Who { user: w.user, role }),
+                Some((_, true)) => return self.refuse(id, "blocked", "Хозяин сервера закрыл вам вход."),
+                None => return self.refuse(id, "login", "Неверное имя или пароль"),
+            },
+        };
         if self.conns.values().filter(|c| c.peer.is_some()).count() >= proto::MAX_PEOPLE {
             return self.refuse(id, "full", &format!("Над картой уже работают {} человек — больше нельзя.", proto::MAX_PEOPLE));
         }
         let session: String = session.chars().filter(|c| c.is_ascii_alphanumeric()).take(64).collect();
         if session.len() < 8 {
             return self.refuse(id, "hello", "Ошибка подключения: нет номера сеанса");
+        }
+        if let Some(w) = &who {
+            // a record without a name is one this server never bound: its ids are not this person's
+            if self.state.sessions.get(&session).is_some_and(|s| s.user != w.user && (!s.user.is_empty() || !s.leases.is_empty())) || session == SERVER_SESSION {
+                return self.refuse(id, "hello", "Ошибка подключения: этот сеанс начат под другим именем. Перезапустите редактор.");
+            }
         }
         // the same editor reconnecting while its old connection has not timed out yet
         let old: Vec<u32> = self.conns.iter().filter(|(k, c)| **k != id && c.session.as_deref() == Some(session.as_str())).map(|(k, _)| *k).collect();
@@ -790,7 +1164,8 @@ impl Core {
             }
             self.reached.insert(session.clone(), self.seq);
         }
-        let mut name: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(proto::MAX_NAME).collect();
+        let given = who.as_ref().map(|w| w.user.clone()).unwrap_or(name);
+        let mut name: String = given.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(proto::MAX_NAME).collect();
         if name.is_empty() {
             name = "Гость".into();
         }
@@ -805,8 +1180,23 @@ impl Core {
         }
         let used: HashSet<[u8; 3]> = self.conns.values().filter_map(|c| c.peer.as_ref().map(|p| p.color)).collect();
         let color = COLORS.iter().copied().find(|c| !used.contains(c)).unwrap_or(COLORS[self.next_peer as usize % COLORS.len()]);
-        let peer = Peer { id: self.next_peer, name, color };
+        let (user, role) = who.map(|w| (w.user, w.role)).unwrap_or((String::new(), Role::Editor));
+        let peer = Peer { id: self.next_peer, name, color, user, role };
         self.next_peer += 1;
+        if self.nomap {
+            if role != Role::Owner {
+                return self.refuse(id, "nomap", "На сервере ещё нет карты. Её должен прислать хозяин сервера.");
+            }
+            let c = self.conns.get_mut(&id).unwrap();
+            c.peer = Some(peer.clone());
+            c.session = Some(session);
+            c.authed.store(true, Ordering::SeqCst);
+            c.limit.set(proto::MAX_FRAME_UP, true);
+            log_line(&self.dir, &format!("пришёл {} с {ip}: карты ещё нет, ждём её от хозяина", peer.name));
+            self.send(id, &ToClient::NoMap);
+            self.update_status();
+            return;
+        }
         let log_start = self.log.front().map_or(self.seq, |(e, _)| e.seq - 1);
         // a session catches up only up to where this server's own stream to it reached; a claim beyond that,
         // or from a session it never served, gets the whole map
@@ -815,7 +1205,10 @@ impl Core {
             missed: self.log.iter().filter(|(e, _)| e.seq > r.seq).map(|(e, _)| (e.seq, e.peer, e.session.clone(), e.op, e.items.clone())).collect(),
         });
         // a fresh copy of the map takes a fresh range: ids this session used before may be in it already
-        let lease = if caught_up.is_some() && self.state.sessions.get(&session).is_some_and(|s| !s.leases.is_empty()) {
+        // bound before the lease reaches the disk, so after a crash the ids still belong to this person
+        self.state.sessions.entry(session.clone()).or_default().user = peer.user.clone();
+        // a viewer makes nothing: ids for it would only use the range up; it gets them when it may edit
+        let lease = if !peer.role.can_edit() || caught_up.is_some() && self.state.sessions.get(&session).is_some_and(|s| !s.leases.is_empty()) {
             [0, 0]
         } else {
             match self.new_lease(&session) {
@@ -823,12 +1216,13 @@ impl Core {
                 Err(e) => return self.refuse(id, "ids", &e),
             }
         };
-        self.state.sessions.entry(session.clone()).or_default();
         {
             let c = self.conns.get_mut(&id).unwrap();
             c.peer = Some(peer.clone());
             c.session = Some(session);
             c.authed.store(true, Ordering::SeqCst);
+            c.limit.set(proto::MAX_FRAME_UP, self.gate.is_some() && peer.role == Role::Owner);
+            c.limit.parts.store(peer.role.can_edit(), Ordering::SeqCst);
         }
         let holds: Vec<(u32, Vec<u64>)> = self.held.iter().map(|(p, ids)| (*p, ids.iter().copied().collect())).collect();
         let snapshot = caught_up.is_none();
@@ -842,6 +1236,9 @@ impl Core {
             if let Some(c) = self.conns.get(&id) {
                 c.push(Arc::new(proto::encode(proto::KIND_MAP, text.as_bytes())));
             }
+        }
+        if let Some(s) = &self.store {
+            self.send(id, &ToClient::Contents { entries: s.list(), full: true });
         }
         log_line(&self.dir, &format!("пришёл {} с {ip}{}", peer.name, if snapshot { ", карта отправлена целиком".to_string() } else { format!(", догнал {caught_n} изменений") }));
         self.broadcast(&ToClient::Joined { peer }, Some(id));
@@ -961,20 +1358,357 @@ impl Core {
             }
             return self.send(id, &ToClient::Reject { op, why, text, facts: f });
         }
-        let replaced: Vec<(u64, Vec<u64>)> = items.iter().filter_map(|i| match i.key {
-            NetKey::Solid(s) => Some((s, self.doc.solid(s).map(crate::doc::text_ids).unwrap_or_default())),
-            _ => None,
-        }).collect();
-        if let Err(e) = apply(&mut self.doc, &items) {
+        let user = if p.user.is_empty() { p.name.clone() } else { p.user.clone() };
+        if let Err((why, text)) = self.commit(Some((id, &p)), &session, op, items.clone(), user, None) {
             let f = facts(&self.doc, &items);
-            return self.send(id, &ToClient::Reject { op, why: "bad".into(), text: format!("Изменение не применилось: {e}"), facts: f });
+            self.send(id, &ToClient::Reject { op, why, text, facts: f });
+        }
+    }
+
+    fn done(&self, id: u32, ok: bool, text: impl Into<String>, invite: Option<String>) {
+        self.send(id, &ToClient::AdminDone { ok, text: text.into(), invite });
+    }
+
+    /// Connections of one account.
+    fn conns_of(&self, user: &str) -> Vec<u32> {
+        self.conns.iter().filter(|(_, c)| c.peer.as_ref().is_some_and(|p| proto::same_user(&p.user, user))).map(|(id, _)| *id).collect()
+    }
+
+    fn send_away(&mut self, user: &str, why: &str, text: &str) -> usize {
+        let ids = self.conns_of(user);
+        for id in &ids {
+            if let Some(pid) = self.conns.get(id).and_then(|c| c.peer.as_ref().map(|p| p.id)) {
+                self.release_all(pid);
+            }
+            self.refuse(*id, why, text);
+        }
+        ids.len()
+    }
+
+    fn on_admin(&mut self, id: u32, by: &Peer, act: proto::AdminAct) {
+        use proto::AdminAct as A;
+        let Some(gate) = self.gate.clone() else { return };
+        let exists = |u: &str| gate.role(u).is_some();
+        match act {
+            A::Kick { user } => {
+                if !exists(&user) {
+                    return self.done(id, false, format!("На сервере нет человека «{user}»"), None);
+                }
+                if proto::same_user(&user, &by.user) {
+                    return self.done(id, false, "Себя отключить нельзя", None);
+                }
+                let n = self.send_away(&user, "kicked", "Хозяин сервера отключил вас. Подключиться можно снова.");
+                log_line(&self.dir, &format!("{} отключил(а) {user}", by.user));
+                let text = if n > 0 { format!("{user} отключён(а)") } else { format!("{user} сейчас не на сервере") };
+                self.done(id, true, text, None)
+            }
+            A::Revert { user, since, count } => {
+                if !exists(&user) {
+                    return self.done(id, false, format!("На сервере нет человека «{user}»"), None);
+                }
+                let (ok, text) = self.revert(&by.user, &user, since, count);
+                self.done(id, ok, text, None)
+            }
+            act => match gate.admin(&by.user, &act) {
+                Ok((text, invite)) => {
+                    log_line(&self.dir, &format!("{}: {text}", by.user));
+                    // the answer first: the owner may be among those sent away
+                    self.done(id, true, text, invite);
+                    match &act {
+                        A::SetRole { user, role } => self.set_role_live(user, *role),
+                        A::Block { user } => {
+                            self.send_away(user, "blocked", "Хозяин сервера закрыл вам вход.");
+                        }
+                        A::ResetPassword { user } => {
+                            self.send_away(user, "login", "Хозяин сервера сбросил ваш пароль. Войдите с кодом, который он вам передаст.");
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => self.done(id, false, e, None),
+            },
+        }
+    }
+
+    fn set_role_live(&mut self, user: &str, role: Role) {
+        for cid in self.conns_of(user) {
+            let Some(c) = self.conns.get_mut(&cid) else { continue };
+            c.limit.owner.store(role == Role::Owner, Ordering::SeqCst);
+            c.limit.parts.store(role.can_edit(), Ordering::SeqCst);
+            let Some(pid) = c.peer.as_mut().map(|p| {
+                p.role = role;
+                p.id
+            }) else {
+                continue;
+            };
+            if !role.can_edit() {
+                self.release_all(pid);
+                if let Some(s) = &mut self.store {
+                    s.stop_sending(cid);
+                }
+                self.tell_dropped();
+            }
+            self.broadcast(&ToClient::Role { peer: pid, role }, None);
+            let session = self.conns.get(&cid).and_then(|c| c.session.clone()).unwrap_or_default();
+            if role.can_edit() && self.state.sessions.get(&session).is_none_or(|s| s.leases.is_empty()) {
+                match self.new_lease(&session) {
+                    Ok(r) => self.send(cid, &ToClient::Lease { range: r }),
+                    Err(e) => self.refuse(cid, "ids", &e),
+                }
+            }
+        }
+        self.update_status();
+    }
+
+    /// Takes back `target`'s changes, newest first, each as a change of the server's own. A change is left
+    /// alone when someone else changed one of its things after it, or holds one now: taking it back would
+    /// wipe their work. Returns whether anything was taken back and the sentence for the owner.
+    fn revert(&mut self, by: &str, target: &str, since: Option<u64>, count: Option<u32>) -> (bool, String) {
+        let Some(h) = &self.history else { return (false, "Истории правок нет".into()) };
+        let want = count.unwrap_or(if since.is_some() { proto::REVERT_MAX } else { 1 }).clamp(1, proto::REVERT_MAX);
+        let mut later: HashSet<NetKey> = HashSet::new();
+        let mut plan = Vec::new();
+        let mut skipped = 0u32;
+        h.scan_back(|l| {
+            if since.is_some_and(|s| l.seq <= s) || plan.len() as u32 + skipped >= want {
+                return false;
+            }
+            let theirs = proto::same_user(&l.user, target) && l.reverts.is_none();
+            if theirs && !l.items.iter().any(|i| later.contains(&i.key)) {
+                plan.push(l);
+            } else {
+                if theirs {
+                    skipped += 1;
+                }
+                later.extend(l.items.iter().map(|i| i.key.clone()));
+            }
+            true
+        });
+        let all = [[0, proto::ID_LIMIT]];
+        let mut done = 0u32;
+        for l in plan {
+            let back: Vec<Item> = l.items.iter().map(|i| Item { key: i.key.clone(), before: i.after.clone(), after: i.before.clone() }).collect();
+            let held = back.iter().any(|i| i.key.held_id().is_some_and(|k| self.holds.contains_key(&k)));
+            let fits = check(&self.doc, &back).is_ok() && back.iter().all(|i| valid_state(&i.key, &i.after).is_ok()) && self.judge_inner_ids(&all, &back).is_ok() && !self.ids_taken_since(&back);
+            if held || !fits {
+                skipped += 1;
+                continue;
+            }
+            match self.commit(None, SERVER_SESSION, 0, back, by.to_string(), Some(target.to_string())) {
+                Ok(_) => done += 1,
+                Err(_) => skipped += 1,
+            }
+        }
+        log_line(&self.dir, &format!("{by} отменил(а) правки {target}: {done}, не отменено {skipped}"));
+        let mut text = if done > 0 { format!("Отменено правок {target}: {done}") } else { format!("Правки {target} не отменены") };
+        if skipped > 0 {
+            text.push_str(&format!(". Не тронуто {skipped}: эти вещи после него(неё) меняли другие или их сейчас кто-то держит"));
+        }
+        (done > 0, text)
+    }
+
+    fn on_announce(&mut self, id: u32, by: &Peer, name: String, bytes: u64) {
+        if self.upload.is_some() {
+            return self.send(id, &ToClient::Uploaded { ok: false, text: "Карта уже отправляется".into() });
+        }
+        if bytes == 0 || bytes > proto::MAX_FRAME_DOWN as u64 - 1 {
+            return self.send(id, &ToClient::Uploaded { ok: false, text: "Карта слишком большая для отправки".into() });
+        }
+        let stem = name.rsplit(['/', '\\']).next().unwrap_or("");
+        let stem = stem.strip_suffix(".vmf").or_else(|| stem.strip_suffix(".VMF")).unwrap_or(stem);
+        // the name becomes a file on the server: letters, digits, - and _ only, so no path can come of it
+        let stem: String = stem.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').take(64).collect();
+        let stem = if stem.is_empty() { "map".to_string() } else { stem };
+        log_line(&self.dir, &format!("{} отправляет карту {stem}.vmf ({bytes} байт)", by.user));
+        self.upload = Some((id, stem, bytes));
+    }
+
+    fn on_upload(&mut self, id: u32, bytes: Vec<u8>) {
+        let Some((up, stem, want)) = self.upload.take() else { return };
+        if up != id {
+            self.upload = Some((up, stem, want));
+            return;
+        }
+        // announced as an owner; it may have stopped being one while the map was on its way
+        if !self.conns.get(&id).is_some_and(|c| !c.closing && c.peer.as_ref().is_some_and(|p| p.role == Role::Owner)) {
+            return;
+        }
+        let r = self.replace_map(&stem, want, bytes);
+        let (ok, text) = match &r {
+            Ok(t) => (true, t.clone()),
+            Err(e) => (false, e.clone()),
+        };
+        log_line(&self.dir, &format!("карта {}: {text}", if ok { "заменена" } else { "не принята" }));
+        self.send(id, &ToClient::Uploaded { ok, text });
+        if ok {
+            let ids: Vec<u32> = self.conns.keys().copied().collect();
+            for c in ids {
+                self.refuse(c, "reload", "Хозяин прислал на сервер новую карту: подключаюсь заново");
+            }
+        }
+    }
+
+    /// The uploaded text becomes the map: the old one saved and copied to the backups, the new one written
+    /// and opened in place of the old.
+    fn replace_map(&mut self, stem: &str, want: u64, bytes: Vec<u8>) -> Result<String, String> {
+        if bytes.len() as u64 != want {
+            return Err("карта пришла не целиком".into());
+        }
+        let text = String::from_utf8(bytes).map_err(|_| "в карте есть текст не в кодировке UTF-8".to_string())?;
+        let dir = self.map.parent().map(Path::to_path_buf).unwrap_or_default();
+        let new = dir.join(format!("{stem}.vmf"));
+        Doc::from_text(new.clone(), text.clone()).map_err(|e| format!("карта не читается: {e}"))?;
+        if !self.nomap {
+            let saved = self.state.saved.as_ref().map_or(0, |s| s.seq);
+            if self.seq != saved {
+                self.save_now("перед заменой карты");
+                if self.state.saved.as_ref().map_or(0, |s| s.seq) != self.seq {
+                    return Err("прежняя карта не сохранилась, замена отменена".into());
+                }
+            }
+            crate::doc::backup_file(&self.map, &self.opts.backups, self.opts.keep_backups)?;
+            if new.exists() && new != self.map {
+                crate::doc::backup_file(&new, &self.opts.backups, self.opts.keep_backups)?;
+            }
+        }
+        write_durable(&new, text.as_bytes())?;
+        let _ = std::fs::remove_file(crate::doc::groups_file(&new));
+        let old_map = self.map.clone();
+        let old_dir = self.dir.clone();
+        let same = new == old_map;
+        let new_dir = side_dir(&new);
+        let lock = if same { self.lock.take() } else {
+            std::fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
+            Some(lock_file(&new_dir.join("server.lock")).map_err(|e| e.to_string())?)
+        };
+        let mut opts = self.opts.clone();
+        opts.map = new.clone();
+        let mut core = match Core::open(new.clone(), new_dir, opts) {
+            Ok(c) => c,
+            Err(e) => {
+                if same {
+                    self.lock = lock;
+                }
+                return Err(e);
+            }
+        };
+        core.lock = lock;
+        core.conns = std::mem::take(&mut self.conns);
+        core.wrong = std::mem::take(&mut self.wrong);
+        core.next_peer = self.next_peer;
+        core.status = self.status.clone();
+        {
+            let mut st = core.status.lock().unwrap();
+            st.map = new.display().to_string();
+            st.note.clear();
+        }
+        let was_nomap = self.nomap;
+        *self = core;
+        if !same {
+            if !was_nomap {
+                let _ = std::fs::remove_file(&old_map);
+                let _ = std::fs::remove_file(crate::doc::groups_file(&old_map));
+            }
+            // its journal is in the saved map; its history goes along with the backups
+            let keep = self.opts.backups.join(format!("{}.together-{}", old_map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), crate::doc::chrono_stamp()));
+            let _ = std::fs::create_dir_all(&self.opts.backups);
+            let _ = std::fs::rename(&old_dir, &keep);
+        }
+        self.update_status();
+        Ok(format!("карта {stem}.vmf на сервере, изменение {}", self.seq))
+    }
+
+    /// Who a person is in the content list: the account, or in a room the name given.
+    fn content_user(p: &Peer) -> String {
+        if p.user.is_empty() { p.name.clone() } else { p.user.clone() }
+    }
+
+    fn on_offer(&mut self, id: u32, p: &Peer, files: Vec<proto::FileOffer>, missing: Vec<String>) {
+        let Some(s) = &mut self.store else {
+            let refused = files.into_iter().take(proto::OFFER_MAX).map(|f| proto::Refused { path: f.path.chars().take(180).collect(), why: "off".into(), text: "Общее содержимое на этом сервере недоступно".into() }).collect();
+            return self.send(id, &ToClient::Wanted { want: Vec::new(), refused });
+        };
+        let user = Self::content_user(p);
+        let (want, refused, added) = s.offer(id, &user, files, missing, unix_now());
+        for r in &refused {
+            log_line(&self.dir, &format!("содержимое от {user} не принято: {}", r.text));
+        }
+        self.send(id, &ToClient::Wanted { want, refused });
+        if !added.is_empty() {
+            self.broadcast(&ToClient::Contents { entries: added, full: false }, None);
+        }
+    }
+
+    fn on_part(&mut self, id: u32, body: &[u8]) {
+        // the role may have changed between the reader's look and now
+        let Some(p) = self.conns.get_mut(&id).filter(|c| !c.closing).and_then(|c| {
+            c.seen = Instant::now();
+            c.peer.clone()
+        }) else {
+            return;
+        };
+        if !p.role.can_edit() {
+            return;
+        }
+        let Some(s) = &mut self.store else { return };
+        match s.part(id, body) {
+            Ok((_, super::store::PartDone::More(None))) => {}
+            Ok((h, super::store::PartDone::More(Some(have)))) => self.send(id, &ToClient::Got { hash: proto::hash_hex(&h), have }),
+            Ok((h, super::store::PartDone::Stored(lines))) => {
+                let names: Vec<&str> = lines.iter().map(|e| e.path.as_str()).collect();
+                log_line(&self.dir, &format!("{} добавил(а) в содержимое карты: {}", Self::content_user(&p), names.join(", ")));
+                self.send(id, &ToClient::Stored { hash: proto::hash_hex(&h), ok: true, text: String::new() });
+                if !lines.is_empty() {
+                    self.broadcast(&ToClient::Contents { entries: lines, full: false }, None);
+                }
+            }
+            Err((h, text)) => {
+                log_line(&self.dir, &format!("содержимое от {} не принято: {text}", Self::content_user(&p)));
+                self.send(id, &ToClient::Stored { hash: proto::hash_hex(&h), ok: false, text });
+            }
+        }
+        self.tell_dropped();
+    }
+
+    /// Lines of files that stopped coming: everyone hears why, so a thing waiting for one stops waiting.
+    fn tell_dropped(&mut self) {
+        let lines = self.store.as_mut().map(|s| s.take_dropped()).unwrap_or_default();
+        if !lines.is_empty() {
+            self.broadcast(&ToClient::Contents { entries: lines, full: false }, None);
+        }
+    }
+
+    fn flush_content(&mut self) {
+        if let Some(Err(e)) = self.store.as_mut().map(|s| s.flush()) {
+            log_line(&self.dir, &format!("список содержимого карты не записан: {e}"));
+        }
+    }
+
+    fn facts_of(&self, items: &[Item]) -> Vec<Fact> {
+        items.iter().map(|i| Fact { key: i.key.clone(), state: self.doc.net_state(&i.key) }).collect()
+    }
+
+    /// Puts a judged change in: the document, the journal (before anyone hears of it), the history, then
+    /// everyone. `from`: the connection that sent it; none for the server's own change.
+    fn commit(&mut self, from: Option<(u32, &Peer)>, session: &str, op: u64, items: Vec<Item>, user: String, reverts: Option<String>) -> Result<u64, (String, String)> {
+        let replaced: Vec<(u64, Vec<u64>)> = items
+            .iter()
+            .filter_map(|i| match i.key {
+                NetKey::Solid(s) => Some((s, self.doc.solid(s).map(crate::doc::text_ids).unwrap_or_default())),
+                _ => None,
+            })
+            .collect();
+        if let Err(e) = apply(&mut self.doc, &items) {
+            return Err(("bad".into(), format!("Изменение не применилось: {e}")));
         }
         self.seq += 1;
         let seq = self.seq;
-        let entry = Entry { seq, session: session.clone(), peer: p.id, op, items };
+        let entry = Entry { seq, session: session.to_string(), peer: from.map_or(0, |(_, p)| p.id), op, items, user, at: unix_now(), reverts };
         let mut line = serde_json::to_vec(&entry).unwrap_or_default();
         line.push(b'\n');
-        if let Err(e) = self.journal.write_all(&line).and_then(|_| self.journal.flush()) {
+        // on a standing server an answered change is on the disk itself, not only in the system's cache
+        let durable = self.gate.is_some();
+        if let Err(e) = self.journal.write_all(&line).and_then(|_| self.journal.flush()).and_then(|_| if durable { self.journal.sync_data() } else { Ok(()) }) {
             // not in the journal, not accepted: a restart would not know it
             log_line(&self.dir, &format!("журнал не записан: {e}"));
             self.seq -= 1;
@@ -982,12 +1716,21 @@ impl Core {
             if let Err(e2) = apply(&mut self.doc, &back) {
                 log_line(&self.dir, &format!("изменение не снято после ошибки журнала: {e2}"));
             }
-            let f = facts(&self.doc, &entry.items);
-            return self.send(id, &ToClient::Reject { op: entry.op, why: "disk".into(), text: format!("Сервер не смог записать изменение на диск: {e}"), facts: f });
+            return Err(("disk".into(), format!("Сервер не смог записать изменение на диск: {e}")));
         }
-        self.journal_dirty = true;
-        if let Some(rec) = self.state.sessions.get_mut(&session) {
-            rec.max_op = op;
+        self.journal_dirty = !durable;
+        if let Some(h) = &mut self.history {
+            if let Err(e) = h.push(&history_line(&entry)) {
+                log_line(&self.dir, &e);
+            }
+        }
+        if let (Some(g), Some(_)) = (&self.gate, from) {
+            g.counted(&entry.user, 1);
+        }
+        if session != SERVER_SESSION {
+            if let Some(rec) = self.state.sessions.get_mut(session) {
+                rec.max_op = op;
+            }
         }
         for (s, old) in replaced {
             for i in old {
@@ -1002,7 +1745,7 @@ impl Core {
         }
         for it in &entry.items {
             if let Some(n) = map_name(&it.after).filter(|n| map_name(&it.before).as_ref() != Some(n)) {
-                self.name_at.insert(n, (seq, session.clone()));
+                self.name_at.insert(n, (seq, session.to_string()));
             }
         }
         for it in &entry.items {
@@ -1020,8 +1763,10 @@ impl Core {
             }
         }
         self.last_change = Some(Instant::now());
-        self.send(id, &ToClient::Ack { op, seq });
-        self.broadcast(&ToClient::Applied { seq, by: p.id, items: entry.items.clone() }, Some(id));
+        if let Some((id, _)) = from {
+            self.send(id, &ToClient::Ack { op, seq });
+        }
+        self.broadcast(&ToClient::Applied { seq, by: entry.peer, items: entry.items.clone(), user: entry.user.clone(), at: entry.at }, from.map(|(id, _)| id));
         let n = line.len();
         self.log_bytes += n;
         self.log.push_back((entry, n));
@@ -1030,9 +1775,13 @@ impl Core {
                 self.log_bytes -= n;
             }
         }
+        let saved = self.state.saved.as_ref().map_or(0, |s| s.seq);
+        if self.opts.save_every > 0 && seq - saved >= self.opts.save_every {
+            self.save_now(&format!("каждые {} изменений", self.opts.save_every));
+        }
         self.update_status();
+        Ok(seq)
     }
-
     /// Whether a change may go in: nobody else holds what it touches, the sender saw the current state of
     /// every thing, and new things take ids of the sender's ranges (or ids that existed before).
     fn judge(&self, peer: u32, session: &str, base: u64, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
@@ -1084,6 +1833,22 @@ impl Core {
 
     /// Ids written inside brushes (the brush's own and its sides') stay unique: a new one comes from the
     /// sender's range, or is one that existed before and is free now (a brush put back by an undo).
+    /// Whether bringing these back would give a number to two things: an id that came back may since
+    /// have gone to a side of a block, or a side's id to a new thing.
+    fn ids_taken_since(&self, items: &[Item]) -> bool {
+        items.iter().any(|it| {
+            let own = it.key.held_id().is_some_and(|k| self.inner.get(&k).is_some_and(|o| !matches!(it.key, NetKey::Solid(s) if s == *o)));
+            let sides = match (&it.key, &it.after) {
+                (NetKey::Solid(s), NetState::Solid(Some(t), _)) => {
+                    let had: HashSet<u64> = self.doc.solid(*s).map(crate::doc::text_ids).unwrap_or_default().into_iter().collect();
+                    crate::doc::text_ids(t).into_iter().any(|i| !had.contains(&i) && i != *s && (self.doc.get(i).is_some() || self.doc.solid(i).is_some()))
+                }
+                _ => false,
+            };
+            own || sides
+        })
+    }
+
     fn judge_inner_ids(&self, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
         let mut freed: HashSet<u64> = HashSet::new();
         for it in items {
@@ -1174,12 +1939,11 @@ impl Core {
             return Ok((digest, Some(aside)));
         }
         if let Some(g) = self.doc.aside(GROUPS) {
-            write_durable(&crate::tools::groups_file(&self.map), g.as_bytes()).map_err(|e| format!("группы не записаны: {e}"))?;
+            write_durable(&crate::doc::groups_file(&self.map), g.as_bytes()).map_err(|e| format!("группы не записаны: {e}"))?;
         }
         self.state.saving = Some(rec.clone());
         self.write_state()?;
-        let backups = self.opts.backups.clone().unwrap_or_else(|| crate::app::files::backups_dir(&self.map));
-        if let Err(e) = crate::app::files::backup(&self.map, &backups, crate::app::files::DEFAULT_BACKUPS) {
+        if let Err(e) = crate::doc::backup_file(&self.map, &self.opts.backups, self.opts.keep_backups) {
             log_line(&self.dir, &format!("резервная копия не сделана: {e}"));
         }
         write_durable(&self.map, text.as_bytes())?;
@@ -1205,6 +1969,15 @@ impl Conn {
         if self.tx.send(buf.clone()).is_err() {
             self.queued.fetch_sub(buf.len(), Ordering::SeqCst);
         }
+    }
+}
+
+/// One running piece of work counted in `.0`, given back when it ends however it ends.
+struct Busy(&'static AtomicUsize);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1370,95 +2143,16 @@ pub fn apply(doc: &mut Doc, items: &[Item]) -> Result<Vec<u64>, String> {
     Ok(touched)
 }
 
-/// `rusty-hammer --serve <map.vmf> ...` (see [`USAGE`]): the server alone, no window and no graphics. Runs
-/// until killed or until a line `stop` comes on its input. `--owned` is for a server an editor started: the
-/// editor gone (its end of the input closed) saves and ends it too.
-pub const USAGE: &str = "rusty-hammer --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE] [--autosave SECONDS] [--any-port] [--owned]";
-
-pub fn run_headless(args: &[String]) -> i32 {
-    let mut map = None;
-    let mut port = proto::DEFAULT_PORT;
-    let mut bind: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    let mut code = None;
-    let mut autosave = 60u64;
-    let mut any_port = false;
-    let mut owned = false;
-    let mut i = 0;
-    while i < args.len() {
-        let v = args.get(i + 1);
-        match (args[i].as_str(), v) {
-            ("--any-port", _) => {
-                any_port = true;
-                i += 1;
-                continue;
-            }
-            ("--owned", _) => {
-                owned = true;
-                i += 1;
-                continue;
-            }
-            ("--port", Some(v)) => port = v.parse().unwrap_or(port),
-            ("--bind", Some(v)) => bind = v.parse().unwrap_or(bind),
-            ("--code", Some(v)) => code = Some(v.clone()),
-            ("--autosave", Some(v)) => autosave = v.parse().unwrap_or(autosave).max(5),
-            (a, _) if !a.starts_with("--") && map.is_none() => {
-                map = Some(PathBuf::from(a));
-                i += 1;
-                continue;
-            }
-            _ => {
-                eprintln!("{USAGE}");
-                return 2;
-            }
-        }
-        i += 2;
-    }
-    let Some(map) = map else {
-        eprintln!("{USAGE}");
-        return 2;
-    };
-    let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 6).unwrap_or_else(proto::new_code);
-    let backups = std::env::var_os("WF_BACKUP_DIR").map(|d| PathBuf::from(d).join(crate::catalog::copy_key(&map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), &map)));
-    let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, any_port }) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("общая правка не началась: {e}");
-            return 1;
-        }
-    };
-    eprintln!("код комнаты: {code}");
-    eprintln!("общая правка: слушаю {bind}:{}", h.port);
-    // a line `stop` on the input saves and ends; without an input this waits for the process to be killed
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(0) | Err(_) if owned => break,
-            Ok(0) | Err(_) => loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            },
-            Ok(_) if line.trim() == "stop" => break,
-            Ok(_) => {}
-        }
-    }
-    let status = h.status.clone();
-    h.stop();
-    // the last save is the one that counts: a script waiting on this process learns whether the map is written
-    match status.lock().unwrap().save_error.clone() {
-        Some(e) => {
-            eprintln!("карта при остановке не сохранена: {e}");
-            1
-        }
-        None => 0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doc::Ent;
 
     const MAP: &str = "versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n\t\"skyname\" \"sky_day01_01\"\n}\nentity\n{\n\t\"id\" \"5\"\n\t\"classname\" \"light\"\n\t\"origin\" \"1 2 3\"\n}\n";
+
+    fn room_opts(map: &Path, dir: &Path) -> Options {
+        Options { map: map.to_path_buf(), bind: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: dir.join("b"), keep_backups: 5, any_port: false, save_every: 0, access: Access::Code, server_name: String::new(), content: Default::default() }
+    }
 
     fn lamp(o: &str) -> Ent {
         Ent { kv: vec![("classname".into(), "light".into()), ("origin".into(), o.into())], subs: String::new() }
@@ -1472,7 +2166,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let map = dir.join("m.vmf");
         std::fs::write(&map, MAP).unwrap();
-        let opts = Options { map: map.clone(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: Some(dir.join("b")), any_port: false };
+        let opts = room_opts(&map, &dir);
         let core = Core::open(map, dir.clone(), opts).unwrap();
         let cur = doc.net_state(&NetKey::Ent(5));
         let mut moved = doc.get(5).unwrap().clone();
@@ -1512,9 +2206,9 @@ mod tests {
         let doc = Doc::from_text("x.vmf".into(), MAP.into()).unwrap();
         let mut named = doc.get(5).unwrap().clone();
         named.set("targetname", "vorota");
-        let e = Entry { seq: 1, session: "s1".into(), peer: 1, op: 1, items: vec![Item { key: NetKey::Ent(5), before: doc.net_state(&NetKey::Ent(5)), after: NetState::Ent(Some(named)) }] };
+        let e = Entry { seq: 1, session: "s1".into(), peer: 1, op: 1, user: String::new(), at: 0, reverts: None, items: vec![Item { key: NetKey::Ent(5), before: doc.net_state(&NetKey::Ent(5)), after: NetState::Ent(Some(named)) }] };
         std::fs::write(dir.join("journal.log"), serde_json::to_string(&e).unwrap() + "\n").unwrap();
-        let opts = Options { map: map.clone(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), port: 0, code: "ABCDEF".into(), autosave: Duration::from_secs(60), backups: Some(dir.join("b")), any_port: false };
+        let opts = room_opts(&map, &dir);
         let core = Core::open(map, dir.clone(), opts).unwrap();
         assert_eq!(core.seq, 1);
         let mut copy = lamp("0 0 0");
@@ -1530,7 +2224,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rh_journal_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let e = Entry { seq: 1, session: "s".into(), peer: 1, op: 1, items: vec![] };
+        let e = Entry { seq: 1, session: "s".into(), peer: 1, op: 1, user: String::new(), at: 0, reverts: None, items: vec![] };
         let mut t = serde_json::to_string(&e).unwrap();
         t.push('\n');
         t.push_str("{\"seq\":2,\"sess");

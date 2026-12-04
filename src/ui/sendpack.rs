@@ -55,6 +55,10 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
                 Some(Ok(p)) => {
                     let name = p.bsp.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     ui.add(egui::Label::new(theme::dim(&format!("Карта {name}: {}. У игроков есть только сама игра; всё остальное, что карта использует, должно лежать в ней.", mb(p.bsp_bytes)))).wrap());
+                    if sendpack::draft() {
+                        let r = ui.add(egui::Label::new(egui::RichText::new("Эта карта собрана черновиком: свет упрощён и без HDR. Перед отправкой соберите «Полную».").color(theme::WARN)).wrap());
+                        theme::mark(ui.ctx(), "send:draft", r.rect);
+                    }
                     ui.add_space(4.0);
                     let head = if p.items.is_empty() {
                         "Класть больше нечего: всё своё уже в карте.".to_string()

@@ -47,6 +47,14 @@ were missing on a map.
   builds), 54/0 at 1.25 and 1.5 (new: second projectless map in one folder, «Сохранить как» into another folder,
   nothing in the settings folder); t1 8/0, tnm 37/0, ux_lesson_ground 16/0 at 1.0.
 
+## Lessons with a setup (third commit)
+- ux_lesson_faces, ux_lesson_game and ux_lesson_house2 went red after the merge: their setup (a wall, a room)
+  ran in the frame the map came in, before the ground probe's surface (built in the background) was ready —
+  «урок: шаг не показать: no ground at a», no wall and no house, and the game lesson's first step («сохранить»)
+  counted at once on the untouched map. The new ground systems changed the order systems run in, which exposed it.
+- Fix: a lesson starts (and runs its setup) only once `Brushes::ground_ready()`.
+- faces 14/0, game 13/0, house2 29/0, ground 16/0, tgs 56/0 at 1.0; cargo test 644/0.
+
 ## Known limits
 - Undo takes the map back; a VMT already written stays in the resources folder (as with «Новая карта»).
 - In a joint session Песок/Снег on the ground is refused with the usual text (the others would lack the file).

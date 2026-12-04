@@ -418,6 +418,7 @@ fn refusal_words(r: Refusal) -> String {
 }
 
 pub const PICK_TWO: &str = "Состыковать: выберите два блока — первый {mouse:left}, второй Shift + {mouse:left}";
+const PICK_TWO_REACH: &str = "Дотянуть: выберите два блока — первый {mouse:left}, второй Shift + {mouse:left}";
 
 /// «Состыковать»: the thing picked last gives way to the rest of the selection.
 pub fn plan(world: &mut World, r: &BrushReq) -> Result<Plan, String> {
@@ -694,7 +695,7 @@ fn reached(give: &[(u64, String)], keep: &[String], fresh: &mut dyn FnMut() -> u
 /// where it went in, so only its near end changes.
 pub fn plan_reach(world: &mut World, r: &BrushReq) -> Result<Plan, String> {
     let sel: BTreeSet<u64> = r.ids.clone().map(|v| v.into_iter().collect()).unwrap_or_else(|| world.resource::<BrushSel>().ids.clone());
-    let Some((give, keep)) = sides_of(world, &sel, r.brush) else { return Err(crate::cmds::fill(PICK_TWO).replace("Состыковать", "Дотянуть")) };
+    let Some((give, keep)) = sides_of(world, &sel, r.brush) else { return Err(crate::cmds::fill(PICK_TWO_REACH)) };
     let ed = world.resource::<Editor>();
     let text = |id: &u64| ed.doc.solid(*id).map(str::to_string).ok_or_else(|| format!("{id}: no such brush"));
     let mut gt = Vec::new();

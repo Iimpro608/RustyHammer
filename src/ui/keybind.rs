@@ -89,11 +89,11 @@ pub fn apply(b: &mut BindUi, s: &mut Settings) {
 }
 
 fn keys_line(b: &Binds, c: Cmd) -> String {
-    b.keys(c).iter().map(cmds::key_name).collect::<Vec<_>>().join(" или ")
+    b.keys(c).iter().map(cmds::key_name).collect::<Vec<_>>().join(crate::lang::or())
 }
 
 fn preset_line(hammer: bool, c: Cmd) -> String {
-    let k = cmds::preset_keys(c, hammer).iter().map(cmds::key_name).collect::<Vec<_>>().join(" или ");
+    let k = cmds::preset_keys(c, hammer).iter().map(cmds::key_name).collect::<Vec<_>>().join(crate::lang::or());
     if k.is_empty() { "без клавиши".into() } else { k }
 }
 

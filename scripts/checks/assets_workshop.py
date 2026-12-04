@@ -1,7 +1,7 @@
-"""A workshop model on a new map is reported in the build window and in «Проблемы» with its addon; nothing is packed
-until «Вложить в карту» → «Да, вложить» is clicked; Ctrl+Z takes the choice back; «Показать на карте» selects the
-thing; the choice survives save → reopen, and the draft build carries the model and its materials inside the BSP.
-Everything is done by clicks and keys. Usage: assets_workshop.py [scale]"""
+"""A workshop model on a new map is reported in the build window and in «Проблемы» with its addon; the build packs it
+unless «Не вкладывать» is clicked; «Вложить в карту» → «Да, вложить» takes it back, Ctrl+Z and Ctrl+Y step through
+the choice; «Показать на карте» selects the thing; «Не вкладывать» survives save → reopen, and the draft build then
+leaves the model out of the BSP and says so. Everything is done by clicks and keys. Usage: assets_workshop.py [scale]"""
 import glob, io, os, shutil, sys, time, zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -155,26 +155,28 @@ try:
         w = wait_ws(ed, lambda w: w.get('things'))
         check(line is not None, 'the build window warns about workshop models')
         check(w.get('things') == 1 and len(w.get('addons') or []) == 1, f'one model of one addon: {w.get("line")} {w.get("addons")}')
-        check('мастерской' in (w.get('line') or '') and 'ошибка' in (w.get('line') or ''), f'plain words: {w.get("line")}')
-        check(w.get('packed') is False and (w.get('files') or 0) >= 2 and (w.get('bytes') or 0) > 0, f'not packed by default, {w.get("files")} files {w.get("bytes")} bytes to offer')
-        check(ed.rect('build:ws_pack') is not None and ed.rect('build:ws_show') is not None, 'the two buttons are there')
+        check('мастерской' in (w.get('line') or '') and 'вложит' in (w.get('line') or ''), f'plain words: {w.get("line")}')
+        check(w.get('packed') is True and (w.get('files') or 0) >= 2 and (w.get('bytes') or 0) > 0, f'packed by default, {w.get("files")} files {w.get("bytes")} bytes')
+        check(ed.rect('build:ws_unpack') is not None and ed.rect('build:ws_show') is not None, 'the two buttons are there')
         ok, how = go_on_screen(ed)
         check(ok, f'«Собрать» is still inside the window with the warning: {how}')
         # no scrolling: the warning and both buttons sit just above «Собрать», outside the scrolled part of the window
         z = ed.ui().get('zoom') or 1
         go, ln = ed.rect('build:go'), ed.rect('build:ws_line')
-        btns = [ed.rect('build:ws_pack'), ed.rect('build:ws_show')]
+        btns = [ed.rect('build:ws_unpack'), ed.rect('build:ws_show')]
         near = go and ln and all(b and b[3] <= go[1] and b[1] >= go[1] - 70 * z for b in btns)
         one_row = ln and all(b and ln[1] <= (b[1] + b[3]) / 2 <= ln[3] and b[0] >= ln[2] for b in btns) and ln[3] - ln[1] < 24 * z
         check(near and one_row, f'one row: the words and both buttons beside them, right above «Собрать», no scroll needed: line {ln}, buttons {btns}, go {go}')
         ed.shot('1_build_warning')
         ed.key('Escape', frames=8)
 
-        # «Проблемы»: show on the map, then pack with the size asked first
+        # «Проблемы»: show on the map, leave out, then pack again with the size asked first
         check(open_problems(ed) is not None, '«Проблемы» shows the same warning')
         ed.click('problems:ws_show', frames=10)
         sel = ed.call(cmd='status').get('selection') or []
         check(pid in sel and len(sel) == 1, f'«Показать на карте» selects the thing: {sel}')
+        ed.click('problems:ws_unpack', frames=10)
+        check(wait_ws(ed, lambda w: not w.get('packed')).get('packed') is False, '«Не вкладывать» leaves them out')
         ed.click('problems:ws_pack', frames=8)
         check(ed.wait_rect('problems:ws_yes', 5) is not None, 'the added size is asked before packing')
         check(ws(ed).get('packed') is False, 'nothing is chosen before «Да, вложить»')
@@ -188,6 +190,8 @@ try:
         check(wait_ws(ed, lambda w: not w.get('packed')).get('packed') is False, 'Ctrl+Z takes the choice back')
         ctrl(ed, 'y')
         check(wait_ws(ed, lambda w: w.get('packed')).get('packed') is True, 'Ctrl+Y brings it again')
+        ed.click('problems:ws_unpack', frames=10)
+        check(wait_ws(ed, lambda w: not w.get('packed')).get('packed') is False, '«Не вкладывать» again, to be kept')
     check(save(ed), 'saved')
 finally:
     ed.stop()
@@ -200,8 +204,7 @@ if vmf and model:
         ed.click('tool:Собрать', frames=10)
         ed.wait_rect('build:ws_line', 15)
         w = wait_ws(ed, lambda w: w.get('things'))
-        check(w.get('packed') is True, f'reopened, the choice is kept: {w.get("packed")}')
-        files_planned = w.get('files') or 0
+        check(w.get('packed') is False, f'reopened, «Не вкладывать» is kept: {w.get("packed")}')
         ok, how = go_on_screen(ed)
         check(ok, f'«Собрать» is inside the window after reopening: {how}')
         ed.click('build:mode:draft', frames=4)
@@ -215,20 +218,16 @@ if vmf and model:
             time.sleep(1)
         check(job.get('exit') == 0, f'the map builds: {({k: job.get(k) for k in ("mode", "exit", "why")})}')
         ed.settle(20)
-        if ed.rect('job:workshop'):
-            ed.shot('4_built')
-        check(ed.rect('job:workshop') is not None, 'the build result says the workshop models went in')
+        ed.shot('4_built')
+        left = (((job.get('pak') or {}).get('addons') or {}).get('left')) or []
+        check(ed.rect('job:addons:left') is not None and any(l['rel'] == model and 'Не вкладывать' in l['why'] for l in left), f'the build result says the model was left out by choice: {left[:3]}')
         bsps = glob.glob(W + '/out/**/*.bsp', recursive=True)
         if bsps:
             from assetslib import bsp_lump
             data = open(max(bsps, key=os.path.getmtime), 'rb').read()
             names = [n.lower().replace('\\', '/') for n in zipfile.ZipFile(io.BytesIO(bsp_lump(data, 40))).namelist()]
             base = model[:-4]
-            check(model in names, f'{model} is inside the BSP')
-            check(f'{base}.vvd' in names and any(n.startswith(base) and n.endswith('.vtx') for n in names), 'its .vvd and .vtx are inside')
-            mats = [n for n in names if n.startswith('materials/') and not n.startswith('materials/maps/') and n.endswith(('.vmt', '.vtf'))]
-            print(f'  pak: {len(names)} files, materials {len(mats)}, planned {files_planned}', flush=True)
-            check(bool(mats), f'its materials are inside: {mats[:4]}')
+            check(not [n for n in names if n.startswith(base + '.')], f'{model} and its parts are not inside the BSP')
         else:
             check(False, f'a BSP in {W}/out')
     finally:

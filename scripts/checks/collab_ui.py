@@ -1,8 +1,8 @@
-"""«Править вместе», срез 4: the menu, by real clicks and typing.
+"""«Онлайн», срез 4: the menu, by real clicks and typing.
 
 A opens a map and starts a room from the menu: the start window explains the firewall question, the server
 runs as A's child process on 127.0.0.1 only (WF_COLLAB_BIND), A joins it by itself and its panel shows the
-addresses with «Копировать», the room code and the open-network line. B joins through «Подключиться…»:
+addresses with «Копировать», the room code and the open-network line. B joins through «Войти в комнату друга…»:
 first a port where nobody listens, then a wrong code (each gives its plain sentence and B stays where it
 was), then the right one. Both see each other in the people list; what A holds shows «занято: Аня» on B; a
 block A drags shows on B as a light copy while A's mouse is still down. B keeps a copy for itself and
@@ -54,8 +54,15 @@ try:
     A.call(cmd='camera', pos=[32, -400, 160], ang=[15, 90])
     A.settle(6)
 
+    for query, row, cancel in [('Онлайн', 'server', 'together:srv:cancel'), ('Править вместе', 'join', 'together:join:cancel')]:
+        A.ctrl('k')
+        A.inp({'text': query}, frames=6)
+        check(all(A.rect(f'palette:together:{key}') for key in ('server', 'start', 'join')), f'{query} finds the server and both room actions')
+        A.click(f'palette:together:{row}')
+        A.click(cancel)
+
     # ---------------------------------------------------------------- A starts a room from the menu
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     A.shot('0_menu')
     A.click('together:start')
     typed(A, 'together:start:name', 'Аня')
@@ -102,7 +109,7 @@ try:
     check(bool(same(A, B)), 'both on the same map')
     until('B dialog closed', lambda: not room(B).get('dialog'), 10)
     ok, err = B.try_call(cmd='open', path=L.MAP, force=True)
-    check(not ok and 'общая правка' in err.lower(), f'another map cannot replace the shared one: {err}')
+    check(not ok and 'в меню «онлайн»' in err.lower(), f'another map cannot replace the shared one: {err}')
     check(until('B in A\'s list', lambda: [p for p in A.st()['peers'] if p['name'] == 'Боря'], 20) is not None, 'A sees Боря')
     check(bool(until('A in B\'s panel', lambda: B.rect('together:person:0'), 20)), 'B\'s people list shows Аня')
     A.shot('5_people_a')
@@ -116,8 +123,15 @@ try:
     check(until('B sees the hold', lambda: B.st()['held_by_others'].get('Аня'), 10) is not None, 'B sees what A holds')
     check(bool(until('label on B', lambda: B.rect('together:held:0'), 10)), '«занято: Аня» is drawn on the block in B')
     B.shot('6_held_label')
+    A.call(cmd='camera', pos=[32, -400, 160], ang=[15, 90])
+    A.settle(6)
     hd = until('handles', lambda: (A.call(cmd='ui').get('handles') or {}).get('tips'), 10)
-    tip = [t for t in hd if t][0]
+    v = A.call(cmd='ui')['view_rect']
+    # a tip the hand can reach: in the view and clear of the «Онлайн» panel over its right side
+    online = A.rect('together:panel') or [v[2], v[1], v[2], v[3]]
+    tip = next((t for t in hd if t and v[0] + 20 < t[0] < min(v[2], online[0]) - 140 and v[1] + 20 < t[1] < v[3] - 20), None) \
+        or [t for t in hd if t][0]
+    print(f'     drag from tip {tip} of {hd}, view {v}')
     A.inp({'move': tip}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [tip[0] + 120, tip[1]], 'frames': 12}}, {'wait': 4}, frames=3)
     mv = until('B sees the drag', lambda: B.st().get('moving'), 5)
     check(bool(mv), f'B gets A\'s drag while the mouse is down: {mv}')
@@ -139,7 +153,7 @@ try:
     check(until('banner gone', lambda: not B.rect('together:banner'), 10) is not None, 'the line goes once the connection is back')
 
     # ---------------------------------------------------------------- B keeps a copy and leaves
-    B.click('menu:Править вместе')
+    B.click('menu:Онлайн')
     B.click('together:leave')
     B.shot('9_leave')
     B.click('together:leave:copy')

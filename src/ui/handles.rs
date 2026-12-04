@@ -726,6 +726,10 @@ pub fn update(world: &mut World) {
 }
 
 fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: Option<Vec2>, alt_at_press: bool) {
+    if crate::collab::client::viewer(world) {
+        crate::collab::client::viewer_refusal(world);
+        return;
+    }
     let brushes = ids.is_none() && crate::brushes::handle_pivot(world).is_some();
     let target = if brushes {
         crate::brushes::drag_begin(world);
@@ -1179,6 +1183,16 @@ pub(super) fn cancel(world: &mut World) {
     world.resource_mut::<UiState>().hd.press = None;
 }
 
+fn restore_preview(world: &mut World, items: &[(u64, Entity, Transform)]) {
+    let shared = crate::collab::active(world);
+    for (id, root, start) in items {
+        let map_tf = if shared { world.get_resource::<editor::Editor>().and_then(|e| e.doc.get(*id)).map(editor::ent_transform) } else { None };
+        if let Some(mut tf) = world.get_mut::<Transform>(*root) {
+            *tf = map_tf.unwrap_or(*start);
+        }
+    }
+}
+
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
     crate::stick::clear();
@@ -1198,11 +1212,7 @@ fn end(world: &mut World, commit: bool) {
         Target::Brushes => crate::brushes::drag_end(world, d.pivot, Quat::from_axis_angle(d.axis, yaw), d.t, commit),
         Target::Ents(items) => {
             if !commit {
-                for (_, e, st) in &items {
-                    if let Some(mut tf) = world.get_mut::<Transform>(*e) {
-                        *tf = *st;
-                    }
-                }
+                restore_preview(world, &items);
                 return;
             }
             let mut out = Vec::new();
@@ -1219,6 +1229,7 @@ fn end(world: &mut World, commit: bool) {
                 out.push(TfItem { id: *id, origin: pos_changed.then(|| to_source(tf.translation)), angles, scale: None });
             }
             if out.is_empty() {
+                restore_preview(world, &items);
                 return;
             }
             // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
@@ -1226,13 +1237,11 @@ fn end(world: &mut World, commit: bool) {
             if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
                 notice = surface_snap(world, &mut out);
             }
+            // A queued move can lose permission before it runs. Its preview must end with the drag.
+            if d.copy || crate::collab::active(world) {
+                restore_preview(world, &items);
+            }
             if d.copy {
-                // the originals go back; copies stand where the drag ended
-                for (_, e, st) in &items {
-                    if let Some(mut tf) = world.get_mut::<Transform>(*e) {
-                        *tf = *st;
-                    }
-                }
                 world.resource_mut::<Actions>().push(Action::CopyTo { items: out });
             } else {
                 world.resource_mut::<Actions>().push(Action::Transform { items: out, notice });
@@ -1477,6 +1486,34 @@ mod tests {
             z_on_screen: false,
             z_from: 0.22,
         }
+    }
+
+    #[test]
+    fn collab_viewer_drops_the_drag_preview() {
+        use crate::collab::{client::Collab, client::Phase, proto::Role};
+        let mut world = World::new();
+        world.insert_resource(UiState::new());
+        world.init_resource::<Ents>();
+        world.init_resource::<ViewState>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        let start_tf = Transform::from_xyz(1.0, 2.0, 3.0);
+        let root = world.spawn(start_tf).id();
+        world.resource_mut::<Ents>().roots.insert(10, root);
+        let ray = Ray3d::new(Vec3::splat(12.0), Dir3::NEG_Y);
+        start(&mut world, Part::Body, ray, Some(vec![10]), None, false);
+        assert!(world.resource::<UiState>().carrying());
+        world.get_mut::<Transform>(root).unwrap().translation.x += 20.0;
+
+        world.init_resource::<Collab>();
+        let mut c = world.resource_mut::<Collab>();
+        c.phase = Phase::Live;
+        c.role = Role::Viewer;
+        assert!(super::super::modebar::put_down_edits(&mut world));
+        assert_eq!(world.get::<Transform>(root).unwrap(), &start_tf);
+        start(&mut world, Part::Body, ray, Some(vec![10]), None, false);
+        assert!(!world.resource::<UiState>().carrying());
+        assert_eq!(world.resource::<Collab>().viewer_refused, 1);
+        assert_eq!(world.resource::<UiState>().mode_note.as_ref().unwrap().text, crate::collab::client::VIEWER_TEXT);
     }
 
     #[test]

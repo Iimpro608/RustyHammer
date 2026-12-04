@@ -240,7 +240,9 @@ const MAX_ROWS: usize = 8;
 /// Bottom left of the 3D view; folded to one line by its title, remembered in the settings.
 pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rect) {
     let t = &u.keys_now;
-    if t.rows.is_empty() {
+    // a large interface in a small window, or a docked window beside it, can leave the 3D view narrower than the
+    // panel: it would be cut at the view's edge and cover the picture, and the keys are in «Шпаргалка клавиш» anyway
+    if t.rows.is_empty() || view.width() < 336.0 {
         return;
     }
     let id = egui::Id::new("keys_now");

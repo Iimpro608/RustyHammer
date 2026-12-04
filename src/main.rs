@@ -111,6 +111,8 @@ mod rope;
 mod sculpt;
 mod water;
 mod groundsel;
+mod groundadd;
+mod groundsize;
 mod points;
 mod shape;
 mod objhist;
@@ -595,6 +597,8 @@ fn main() {
     sculpt::add(&mut app);
     water::add(&mut app);
     groundsel::add(&mut app);
+    groundsize::add(&mut app);
+    groundadd::add(&mut app);
     shape::add(&mut app);
     bounds::add(&mut app);
     leak::add(&mut app);

@@ -14,7 +14,6 @@ stops trying and says the fingerprint changed. Every window is looked at for cut
 import os, subprocess, sys, time, shutil
 
 SCALE = sys.argv[1] if len(sys.argv) > 1 else '1.0'
-os.environ['WF_SCALE'] = SCALE
 os.environ['WF_WINDOW'] = '1280x800'
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collablib as L  # noqa: E402
@@ -101,7 +100,7 @@ check(bool(owner_code) and len(fp) == 64, 'the server made the first owner invit
 A = B = None
 try:
     # ------------------------------------------------------------ A: invitation, fingerprint, in as owner
-    A = Ed('a')
+    A = Ed('a', scale=float(SCALE))
     until('A up', lambda: A.call(cmd='app', op='state') is not None, 120)
     check(bool(until('start button', lambda: A.rect('start:server'), 30)), 'the start screen has «Подключиться к серверу…»')
     fit(A, '0_start')
@@ -129,7 +128,7 @@ try:
     # ------------------------------------------------------------ B: editor invitation from the console
     ed_code = code_of(cli(F, 'invite', 'editor'))
     check(bool(ed_code), 'an editor invitation from the server console')
-    B = Ed('b')
+    B = Ed('b', scale=float(SCALE))
     until('B up', lambda: B.call(cmd='app', op='state') is not None, 120)
     server_window(B, 'Боря', PW_B, ed_code)
     B.click('together:srv:go')

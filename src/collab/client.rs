@@ -1350,15 +1350,17 @@ fn lost(world: &mut World, why: &str) {
     if matches!(c.phase, Phase::Refused | Phase::Off | Phase::Trust) {
         return;
     }
+    // The OS wording («failed to fill whole buffer») means nothing to a beginner; it only goes to the log.
+    bevy::log::warn!("server link lost: {why}");
     if c.doc_epoch.is_none() && c.lost_since.is_none() && !matches!(c.phase, Phase::Loading | Phase::NoMap) && c.me.is_none() {
-        let t = format!("Связь с сервером оборвалась до того, как карта пришла: {}", sanitize(why, 300));
+        let t = "Связь с сервером оборвалась до того, как пришла карта. Попробуйте подключиться ещё раз".to_string();
         c.refuse(t);
         return;
     }
     let text = if c.role == Role::Viewer {
         "Связь потеряна. Пробую подключиться снова".into()
     } else {
-        format!("связь потеряна ({}): работайте дальше, правки уйдут, когда связь вернётся", sanitize(why, 300))
+        "Связь потеряна: работайте дальше, правки уйдут, когда связь вернётся".into()
     };
     c.retry(text, RETRY_EVERY);
 }

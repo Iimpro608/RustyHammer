@@ -935,6 +935,22 @@ mod tests {
         }
     }
 
+    /// A command without a row in `DEFS` takes the editor down the first time a menu, the key list or a hint
+    /// looks it up; the enum has no list of its variants, so they are read from this file.
+    #[test]
+    fn every_command_has_a_definition() {
+        let src = include_str!("cmds.rs");
+        let body = src.split("pub enum Cmd {").nth(1).and_then(|s| s.split('}').next()).expect("the enum");
+        let defined: std::collections::HashSet<String> = DEFS.iter().map(|d| format!("{:?}", d.cmd)).collect();
+        let variants: Vec<&str> = body.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#')).collect();
+        assert!(variants.len() > 50, "the enum was not read: {variants:?}");
+        let missing: Vec<&&str> = variants.iter().filter(|v| !defined.contains(**v)).collect();
+        assert!(missing.is_empty(), "commands without a definition: {missing:?}");
+        for d in DEFS {
+            assert!(std::ptr::eq(def(d.cmd), d), "{} is defined twice", d.id);
+        }
+    }
+
     #[test]
     fn a_taken_key_moves_to_the_new_command() {
         let mut u = UserKeys::default();

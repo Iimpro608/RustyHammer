@@ -1,13 +1,15 @@
 """«Обучение» → «Поставить и подвинуть вещь» by real input: «Вещи» → «Поставить», the barrel found in the
 catalogue by the word the card gives and clicked onto the ground, then dragged along the ground, then a lamp
 from «Свет». Asserts the result: the barrel stands on the ground where it was dragged to, the lamp is there,
-and the end card offers lesson 3.
+and the end card offers lesson 3. On a first start, while the catalogue is still collected, the panel says so
+instead of an empty list, and the word typed finds the barrel once it is done without being typed again.
 
 usage: ux_lesson_place.py   (editor started with --start; env WF_PORT, WF_SHOTS, WF_TAG)
 """
 import sys
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from lessonlib import Lesson
+from uxlib import until
 
 
 def barrels(e):
@@ -29,6 +31,13 @@ found = False
 for word in ('бочка', 'oildrum'):
     e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': word}, frames=20)
     e.settle(20)
+    # a first start builds the catalogue: the panel says so in words, and the word typed finds its models
+    # once it is done, without typing it again
+    if word == 'бочка' and L.rects().get('browser:collecting'):
+        e.shot('place_collecting')
+        e.check(not L.rects().get('model:0'), 'while the catalogue is collected the panel says so instead of a list')
+        e.check(until(lambda: not L.rects().get('browser:collecting'), 300),'the catalogue is collected')
+        e.settle(10)
     if L.wait_mark('model:0', tries=6):
         if word != 'бочка':
             L.notes.append('the catalogue finds no barrel by «бочка»; «oildrum» was typed')

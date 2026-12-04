@@ -355,6 +355,9 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
         }
         "discard" => {
             crate::drop_autosave(world, true);
+            if let Some(p) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
+                crate::tabs::clean(&p);
+            }
             run_after(world, after)
         }
         "cancel" => {
@@ -391,7 +394,7 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
     if !force && world.get_resource::<Editor>().is_some_and(|e| !recent::same_path(&e.doc.path, &path)) {
         // another map opens in a tab of its own; the unsaved work of this one waits in its tab
         if crate::tabs::can_park(world) {
-            crate::tabs::park_next();
+            crate::tabs::park_for(&path);
         } else if dirty(world) {
             return ask(world, After::Open { path });
         }
@@ -423,6 +426,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     }
     let r = files::write_doc(world, &path, project::backups_keep(world))?;
     after_write(world, &path);
+    crate::tabs::renamed(&was, &path);
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
     let mode = mode_of(world, &path);
     Ok(json!({"saved_as": r, "was": was.display().to_string(), "mode": mode.code()}))
@@ -583,7 +587,8 @@ pub fn close_map(world: &mut World) {
     s.recent = recent::load();
     crate::wlog!("карта закрыта");
     // a tab closed from the strip or with Ctrl+W hands the window to its neighbour
-    if let Some(next) = next_tab.filter(|_| crate::tabs::take_neighbour()) {
+    let neighbour = crate::tabs::take_neighbour();
+    if let Some(next) = next_tab.filter(|_| neighbour) {
         world.resource_mut::<Actions>().push(Action::App(AppReq::Open { path: next, force: true }));
     }
 }
@@ -714,7 +719,8 @@ fn watch_load(world: &mut World) {
     let places = if mode == MapMode::WorkingCopy { world.resource::<Session>().wf_places.clone().unwrap_or_default() } else { Vec::new() };
     world.insert_resource(crate::Places(places));
     if new_map {
-        if let Some((pos, ang)) = recent::get(&path).and_then(|e| e.view) {
+        // a tab coming back has put its own camera
+        if let Some((pos, ang)) = recent::get(&path).and_then(|e| e.view).filter(|_| !crate::tabs::own_camera(&path)) {
             let _ = crate::actions::set_camera(world, pos, ang);
         }
         retarget_autosave(world, &path);

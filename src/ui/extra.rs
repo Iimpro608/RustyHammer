@@ -259,6 +259,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             drop(u);
             if let Some(mut w) = world.get_resource_mut::<crate::world::WorldUi>() {
                 w.sky_pick = true;
+                w.sky_scroll = true;
             }
         }
         Cmd::ViewTop => u.extra.ortho.toggle(ortho::Axis::Top),

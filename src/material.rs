@@ -32,8 +32,20 @@ pub struct MatDesc {
     /// How the base picture moves (TextureScroll, or a LinearRamp turning it through TextureTransform):
     /// texture widths a second along u and v, and degrees a second about its middle.
     pub motion: Option<[f32; 3]>,
+    /// Frames a second of an AnimatedTexture on the base picture.
+    pub anim_fps: Option<f32>,
 }
 
+/// Frames a second of an AnimatedTexture that steps the base picture's frames.
+pub fn parse_animation(proxies: &Node) -> Option<f32> {
+    proxies.children().iter().filter(|p| p.key.eq_ignore_ascii_case("animatedtexture")).find_map(|p| {
+        let var = p.get("animatedtexturevar")?;
+        if !var.trim().eq_ignore_ascii_case("$basetexture") {
+            return None;
+        }
+        p.get("animatedtextureframerate").and_then(|v| v.trim().parse::<f32>().ok()).filter(|f| *f > 0.0)
+    })
+}
 /// The movement of `$basetexturetransform` the material's proxies make, in the forms the editor writes and the
 /// usual hand-made ones: a scroll at a rate and angle, or a turn at a steady rate.
 pub fn parse_motion(proxies: &Node) -> Option<[f32; 3]> {
@@ -336,7 +348,9 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
     }
     d.selfillum = lit_surface && is_true(get("$selfillum"));
-    d.motion = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies")).and_then(parse_motion);
+    let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    d.motion = proxies.and_then(parse_motion);
+    d.anim_fps = proxies.and_then(parse_animation);
     d
 }
 

@@ -30,6 +30,8 @@ pub struct WfParams {
     /// x, y: the base picture scrolls this many widths a second along u and v; z: turns this many degrees a
     /// second about its middle (own materials' Proxies)
     pub motion: Vec4,
+    /// x: frames stacked in the base texture (1 = still), y: frames a second
+    pub anim: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]

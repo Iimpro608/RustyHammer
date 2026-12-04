@@ -61,6 +61,7 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         }),
         extra: Vec4::new(if m.bump.is_some() { 1.0 } else { 0.0 }, m.detail.as_ref().map_or(0.0, |d| d.1), m.detail.as_ref().map_or(0.0, |d| d.2), m.shine),
         motion: Vec4::new(m.motion[0], m.motion[1], m.motion[2], 0.0),
+        anim: Vec4::new(m.anim[0].max(1.0), m.anim[1], 0.0, 0.0),
     };
     (p, mode)
 }
@@ -93,7 +94,7 @@ impl Lib {
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3] };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
@@ -233,7 +234,7 @@ mod tests {
         let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
         let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
-        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3] };
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
         let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
         lib.upload(batch, &mut images, &mut meshes, &mut mats);
         let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;

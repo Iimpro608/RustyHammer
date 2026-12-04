@@ -143,6 +143,80 @@ pub struct Card {
     pub tone: recolor::Tone,
     /// Said on the card in warning colour: where a copied picture comes from when not every player has it.
     pub note: Option<String>,
+    pub anim: CardAnim,
+}
+
+/// «Одна анимация» of a card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardAnim {
+    /// Pictures dropped together with this one, in name order: the frames after it.
+    pub frames: Vec<PathBuf>,
+    /// Their own cards while they wait as pictures of their own.
+    pub group: Vec<u64>,
+    /// Frames inside the picture itself (a GIF), known once the card has read it.
+    pub in_file: u32,
+    pub on: bool,
+    pub fps: f32,
+}
+
+/// Pace of a new animation, frames a second, and the range the card offers.
+pub const ANIM_FPS: f32 = 10.0;
+pub const ANIM_FPS_RANGE: (f32, f32) = (1.0, 30.0);
+
+impl CardAnim {
+    /// The card can be an animation: several pictures or a picture with frames.
+    pub fn offered(&self) -> bool {
+        !self.frames.is_empty() || self.in_file > 1
+    }
+
+    /// Frames the texture gets.
+    pub fn count(&self) -> usize {
+        if self.on {
+            self.in_file.max(1) as usize + self.frames.len()
+        } else {
+            1
+        }
+    }
+
+    /// What goes to the material: None for a still picture. On with one frame (a GIF not read yet) the material
+    /// learns the frames from the file itself.
+    pub fn job(&self) -> Option<import::Anim> {
+        self.on.then(|| import::Anim { fps: self.fps, frames: self.frames.clone() })
+    }
+}
+
+/// Turns «Одна анимация» of a card on or off. The pictures it takes as frames leave the list of cards waiting,
+/// and come back as cards of their own when it is turned off.
+pub fn set_anim(id: u64, on: bool) {
+    let frames = {
+        let mut s = shared();
+        let Some(c) = s.cards.iter_mut().find(|c| c.id == id) else { return };
+        if c.anim.on == on {
+            return;
+        }
+        c.anim.on = on;
+        let frames = c.anim.frames.clone();
+        if on {
+            let group = std::mem::take(&mut c.anim.group);
+            s.cards.retain(|o| !group.contains(&o.id));
+            drop(s);
+            // the first picture may be opaque and a later one not: the card offers its holes then
+            crate::bg::spawn(move || {
+                let alpha = frames.iter().any(|p| import::load_picture(p).is_ok_and(|x| x.pixels().any(|q| q.0[3] < 250)));
+                send_done(Done::FramesAlpha { id, alpha });
+            });
+            return;
+        }
+        // a remade animation's frames are its kept pictures, not cards to come back
+        if c.editing.is_some() {
+            return;
+        }
+        frames
+    };
+    let group: Vec<u64> = frames.into_iter().map(new_card).collect();
+    if let Some(c) = shared().cards.iter_mut().find(|c| c.id == id) {
+        c.anim.group = group;
+    }
 }
 
 /// Something the map uses that is nowhere: neither in the project folder nor in the game.
@@ -225,7 +299,8 @@ static PICKED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 
 enum Done {
     Material { card: Card, result: Result<Vec<String>, String>, noted: Result<(), String>, material: String, epoch: Option<u64> },
-    CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool },
+    CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool, frames: u32, fps: Option<f32> },
+    FramesAlpha { id: u64, alpha: bool },
     Added { from: PathBuf, result: Result<library::Added, String>, last: bool },
     Exported { name: String, to: PathBuf, result: Result<u64, String> },
     Shared { name: String, to: PathBuf, result: Result<u64, String>, notes: Vec<String> },
@@ -664,6 +739,20 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
     let cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
+    // several pictures at once may be the frames of one animation: the first card offers it, in name order
+    if (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
+        let mut all = plan.images.clone();
+        all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        let mut s = shared();
+        let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
+        let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
+        if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
+            c.anim.frames = all[1..].to_vec();
+            c.anim.group = group;
+            // several pictures are several textures until asked otherwise, a GIF among them too
+            c.anim.on = false;
+        }
+    }
     if !added.is_empty() {
         crate::wlog!("ресурсы: добавлено {} файлов в {}", added.len(), root.display());
         rescan(world);
@@ -679,6 +768,17 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
         });
     }
     Ok(json!({"added": added, "refused": plan.refused, "cards": cards}))
+}
+
+/// What a card learns from reading its picture whole.
+fn card_info(id: u64, image: &Path) -> Done {
+    match import::load_frames(image) {
+        Ok(f) => {
+            let alpha = f.frames.iter().any(|x| x.pixels().any(|p| p.0[3] < 250));
+            Done::CardInfo { id, size: Some(f.size), alpha, frames: f.frames.len() as u32, fps: f.fps }
+        }
+        Err(_) => Done::CardInfo { id, size: None, alpha: false, frames: 1, fps: None },
+    }
 }
 
 fn new_card(image: PathBuf) -> u64 {
@@ -698,12 +798,9 @@ fn new_card(image: PathBuf) -> u64 {
     // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() } });
     crate::bg::spawn(move || {
-        let pic = import::load_picture(&image).ok();
-        let size = pic.as_ref().map(|p| p.dimensions());
-        let alpha = pic.as_ref().is_some_and(|p| p.pixels().any(|x| x.0[3] < 250));
-        send_done(Done::CardInfo { id, size, alpha });
+        send_done(card_info(id, &image));
     });
     id
 }
@@ -756,6 +853,8 @@ fn edit_own(material: &str) -> Result<Value, String> {
     };
     // a copy whose game picture did not come with the pack starts from its own, already turned colour
     let from_own = look.copy_of.is_some() && import::kept_source(&pack.dir, &m).is_none();
+    let kept = import::kept_frames(&pack.dir, &m);
+    let lost = look.more.map(|n| (kept.len() as u32, n)).filter(|(k, n)| k < n);
     let title = Some(note.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(&m).to_string());
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
     let id = {
@@ -785,15 +884,17 @@ fn edit_own(material: &str) -> Result<Value, String> {
             editing: Some(m.clone()),
             copy_of: look.copy_of.clone(),
             tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
-            note: from_own.then(|| "Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string()),
+            anim: CardAnim { frames: kept.clone(), group: Vec::new(), in_file: 1, on: look.fps.is_some(), fps: look.fps.unwrap_or(ANIM_FPS) },
+            note: if from_own {
+                Some("Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string())
+            } else {
+                lost.map(|(k, n)| format!("Из {n} кадров анимации после первого в наборе осталось {k}: «Сохранить» сделает её из оставшихся"))
+            },
         });
         id
     };
     crate::bg::spawn(move || {
-        let pic = import::load_picture(&image).ok();
-        let size = pic.as_ref().map(|p| p.dimensions());
-        let alpha = pic.as_ref().is_some_and(|p| p.pixels().any(|x| x.0[3] < 250));
-        send_done(Done::CardInfo { id, size, alpha });
+        send_done(card_info(id, &image));
     });
     Ok(json!({"card": id, "material": m}))
 }
@@ -809,6 +910,8 @@ fn look_of_card(card: &Card) -> import::Look {
         shiny: card.shiny,
         grain: card.grain,
         motion: card.motion,
+        fps: card.anim.job().map(|a| a.fps),
+        more: card.anim.job().map(|a| a.frames.len() as u32),
         second_texture: match &card.second {
             Some(Second::Texture(t)) => Some(t.clone()),
             _ => None,
@@ -885,6 +988,7 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
             copy_of: Some(m.clone()),
             tone: recolor::Tone::default(),
             note,
+            anim: CardAnim::default(),
         });
         id
     };
@@ -898,7 +1002,7 @@ fn redraw_material(world: &mut World, m: &str) {
     let (old, old_copy) = {
         let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
         let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
-        lib.tex.retain(|k, _| !own.iter().any(|o| k.trim_end_matches(crate::scene::LINEAR) == o));
+        lib.tex.retain(|k, _| !own.iter().any(|o| crate::scene::tex_file(k) == o));
         (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
     };
     if old.is_none() || world.get_resource::<crate::brushes::Brushes>().is_none() {
@@ -1008,7 +1112,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     MAKING.lock().unwrap().insert(material.clone());
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, copy: None };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, anim: card.anim.job().filter(|_| card.usage != Use::Ground), copy: None };
     let mut job = job;
     if card.copy_of.is_some() && card.editing.is_some() {
         // a copy made before keeps its own material text: the game it came from may be switched off since
@@ -1146,11 +1250,25 @@ fn finished(world: &mut World) {
                 });
                 shared().lib_last = Some(text);
             }
-            Done::CardInfo { id, size, alpha } => {
+            Done::FramesAlpha { id, alpha } => {
+                let mut s = shared();
+                if let Some(c) = s.cards.iter_mut().find(|c| c.id == id && c.anim.on) {
+                    c.alpha |= alpha;
+                    if alpha && c.clear == Clear::None && c.editing.is_none() {
+                        c.clear = Clear::Cut;
+                    }
+                }
+            }
+            Done::CardInfo { id, size, alpha, frames, fps } => {
                 let mut s = shared();
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                     c.size = size.or(c.size);
                     c.alpha = alpha;
+                    c.anim.in_file = frames;
+                    // a GIF plays at its own pace; a card opened again keeps what was chosen
+                    if let (Some(f), None) = (fps, &c.editing) {
+                        c.anim.fps = f;
+                    }
                     // a card opened again keeps what was chosen, «Не нужны» too
                     if alpha && c.clear == Clear::None && c.editing.is_none() {
                         c.clear = Clear::Cut;
@@ -1657,6 +1775,11 @@ pub enum AssetsReq {
         motion: Option<import::Motion>,
         #[serde(default)]
         tone: Option<recolor::Tone>,
+        /// «Одна анимация»
+        #[serde(default)]
+        anim: Option<bool>,
+        #[serde(default)]
+        fps: Option<f32>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -1777,7 +1900,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
         })
         .collect();
     json!({
@@ -1811,7 +1934,16 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps } => {
+            if let Some(on) = anim {
+                let k = match id {
+                    Some(id) => Some(id),
+                    None => shared().cards.front().map(|c| c.id),
+                };
+                if let Some(k) = k {
+                    set_anim(k, on);
+                }
+            }
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -1863,6 +1995,9 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             if let Some(x) = tone {
                 c.tone = x;
+            }
+            if let Some(x) = fps {
+                c.anim.fps = x.clamp(ANIM_FPS_RANGE.0, ANIM_FPS_RANGE.1);
             }
             c.error = None;
             drop(s);

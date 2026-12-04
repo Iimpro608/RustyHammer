@@ -70,6 +70,67 @@ pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
     Encoded { bytes, w, h, alpha }
 }
 
+/// Most frames an animation takes: every frame is a whole texture in the map.
+pub const MAX_FRAMES: usize = 64;
+/// Biggest side of an animation's frame: 64 frames at 1024 would add some 40 MB to the map.
+pub const ANIM_MAX_SIDE: u32 = 512;
+
+/// Side of an animation's frame for a picture side.
+pub fn anim_side(v: u32) -> u32 {
+    target_side(v).min(ANIM_MAX_SIDE)
+}
+
+/// A frame scaled to the size the animation stores, as soon as it is read: a long GIF of big frames is never all
+/// in memory at full size.
+pub fn fit_frame(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = (anim_side(img.width()), anim_side(img.height()));
+    if img.dimensions() == (w, h) {
+        return img;
+    }
+    let mut src = img;
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = half(&src);
+    }
+    image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+}
+
+/// Several pictures as the frames of one VTF, for the game's AnimatedTexture. Every frame takes the first one's size;
+/// the data runs mip by mip from the smallest, each mip holding all frames in turn, as the engine reads it.
+pub fn encode_frames(frames: &[image::RgbaImage], with_alpha: bool) -> Encoded {
+    let Some(first) = frames.first() else { return encode_as(&image::RgbaImage::new(4, 4), with_alpha) };
+    if frames.len() == 1 {
+        return encode_as(first, with_alpha);
+    }
+    let frames = &frames[..frames.len().min(MAX_FRAMES)];
+    let (w, h) = (target_side(first.width()), target_side(first.height()));
+    let alpha = frames.iter().any(|f| f.pixels().any(|p| p.0[3] < 250));
+    let chains: Vec<Vec<image::RgbaImage>> = frames
+        .iter()
+        .map(|f| {
+            let mut src = std::borrow::Cow::Borrowed(f);
+            while src.width() >= w * 4 && src.height() >= h * 4 {
+                src = std::borrow::Cow::Owned(half(&src));
+            }
+            let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
+            let mut mips = vec![img];
+            while mips.last().is_some_and(|l| l.width() > 1 || l.height() > 1) {
+                let next = half(mips.last().unwrap());
+                mips.push(next);
+            }
+            mips
+        })
+        .collect();
+    let dxt5 = alpha || with_alpha;
+    let n = chains[0].len();
+    let mut bytes = header_of(w, h, if dxt5 { FLAG_EIGHTBITALPHA } else { 0 }, if dxt5 { FMT_DXT5 } else { FMT_DXT1 }, n as u8, frames.len() as u16, reflectivity(&chains[0][n.saturating_sub(4).min(n - 1)]));
+    for m in (0..n).rev() {
+        for c in &chains {
+            bytes.extend(compress(&c[m], dxt5));
+        }
+    }
+    Encoded { bytes, w, h, alpha }
+}
+
 /// Biggest side of a relief map: it is stored uncompressed (DXT blocks break up the slopes into steps), and at
 /// half the colour's detail nobody sees the difference in the game.
 pub const NORMAL_MAX_SIDE: u32 = 512;
@@ -332,6 +393,25 @@ fn compress(img: &image::RgbaImage, alpha: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_go_into_one_file_and_come_back_in_order() {
+        let colours = [[220u8, 20, 20, 255], [20, 220, 20, 255], [20, 20, 220, 255]];
+        let frames: Vec<image::RgbaImage> = colours.iter().map(|c| image::RgbaImage::from_pixel(8, 8, image::Rgba(*c))).collect();
+        let e = encode_frames(&frames, false);
+        assert_eq!(crate::texture::frame_count(&e.bytes), 3);
+        for (k, c) in colours.iter().enumerate() {
+            let (w, h, px) = crate::texture::frame_rgba(&e.bytes, k as u16).unwrap();
+            assert_eq!((w, h), (8, 8));
+            let strongest = (0..3).max_by_key(|&i| px[i]).unwrap();
+            assert_eq!(strongest, (0..3).max_by_key(|&i| c[i]).unwrap(), "frame {k}: {:?}", &px[..4]);
+        }
+        // the view's stack: three frames on top of each other, only mips that stay whole blocks
+        let (t, n) = crate::texture::load_strip(&e.bytes).unwrap();
+        assert_eq!((n, t.width, t.height, t.mip_count), (3, 8, 24, 2));
+        assert_eq!(t.data.len(), (8 * 24 / 16 + 4 * 12 / 16) * 8);
+        assert!(crate::texture::load_strip(&encode(&frames[0]).bytes).is_none());
+    }
 
     #[test]
     fn sides() {

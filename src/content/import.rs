@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 
 use crate::vfs::{Vfs, normalize};
 
-pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tga", "bmp"];
+pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "tga", "bmp", "gif"];
 pub const SOUND_EXT: &[&str] = &["wav", "mp3", "ogg"];
 const TOPS: [&str; 3] = ["materials", "models", "sound"];
 /// Files a compiled model is made of, beside the .mdl.
 pub const MODEL_PARTS: &[&str] = &["vvd", "dx90.vtx", "dx80.vtx", "sw.vtx", "vtx", "phy", "ani"];
 
-fn ext_of(p: &Path) -> String {
+pub(crate) fn ext_of(p: &Path) -> String {
     let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     for e in ["dx90.vtx", "dx80.vtx", "sw.vtx"] {
         if n.ends_with(&format!(".{e}")) {
@@ -520,8 +520,17 @@ pub struct MaterialJob {
     pub grain: bool,
     /// «Движется»: the picture flows or turns on its face.
     pub motion: Motion,
+    /// «Одна анимация»: frames a second, with the frames after the picture's own (a GIF has them inside).
+    pub anim: Option<Anim>,
     /// A copy of a game material: its material text with this picture in place of its own, and the colour turned.
     pub copy: Option<CopyJob>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anim {
+    pub fps: f32,
+    /// Pictures that follow the first one, each a frame.
+    pub frames: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -594,6 +603,12 @@ pub struct Look {
     pub grain: bool,
     #[serde(default)]
     pub motion: Motion,
+    /// Frames a second of an animation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+    /// Pictures kept after the first one: fewer in the pack means some went missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more: Option<u32>,
     /// The ground's second texture when it is one of the game or the map rather than a picture of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_texture: Option<String>,
@@ -640,6 +655,8 @@ pub fn look_of_vmt(text: &str, material: &str) -> Look {
         shiny: get("$envmap").is_some(),
         grain: get("$detail").is_some(),
         motion: root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"))).and_then(crate::material::parse_motion).map(Motion::of).unwrap_or_default(),
+        fps: root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"))).and_then(crate::material::parse_animation),
+        more: None,
         second_texture: get("$basetexture2").map(|t| normalize(&t)).filter(|t| *t != own_b),
         copy_of: None,
         tone: None,
@@ -661,6 +678,18 @@ pub fn kept_source(root: &Path, material: &str) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && p.file_stem() == Some(stem.as_os_str()))
 }
 
+/// Folder of a pack where the frames after the first picture of an animation are kept, in order.
+pub fn frames_rel(material: &str) -> String {
+    format!("{SOURCES}/{material}.frames")
+}
+
+/// The kept frames of an animation after its first picture, in order.
+pub fn kept_frames(root: &Path, material: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(root.join(frames_rel(material))).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    v.sort();
+    v
+}
+
 /// The picture that makes `material` again: the kept one, else the texture itself (made before pictures were kept).
 pub fn remake_source(root: &Path, material: &str) -> Option<PathBuf> {
     kept_source(root, material).or_else(|| Some(root.join(format!("materials/{material}.vtf"))).filter(|p| p.is_file()))
@@ -674,6 +703,82 @@ const SHINE_TINT: &str = "[.25 .25 .25]";
 /// Longest side of an overlay picture at its natural size, in units (1,8 m).
 const STICKER_LONG: f64 = 96.0;
 
+/// The frames of a picture file and what the card needs to know of them.
+pub struct Frames {
+    /// A GIF's or an animated VTF's frames in order, already at the animation's size; one for anything else, as it is.
+    pub frames: Vec<image::RgbaImage>,
+    /// The GIF's own pace, frames a second.
+    pub fps: Option<f32>,
+    /// The picture's size as the file has it.
+    pub size: (u32, u32),
+}
+
+pub fn load_frames(p: &Path) -> Result<Frames, String> {
+    match ext_of(p).as_str() {
+        "gif" => {
+            use image::AnimationDecoder;
+            let f = std::fs::File::open(p).map_err(|e| format!("картинка не читается: {e}"))?;
+            let d = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(f)).map_err(|e| format!("картинка не читается: {e}"))?;
+            let mut frames = Vec::new();
+            let mut size = (0, 0);
+            let mut ms = 0.0f32;
+            // a GIF of thousands of frames stops at what a texture can hold
+            for fr in d.into_frames().take(super::vtf::MAX_FRAMES + 1) {
+                let fr = fr.map_err(|e| format!("картинка не читается: {e}"))?;
+                let (n, dd) = fr.delay().numer_denom_ms();
+                ms += n as f32 / dd.max(1) as f32;
+                let img = fr.into_buffer();
+                size = img.dimensions();
+                frames.push(super::vtf::fit_frame(img));
+            }
+            if frames.is_empty() {
+                return Err("в картинке нет кадров".into());
+            }
+            // browsers show a delay under 20 ms as 100 ms
+            let per = ms / frames.len() as f32;
+            let fps = if per < 20.0 { 10.0 } else { (1000.0 / per).clamp(1.0, 30.0) };
+            Ok(Frames { fps: (frames.len() > 1).then_some(fps), frames, size })
+        }
+        "vtf" => {
+            let b = std::fs::read(p).map_err(|e| e.to_string())?;
+            let n = crate::texture::frame_count(&b).min(super::vtf::MAX_FRAMES as u32 + 1);
+            let mut frames = Vec::new();
+            for k in 0..n {
+                let img = crate::texture::frame_rgba(&b, k as u16).and_then(|(w, h, px)| image::RgbaImage::from_raw(w, h, px)).ok_or("эта текстура VTF не читается")?;
+                frames.push(if n > 1 { super::vtf::fit_frame(img) } else { img });
+            }
+            let size = crate::texture::vtf_size(&b).unwrap_or_default();
+            Ok(Frames { frames, fps: None, size })
+        }
+        _ => {
+            let img = load_picture(p)?;
+            Ok(Frames { size: img.dimensions(), frames: vec![img], fps: None })
+        }
+    }
+}
+
+/// The frames of an animation: the first picture's own, then one from each picture after it, at the animation's
+/// size. All must be one size in their files.
+pub fn animation_frames(first: &Path, rest: &[PathBuf]) -> Result<Vec<image::RgbaImage>, String> {
+    let f = load_frames(first)?;
+    let size = f.size;
+    let mut frames: Vec<image::RgbaImage> = f.frames.into_iter().map(super::vtf::fit_frame).collect();
+    for (k, p) in rest.iter().enumerate() {
+        if frames.len() >= super::vtf::MAX_FRAMES {
+            return Err(format!("кадров {}, а можно не больше {}: каждый кадр — целая текстура в карте", frames.len() + rest.len() - k, super::vtf::MAX_FRAMES));
+        }
+        let img = load_picture(p)?;
+        if img.dimensions() != size {
+            let (w, h) = img.dimensions();
+            return Err(format!("кадр {} размером {w}×{h}, а первый {}×{}: все картинки анимации должны быть одного размера", frames.len() + 1, size.0, size.1));
+        }
+        frames.push(super::vtf::fit_frame(img));
+    }
+    if frames.len() > super::vtf::MAX_FRAMES {
+        return Err(format!("кадров {}, а можно не больше {}: каждый кадр — целая текстура в карте", frames.len(), super::vtf::MAX_FRAMES));
+    }
+    Ok(frames)
+}
 /// A picture file as RGBA; a loose VTF is read with the editor's own reader.
 pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
     if ext_of(p) == "vtf" {
@@ -763,11 +868,20 @@ pub fn remake_held(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String
         let stem = dst.file_stem().map(|s| s.to_os_string());
         if let (Some(dir), Some(stem)) = (dst.parent(), stem) {
             for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if e.path() != dst && e.path().file_stem() == Some(stem.as_os_str()) {
+                if e.path() != dst && e.path().is_file() && e.path().file_stem() == Some(stem.as_os_str()) {
                     if let Ok(r) = e.path().strip_prefix(home) {
                         others.push(r.to_string_lossy().replace('\\', "/"));
                     }
                 }
+            }
+        }
+    }
+    // kept frames of the old animation the new one does not have (fewer frames, or none)
+    for e in std::fs::read_dir(home.join(frames_rel(&job.material))).into_iter().flatten().flatten() {
+        if let Ok(r) = e.path().strip_prefix(home) {
+            let r = r.to_string_lossy().replace('\\', "/");
+            if e.path().is_file() && !written.contains(&r) {
+                others.push(r);
             }
         }
     }
@@ -857,20 +971,40 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
             // the colour as it was: the game's file itself, with its frames, sizes and flags
             std::fs::read(&job.image).map_err(|e| format!("{}: {e}", job.image.display()))?
         } else {
-            // a turned colour is the first frame at most 1024: an animated game texture stands still in the copy
-            let mut img = load_picture(&job.image)?;
-            c.tone.apply(&mut img);
+            // a turned colour is at most 1024 across; an animated game texture keeps its frames
+            let mut frames = load_frames(&job.image)?.frames;
+            frames.truncate(super::vtf::MAX_FRAMES);
+            for f in frames.iter_mut() {
+                c.tone.apply(f);
+            }
             // an opaque alpha the material reads (glow mask, shine mask) still needs one in the file
             let v = vmt.to_ascii_lowercase();
-            super::vtf::encode_as(&img, v.contains("$selfillum") || v.contains("alpha")).bytes
+            super::vtf::encode_frames(&frames, v.contains("$selfillum") || v.contains("alpha")).bytes
         };
         write(&format!("materials/{}.vtf", job.material), &vtf)?;
         // the game's own picture, so the colour can be chosen again from it
         keep_source(home, &job.image, &job.material, &mut write)?;
         return write(&format!("materials/{}.vmt", job.material), vmt.as_bytes());
     }
-    let img = load_picture(&job.image)?;
-    let a = super::vtf::encode_as(&img, job.glow && job.usage != Use::Ground);
+    // the ground blends two pictures by painted alpha: it has no frames
+    let frames = match job.anim.as_ref().filter(|_| job.usage != Use::Ground) {
+        // a GIF of one frame, or «Одна анимация» with nothing after the picture, is a still picture
+        Some(an) => Some(animation_frames(&job.image, &an.frames)?).filter(|f| f.len() > 1),
+        None => None,
+    };
+    // the animation as it is written: its pace and the pictures kept after the first
+    let anim = job.anim.as_ref().filter(|_| frames.is_some());
+    let (img, a) = match frames {
+        Some(frames) => {
+            let a = super::vtf::encode_frames(&frames, job.glow);
+            (frames.into_iter().next().unwrap(), a)
+        }
+        None => {
+            let img = load_picture(&job.image)?;
+            let a = super::vtf::encode_as(&img, job.glow && job.usage != Use::Ground);
+            (img, a)
+        }
+    };
     let tex_a = job.material.clone();
     // a part file named like another texture of the pack, or a file this material did not make, is not overwritten
     let part_free = |t: &str| {
@@ -883,6 +1017,13 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
     write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
     // the picture itself, so the card can make the texture again from it rather than from the compressed copy
     keep_source(home, &job.image, &tex_a, &mut write)?;
+    // the frames after it, numbered in order; always written, so a remake never takes them for leftovers
+    for (k, p) in anim.map(|a| a.frames.as_slice()).unwrap_or_default().iter().enumerate() {
+        let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let ext = ext_of(p);
+        let ext = if IMAGE_EXT.contains(&ext.as_str()) || ext == "vtf" { ext } else { "png".to_string() };
+        write(&format!("{}/{k:03}.{ext}", frames_rel(&tex_a)), &bytes)?;
+    }
     if let (Use::Ground, Some(Second::Image(p))) = (job.usage, &job.second) {
         keep_source(home, p, &format!("{tex_a}_b"), &mut write)?;
     }
@@ -937,8 +1078,12 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
                 extra += &format!("\t\"$decal\" \"1\"\r\n\t\"$decalscale\" \"{scale:.4}\"\r\n");
             }
             // the ground blends by painted alpha and does not move; walls and stickers may
-            let (vars, proxies) = job.motion.vmt(job.usage == Use::Wall && job.relief.is_some());
+            let (vars, mut proxies) = job.motion.vmt(job.usage == Use::Wall && job.relief.is_some());
             extra += &vars;
+            if let Some(an) = anim {
+                extra += "\t\"$frame\" \"0\"\r\n";
+                proxies += &format!("\t\t\"AnimatedTexture\"\r\n\t\t{{\r\n\t\t\t\"animatedtexturevar\" \"$basetexture\"\r\n\t\t\t\"animatedtextureframenumvar\" \"$frame\"\r\n\t\t\t\"animatedtextureframerate\" \"{:.2}\"\r\n\t\t}}\r\n", an.fps);
+            }
             if !proxies.is_empty() {
                 extra += &format!("\t\"Proxies\"\r\n\t{{\r\n{proxies}\t}}\r\n");
             }
@@ -955,7 +1100,65 @@ mod tests {
     fn job(dir: &Path, usage: Use) -> MaterialJob {
         let pic = dir.join("pic.png");
         image::RgbaImage::from_fn(96, 64, |x, y| image::Rgba([(x * 2) as u8, (y * 3) as u8, 60, 255])).save(&pic).unwrap();
-        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, copy: None }
+        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, anim: None, copy: None }
+    }
+
+    #[test]
+    fn pictures_become_one_animated_texture_and_a_gif_brings_its_frames() {
+        let dir = std::env::temp_dir().join(format!("rh_import_anim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pics: Vec<PathBuf> = (0..3)
+            .map(|k| {
+                let p = dir.join(format!("f{k}.png"));
+                image::RgbaImage::from_pixel(32, 32, image::Rgba([80 * k as u8, 40, 200 - 80 * k as u8, 255])).save(&p).unwrap();
+                p
+            })
+            .collect();
+        let mut j = job(&dir, Use::Wall);
+        j.image = pics[0].clone();
+        j.anim = Some(Anim { fps: 6.0, frames: pics[1..].to_vec() });
+        make_material(&dir, &j).unwrap();
+        let vtf = std::fs::read(dir.join("materials/mytex_t/stone.vtf")).unwrap();
+        assert_eq!(crate::texture::frame_count(&vtf), 3);
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        let root = crate::kv::parse(&vmt);
+        let proxies = root[0].children().iter().find(|n| n.key.eq_ignore_ascii_case("proxies")).unwrap();
+        assert_eq!(crate::material::parse_animation(proxies), Some(6.0));
+        assert_eq!(look_of_vmt(&vmt, &j.material).fps, Some(6.0));
+        // the frames after the first are kept in order, and a remake with fewer drops the rest
+        let kept = kept_frames(&dir, "mytex_t/stone");
+        assert_eq!(kept.len(), 2);
+        assert_eq!(std::fs::read(&kept[1]).unwrap(), std::fs::read(&pics[2]).unwrap());
+        j.image = remake_source(&dir, "mytex_t/stone").unwrap();
+        j.anim = Some(Anim { fps: 6.0, frames: kept[..1].to_vec() });
+        remake_material(&dir, &j).unwrap();
+        assert_eq!(kept_frames(&dir, "mytex_t/stone").len(), 1);
+        assert_eq!(crate::texture::frame_count(&std::fs::read(dir.join("materials/mytex_t/stone.vtf")).unwrap()), 2);
+        // and a still remake none, the material without its proxy
+        j.anim = None;
+        remake_material(&dir, &j).unwrap();
+        assert!(kept_frames(&dir, "mytex_t/stone").is_empty());
+        assert!(!std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap().contains("AnimatedTexture"));
+
+        // frames of another size are refused with the frame named
+        let odd = dir.join("odd.png");
+        image::RgbaImage::from_pixel(16, 32, image::Rgba([1, 2, 3, 255])).save(&odd).unwrap();
+        let e = animation_frames(&pics[0], &[odd]).unwrap_err();
+        assert!(e.contains("кадр 2") && e.contains("16×32"), "{e}");
+
+        // a GIF: its frames and its pace
+        let gif = dir.join("fire.gif");
+        {
+            let f = std::fs::File::create(&gif).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new(f);
+            let frames = (0..4).map(|k| image::Frame::from_parts(image::RgbaImage::from_pixel(8, 8, image::Rgba([60 * k as u8, 0, 0, 255])), 0, 0, image::Delay::from_numer_denom_ms(200, 1)));
+            enc.encode_frames(frames).unwrap();
+        }
+        let f = load_frames(&gif).unwrap();
+        assert_eq!((f.frames.len(), f.size), (4, (8, 8)));
+        assert_eq!(f.fps, Some(5.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1104,7 +1307,7 @@ mod tests {
         assert_eq!(src, dir.join("sources/mytex_t/stone.png"));
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(dir.join("pic.png")).unwrap());
         let plain = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
-        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, second_texture: None, copy_of: None, tone: None });
+        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, fps: None, more: None, second_texture: None, copy_of: None, tone: None });
 
         // relief and glow on, from the kept picture
         j.image = src.clone();

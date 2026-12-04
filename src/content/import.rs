@@ -435,6 +435,105 @@ pub enum Use {
     Ground,
     /// An overlay picture laid on a wall without cutting it: a window, a sign, a stain.
     Sticker,
+    /// The sky round the whole map: six faces under materials/skybox, from a panorama or six pictures.
+    Sky,
+}
+
+/// Sky faces in the order the editor writes them, as the engine names them: rt is +X, ft -Y, lf -X, bk +Y.
+pub const SKY_SIDES: [&str; 6] = ["rt", "ft", "lf", "bk", "up", "dn"];
+
+/// Which sky face a picture is by the end of its name: «nebo_ft», «sky-front», «небо верх».
+pub fn side_of(stem: &str) -> Option<usize> {
+    let s = stem.trim().to_lowercase();
+    let last = s.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or(&s);
+    const WORDS: [&[&str]; 6] = [
+        &["rt", "right", "право", "справа"],
+        &["ft", "front", "перед", "спереди"],
+        &["lf", "left", "лево", "слева"],
+        &["bk", "back", "зад", "сзади"],
+        &["up", "top", "верх", "сверху"],
+        &["dn", "down", "bottom", "низ", "снизу"],
+    ];
+    if let Some(k) = WORDS.iter().position(|w| w.contains(&last)) {
+        return Some(k);
+    }
+    // «skyrt»: the engine's own way, the side glued to the name
+    (last.len() > 2).then(|| SKY_SIDES.iter().position(|x| last.ends_with(x))).flatten()
+}
+
+/// A panorama shot all round (twice as wide as high: the middle of the picture straight ahead, its top straight up)
+/// cut into the six faces, `side` points square, in [`SKY_SIDES`] order. Each face is seen from inside the sky:
+/// the right side faces run on into each other the way the picture runs on to its right.
+pub fn sky_faces(pano: &image::RgbaImage, side: u32) -> Vec<image::RgbaImage> {
+    let (w, h) = (pano.width() as f32, pano.height() as f32);
+    let dir = |face: usize, a: f32, b: f32| -> [f32; 3] {
+        // a runs right across the face, b down it
+        match face {
+            0 => [1.0, -a, -b],
+            1 => [-a, -1.0, -b],
+            2 => [-1.0, a, -b],
+            3 => [a, 1.0, -b],
+            4 => [b, -a, 1.0],
+            _ => [-b, -a, -1.0],
+        }
+    };
+    let sample = |u: f32, v: f32| -> [f32; 4] {
+        // bilinear, wrapping round the circle and held at the poles
+        let x = u * w - 0.5;
+        let y = (v * h - 0.5).clamp(0.0, h - 1.0);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let px = |xi: f32, yi: f32| pano.get_pixel((xi.rem_euclid(w)) as u32 % pano.width(), (yi.min(h - 1.0)) as u32).0;
+        let (p00, p10, p01, p11) = (px(x0, y0), px(x0 + 1.0, y0), px(x0, y0 + 1.0), px(x0 + 1.0, y0 + 1.0));
+        let mut out = [0.0; 4];
+        for c in 0..4 {
+            let top = p00[c] as f32 * (1.0 - fx) + p10[c] as f32 * fx;
+            let bot = p01[c] as f32 * (1.0 - fx) + p11[c] as f32 * fx;
+            out[c] = top * (1.0 - fy) + bot * fy;
+        }
+        out
+    };
+    (0..6)
+        .map(|face| {
+            image::RgbaImage::from_fn(side, side, |i, j| {
+                let a = (i as f32 + 0.5) / side as f32 * 2.0 - 1.0;
+                let b = (j as f32 + 0.5) / side as f32 * 2.0 - 1.0;
+                let d = dir(face, a, b);
+                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                // straight ahead (+X) is the middle of the picture; turning right (towards -Y) goes right in it
+                let lon = d[1].atan2(d[0]);
+                let lat = (d[2] / len).asin();
+                let u = 0.5 - lon / std::f32::consts::TAU;
+                let v = 0.5 - lat / std::f32::consts::PI;
+                let c = sample(u.rem_euclid(1.0), v.clamp(0.0, 1.0));
+                image::Rgba([c[0].round() as u8, c[1].round() as u8, c[2].round() as u8, 255])
+            })
+        })
+        .collect()
+}
+
+/// The sky files: six faces, each a VTF and an UnlitGeneric material that fog passes by. The panorama is kept.
+fn write_sky(home: &Path, job: &MaterialJob, write: &mut impl FnMut(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    let faces = if job.sides.len() == 6 {
+        let pics: Vec<image::RgbaImage> = job.sides.iter().map(|p| load_picture(p)).collect::<Result<_, _>>()?;
+        let side = super::vtf::target_side(pics[0].width().max(pics[0].height()));
+        pics.into_iter().map(|p| if p.dimensions() == (side, side) { p } else { image::imageops::resize(&p, side, side, image::imageops::FilterType::Lanczos3) }).collect()
+    } else {
+        let pano = load_picture(&job.image)?;
+        // a quarter of the way round is one face
+        let side = super::vtf::target_side(pano.width() / 4).max(64);
+        sky_faces(&pano, side)
+    };
+    for (img, suf) in faces.iter().zip(SKY_SIDES) {
+        let m = format!("{}{suf}", job.material);
+        write(&format!("materials/{m}.vtf"), &super::vtf::encode_sky(img))?;
+        let vmt = format!("\"UnlitGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{m}\"\r\n\t\"$nofog\" \"1\"\r\n\t\"$ignorez\" \"1\"\r\n}}\r\n");
+        write(&format!("materials/{m}.vmt"), vmt.as_bytes())?;
+    }
+    if job.sides.is_empty() {
+        keep_source(home, &job.image, &job.material, write)?;
+    }
+    Ok(())
 }
 
 /// What the transparent parts of a picture do.
@@ -520,6 +619,8 @@ pub struct MaterialJob {
     pub grain: bool,
     /// «Движется»: the picture flows or turns on its face.
     pub motion: Motion,
+    /// The sky's six pictures in [`SKY_SIDES`] order; empty: `image` is a panorama.
+    pub sides: Vec<PathBuf>,
     /// «Одна анимация»: frames a second, with the frames after the picture's own (a GIF has them inside).
     pub anim: Option<Anim>,
     /// A copy of a game material: its material text with this picture in place of its own, and the colour turned.
@@ -808,7 +909,8 @@ pub fn make_held(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> 
     // the name was chosen before the lock: another editor on the same library may have taken it meanwhile
     let used = |m: &str| ["vmt", "vtf"].iter().any(|e| root.join(format!("materials/{m}.{e}")).exists());
     // both ways, as when the name was chosen: «kamen_normal» is where «kamen» puts its relief
-    let taken = ["", "_normal", "_b"].iter().any(|p| used(&format!("{}{p}", job.material)))
+    let taken = (job.usage == Use::Sky && SKY_SIDES.iter().any(|s| used(&format!("{}{s}", job.material))))
+        || ["", "_normal", "_b"].iter().any(|p| used(&format!("{}{p}", job.material)))
         || ["_normal", "_b"].iter().any(|p| job.material.strip_suffix(p).is_some_and(|b| used(b)));
     if taken {
         return Err("это имя только что заняло другое окно редактора — нажмите «Создать» ещё раз".into());
@@ -961,6 +1063,9 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
         written.push(rel.to_string());
         Ok(())
     };
+    if job.usage == Use::Sky {
+        return write_sky(home, job, &mut write);
+    }
     if let Some(c) = &job.copy {
         let own = home.join(format!("materials/{}.vmt", job.material));
         let vmt = match &c.vmt {
@@ -1062,6 +1167,7 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
             )
         }
         (Use::Ground, None) => return Err("для земли нужна вторая картинка: её смешивают с первой".into()),
+        (Use::Sky, _) => unreachable!("the sky is written by write_sky"),
         (Use::Wall | Use::Sticker, _) => {
             let mut extra = surface_extra;
             match (job.clear, a.alpha) {
@@ -1100,7 +1206,55 @@ mod tests {
     fn job(dir: &Path, usage: Use) -> MaterialJob {
         let pic = dir.join("pic.png");
         image::RgbaImage::from_fn(96, 64, |x, y| image::Rgba([(x * 2) as u8, (y * 3) as u8, 60, 255])).save(&pic).unwrap();
-        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, anim: None, copy: None }
+        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, sides: Vec::new(), anim: None, copy: None }
+    }
+
+    #[test]
+    fn a_panorama_becomes_six_sky_faces_that_run_on_into_each_other() {
+        // the colour tells where in the panorama a point came from: red across, green down
+        let pano = image::RgbaImage::from_fn(256, 128, |x, y| image::Rgba([(x * 255 / 255) as u8, (y * 2) as u8, 0, 255]));
+        let faces = sky_faces(&pano, 32);
+        let mid = |f: &image::RgbaImage| f.get_pixel(16, 16).0;
+        let near = |c: [u8; 4], u: f32, v: f32| (c[0] as f32 - u * 255.0).abs() < 6.0 && (c[1] as f32 - v * 254.0).abs() < 6.0;
+        // straight ahead (+X) is the middle, -Y a quarter to the right, +Y a quarter to the left
+        assert!(near(mid(&faces[0]), 0.5, 0.5), "rt {:?}", mid(&faces[0]));
+        assert!(near(mid(&faces[1]), 0.75, 0.5), "ft {:?}", mid(&faces[1]));
+        assert!(near(mid(&faces[3]), 0.25, 0.5), "bk {:?}", mid(&faces[3]));
+        assert!(mid(&faces[4])[1] < 8 && mid(&faces[5])[1] > 246, "up {:?} dn {:?}", mid(&faces[4]), mid(&faces[5]));
+        // the right edge of rt is the left edge of ft
+        let (a, b) = (faces[0].get_pixel(31, 16).0, faces[1].get_pixel(0, 16).0);
+        assert!((a[0] as i32 - b[0] as i32).abs() < 8, "{a:?} {b:?}");
+        // the top row of rt meets the bottom row of up
+        let (a, b) = (faces[0].get_pixel(16, 0).0, faces[4].get_pixel(16, 31).0);
+        assert!((a[0] as i32 - b[0] as i32).abs() < 8 && (a[1] as i32 - b[1] as i32).abs() < 8, "{a:?} {b:?}");
+
+        assert_eq!(side_of("nebo_ft"), Some(1));
+        assert_eq!(side_of("sky-Bottom"), Some(5));
+        assert_eq!(side_of("небо верх"), Some(4));
+        assert_eq!(side_of("skyrt"), Some(0));
+        assert_eq!(side_of("brick"), None);
+
+        let dir = std::env::temp_dir().join(format!("rh_import_sky_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("pano.png");
+        pano.save(&p).unwrap();
+        let mut j = job(&dir, Use::Sky);
+        j.image = p;
+        j.material = "skybox/mytex_t_nebo".into();
+        let files = make_material(&dir, &j).unwrap();
+        for s in SKY_SIDES {
+            let vtf = std::fs::read(dir.join(format!("materials/skybox/mytex_t_nebo{s}.vtf"))).unwrap();
+            // clamped, one level, 64 across (a quarter of 256)
+            assert_eq!(crate::texture::vtf_size(&vtf), Some((64, 64)));
+            assert_eq!(u32::from_le_bytes(vtf[20..24].try_into().unwrap()) & 0xC, 0xC);
+            let vmt = std::fs::read_to_string(dir.join(format!("materials/skybox/mytex_t_nebo{s}.vmt"))).unwrap();
+            assert!(vmt.contains(&format!("\"$basetexture\" \"skybox/mytex_t_nebo{s}\"")) && vmt.contains("\"$nofog\" \"1\""), "{vmt}");
+        }
+        assert!(files.iter().any(|f| f == "sources/skybox/mytex_t_nebo.png"));
+        // the name is taken now
+        assert!(make_material(&dir, &j).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

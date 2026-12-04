@@ -70,6 +70,19 @@ pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
     Encoded { bytes, w, h, alpha }
 }
 
+/// One sky face, square and a power of two: DXT1 without smaller copies (the sky is always far, the engine
+/// never steps down), clamped at the edges so the faces meet without a seam.
+pub fn encode_sky(img: &image::RgbaImage) -> Vec<u8> {
+    const CLAMP_S: u32 = 0x4;
+    const CLAMP_T: u32 = 0x8;
+    const NO_MIP: u32 = 0x100;
+    const NO_LOD: u32 = 0x200;
+    let (w, h) = img.dimensions();
+    let mut b = header_of(w, h, CLAMP_S | CLAMP_T | NO_MIP | NO_LOD, FMT_DXT1, 1, 1, reflectivity(img));
+    b.extend(compress(img, false));
+    b
+}
+
 /// Most frames an animation takes: every frame is a whole texture in the map.
 pub const MAX_FRAMES: usize = 64;
 /// Biggest side of an animation's frame: 64 frames at 1024 would add some 40 MB to the map.

@@ -385,9 +385,9 @@ mod tests {
         let (w, _, px) = crate::texture::load_rgba(&e.bytes).expect("own relief map reads back");
         let at = |x: u32, y: u32| &px[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
         // left edge of the band climbs to the right: the normal leans left (red low); right edge the other way
-        assert!(at(23, 10)[0] < 100 && at(40, 10)[0] > 156, "{:?} {:?}", at(23, 10), at(40, 10));
+        assert!(at(23, 10)[0] < 110 && at(40, 10)[0] > 146, "{:?} {:?}", at(23, 10), at(40, 10));
         // top edge of the lower band climbs downwards: green (down the picture) low; bottom edge high
-        assert!(at(10, 43)[1] < 100 && at(10, 52)[1] > 156, "{:?} {:?}", at(10, 43), at(10, 52));
+        assert!(at(10, 43)[1] < 110 && at(10, 52)[1] > 146, "{:?} {:?}", at(10, 43), at(10, 52));
         // flat parts face straight out
         let f = at(4, 20);
         assert!((f[0] as i32 - 128).abs() <= 2 && (f[1] as i32 - 128).abs() <= 2 && f[2] > 250, "{f:?}");

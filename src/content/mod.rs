@@ -708,9 +708,16 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let mut m = base.clone();
     let mut k = 2;
     let making = MAKING.lock().unwrap();
-    let taken = |m: &str| {
+    // a material also writes its relief map and the ground's second picture beside it: «kamen» must not
+    // overwrite a texture named «kamen_normal», nor «kamen_b» the second picture of «kamen»
+    const PARTS: [&str; 3] = ["", "_normal", "_b"];
+    let used = |m: &str| {
         let (vmt, vtf) = (format!("materials/{m}.vmt"), format!("materials/{m}.vtf"));
-        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists() || making.contains(m)
+        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists()
+    };
+    let taken = |m: &str| {
+        PARTS.iter().any(|p| used(&format!("{m}{p}")))
+            || making.iter().any(|x| PARTS.iter().any(|p| *x == format!("{m}{p}") || m == format!("{x}{p}")))
     };
     while taken(&m) {
         m = format!("{base}_{k}");

@@ -256,9 +256,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     }
 #endif
     if (p.extra.y > 0.0) {
-        // $detailblendmode 0: base × 2 × detail in gamma space, faded by the blend factor
-        let twice = pow(2.0 * pow(det, vec3<f32>(1.0 / 2.2)), vec3<f32>(2.2));
-        c = vec4<f32>(c.rgb * mix(vec3<f32>(1.0), twice, p.extra.z), c.a);
+        // $detailblendmode 0: base × 2 × detail, the detail read as stored (no sRGB curve, as the game samples it)
+        c = vec4<f32>(c.rgb * mix(vec3<f32>(1.0), 2.0 * det, p.extra.z), c.a);
     }
     c = c * p.tint;
     if (p.flags.x > 0.0 && c.a < p.flags.x) {
@@ -268,13 +267,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     var n = n_geo;
     if (p.extra.x > 0.5) {
         // tangent frame from the screen-space change of position and texture coordinates: red along the
-        // texture's u, green along its v (down the picture), as the game's normal maps store them
-        let dp2perp = cross(dp2, n_geo);
-        let dp1perp = cross(n_geo, dp1);
+        // texture's u, green along its v (down the picture), as the game's normal maps store them. Screen y grows
+        // down here, so the crosses go the other way round from the usual y-up form, or bumps light as dents.
+        let dp2perp = cross(n_geo, dp2);
+        let dp1perp = cross(dp1, n_geo);
         let tu = dp2perp * duv1.x + dp1perp * duv2.x;
         let tv = dp2perp * duv1.y + dp1perp * duv2.y;
         let inv = inverseSqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-20));
-        n = normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(relief.z, 0.05));
+        // two-channel maps (ATI2N) store no blue: the height comes back from red and green
+        let rz = select(relief.z, sqrt(max(1.0 - dot(relief.xy, relief.xy), 0.0)), relief.z < -0.9);
+        n = normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(rz, 0.05));
     }
     let sky = 0.5 + 0.5 * n.y;
     let flag = lights.ambient_color.a;
@@ -370,7 +372,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         }
         out = vec4<f32>(c.rgb * light, c.a);
     }
-    if (p.extra.w > 0.0 && overlay < 0.5) {
+    // ambient g is the overlay only under the game light; elsewhere it is a plain ambient colour
+    let game_overlay = flag < -0.5 && flag > -1.5 && overlay > 0.5;
+    if (p.extra.w > 0.0 && !game_overlay) {
         // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,
         // as bright as the light on the surface, stronger at a grazing look
         let eye = normalize(view.world_position - in.world_position.xyz);

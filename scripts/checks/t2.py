@@ -37,6 +37,7 @@ def solids(text):
 def save(e):
     e.inp({'key_down': 'Control'}, {'key': 's'}, {'key_up': 'Control'}, frames=4)
     t0 = time.time()
+    s = None
     while time.time() - t0 < 120:
         s = e.call(cmd='status')
         if not s['busy'] and not s['unsaved']:
@@ -47,6 +48,10 @@ def save(e):
                 e.click('report:ok')
             return s
         time.sleep(0.3)
+    # what held it: still working, or waiting on a window nobody answered
+    print('last status:', {k: s.get(k) for k in ('busy', 'unsaved', 'msg', 'status', 'modal', 'window')} if s else None)
+    print('windows open:', sorted(k for k in (e.ui().get('rects') or {}) if k.endswith(':window') or ':ok' in k or ':yes' in k)[:20])
+    print(e.shot('save_stuck'))
     raise RuntimeError('save did not finish')
 
 

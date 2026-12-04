@@ -61,13 +61,14 @@ def fresh():
 
 def away():
     """A point of the 3D view clear of the column (it may reach close to the view's right edge), in window pixels."""
-    u = ui()
-    v, z = u['view_rect'], u.get('zoom') or 1
+    # the `view` mark, in the same units as every other mark and as `input`
+    rs = rects()
+    v = rs['view']
     x = v[2] - 14
-    c = rects().get('group:row:build')
-    if c and c[2] > x * z - 12:
+    c = rs.get('group:row:build')
+    if c and c[2] > x - 12:
         e.check(False, f'the column {c} leaves no room of the view {v} for the pointer')
-    return [x * z, (v[1] + (v[3] - v[1]) * 0.5) * z]
+    return [x, (v[1] + v[3]) / 2]
 
 
 def fade():
@@ -130,6 +131,11 @@ def column(code, mode):
     e.check(not missing, f'{mode} «{code}»: every tool has its line ({len(tools) - len(missing)}/{len(tools)}, missing {missing})')
     e.check(not hidden, f'{mode} «{code}»: every line can be brought into the column ({hidden})')
     e.check(not outside, f'{mode} «{code}»: every line is whole inside the window and right of the strip ({outside})')
+    # a column, not a row: at most three stacks of lines, each line under the one before it
+    xs = sorted({round(r[0]) for _, r in lines.values()})
+    # «Простой» puts the five everyday tools first, so only «Полный» keeps the group's order
+    stacked = mode == 'simple' or all(sorted((r[1] for _, r in lines.values() if round(r[0]) == x)) == [r[1] for _, r in lines.values() if round(r[0]) == x] for x in xs)
+    e.check(lines and len(xs) <= 3 and len(lines) >= 2 * len(xs) - 1 and stacked, f'{mode} «{code}»: the lines stand in {len(xs)} column(s), top to bottom in the order of the group')
     rs = list(lines.items())
     clash = [(a[0], b[0]) for i, a in enumerate(rs) for b in rs[i + 1:] if overlap(a[1][1], b[1][1])]
     e.check(not clash, f'{mode} «{code}»: no two lines over each other ({clash})')

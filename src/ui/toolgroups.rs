@@ -544,7 +544,9 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                     });
                 };
                 if scroll {
-                    egui::ScrollArea::vertical().id_salt(("tool_group_scroll", code)).max_height(room_h).show(ui, body);
+                    // the area remembers the height of the last group shown in it: without the minimum a short
+                    // group before would leave a tall one a scroll window of two lines
+                    egui::ScrollArea::vertical().id_salt(("tool_group_scroll", code)).max_height(room_h).min_scrolled_height(room_h).show(ui, body);
                 } else {
                     body(ui);
                 }

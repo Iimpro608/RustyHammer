@@ -88,7 +88,9 @@ try:
     check((ui.get('shape') or {}).get('preview', 0) > 0, f'a hole put down shows its pieces: {(ui.get("shape") or {}).get("preview")}')
     check(ui.get('tool_row') == 'tool.hole', f'the tile lit is «Отверстие»: {ui.get("tool_row")}')
     check((ui.get('keys_now') or {}).get('state') == 'hole', f'the key panel speaks of the hole: {ui.get("keys_now")}')
-    # «Вырезать форму…» from the card: the hole put down does not stay under the other mode
+    # «Вырезать форму…» from the card: the hole put down is set aside, not shown under the other way, and
+    # comes back as it was when «Отверстие» is taken again
+    hole_outline = shape_ui(e).get('outline')
     e.click('brush:shapecut', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.shapecut', 5)
     ui = e.call(cmd='ui')
@@ -102,7 +104,17 @@ try:
     e.click('brush:hole', frames=8)
     F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.hole', 5)
     s = shape_ui(e)
-    check(s.get('hole') is True and s.get('preview', 0) == 0 and s.get('outline') is None, f'and back in «Отверстие» it starts clean too: {s}')
+    check(s.get('hole') is True and s.get('outline') == hole_outline and s.get('placed') and (s.get('preview') or 0) > 0,
+          f'back in «Отверстие» its own hole is there as it was left: {s.get("outline") == hole_outline} {s.get("placed")} {s.get("preview")}')
+    e.click('brush:shapecut', frames=8)
+    F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.shapecut', 5)
+    s = shape_ui(e)
+    check(s.get('hole') is False and s.get('placed') and (s.get('preview') or 0) > 0, f'and «Вырезать форму» keeps its own shape too: {s.get("placed")} {s.get("preview")}')
+    e.key('Escape', frames=6)
+    check(not shape_ui(e).get('outline'), 'Esc drops the shape')
+    e.click('brush:hole', frames=8)
+    F.until(lambda: e.call(cmd='ui').get('tool_row') == 'tool.hole', 5)
+    check(shape_ui(e).get('outline') == hole_outline, 'and only the shape: the hole is still there')
     check(e.status()['undo'] == u0 and text(e, W1) == text_w1, 'switching cut nothing')
     hole_in(e, W1, (0, -32, 96), 32)
     e.inp({'release': 'left'}, frames=8)

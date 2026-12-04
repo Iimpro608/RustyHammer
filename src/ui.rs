@@ -381,7 +381,7 @@ impl UiState {
     /// the one before it.
     pub fn drop_tool(&mut self) {
         self.tool = Tool::Select;
-        self.shape.reset();
+        self.shape.forget();
         self.measure = (None, None);
         self.measures.clear();
         self.tg.open = None;
@@ -3395,7 +3395,8 @@ fn ui_system(
                 }
                 theme::rule(ui);
                 if in_mode {
-                    let row = toolgroups::holding(&t, mode).map(|d| d.id);
+                    // the frame cut-out has no row of its own: it lights «Проём / вырез»
+                    let row = toolgroups::holding(&t, mode).map(|d| d.id).or((t == Tool::Cutout).then_some("tool.cut"));
                     modebar::strip(ui, set, work, simple, &mut u.mode_more, row, h, ready, &mut run, &mut u.tg.mode_req);
                 } else {
                     for g in &groups {

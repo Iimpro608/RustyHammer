@@ -125,6 +125,22 @@ e.check(bool(toast) and 'keys:panel' in panels and not hit, f'{SIZE}: a toast li
 e.check(not pairs, f'{SIZE}: with the toast up no two panels at the bottom cover each other: {pairs}')
 esc(2)
 e.call(cmd='tool', name='select')
+# the same with the tools of «Строить» open: the toast keeps clear of their column too
+until(lambda: not rects().get('toast'), 6)
+if e.check(bool(click_mark('group:build')), f'{SIZE}: the «Строить» tile is on the strip'):
+    e.settle(6)
+    e.call(cmd='save')
+    toast = until(lambda: rects().get('toast'), 10)
+    e.settle(3)
+    rs = rects()
+    toast = rs.get('toast') or toast
+    panels, _ = panels_apart(rs)
+    col = rs.get('group:row:build')
+    hit = [k for k, v in list(panels.items()) + [('group:row:build', col)] if k != 'toast' and v and toast and crossed(toast, v)]
+    e.shot('fit_toast_column')
+    e.check(bool(toast) and bool(col) and not hit, f'{SIZE}: with a tool column open the toast lies clear of it and of the panels: toast {toast}, column {col}, over {hit}')
+    esc(2)
+    e.call(cmd='tool', name='select')
 
 
 # ---------------------------------------------------------------- top bar menus

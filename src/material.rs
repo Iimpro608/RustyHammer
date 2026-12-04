@@ -84,7 +84,7 @@ fn is_true(v: Option<&str>) -> bool {
     }
 }
 
-fn parse_color(v: &str) -> Option<[f32; 3]> {
+pub(crate) fn parse_color(v: &str) -> Option<[f32; 3]> {
     let t = v.trim();
     let (inner, div) = if let Some(s) = t.strip_prefix('[') {
         (s.trim_end_matches(']'), 1.0)

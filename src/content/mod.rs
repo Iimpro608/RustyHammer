@@ -7,6 +7,7 @@ pub mod clip;
 pub mod glow;
 pub mod import;
 pub mod library;
+pub mod ownwater;
 pub mod pak;
 pub mod recolor;
 pub mod sendpack;
@@ -555,6 +556,9 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     }
     if let Some(i) = include {
         material_files(vfs, &i, out, depth + 1);
+    }
+    for m in import::vmt_materials(&text) {
+        material_files(vfs, &m, out, depth + 1);
     }
 }
 
@@ -1136,6 +1140,81 @@ fn free_sky(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
         k += 1;
     }
     m
+}
+
+/// Writes an own water into «Мои текстуры»: a new one, or `editing` again in place. `picture` is a new ripple
+/// picture; without one an own water keeps the ripples it has. Returns the surface material.
+pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option<&Path>, editing: Option<&str>) -> Result<String, String> {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
+    let (shader, top) = crate::material::as_written(&vfs, &look.from).ok_or_else(|| format!("нет воды {} в файлах игры", look.from))?;
+    if !shader.eq_ignore_ascii_case("water") {
+        return Err(format!("{} — не вода игры", look.from));
+    }
+    let bottom_name = top.iter().rev().find(|n| n.key.eq_ignore_ascii_case("$bottommaterial")).and_then(|n| n.str()).map(|s| s.trim().to_string()).ok_or("у этой воды игры нет вида снизу")?;
+    let (bshader, bottom) = crate::material::as_written(&vfs, &bottom_name).ok_or_else(|| format!("нет {bottom_name} в файлах игры"))?;
+    // what vbsp and the shader need of the two: without them the water is no water, or shows its top from below
+    let flag = |p: &[crate::kv::Node], k: &str| p.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|v| v.trim().to_string());
+    if flag(&top, "%compilewater").as_deref() != Some("1") || flag(&top, "$abovewater").as_deref() != Some("1") || flag(&bottom, "$abovewater").as_deref() != Some("0") || !bshader.eq_ignore_ascii_case("water") {
+        return Err(format!("из воды {} своя не делается: выберите другой вид воды игры", look.from));
+    }
+    let (pack, folder) = library::ensure_mine()?;
+    if !pack.m.on {
+        return Err("набор «Мои текстуры» выключен — включите его в «Ресурсы»".into());
+    }
+    // the name is chosen under the pack's hold: two windows never take the same new water
+    let held = library::lock(&pack.dir)?;
+    let top_name = match editing.filter(|m| pack.dir.join(format!("materials/{m}.vmt")).is_file()) {
+        Some(m) => m.to_string(),
+        None => {
+            let used = |m: &str| ["", "_beneath", "_normal"].iter().any(|p| ["vmt", "vtf"].iter().any(|e| {
+                let f = format!("materials/{m}{p}.{e}");
+                vfs.exists(&f) || pack.dir.join(&f).exists()
+            }));
+            let base = format!("{folder}/water_svoya");
+            let mut m = base.clone();
+            let mut k = 2;
+            while used(&m) {
+                m = format!("{base}_{k}");
+                k += 1;
+            }
+            m
+        }
+    };
+    let names = ownwater::Names::of(&top_name);
+    let normal_rel = format!("materials/{}.vtf", names.normal);
+    if look.picture && picture.is_none() && !pack.dir.join(&normal_rel).is_file() {
+        return Err("выберите картинку ряби".into());
+    }
+    let normal = match picture.filter(|_| look.picture) {
+        Some(p) => Some((vtf::encode_normal(&import::load_picture(p)?, vtf::RELIEF_DEFAULT).bytes, std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?, import::source_rel(&names.normal, p))),
+        None => None,
+    };
+    let (top_text, bottom_text) = ownwater::make((&shader, &top), (&bshader, &bottom), look, &names);
+    {
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = pack.dir.join(rel);
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        if let Some((nbytes, src, src_rel)) = &normal {
+            write(&normal_rel, nbytes)?;
+            write(src_rel, src)?;
+        } else if !look.picture {
+            // back to the game's ripples: the own picture is no longer named by the water
+            let _ = std::fs::remove_file(pack.dir.join(&normal_rel));
+        }
+        write(&format!("materials/{}.vmt", names.bottom), bottom_text.as_bytes())?;
+        write(&format!("materials/{top_name}.vmt"), top_text.as_bytes())?;
+        library::note_held(&pack.dir, &top_name, library::TexNote { title: "Своя вода".into(), ..Default::default() })?;
+    }
+    drop(held);
+    remount(world);
+    for m in [&names.top, &names.bottom] {
+        redraw_material(world, m);
+    }
+    Ok(top_name)
 }
 
 /// Makes the material of the first card on a worker thread.

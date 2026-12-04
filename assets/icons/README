@@ -230,6 +230,8 @@ build_room                  18  Комната
 build_floor                 18  Пол
 build_ceiling               18  Потолок
 build_opening               18  Проём, дверь, окно
+tool_cut                    18  Проём / вырез: дверь, окно, отверстие или своя форма
+act_cut_frame               16  Проём рамкой от угла до угла
 build_roof                  18  Крыша
 build_stairs                18  Лестница
 build_fence                 18  Ограда

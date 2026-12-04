@@ -10,7 +10,8 @@ their length and angle. Real input through the control port; the results are ass
   words and nothing is cut; Esc drops a sketch.
 - The ruler: a level line says «ровно · ровно по оси», a line up to the wall's top says its slope; both stay
   after another tool is taken and are gone from the saved map; «Убрать» takes one, «Убрать замеры» the rest.
-- A fence by points with a right-angle corner says «поворот 90°».
+- A fence by points with a right-angle corner says «поворот 90°»; so does the side drawn of «Блок» by points;
+  the line of «Резать» says its length and that it is level.
 - Saved and opened again the pieces are there; a draft build goes through with no leak.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> [WF_CUT_SCALE=1.25] python cut_sketch.py
@@ -299,6 +300,44 @@ try:
     lab = e.rect('shape:len:1')
     check(lab is not None, 'the second segment label is on screen')
     print(e.shot('d0_fence'))
+    e.key('Escape')
+    e.key('Escape')
+
+    # «Резать»: the line to the pointer, level along the third wall
+    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    e.settle(8)
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    click3(e, (-400, -32, 170))
+    e.call(cmd='tool', name='clip')
+    e.settle(6)
+    click3(e, (-480, -32, 96))
+    q = px(e, (-304, -32, 96))[0]
+    e.inp({'move': [q[0] + 4, q[1] + 3]}, {'wait': 3}, {'move': q}, {'wait': 6}, frames=6)
+    cl = ui(e).get('cutline') or {}
+    w = cl.get('words') or ''
+    check(cl.get('stage') == 1 and '(176 ед.)' in w and 'ровно · ровно по оси' in w, f'«Резать»: the line says its length and that it is level: {w!r}')
+    print(e.shot('d1_clip'))
+    e.key('Escape')
+    e.key('Escape')
+
+    # «Блок» by points: the side being drawn
+    e.call(cmd='camera', pos=[0, -900, 500], ang=[30, 90])
+    e.settle(8)
+    e.call(cmd='tool', name='block')
+    e.settle(6)
+    e.click('block:shape:outline', frames=6)
+    # clear of the offer in the lower right corner too
+    click3(e, (-250, -350, Z))
+    click3(e, (6, -350, Z))
+    q = px(e, (6, -94, Z))[0]
+    e.inp({'move': [q[0] + 4, q[1] + 3]}, {'wait': 3}, {'move': q}, {'wait': 6}, frames=6)
+    ol = ui(e).get('outline') or {}
+    side = ol.get('side') or ''
+    pts = ol.get('points') or []
+    check(len(pts) == 2 and 'поворот 90°' in side and 'ровно' in side, f'«Блок» by points: the side drawn says its right-angle turn: {side!r}')
+    print(e.shot('d2_blockpts'))
+    e.key('Escape')
     e.key('Escape')
     e.key('Escape')
 

@@ -55,6 +55,8 @@ pub struct ShapeUi {
     face_text: Option<String>,
     /// Screen point (window pixels) beside the sketch where its «Вырезать» / «Отмена» bar goes.
     pub bar_at: Option<Vec2>,
+    /// The other way («Отверстие» or «Своя форма») with its own sketch and settings, waiting to be taken back.
+    other: Option<Box<ShapeUi>>,
 }
 
 /// A part of a sketch put down.
@@ -116,6 +118,7 @@ impl Default for ShapeUi {
             grab: None,
             face_text: None,
             bar_at: None,
+            other: None,
         }
     }
 }
@@ -176,13 +179,27 @@ impl ShapeUi {
         self.outline.is_some() && self.centre.is_none() && self.points.is_empty()
     }
 
-    /// Takes a variant from a tile, the card or a command. Switching between «Отверстие» and «Вырезать
-    /// форму» starts clean; taking the same one again keeps a sketch left when another tool was picked.
+    /// Both sketches dropped: the map they were drawn on is gone.
+    pub fn forget(&mut self) {
+        self.reset();
+        self.other = None;
+    }
+
+    /// Takes a variant from a tile, the card or a command. «Отверстие» and «Своя форма» each keep their own
+    /// sketch: switching puts this one aside and brings back the other's as it was left.
     pub fn take(&mut self, hole: bool) {
         if self.hole != hole {
-            self.reset();
+            let mut next = self.other.take().map(|b| *b).unwrap_or_default();
+            next.hole = hole;
+            let mut prev = std::mem::replace(self, next);
+            prev.grab = None;
+            prev.hot = None;
+            prev.bar_at = None;
+            prev.pointer = None;
+            prev.enter = false;
+            prev.pop = false;
+            self.other = Some(Box::new(prev));
         }
-        self.hole = hole;
         if hole && !matches!(self.kind, Kind::Circle | Kind::Rect | Kind::Arch) {
             self.kind = Kind::Circle;
         }
@@ -427,7 +444,9 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
             (_, true, Some(c)) => {
                 let (r0, r1) = ((g.from[0] - c[0]).hypot(g.from[1] - c[1]), (q[0] - c[0]).hypot(q[1] - c[1]));
                 let size = if r0 < 1.0 { g.size } else { (g.size * r1 / r0 / 2.0).round() * 2.0 };
-                if size >= sc::MIN_SIZE && size != u.shape.size {
+                // only a size the outline can be drawn at: below it the hole stays as it was
+                let drawable = sc::hole_outline(u.shape.kind, c, size, u.shape.hole_sides).is_some();
+                if drawable && size >= sc::MIN_SIZE && size != u.shape.size {
                     u.shape.size = size;
                     hole_again(&mut u.shape);
                 }
@@ -504,7 +523,20 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         if pts.len() >= 3 {
             finish(world, pts);
         } else if placed {
-            // Enter is always the hole: keeping only the shape is asked for by its own button
+            // Enter is always the hole: keeping only the shape is asked for by its own button. A preview of
+            // something else (the pointer on «Оставить только это») is worked out again for the hole first.
+            let redo = {
+                let s = &world.resource::<UiState>().shape;
+                (s.preview_for.unwrap_or(Outcome::Hole) != Outcome::Hole || s.preview.is_empty()).then(|| s.face.clone()).flatten()
+            };
+            if let Some(f) = redo {
+                {
+                    let mut u = world.resource_mut::<UiState>();
+                    u.shape.preview_for = Some(Outcome::Hole);
+                    u.shape.why = None;
+                }
+                refresh_preview(world, &f);
+            }
             let a = cut_now(&mut world.resource_mut::<UiState>().shape, Outcome::Hole);
             match a {
                 Some(a) => world.resource_mut::<Actions>().push(a),
@@ -548,6 +580,9 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             _ => None,
         },
     };
+    // a size drag let go while another tool was in hand ends where the pointer last was while held
+    let ended = world.resource::<UiState>().shape.centre.is_some() && !buttons.pressed(MouseButton::Left);
+    let here = if ended { world.resource::<UiState>().shape.pointer.or(here) } else { here };
     world.resource_mut::<UiState>().shape.pointer = here;
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         let drawing_points = kind == Kind::Points && face.is_some() && !world.resource::<UiState>().shape.points.is_empty();
@@ -1109,9 +1144,38 @@ pub fn refresh(world: &mut World) {
             }
         }
     }
-    if !std::mem::take(&mut world.resource_mut::<UiState>().shape_refresh) {
+    // a sketch brought back from the other way with no preview yet (put aside mid-drag) gets one now
+    let stale = {
+        let s = &world.resource::<UiState>().shape;
+        s.placed() && s.preview.is_empty() && s.why.is_none() && s.grab.is_none()
+    };
+    if !std::mem::take(&mut world.resource_mut::<UiState>().shape_refresh) && !stale {
         return;
     }
     let Some(face) = world.resource::<UiState>().shape.face.clone() else { return };
     refresh_preview(world, &face);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_way_keeps_its_own_sketch() {
+        let mut s = ShapeUi::default();
+        s.take(true);
+        s.outline = Some(vec![[0.0, 0.0], [64.0, 0.0], [64.0, 64.0]]);
+        s.size = 96.0;
+        s.take(false);
+        assert!(!s.hole && s.outline.is_none(), "«Своя форма» starts with nothing drawn");
+        s.kind = Kind::Points;
+        s.outline = Some(vec![[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0]]);
+        s.take(true);
+        assert!(s.hole && s.size == 96.0 && s.outline.as_ref().map(|o| o.len()) == Some(3), "the hole comes back as it was left");
+        s.take(false);
+        assert!(s.kind == Kind::Points && s.outline.as_ref().map(|o| o.len()) == Some(4), "and so does the own shape");
+        s.forget();
+        s.take(true);
+        assert!(s.outline.is_none(), "forgotten with the map");
+    }
 }

@@ -99,7 +99,8 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
             theme::mark(ui.ctx(), a, rect);
         }
         // a lesson step pointing at a tile below the column's fold brings it into sight
-        if !ui.clip_rect().contains_rect(rect) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)) {
+        let pointed = std::iter::once(format!("tool:{}", d.label)).chain(super::toolgroups::alias_marks(d.id)).any(|m| crate::lessons::points_at(ui.ctx(), &m));
+        if !ui.clip_rect().contains_rect(rect) && pointed {
             ui.scroll_to_rect(rect, None);
         }
         if let Some(k) = cap.as_deref().filter(|_| keycap::drawn(ui.ctx(), &format!("tool:{}", d.label))) {

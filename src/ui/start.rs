@@ -277,12 +277,21 @@ fn action_button(ui: &mut egui::Ui, set: &IconSet, rect: egui::Rect, icon: Icon,
         )
     };
     p.rect(rect, 8, bg, stroke, egui::StrokeKind::Inside);
-    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let compact = sub.is_empty() && keys.is_empty();
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + if compact { 18.0 } else { 28.0 }, rect.center().y), egui::vec2(22.0, 22.0));
     icons::paint(p, ir, icon, fg, set);
-    let x = rect.left() + 54.0;
+    let x = rect.left() + if compact { 35.0 } else { 54.0 };
     let tw = rect.right() - x - if keys.is_empty() { 14.0 } else { 70.0 };
-    if sub.is_empty() {
-        p.galley(egui::pos2(x, rect.center().y - 10.0), fit(p, title, 16.5, fg, tw), fg);
+    if compact {
+        let mut label = p.layout(title.into(), egui::FontId::proportional(14.0), fg, tw);
+        if label.size().y > rect.height() - 4.0 {
+            label = fit(p, title, 14.0, fg, tw);
+        }
+        p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, fg);
+    } else if rect.height() < 46.0 {
+        // no room for the second line: the title alone
+        let label = fit(p, title, 15.5, fg, tw);
+        p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, fg);
     } else {
         p.galley(egui::pos2(x, rect.center().y - 20.0), fit(p, title, 16.5, fg, tw), fg);
         p.galley(egui::pos2(x, rect.center().y + 2.0), fit(p, sub, 12.5, sub_c, tw), sub_c);
@@ -490,26 +499,47 @@ fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let h = 96.0 * steps.len() as f32 + 150.0;
     let top = area.top() + ((area.height() - h) * 0.35).max(0.0);
     let p = ui.painter().clone();
-    theme::mark(ui.ctx(), "start:first:head", p.text(egui::pos2(area.left(), top), egui::Align2::LEFT_TOP, "С чего начать", egui::FontId::proportional(26.0), TEXT));
+    // a small window shows as much as fits, whole pieces only, and nothing below `area`
+    let bottom = area.bottom();
+    let head = fit(&p, "С чего начать", 26.0, TEXT, w);
+    let hr = egui::Rect::from_min_size(egui::pos2(area.left(), top), head.size());
+    p.galley(hr.min, head, TEXT);
+    theme::mark(ui.ctx(), "start:first:head", hr);
     let sub = p.layout("Здесь будут ваши карты — с картинкой того места, где вы остановились.".into(), egui::FontId::proportional(14.0), TEXT_DIM, w);
-    theme::mark(ui.ctx(), "start:first:sub", egui::Rect::from_min_size(egui::pos2(area.left(), top + 38.0), sub.size()));
-    p.galley(egui::pos2(area.left(), top + 38.0), sub, TEXT_DIM);
-    let mut y = top + 84.0;
+    let sr = egui::Rect::from_min_size(egui::pos2(area.left(), top + 38.0), sub.size());
+    if sr.bottom() > bottom {
+        return;
+    }
+    theme::mark(ui.ctx(), "start:first:sub", sr);
+    p.galley(sr.min, sub, TEXT_DIM);
+    let mut y = (top + 84.0).max(sr.bottom() + 16.0);
     for (n, (title, text)) in steps.iter().enumerate() {
+        let tg = fit(&p, title, 17.0, TEXT, w - 62.0);
+        let g = p.layout(crate::cmds::fill(text), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let tall = (26.0 + g.size().y).max(44.0);
+        if y + tall > bottom {
+            return;
+        }
         let c = egui::pos2(area.left() + 22.0, y + 22.0);
         p.circle_filled(c, 22.0, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 34));
         p.circle_stroke(c, 22.0, egui::Stroke::new(1.5, ACCENT));
         p.text(c, egui::Align2::CENTER_CENTER, (n + 1).to_string(), egui::FontId::proportional(19.0), ACCENT);
-        let t = p.text(egui::pos2(area.left() + 62.0, y + 2.0), egui::Align2::LEFT_TOP, *title, egui::FontId::proportional(17.0), TEXT);
-        let g = p.layout(crate::cmds::fill(text), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let t = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 2.0), tg.size());
+        p.galley(t.min, tg, TEXT);
         let body = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 26.0), g.size());
         p.galley(body.min, g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("start:first:step{n}"), t.union(body).union(egui::Rect::from_center_size(c, egui::vec2(44.0, 44.0))));
-        y += 96.0;
+        y += (tall + 14.0).max(96.0);
     }
-    theme::mark(ui.ctx(), "start:first:hint", p.text(egui::pos2(area.left(), y + 4.0), egui::Align2::LEFT_TOP, "Начните с кнопки слева — выделенная подходит для первого раза.", egui::FontId::proportional(13.0), TEXT_FAINT));
-    let r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 30.0), egui::vec2(320.0, 28.0));
-    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам"));
+    let hint = p.layout("Начните с кнопки слева — выделенная подходит для первого раза.".into(), egui::FontId::proportional(13.0), TEXT_FAINT, w);
+    let hint_r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 4.0), hint.size());
+    let r = egui::Rect::from_min_size(egui::pos2(area.left(), hint_r.bottom() + 10.0), egui::vec2(320.0f32.min(w), 28.0));
+    if r.bottom() > bottom {
+        return;
+    }
+    p.galley(hint_r.min, hint, TEXT_FAINT);
+    theme::mark(ui.ctx(), "start:first:hint", hint_r);
+    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам").truncate());
     theme::mark(ui.ctx(), "start:first:lessons", b.rect);
     if b.clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
@@ -542,10 +572,13 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
 
     let m = (full.width() * 0.035).clamp(28.0, 88.0);
+    // the corner line's distance from the bottom edge: a small window keeps room under it for the check strip
+    let foot = (m * 0.55).max(22.0) + 8.0;
     let line = super::nogame::start_line(ui, full, actions);
     let mut inner = full.shrink(m);
     inner.min.y = inner.min.y.max(full.top() + line + 8.0);
-    let lw = (full.width() * 0.27).clamp(330.0, 560.0);
+    // a narrow window (a small laptop at a large interface scale) still leaves the right side some room
+    let lw = (full.width() * 0.27).clamp(330.0, 560.0).min(full.width() * 0.48);
     let left = egui::Rect::from_min_size(inner.min, egui::vec2(lw, inner.height()));
     let right = egui::Rect::from_min_max(egui::pos2(left.right() + m * 1.1, inner.top()), inner.max);
 
@@ -555,20 +588,34 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     // on a short window the emblem gives way so the buttons end above the version line in the corner
     let buttons = if wf { 5.0 } else { 4.0 };
     let below = 14.0 + 56.0 * 1.25 + 46.0 + buttons * (62.0 + 12.0) + 4.0;
-    let es = es.min(full.bottom() - m * 0.55 - 8.0 - 24.0 - inner.top() - below).max(48.0);
-    let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
-    glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
-    p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-    let ts = (es * 0.26).clamp(34.0, 56.0);
-    let mut y = er.bottom() + 14.0;
-    theme::mark(ctx, "start:emblem", er);
+    let es = es.min(full.bottom() - foot - 24.0 - inner.top() - below);
+    // too short even for the small emblem: it goes, the name gets smaller, the buttons get lower
+    let tight = es < 48.0;
+    let mut y = inner.top();
+    let ts = if tight { 26.0 } else { (es * 0.26).clamp(34.0, 56.0) };
+    if !tight {
+        let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
+        glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
+        p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        theme::mark(ctx, "start:emblem", er);
+        y = er.bottom() + 14.0;
+    }
     theme::mark(ctx, "start:title", p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, app::NAME, egui::FontId::proportional(ts), TEXT));
     y += ts * 1.25;
-    theme::mark(ctx, "start:subtitle", p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, "Редактор карт для движка Source", egui::FontId::proportional(16.0), TEXT_DIM));
-    y += 46.0;
+    let subtitle = fit(&p, "Редактор карт для движка Source", 16.0, TEXT_DIM, lw);
+    let sr = egui::Rect::from_min_size(egui::pos2(left.left(), y), subtitle.size());
+    p.galley(sr.min, subtitle, TEXT_DIM);
+    theme::mark(ctx, "start:subtitle", sr);
+    y += if tight { 30.0 } else { 46.0 };
     // the emblem has already given all it can: then the buttons get lower, so they end above the corner line
-    let room = full.bottom() - m * 0.55 - 8.0 - 24.0 - y;
-    let (bh, gap) = if room >= buttons * (62.0 + 12.0) { (62.0, 12.0) } else { ((room / buttons - 8.0).clamp(40.0, 62.0), 8.0) };
+    let room = full.bottom() - foot - 24.0 - y;
+    let (bh, gap) = if room >= buttons * (62.0 + 12.0) {
+        (62.0, 12.0)
+    } else if !tight {
+        ((room / buttons - 8.0).clamp(40.0, 62.0), 8.0)
+    } else {
+        ((room / buttons - 6.0).clamp(30.0, 62.0), 6.0)
+    };
     let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     let primary_open = !s.recent.is_empty() || !wf;
     if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
@@ -586,9 +633,16 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     y += bh + gap;
-    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::EntSpawn, "Править вместе…", "Подключиться к карте друга по адресу и коду", "", false, "start:together").clicked() && !busy {
+    let half = (lw - gap) / 2.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(half, bh));
+    if action_button(ui, set, r, Icon::RoomJoin, "Онлайн", "Комната друга", "", false, "start:together")
+        .on_hover_text("Войти в комнату друга по адресу и коду").clicked() && !busy {
         crate::collab::room::open_join(ui.ctx());
+    }
+    let r = r.translate(egui::vec2(half + gap, 0.0));
+    if action_button(ui, set, r, Icon::ServerJoin, "Подключиться к серверу…", "", "", false, "start:server")
+        .on_hover_text("К постоянному серверу по адресу, имени и паролю").clicked() && !busy {
+        crate::collab::room::open_server(ui.ctx());
     }
     y += bh + gap;
     if wf {
@@ -599,7 +653,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
         y += bh + gap;
     }
     // the corner line below keeps its place; on a short window the hint gives way to it
-    let vy = full.bottom() - m * 0.55 - 8.0;
+    let vy = full.bottom() - foot;
     let hint = p.layout_no_wrap("или перетащите файл .vmf в это окно".into(), egui::FontId::proportional(13.0), TEXT_FAINT);
     if y + 4.0 + hint.size().y + 10.0 < vy - 10.0 {
         let r = egui::Rect::from_min_size(egui::pos2(left.left() + 2.0, y + 4.0), hint.size());
@@ -618,7 +672,13 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
 
     // corner: version and «О программе», quiet
     let about_g = p.layout_no_wrap("О программе".into(), egui::FontId::proportional(13.0), TEXT_DIM);
-    let ver = format!("версия {} · {} · сделано {}", app::VERSION, app::version::build_text(), app::AUTHOR);
+    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
+    let mut ver = format!("версия {} · {} · сделано {}", app::VERSION, app::version::build_text(), app::AUTHOR);
+    let links = 18.0 + about_g.size().x + 18.0 + guide_g.size().x;
+    if left.left() + p.layout_no_wrap(ver.clone(), egui::FontId::proportional(12.5), TEXT_FAINT).size().x + links > full.right() - m * 0.5 {
+        // the build and the author are in «О программе» as well
+        ver = format!("версия {}", app::VERSION);
+    }
     theme::mark(ctx, "start:version", p.text(egui::pos2(left.left(), vy), egui::Align2::LEFT_CENTER, &ver, egui::FontId::proportional(12.5), TEXT_FAINT));
     let vw = p.layout_no_wrap(ver, egui::FontId::proportional(12.5), TEXT_FAINT).size().x;
     let ar = egui::Rect::from_min_size(egui::pos2(left.left() + vw + 18.0, vy - about_g.size().y / 2.0 - 3.0), about_g.size() + egui::vec2(0.0, 6.0));
@@ -632,7 +692,6 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if about.clicked() {
         s.about = true;
     }
-    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
     let gr = egui::Rect::from_min_size(egui::pos2(ar.right() + 18.0, ar.top()), guide_g.size() + egui::vec2(0.0, 6.0));
     let guide = ui.interact(gr, egui::Id::new("start_guide"), egui::Sense::click()).on_hover_text(format!("Что делает каждый инструмент и как им пользоваться ({})", cmds::keys_text(Cmd::Help, settings)));
     theme::mark(ctx, "start:guide", gr);
@@ -668,7 +727,9 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), right.max);
     if s.recent.is_empty() {
-        first_steps(ui, right);
+        // the corner line may reach under this side on a narrow window
+        let low = if gr.right() > right.left() { vy - 14.0 } else { right.bottom() };
+        first_steps(ui, egui::Rect::from_min_max(right.min, egui::pos2(right.right(), low.min(right.bottom()))));
     } else {
         recent_grid(ui, st, set, s, actions, right, busy, loading);
     }
@@ -1005,7 +1066,9 @@ pub fn system(
         });
         super::geometry_report(&ctx, &mut actions.ui_report);
         if crate::input::port_only() {
-            crate::ui::check_strip(&ctx, ctx.content_rect());
+            // in the bottom right corner: the version line holds the left one, the cards end above it
+            let c = ctx.content_rect();
+            crate::ui::check_strip(&ctx, egui::Rect::from_min_max(egui::pos2(c.right() - 320.0, c.top()), c.max));
         }
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));

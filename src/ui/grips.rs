@@ -356,6 +356,10 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
             .map(|(g, _)| (brush, g.clone()))
     };
     let Some((Some(brush), grip)) = hit else { return false };
+    if crate::collab::client::viewer(world) {
+        crate::collab::client::viewer_refusal(world);
+        return true;
+    }
     let head_on = match (grip.kind, &cam) {
         (Kind::Face(_) | Kind::Stretch(_), Some((c, gt))) if grip.normal.dot(*r.direction).abs() > HEAD_ON => {
             // units per pixel at the face: a known span beside it, measured on screen

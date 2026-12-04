@@ -75,7 +75,9 @@ fn write_zip(old: Vec<Old>, add: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut z = Vec::new();
     let mut cd = Vec::new();
     let mut count = 0u16;
-    let replaced = |n: &str| add.iter().any(|(a, _)| a.eq_ignore_ascii_case(n));
+    // the game looks names up without case and with either slash
+    let key = |n: &str| n.replace('\\', "/").to_ascii_lowercase();
+    let replaced = |n: &str| add.iter().any(|(a, _)| key(a) == key(n));
     for o in old.into_iter().filter(|o| !replaced(&o.name)) {
         let mut c = o.central;
         c[42..46].copy_from_slice(&(z.len() as u32).to_le_bytes());
@@ -185,7 +187,14 @@ pub fn add(bsp: &Path, files: &[(String, Vec<u8>)]) -> Result<u64, String> {
     let mut b = std::fs::read(bsp).map_err(|e| format!("{}: {e}", bsp.display()))?;
     let (ofs, len) = lump(&b, PAK_LUMP)?;
     let old = read_zip(&b[ofs..ofs + len])?;
+    // the zip counts entries in 16 bits; the BSP header and the engine's seeks are signed 32-bit
+    if old.len() + files.len() > u16::MAX as usize {
+        return Err(format!("в карте было бы {} файлов, больше {} не помещается", old.len() + files.len(), u16::MAX));
+    }
     let zip = write_zip(old, files);
+    if b.len() as u64 + zip.len() as u64 > i32::MAX as u64 {
+        return Err("карта стала бы больше 2 ГБ, игра такую не откроет".into());
+    }
     // the pak is normally the last thing in the file; when something follows it the new one goes at the end
     let last = (0..64).filter(|&k| k != PAK_LUMP).filter_map(|k| lump(&b, k).ok()).all(|(o, l)| l == 0 || o + l <= ofs);
     let at = if last && ofs > 0 { ofs } else { b.len().div_ceil(4) * 4 };

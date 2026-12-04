@@ -193,7 +193,7 @@ pub struct BrushSel {
     pub cutter: Option<u64>,
     /// Walls «Сделать полым» just made and their thickness: the card says so while they stay selected.
     pub hollowed: Option<(BTreeSet<u64>, f64)>,
-    drag: Option<(Transform, Vec<(Entity, Transform)>)>,
+    drag: Option<(Transform, Vec<(u64, Transform)>)>,
     /// Blocks inside the selection and on it that go along with it, like `carried`; whole brush entities only.
     pub carried_solids: Vec<u64>,
     /// The last turn: the selection, its box after the turn and the pivot. A selection still standing
@@ -1588,6 +1588,16 @@ pub fn material_arrived(world: &mut World, material: &str) {
     };
     for id in live {
         respawn(world, id);
+    }
+}
+
+/// Forgets what was known of a material, so [`ensure_material`] reads its files again (they have just arrived).
+pub fn forget_material(world: &mut World, material: &str) {
+    let n = crate::vfs::normalize(material);
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        b.ctx.known.remove(&n);
+        b.ctx.sizes.remove(&n);
+        b.ctx.blend.remove(&n);
     }
 }
 
@@ -4952,10 +4962,13 @@ pub fn handle_pivot(world: &World) -> Option<Vec3> {
 }
 
 pub fn drag_begin(world: &mut World) {
-    let ents: Vec<(Entity, Transform)> = {
+    let ents = {
         let s = world.resource::<BrushSel>();
         let roots = &world.resource::<Ents>().roots;
-        s.carried.iter().filter_map(|id| roots.get(id)).filter_map(|e| world.get::<Transform>(*e).map(|t| (*e, *t))).collect()
+        s.carried.iter().filter_map(|id| {
+            let root = *roots.get(id)?;
+            Some((*id, *world.get::<Transform>(root)?))
+        }).collect()
     };
     world.resource_mut::<BrushSel>().drag = Some((Transform::IDENTITY, ents));
 }
@@ -4975,9 +4988,11 @@ pub fn drag_apply(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3) {
     for e in roots {
         world.entity_mut(e).insert(delta);
     }
-    for (e, t0) in &ents {
-        let nt = Transform { translation: delta.transform_point(t0.translation), rotation: rot * t0.rotation, scale: t0.scale };
-        world.entity_mut(*e).insert(nt);
+    for (id, t0) in ents {
+        let Some(&root) = world.resource::<Ents>().roots.get(&id) else { continue };
+        if let Some(mut tf) = world.get_mut::<Transform>(root) {
+            *tf = delta * t0;
+        }
     }
 }
 
@@ -4989,8 +5004,13 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     for e in roots {
         world.entity_mut(e).insert(Transform::IDENTITY);
     }
-    for (e, t0) in &ents {
-        world.entity_mut(*e).insert(*t0);
+    for (id, _) in ents {
+        let Some(&root) = world.resource::<Ents>().roots.get(&id) else { continue };
+        let Some(ent) = world.resource::<Editor>().doc.get(id) else { continue };
+        let pose = editor::ent_transform(ent);
+        if let Some(mut tf) = world.get_mut::<Transform>(root) {
+            *tf = pose;
+        }
     }
     if !commit {
         return;

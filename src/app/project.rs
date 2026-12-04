@@ -1152,13 +1152,13 @@ fn pick(world: &mut World, what: String) -> Result<Value, String> {
             d = d.set_directory(s);
         }
         let r = match w.as_str() {
-            "gmod" => d.set_title("Выберите папку GarrysMod").pick_folder(),
-            "game" | "output" | "folder" | "addons" => d.set_title("Выберите папку").pick_folder(),
-            "vpk" => d.add_filter("Архив VPK (*_dir.vpk)", &["vpk"]).pick_file(),
-            "gma" => d.add_filter("Аддон GMod (*.gma)", &["gma"]).pick_file(),
+            "gmod" => d.set_title(crate::lang::tr("Выберите папку GarrysMod")).pick_folder(),
+            "game" | "output" | "folder" | "addons" => d.set_title(crate::lang::tr("Выберите папку")).pick_folder(),
+            "vpk" => d.add_filter(crate::lang::tr("Архив VPK (*_dir.vpk)"), &["vpk"]).pick_file(),
+            "gma" => d.add_filter(crate::lang::tr("Аддон GMod (*.gma)"), &["gma"]).pick_file(),
             "mount_cfg" => d.add_filter("mount.cfg", &["cfg"]).pick_file(),
-            "save_to" => d.add_filter("Проект Rusty Hammer", &[EXT]).set_file_name(format!("project.{EXT}")).save_file(),
-            _ => d.add_filter("Программа", &["exe", "py", "bat", "cmd"]).pick_file(),
+            "save_to" => d.add_filter(crate::lang::tr("Проект Rusty Hammer"), &[EXT]).set_file_name(format!("project.{EXT}")).save_file(),
+            _ => d.add_filter(crate::lang::tr("Программа"), &["exe", "py", "bat", "cmd"]).pick_file(),
         };
         *PICKED.lock().unwrap() = Some((w, r));
     });

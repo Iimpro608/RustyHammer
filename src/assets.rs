@@ -201,6 +201,16 @@ impl Lib {
         let batch = scene::build_assets(&self.vfs, &need, &[], &self.have_mats(), &self.have_tex(), None, &mut st);
         self.upload(batch, images, meshes, mats);
     }
+
+    /// The model-lit material `name`, loaded on the calling thread when the library does not have it yet.
+    pub fn model_material(&mut self, name: &str, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+        if !self.mats.contains_key(name) {
+            let mut st = scene::Stats::default();
+            let batch = scene::build_assets(&self.vfs, &[], &[name.to_string()], &self.have_mats(), &self.have_tex(), None, &mut st);
+            self.upload(batch, images, meshes, mats);
+        }
+        self.model_mat(name, mats)
+    }
 }
 
 #[cfg(test)]

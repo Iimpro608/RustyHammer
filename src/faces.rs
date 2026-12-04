@@ -842,6 +842,8 @@ pub struct FaceUi {
     pub pack: String,
     /// No map and no project behind the browser: see [`browser_body`].
     pub bare: bool,
+    /// The pick goes on a model: materials made for models are offered too.
+    pub for_model: bool,
 }
 
 /// Folders of materials that never go on a brush.
@@ -871,7 +873,7 @@ impl FaceUi {
                 .list("materials/")
                 .into_iter()
                 .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
-                .filter(|n| !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
+                .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
                 .collect();
         }
         &self.all
@@ -1207,6 +1209,7 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
             f.remember(&n);
             f.picked = Some(n);
             f.target = false;
+            f.for_model = false;
             f.browser = false;
         } else if v.paint.is_some() || f.paint_pick {
             f.paint_pick = false;
@@ -1219,6 +1222,7 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
     if !open {
         f.browser = false;
         f.target = false;
+        f.for_model = false;
         f.paint_pick = false;
         f.replace_pick = false;
     }
@@ -1299,7 +1303,8 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                 id => vfs.library_pack(&r).is_some_and(|(p, _)| p == id),
             }
         };
-        let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str()))) && from(n);
+        let for_model = f.for_model;
+        let hit = |n: &str| (for_model || !n.starts_with("models/")) && words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str()))) && from(n);
         let mut list: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let own: Vec<String> = f

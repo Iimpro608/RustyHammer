@@ -1879,6 +1879,16 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             return Err(e);
         }
     }
+    let (slot_files, slot_props, slot_notes) = match slot_copies(world, &work.join(".rh_slots")) {
+        Ok(s) => s,
+        Err(e) => {
+            close_work(work, &setup.out, &setup.name);
+            return Err(e);
+        }
+    };
+    if !slot_files.is_empty() {
+        setup.search.push(work.join(".rh_slots"));
+    }
     let own = crate::content::pack_files(world);
     let held = crate::content::workshop_held(world);
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
@@ -1903,6 +1913,10 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         if !setup.skipped.is_empty() {
             s.lines.push(format!("сборка не читает VPK и GMA из проекта: {}", setup.skipped.join(", ")));
         }
+        for n in slot_notes {
+            s.lines.push(format!("внимание: {n}"));
+            s.notes.push(n);
+        }
     }
     let st = state.clone();
     let m = mode.clone();
@@ -1910,12 +1924,23 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         .name("plain-build".into())
         .spawn(move || {
             let mut setup = setup;
+            let text = match crate::slots::retarget(&source, text, &slot_props) {
+                Ok(t) => t,
+                Err(e) => {
+                    let mut s = st.lock().unwrap();
+                    s.error = Some(json!({"stage": "vbsp", "ru": format!("Модели с заменёнными материалами не подставились в карту: {e}"), "line": e}));
+                    s.exit = Some(1);
+                    drop(s);
+                    close_work(work, &setup.out, &setup.name);
+                    return;
+                }
+            };
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
                 Ok(true) => {
                     // removed when dropped, also if the build panics
                     let view = stand_in(&st, &mut setup, &work);
-                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());
+                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &slot_files, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());
                     drop(view);
                     code
                 }
@@ -2120,7 +2145,7 @@ fn unlit(vmf: &str, light: &Light, vbsp: &[String]) -> Option<String> {
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
@@ -2202,6 +2227,12 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         let line = vbsp_lines.iter().find(|l| missing_material(l).is_some()).cloned().unwrap_or_default();
         crate::wlog!("свет не посчитан: {ru}");
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
+        return 1;
+    }
+    // the model copies of «Материалы модели» go in first: the walk below reads them from the map itself and brings
+    // what they name, the swapped materials and the copied model's own
+    if let Err(e) = crate::content::pak::add(&bsp, slot_files) {
+        st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели с заменёнными материалами не упаковались в карту: {e}"), "line": e}));
         return 1;
     }
     if !own.is_empty() || vfs.is_some() {
@@ -2337,6 +2368,24 @@ fn nav_to_game(published: &Path, target: &Path) -> Value {
         Ok(()) => json!({"put": to.display().to_string()}),
         Err(e) => json!({"failed": format!("{}: {e}", to.display()), "stale": stale}),
     }
+}
+
+/// «Материалы модели»: the copies of the swapped props' models written into `dir` (new, in the work folder, for the
+/// compilers' path), their files for the pak, the props pointed at them for the compilers' copy of the map, and
+/// what could not be swapped.
+#[allow(clippy::type_complexity)]
+fn slot_copies(world: &World, dir: &Path) -> Result<(Vec<(String, Vec<u8>)>, Vec<(u64, crate::doc::Ent)>, Vec<String>), String> {
+    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else { return Ok(Default::default()) };
+    let ents: Vec<(u64, crate::doc::Ent)> = ed.doc.points().filter(|(_, e)| e.kv.iter().any(|(k, _)| crate::slots::index_of(k).is_some())).map(|(id, e)| (id, e.clone())).collect();
+    if ents.is_empty() {
+        return Ok(Default::default());
+    }
+    let (copies, props, notes) = crate::slots::for_build(&lib.vfs, &ents);
+    crate::slots::write(dir, &copies)?;
+    for c in &copies {
+        crate::wlog!("материалы модели: {} → {}", c.src, c.model);
+    }
+    Ok((copies.into_iter().flat_map(|c| c.files).collect(), props, notes))
 }
 
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's

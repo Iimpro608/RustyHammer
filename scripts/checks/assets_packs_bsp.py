@@ -215,17 +215,11 @@ try:
     named = w.get('models') or 0
     check(named == len(placed), f'the warning names each pack model and no game model: {named} for {len(placed)} ({w.get("line")})')
 
+    # pack models go into the map unless the author says «Не вкладывать»
+    check(w.get('packed') is True, 'pack models are put into the map by default')
     ed.click('tool:Собрать', frames=10)
-    if ed.wait_rect('build:ws_pack', 15):
-        ed.click('build:ws_pack', frames=8)
-        ed.wait_rect('build:ws_yes', 5)
-        ed.click('build:ws_yes', frames=10)
-    check(wait_ws(ed, lambda w: w.get('packed')).get('packed') is True, '«Вложить в карту» → «Да, вложить» from the build window')
     ed.shot('packed')
     ed.key('Escape', frames=8)
-    job = build(ed)
-    check(job.get('exit') == 0, f'the draft build with them packed: {job.get("exit")}')
-    sp, ents, pak = bsp()
     not_in = [m for m in placed if m not in pak]
     check(not not_in and not [m for m in placed if m not in sp and m not in ents], f'packed: each model is inside the BSP, not inside: {not_in}')
 finally:

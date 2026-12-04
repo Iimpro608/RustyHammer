@@ -211,7 +211,7 @@ def build(e, mode):
 
 want = make_addon()
 print('addon files', len(want), sorted(want))
-e = Ed(tag, scale=scale, extra_env={'WF_INSTALL_DIR': INSTALL})
+e = Ed(tag, scale=scale, size=os.environ.get('WF_WINDOW', '1280x800'), extra_env={'WF_INSTALL_DIR': INSTALL})
 try:
     e.settle(10)
     e.call(cmd='new_map', name='addonpack', size='small', ground='grass', time='day', dir=nmlib.MAPS, force=True)

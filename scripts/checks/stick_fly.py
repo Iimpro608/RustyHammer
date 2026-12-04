@@ -145,15 +145,22 @@ def set_setting(e, k, v):
     e.settle(4)
 
 
+def ground_z(e, x, y):
+    r = e.call(cmd='raycast', ground=True, **{'from': [x, y, 6000]}, dir=[0, 0, -1])
+    return r['point'][2] if r.get('hit') else C_LO[2]
+
+
 def on_screen(e, p):
     return px(e, p)[0]
 
 
-def held_fly(e):
+def held_fly(e, fly=True):
     """Turns the view and flies a little with the right button held; returns the camera before and after."""
     c0 = cam_now(e)
     e.inp({'press': 'right'}, {'wait': 2}, {'raw': [40, 0]}, {'wait': 2}, {'raw': [30, 10]}, {'wait': 3}, frames=4)
-    e.inp({'key_down': 'w'}, {'sleep': 150}, {'key_up': 'w'}, {'wait': 2}, {'release': 'right'}, {'wait': 4}, frames=6)
+    if fly:
+        e.inp({'key_down': 'w'}, {'sleep': 150}, {'key_up': 'w'}, frames=2)
+    e.inp({'wait': 2}, {'release': 'right'}, {'wait': 4}, frames=6)
     return c0, cam_now(e)
 
 
@@ -187,8 +194,9 @@ def more(e):
     # 10. a thing from the catalogue put down 1.5 short of the wall lies against it
     e.call(cmd='tool', name='place', model=CRATE)
     e.settle(10)
-    y = 11560
-    p0 = on_screen(e, [W2_LO[0] - 21.5, y, C_LO[2]])
+    # on the wall's far side from the block, where the ground is in sight
+    x, y = W2_HI[0] + 21.5, 11450
+    p0 = on_screen(e, [x, y, ground_z(e, x, y)])
     e.inp({'move': p0}, {'wait': 8}, frames=6)
     cue = until('the crate ghost', lambda: (lambda s: s if (s or {}).get('words') else None)(e.ui().get('stick')), 8)
     ghost = e.ui().get('ghost')
@@ -198,7 +206,7 @@ def more(e):
     ents = sorted(e.call(cmd='list', model=CRATE)['entities'], key=lambda x: x['id'])
     got = ents[-1].get('origin') if len(ents) > n0 else None
     print('  crate', cue, ghost, got)
-    check(bool(cue) and any(k['axis'] == 0 and k['at'] == W2_LO[0] and k['how'] == 'Flush' for k in cue.get('catches', [])) and abs(cue['hi'][0] - W2_LO[0]) < 1e-3,
+    check(bool(cue) and any(k['axis'] == 0 and k['at'] == W2_HI[0] and k['how'] == 'Flush' for k in cue.get('catches', [])) and abs(cue['lo'][0] - W2_HI[0]) < 1e-3,
           f'a thing from the catalogue lies against the wall: {cue}')
     check(got is not None and ghost is not None and all(abs(got[k] - ghost[k]) < 0.01 for k in range(3)), f'and goes down where its ghost showed: {got} {ghost}')
     e.key('Escape')
@@ -212,12 +220,12 @@ def more(e):
     if r:
         e.inp({'move': [(r[0] + r[2]) / 2, (r[1] + r[3]) / 2]}, {'wait': 3}, {'click': 'left'}, frames=6)
     e.settle(6)
-    corner = [W2_LO[0] - 1.5, W2_LO[1] - 1.3, C_LO[2]]
+    corner = [W2_LO[0] - 1.5, W2_LO[1] - 1.3, ground_z(e, W2_LO[0] - 1.5, W2_LO[1] - 1.3)]
     q0 = on_screen(e, corner)
     e.inp({'move': q0}, {'wait': 8}, frames=6)
     sn = (e.call(cmd='house', op='info').get('snap') or {})
     cue = e.ui().get('stick')
-    q1 = on_screen(e, [W2_LO[0] - 180, W2_LO[1] - 120, C_LO[2]])
+    q1 = on_screen(e, [W2_LO[0] - 180, W2_LO[1] - 120, corner[2]])
     e.inp({'press': 'left'}, {'wait': 3}, {'drag': {'to': q1, 'frames': 12}}, {'wait': 4}, frames=4)
     dr = (e.call(cmd='house', op='info').get('drawing') or {})
     print(e.shot('11_room'))
@@ -238,7 +246,8 @@ def more(e):
     e.settle(8)
     top = on_screen(e, [(C_LO[0] + C_HI[0]) / 2 - 20, (C_LO[1] + C_HI[1]) / 2, C_HI[2]])
     e.inp({'move': top}, {'wait': 4}, {'press': 'left'}, {'wait': 4}, frames=4)
-    cam0, cam1 = held_fly(e)
+    # turned only: flown forward the eye would sink under the top it cuts
+    cam0, cam1 = held_fly(e, fly=False)
     e.inp({'wheel': 1}, {'wait': 4}, frames=6)
     cam2 = cam_now(e)
     cl0 = e.ui().get('cutline') or {}

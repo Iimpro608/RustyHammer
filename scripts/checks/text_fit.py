@@ -149,7 +149,8 @@ e.call(cmd='tool', name='select')
 until(lambda: not rects().get('toast'), 6)
 if e.check(bool(click_mark('group:build')), f'{SIZE}: the «Строить» tile is on the strip'):
     e.settle(6)
-    e.call(cmd='save')
+    # the same save twice says the same and shows no toast the second time: a refusal shows every time
+    e.inp({'key': 'Delete'}, frames=4)
     toast = until(lambda: rects().get('toast'), 10)
     e.settle(3)
     rs = rects()

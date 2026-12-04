@@ -31,6 +31,7 @@ pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
 mod grips;
+mod nudge;
 pub mod guide;
 pub(crate) mod handles;
 pub(crate) mod lift;
@@ -511,7 +512,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .init_resource::<crate::objhist::GhostModel>()
         .add_systems(Update, (crate::objhist::to_card.after(crate::objhist::observe), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
-        .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, nudge::apply.run_if(map_open), handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, (crate::drop::on_close, close_requests).chain(), sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
@@ -2051,7 +2052,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 // a new attempt: the reason the last one was refused is no longer news
                 u.round.refused = None;
             }
-            let grid = world.resource::<ViewState>().block_grid();
+            let grid = world.resource::<ViewState>().move_step(ctrl);
             let (start, height, on_brush) = {
                 let u = world.resource::<UiState>();
                 (u.block, u.block_height, u.block_level)
@@ -2118,7 +2119,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
-                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — протяните его шире"));
+                    world.resource_mut::<Actions>().last_ui = Some(cmds::fill(&format!("Блок не поставлен: основание вышло меньше шага ({} ед.) — зажмите {{mouse:left}} и протяните дальше", crate::names::num(grid as f64, 0))));
                     return;
                 };
                 if world.resource::<UiState>().mech.zone {
@@ -3061,7 +3062,7 @@ fn ui_system(
             let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
             let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
             let seg_w = theme::segmented_width(ui, &modes) + 6.0;
-            let step_text = crate::names::num(view.grid as f64, if view.grid < 1.0 { 2 } else { 0 });
+            let step_text = format!("шаг {}", crate::names::num(view.block_grid() as f64, 0));
             let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
             const B: f32 = 28.0;
             let gap = 2.0;
@@ -3205,10 +3206,9 @@ fn ui_system(
                 let even = crate::daylight::even_now(&env, &lit);
                 let top2d = u.extra.ortho.get(ortho::Axis::Top).on;
                 let snap_tip = format!(
-                    "Привязка к сетке: {} — шаг {} ед. ({}). [ и ] — мельче и крупнее; Ctrl при перетаскивании — без привязки",
+                    "Привязка к сетке: {} — {}. Всё двигается и меняет размер на столько за шаг. [ и ] — мельче и крупнее; Ctrl при перетаскивании — по 1 ед.; стрелки и Page Up / Page Down сдвигают выбранное на шаг",
                     if view.snap { "включена" } else { "выключена" },
-                    step_text,
-                    crate::names::num(view.grid as f64 / tools::UNITS_PER_M as f64, 2) + " м"
+                    view.step_words(),
                 );
                 let flags: [(&str, Icon, bool, String, Cmd); 6] = [
                     ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),

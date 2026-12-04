@@ -265,14 +265,24 @@ pub fn angle_step(a: f32, bigger: bool) -> f32 {
     next_step(&ANGLE_STEPS, a, bigger)
 }
 
-/// Moving and turning things default to fine steps; blocks and walls do not follow them down.
-pub const BLOCK_GRID: f32 = 16.0;
+/// How far a copy made with nothing else to go by lands from its original: a fine step would leave it on top.
+pub const COPY_GAP: f32 = 16.0;
 
 impl ViewState {
-    /// The step for drawing, resizing and moving blocks, walls and new ground. A grid under 8 is for
-    /// nudging things: blocks on it would get odd sizes and leave cracks between them, so they keep 16.
+    /// The step for drawing, resizing and moving blocks, walls and new ground: the chosen one, but never under a
+    /// whole unit. Corners on whole units are what keeps neighbouring blocks free of cracks, not a coarse step.
     pub fn block_grid(&self) -> f32 {
-        if self.grid >= 8.0 { self.grid } else { BLOCK_GRID }
+        self.grid.round().max(1.0)
+    }
+
+    /// The step of a block drag: the chosen one while snapping is on and Ctrl is up, else a whole unit.
+    pub fn move_step(&self, ctrl: bool) -> f32 {
+        if self.snap && !ctrl { self.block_grid() } else { 1.0 }
+    }
+
+    /// The move step in words for the status line and the step strip.
+    pub fn step_words(&self) -> String {
+        if self.snap { format!("шаг {}", step_words(self.block_grid())) } else { "без шага: блоки — по 1 ед., вещи — плавно".into() }
     }
 
     /// Degrees per wheel notch or Z/X press when turning a thing being placed: a 1° step would take
@@ -280,6 +290,13 @@ impl ViewState {
     pub fn place_turn_step(&self) -> f32 {
         if self.angle_snap > 0.0 { self.angle_snap.max(5.0) } else { 15.0 }
     }
+}
+
+/// A length in units with its size in centimetres or metres beside, so «16» means something: «16 ед. (≈30 см)».
+pub fn step_words(units: f32) -> String {
+    let m = units / crate::tools::UNITS_PER_M;
+    let real = if m < 1.0 { format!("≈{} см", crate::names::num((m * 100.0).round() as f64, 0)) } else { format!("≈{} м", crate::names::num(m as f64, 1)) };
+    format!("{} ед. ({real})", crate::names::num(units as f64, if units < 1.0 { 2 } else { 0 }))
 }
 
 /// Name test for trees and plants when the catalogue has not classified a model.

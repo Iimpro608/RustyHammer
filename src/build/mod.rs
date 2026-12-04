@@ -4354,7 +4354,7 @@ fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
 /// Where a house put down by the cursor stands: its middle on the grid.
 fn house_spot(f: &Frame) -> Option<V2> {
     let s = f.sn?;
-    let g = if f.free { 1.0 } else { f.grid.max(8.0) };
+    let g = if f.free { 1.0 } else { f.grid.max(1.0) };
     Some([(s.p[0] / g).round() * g, (s.p[1] / g).round() * g])
 }
 

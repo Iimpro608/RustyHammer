@@ -352,7 +352,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     let mut drawn = 0;
     let mut dots = 0;
     let drag_off = match (&v.drag, resp.interact_pointer_pos()) {
-        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false)),
+        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ui.input(|i| i.modifiers.ctrl || i.modifiers.command))),
         _ => None,
     };
     let moving: std::collections::HashSet<u64> = match &v.drag {
@@ -461,13 +461,15 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     // the selected brushes: drag inside to move them, a side handle of a single one to move that side
     let mut grab: Option<Drag> = None;
     let mut over_brush = false;
+    let ctrl_now = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let mut held_side: Option<egui::Pos2> = None;
     {
         let v = &u.extra.ortho.v[ai];
         let live = match (&v.drag, resp.interact_pointer_pos()) {
-            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true))),
-            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl_now))),
+            (Some(Drag::Side { start, id, k, out, .. }), Some(p)) => {
                 let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
-                Some(Live::Side(*id, *k, *out, snap_to(cx, at + d) - at))
+                Some(Live::Side(*id, *k, *out, snap_to(cx, d, ctrl_now)))
             }
             _ => None,
         };
@@ -483,10 +485,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                 }
                 Some(Live::Side(sid, k, out, d)) if sid == *id => {
                     let (l, h) = if k == 0 { (&mut l0, &mut h0) } else { (&mut l1, &mut h1) };
-                    if out > 0.0 {
-                        *h = (*h + d).max(*l + 1.0);
-                    } else {
-                        *l = (*l + d).min(*h - 1.0);
+                    let (nl, nh, held) = side_to(*l, *h, out, d);
+                    (*l, *h) = (nl, nh);
+                    if held {
+                        held_side = resp.interact_pointer_pos();
                     }
                 }
                 _ => {}
@@ -509,6 +511,13 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                     grab = Some(Drag::Side { start: egui::Pos2::ZERO, id: *id, k, out, at });
                 }
             }
+        }
+        if let Some(p) = held_side {
+            let g = painter.layout(crate::refusal::THIN.to_string(), egui::FontId::proportional(12.0), theme::WARN, (rect.width() - 24.0).clamp(120.0, 300.0));
+            let r = Rect::from_min_size(p + vec2(12.0, 12.0), g.size());
+            let r = r.translate(vec2((rect.right() - 6.0 - r.right()).min(0.0), (rect.bottom() - 6.0 - r.bottom()).min(0.0)));
+            painter.rect_filled(r.expand(4.0), 3.0, Color32::from_black_alpha(210));
+            painter.galley(r.min, g, theme::WARN);
         }
         if matches!(v.drag, Some(Drag::Side { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -561,22 +570,25 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         let v = &u.extra.ortho.v[ai];
         match (v.drag.as_ref(), end) {
             (Some(Drag::Move { start, ids }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     cx.actions.push(Action::Move { ids: Some(ids.clone()), delta: Some(a.lift(off.0, off.1)), to: None });
                 }
             }
             (Some(Drag::Brushes { start }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     let d = a.lift(off.0, off.1);
                     cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "move".into(), delta: Some(d.map(|x| x as f64)), ..Default::default() }));
                 }
             }
-            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+            (Some(Drag::Side { start, id, k, out, .. }), Some(p)) => {
                 let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
-                let d = snap_to(cx, at + d) - at;
-                if d.abs() > 0.01 {
+                let d = snap_to(cx, d, ctrl);
+                if held_side.is_some() {
+                    // the preview held the side a unit off the other one: the block would not survive the drop
+                    cx.actions.last_ui = Some(crate::refusal::THIN.to_string());
+                } else if d.abs() > 0.01 {
                     let n = if *k == 0 { a.lift(*out, 0.0) } else { a.lift(0.0, *out) };
                     let req = crate::brushes::BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some(n.map(|x| x as f64)), dist: Some((d * out) as f64), ..Default::default() };
                     cx.actions.push(Action::Brush(req));
@@ -696,19 +708,28 @@ enum Live {
     Side(u64, usize, f32, f32),
 }
 
-/// A coordinate on the grid, or on whole units with snapping off.
-fn snap_to(cx: &Cx, x: f32) -> f32 {
-    let g = if cx.view.snap { cx.view.block_grid() } else { 1.0 };
+/// A side's travel by whole steps (whole units with snapping off or Ctrl down): a side off whole units keeps its
+/// offset.
+fn snap_to(cx: &Cx, x: f32, ctrl: bool) -> f32 {
+    let g = cx.view.move_step(ctrl);
     (x / g).round() * g
 }
 
-/// An offset on the grid; blocks keep their own coarser step.
-fn snap_off(cx: &Cx, h: f32, v: f32, blocks: bool) -> (f32, f32) {
-    if cx.view.snap {
-        let g = if blocks { cx.view.block_grid() } else { cx.view.grid.max(1.0) };
-        ((h / g).round() * g, (v / g).round() * g)
+/// An offset by whole steps, or by whole units with snapping off or Ctrl down.
+fn snap_off(cx: &Cx, h: f32, v: f32, ctrl: bool) -> (f32, f32) {
+    let g = cx.view.move_step(ctrl);
+    ((h / g).round() * g, (v / g).round() * g)
+}
+
+/// A side of a block dragged in a 2D view: where it lands, kept at least a unit from the opposite side, and
+/// whether it had to be held there.
+fn side_to(lo: f32, hi: f32, out: f32, d: f32) -> (f32, f32, bool) {
+    if out > 0.0 {
+        let h = hi + d;
+        if h < lo + 1.0 { (lo, lo + 1.0, true) } else { (lo, h, false) }
     } else {
-        (h.round(), v.round())
+        let l = lo + d;
+        if l > hi - 1.0 { (hi - 1.0, hi, true) } else { (l, hi, false) }
     }
 }
 

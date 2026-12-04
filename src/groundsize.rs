@@ -698,7 +698,16 @@ pub fn input(world: &mut World, pointer: Option<Vec2>, raw: Option<Vec2>, presse
         world.resource_mut::<SizeUi>().hover = hover;
         if pressed {
             if let (Some(s), Some(c)) = (hover, pointer) {
-                let at = at3.iter().find(|x| x.0 == s).map_or_else(|| grip_at(world, &p, p.lo, p.hi, s), |x| x.1);
+                // said at the press, not after a whole drag that would come to nothing
+                if crate::collab::client::viewer(world) {
+                    crate::collab::client::viewer_refusal(world);
+                    return true;
+                }
+                if crate::collab::client::shared() {
+                    crate::ui::modebar::say(world, crate::collab::client::not_shared_text("Размер земли"), None);
+                    return true;
+                }
+                let at =at3.iter().find(|x| x.0 == s).map_or_else(|| grip_at(world, &p, p.lo, p.hi, s), |x| x.1);
                 world.resource_mut::<SizeUi>().drag = Some(Drag { side: s, start: c, at, lo: p.lo, hi: p.hi });
                 return true;
             }

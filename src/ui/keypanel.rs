@@ -59,7 +59,8 @@ const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
 const SELECT: &[(&str, &str)] = &[("{mouse:left}", "выбрать"), ("{mouse:drag} по пустому", "рамка: выбрать много"), ("Shift + {mouse:left}", "добавить или убрать"), ("{mouse:rdrag} + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить или убрать"), ("Alt + {mouse:left}", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
+// the grid keys' row is added below, with the keys as bound and only when they act on a building
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок")];
 
 /// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
 /// «Настройки» shows them as they are and does not change them.

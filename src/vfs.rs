@@ -508,6 +508,12 @@ impl Vfs {
         }
     }
 
+    /// The game's own copy of a file, past any addon that shadows it.
+    pub fn read_stock(&self, rel: &str) -> Option<Vec<u8>> {
+        let key = normalize(rel);
+        self.vpks.iter().zip(&self.stock).filter(|(_, s)| **s).find_map(|(v, _)| v.contains(&key).then(|| v.read(&key).ok()).flatten())
+    }
+
     /// Indexed files whose path starts with `prefix` (lowercase, forward slashes).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = self.map.keys().filter(|k| k.starts_with(prefix)).cloned().collect();

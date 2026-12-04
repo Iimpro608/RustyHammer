@@ -26,6 +26,7 @@ from fixlib import check
 SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
 TAG = 'model_cut' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
 DOOR = 'models/props_c17/door01_left.mdl'
+CRATE = 'models/props_junk/wood_crate001a.mdl'
 GAP = 2
 
 
@@ -70,7 +71,7 @@ def expected(corners, bottom):
 
 
 def solids(e):
-    ""Every block of the map as saved: {id: text}.""
+    """Every block of the map as saved: {id: text}."""
     r = e.call(cmd='save')
     path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
     return G.solids_of(open(path, encoding='utf-8', errors='replace').read())
@@ -91,6 +92,28 @@ def open_through(texts, u0, z0, u1, z1, y0, y1):
     ring = [(u0 - 2, (z0 + z1) / 2), (u1 + 2, (z0 + z1) / 2), ((u0 + u1) / 2, z1 + 2)]
     solid = all(any(G.inside(t, [u, (y0 + y1) / 2, z]) for t in texts) for (u, z) in ring)
     return empty, solid
+
+
+def swing_blocked(texts, corners, hinge):
+    """Points of the leaf's outline in plan, turned about the hinge by up to 90° each way at a few heights,
+    that land inside the wall: what would stop the door opening in the game."""
+    foot = sorted({(round(p[0], 3), round(p[1], 3)) for p in corners})
+    zs = sorted(p[2] for p in corners)
+    heights = [zs[0] + 4, (zs[0] + zs[-1]) / 2, zs[-1] - 4]
+    ring = []
+    for i, a in enumerate(foot):
+        for b in foot[i + 1:]:
+            ring += [(a[0] + (b[0] - a[0]) * k / 8, a[1] + (b[1] - a[1]) * k / 8) for k in range(9)]
+    bad = []
+    for deg in range(-90, 91, 10):
+        c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        for (x, y) in ring:
+            dx, dy = x - hinge[0], y - hinge[1]
+            q = (hinge[0] + dx * c - dy * s, hinge[1] + dx * s + dy * c)
+            for z in heights:
+                if any(G.inside(t, [q[0], q[1], z]) for t in texts):
+                    bad.append((deg, round(q[0], 1), round(q[1], 1), round(z)))
+    return bad
 
 
 exe = F.setup({'ui_scale': float(SCALE)})
@@ -142,6 +165,10 @@ try:
     check(solid, 'and the wall round it is whole')
     cy = sum(p[1] for p in r['corners']) / 8
     check(min(ys) - 0.5 < cy < max(ys) + 0.5, f'the door stands in the wall\'s thickness: {cy:.1f} in {min(ys):.1f}..{max(ys):.1f}')
+    ent = e.ent(D)
+    check(ent.get('classname') == 'prop_door_rotating', f'the door put into its doorway opens in the game: {ent.get("classname")}')
+    blocked = swing_blocked(walls, r['corners'], ent['origin'])
+    check(not blocked, f'its leaf swings 90° either way without touching the wall: {blocked[:4]}')
     e.key('Escape', frames=6)
     print(e.shot('a1_cut'))
 
@@ -237,6 +264,31 @@ try:
     e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
     e.key('Escape', frames=4)
 
+    # ---------------------------------------------------------------- a crate against a wall cuts nothing
+    e.call(cmd='tool', name='place', model=CRATE)
+    e.settle(10)
+    aim = px(e, (-160, -300, 40))[0]
+    n1 = solids(e)
+    e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
+    check(not ui(e).get('model_cut'), f'a crate pointed at a wall shows no opening: {ui(e).get("model_cut")}')
+    e.inp({'click': 'left'}, {'wait': 6}, frames=8)
+    e.settle(6)
+    check(e.call(cmd='list', model=CRATE)['entities'] and solids(e) == n1, 'and put down there leaves the wall as it was')
+    e.key('Escape', frames=4)
+
+    # ---------------------------------------------------------------- turned to a slant: no crooked hole
+    e.call(cmd='tool', name='select')
+    e.call(cmd='select', ids=[D])
+    e.settle(4)
+    h0 = hole_of(e, D).get('owned')
+    e.call(cmd='rotate', ids=[D], delta=[0, 15, 0])
+    F.until(lambda: ui(e).get('model_cut_offer'), 6)
+    off = ui(e).get('model_cut_offer') or {}
+    check('наискось' in (off.get('text') or ''), f'a door turned to a slant keeps the hole as it was and says why: {off.get("text")}')
+    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    e.settle(6)
+    check(hole_of(e, D).get('owned') == h0, 'Ctrl+Z turns it back into its hole')
+
     # ---------------------------------------------------------------- Delete: the hole is offered to be filled
     e.call(cmd='tool', name='select')
     e.call(cmd='select', ids=D2[:1])
@@ -268,7 +320,7 @@ try:
     bsp = G.draft_build(e, F, check)
     if bsp:
         data = open(bsp, 'rb').read().lower()
-        check(DOOR.encode() in data, 'the door is in the BSP')
+        check(DOOR.encode() in data and b'prop_door_rotating' in data, 'the door is in the BSP as a door that opens')
 finally:
     e.stop()
 F.finish()

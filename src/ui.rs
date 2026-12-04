@@ -1886,12 +1886,14 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let mut yaw = (world.resource::<UiState>().place_yaw + jy).rem_euclid(360.0);
             let mut ghost_origin = None;
             let want_cut = world.resource::<Settings>().cut_for_models && !shift;
+            // only doors and windows cut their wall by themselves: a crate against a wall leaves it alone
+            let opener = place_model.as_deref().is_some_and(|m| crate::modelcut::opens("", m));
             if let (Some(p), Some(m)) = (origin, &place_model) {
                 let info = world.resource::<Lib>().models.get(m).map(|r| r.info.clone());
                 if let Some(info) = info {
                     let mut o = Vec3::new(p.x, p.y + info.rest_lift - info.min.y * js, p.z);
                     // pointed at a wall, a model to get its opening goes into the wall, turned across it
-                    let seat = hit.filter(|_| want_cut && !kitbar::building()).and_then(|(hp, n)| crate::modelcut::seat(world, hp, n, info.min, info.max, js, yaw, crate::modelcut::is_door("", m)));
+                    let seat = hit.filter(|_| opener && want_cut && !kitbar::building()).and_then(|(hp, n)| crate::modelcut::seat(world, hp, n, info.min, info.max, js, yaw, crate::modelcut::is_door("", m)));
                     if let Some((so, sy)) = seat {
                         o = so;
                         yaw = sy;
@@ -1908,7 +1910,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     crate::kit::set_last(kit);
                     ghost_origin = Some(o);
                     let tf = Transform::from_translation(o).with_rotation(rot).with_scale(Vec3::splat(js));
-                    let g = crate::modelcut::ghost(world, m, &tf, info.min, info.max, want_cut);
+                    let g = if opener { crate::modelcut::ghost(world, m, &tf, info.min, info.max, want_cut) } else { None };
                     world.resource_mut::<UiState>().model_cut = g;
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
@@ -1929,7 +1931,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             if ghost_origin.is_none() || place_model.is_none() {
                 world.resource_mut::<UiState>().model_cut = None;
             }
-            let cut_now = place_model.is_some() && want_cut;
+            let cut_now = opener && want_cut;
             world.resource_mut::<UiState>().ghost_origin = ghost_origin;
             let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a model just taken from the catalogue loads for a few frames: a click before its ghost shows is

@@ -591,7 +591,7 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
     viewer(world) && match c {
         Undo | Redo => !crate::hidden::hide_step(world, c == Redo),
         ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | ToolTerrain |
-        ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolLadder | ToolDecal |
+        ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolModelCut | ToolCut | ToolLadder | ToolDecal |
         Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
         GroundMaterial | GroundDelete | GroundLay |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
@@ -628,7 +628,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         Populate { op, .. } => op == "apply",
         Tool { name, .. } => !matches!(name.as_str(), "select" | "measure" | "figure"),
         Brush(r) => !matches!(r.op.as_str(), "info" | "text" | "corners" | "select" | "clear" | "grow" | "shrink" | "take_along" |
-            "select_named" | "split_mode" | "split" | "cutter_swap" | "join_swap" | "strip_mat" | "ask_cancel" | "hide" | "show" | "show_all"),
+            "select_named" | "split_mode" | "split" | "cutter_swap" | "join_swap" | "strip_mat" | "ask_cancel" | "hide" | "show" | "show_all" | "model_hole"),
         // choosing ground and the windows' own switches stay here; a new material, removing or laying ground changes the map
         GroundSel(r) => matches!(r.op.as_str(), "material" | "delete" | "lay") || (matches!(r.op.as_str(), "ask_delete" | "lay_open") && r.on != Some(false)),
         Water(r) => !matches!(r.op.as_str(), "info" | "select") && !(r.op == "draw" && r.on == Some(false)),

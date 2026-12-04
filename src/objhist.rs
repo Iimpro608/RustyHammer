@@ -1689,6 +1689,34 @@ pub fn remote(world: &mut World, changes: &[(NetKey, NetState, NetState)], user:
     });
 }
 
+/// Discard the map undo stacks' bookkeeping. Only rolled-back things lose history rows.
+pub fn forget_steps(world: &mut World, before: HashMap<Key, Vec<Entry>>) {
+    if !world.contains_resource::<ObjHist>() { return }
+    world.resource_scope(|world, mut h: Mut<ObjHist>| {
+        for (key, rows) in before {
+            if rows.is_empty() {
+                h.drop_thing(key);
+            } else {
+                h.put_whole(key, rows);
+            }
+            if let Key::E(id) = key {
+                if let Some(head) = world.resource::<Editor>().doc.head(id) {
+                    h.remember_head(id, &head_text(&head));
+                } else {
+                    h.part_heads.remove(&id);
+                }
+            }
+        }
+        h.cap_total();
+        h.seen_u.clear();
+        h.seen_r.clear();
+        h.steps.clear();
+        h.top_sig = 0;
+        h.trig = Default::default();
+        h.rev += 1;
+    });
+}
+
 /// Reads new undo steps into the histories; once a frame, only when the history moved.
 pub fn observe(world: &mut World) {
     if off() {

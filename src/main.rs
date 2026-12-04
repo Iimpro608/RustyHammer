@@ -651,7 +651,7 @@ fn main() {
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
         .add_systems(Update, drop::tick.after(actions::run_actions))
-        .add_systems(Update, objhist::observe.after(actions::run_actions).before(editor::trim_history))
+        .add_systems(Update, collab::client::observe_history.after(actions::run_actions).before(editor::trim_history))
         .add_systems(Last, objhist_on_exit.after(crate::drop::on_exit))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);

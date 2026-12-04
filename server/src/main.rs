@@ -76,7 +76,7 @@ fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None | Some("run") | Some("serve") => {}
         Some("help" | "помощь" | "--help" | "-h" | "/?") => {
-            println!("rh-server — сервер общей правки Rusty Hammer.\n  rh-server              запустить сервер\n  rh-server invite editor   приглашение (owner, editor, viewer)\n  rh-server users        кто есть на сервере\n  --folder <папка>       папка сервера (по умолчанию — папка программы)\n  --port <число>         порт вместо записанного в server.toml\n\n{}", inbox::HELP);
+            println!("rh-server — сервер для режима «Онлайн» в Rusty Hammer.\n  rh-server              запустить сервер\n  rh-server invite editor   приглашение (owner, editor, viewer)\n  rh-server users        кто есть на сервере\n  --folder <папка>       папка сервера (по умолчанию — папка программы)\n  --port <число>         порт вместо записанного в server.toml\n\n{}", inbox::HELP);
             return 0;
         }
         Some("version" | "--version") => {
@@ -189,7 +189,7 @@ fn serve(home: &Path, data: &Path, cfg: config::Config, made: bool) -> i32 {
         match acc.first_owner_invite() {
             Ok(code) => {
                 let text = format!(
-                    "Код приглашения хозяина: {code}\nВ редакторе: «Править вместе» → «Подключиться к серверу», адрес этого сервера, «У меня приглашение»,\nэтот код, ваше имя и пароль. Код действует {} дней и один раз.\n",
+                    "Код приглашения хозяина: {code}\nВ редакторе: «Онлайн» → «Подключиться к серверу…», адрес этого сервера, «У меня код приглашения»,\nэтот код, ваше имя и пароль. Код действует {} дней и один раз.\n",
                     rh_server::accounts::INVITE_DAYS
                 );
                 let _ = std::fs::write(&owner_file, &text);

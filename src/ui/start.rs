@@ -590,8 +590,8 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     y += bh + gap;
     let half = (lw - gap) / 2.0;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(half, bh));
-    if action_button(ui, set, r, Icon::RoomJoin, "Править вместе…", "", "", false, "start:together")
-        .on_hover_text("Подключиться к карте друга по адресу и коду").clicked() && !busy {
+    if action_button(ui, set, r, Icon::RoomJoin, "Онлайн", "Комната друга", "", false, "start:together")
+        .on_hover_text("Войти в комнату друга по адресу и коду").clicked() && !busy {
         crate::collab::room::open_join(ui.ctx());
     }
     let r = r.translate(egui::vec2(half + gap, 0.0));

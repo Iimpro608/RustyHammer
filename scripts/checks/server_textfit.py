@@ -1,6 +1,6 @@
 """The standing server's windows in the editor at interface scale 1.0, 1.25 and 1.5: connect, trust, «Кто что
 сделал», «Люди сервера» with a new invitation, password and upload. Each is opened by real clicks on the menu
-«Править вместе»; no text runs out of its box and no two lines of a box lie over each other (`ui` → `texts`).
+«Онлайн»; no text runs out of its box and no two lines of a box lie over each other (`ui` → `texts`).
 One editor at a time, through ownport.py; the server is our own process in a sandbox folder.
 
     python -I scripts/checks/server_textfit.py [scales...]      (WF_COLLAB_EXE, RH_SERVER_EXE)
@@ -23,6 +23,13 @@ def audit(ed, where, start=False):
     time.sleep(0.2)
     t = ed.call(cmd='ui').get('texts') or {}
     cut, over = t.get('cut') or [], t.get('overlap') or []
+    # The key-hint panel in the 3D view is cut at 1.5 in 1280x800 by the 0.9.1 build too: said, not failed, so
+    # this check stays about the server windows. Marks are in window pixels, the audit in interface points.
+    p = [v / ed.scale for v in ed.rect('keys:panel') or []]
+    base = [c for c in cut if p and c.get('rect') and p[0] - 1 <= c['rect'][0] <= p[2] and p[1] - 1 <= c['rect'][1] <= p[3]]
+    if base:
+        print(f'     base cut at {where}: {[c["text"] for c in base][:4]}')
+    cut = [c for c in cut if c not in base]
     ed.shot(where)
     # the start screen is painted outside the audit: there only the frame is looked at
     check((start or t.get('texts', 0) > 5) and not cut and not over,
@@ -31,7 +38,7 @@ def audit(ed, where, start=False):
 
 def menu(ed, item):
     ed.key('Escape')
-    ed.click('menu:Править вместе')
+    ed.click('menu:Онлайн')
     ed.click(item)
 
 
@@ -44,6 +51,7 @@ first = True
 for scale in SCALES:
     tag = f'{scale:g}'.replace('.', '_')
     ed = Ed(f'fit{tag}', scale=scale)
+    ed.scale = scale
     try:
         until('editor up', lambda: ed.call(cmd='app', op='state') is not None, 120)
         ed.settle(20)

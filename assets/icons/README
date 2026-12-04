@@ -52,8 +52,8 @@ act_undo                    18  Отменить
 act_redo                    18  Вернуть
 act_save                    18  Сохранить
 act_build                   18  Собрать тестовую карту
-act_server_join             22  Подключиться к серверу
-act_room_join               22  Подключиться к комнате
+act_server_join             22  Онлайн: подключиться к постоянному серверу
+act_room_join               22  Онлайн: войти в комнату друга
 act_journal                 18  Кто что сделал
 act_people_admin            18  Люди сервера и приглашения
 act_upload_map              16  Отправить карту на сервер

@@ -1,4 +1,4 @@
-"""«Править вместе»: the rows of the shared-editing matrix in one run, a headless server and two editors on a small
+"""«Онлайн»: the rows of the shared-editing matrix in one run, a headless server and two editors on a small
 map with ground, everything on 127.0.0.1 and ports above 42000.
 
 Real input in both editors; every row is asserted in the other editor's document (by fingerprint and by what the
@@ -188,11 +188,13 @@ try:
     B.settle(10)
     B.inp({'key_down': 'Alt'}, {'key': '7'}, {'key_up': 'Alt'}, frames=8)
     btn = until('cordon:edit', lambda: B.rect('cordon:edit'), 8)
-    if not btn:
-        tools = B.rect('opt:tools')
+    tools = B.rect('opt:tools')
+    # a mark keeps its rect when the panel has scrolled it out of sight, as in a 1280x800 window
+    if not btn or (tools and btn[3] > tools[3]):
         if tools:
             B.inp({'move': [(tools[0] + tools[2]) / 2, (tools[1] + tools[3]) / 2]}, *[{'wheel': -3.0} for _ in range(4)], frames=6)
-        btn = until('cordon:edit', lambda: B.rect('cordon:edit'), 8)
+            B.settle(6)
+        btn = until('cordon:edit in sight', lambda: (lambda r: r if r and (not tools or r[3] <= tools[3]) else None)(B.rect('cordon:edit')), 8)
     if check(bool(btn), 'build area: «Нарисовать область» in B'):
         B.click('cordon:edit', frames=8)
         vr = B.call(cmd='ui')['view_rect']

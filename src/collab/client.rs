@@ -21,6 +21,7 @@ use super::proto::{self, AdminAct, Fact, Frame, Item, JournalEntry, Login, Mode,
 use super::tls;
 use crate::doc::NetKey;
 use crate::editor::{self, Editor, Selection};
+use crate::objhist::{self, Key, ObjHist};
 use crate::settings::{SavedServer, Settings};
 
 /// Local changes go out at most this often; a drag shows to others at this rate.
@@ -40,6 +41,7 @@ const RETRY_EVERY: Duration = Duration::from_secs(3);
 /// Ask for the next range of ids while this many are left.
 const LEASE_LOW: u64 = proto::LEASE / 2;
 const NOTE_FOR: Duration = Duration::from_secs(8);
+const MAX_ADMIN_CODES: usize = 8;
 pub(super) const BAD_LOGIN: &str = "Неверное имя или пароль.";
 pub(super) const CHANGED_FINGERPRINT: &str = "Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.";
 
@@ -107,11 +109,12 @@ pub struct JournalView {
     pub more: bool,
     pub asked: JournalFilter,
     pub at: Instant,
+    pub(super) replies: u64,
 }
 
 impl Default for JournalView {
     fn default() -> Self {
-        Self { entries: Vec::new(), more: false, asked: Default::default(), at: Instant::now() }
+        Self { entries: Vec::new(), more: false, asked: Default::default(), at: Instant::now(), replies: 0 }
     }
 }
 
@@ -140,10 +143,12 @@ impl JournalView {
     }
 }
 
+pub(super) type AdminReply = (bool, String);
+
 enum AdminRequest {
-    Act,
+    Act(Option<Sender<AdminReply>>),
     Password(String),
-    People,
+    People(Instant),
     Upload,
 }
 
@@ -161,10 +166,13 @@ pub struct PeerView {
     pub shown: Vec<u64>,
 }
 
+type HistoryRows = HashMap<Key, Vec<objhist::Entry>>;
+
 struct Sent {
     op: u64,
     items: Vec<Item>,
     base: u64,
+    history: HistoryRows,
 }
 
 #[derive(Resource)]
@@ -178,7 +186,7 @@ pub struct Collab {
     pub trust: Option<TrustAsk>,
     pub journal: JournalView,
     pub people: Option<People>,
-    pub admin_done: Option<(bool, String, Option<String>)>,
+    pub admin_done: Option<(bool, String)>,
     pub admin_done_count: u64,
     pub uploaded: Option<(bool, String)>,
     pub(super) password_done: Option<(bool, String)>,
@@ -187,6 +195,9 @@ pub struct Collab {
     journal_requests: VecDeque<JournalFilter>,
     // Replies have no request id. Even People and Upload can get AdminDone if the owner's role changed.
     admin_requests: VecDeque<AdminRequest>,
+    pub(super) admin_codes: VecDeque<(String, String)>,
+    // The password worker can reply after a subsequent action. Hold those frames until its reply.
+    after_password: VecDeque<(AdminRequest, Vec<Vec<u8>>)>,
     role_notice: Option<Instant>,
     pub viewer_refused: u64,
     code: String,
@@ -203,7 +214,12 @@ pub struct Collab {
     pub seq: u64,
     next_op: u64,
     sent: VecDeque<Sent>,
+    history: HistoryRows,
+    // Joining as a viewer can leave the previous map and its undo steps open until the download finishes.
+    viewer_undo: (usize, u64),
     sent_keys: HashMap<NetKey, u32>,
+    // A catch-up starting at seq can omit a peer edit skipped behind an unconfirmed local edit.
+    need_facts: BTreeSet<NetKey>,
     /// Who last changed each thing, for «X changed it after you».
     pub last_by: HashMap<u64, u32>,
     link: Option<Link>,
@@ -267,6 +283,8 @@ impl Default for Collab {
             fingerprint: None,
             journal_requests: VecDeque::new(),
             admin_requests: VecDeque::new(),
+            admin_codes: VecDeque::new(),
+            after_password: VecDeque::new(),
             role_notice: None,
             viewer_refused: 0,
             code: String::new(),
@@ -281,7 +299,10 @@ impl Default for Collab {
             seq: 0,
             next_op: 1,
             sent: VecDeque::new(),
+            history: HistoryRows::new(),
+            viewer_undo: (0, 0),
             sent_keys: HashMap::new(),
+            need_facts: BTreeSet::new(),
             last_by: HashMap::new(),
             link: None,
             connecting: None,
@@ -317,7 +338,7 @@ impl Default for Collab {
 
 impl Collab {
     pub fn viewer(&self) -> bool {
-        (self.role == Role::Viewer || self.awaiting_edit_lease) && !matches!(self.phase, Phase::Off | Phase::Refused | Phase::NoMap)
+        self.role == Role::Viewer && !matches!(self.phase, Phase::Off | Phase::Refused | Phase::NoMap)
     }
 
     pub(crate) fn refuse_viewer(&mut self) -> bool {
@@ -346,9 +367,46 @@ impl Collab {
         }
     }
 
-    fn ask_people(&mut self) {
-        self.admin_requests.push_back(AdminRequest::People);
-        self.send(&ToServer::People);
+    fn ask_facts(&self, keys: impl Iterator<Item = NetKey>) {
+        let keys: Vec<_> = keys.collect();
+        for batch in keys.chunks(proto::MAX_ITEMS) {
+            self.send(&ToServer::Facts { keys: batch.to_vec() });
+        }
+    }
+
+    fn ask_people(&mut self) -> Result<(), &'static str> {
+        self.send_admin(AdminRequest::People(Instant::now()), vec![proto::encode_json(&ToServer::People)])
+    }
+
+    pub(super) fn journal_pending(&self) -> bool {
+        !self.journal_requests.is_empty()
+    }
+
+    fn pending_admin(&self) -> impl DoubleEndedIterator<Item = &AdminRequest> {
+        self.admin_requests.iter().chain(self.after_password.iter().map(|(req, _)| req))
+    }
+
+    pub(super) fn people_pending(&self) -> Option<Instant> {
+        self.pending_admin().rev().find_map(|r| match r { AdminRequest::People(t) => Some(*t), _ => None })
+    }
+
+    fn send_admin(&mut self, req: AdminRequest, frames: Vec<Vec<u8>>) -> Result<(), &'static str> {
+        self.after_password.push_back((req, frames));
+        self.flush_admin()
+    }
+
+    fn flush_admin(&mut self) -> Result<(), &'static str> {
+        let link = self.link.as_ref().ok_or("Связь с сервером оборвалась")?;
+        if matches!(self.admin_requests.back(), Some(AdminRequest::Password(_))) { return Ok(()); }
+        while let Some((req, frames)) = self.after_password.pop_front() {
+            let password = matches!(req, AdminRequest::Password(_));
+            for frame in frames {
+                link.tx.send(frame).map_err(|_| "Связь с сервером оборвалась")?;
+            }
+            self.admin_requests.push_back(req);
+            if password { break; }
+        }
+        Ok(())
     }
 
     fn open_link(&mut self) {
@@ -368,6 +426,7 @@ impl Collab {
         self.phase = Phase::Refused;
         self.login = None;
         self.admin_requests.clear();
+        self.after_password.clear();
         self.note(text.clone());
         self.refusal = Some(text);
     }
@@ -383,6 +442,7 @@ impl Collab {
         self.my_holds.clear();
         self.journal_requests.clear();
         self.admin_requests.clear();
+        self.after_password.clear();
         self.map_seq = None;
         self.note(text);
     }
@@ -416,7 +476,7 @@ impl Collab {
 
     pub fn note(&mut self, s: impl Into<String>) {
         let s = sanitize(&s.into(), 300);
-        crate::wlog!("общая правка: {s}");
+        crate::wlog!("Онлайн: {s}");
         self.notes.push_back((Instant::now(), s));
         while self.notes.len() > 6 {
             self.notes.pop_front();
@@ -449,7 +509,8 @@ impl Collab {
 /// The open that puts the map from the server in the editor: the one map change allowed while shared.
 pub fn is_shared_copy(world: &World, a: &crate::actions::Action) -> bool {
     match a {
-        crate::actions::Action::App(crate::app::AppReq::Open { path, .. }) => world.get_resource::<Collab>().and_then(|c| c.cache.as_ref()).is_some_and(|c| c == path),
+        crate::actions::Action::App(crate::app::AppReq::OpenShared { path }) => world.get_resource::<Collab>()
+            .is_some_and(|c| c.phase == Phase::Loading && c.writing.is_none() && c.cache.as_ref() == Some(path)),
         _ => false,
     }
 }
@@ -484,6 +545,12 @@ pub(crate) fn allow_edit(world: &mut World) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub(crate) fn waiting_for_ids(world: &World) -> bool {
+    active(world) && world.resource::<Collab>().awaiting_edit_lease
+}
+
+pub(crate) const WAIT_IDS: &str = "Подождите немного: сервер выдаёт номера для новых объектов.";
 
 /// [`active`] for code that has no world at hand.
 pub fn shared() -> bool {
@@ -602,7 +669,7 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
 }
 
 pub fn not_shared_text(what: &str) -> String {
-    format!("«{what}» в общей правке пока не работает: у остальных карта разошлась бы с вашей")
+    format!("В режиме «Онлайн» действие «{what}» пока недоступно. Другие участники не увидели бы ваши изменения")
 }
 
 #[derive(Deserialize, Clone, PartialEq)]
@@ -720,7 +787,7 @@ fn connect(addr: &str, mode: Mode, known: Option<&str>) -> Result<Connected, Str
                         Ok(s) if known.is_none() => Ok(Connected::Trust { fingerprint: s.fingerprint, changed_from: None }),
                         Ok(s) => link(s.reader, s.writer, s.raw),
                         Err(tls::ConnectError::Changed { was, now }) => Ok(Connected::Trust { fingerprint: now, changed_from: Some(was) }),
-                        Err(tls::ConnectError::NotTls(_)) => Err(format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…».")),
+                        Err(tls::ConnectError::NotTls(_)) => Err(format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Онлайн» → «Войти в комнату друга…».")),
                         Err(tls::ConnectError::Net(e)) => Err(tls_net_error(addr, &e)),
                     };
                 }
@@ -731,7 +798,7 @@ fn connect(addr: &str, mode: Mode, known: Option<&str>) -> Result<Connected, Str
     }
     let sa = parse_addr(addr)?;
     let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(6)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::ConnectionRefused => format!("По адресу {sa} никто не ждёт: общая правка там не начата или указан другой порт"),
+        std::io::ErrorKind::ConnectionRefused => format!("По адресу {sa} никто не ждёт: комната там не открыта или указан другой порт"),
         std::io::ErrorKind::TimedOut => format!("{sa} не отвечает: проверьте адрес, сеть (Hamachi, ZeroTier) и что брандмауэр у хозяина пропускает Rusty Hammer"),
         _ => format!("Не подключиться к {sa}: {e}"),
     })?;
@@ -851,13 +918,11 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             Ok(json!({"requested": true}))
         }
         CollabReq::People => {
-            server_session(world, true)?.ask_people();
+            server_session(world, true)?.ask_people()?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Admin { act } => {
-            let mut c = server_session(world, true)?;
-            c.admin_requests.push_back(AdminRequest::Act);
-            c.send(&ToServer::Admin { act });
+            admin_action(world, act, None)?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Password { old, new } => {
@@ -865,8 +930,8 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             validate_password(&old).map_err(|err| format!("Проверьте старый пароль. {err}."))?;
             validate_password(&new)?;
             c.password_done = None;
-            c.admin_requests.push_back(AdminRequest::Password(new.clone()));
-            c.send(&ToServer::Password { old, new });
+            let frame = proto::encode_json(&ToServer::Password { old, new: new.clone() });
+            c.send_admin(AdminRequest::Password(new), vec![frame])?;
             Ok(json!({"requested": true}))
         }
         CollabReq::Upload { path } => {
@@ -980,6 +1045,12 @@ fn server_session(world: &mut World, owner: bool) -> Result<Mut<'_, Collab>, Str
     Ok(c)
 }
 
+pub(super) fn admin_action(world: &mut World, act: AdminAct, reply: Option<Sender<AdminReply>>) -> Result<(), String> {
+    let mut c = server_session(world, true)?;
+    c.send_admin(AdminRequest::Act(reply), vec![proto::encode_json(&ToServer::Admin { act })])?;
+    Ok(())
+}
+
 fn upload_size(size: u64) -> Result<(), String> {
     if size >= u64::from(proto::MAX_FRAME_UP) {
         return Err(format!("Карта слишком велика: файл должен быть меньше {} МБ", proto::MAX_FRAME_UP >> 20));
@@ -1006,10 +1077,7 @@ fn upload(world: &mut World, path: &std::path::Path, bytes: Vec<u8>) -> Result<V
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("карта");
     let name = format!("{}.vmf", sanitize(name, 76));
     let mut c = server_session(world, true)?;
-    let tx = &c.link.as_ref().unwrap().tx;
-    tx.send(proto::encode_json(&ToServer::Upload { name, bytes: len })).map_err(|_| "Связь с сервером оборвалась")?;
-    tx.send(proto::encode(proto::KIND_MAP, &bytes)).map_err(|_| "Связь с сервером оборвалась")?;
-    c.admin_requests.push_back(AdminRequest::Upload);
+    c.send_admin(AdminRequest::Upload, vec![proto::encode_json(&ToServer::Upload { name, bytes: len }), proto::encode(proto::KIND_MAP, &bytes)])?;
     c.uploaded = None;
     Ok(json!({"requested": true, "bytes": len}))
 }
@@ -1032,7 +1100,7 @@ pub fn request_save(world: &mut World) -> Result<Value, String> {
     allow_edit(world)?;
     let c = world.resource::<Collab>();
     if c.phase != Phase::Live {
-        return Err("Нет связи с сервером общей правки: сохранить сейчас нельзя. Изменения не пропадут — они уйдут на сервер, когда связь вернётся".into());
+        return Err("Нет связи с сервером: сохранить сейчас нельзя. Изменения не пропадут — они уйдут на сервер, когда связь вернётся".into());
     }
     c.send(&ToServer::Save);
     Ok(json!({"requested": true}))
@@ -1095,7 +1163,7 @@ pub fn status(world: &World) -> Value {
         "trust": trust, "servers": servers,
         "journal": {"entries": entries, "more": c.journal.more, "asked": c.journal.asked},
         "people": c.people,
-        "admin_done": c.admin_done.as_ref().map(|(ok, text, invite)| json!({"ok": ok, "text": text, "invite": invite})),
+        "admin_done": c.admin_done.as_ref().map(|(ok, text)| json!({"ok": ok, "text": text})),
         "admin_done_count": c.admin_done_count,
         "uploaded": c.uploaded.as_ref().map(|(ok, text)| json!({"ok": ok, "text": text})),
     });
@@ -1297,12 +1365,19 @@ fn lost(world: &mut World, why: &str) {
     if matches!(c.phase, Phase::Refused | Phase::Off | Phase::Trust) {
         return;
     }
+    // The OS wording («failed to fill whole buffer») means nothing to a beginner; it only goes to the log.
+    bevy::log::warn!("server link lost: {why}");
     if c.doc_epoch.is_none() && c.lost_since.is_none() && !matches!(c.phase, Phase::Loading | Phase::NoMap) && c.me.is_none() {
-        let t = format!("Связь с сервером оборвалась до того, как карта пришла: {}", sanitize(why, 300));
+        let t = "Связь с сервером оборвалась до того, как пришла карта. Попробуйте подключиться ещё раз".to_string();
         c.refuse(t);
         return;
     }
-    c.retry(format!("связь потеряна ({}): работайте дальше, правки уйдут, когда связь вернётся", sanitize(why, 300)), RETRY_EVERY);
+    let text = if c.role == Role::Viewer {
+        "Связь потеряна. Пробую подключиться снова".into()
+    } else {
+        "Связь потеряна: работайте дальше, правки уйдут, когда связь вернётся".into()
+    };
+    c.retry(text, RETRY_EVERY);
 }
 
 fn logged_in(world: &mut World) {
@@ -1337,35 +1412,57 @@ fn version_refusal(build: &str) -> String {
     format!("На сервере версия {build}, у вас {}: нужна та же версия Rusty Hammer, что на сервере ({build}).", proto::build())
 }
 
-fn enter_viewer(world: &mut World, same_map: bool) {
+fn enter_viewer(world: &mut World, same_map: bool, demoted: bool) {
     let falling = crate::drop::stop_preview(world);
     let dragging = crate::ui::modebar::put_down_edits(world);
+    if demoted { observe_history(world); }
     let mut c = world.resource_mut::<Collab>();
     c.base = None;
     c.sent_keys.clear();
     // Several unconfirmed moves of one thing share the before-state of the earliest move.
     let mut undo = BTreeMap::new();
-    for mut it in c.sent.drain(..).flat_map(|s| s.items) {
-        std::mem::swap(&mut it.before, &mut it.after);
-        undo.entry(it.key.clone()).or_insert(it);
+    let mut history = HistoryRows::new();
+    for s in c.sent.drain(..) {
+        for (key, rows) in s.history { history.entry(key).or_insert(rows); }
+        for mut it in s.items {
+            std::mem::swap(&mut it.before, &mut it.after);
+            undo.entry(it.key.clone()).or_insert(it);
+        }
     }
+    for (key, rows) in c.history.drain() { history.entry(key).or_insert(rows); }
     if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for (key, before, after) in ed.doc.take_net() {
             undo.entry(key.clone()).or_insert(Item { key, before: after, after: before });
         }
     }
+    let refused = !undo.is_empty() || dragging || falling;
     if !undo.is_empty() {
-        let items: Vec<_> = undo.into_values().collect();
-        apply_states(world, &items, Source::Rollback);
-        // A remote edit of an unconfirmed key may have been skipped before the role changed.
-        if same_map {
-            for batch in items.chunks(proto::MAX_ITEMS) {
-                world.resource::<Collab>().send(&ToServer::Facts { keys: batch.iter().map(|it| it.key.clone()).collect() });
-            }
+        rollback_items(world, undo.into_values().collect(), same_map);
+    }
+    if refused {
+        viewer_refusal(world);
+    }
+    if demoted {
+        clear_viewer_history(world, history);
+    } else {
+        let undo = world.get_resource::<editor::History>().map(|h| (h.undo.len(), h.branch)).unwrap_or_default();
+        world.resource_mut::<Collab>().viewer_undo = undo;
+    }
+}
+
+fn clear_viewer_history(world: &mut World, history: HistoryRows) {
+    objhist::forget_steps(world, history);
+    if let Some(mut h) = world.get_resource_mut::<editor::History>()
+        && !(h.undo.is_empty() && h.redo.is_empty()) {
+        h.undo.clear();
+        h.redo.clear();
+        h.failed = None;
+        let branch = h.branch;
+        world.resource_mut::<Collab>().viewer_undo = (0, branch);
+        if let Some(mut hide) = world.get_resource_mut::<crate::hidden::HideSteps>() {
+            hide.map_history_cleared();
         }
-        viewer_refusal(world);
-    } else if dragging || falling {
-        viewer_refusal(world);
+        crate::ui::modebar::say(world, "Вы зритель. Прошлые правки карты больше нельзя отменить или вернуть.".into(), None);
     }
 }
 
@@ -1403,7 +1500,7 @@ fn refusal(why: &str, text: &str, build: Option<&str>) -> String {
     }
 }
 
-fn on_msg(world: &mut World, m: ToClient) {
+pub(super) fn on_msg(world: &mut World, m: ToClient) {
     let phase = world.resource::<Collab>().phase;
     if phase == Phase::Loading && !matches!(m, ToClient::Ping | ToClient::Refuse { .. }) {
         world.resource_mut::<Collab>().waiting.push(m);
@@ -1426,8 +1523,8 @@ fn on_msg(world: &mut World, m: ToClient) {
             }
             if mode != c.mode {
                 let text = match mode {
-                    Mode::Code => "Это комната с кодом: подключайтесь через «Подключиться к комнате…»",
-                    Mode::Accounts => "Это сервер с именами и паролями: подключайтесь через «Подключиться к серверу…»",
+                    Mode::Code => "Это комната с кодом. Выберите «Онлайн» → «Войти в комнату друга…»",
+                    Mode::Accounts => "Это сервер с именами и паролями. Выберите «Онлайн» → «Подключиться к серверу…»",
                 };
                 c.refuse(text.into());
                 return;
@@ -1440,7 +1537,7 @@ fn on_msg(world: &mut World, m: ToClient) {
             let proof = if mode == Mode::Code { proto::proof(&nonce, &c.code) } else { String::new() };
             let hello = ToServer::Hello { proto: proto::PROTO, build: proto::build(), name: c.name.clone(), proof, session: c.session.clone(), resume, login: c.login.clone() };
             c.send(&hello);
-            crate::wlog!("общая правка: карта {}", c.map_name);
+            crate::wlog!("Онлайн: карта {}", c.map_name);
         }
         ToClient::Refuse { why, text } => {
             let mut c = world.resource_mut::<Collab>();
@@ -1461,6 +1558,7 @@ fn on_msg(world: &mut World, m: ToClient) {
             logged_in(world);
             let you = clean_peer(you);
             let c = world.resource::<Collab>();
+            let demoted = c.me.is_some() && c.role.can_edit() && you.role == Role::Viewer;
             if c.mode == Mode::Accounts && c.me.is_some() && c.role != you.role {
                 role_changed(world, you.role);
             }
@@ -1488,9 +1586,6 @@ fn on_msg(world: &mut World, m: ToClient) {
                     c.note("связь вернулась");
                 }
             }
-            if you.role == Role::Viewer {
-                enter_viewer(world, caught_up.is_some());
-            }
             match caught_up {
                 Some(cu) => {
                     let session = world.resource::<Collab>().session.clone();
@@ -1502,11 +1597,14 @@ fn on_msg(world: &mut World, m: ToClient) {
                         }
                         world.resource_mut::<Collab>().seq = s;
                     }
+                    // A missed acknowledgement can confirm part of the stroke being rolled back.
+                    if you.role == Role::Viewer { enter_viewer(world, true, demoted); }
                     let lease = {
                         let mut c = world.resource_mut::<Collab>();
                         c.seq = c.seq.max(seq);
                         // what the server never got goes again, in the same order
                         c.resend();
+                        c.ask_facts(c.need_facts.iter().cloned());
                         c.phase = Phase::Live;
                         crate::objhist::set_author(Some(c.author().to_owned()));
                         c.lease.take()
@@ -1521,8 +1619,10 @@ fn on_msg(world: &mut World, m: ToClient) {
                     }
                 }
                 None => {
+                    if you.role == Role::Viewer { enter_viewer(world, false, demoted); }
                     let mut c = world.resource_mut::<Collab>();
                     c.map_seq = Some(seq);
+                    c.need_facts.clear();
                     // Until the replacement arrives the document still belongs to the previous line.
                     c.doc_epoch = None;
                 }
@@ -1666,9 +1766,11 @@ fn on_msg(world: &mut World, m: ToClient) {
             let asked = c.journal_requests.pop_front().unwrap_or_default();
             let overflow = entries.len() > proto::JOURNAL_PAGE as usize;
             let entries = entries.into_iter().take(proto::JOURNAL_PAGE as usize).map(clean_entry).collect();
-            c.journal = JournalView { entries, more: more || overflow, asked, at: Instant::now() };
+            c.journal = JournalView { entries, more: more || overflow, asked, at: Instant::now(), replies: c.journal.replies + 1 };
         }
         ToClient::People { mut people } => {
+            people.users.truncate(1_000);
+            people.invites.truncate(1_000);
             for u in &mut people.users {
                 u.name = sanitize(&u.name, 32);
             }
@@ -1677,25 +1779,40 @@ fn on_msg(world: &mut World, m: ToClient) {
                 i.for_user = i.for_user.as_ref().map(|name| sanitize(name, 32));
             }
             let mut c = world.resource_mut::<Collab>();
-            if matches!(c.admin_requests.front(), Some(AdminRequest::People)) {
+            if matches!(c.admin_requests.front(), Some(AdminRequest::People(_))) {
                 c.admin_requests.pop_front();
             }
             c.people = Some(people);
         }
         ToClient::AdminDone { ok, text, invite } => {
             let mut c = world.resource_mut::<Collab>();
-            let text = sanitize(&text, 300);
+            let invite = invite.map(|s| sanitize(&s, 32)).filter(|s| !s.is_empty());
+            let mut text = sanitize(&text, 300);
+            if let Some(code) = &invite { text = text.replace(code, "…"); }
             match c.admin_requests.pop_front() {
-                Some(AdminRequest::Act) if ok => c.ask_people(),
+                Some(req @ (AdminRequest::Act(_) | AdminRequest::People(_))) => {
+                    c.admin_done = Some((ok, text.clone()));
+                    c.admin_done_count += 1;
+                    if let AdminRequest::Act(reply) = req {
+                        // A window can close even after a successful channel send, before it reads the code.
+                        if let Some(code) = invite.filter(|_| ok) {
+                            if c.admin_codes.len() == MAX_ADMIN_CODES { c.admin_codes.pop_front(); }
+                            c.admin_codes.push_back((text.clone(), code));
+                        }
+                        if let Some(tx) = reply {
+                            let _ = tx.send((ok, text));
+                        }
+                        if ok { let _ = c.ask_people(); }
+                    }
+                }
                 Some(AdminRequest::Password(new)) => {
                     if let Some(login) = c.login.as_mut().filter(|_| ok) { login.password = new; }
-                    c.password_done = Some((ok, text.clone()));
+                    c.password_done = Some((ok, text));
+                    let _ = c.flush_admin();
                 }
-                Some(AdminRequest::Upload) => c.uploaded = Some((ok, text.clone())),
-                _ => {}
+                Some(AdminRequest::Upload) => c.uploaded = Some((ok, text)),
+                None => {}
             }
-            c.admin_done = Some((ok, text, invite.as_ref().map(|s| sanitize(s, 32))));
-            c.admin_done_count += 1;
         }
         ToClient::Role { peer, role } => {
             let has_ids = world.get_resource::<Editor>().is_some_and(|e| e.doc.lease_left().unwrap_or(0) > 0);
@@ -1718,7 +1835,7 @@ fn on_msg(world: &mut World, m: ToClient) {
                     if role != Role::Owner { c.people = None; }
                     role_changed(world, role);
                     if role == Role::Viewer {
-                        enter_viewer(world, true);
+                        enter_viewer(world, true, true);
                     }
                 }
             } else if let Some(p) = c.peers.get_mut(&peer) {
@@ -1737,6 +1854,7 @@ fn ack(world: &mut World, op: u64, seq: u64) {
     if let Some(pos) = c.sent.iter().position(|s| s.op == op) {
         let s = c.sent.remove(pos).unwrap();
         c.untrack(&s.items);
+        for it in &s.items { c.need_facts.remove(&it.key); }
         c.accepted += 1;
         if c.mode == Mode::Accounts {
             let user = sanitize(c.author(), 32);
@@ -1805,11 +1923,12 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
     }
     // a step of this editor still waiting to be recorded reads the document as it is before this batch
     if source != Source::Rollback {
-        crate::objhist::observe(world);
+        observe_history(world);
     }
     let mut ents = Vec::new();
     let mut brushes = Vec::new();
     let mut errors = Vec::new();
+    let mut resolved = Vec::new();
     {
         let skip: Vec<bool> = {
             let c = world.resource::<Collab>();
@@ -1827,12 +1946,13 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
         });
         for i in order {
             let it = &items[i];
-            // A missing independent head carries no edit: a file entity can still have its own keys.
-            if skip[i] || matches!((&it.key, &it.after), (NetKey::Head(_), crate::doc::NetState::Head(None))) {
+            if skip[i] {
                 continue;
             }
             let before = crate::objhist::history_state(&ed.doc, &it.key);
-            if before.same(&it.after) {
+            // A missing independent head carries no edit: a file entity can still have its own keys.
+            if before.same(&it.after) || matches!((&it.key, &it.after), (NetKey::Head(_), crate::doc::NetState::Head(None))) {
+                if source == Source::Facts { resolved.push(&it.key); }
                 continue;
             }
             // the server checks the same; a server of another build might not
@@ -1844,6 +1964,7 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
             }
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
+                    if source == Source::Facts { resolved.push(&it.key); }
                     brushes.extend(t);
                     if source == Source::Rollback && !it.after.exists() {
                         ed.doc.discard_refused_slot(&it.key);
@@ -1862,6 +1983,10 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
         if !done.is_empty() {
             ed.revision += 1;
         }
+    }
+    if !resolved.is_empty() {
+        let mut c = world.resource_mut::<Collab>();
+        for key in resolved { c.need_facts.remove(key); }
     }
     if let Source::Peer(by) = source {
         let mut c = world.resource_mut::<Collab>();
@@ -1974,7 +2099,7 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
                 };
                 let _ = tx.send(g.and_then(|_| super::server::write_durable(&path, &bytes)));
                 drop(bytes);
-                crate::wlog!("общая правка: карта получена ({size} байт)");
+                crate::wlog!("Онлайн: карта получена ({size} байт)");
                 crate::idle::wake();
             })
             .ok();
@@ -1987,6 +2112,7 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
             replay.extend(s.items);
         }
         c.sent_keys.clear();
+        c.history.clear();
     }
     if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for (key, before, after) in ed.doc.take_net() {
@@ -2026,7 +2152,7 @@ fn after_load(world: &mut World) {
         Some(Err(mpsc::TryRecvError::Empty)) => return,
         Some(Ok(Ok(()))) => {
             world.resource_mut::<Collab>().writing = None;
-            world.resource_mut::<crate::actions::Actions>().push(crate::actions::Action::App(crate::app::AppReq::Open { path: cache, force: true }));
+            world.resource_mut::<crate::actions::Actions>().push(crate::actions::Action::App(crate::app::AppReq::OpenShared { path: cache }));
             return;
         }
         Some(r) => {
@@ -2069,6 +2195,7 @@ fn after_load(world: &mut World) {
     let (waiting, replay) = {
         let mut c = world.resource_mut::<Collab>();
         c.doc_epoch = Some(epoch);
+        c.viewer_undo = (0, 0);
         c.phase = Phase::Live;
         crate::objhist::set_author(Some(c.author().to_owned()));
         c.flushed = Instant::now();
@@ -2119,35 +2246,84 @@ fn after_load(world: &mut World) {
             c.note("ваши изменения за время без связи отправлены");
         }
     }
-    crate::wlog!("общая правка: карта открыта, изменение {}", world.resource::<Collab>().seq);
+    crate::wlog!("Онлайн: карта открыта, изменение {}", world.resource::<Collab>().seq);
 }
 
-/// A stroke may have joined an older undo group. Popping by key could take an accepted edit with it.
+fn rollback_items(world: &mut World, items: Vec<Item>, same_map: bool) {
+    apply_states(world, &items, Source::Rollback);
+    if same_map {
+        let mut c = world.resource_mut::<Collab>();
+        if c.phase == Phase::Live {
+            c.ask_facts(items.iter().map(|it| it.key.clone()));
+        }
+        c.need_facts.extend(items.into_iter().map(|it| it.key));
+    }
+}
+
 pub(crate) fn rollback_viewer(world: &mut World) {
-    let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
+    let Some(ed) = world.get_resource::<Editor>() else { return };
     if ed.doc.net_touched_any() == 0 {
         return;
     }
-    let changes = ed.doc.take_net();
-    world.resource_mut::<Collab>().base = None;
-    if changes.is_empty() {
+    let epoch = ed.doc.epoch;
+    let (steps, branch) = world.resource::<Collab>().viewer_undo;
+    let pushed = world.get_resource::<editor::History>().is_some_and(|h|
+        h.undo.len() > steps || (h.branch != branch && !(h.undo.is_empty() && h.redo.is_empty())));
+    if pushed { observe_history(world); }
+    let changes = world.resource_mut::<Editor>().doc.take_net();
+    let mut c = world.resource_mut::<Collab>();
+    c.base = None;
+    let history = std::mem::take(&mut c.history);
+    if !changes.is_empty() {
+        let same_map = c.phase == Phase::Live || c.doc_epoch == Some(epoch);
+        let items = changes.into_iter().map(|(key, before, after)| Item { key, before: after, after: before }).collect();
+        rollback_items(world, items, same_map);
+        viewer_refusal(world);
+    }
+    if pushed {
+        clear_viewer_history(world, history);
+    }
+}
+
+/// Keep each touched thing's rows as they were before this network batch. An undo step can span batches.
+pub(crate) fn observe_history(world: &mut World) {
+    let Some(h) = world.get_resource::<ObjHist>() else { return };
+    let Some(ed) = world.get_resource::<Editor>() else { return };
+    if ed.doc.net_touched_any() == 0 || !active(world) {
+        objhist::observe(world);
         return;
     }
-    let items: Vec<_> = changes.into_iter().map(|(key, before, after)| Item { key, before: after, after: before }).collect();
-    apply_states(world, &items, Source::Rollback);
-    viewer_refusal(world);
+    let mut before = HistoryRows::new();
+    let pending = &world.resource::<Collab>().history;
+    let mut keep = |key| {
+        if !pending.contains_key(&key) {
+            before.entry(key).or_insert_with(|| h.things.get(&key).cloned().unwrap_or_default());
+        }
+    };
+    for (key, old) in ed.doc.net_before() {
+        match key {
+            NetKey::Head(id) | NetKey::Ent(id) => keep(Key::E(*id)),
+            NetKey::Solid(id) => {
+                keep(Key::S(*id));
+                if let crate::doc::NetState::Solid(_, owner) = old
+                    && let Some(id) = owner.entity() {
+                    keep(Key::E(id));
+                }
+                if let Some(id) = ed.doc.solid_owner(*id).and_then(|o| o.entity()) { keep(Key::E(id)); }
+            }
+            _ => {}
+        }
+    }
+    objhist::observe(world);
+    let h = world.resource::<ObjHist>();
+    before.retain(|key, rows| h.things.get(key).map(Vec::as_slice).unwrap_or_default() != rows.as_slice());
+    world.resource_mut::<Collab>().history.extend(before);
 }
 
 /// Sends what changed here since the last time, as one change.
 fn flush(world: &mut World, now: bool) {
     if viewer(world) {
         rollback_viewer(world);
-        let mut c = world.resource_mut::<Collab>();
-        // On promotion the server sends the first range. A fresh copy may have lost an older range.
-        if c.awaiting_edit_lease && !c.lease_asked && c.flushed.elapsed() >= FLUSH_EVERY {
-            c.lease_asked = true;
-            c.send(&ToServer::Lease);
-        }
         return;
     }
     let due = now || world.resource::<Collab>().flushed.elapsed() >= FLUSH_EVERY;
@@ -2155,11 +2331,13 @@ fn flush(world: &mut World, now: bool) {
         return;
     }
     world.resource_mut::<Collab>().flushed = Instant::now();
+    if world.get_resource::<Editor>().is_some_and(|e| e.doc.net_touched_any() != 0) { observe_history(world); }
     let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
     let low = ed.doc.lease_left().is_some_and(|n| n < LEASE_LOW) && !ed.doc.has_lease_next();
     let changes = ed.doc.take_net();
     let mut c = world.resource_mut::<Collab>();
-    if low && !c.lease_asked {
+    let history = std::mem::take(&mut c.history);
+    if (low || c.awaiting_edit_lease) && !c.lease_asked {
         c.lease_asked = true;
         c.send(&ToServer::Lease);
     }
@@ -2175,7 +2353,7 @@ fn flush(world: &mut World, now: bool) {
     }
     let base = c.base.take().unwrap_or(c.seq);
     c.send(&ToServer::Op { op, items: items.clone(), base });
-    c.sent.push_back(Sent { op, items, base });
+    c.sent.push_back(Sent { op, items, base, history });
 }
 
 /// Selected things are held: others see them as taken and cannot change them.
@@ -2355,6 +2533,16 @@ fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents
 }
 
 #[cfg(test)]
+pub(super) fn test_link(w: &mut World) -> Receiver<Vec<u8>> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (tx, out) = mpsc::channel();
+    let (_, rx) = mpsc::channel();
+    w.resource_mut::<Collab>().link = Some(Link { stream, tx, rx: Mutex::new(rx) });
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2414,7 +2602,7 @@ mod tests {
         let mut world = World::new();
         let mut c = Collab { mode: Mode::Accounts, name: "Ирина".into(), ..Default::default() };
         let item = Item { key: NetKey::Ent(84), before: crate::doc::NetState::Ent(None), after: crate::doc::NetState::Ent(None) };
-        c.sent.push_back(Sent { op: 3, base: 0, items: vec![item.clone()] });
+        c.sent.push_back(Sent { op: 3, base: 0, items: vec![item.clone()], history: Default::default() });
         world.insert_resource(c);
         ack(&mut world, 3, 1);
         ack(&mut world, 3, 1);
@@ -2426,6 +2614,7 @@ mod tests {
         assert_eq!(journal[0]["at"], 100);
         assert_eq!(journal[0]["things"][0]["id"], 84);
         assert_eq!(journal[1]["user"], "Ирина");
+        assert_eq!(world.resource::<Collab>().journal.replies, 0);
 
         world.resource_mut::<Collab>().journal_requests.push_back((None, Some("Ян".into()), None));
         on_msg(&mut world, ToClient::Journal { entries: vec![], more: false });
@@ -2433,6 +2622,7 @@ mod tests {
         let j = &world.resource::<Collab>().journal;
         assert_eq!(j.asked.1.as_deref(), Some("Ян"));
         assert!(j.entries.is_empty());
+        assert_eq!(j.replies, 1);
     }
 
     fn world_with_map(map: &str) -> World {
@@ -2445,6 +2635,283 @@ mod tests {
         });
         world.init_resource::<Collab>();
         world
+    }
+
+    fn live_editor(map: &str) -> World {
+        let mut w = world_with_map(map);
+        w.init_resource::<Selection>();
+        w.init_resource::<editor::Ents>();
+        w.init_resource::<editor::ViewState>();
+        w.init_resource::<editor::History>();
+        w.init_resource::<crate::objhist::ObjHist>();
+        w.resource_mut::<Editor>().doc.track_net(true);
+        let mut c = w.resource_mut::<Collab>();
+        c.phase = Phase::Live;
+        c.me = Some(Peer { id: 1, name: "Ян".into(), color: [0; 3], user: "Ян".into(), role: Role::Editor });
+        w
+    }
+
+    fn test_paths(w: &mut World) {
+        w.insert_resource(crate::AppPaths(crate::scene::Paths {
+            edit_dir: std::env::temp_dir(), map_name: "rh_test_working".into(), wf: PathBuf::new(), vmf: PathBuf::new(), mount_cfg: PathBuf::new(),
+            gmod: PathBuf::new(), python: PathBuf::new(), edits_py: PathBuf::new(), shots_json: PathBuf::new(),
+        }));
+    }
+
+    #[test]
+    fn cancelled_brush_drag_keeps_peer_move_and_deletion() {
+        use crate::{brushes, scene};
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"info_target\"\n}\n");
+        test_paths(&mut w);
+        w.init_resource::<Settings>();
+        w.init_resource::<brushes::BrushSel>();
+        brushes::install(&mut w, scene::BrushSet { ctx: Default::default(), pieces: vec![], static_tris: vec![], geo: vec![] });
+        w.resource_mut::<brushes::BrushSel>().carried = vec![2, 3];
+        for id in [2, 3] {
+            let kind = editor::kind_of(w.resource::<Editor>().doc.get(id).unwrap());
+            let root = w.spawn((kind, Transform::IDENTITY)).id();
+            w.resource_mut::<editor::Ents>().roots.insert(id, root);
+        }
+        brushes::drag_begin(&mut w);
+        let doc = &w.resource::<Editor>().doc;
+        let key = NetKey::Ent(2);
+        let mut moved = doc.get(2).unwrap().clone();
+        moved.set("origin", "12 34 56");
+        let pose = editor::ent_transform(&moved);
+        let remote = [
+            Item { before: doc.net_state(&key), key, after: crate::doc::NetState::Ent(Some(moved)) },
+            Item { before: doc.net_state(&NetKey::Ent(3)), key: NetKey::Ent(3), after: crate::doc::NetState::Ent(None) },
+        ];
+        apply_remote(&mut w, &remote, 2, "Б", 1);
+        brushes::drag_apply(&mut w, Vec3::ZERO, Quat::IDENTITY, Vec3::Y);
+        brushes::drag_end(&mut w, Vec3::ZERO, Quat::IDENTITY, Vec3::Y, false);
+        let roots = &w.resource::<editor::Ents>().roots;
+        assert_eq!(w.get::<Transform>(roots[&2]), Some(&pose));
+        assert!(!roots.contains_key(&3));
+    }
+
+    #[test]
+    fn demotion_keeps_only_the_accepted_object_edit() {
+        for (sent, stroke) in [(false, None), (true, None), (true, Some(7))] {
+            let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
+            let edit = |w: &mut World, name: &str| {
+                let mut ent = w.resource::<Editor>().doc.get(2).unwrap().clone();
+                ent.set("targetname", name);
+                editor::apply_stroke(w, "Имя", vec![(2, Some(ent))], stroke).unwrap();
+            };
+            edit(&mut w, "accepted");
+            flush(&mut w, true);
+            let key = Key::E(2);
+            let accepted = w.resource::<ObjHist>().things[&key].clone();
+            assert_eq!(accepted.len(), 1);
+            edit(&mut w, "pending");
+            observe_history(&mut w);
+            let pending = w.resource::<ObjHist>().things[&key].last().unwrap();
+            assert_ne!(pending.h, accepted[0].h);
+            if sent { flush(&mut w, true); }
+            on_msg(&mut w, ToClient::Ack { op: 1, seq: 1 });
+            on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+            observe_history(&mut w);
+            let doc = &w.resource::<Editor>().doc;
+            let h = w.resource::<ObjHist>();
+            assert_eq!(doc.get(2).unwrap().get("targetname"), Some("accepted"));
+            assert_eq!(h.things[&key], accepted);
+            assert_eq!(h.states(doc, key), [objhist::state(doc, key)]);
+        }
+    }
+
+    #[test]
+    fn only_my_demotion_clears_map_undo_and_redo() {
+        use crate::actions::{Action, Actions, run_now};
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
+        w.init_resource::<crate::drop::Dropping>();
+        w.init_resource::<crate::hidden::HideSteps>();
+        w.insert_resource(Actions::new(Duration::ZERO));
+        editor::apply_world_key(&mut w, "Небо", "skyname", "one".into()).unwrap();
+        editor::apply_world_key(&mut w, "Небо", "skyname", "two".into()).unwrap();
+        on_msg(&mut w, ToClient::Role { peer: 2, role: Role::Viewer });
+        assert!(editor::undo(&mut w, false).is_some());
+        assert!(editor::undo(&mut w, true).is_some());
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("two"));
+        assert!(editor::undo(&mut w, false).is_some());
+        flush(&mut w, true);
+        ack(&mut w, 1, 1);
+        let h = w.resource::<editor::History>();
+        assert_eq!((h.undo.len(), h.redo.len()), (1, 1));
+        run_now(&mut w, Action::Hide { ids: Some(vec![2]) });
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+        let h = w.resource::<editor::History>();
+        assert!(h.undo.is_empty() && h.redo.is_empty());
+        assert!(editor::undo(&mut w, false).is_none());
+        assert!(w.resource::<editor::ViewState>().hidden.contains(&2));
+        run_now(&mut w, Action::Undo);
+        assert!(!w.resource::<editor::ViewState>().hidden.contains(&2));
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Editor });
+        assert!(editor::undo(&mut w, false).is_none() && editor::undo(&mut w, true).is_none());
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn joining_as_a_viewer_preserves_undo_until_the_server_map_opens() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        let you = Peer { role: Role::Viewer, ..w.resource_mut::<Collab>().me.take().unwrap() };
+        w.resource_mut::<Collab>().phase = Phase::Off;
+        w.resource_mut::<Editor>().doc.track_net(false);
+        editor::apply_world_key(&mut w, "Небо", "skyname", "local".into()).unwrap();
+        w.resource_mut::<Collab>().phase = Phase::Hello;
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "map".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn viewer_rollback_clears_history_only_after_a_refused_step() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
+        let mut accepted = w.resource::<Editor>().doc.get(2).unwrap().clone();
+        accepted.set("targetname", "accepted");
+        editor::apply(&mut w, "Имя", vec![(2, Some(accepted))]).unwrap();
+        flush(&mut w, true);
+        ack(&mut w, 1, 1);
+        let key = Key::E(2);
+        let rows = w.resource::<ObjHist>().things[&key].clone();
+        w.resource_mut::<Collab>().role = Role::Viewer;
+        enter_viewer(&mut w, true, false);
+
+        let before = w.resource::<Editor>().doc.get(2).cloned();
+        for pushed in [false, true] {
+            let mut ent = before.clone().unwrap();
+            ent.set("targetname", "refused");
+            w.resource_mut::<Editor>().doc.put(2, Some(ent.clone())).unwrap();
+            if pushed {
+                let change = editor::Change { id: 2, before: before.clone(), after: Some(ent) };
+                w.resource_mut::<editor::History>().undo.push(editor::Group {
+                    label: "Имя".into(), changes: vec![change], ..Default::default()
+                });
+                observe_history(&mut w);
+                assert_ne!(w.resource::<ObjHist>().things[&key], rows);
+            }
+            rollback_viewer(&mut w);
+            observe_history(&mut w);
+            assert_eq!(w.resource::<Editor>().doc.get(2), before.as_ref());
+            assert_eq!(w.resource::<ObjHist>().things[&key], rows);
+            let h = w.resource::<editor::History>();
+            assert_eq!(h.undo.len(), usize::from(!pushed));
+            assert!(h.redo.is_empty());
+        }
+    }
+
+    #[test]
+    fn promoted_editor_can_move_an_existing_thing_before_getting_ids() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Editor });
+        let mut ent = w.resource::<Editor>().doc.get(2).unwrap().clone();
+        ent.set("origin", "30 0 0");
+        editor::apply(&mut w, "Переместить", vec![(2, Some(ent.clone()))]).unwrap();
+        assert_eq!(editor::apply(&mut w, "Добавить", vec![(3, Some(ent.clone()))]).unwrap_err(), WAIT_IDS);
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent[0].items[0].key, NetKey::Ent(2));
+        assert_eq!(w.resource::<Collab>().viewer_refused, 0);
+        on_msg(&mut w, ToClient::Lease { range: [100, 140] });
+        let id = w.resource_mut::<Editor>().doc.alloc_id();
+        assert_eq!(id, 100);
+        editor::apply(&mut w, "Добавить", vec![(id, Some(ent))]).unwrap();
+    }
+
+    #[test]
+    fn only_a_pending_server_open_can_use_the_cache() {
+        use crate::{actions::Action, app::AppReq};
+        let path = PathBuf::from("shared.vmf");
+        let recent = Action::App(AppReq::Open { path: path.clone(), force: true });
+        let server = Action::App(AppReq::OpenShared { path: path.clone() });
+        let mut w = World::new();
+        w.insert_resource(Collab { role: Role::Viewer, phase: Phase::Loading, cache: Some(path), ..Default::default() });
+        assert!(!is_shared_copy(&w, &recent));
+        assert!(is_shared_copy(&w, &server));
+        w.resource_mut::<Collab>().phase = Phase::Live;
+        assert!(!is_shared_copy(&w, &recent));
+        assert!(!is_shared_copy(&w, &server));
+    }
+
+    #[test]
+    fn refused_optimisation_keeps_the_next_id() {
+        let mut w = world_with_map("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"9\"\n\t\"classname\" \"func_detail\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n}\n");
+        let mut c = w.resource_mut::<Collab>();
+        c.phase = Phase::Live;
+        c.role = Role::Viewer;
+        let next = w.resource::<Editor>().doc.peek_id();
+        assert_eq!(crate::opt::fix::apply(&mut w, &[10]).unwrap_err(), VIEWER_TEXT);
+        assert_eq!(w.resource::<Editor>().doc.peek_id(), next);
+    }
+
+    #[test]
+    fn viewer_rollback_requests_the_peer_state_skipped_during_a_local_edit() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+        let out = test_link(&mut w);
+        let key = NetKey::World("skyname".into());
+        let state = crate::doc::NetState::World(Some("peer".into()));
+        let before = w.resource::<Editor>().doc.net_state(&key);
+        w.resource_mut::<Editor>().doc.set_world_key("skyname", Some("local".into())).unwrap();
+        apply_remote(&mut w, &[Item { key: key.clone(), before: before.clone(), after: state.clone() }], 2, "Б", 1);
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("local"));
+        flush(&mut w, false);
+        assert_eq!(w.resource::<Editor>().doc.net_state(&key), before);
+        let frame = proto::read_frame::<ToServer>(&mut out.try_recv().unwrap().as_slice(), proto::MAX_FRAME_UP).unwrap();
+        assert!(matches!(frame, Frame::Msg(ToServer::Facts { keys }) if keys == [key.clone()]));
+        assert!(w.resource::<Collab>().need_facts.contains(&key));
+        on_msg(&mut w, ToClient::Facts { facts: vec![Fact { key: key.clone(), state: state.clone() }] });
+        assert_eq!(w.resource::<Editor>().doc.net_state(&key), state);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn late_admin_replies_cannot_answer_the_next_action() {
+        let mut w = World::new();
+        w.insert_resource(Collab { mode: Mode::Accounts, phase: Phase::NoMap, role: Role::Owner, ..Default::default() });
+        let _out = test_link(&mut w);
+        let invite = || AdminAct::Invite { role: Role::Editor };
+        let (old, closed) = mpsc::channel();
+        admin_action(&mut w, invite(), Some(old)).unwrap();
+        drop(closed);
+        let (current, reply) = mpsc::channel();
+        admin_action(&mut w, invite(), Some(current)).unwrap();
+        on_msg(&mut w, ToClient::AdminDone { ok: true, text: "Первый".into(), invite: Some("OLD".into()) });
+        assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        on_msg(&mut w, ToClient::AdminDone { ok: true, text: "Второй".into(), invite: Some("NEW".into()) });
+        assert_eq!(reply.try_recv().unwrap(), (true, "Второй".into()));
+        let codes = &w.resource::<Collab>().admin_codes;
+        assert_eq!(codes[0], ("Первый".into(), "OLD".into()));
+        assert_eq!(codes[1], ("Второй".into(), "NEW".into()));
+        assert!(status(&w)["admin_done"].get("invite").is_none());
+    }
+
+    #[test]
+    fn viewer_retries_unanswered_facts_after_catch_up() {
+        use crate::doc::NetState;
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        let key = NetKey::World("skyname".into());
+        editor::apply_world_key(&mut w, "Небо", "skyname", "local".into()).unwrap();
+        flush(&mut w, true);
+        let state = NetState::World(Some("remote".into()));
+        let it = Item { key: key.clone(), before: NetState::World(None), after: state.clone() };
+        on_msg(&mut w, ToClient::Applied { seq: 3, by: 2, items: vec![it], user: "Б".into(), at: 1 });
+        on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
+        lost(&mut w, "обрыв");
+        assert_eq!(w.resource::<Collab>().notes.back().unwrap().1, "Связь потеряна. Пробую подключиться снова");
+        let out = test_link(&mut w);
+        let you = w.resource::<Collab>().me.clone().unwrap();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "map".into(), seq: 3, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![],
+            caught_up: Some(proto::CatchUp { missed: vec![] }),
+        });
+        let frame = proto::read_frame::<ToServer>(&mut out.try_recv().unwrap().as_slice(), proto::MAX_FRAME_UP).unwrap();
+        assert!(matches!(frame, Frame::Msg(ToServer::Facts { keys }) if keys == [key.clone()]));
+        on_msg(&mut w, ToClient::Facts { facts: vec![Fact { key: key.clone(), state: state.clone() }] });
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+        assert_eq!(w.resource::<Editor>().doc.net_state(&key), state);
     }
 
     #[test]
@@ -2460,7 +2927,7 @@ mod tests {
         let mut head = doc.head(9).unwrap();
         head.set("targetname", "door");
         world.init_resource::<ObjHist>();
-        world.resource_mut::<Collab>().sent.push_back(Sent { op: 1, base: 0, items: Vec::new() });
+        world.resource_mut::<Collab>().sent.push_back(Sent { op: 1, base: 0, items: Vec::new(), history: Default::default() });
         let facts = vec![Fact { key, state: NetState::Head(Some(head)) }];
         let now = || crate::app::time::unix(std::time::SystemTime::now());
         let start = now();
@@ -2516,10 +2983,7 @@ mod tests {
         c.phase = Phase::Live;
         c.role = Role::Viewer;
         let tmp = std::env::temp_dir();
-        w.insert_resource(crate::AppPaths(crate::scene::Paths {
-            edit_dir: tmp.clone(), map_name: "working".into(), wf: PathBuf::new(), vmf: PathBuf::new(), mount_cfg: PathBuf::new(),
-            gmod: PathBuf::new(), python: PathBuf::new(), edits_py: PathBuf::new(), shots_json: PathBuf::new(),
-        }));
+        test_paths(&mut w);
         let doc = &w.resource::<Editor>().doc;
         let (path, epoch, text) = (doc.path.clone(), doc.epoch, doc.render());
         let copy = tmp.join(format!("rh_viewer_copy_{}.vmf", std::process::id()));
@@ -2581,13 +3045,14 @@ mod tests {
         w.resource_mut::<Editor>().doc.set_world_key("skyname", Some("local".into())).unwrap();
         on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Editor });
         assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("server"));
-        assert!(viewer(&w));
-        on_msg(&mut w, ToClient::Lease { range: [100, 140] });
         assert!(!viewer(&w));
-        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(40));
+        assert!(waiting_for_ids(&w));
         editor::apply_world_key(&mut w, "Небо", "skyname", "new".into()).unwrap();
         flush(&mut w, true);
         assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        on_msg(&mut w, ToClient::Lease { range: [100, 140] });
+        assert!(!viewer(&w));
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(40));
         assert_eq!(w.resource::<editor::History>().undo.len(), 1);
     }
 
@@ -2622,7 +3087,7 @@ mod tests {
     fn wrong_mode_and_protocol_stop_before_login() {
         let mut world = World::new();
         for (wanted, received, version, reason) in [
-            (Mode::Accounts, Mode::Code, proto::PROTO, "Подключиться к комнате"),
+            (Mode::Accounts, Mode::Code, proto::PROTO, "Войти в комнату друга"),
             (Mode::Code, Mode::Accounts, proto::PROTO, "Подключиться к серверу"),
             (Mode::Accounts, Mode::Accounts, proto::PROTO + 1, "На сервере версия другая"),
         ] {
@@ -2643,7 +3108,7 @@ mod tests {
             proto::write_json(&mut s, &ToClient::Ping).unwrap();
         });
         let err = connect(&addr, Mode::Accounts, None).err().unwrap();
-        assert_eq!(err, format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Подключиться к комнате…»."));
+        assert_eq!(err, format!("{addr} ответил, но это не сервер Rusty Hammer с именами и паролями: проверьте адрес и порт. Для комнаты с кодом выберите «Онлайн» → «Войти в комнату друга…»."));
         room.join().unwrap();
         assert_eq!(tls_net_error(&addr, "connection refused"), server_net_error(&addr, ErrorKind::ConnectionRefused));
         assert_eq!(tls_net_error(&addr, "рукопожатие TLS не закончилось вовремя"), server_net_error(&addr, ErrorKind::TimedOut));
@@ -2689,7 +3154,7 @@ mod tests {
     fn changed_certificate_stops_retry_with_unsent_work() {
         let mut world = World::new();
         let mut c = Collab { mode: Mode::Accounts, phase: Phase::Lost, fingerprint: Some("ab".repeat(32)), lost_since: Some(Instant::now()), ..Default::default() };
-        c.sent.push_back(Sent { op: 9, base: 1, items: Vec::new() });
+        c.sent.push_back(Sent { op: 9, base: 1, items: Vec::new(), history: Default::default() });
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(Connected::Trust { fingerprint: "cd".repeat(32), changed_from: c.fingerprint.clone() })).ok().unwrap();
         c.connecting = Some(Mutex::new(rx));
@@ -2730,8 +3195,18 @@ mod tests {
         on_msg(&mut world, ToClient::People { people: People::default() });
         request(&mut world, CollabReq::Password { old: login.password, new: "второй пароль".into() }).unwrap();
         assert!(matches!(next(), Frame::Msg(ToServer::Password { .. })));
+        request(&mut world, CollabReq::Admin { act: AdminAct::Kick { user: "Пётр".into() } }).unwrap();
+        assert!(out.try_recv().is_err());
+        on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Пароль изменён".into(), invite: None });
+        assert_eq!(world.resource::<Collab>().admin_done_count, 1);
+        assert_eq!(world.resource::<Collab>().password_done, Some((true, "Пароль изменён".into())));
+        assert!(matches!(next(), Frame::Msg(ToServer::Admin { act: AdminAct::Kick { .. } })));
         on_msg(&mut world, ToClient::AdminDone { ok: true, text: "Готово".into(), invite: None });
-        assert_eq!(world.resource::<Collab>().admin_done_count, 2);
+        assert!(matches!(next(), Frame::Msg(ToServer::People)));
+        assert!(world.resource::<Collab>().people_pending().is_some());
+        on_msg(&mut world, ToClient::AdminDone { ok: false, text: "Нужны права хозяина".into(), invite: None });
+        assert!(world.resource::<Collab>().people_pending().is_none());
+        assert_eq!(world.resource::<Collab>().admin_done_count, 3);
         upload(&mut world, std::path::Path::new("дом.vmf"), b"map".to_vec()).unwrap();
         assert!(matches!(next(), Frame::Msg(ToServer::Upload { name, bytes: 3 }) if name == "дом.vmf"));
         assert!(matches!(next(), Frame::Map(b) if b.as_slice() == b"map"));

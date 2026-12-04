@@ -505,7 +505,7 @@ pub fn add(app: &mut App) {
         .add_systems(EguiPrimaryContextPass, crate::shape::overlay_system.after(ui_system))
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .init_resource::<crate::objhist::GhostModel>()
-        .add_systems(Update, (crate::objhist::to_card.after(crate::objhist::observe), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
+        .add_systems(Update, (crate::objhist::to_card.after(crate::collab::client::observe_history), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
         .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, (crate::drop::on_close, close_requests).chain(), sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))

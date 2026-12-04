@@ -1,5 +1,5 @@
-"""«Править вместе» at 1280×800, UI scale 1.0: no text runs out of its box and no two lines lie over each other in
-the menu, «Начать общую правку», «Подключиться», the «Общая правка» panel of the host, «Закончить общую правку»,
+"""«Онлайн» at 1280×800, UI scale 1.0: no text runs out of its box and no two lines lie over each other in
+the menu, «Комната на моём компьютере», «Войти в комнату друга», the «Онлайн» panel of the host, «Закрыть комнату»,
 and the line at the top once the room's server is gone. One editor, its room's server on 127.0.0.1; all opened
 by clicks.
 
@@ -37,12 +37,12 @@ try:
     A.call(cmd='open', path=L.MAP, force=True)
     until('A map', lambda: A.call(cmd='status').get('loaded'), 120)
     A.settle(6)
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     look('menu')
     A.click('together:join')
     look('join_window')
     A.click('together:join:cancel')
-    A.click('menu:Править вместе')
+    A.click('menu:Онлайн')
     A.click('together:start')
     look('start_window')
     A.click('together:start:go')

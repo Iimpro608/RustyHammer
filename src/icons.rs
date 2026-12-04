@@ -71,8 +71,8 @@ icon_table! {
     Redo "act_redo" 18 "Вернуть";
     Save "act_save" 18 "Сохранить";
     Build "act_build" 18 "Собрать тестовую карту";
-    ServerJoin "act_server_join" 22 "Подключиться к серверу";
-    RoomJoin "act_room_join" 22 "Подключиться к комнате";
+    ServerJoin "act_server_join" 22 "Онлайн: подключиться к постоянному серверу";
+    RoomJoin "act_room_join" 22 "Онлайн: войти в комнату друга";
     Journal "act_journal" 18 "Кто что сделал";
     PeopleAdmin "act_people_admin" 18 "Люди сервера и приглашения";
     UploadMap "act_upload_map" 16 "Отправить карту на сервер";

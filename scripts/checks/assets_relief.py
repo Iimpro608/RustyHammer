@@ -126,7 +126,7 @@ def texinfo_flags(bsp, wanted):
         sid = struct.unpack_from('<i', td, tdi * 32 + 12)[0]
         o = struct.unpack_from('<i', table, sid * 4)[0]
         name = strings[o:strings.index(b'\0', o)].decode('latin1').lower()
-        if wanted in name:
+        if name == wanted or re.fullmatch(rf'maps/rhtest/{re.escape(wanted)}_-?\d+_-?\d+_-?\d+', name):
             out.append((name, flags))
     return out
 
@@ -142,9 +142,11 @@ def bsp_checks(bsp, label, stone, files):
     patched = [n for n in pak if n.startswith('materials/maps/rhtest/') and stone.split('/')[-1] in n and n.endswith('.vmt')]
     inc = pak.get(patched[0], b'').decode('latin1', 'replace').lower() if patched else ''
     check(patched and f'"{stone}' in inc.replace('materials/', '').replace('.vmt', ''), f'{label}: vbsp took «Блестит» to the reflection point: {patched[:2]} {inc[:160]!r}')
-    fl = texinfo_flags(bsp, stone.split('/')[-1])
+    fl = texinfo_flags(bsp, stone)
     # SURF_BUMPLIGHT: vbsp read $bumpmap and vrad stores the three-direction lightmaps for these faces
     check(fl and all(f & 0x800 for _, f in fl), f'{label}: the faces are lit as relief (SURF_BUMPLIGHT): {fl[:3]}')
+    plain = texinfo_flags(bsp, stone + '_gladkiy')
+    check(plain and not any(f & 0x800 for _, f in plain), f'{label}: the plain copy is lit flat: {plain[:3]}')
 
 
 # ---------------------------------------------------------------- the card at the three scales

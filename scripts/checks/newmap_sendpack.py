@@ -1,11 +1,11 @@
 """«Упаковать карту для отправки» through real input. A sandbox folder plays an addon only this computer has: a model
 (the game's crate under another name), a wall material with its texture, a sky of six sides, a sound and a particle
 file. The folder is mounted in the project; a new map uses all of them (the sky through the saved file, as a map
-from elsewhere would have it) and a sound that is nowhere. «Собрать» → «Черновик», then Файл → «Упаковать карту
-для отправки…»: the window lists every own file with its size and where it is used, the missing sound with the
-thing that names it, and nothing of the game itself. «Упаковать» puts them in; the BSP's pak lump is read back here
-and each file must be there byte for byte, with the particle manifest. The window then says there is nothing left,
-also after the map is closed and opened again.
+from elsewhere would have it) and a sound that is nowhere. «Собрать» → «Черновик» puts every one of them into the
+map itself: the BSP's pak lump is read back here and each file must be there byte for byte, with the particle
+manifest, and the build names the sound that is nowhere. Файл → «Упаковать карту для отправки…» then finds nothing
+left to put in, says the map is a draft and lists the missing sound with the thing that names it, also after the
+map is closed and opened again.
 Usage: newmap_sendpack.py [scale]. Exits nonzero on any failure."""
 import glob, io, os, shutil, struct, sys, time, wave, zipfile
 
@@ -176,45 +176,29 @@ try:
     e.click('job:close', frames=6)
     before = pak(out_bsp)
 
+    # the build itself put every file of the addon the map uses into it
+    want = [r.lower() for r in own]
+    for r in want:
+        src = open(f'{ADDON}/{r}', 'rb').read()
+        check(before.get(r) == src, f'the build put it in byte for byte: {r}')
+    man = before.get('maps/посылка_particles.txt') or next((v for k, v in before.items() if k.endswith('_particles.txt')), None)
+    check(man is not None and b'particles/rh_pack.pcf' in man, f'the particle manifest is in the map: {[k for k in before if k.endswith(".txt")]}')
+    left = ((((job or {}).get('pak') or {}).get('addons') or {}).get('left')) or []
+    check([l['rel'] for l in left] == [f'sound/{GHOST}'] and 'тишину' in left[0]['see'], f'the build says the sound that is nowhere: {left}')
+
     st = open_window(e)
     plan = st.get('plan') or {}
     items = {i['rel']: i for i in plan.get('items', [])}
     print('items', sorted(items))
     print('missing', plan.get('missing'))
     print('base', plan.get('base'), 'packed', plan.get('packed'), 'bytes', plan.get('bytes'))
-    want = [r.lower() for r in own]
-    lost = [r for r in want if r not in items and r not in before]
-    check(not lost, f'every own file the map uses is listed (or already in the map): {lost}')
-    check(all(i['bytes'] == os.path.getsize(f'{ADDON}/{r}') for r, i in items.items() if r in want), 'sizes are the files\' sizes')
-    check(all(i['from'] == 'rh_addon' for r, i in items.items() if r in want), f'each from the addon folder: {[i["from"] for i in items.values()]}')
-    check(not [r for r in items if r not in want], f'nothing of the game itself is listed: {[r for r in items if r not in want]}')
-    why = {r: i['why'] for r, i in items.items()}
-    check('небо' in why.get('materials/skybox/rh_skyrt.vmt', ''), f'the sky says it is the sky: {why.get("materials/skybox/rh_skyrt.vmt")}')
-    check('модел' in why.get('models/rh_pack/crate.vvd', ''), f'a model part names its model: {why.get("models/rh_pack/crate.vvd")}')
-    check('rh_spark' in why.get('particles/rh_pack.pcf', ''), f'the particle file names its effect: {why.get("particles/rh_pack.pcf")}')
+    check(not items and plan.get('packed', 0) >= len(want), f'the window finds nothing left to put in: {sorted(items)} packed {plan.get("packed")}')
+    check(st.get('draft') is True and e.rect('send:draft') is not None, 'the window says the map is a draft')
     miss = [m for m in plan.get('missing', []) if m['rel'] == f'sound/{GHOST}']
     check(len(miss) == 1 and 'звук вещи' in miss[0]['why'], f'the missing sound is listed with what names it: {plan.get("missing")}')
     check(plan.get('base', 0) > 0, f'game files are counted, not listed: {plan.get("base")}')
-    check(e.rect('send:go') is not None and e.rect('send:head') is not None, 'the window shows the list and «Упаковать»')
+    check(e.rect('send:head') is not None, 'the window shows its head line')
     print(e.shot('plan'))
-
-    e.click('send:go', frames=10)
-    t0 = time.time()
-    while e.rect('send:done') is None and time.time() - t0 < 60:
-        e.settle(3)
-    st = e.call(cmd='send_pack')
-    print('done', st.get('done'))
-    check((st.get('done') or {}).get('added', 0) > 0, f'«Упаковать» put the files in: {st.get("done")}')
-    print(e.shot('packed'))
-    got = pak(out_bsp)
-    for r in want:
-        src = open(f'{ADDON}/{r}', 'rb').read()
-        check(got.get(r) == src, f'in the map byte for byte: {r}')
-    man = got.get('maps/посылка_particles.txt') or next((v for k, v in got.items() if k.endswith('_particles.txt')), None)
-    check(man is not None and b'particles/rh_pack.pcf' in man, f'the particle manifest is in the map: {[k for k in got if k.endswith(".txt")]}')
-    check(all(got.get(k) == v for k, v in before.items()), f'what the build packed stays byte for byte: {len(before)} entries')
-    after = st.get('plan') or {}
-    check(not after.get('items') and after.get('packed', 0) >= len(want), f'after packing nothing is left to put in: {len(after.get("items", []))} packed {after.get("packed")}')
     e.click('send:again', frames=8)
     check(not (e.call(cmd='send_pack').get('plan') or {}).get('items'), '«Проверить снова»: still nothing to put in')
 

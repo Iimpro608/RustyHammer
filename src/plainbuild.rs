@@ -1880,15 +1880,10 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         }
     }
     let own = crate::content::pack_files(world);
-    let workshop = match crate::content::workshop_files(world) {
-        Ok(w) => w,
-        Err(e) => {
-            close_work(work, &setup.out, &setup.name);
-            return Err(e);
-        }
-    };
+    let held = crate::content::workshop_held(world);
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
     let mut stages: Vec<String> = vec!["vbsp".into(), "vvis".into(), "vrad".into()];
-    if !own.is_empty() || !workshop.is_empty() {
+    if !own.is_empty() || vfs.is_some() {
         stages.push("pack".into());
     }
     if install {
@@ -1920,7 +1915,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                 Ok(true) => {
                     // removed when dropped, also if the build panics
                     let view = stand_in(&st, &mut setup, &work);
-                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &workshop, target.as_deref(), game_root.as_deref());
+                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());
                     drop(view);
                     code
                 }
@@ -2067,6 +2062,14 @@ fn light_of(bsp: &Path) -> Result<Light, String> {
     Ok(Light { bytes, faces: lit_faces(&faces, &texinfo) })
 }
 
+/// The map was built with the draft's light: baked light without its HDR set (lump 53), which only «Полная» bakes.
+pub fn draft_light(bsp: &Path) -> bool {
+    let mut head = [0u8; 8 + 64 * 16];
+    let ok = std::fs::File::open(bsp).and_then(|mut f| f.read_exact(&mut head)).is_ok();
+    let len = |i: usize| u32::from_le_bytes(head[12 + i * 16..16 + i * 16].try_into().unwrap());
+    ok && &head[..4] == b"VBSP" && len(8) > 0 && len(53) == 0
+}
+
 /// A light vrad bakes: the sun or a lamp of the map.
 fn has_lights(vmf: &str) -> bool {
     vmf.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| {
@@ -2117,7 +2120,7 @@ fn unlit(vmf: &str, light: &Light, vbsp: &[String]) -> Option<String> {
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], workshop: &[(String, Vec<u8>)], target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
@@ -2201,7 +2204,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
         return 1;
     }
-    if !own.is_empty() || !workshop.is_empty() {
+    if !own.is_empty() || vfs.is_some() {
         {
             let mut s = st.lock().unwrap();
             s.current = Some("pack".into());
@@ -2209,32 +2212,54 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         }
         let t = Instant::now();
         let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
-        let ws_bytes: u64 = workshop.iter().map(|(_, b)| b.len() as u64).sum();
+        let skip: BTreeSet<String> = own.iter().map(|(rel, _)| crate::vfs::normalize(rel)).collect();
+        // what the map uses from addons, mounted folders and other games, read from the built map itself; when the
+        // walk fails the build goes on as before with its own files, and says so
+        // a damaged lump can panic the BSP reader; the build thread must still report its end
+        let walk = |v: &crate::vfs::Vfs| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::content::addonpack::gather(v, &bsp, &setup.name, &skip, held))).unwrap_or_else(|_| Err("файл карты не прочитался".into()));
+        let mut extra = match vfs.map(walk) {
+            Some(Ok(g)) => g,
+            Some(Err(e)) => {
+                crate::wlog!("что положить из дополнений, не узнать: {e}");
+                let ru = format!("Не удалось проверить, что из дополнений нужно положить в карту ({e}). У друга без ваших дополнений часть вещей может быть шахматкой или ERROR.");
+                let mut s = st.lock().unwrap();
+                s.lines.push(format!("внимание: {ru}"));
+                s.notes.push(ru);
+                Default::default()
+            }
+            None => Default::default(),
+        };
         let mut own_bytes = 0;
         let r = files.and_then(|mut f| {
-            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum();
-            f.extend(workshop.iter().cloned());
+            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + extra.own.1;
+            f.append(&mut extra.files);
             crate::content::pak::add(&bsp, &f)
         });
         let mut s = st.lock().unwrap();
         match r {
             Ok(_) => {
                 let mut pak = json!({});
-                if !own.is_empty() {
-                    s.lines.push(format!("в карту упакованы свои ресурсы: {} файлов, {}", own.len(), crate::content::mb(own_bytes)));
-                    pak["own_files"] = json!(own.len());
+                let own_n = own.len() + extra.own.0;
+                if own_n > 0 {
+                    s.lines.push(format!("в карту упакованы свои ресурсы: {own_n} файлов, {}", crate::content::mb(own_bytes)));
+                    pak["own_files"] = json!(own_n);
                     pak["own_bytes"] = json!(own_bytes);
                 }
-                if !workshop.is_empty() {
-                    s.lines.push(format!("в карту вложены модели мастерской: {} файлов, {}", workshop.len(), crate::content::mb(ws_bytes)));
-                    pak["workshop_files"] = json!(workshop.len());
-                    pak["workshop_bytes"] = json!(ws_bytes);
+                if extra.count() > 0 || !extra.left.is_empty() {
+                    s.lines.push(format!("в карту положено из дополнений: {} файлов из {}, {}", extra.count(), extra.from.len(), crate::content::mb(extra.bytes())));
+                    for f in &extra.from {
+                        s.lines.push(format!("  «{}»: {} файлов, {}", f.title, f.files.len(), crate::content::mb(f.bytes)));
+                    }
+                    for l in &extra.left {
+                        s.lines.push(format!("  не положено: {} — {}", l.rel, l.why));
+                    }
+                    pak["addons"] = extra.json();
                 }
                 s.pak = Some(pak);
                 s.done.insert("pack".into(), (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
             }
             Err(e) => {
-                s.error = Some(json!({"stage": "pack", "ru": format!("Свои ресурсы не упаковались в карту: {e}"), "line": e}));
+                s.error = Some(json!({"stage": "pack", "ru": format!("Модели и материалы не упаковались в карту: {e}"), "line": e}));
                 return 1;
             }
         }
@@ -2255,6 +2280,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     let mut nav_said = Value::Null;
+    // a copy of an earlier build of this map may already be at players' who got it before
+    let replaced = target.is_some_and(Path::is_file);
     if let Some(t) = target {
         {
             let mut s = st.lock().unwrap();
@@ -2289,7 +2316,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     }
     let mut s = st.lock().unwrap();
     save_times(&setup.out, m, &s.done);
-    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "nav": nav_said, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
+    s.finished = Some(json!({"ev": "finished", "mode": m, "out": published.display().to_string(), "map": setup.name, "installed": installed, "replaced": replaced && installed.is_some(), "nav": nav_said, "gmod": game_root.map(|g| g.display().to_string()), "mb": (mb * 10.0).round() / 10.0, "sec": t0.elapsed().as_secs()}));
     0
 }
 

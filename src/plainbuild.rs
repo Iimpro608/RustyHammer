@@ -1913,6 +1913,16 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
                 Ok(true) => {
+                    if let Some(v) = vfs.as_deref() {
+                        match crate::content::glow::write_beside(&base, v) {
+                            Ok(g) if !g.is_empty() => {
+                                let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
+                                st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
+                            }
+                            Ok(_) => {}
+                            Err(e) => crate::wlog!("свечение своих текстур: {e}"),
+                        }
+                    }
                     // removed when dropped, also if the build panics
                     let view = stand_in(&st, &mut setup, &work);
                     let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());

@@ -27,6 +27,8 @@ pub struct MatDesc {
     pub detail: Option<(String, f32, f32)>,
     /// `$envmap`: how strongly it reflects, from `$envmaptint`; 0 when it does not.
     pub shine: f32,
+    /// `$selfillum`: the picture lights itself where its alpha is opaque (all of it without an alpha).
+    pub selfillum: bool,
 }
 
 /// Shaders the engine draws without lighting.
@@ -271,6 +273,7 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         let t = get("$envmaptint").and_then(parse_color).unwrap_or([1.0; 3]);
         d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
     }
+    d.selfillum = lit_surface && is_true(get("$selfillum"));
     d
 }
 

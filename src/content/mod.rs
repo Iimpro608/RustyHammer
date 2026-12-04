@@ -4,6 +4,7 @@
 
 pub mod addonpack;
 pub mod clip;
+pub mod glow;
 pub mod import;
 pub mod library;
 pub mod pak;
@@ -703,6 +704,11 @@ fn new_card(image: PathBuf) -> u64 {
 /// The own texture `material` is, when it can be made again: a material of «Мои текстуры».
 pub fn editable(material: &str) -> Option<library::Pack> {
     let m = normalize(material);
+    let m = m.trim_start_matches("materials/");
+    // the name comes from a map or the control port: it must stay inside the pack
+    if m.is_empty() || m.contains(':') || m.starts_with('/') || m.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
     library::get(library::MINE).filter(|p| p.dir.join(format!("materials/{m}.vmt")).is_file() && import::remake_source(&p.dir, &m).is_some())
 }
 
@@ -798,12 +804,33 @@ fn look_of_card(card: &Card) -> import::Look {
 
 /// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
 fn redraw_material(world: &mut World, m: &str) {
-    if let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() {
+    use crate::render::WfMaterial;
+    let copy_key = format!("{m}{}", crate::assets::MODEL_COPY);
+    let (old, old_copy) = {
+        let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
         let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
         lib.tex.retain(|k, _| !own.iter().any(|o| k.trim_end_matches(crate::scene::LINEAR) == o));
+        (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
+    };
+    if old.is_none() || world.get_resource::<crate::brushes::Brushes>().is_none() {
+        return;
     }
-    if world.get_resource::<crate::brushes::Brushes>().is_some() {
-        crate::brushes::material_arrived(world, m);
+    // blocks first: they know which chunks show it
+    crate::brushes::material_arrived(world, m);
+    // everything else drawn with the old look (stickers, model parts) takes the new one
+    let new = world.resource::<crate::assets::Lib>().mats.get(m).cloned();
+    let new_copy = old_copy.map(|_| world.resource_scope(|w, mut mats: Mut<Assets<WfMaterial>>| w.resource_mut::<crate::assets::Lib>().model_mat(m, &mut mats)));
+    let mut q = world.query::<&mut MeshMaterial3d<WfMaterial>>();
+    for mut h in q.iter_mut(world) {
+        if Some(h.0.id()) == old {
+            if let Some(n) = &new {
+                h.0 = n.clone();
+            }
+        } else if old_copy.is_some() && Some(h.0.id()) == old_copy {
+            if let Some(n) = &new_copy {
+                h.0 = n.clone();
+            }
+        }
     }
 }
 
@@ -826,6 +853,8 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     };
     let taken = |m: &str| {
         PARTS.iter().any(|p| used(&format!("{m}{p}")))
+            // and the other way: «kamen_normal» is where «kamen» puts its relief once it gets one
+            || PARTS[1..].iter().any(|p| m.strip_suffix(p).is_some_and(|b| used(b)))
             || making.iter().any(|x| PARTS.iter().any(|p| *x == format!("{m}{p}") || m == format!("{x}{p}")))
     };
     while taken(&m) {
@@ -911,7 +940,8 @@ fn finished(world: &mut World) {
                         let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
                         let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
-                        if let Err(e) = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ())) {
+                        let noted = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ()));
+                        if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
                         }
                         remount(world);
@@ -919,7 +949,11 @@ fn finished(world: &mut World) {
                         if card.editing.is_some() {
                             redraw_material(world, &m);
                             shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
-                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена — везде, где она лежит", card.title));
+                            let tail = match noted {
+                                Ok(()) => "везде, где она лежит".to_string(),
+                                Err(e) => format!("но её настройки не записались ({e}): в следующий раз карточка откроется по самой текстуре"),
+                            };
+                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена — {tail}", card.title));
                             continue;
                         }
                         let mut s = shared();
@@ -990,7 +1024,8 @@ fn finished(world: &mut World) {
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                     c.size = size.or(c.size);
                     c.alpha = alpha;
-                    if alpha && c.clear == Clear::None {
+                    // a card opened again keeps what was chosen, «Не нужны» too
+                    if alpha && c.clear == Clear::None && c.editing.is_none() {
                         c.clear = Clear::Cut;
                     }
                 }

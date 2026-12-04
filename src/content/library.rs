@@ -206,6 +206,10 @@ fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
 
 fn edit(id: &str, f: impl FnOnce(&mut Manifest)) -> Result<Pack, String> {
     let mut p = get(id).ok_or("такого набора нет")?;
+    // another editor on the same library may have written it since this one read it: change the file as it is now
+    if let Some(m) = std::fs::read_to_string(p.dir.join(MANIFEST)).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok()) {
+        p.m = m;
+    }
     f(&mut p.m);
     save_manifest(&p.dir, &p.m)?;
     reload();
@@ -605,6 +609,11 @@ fn install(root: &Path, stage: &Path, mut m: Manifest, unnamed: &str, mine_as: &
             if let Err(e) = std::fs::rename(&stage, &dst) {
                 let _ = std::fs::rename(&old, &dst);
                 return Err(format!("{}: {e}", dst.display()));
+            }
+            // the pictures own textures were made from never travel with a pack: the copy here keeps them
+            let kept = old.join(super::import::SOURCES);
+            if kept.is_dir() && !dst.join(super::import::SOURCES).exists() {
+                let _ = std::fs::rename(&kept, dst.join(super::import::SOURCES));
             }
             let _ = std::fs::remove_dir_all(&old);
         } else {

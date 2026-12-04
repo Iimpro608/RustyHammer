@@ -131,6 +131,8 @@ pub struct MatCpu {
     pub detail: Option<(String, f32, f32)>,
     /// Reflection strength, 0 = matte.
     pub shine: f32,
+    /// `$selfillum`: lit by itself.
+    pub glow: bool,
 }
 
 /// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
@@ -851,6 +853,7 @@ pub fn build_assets(
                 d.bump = None;
                 d.detail = None;
                 d.shine = 0.0;
+                d.selfillum = false;
             }
             tick(prog, 1);
             (n.clone(), d)
@@ -959,6 +962,7 @@ pub fn build_assets(
                 bump,
                 detail,
                 shine: d.shine,
+                glow: d.selfillum,
             },
         ));
     }

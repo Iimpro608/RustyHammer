@@ -122,9 +122,11 @@ fn draw(world: &mut World) {
         if let Some(j) = &mut w.journal && !j.show(world, &ctx) {
             w.journal = None;
         }
-        let icons = &world.resource::<crate::ui::UiState>().icons;
-        if let Some(a) = &mut w.admin && !a.show(world.resource::<Collab>(), icons, &ctx) {
-            w.admin = None;
+        if let Some(a) = &mut w.admin {
+            let open = world.resource_scope(|world, mut c: Mut<Collab>| {
+                a.show(&mut c, &world.resource::<crate::ui::UiState>().icons, &ctx)
+            });
+            if !open { w.admin = None; }
         }
     });
 }
@@ -488,7 +490,7 @@ impl Journal {
 #[derive(Default)]
 struct Admin {
     invite_role: Role,
-    code: Option<String>,
+    code: Option<(String, String)>,
     copied: bool,
     note: Option<(bool, String)>,
     refresh: bool,
@@ -501,13 +503,9 @@ impl Admin {
     fn update(&mut self, world: &mut World) {
         if let Some((sent, rx)) = &mut self.busy {
             match rx.get_mut().unwrap().try_recv() {
-                Ok((ok, text, invite)) => {
+                Ok((ok, text)) => {
                     self.busy = None;
                     self.note = Some((ok, text));
-                    if let Some(code) = invite.filter(|_| ok) {
-                        self.code = Some(code);
-                        self.copied = false;
-                    }
                     self.refresh |= !ok;
                 }
                 Err(mpsc::TryRecvError::Empty) if sent.elapsed() < REPLY_WAIT => {}
@@ -535,7 +533,7 @@ impl Admin {
         }
     }
 
-    fn show(&mut self, c: &Collab, icons: &IconSet, ctx: &egui::Context) -> bool {
+    fn show(&mut self, c: &mut Collab, icons: &IconSet, ctx: &egui::Context) -> bool {
         let mut open = true;
         window(ctx, "Люди сервера", "together_admin", 520.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -545,9 +543,14 @@ impl Admin {
                 }
                 open = !button(ui, "admin:close", "Закрыть").clicked();
             });
+            if !open { return; }
+            if self.code.is_none() && let Some(code) = c.admin_codes.pop_front() {
+                self.code = Some(code);
+                self.copied = false;
+            }
             let page = if self.code.is_some() { "code" } else if self.confirm.is_some() { "confirm" } else { "people" };
             egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, true]).min_scrolled_height(list_floor(ui.ctx())).show(ui, |ui| {
-                if let Some((ok, text)) = &self.note {
+                if self.code.is_none() && let Some((ok, text)) = &self.note {
                     let line = egui::RichText::new(text);
                     ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).wrap());
                 }
@@ -674,8 +677,10 @@ impl Admin {
     }
 
     fn invite_box(&mut self, ui: &mut egui::Ui) {
-        let Some(code) = &self.code else { return };
+        let Some((text, code)) = &self.code else { return };
         let done = egui::Frame::NONE.fill(theme::ACCENT_BG).inner_margin(8).show(ui, |ui| {
+            let label = if text.trim().is_empty() { "Ваш одноразовый код:" } else { text };
+            ui.add(egui::Label::new(label).wrap());
             let fixed = egui::FontFamily::Name("fingerprint".into());
             let family = if ui.fonts(|f| f.definitions().families.contains_key(&fixed)) { fixed } else { egui::FontFamily::Monospace };
             ui.label(egui::RichText::new(code).font(egui::FontId::new(22.0, family)).strong());
@@ -801,35 +806,64 @@ mod tests {
     }
 
     #[test]
-    fn only_the_waiting_action_shows_its_invitation_once() {
-        let mut world = World::new();
-        world.init_resource::<Collab>();
-        let (old, rx) = mpsc::channel();
-        let mut a = Admin { busy: Some((Instant::now() - REPLY_WAIT, Mutex::new(rx))), ..Default::default() };
-        a.update(&mut world);
-        assert!(a.busy.is_none());
-        let (current, rx) = mpsc::channel();
-        a.busy = Some((Instant::now(), Mutex::new(rx)));
-        assert!(old.send((true, "Старый ответ".into(), Some("OLD".into()))).is_err());
-        a.update(&mut world);
-        assert!(a.busy.is_some() && a.code.is_none());
-        assert_eq!(a.note.as_ref().unwrap().1, RETRY);
-        current.send((true, "Приглашение готово".into(), Some("TEST-CODE".into()))).unwrap();
-        a.update(&mut world);
-        assert!(a.busy.is_none());
-        assert_eq!(a.note.as_ref().unwrap().1, "Приглашение готово");
-        assert_eq!(a.code.as_deref(), Some("TEST-CODE"));
-        world.insert_resource(Windows { admin: Some(a), connected: true, ..Default::default() });
-        let status = client::status(&world);
-        assert_eq!(status["srvwin"]["invite_shown"], true);
-        assert!(!status.to_string().contains("TEST-CODE"));
-        world.resource_mut::<Windows>().connected = false;
-        let hidden = client::status(&world);
-        assert_eq!(hidden["srvwin"]["admin_open"], false);
-        assert_eq!(hidden["srvwin"]["invite_shown"], false);
-        let mut reopened = Admin::default();
-        reopened.update(&mut world);
-        assert!(reopened.code.is_none() && reopened.note.is_none());
+    fn code_survives_a_closed_window_or_timeout_and_is_shown_once() {
+        let ctx = egui::Context::default();
+        theme::setup(&ctx);
+        let icons = crate::icons::load(&ctx);
+        let show = |world: &mut World, admin: &mut Admin| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / 1.5);
+            for _ in 0..2 {
+                ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {
+                    theme::take_marks(&ctx);
+                    admin.show(&mut world.resource_mut::<Collab>(), &icons, &ctx);
+                }).textures_delta.clear();
+            }
+        };
+        for timeout in [false, true] {
+            let mut world = World::new();
+            let mut c = Collab::default();
+            c.mode = Mode::Accounts;
+            c.phase = Phase::NoMap;
+            c.role = Role::Owner;
+            world.insert_resource(c);
+            let out = client::test_link(&mut world);
+            let act = AdminAct::ResetPassword { user: "Ян".into() };
+            let mut admin = Admin { act: Some(act), ..Default::default() };
+            admin.update(&mut world);
+            assert!(out.try_recv().is_ok());
+            let window = if timeout {
+                admin.busy.as_mut().unwrap().0 -= REPLY_WAIT;
+                admin.update(&mut world);
+                assert!(admin.busy.is_none());
+                assert_eq!(admin.note.as_ref().unwrap().1, RETRY);
+                Some(admin)
+            } else {
+                drop(admin);
+                None
+            };
+            let text = "Старый пароль Яна больше не действует";
+            client::on_msg(&mut world, super::super::proto::ToClient::AdminDone {
+                ok: true, text: format!("{text}. Код: TEST-CODE"), invite: Some("TEST-CODE".into()),
+            });
+            assert!(!client::status(&world).to_string().contains("TEST-CODE"));
+            let mut admin = window.unwrap_or_default();
+            show(&mut world, &mut admin);
+            assert_eq!(admin.code, Some((format!("{text}. Код: …"), "TEST-CODE".into())));
+            assert!(theme::marked(&ctx, "admin:invite:copy").is_some());
+            assert!(theme::marked(&ctx, "admin:invite:done").is_some());
+            world.insert_resource(Windows { admin: Some(admin), connected: true, ..Default::default() });
+            let status = client::status(&world);
+            assert_eq!(status["srvwin"]["invite_shown"], true);
+            assert!(!status.to_string().contains("TEST-CODE"));
+            world.resource_mut::<Windows>().admin = None;
+            let closed = client::status(&world);
+            assert_eq!(closed["srvwin"]["admin_open"], false);
+            assert_eq!(closed["srvwin"]["invite_shown"], false);
+            let mut reopened = Admin::default();
+            show(&mut world, &mut reopened);
+            assert!(reopened.code.is_none());
+            assert!(theme::marked(&ctx, "admin:invite:done").is_none());
+        }
     }
 
     #[test]
@@ -858,7 +892,7 @@ mod tests {
                 ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
                     theme::take_marks(&ctx);
                     j.show(&world, &ctx);
-                    a.show(world.resource::<Collab>(), &icons, &ctx);
+                    a.show(&mut world.resource_mut::<Collab>(), &icons, &ctx);
                 }).textures_delta.clear();
             }
             for (id, limit) in [("together_journal", 420.0), ("together_admin", 520.0)] {

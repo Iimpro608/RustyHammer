@@ -41,6 +41,7 @@ const RETRY_EVERY: Duration = Duration::from_secs(3);
 /// Ask for the next range of ids while this many are left.
 const LEASE_LOW: u64 = proto::LEASE / 2;
 const NOTE_FOR: Duration = Duration::from_secs(8);
+const MAX_ADMIN_CODES: usize = 8;
 pub(super) const BAD_LOGIN: &str = "Неверное имя или пароль.";
 pub(super) const CHANGED_FINGERPRINT: &str = "Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.";
 
@@ -142,7 +143,7 @@ impl JournalView {
     }
 }
 
-pub(super) type AdminReply = (bool, String, Option<String>);
+pub(super) type AdminReply = (bool, String);
 
 enum AdminRequest {
     Act(Option<Sender<AdminReply>>),
@@ -194,6 +195,7 @@ pub struct Collab {
     journal_requests: VecDeque<JournalFilter>,
     // Replies have no request id. Even People and Upload can get AdminDone if the owner's role changed.
     admin_requests: VecDeque<AdminRequest>,
+    pub(super) admin_codes: VecDeque<(String, String)>,
     // The password worker can reply after a subsequent action. Hold those frames until its reply.
     after_password: VecDeque<(AdminRequest, Vec<Vec<u8>>)>,
     role_notice: Option<Instant>,
@@ -213,6 +215,8 @@ pub struct Collab {
     next_op: u64,
     sent: VecDeque<Sent>,
     history: HistoryRows,
+    // Joining as a viewer can leave the previous map and its undo steps open until the download finishes.
+    viewer_undo: (usize, u64),
     sent_keys: HashMap<NetKey, u32>,
     // A catch-up starting at seq can omit a peer edit skipped behind an unconfirmed local edit.
     need_facts: BTreeSet<NetKey>,
@@ -279,6 +283,7 @@ impl Default for Collab {
             fingerprint: None,
             journal_requests: VecDeque::new(),
             admin_requests: VecDeque::new(),
+            admin_codes: VecDeque::new(),
             after_password: VecDeque::new(),
             role_notice: None,
             viewer_refused: 0,
@@ -295,6 +300,7 @@ impl Default for Collab {
             next_op: 1,
             sent: VecDeque::new(),
             history: HistoryRows::new(),
+            viewer_undo: (0, 0),
             sent_keys: HashMap::new(),
             need_facts: BTreeSet::new(),
             last_by: HashMap::new(),
@@ -1419,12 +1425,23 @@ fn enter_viewer(world: &mut World, same_map: bool, demoted: bool) {
     if refused {
         viewer_refusal(world);
     }
-    if demoted { objhist::forget_steps(world, history); }
-    if demoted && let Some(mut h) = world.get_resource_mut::<editor::History>()
+    if demoted {
+        clear_viewer_history(world, history);
+    } else {
+        let undo = world.get_resource::<editor::History>().map(|h| (h.undo.len(), h.branch)).unwrap_or_default();
+        world.resource_mut::<Collab>().viewer_undo = undo;
+    }
+}
+
+fn clear_viewer_history(world: &mut World, history: HistoryRows) {
+    objhist::forget_steps(world, history);
+    if let Some(mut h) = world.get_resource_mut::<editor::History>()
         && !(h.undo.is_empty() && h.redo.is_empty()) {
         h.undo.clear();
         h.redo.clear();
         h.failed = None;
+        let branch = h.branch;
+        world.resource_mut::<Collab>().viewer_undo = (0, branch);
         if let Some(mut hide) = world.get_resource_mut::<crate::hidden::HideSteps>() {
             hide.map_history_cleared();
         }
@@ -1466,7 +1483,7 @@ fn refusal(why: &str, text: &str, build: Option<&str>) -> String {
     }
 }
 
-fn on_msg(world: &mut World, m: ToClient) {
+pub(super) fn on_msg(world: &mut World, m: ToClient) {
     let phase = world.resource::<Collab>().phase;
     if phase == Phase::Loading && !matches!(m, ToClient::Ping | ToClient::Refuse { .. }) {
         world.resource_mut::<Collab>().waiting.push(m);
@@ -1752,14 +1769,21 @@ fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::AdminDone { ok, text, invite } => {
             let mut c = world.resource_mut::<Collab>();
-            let text = sanitize(&text, 300);
+            let invite = invite.map(|s| sanitize(&s, 32)).filter(|s| !s.is_empty());
+            let mut text = sanitize(&text, 300);
+            if let Some(code) = &invite { text = text.replace(code, "…"); }
             match c.admin_requests.pop_front() {
                 Some(req @ (AdminRequest::Act(_) | AdminRequest::People(_))) => {
                     c.admin_done = Some((ok, text.clone()));
                     c.admin_done_count += 1;
                     if let AdminRequest::Act(reply) = req {
+                        // A window can close even after a successful channel send, before it reads the code.
+                        if let Some(code) = invite.filter(|_| ok) {
+                            if c.admin_codes.len() == MAX_ADMIN_CODES { c.admin_codes.pop_front(); }
+                            c.admin_codes.push_back((text.clone(), code));
+                        }
                         if let Some(tx) = reply {
-                            let _ = tx.send((ok, text, invite.map(|s| sanitize(&s, 32))));
+                            let _ = tx.send((ok, text));
                         }
                         if ok { let _ = c.ask_people(); }
                     }
@@ -2153,6 +2177,7 @@ fn after_load(world: &mut World) {
     let (waiting, replay) = {
         let mut c = world.resource_mut::<Collab>();
         c.doc_epoch = Some(epoch);
+        c.viewer_undo = (0, 0);
         c.phase = Phase::Live;
         crate::objhist::set_author(Some(c.author().to_owned()));
         c.flushed = Instant::now();
@@ -2218,22 +2243,28 @@ fn rollback_items(world: &mut World, items: Vec<Item>, same_map: bool) {
 }
 
 pub(crate) fn rollback_viewer(world: &mut World) {
-    let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
+    let Some(ed) = world.get_resource::<Editor>() else { return };
     if ed.doc.net_touched_any() == 0 {
         return;
     }
     let epoch = ed.doc.epoch;
-    let changes = ed.doc.take_net();
+    let (steps, branch) = world.resource::<Collab>().viewer_undo;
+    let pushed = world.get_resource::<editor::History>().is_some_and(|h|
+        h.undo.len() > steps || (h.branch != branch && !(h.undo.is_empty() && h.redo.is_empty())));
+    if pushed { observe_history(world); }
+    let changes = world.resource_mut::<Editor>().doc.take_net();
     let mut c = world.resource_mut::<Collab>();
     c.base = None;
-    c.history.clear();
-    if changes.is_empty() {
-        return;
+    let history = std::mem::take(&mut c.history);
+    if !changes.is_empty() {
+        let same_map = c.phase == Phase::Live || c.doc_epoch == Some(epoch);
+        let items = changes.into_iter().map(|(key, before, after)| Item { key, before: after, after: before }).collect();
+        rollback_items(world, items, same_map);
+        viewer_refusal(world);
     }
-    let same_map = c.phase == Phase::Live || c.doc_epoch == Some(epoch);
-    let items = changes.into_iter().map(|(key, before, after)| Item { key, before: after, after: before }).collect();
-    rollback_items(world, items, same_map);
-    viewer_refusal(world);
+    if pushed {
+        clear_viewer_history(world, history);
+    }
 }
 
 /// Keep each touched thing's rows as they were before this network batch. An undo step can span batches.
@@ -2484,6 +2515,16 @@ fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents
 }
 
 #[cfg(test)]
+pub(super) fn test_link(w: &mut World) -> Receiver<Vec<u8>> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (tx, out) = mpsc::channel();
+    let (_, rx) = mpsc::channel();
+    w.resource_mut::<Collab>().link = Some(Link { stream, tx, rx: Mutex::new(rx) });
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2708,6 +2749,42 @@ mod tests {
     }
 
     #[test]
+    fn viewer_rollback_clears_history_only_after_a_refused_step() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
+        let mut accepted = w.resource::<Editor>().doc.get(2).unwrap().clone();
+        accepted.set("targetname", "accepted");
+        editor::apply(&mut w, "Имя", vec![(2, Some(accepted))]).unwrap();
+        flush(&mut w, true);
+        ack(&mut w, 1, 1);
+        let key = Key::E(2);
+        let rows = w.resource::<ObjHist>().things[&key].clone();
+        w.resource_mut::<Collab>().role = Role::Viewer;
+        enter_viewer(&mut w, true, false);
+
+        let before = w.resource::<Editor>().doc.get(2).cloned();
+        for pushed in [false, true] {
+            let mut ent = before.clone().unwrap();
+            ent.set("targetname", "refused");
+            w.resource_mut::<Editor>().doc.put(2, Some(ent.clone())).unwrap();
+            if pushed {
+                let change = editor::Change { id: 2, before: before.clone(), after: Some(ent) };
+                w.resource_mut::<editor::History>().undo.push(editor::Group {
+                    label: "Имя".into(), changes: vec![change], ..Default::default()
+                });
+                observe_history(&mut w);
+                assert_ne!(w.resource::<ObjHist>().things[&key], rows);
+            }
+            rollback_viewer(&mut w);
+            observe_history(&mut w);
+            assert_eq!(w.resource::<Editor>().doc.get(2), before.as_ref());
+            assert_eq!(w.resource::<ObjHist>().things[&key], rows);
+            let h = w.resource::<editor::History>();
+            assert_eq!(h.undo.len(), usize::from(!pushed));
+            assert!(h.redo.is_empty());
+        }
+    }
+
+    #[test]
     fn promoted_editor_can_move_an_existing_thing_before_getting_ids() {
         let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n}\n");
         on_msg(&mut w, ToClient::Role { peer: 1, role: Role::Viewer });
@@ -2772,15 +2849,6 @@ mod tests {
         assert!(w.resource::<Collab>().need_facts.is_empty());
     }
 
-    fn test_link(w: &mut World) -> Receiver<Vec<u8>> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (tx, out) = mpsc::channel();
-        let (_, rx) = mpsc::channel();
-        w.resource_mut::<Collab>().link = Some(Link { stream, tx, rx: Mutex::new(rx) });
-        out
-    }
-
     #[test]
     fn late_admin_replies_cannot_answer_the_next_action() {
         let mut w = World::new();
@@ -2795,7 +2863,10 @@ mod tests {
         on_msg(&mut w, ToClient::AdminDone { ok: true, text: "Первый".into(), invite: Some("OLD".into()) });
         assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
         on_msg(&mut w, ToClient::AdminDone { ok: true, text: "Второй".into(), invite: Some("NEW".into()) });
-        assert_eq!(reply.try_recv().unwrap(), (true, "Второй".into(), Some("NEW".into())));
+        assert_eq!(reply.try_recv().unwrap(), (true, "Второй".into()));
+        let codes = &w.resource::<Collab>().admin_codes;
+        assert_eq!(codes[0], ("Первый".into(), "OLD".into()));
+        assert_eq!(codes[1], ("Второй".into(), "NEW".into()));
         assert!(status(&w)["admin_done"].get("invite").is_none());
     }
 

@@ -754,6 +754,8 @@ pub enum Action {
     Game(crate::gameobj::GameReq),
     /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
     Prefab(crate::prefab::PrefabReq),
+    /// Tabs of open maps: op state, switch (index or path), next (back), close (index or path, choice).
+    Tabs(crate::tabs::TabsReq),
     /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
     Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
@@ -1714,6 +1716,17 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply }),
         },
+        Action::Tabs(req) => match crate::tabs::execute(world, req) {
+            crate::tabs::Out::Done(r) => r,
+            crate::tabs::Out::Load(path) => {
+                let mut s = world.resource_mut::<crate::app::Session>();
+                s.error = None;
+                s.opening = Some(path.clone());
+                crate::start_reload(world, path);
+                return Some(Job::Reopen { pending: p });
+            }
+            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+        },
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
         Action::Project(r) => crate::app::project::execute(world, r),
@@ -2505,32 +2518,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let doc_path = world.resource::<Editor>().doc.path.clone();
             let out = match (r.same, apply) {
                 (true, true) => {
-                    let n = r.count();
-                    let label = "Восстановление несохранённого";
-                    // a material no brush of the saved map has is not loaded: without this the brushes that
-                    // come back have no faces
-                    let mats: std::collections::BTreeSet<String> = r
-                        .solids
-                        .iter()
-                        .filter_map(|(_, t, _)| t.as_deref())
-                        .flat_map(|t| t.lines())
-                        .filter_map(|l| {
-                            let p: Vec<&str> = l.split('"').collect();
-                            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
-                        })
-                        .collect();
-                    for m in &mats {
-                        crate::brushes::ensure_material(world, m);
-                    }
-                    if !r.states.is_empty() || !r.solids.is_empty() {
-                        editor::apply_mixed(world, label, r.states, r.solids)?;
-                    }
-                    if !r.heads.is_empty() {
-                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
-                    }
-                    for (k, v) in r.world {
-                        editor::apply_world_key(world, label, &k, v)?;
-                    }
+                    let n = crate::lay_back(world, "Восстановление несохранённого", crate::Changes { states: r.states, solids: r.solids, heads: r.heads, world: r.world })?;
                     crate::crashcopy::adopt(&r.file, &doc_path);
                     crate::wlog!("несохранённая работа восстановлена: {} изменений", n);
                     json!({"restored": n})

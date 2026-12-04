@@ -48,6 +48,7 @@ pub(crate) mod prop;
 pub(crate) mod explain;
 mod files_win;
 mod start;
+mod tabstrip;
 pub(crate) mod terrain;
 pub(crate) mod theme;
 mod things;
@@ -3270,6 +3271,15 @@ fn ui_system(
     });
 
     u.extra.marks.insert("top", top_r.response.rect);
+
+    // the open maps, one tab each
+    let cur_path = ed.as_ref().map(|e| e.doc.path.clone());
+    let doc_dirty = ed.as_ref().is_some_and(|e| e.doc.is_dirty());
+    let tabs_r = egui::Panel::top("tabs").exact_size(tabstrip::HEIGHT).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 8, right: 8, top: 2, bottom: 0 })).show(&mut root, |ui| {
+        tabstrip::show(ui, &u.icons, cur_path.as_deref(), doc_dirty, !loaded.done, &mut actions);
+    });
+    tabstrip::ask_close(&ctx, &mut actions);
+    let top_r = tabs_r;
 
     // status line
     let status_r = egui::Panel::bottom("status").exact_size(26.0).frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(10, 0))).show(&mut root, |ui| {

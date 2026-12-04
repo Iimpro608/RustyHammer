@@ -944,6 +944,10 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             d.yaw += dp;
         }
     }
+    // blocks stay on whole units without snapping too: the drop rounds there, the preview shows it already
+    if !snap_on && matches!(d.target, Target::Brushes) && ring_of(d.part).is_none() {
+        d.t = d.t.round();
+    }
     let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
     // R turns a carried thing a quarter, Shift+R an eighth
     if carried && keys.just_pressed(KeyCode::KeyR) {
@@ -985,17 +989,20 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
 fn steps(world: &World, d: &Drag, ctrl: bool) -> (f32, bool, f32, String) {
     let v = world.resource::<ViewState>();
     let blocks = matches!(d.target, Target::Brushes);
-    let grid = if blocks { v.block_grid() } else { v.grid.max(1.0) };
+    let grid = v.block_grid();
     let snap = v.snap && !ctrl;
     // blocks keep a step of their own: a 5° step suits a crate, not a wall
     let step = if blocks { world.get_resource::<crate::settings::Settings>().map_or(15.0, |s| s.block_turn) } else { v.angle_snap };
     let angle = if snap { step } else { 0.0 };
     let turn = ring_of(d.part).is_some();
-    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { names::num(grid as f64, 0) };
+    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { editor::step_words(grid) };
+    // blocks never go off whole units: «free» for them is the finest step there is
+    let free = if turn { "плавно" } else if blocks { "по 1 ед." } else { "плавно" };
     let hint = match (v.snap, ctrl) {
-        (true, false) => format!("шаг {what} · Ctrl — без привязки"),
-        (true, true) => format!("Ctrl — без привязки; отпустите — снова шаг {what}"),
-        (false, _) => "привязка к сетке выключена — двигается плавно".into(),
+        (true, false) if !turn && grid <= 1.0 => format!("шаг {what} — самый мелкий; крупнее — «+» в полоске шага"),
+        (true, false) => format!("шаг {what} · Ctrl — без привязки, {free}"),
+        (true, true) => format!("Ctrl — без привязки, {free}; отпустите — снова шаг {what}"),
+        (false, _) => format!("привязка выключена — {free}"),
     };
     (grid, snap, angle, hint)
 }

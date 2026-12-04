@@ -2139,7 +2139,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                     if lo.x > hi.x {
                         // a fine nudging grid would leave the copy almost on top of the original
-                        let g = world.resource::<ViewState>().grid.max(editor::BLOCK_GRID);
+                        let g = world.resource::<ViewState>().grid.max(editor::COPY_GAP);
                         [g, g, 0.0]
                     } else {
                         beside_offset(world, lo, hi)

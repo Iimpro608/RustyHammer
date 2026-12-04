@@ -425,14 +425,11 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                     format!("шаг {}° (блоки)", crate::names::num(st.block_turn as f64, 0))
                 } else if turn {
                     format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
-                } else if blocks && view.block_grid() != view.grid {
-                    // blocks keep a coarser step than things; say which one they are moved by
-                    format!("шаг {} (блоки)", crate::names::num(view.block_grid() as f64, 0))
                 } else {
-                    format!("шаг {}", crate::names::num(view.grid as f64, 0))
+                    format!("шаг {}", crate::editor::step_words(view.block_grid()))
                 };
                 let col = if view.snap { theme::TEXT } else { theme::TEXT_FAINT };
-                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается вещь за один шаг; для сравнения, игрок ростом 72" };
+                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается и меняет размер вещь или блок за один шаг; для сравнения, игрок ростом 72 ед." };
                 let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
                 theme::mark(ui.ctx(), "step:value", r.rect);
                 let keys = |c: Cmd| cmds::keys_text(c, st);

@@ -29,6 +29,7 @@ mod litbake;
 mod litcheck;
 mod litglow;
 mod brushedit;
+mod refusal;
 mod reshape;
 mod join;
 mod edgestrip;

@@ -246,9 +246,9 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
             g.screen = if shown { cam.as_ref().and_then(|(c, gt)| c.world_to_viewport(gt, g.center).ok()) } else { None };
         }
     }
-    let (alt, esc) = {
+    let (alt, esc, ctrl) = {
         let k = world.resource::<ButtonInput<KeyCode>>();
-        (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape))
+        (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape), k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight))
     };
     // corners go up and down with Alt, or without it for «Скат»
     let alt = alt != world.resource::<UiState>().grips.slope;
@@ -257,7 +257,7 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         return true;
     }
     if let Some(mut d) = world.resource::<UiState>().grips.drag.clone() {
-        let grid = world.resource::<ViewState>().block_grid();
+        let grid = world.resource::<ViewState>().move_step(ctrl);
         if let Some((_, r)) = ray {
             match d.grip.kind {
                 Kind::Face(_) | Kind::Stretch(_) => match d.head_on {
@@ -300,6 +300,11 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
         }
         if just_released || !pressed {
             world.resource_mut::<UiState>().grips.drag = None;
+            // the block refuses this as it stands: nothing to send, the reason stays in the status line
+            if let Some(why) = d.refused.clone() {
+                world.resource_mut::<Actions>().last_ui = Some(why);
+                return true;
+            }
             let brush = Some(d.brush);
             let req = match d.grip.kind {
                 Kind::Face(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "face_move".into(), brush, side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
@@ -361,7 +366,7 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
         if d.dist.abs() < 0.5 {
             return None;
         }
-        return crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).err().map(|e| e.replacen("Так не", "так не", 1));
+        return crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).err();
     }
     let text = world.resource::<Editor>().doc.solid(d.brush)?.to_string();
     match d.grip.kind {
@@ -369,7 +374,7 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
             if d.dist.abs() < 0.5 {
                 return None;
             }
-            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: блок вывернется или потеряет другую грань".to_string())
+            crate::refusal::face(&text, side, d.dist as f64).map(str::to_string)
         }
         _ => {
             if d.off.length() < 0.5 {
@@ -383,7 +388,7 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
                 n
             })
             .err()
-            .map(|e| format!("так нельзя: {}", e.text()))
+            .map(|e| crate::refusal::corner(&e))
         }
     }
 }
@@ -442,7 +447,14 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
             };
             match &d.refused {
                 Some(why) => {
-                    painter.text(at, egui::Align2::RIGHT_BOTTOM, format!("{text}\n{why}"), egui::FontId::proportional(13.0), theme::WARN);
+                    // a whole sentence: wrapped, on a dark plate so it reads over any wall
+                    // over the bar beside the selection too, or the bar hides words of the reason
+                    let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("brush_grips_why"))).with_clip_rect(view);
+                    let g = top.layout(format!("{text}\n{why}"), egui::FontId::proportional(13.0), theme::WARN, 300.0);
+                    let r = egui::Rect::from_min_size(at - g.size(), g.size());
+                    let r = r.translate(egui::vec2((view.left() + 4.0 - r.left()).max(0.0), (view.top() + 4.0 - r.top()).max(0.0)));
+                    top.rect_filled(r.expand(4.0), 3.0, egui::Color32::from_black_alpha(220));
+                    top.galley(r.min, g, theme::WARN);
                 }
                 None => {
                     painter.text(at, egui::Align2::RIGHT_BOTTOM, text, egui::FontId::proportional(13.0), theme::ACCENT);

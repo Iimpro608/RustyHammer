@@ -7,7 +7,7 @@ from where it stopped once the server is back.
 
     python -I scripts/checks/server_content_eds.py      (WF_COLLAB_EXE: the editor, RH_SERVER_EXE: the server)
 """
-import hashlib, json, os, struct, sys, time
+import glob, hashlib, json, os, struct, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collablib as L  # noqa: E402
@@ -195,6 +195,9 @@ try:
         B.shot('2_built')
         bsp = (job.get('finished') or {}).get('out')
         if bsp and os.path.isfile(bsp):
+            for lf in sorted(glob.glob(os.path.join(os.path.dirname(bsp), '*.log'))):
+                head = [l.strip() for l in open(lf, encoding='latin1', errors='replace').read().splitlines() if l.strip()][:2]
+                print(f'build log {os.path.basename(lf)}: {" | ".join(head)}', flush=True)
             pak = bsp_pak_names(bsp)
             for n in model_files + mat_files:
                 check(pak.get(n) == files[n], f'the BSP carries {n} as it came from the server')

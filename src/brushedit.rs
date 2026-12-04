@@ -245,21 +245,7 @@ fn tf_axis(m: &Rigid, s: &str) -> String {
     format!("[{} {} {} {}] {}", fmt(d[0], 6), fmt(d[1], 6), fmt(d[2], 6), fmt(shift, 3), scale_txt)
 }
 
-/// One `"key" "value"` line split into indent, key, value and what follows the closing quote.
-/// A `"key" "value"` line: indent, key, value, the rest. Any spaces or tabs may stand between key and value.
-pub fn kv_parts(line: &str) -> Option<(&str, &str, &str, &str)> {
-    let ind_end = line.len() - line.trim_start().len();
-    let rest = line[ind_end..].strip_prefix('"')?;
-    let k_end = rest.find('"')?;
-    let gap = &rest[k_end + 1..];
-    let after = gap.trim_start_matches([' ', '\t']);
-    if after.len() == gap.len() {
-        return None;
-    }
-    let after = after.strip_prefix('"')?;
-    let v_end = after.find('"')?;
-    Some((&line[..ind_end], &rest[..k_end], &after[..v_end], &after[v_end + 1..]))
-}
+pub use crate::doc::kv_parts;
 
 /// The brush text with its planes (and, with lock, texture axes) moved; every other byte kept.
 pub fn transform(text: &str, m: &Rigid) -> String {

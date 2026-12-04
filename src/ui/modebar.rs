@@ -212,6 +212,46 @@ pub fn let_go(world: &mut World) {
     }
 }
 
+/// A change of permissions can arrive between the press and release of a drag.
+pub(crate) fn put_down_edits(world: &mut World) -> bool {
+    let Some(u) = world.get_resource::<UiState>() else { return false };
+    let tool_down = !matches!(u.tool, Tool::Select | Tool::Measure | Tool::Figure)
+        && world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.pressed(MouseButton::Left));
+    let mut editing = tool_down || u.hd.dragging() || u.grips.drag.is_some() || u.stroke.is_some() || u.block.is_some() || u.extra.ortho.editing();
+    if !matches!(u.tool, Tool::Measure | Tool::Figure) {
+        world.resource_mut::<UiState>().tool = Tool::Select;
+    }
+    if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
+        editing |= s.armed || s.edit.drag.is_some();
+        s.armed = false;
+        if s.edit.drag.is_some() {
+            s.edit = s.sel.as_ref().map(|(_, spec, _)| crate::points::Points::from(spec.pts.clone(), spec.widths.clone(), spec.closed)).unwrap_or_default();
+        }
+    }
+    if let Some(mut w) = world.get_resource_mut::<crate::water::WaterDraw>() {
+        editing |= w.armed;
+        w.armed = false;
+        w.start = None;
+    }
+    if let Some(mut t) = world.get_resource_mut::<crate::disp_new::TerrainDraw>() {
+        editing |= t.armed;
+        t.armed = false;
+        t.start = None;
+    }
+    if let Some(mut c) = world.get_resource_mut::<crate::cordon::CordonUi>() {
+        editing |= c.edit;
+        c.edit = false;
+    }
+    if let Some(mut b) = world.get_resource_mut::<crate::build::BuildUi>() {
+        if b.draw.is_some() || b.grab.is_some() || b.slide.is_some() || b.egrab.is_some() || b.roof_slide.is_some() || b.hatch_slide.is_some() {
+            editing = true;
+            while b.back() {}
+        }
+    }
+    let_go(world);
+    editing
+}
+
 /// Into mode `m`. With `end_tool` the tool in hand is put down and whatever it was dragging is dropped,
 /// not applied; a tool that brought the mode along stays in hand. With `trim` the selection keeps only
 /// what the new mode picks (a group stays whole while one of its things fits); navigation that chose the

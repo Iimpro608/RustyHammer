@@ -325,6 +325,10 @@ pub fn run_cmds(world: &mut World) {
     }
     let list = std::mem::take(&mut world.resource_mut::<UiState>().extra.cmds);
     for c in list {
+        if crate::collab::client::viewer_cmd(world, c) {
+            crate::collab::client::viewer_refusal(world);
+            continue;
+        }
         let (ready, sel, props) = cmds::counts_for(world, c);
         if !cmds::enabled(c, ready, sel, props) {
             let need = match cmds::def(c).need {
@@ -2021,6 +2025,7 @@ pub fn confirm_delete(ctx: &egui::Context, u: &mut UiState, actions: &mut Action
 
 enum PalItem {
     Cmd(Cmd),
+    Online(crate::collab::room::Pick, &'static str),
     Place(String),
     Bookmark(String),
     Setting(&'static str),
@@ -2044,7 +2049,16 @@ const SETTING_WORDS: &[(&str, &str)] = &[
 ];
 
 /// Every word of the query starts some word of the text; better when they start the label.
+/// In English the label and words are matched as shown too, so either language finds a command.
 fn score(q: &[String], label: &str, words: &str) -> Option<i32> {
+    let ru = score_in(q, label, words);
+    if !crate::lang::en() {
+        return ru;
+    }
+    ru.max(score_in(q, &crate::lang::tr(label), &crate::lang::tr(words)))
+}
+
+fn score_in(q: &[String], label: &str, words: &str) -> Option<i32> {
     let l = label.to_lowercase();
     let w = words.to_lowercase();
     let lw: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|x| !x.is_empty()).collect();
@@ -2095,6 +2109,13 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         }
     }
     if !q.is_empty() {
+        crate::collab::room::menu_items(ctx, |mark, text, enabled, tip, pick| {
+            let label = format!("Онлайн → {text}");
+            let words = format!("править вместе общая правка сеть {tip}");
+            if let Some(s) = score(&q, &label, &words) {
+                items.push((s + if enabled { 1 } else { -5 }, PalItem::Online(pick, mark), label, String::new(), enabled));
+            }
+        });
         for (key, _, _) in &cx.places.0 {
             let l = crate::place_label(key);
             if let Some(s) = score(&q, l, "место перелететь телепорт") {
@@ -2102,6 +2123,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
             }
         }
         for b in &u.extra.bookmarks {
+            crate::lang::keep(&b.name);
             if let Some(s) = score(&q, &b.name, "закладка вид камера") {
                 items.push((s, PalItem::Bookmark(b.name.clone()), format!("Закладка: {}", b.name), String::new(), true));
             }
@@ -2118,6 +2140,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         }
         if let Some(cat) = cx.cat {
             for n in cat.structures.keys() {
+                crate::lang::keep(n);
                 if let Some(s) = score(&q, n, "постройка блоки здание имя") {
                     items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
                 }
@@ -2160,8 +2183,11 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
             pal.cur = 0;
         }
         ui.add_space(4.0);
-        for (k, (_, _, label, keys, ok)) in items.iter().enumerate() {
+        for (k, (_, item, label, keys, ok)) in items.iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+            if let PalItem::Online(_, mark) = item {
+                theme::mark(ctx, format!("palette:together:{mark}"), rect);
+            }
             if k == cur {
                 ui.painter().rect_filled(rect, 3, ACCENT_BG);
             } else if resp.hovered() {
@@ -2194,6 +2220,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
                             None => u.extra.cmds.push(c),
                         }
                     }
+                    PalItem::Online(pick, _) => crate::collab::room::choose(ctx, pick),
                     PalItem::Mode(m) => u.mode_req = Some(m),
                     PalItem::Place(key) => cx.actions.push(Action::Teleport { name: Some(key) }),
                     PalItem::Bookmark(n) => cx.actions.push(Action::Bookmark { save: None, go: Some(n), delete: None }),
@@ -2259,7 +2286,7 @@ pub fn key_matches(s: &Settings, find: &str) -> KeyRows {
             .iter()
             .filter(|d| super::keybind::in_group(d, g))
             .map(|d| (cmds::keys_text(d.cmd, s), d))
-            .filter(|(k, d)| fits(format!("{k} {} {}", d.label, d.words)))
+            .filter(|(k, d)| fits(if crate::lang::en() { format!("{k} {} {} {} {}", d.label, d.words, crate::lang::tr(d.label), crate::lang::tr(d.words)) } else { format!("{k} {} {}", d.label, d.words) }))
             .map(|(k, d)| (k, d.label))
             .collect();
         out.push((g.0, rows));

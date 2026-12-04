@@ -14,6 +14,8 @@ stops trying and says the fingerprint changed. Every window is looked at for cut
 import os, subprocess, sys, time, shutil
 
 SCALE = sys.argv[1] if len(sys.argv) > 1 else '1.0'
+# Without it the editor opens 1600x900 logical at any scale: 1.5 would be checked on a 2400x1350 window.
+os.environ.setdefault('WF_WINDOW', '1280x800')
 os.environ['WF_WINDOW'] = '1280x800'
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collablib as L  # noqa: E402

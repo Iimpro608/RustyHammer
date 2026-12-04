@@ -404,10 +404,12 @@ pub enum Trouble {
     Portal,
     /// A picture (info_overlay) whose faces are all gone: deleted or rebuilt away from under it.
     LostDecal,
+    /// A model whose .mdl, .vvd or every .vtx is nowhere the editor reads: drawn as a box, dropped by the build.
+    NoModel,
 }
 
 impl Trouble {
-    pub const ALL: [Trouble; 12] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Portal, Trouble::LostDecal, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
+    pub const ALL: [Trouble; 13] = [Trouble::NoSpawn, Trouble::SpawnStuck, Trouble::BrokenLink, Trouble::TiltedHinge, Trouble::Portal, Trouble::LostDecal, Trouble::NoModel, Trouble::Floating, Trouble::Sunk, Trouble::Twin, Trouble::Banned, Trouble::NotStatic, Trouble::Outside];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -423,6 +425,7 @@ impl Trouble {
             Trouble::TiltedHinge => "tilted_hinge",
             Trouble::Portal => "portal",
             Trouble::LostDecal => "lost_decal",
+            Trouble::NoModel => "no_model",
         }
     }
 
@@ -440,6 +443,7 @@ impl Trouble {
             Trouble::TiltedHinge => "петли стоят наискось",
             Trouble::Portal => "портал в двери не работает",
             Trouble::LostDecal => "наклейке не на чем держаться",
+            Trouble::NoModel => "модели нет — в карту не попадёт",
         }
     }
 
@@ -453,7 +457,7 @@ impl Trouble {
             Trouble::NotStatic => Some("сделать подвижной (prop_dynamic)"),
             Trouble::NoSpawn => Some("поставить точку появления"),
             Trouble::LostDecal => Some("прикрепить заново"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::NoModel => None,
         }
     }
 
@@ -467,7 +471,7 @@ impl Trouble {
             Trouble::NotStatic => Some("Сделать подвижной"),
             Trouble::NoSpawn => Some("Поставить"),
             Trouble::LostDecal => Some("Прикрепить заново"),
-            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => None,
+            Trouble::Banned | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::NoModel => None,
         }
     }
 
@@ -486,13 +490,14 @@ impl Trouble {
             Trouble::Portal => "Портал прячет то, что за закрытой дверью, только когда стены проёма закрывают его со всех сторон и дверь с его именем есть на карте. Иначе сборка карты разобьёт её неправильно: за дверью будут пропадать или просвечивать места. Удалите портал и поставьте заново в «Оптимизация» → «Порталы в дверях».",
             Trouble::BrokenLink => "В «Что происходит» есть действие с вещью, которой на карте нет: в игре ничего не случится. Выберите цель заново или уберите строку.",
             Trouble::LostDecal => "Наклейка держится за стену или пол под ней, а их убрали или передвинули. В игре её не будет. «Прикрепить заново» положит её на поверхность прямо под ней; если там пусто — поставьте наклейку заново.",
+            Trouble::NoModel => "Редактор не нашёл файл этой модели — какой и откуда она, написано в строке. Здесь вместо неё стоит ящик-заглушка, в игре будет красная надпись ERROR, а неподвижную сборка выбросит. Поставьте другую модель или добавьте недостающий файл.",
         }
     }
 
     /// 2 — breaks the map in the game, 1 — easy to see, 0 — tidiness.
     pub fn severity(self) -> u8 {
         match self {
-            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::LostDecal => 2,
+            Trouble::Banned | Trouble::NotStatic | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::LostDecal | Trouble::NoModel => 2,
             Trouble::Floating | Trouble::Twin => 1,
             Trouble::Sunk | Trouble::Outside => 0,
         }
@@ -508,7 +513,7 @@ impl Trouble {
             Trouble::Floating => Icon::WarnFloating,
             Trouble::Sunk => Icon::WarnSunk,
             Trouble::Twin => Icon::WarnTwin,
-            Trouble::Banned => Icon::WarnBanned,
+            Trouble::Banned | Trouble::NoModel => Icon::WarnBanned,
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
             Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
@@ -598,6 +603,7 @@ pub fn scan(world: &mut World) -> ActionResult {
         let bvh = ed.world_bvh.clone();
         let mut twins: HashMap<(String, i64, i64, i64), u64> = HashMap::new();
         let mut on_ground: Vec<(u64, String)> = Vec::new();
+        let mut lacking: HashMap<String, Option<String>> = HashMap::new();
         for (id, e) in ed.doc.points() {
             if crate::things::is_spawn(e.class()) {
                 spawns.push((id, e.vec3("origin").unwrap_or([0.0; 3])));
@@ -626,6 +632,14 @@ pub fn scan(world: &mut World) -> ActionResult {
             if let Some(c) = cat {
                 if c.item(&m).map(|i| i.banned).unwrap_or(false) {
                     items.push(Problem { id, kind: Trouble::Banned, detail: c.display(&m), lift: None });
+                }
+            }
+            // the lookup the view draws with and the build unpacks from; with no game content read there is
+            // nothing to judge by
+            if lib.vfs.file_count() > 0 {
+                let t = lacking.entry(m.clone()).or_insert_with(|| crate::content::model_trouble(&lib.vfs, &m));
+                if let Some(detail) = t {
+                    items.push(Problem { id, kind: Trouble::NoModel, detail: detail.clone(), lift: None });
                 }
             }
             if e.class().eq_ignore_ascii_case("prop_static") {
@@ -759,7 +773,7 @@ pub fn fix(world: &mut World, ids: &[u64], kind: Option<Trouble>) -> ActionResul
             Trouble::Floating | Trouble::Sunk => ground.push(p.id),
             Trouble::NotStatic => dynamic.push(p.id),
             Trouble::LostDecal => reattach.push(p.id),
-            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal => {}
+            Trouble::Banned | Trouble::NoSpawn | Trouble::SpawnStuck | Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::NoModel => {}
         }
     }
     ground.retain(|id| !delete.contains(id));

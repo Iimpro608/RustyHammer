@@ -124,6 +124,7 @@ mod erosion;
 mod trail;
 mod texture;
 mod idle;
+mod tabs;
 mod tools;
 mod ui;
 mod vfs;
@@ -871,6 +872,7 @@ fn poll_loader(world: &mut World) {
             return;
         }
     };
+    tabs::leaving(world, &scene.doc.path);
     let t = Instant::now();
     // the previous map, if any
     let old: Vec<Entity> = world.query_filtered::<Entity, Or<(With<WorldPart>, With<EntRoot>)>>().iter(world).collect();
@@ -990,6 +992,9 @@ fn poll_loader(world: &mut World) {
     if world.resource::<Catalog>().ready() {
         editor::relayer(world);
     }
+    if first {
+        tabs::arrived(world);
+    }
     // a shared map's copy is the server's, not something to put old work back over
     if first && !collab::active(world) {
         check_autosave(world);
@@ -1029,7 +1034,7 @@ fn frame_overview(world: &mut World, lo: [f32; 3], hi: [f32; 3]) -> Option<([f32
 /// A first overview placed while the 3D view still had the layout of the screen before (the start screen has
 /// no side panels): framed again once the map's own panels are up, unless the camera was moved meanwhile.
 #[derive(Resource)]
-struct Refit {
+pub(crate) struct Refit {
     lo: [f32; 3],
     hi: [f32; 3],
     view: Option<bevy_egui::egui::Rect>,
@@ -1091,6 +1096,99 @@ fn frame_box(lo: [f32; 3], hi: [f32; 3], fov: f32, size: Vec2, view: (Vec2, Vec2
     (eye.to_array(), [pitch, yaw])
 }
 
+/// What it takes to turn one state of a map into another, as edits.
+pub struct Changes {
+    pub states: Vec<(u64, Option<doc::Ent>)>,
+    pub solids: Vec<doc::SolidState>,
+    /// Keys and outputs of brush entities, before and after.
+    pub heads: Vec<(u64, doc::Head, doc::Head)>,
+    pub world: Vec<(String, String)>,
+}
+
+impl Changes {
+    pub fn count(&self) -> usize {
+        self.states.len() + self.solids.len() + self.heads.len() + self.world.len()
+    }
+}
+
+/// What `auto` — the same map with unsaved work over it — changes in `cur`. `world_kv` are the world keys
+/// the copy holds.
+pub fn changes_between(auto: &doc::Doc, cur: &doc::Doc, world_kv: Vec<(String, String)>) -> Changes {
+    let mut states = Vec::new();
+    for (id, e) in auto.points() {
+        if cur.get(id) != Some(e) {
+            if cur.get(id).is_some() && !cur.is_point(id) {
+                continue;
+            }
+            states.push((id, Some(e.clone())));
+        }
+    }
+    let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
+    for (id, _) in cur.points() {
+        if !auto_ids.contains(&id) {
+            states.push((id, None));
+        }
+    }
+    // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
+    let mut solids: Vec<doc::SolidState> = Vec::new();
+    for (id, owner) in auto.solids() {
+        let text = auto.solid(id).map(str::to_string);
+        if cur.solid(id).map(str::to_string) == text {
+            continue;
+        }
+        let owner = match owner {
+            &doc::SolidOwner::Entity(e) if !cur.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
+            o => o.clone(),
+        };
+        solids.push((id, text, owner));
+    }
+    let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
+    for (id, owner) in cur.solids() {
+        if !auto_solids.contains(&id) {
+            solids.push((id, None, owner.clone()));
+        }
+    }
+    // a brush entity of the map whose keys or outputs changed while its brushes stayed
+    let heads: Vec<(u64, doc::Head, doc::Head)> = auto
+        .heads()
+        .into_iter()
+        .filter(|(id, _)| cur.has_slot(*id) && cur.is_brush_ent(*id))
+        .filter_map(|(id, h)| cur.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
+        .collect();
+    let world = world_kv.into_iter().filter(|(k, v)| cur.world_key(k).as_deref() != Some(v.as_str())).collect();
+    Changes { states, solids, heads, world }
+}
+
+/// Puts changes worked out by [`changes_between`] over the open map as one undo step.
+pub fn lay_back(world: &mut World, label: &str, c: Changes) -> Result<usize, String> {
+    let n = c.count();
+    // a material no brush of the saved map has is not loaded: without this the brushes that come back have
+    // no faces
+    let mats: std::collections::BTreeSet<String> = c
+        .solids
+        .iter()
+        .filter_map(|(_, t, _)| t.as_deref())
+        .flat_map(|t| t.lines())
+        .filter_map(|l| {
+            let p: Vec<&str> = l.split('"').collect();
+            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
+        })
+        .collect();
+    for m in &mats {
+        brushes::ensure_material(world, m);
+    }
+    if !c.states.is_empty() || !c.solids.is_empty() {
+        editor::apply_mixed(world, label, c.states, c.solids)?;
+    }
+    if !c.heads.is_empty() {
+        editor::apply_full(world, label, Vec::new(), c.heads, None)?;
+    }
+    for (k, v) in c.world {
+        editor::apply_world_key(world, label, &k, v)?;
+    }
+    Ok(n)
+}
+
 /// Nothing of this document is left to offer back: it was saved or undone to its file (`discarded` false),
 /// or the owner chose to throw the changes away (then the copy is set aside as .discarded.vmf).
 pub fn drop_autosave(_world: &mut World, discarded: bool) {
@@ -1131,49 +1229,7 @@ pub fn check_autosave(world: &mut World) {
                 continue;
             }
         };
-        let mut states = Vec::new();
-        let cur: HashSet<u64> = ed.doc.points().map(|(id, _)| id).collect();
-        for (id, e) in auto.points() {
-            if ed.doc.get(id) != Some(e) {
-                if ed.doc.get(id).is_some() && !ed.doc.is_point(id) {
-                    continue;
-                }
-                states.push((id, Some(e.clone())));
-            }
-        }
-        let auto_ids: HashSet<u64> = auto.points().map(|(id, _)| id).collect();
-        for id in cur {
-            if !auto_ids.contains(&id) {
-                states.push((id, None));
-            }
-        }
-        // brushes, with the entity each one belongs to; a brush entity the map lacks comes as a new one
-        let mut solids: Vec<doc::SolidState> = Vec::new();
-        for (id, owner) in auto.solids() {
-            let text = auto.solid(id).map(str::to_string);
-            if ed.doc.solid(id).map(str::to_string) == text {
-                continue;
-            }
-            let owner = match owner {
-                &doc::SolidOwner::Entity(e) if !ed.doc.has_slot(e) => doc::SolidOwner::New { id: e, kv: auto.owner_kv(owner).unwrap_or_default(), conn: auto.owner_conn(owner) },
-                o => o.clone(),
-            };
-            solids.push((id, text, owner));
-        }
-        let auto_solids: HashSet<u64> = auto.solids().map(|(id, _)| id).collect();
-        for (id, owner) in ed.doc.solids() {
-            if !auto_solids.contains(&id) {
-                solids.push((id, None, owner.clone()));
-            }
-        }
-        // a brush entity of the map whose keys or outputs changed while its brushes stayed
-        let heads: Vec<(u64, doc::Head, doc::Head)> = auto
-            .heads()
-            .into_iter()
-            .filter(|(id, _)| ed.doc.has_slot(*id) && ed.doc.is_brush_ent(*id))
-            .filter_map(|(id, h)| ed.doc.head(id).filter(|b| *b != h).map(|b| (id, b, h)))
-            .collect();
-        let world_keys: Vec<(String, String)> = id.world.into_iter().filter(|(k, v)| ed.doc.world_key(k).as_deref() != Some(v.as_str())).collect();
+        let Changes { states, solids, heads, world: world_keys } = changes_between(&auto, &ed.doc, id.world);
         if states.is_empty() && solids.is_empty() && world_keys.is_empty() && heads.is_empty() {
             crashcopy::remove(&f.file);
             continue;
@@ -1263,6 +1319,7 @@ fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped:
         if !ed.doc.is_dirty() {
             *seen = Some(now);
             crashcopy::clear(crashcopy::Clear::Saved);
+            tabs::clean(&ed.doc.path);
         } else if snapped.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
             // the snapshot clones every changed brush: twice a second at most while a stroke changes them each frame
             *seen = Some(now);

@@ -298,6 +298,11 @@ icon_table! {
     FileBackups "file_backups" 18 "Резервные копии и автокопии";
     FileExport "file_export" 18 "Выбранное — в отдельный VMF";
     FileImport "file_import" 18 "Вставить карту VMF группой";
+    TabNew "tab_new" 16 "Открыть ещё одну карту во вкладке";
+    TabClose "tab_close" 14 "Закрыть вкладку";
+    TabUnsaved "tab_unsaved" 10 "Во вкладке есть несохранённые правки";
+    TabNext "tab_next" 18 "Следующая вкладка ({key:tab.next})";
+    TabPrev "tab_prev" 18 "Предыдущая вкладка ({key:tab.prev})";
     MapSmall "map_small" 40 "Новая карта: малая — деревня или поляна";
     MapMedium "map_medium" 40 "Новая карта: средняя — несколько мест и дороги";
     MapLarge "map_large" 40 "Новая карта: большая — целый край";

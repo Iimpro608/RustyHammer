@@ -1,3 +1,19 @@
+# Пауза 2026-12-04 днём (переезд сессии) — с чего продолжать
+
+Голова `batch-next2` = b8a71d8 (опубликовано по-прежнему `20261204-051130-86613c0`), дерево чистое.
+Слияние `en` 07b9b74 было собрано и проверено почти целиком (слияние c3c731e, exe `dev-c3c731e`), но ворота не
+дошли до конца — слияние убрано (`reset --hard b8a71d8`), не опубликовано. Итоги на c3c731e: cargo test 658/0;
+русский набор: все 30 ux_lesson_* + offer, keyhints 110, mousehints 117 ×2, keybind 23, smoke 7, text_fit 1.0 и
+1.25 × 1280/1600 по 8, 1.5 при 1280 — 8 (1.5 при 1600 не досчитан). Не запускалось: text_fit по-английски
+(WF_LANG=en) 1.0/1.25/1.5, fps_builds (6881dba против en), остаток. `i18n.py missing`: 28 из 7856 строк без
+английского (все новые из light2/ground3) — список в `RustyHammer/docs/en_missing_after_ground.txt`
+(кодировка вывода PowerShell испорчена: пересобрать `python scripts/i18n.py missing` на слиянии).
+
+Дальше по порядку: en (повторить `scratchpad/chain_en.ps1`, можно с места text_fit 1.5) → pack 3ba8ed0 (свои
+проверки: newmap_addonpack 1.0/1.25/1.5 с tools++ и WF_TOOLSPP=none, newmap_sendpack, assets_workshop,
+assets_packs_bsp, newmap_gamefolder, newmap_sizes, mech_acts, opt_packed_lost; `plainbuild::build` берёт vfs и
+held, `content::workshop_files` → `workshop_held`; после — `i18n.py missing`) → server → content → релиз 0.9.2.
+
 # Остановлено 2026-12-04 утром (выключение компьютера) — с чего продолжать
 
 Голова `batch-next2` = `integration` = 86613c0, дерево чистое. Опубликовано: `builds/dev/current.txt` =

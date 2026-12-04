@@ -120,7 +120,8 @@ if picked:
     e.shot('back_build')
     # a wall drawn away from the picture does not count, and the card says where it belongs
     L2.click('tool:Стена')
-    L2.drag(L2.px([-320, 300, Z]), L2.px([320, 300, Z]))
+    # well below the tool row over the top of the view, which the tab strip moved down
+    L2.drag(L2.px([-320, 150, Z]), L2.px([320, 150, Z]))
     time.sleep(2)
     e.check(L2.lesson().get('step') == 1, f'a wall away from the picture does not pass the step ({L2.lesson().get("step")})')
     e.check(L2.wait_mark('lesson:why', tries=20) is not None, 'the card says it is not where shown')

@@ -89,7 +89,7 @@ pub struct CutUi {
 impl CutUi {
     /// The left button is down on the line.
     pub fn held(&self) -> bool {
-        self.press.is_some()
+        self.press.is_some() && self.a.is_some()
     }
 
     pub fn busy(&self) -> bool {
@@ -315,7 +315,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     }
                 }
             }
-            Some(2) if !tilting && !over_ui => {
+            // a press that only looked round (the view turned, flew or came nearer) throws nothing away
+            Some(2) if !tilting && !over_ui && !p.is_some_and(|p| super::flyhold::moved(world, p.view)) => {
                 let over = world.resource::<UiState>().cutl.over;
                 match over {
                     Some(left) => apply(world, if left { "right" } else { "left" }),

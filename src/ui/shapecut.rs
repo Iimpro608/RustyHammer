@@ -338,6 +338,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     u.shape.last_click = Some((std::time::Instant::now(), q));
                 } else {
                     u.shape.centre = Some(q);
+                    u.shape.pointer = Some(q);
                 }
             }
             Some(Err(e)) => world.resource_mut::<UiState>().shape.last = Some(e.into()),

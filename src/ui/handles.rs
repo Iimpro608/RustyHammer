@@ -228,6 +228,9 @@ pub struct Drag {
     /// The move as the pointer has it, before the step: neighbours are looked for from here, so one is
     /// caught whatever the step.
     free: Vec3,
+    /// The move of the blocks as last shown, Source: an axis laid on a neighbour off whole units keeps its
+    /// fraction when the drag goes on along another one (Alt lifts, say).
+    exact: Option<[f64; 3]>,
 }
 
 enum Target {
@@ -780,6 +783,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         copy: false,
         alt_from_press: false,
         free: Vec3::ZERO,
+        exact: None,
     };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
@@ -1056,7 +1060,7 @@ fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
 fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     crate::stick::set_move(None);
     // Shift keeps a carry on one ground axis: only that one may be pulled to a neighbour
-    let one = if d.t.x.abs() >= d.t.z.abs() { &[0][..] } else { &[1][..] };
+    let one = if d.free.x.abs() >= d.free.z.abs() { &[0][..] } else { &[1][..] };
     let axes: &[usize] = match d.part {
         Part::X => &[0],
         Part::Y => &[1],
@@ -1094,6 +1098,7 @@ fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     };
     let t = to_source(d.t).map(|v| v as f64);
     let t = if blocks { t.map(f64::round) } else { t };
+    let t = [0, 1, 2].map(|k| if axes.contains(&k) { t[k] } else { d.exact.map_or(t[k], |e| e[k]) });
     // a press that has not moved yet must not pull anything onto a wall
     if t.iter().all(|v| v.abs() < 1e-6) && to_source(d.free).iter().all(|v| v.abs() < 0.5) {
         crate::stick::clear();
@@ -1117,7 +1122,13 @@ fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
     let mv = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { free[k] + by[k] } else { t[k] });
     let (lo1, hi1) = ([0, 1, 2].map(|k| lo0[k] + mv[k]), [0, 1, 2].map(|k| hi0[k] + mv[k]));
     crate::stick::show(caught.clone(), lo1, hi1);
+    if blocks {
+        d.exact = Some(mv);
+    }
     if caught.is_empty() {
+        if blocks && mv.iter().any(|v| v.fract() != 0.0) {
+            crate::stick::set_move(Some(mv));
+        }
         return;
     }
     d.t = Vec3::from_array(crate::scene::to_bevy32(mv.map(|v| v as f32)));

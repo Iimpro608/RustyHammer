@@ -165,7 +165,7 @@ def held_fly(e, fly=True):
 
 
 def more(e):
-    """The parts said in words: a coarse step, a thing from the catalogue, a room's corner, the cut line and the
+    """A coarse step, a thing from the catalogue, a room's corner, the cut line and the
     shape cut while the view moves. Blocks of their own, away from the first ones."""
     global CAM
     keep = dict(CAM)
@@ -278,7 +278,10 @@ def more(e):
     print('  shape', s0.get('centre'), s0.get('pointer'), s1.get('centre'), s1.get('pointer'), s2)
     check(cam1.get('ang') != cam0.get('ang'), f'the view turned while the shape was drawn: {cam0} {cam1}')
     check(s0.get('centre') is not None and s1.get('centre') == s0.get('centre'), f'the shape stayed in hand while the view moved: {s0.get("centre")} {s1.get("centre")}')
-    check(s2.get('centre') is None and (s2.get('preview') or s2.get('outline') or s2.get('why')), f'the release ends the drawing: {s2}')
+    ol = s2.get('outline') or []
+    mid_ol = [sum(p[0] for p in ol) / len(ol), sum(p[1] for p in ol) / len(ol)] if ol else None
+    check(s2.get('centre') is None and mid_ol is not None and s0.get('centre') and all(abs(mid_ol[k] - s0['centre'][k]) < 1.0 for k in range(2)),
+          f'the release ends the drawing, the outline round the press: {mid_ol} vs {s0.get("centre")}, {s2.get("why")}')
     e.key('Escape')
     e.key('Escape')
     e.call(cmd='tool', name='select')

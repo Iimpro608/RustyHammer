@@ -595,3 +595,36 @@ def hold_and_put(ed, screen, slug, x, y, turns):
     ed.inp({'click': 'left'}, frames=10)
     return rep
 
+
+def png_rows(p):
+    """Luminance rows of an editor frame (8-bit RGB or RGBA PNG)."""
+    import zlib
+    data = open(p, 'rb').read()
+    w, h = struct.unpack_from('>II', data, 16)
+    bpp = 4 if data[25] == 6 else 3
+    idat, i = b'', 8
+    while i < len(data):
+        ln, typ = struct.unpack_from('>I4s', data, i)
+        if typ == b'IDAT':
+            idat += data[i + 8:i + 8 + ln]
+        i += 12 + ln
+    raw, stride = zlib.decompress(idat), w * bpp
+    out, prev, o = [], bytearray(stride), 0
+    for _ in range(h):
+        f = raw[o]
+        line = bytearray(raw[o + 1:o + 1 + stride])
+        o += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        out.append([line[x * bpp] * 0.3 + line[x * bpp + 1] * 0.59 + line[x * bpp + 2] * 0.11 for x in range(w)])
+        prev = line
+    return out

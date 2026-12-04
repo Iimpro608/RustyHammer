@@ -642,65 +642,96 @@ fn make_in(root: &Path, home: &Path, job: &MaterialJob) -> Result<Vec<String>, S
     r.map(|_| written)
 }
 
-/// Makes an existing material again under the same name. Everything is written aside first: a picture that does not
-/// open leaves the old texture whole. Part files the new look no longer has (relief turned off) go.
+/// Makes an existing material again under the same name. Everything is written aside first and then put in place
+/// with the old files kept until all of it is there: a picture that does not open or a file Windows will not replace
+/// leaves the old texture as it was. Part files the new look no longer names (relief turned off) go.
 pub fn remake_material(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
-    let stage = home.join(".remake").join(job.material.replace('/', "_"));
-    let _ = std::fs::remove_dir_all(&stage);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    // one folder per job: two editors on one library never share it
+    let stage = home.join(".remake").join(format!("{}-{}-{nanos}", job.material.replace('/', "_"), std::process::id()));
+    let old = stage.join(".old");
     let written = match make_in(&stage, home, job) {
         Ok(w) => w,
         Err(e) => {
             let _ = std::fs::remove_dir_all(&stage);
+            let _ = std::fs::remove_dir(home.join(".remake"));
             return Err(e);
         }
     };
-    let mut moved = Ok(());
-    for rel in &written {
+    let vmt = std::fs::read_to_string(stage.join(format!("materials/{}.vmt", job.material))).unwrap_or_default().to_ascii_lowercase();
+    // parts of the old look the new one does not name, unless they are textures of their own
+    let stale: Vec<String> = ["_normal", "_b"]
+        .iter()
+        .map(|p| format!("{}{p}", job.material))
+        .filter(|n| !vmt.contains(&format!("\"{n}\"")) && !home.join(format!("materials/{n}.vmt")).exists())
+        .map(|n| format!("materials/{n}.vtf"))
+        .filter(|r| home.join(r).is_file() && !written.contains(r))
+        .collect();
+    // a kept picture of another kind (.jpg replaced by .png) would be the one found next time
+    let mut others: Vec<String> = Vec::new();
+    for rel in written.iter().filter(|r| r.starts_with(SOURCES)) {
         let dst = home.join(rel);
-        if let Some(d) = dst.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        if let Err(e) = std::fs::rename(stage.join(rel), &dst) {
-            moved = Err(format!("{}: {e}", dst.display()));
-            break;
-        }
-        // a kept picture of another kind (.jpg replaced by .png) would be the one found next time
-        if rel.starts_with(SOURCES) {
-            let stem = dst.file_stem().map(|s| s.to_os_string());
-            if let (Some(dir), Some(stem)) = (dst.parent(), stem) {
-                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                    if e.path() != dst && e.path().file_stem() == Some(stem.as_os_str()) {
-                        let _ = std::fs::remove_file(e.path());
+        let stem = dst.file_stem().map(|s| s.to_os_string());
+        if let (Some(dir), Some(stem)) = (dst.parent(), stem) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.path() != dst && e.path().file_stem() == Some(stem.as_os_str()) {
+                    if let Ok(r) = e.path().strip_prefix(home) {
+                        others.push(r.to_string_lossy().replace('\\', "/"));
                     }
                 }
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&stage);
-    let _ = std::fs::remove_dir(home.join(".remake"));
-    moved?;
-    for part in ["_normal", "_b"] {
-        let name = format!("{}{part}", job.material);
-        let rel = format!("materials/{name}.vtf");
-        // a texture of its own that only happens to end so keeps its picture
-        if !written.contains(&rel) && !home.join(format!("materials/{name}.vmt")).exists() {
-            let _ = std::fs::remove_file(home.join(&rel));
+    // the old files step aside, the new ones come in; on any refusal everything goes back
+    let mut aside: Vec<String> = Vec::new();
+    let mut placed: Vec<String> = Vec::new();
+    let mut step = || -> Result<(), String> {
+        for rel in written.iter().chain(&stale).chain(&others) {
+            let cur = home.join(rel);
+            if cur.is_file() {
+                let to = old.join(rel);
+                if let Some(d) = to.parent() {
+                    std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+                }
+                std::fs::rename(&cur, &to).map_err(|e| format!("{}: {e}", cur.display()))?;
+                aside.push(rel.clone());
+            }
+        }
+        for rel in &written {
+            let dst = home.join(rel);
+            if let Some(d) = dst.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::rename(stage.join(rel), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+            placed.push(rel.clone());
+        }
+        Ok(())
+    };
+    let r = step();
+    if r.is_err() {
+        for rel in &placed {
+            let _ = std::fs::remove_file(home.join(rel));
+        }
+        for rel in &aside {
+            let _ = std::fs::rename(old.join(rel), home.join(rel));
         }
     }
-    Ok(written)
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir(home.join(".remake"));
+    r.map(|_| written)
 }
 
-/// Copies the picture a texture is made from into the pack, unless it is already the kept one or the texture itself.
+/// Copies the picture a texture is made from into the pack, unless it is already the kept one or the texture itself
+/// (a texture made before pictures were kept is made again from its own VTF: nothing better to keep).
 fn keep_source(home: &Path, picture: &Path, material: &str, write: &mut impl FnMut(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
     let rel = source_rel(material, picture);
     let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    if same(&home.join(&rel), picture) || picture.canonicalize().ok().is_some_and(|p| home.join("materials").canonicalize().is_ok_and(|m| p.starts_with(m))) {
+    if same(&home.join(&rel), picture) || same(&home.join(format!("materials/{material}.vtf")), picture) {
         return Ok(());
     }
     let bytes = std::fs::read(picture).map_err(|e| format!("{}: {e}", picture.display()))?;
     write(&rel, &bytes)
 }
-
 fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec<String>) -> Result<(), String> {
     if job.usage == Use::Ground && job.second.is_none() {
         return Err("для земли нужна вторая картинка: её смешивают с первой".into());
@@ -721,6 +752,8 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
     let img = load_picture(&job.image)?;
     let a = super::vtf::encode(&img);
     let tex_a = job.material.clone();
+    // a part file named like another texture of the pack would overwrite that texture's picture
+    let part_free = |t: &str| if home.join(format!("materials/{t}.vmt")).exists() { Err(format!("имя {t} занято другой текстурой — дайте этой другое название")) } else { Ok(()) };
     write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
     // the picture itself, so the card can make the texture again from it rather than from the compressed copy
     keep_source(home, &job.image, &tex_a, &mut write)?;
@@ -733,6 +766,7 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
         if let Some(s) = job.relief {
             let n = super::vtf::encode_normal(&img, s);
             let t = format!("{tex_a}_normal");
+            part_free(&t)?;
             write(&format!("materials/{t}.vtf"), &n.bytes)?;
             surface_extra += &format!("\t\"$bumpmap\" \"{t}\"\r\n");
         }
@@ -750,6 +784,7 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
                 Second::Image(p) => {
                     let b = super::vtf::encode(&load_picture(p)?);
                     let t = format!("{}_b", job.material);
+                    part_free(&t)?;
                     write(&format!("materials/{t}.vtf"), &b.bytes)?;
                     t
                 }
@@ -880,6 +915,16 @@ mod tests {
         assert!(!dir.join("materials/mytex_t/field_b.vtf").exists());
         let look = look_of_vmt(&std::fs::read_to_string(dir.join("materials/mytex_t/field.vmt")).unwrap(), "mytex_t/field");
         assert_eq!((look.usage, look.second_texture.as_deref()), (Use::Ground, Some("nature/grass01")));
+
+        // a texture of its own named where the relief map would go is not overwritten
+        let mut other = job(&dir, Use::Wall);
+        other.material = "mytex_t/stone_normal".into();
+        make_material(&dir, &other).unwrap();
+        let theirs = std::fs::read(dir.join("materials/mytex_t/stone_normal.vtf")).unwrap();
+        j.image = remake_source(&dir, "mytex_t/stone").unwrap();
+        j.relief = Some(2.0);
+        assert!(remake_material(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/stone_normal.vtf")).unwrap(), theirs);
         let _ = std::fs::remove_dir_all(dir);
     }
 

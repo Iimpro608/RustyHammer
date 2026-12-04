@@ -126,7 +126,8 @@ try:
     card = open_edit(ed)
     check(card['glow'] and not card['relief'] and card.get('editing') == m, f'after a restart the card remembers: {card}')
     src = card['image'].replace('\\', '/')
-    check(src.lower().startswith(p['dir'].replace('\\', '/').lower()) and os.path.isfile(src), f'the picture it started from is kept with the pack: {src}')
+    kept = src.lower().startswith((p['dir'].replace('\\', '/') + '/sources/').lower()) and os.path.isfile(src)
+    check(kept and open(src, 'rb').read() == open(stone_png, 'rb').read(), f'the picture it started from is kept with the pack as it was: {src}')
     ed.click('card:cancel', frames=4)
     ed.key('Escape', frames=4)
     tiles = [k for k in ed.rects() if 'Собрать' in k]

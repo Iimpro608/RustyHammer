@@ -579,7 +579,13 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                     });
                 }
                 ui.add_space(4.0);
-                let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text("Картинка видна и без ламп: светящееся окно, вывеска. Сама вокруг не светит — для этого поставьте рядом лампу");
+                // vrad makes faces of blocks into lights; an overlay lies on a face and casts nothing
+                let tip = if edit.usage == Use::Wall {
+                    "Картинка видна и без ламп и после сборки освещает всё вокруг своим цветом: светящаяся панель, вывеска, окно ночью"
+                } else {
+                    "Картинка видна и без ламп: светящееся окно, вывеска. Наклейка вокруг не светит — для этого поставьте рядом лампу"
+                };
+                let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text(tip);
                 theme::mark(ui.ctx(), "card:glow", r.rect);
             }
             if edit.usage == Use::Wall {

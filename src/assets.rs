@@ -48,7 +48,8 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
     let p = WfParams {
         tint: Vec4::new(lin(m.tint[0]), lin(m.tint[1]), lin(m.tint[2]), m.tint[3]),
         xf1a: Vec4::new(m.xf1[0], m.xf1[1], m.xf1[2], 0.0),
-        xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], 0.0),
+        // w: $selfillum (wf.wgsl adds the picture itself, masked by its alpha)
+        xf1b: Vec4::new(m.xf1[3], m.xf1[4], m.xf1[5], if m.glow { 1.0 } else { 0.0 }),
         xf2a: Vec4::new(m.xf2[0], m.xf2[1], m.xf2[2], 0.0),
         xf2b: Vec4::new(m.xf2[3], m.xf2[4], m.xf2[5], 0.0),
         // z: 1 blends the second texture by vertex alpha, 2 multiplies by it
@@ -64,7 +65,7 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
 }
 
 /// Key suffix of a model's copy of a material blocks may use too (see [`Lib::model_mat`]).
-const MODEL_COPY: &str = "\u{1}model";
+pub const MODEL_COPY: &str = "\u{1}model";
 
 impl Lib {
     pub fn new(vfs: Arc<Vfs>, images: &mut Assets<Image>, _meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) -> Lib {
@@ -91,7 +92,7 @@ impl Lib {
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0 };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
@@ -132,7 +133,7 @@ impl Lib {
 
     /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe
     /// one blocks use too: it gets a marked copy of its own.
-    fn model_mat(&mut self, name: &str, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+    pub fn model_mat(&mut self, name: &str, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
         let Some(h) = self.mats.get(name).cloned() else { return self.mats[scene::MISSING_MODEL_MAT].clone() };
         if name.starts_with("models/") {
             return h;
@@ -231,7 +232,7 @@ mod tests {
         let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
         let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
-        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0 };
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false };
         let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
         lib.upload(batch, &mut images, &mut meshes, &mut mats);
         let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;

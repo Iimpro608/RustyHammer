@@ -374,6 +374,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     }
     // ambient g is the overlay only under the game light; elsewhere it is a plain ambient colour
     let game_overlay = flag < -0.5 && flag > -1.5 && overlay > 0.5;
+    if (p.xf1b.w > 0.0 && !game_overlay) {
+        // $selfillum: the game adds the picture itself on top of its light, where the base alpha is opaque
+        out = vec4<f32>(out.rgb + c.rgb * clamp(c.a, 0.0, 1.0) * p.xf1b.w, out.a);
+    }
     if (p.extra.w > 0.0 && !game_overlay) {
         // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,
         // as bright as the light on the surface, stronger at a grazing look

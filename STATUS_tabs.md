@@ -81,6 +81,26 @@ Owner's choice: tabs «как в Chrome», one map loaded at a time.
 - Control port: `tabs` op state / switch (index|path) / next (back) / close (index|path, choice).
 - Not kept across a switch: the current tool, hidden things, the working copy's «not recorded for the
   generator» flag (the map stays unsaved; saving it records as usual).
+- While a map loads, the strip shows «Открываю <карта>…» with a spinner, and the target tab spins. Many tabs
+  narrow down to fit (name cut with «…», the full path in the hint). In a short view (1.5 on 1280×800)
+  «С чего начать» has lower tiles so the keys panel and the light switch fit above it.
+- Nothing parked is deleted by a fix-up: a parked copy that cannot go back, the parked work of a file that
+  «Сохранить как» wrote over, and crash copies older than parked work go aside in `<data>/tabs/*.kept*.vmf` /
+  `*.older*.vmf`. A failed parking keeps the last good parked copy and writes the crash copy at once.
+- The kept undo list comes back only on the same file content (size, time and hash) and only when the work it
+  ends on came back too; laid-back work (states, blocks, brush-entity keys, world keys, build areas) is one
+  undo step.
+
+Open (known, not fixed here):
+- A failed parking cannot refuse the switch any more (the new map is already loaded): the crash copy has the
+  work instead and the user is told.
+- Two editor windows share one tab list (re-read when the file changes); they can still park the same map.
+- The disk check runs on the bytes the loader read; a save by another program in between is not seen.
+- A mixed pick (blocks and things) comes back as the blocks only; a brush pick's seed and reach are not kept.
+- The start screen does not list the tabs; plain «Открыть» from a lesson leaves the lesson running.
+- Lesson maps open as tabs like any map and stay until closed.
+- After a restart, the merged undo step of a brush entity whose class changed and one of whose blocks was
+  deleted may refuse to undo after a save (old shell check).
 
 ## State
 
@@ -89,9 +109,18 @@ Owner's choice: tabs «как в Chrome», one map loaded at a time.
 - [x] on the 57ba881+ build: `cargo test --workspace` 658 ok / 0 failed; `tabs_clip` 1.0 ALL OK, 1.25 / 1.5
       exit 0 (1.25 menu frame looked at: Копировать / Вырезать, no crash); keyhints 1.0: 110 ok; text_fit 1.0 /
       1.25 / 1.5: 8 ok each; all 30 `ux_lesson_*` 1.0 green
-- [x] part 2 code: d227dc4 (tabs)
-- [ ] part 2 checks: `tabs_switch.py` 1.0 / 1.25 / 1.5, `tabs_speed.py` (Widows Field copy), text_fit ×3,
-      `cargo test --workspace`, lessons again, review
+- [x] part 2 code: d227dc4 (tabs); after two reviews df3f8a8, f806041, 6c51cf3; spinner 8f52754; short view
+      f629567; narrowing tabs ec2e350; checks 6cbb35d, 4805b13 and the last tabs_speed commit
+- [x] on ec2e350: `tabs_switch` 1.0 ALL OK; text_fit 1.0 / 1.25 / 1.5: 8 ok each. On 6c51cf3: tabs_switch
+      1.25 / 1.5 frames (strip, «Закрыть вкладку?») looked at; tabs_clip 1.0 ALL OK; keyhints 110 ok;
+      28 of 30 `ux_lesson_*` green, turn and back failed on the check's geometry (see the reruns below)
+- [x] `cargo test --workspace` 660 ok / 0 failed (6c51cf3 tree)
+- [x] on ec2e350 with the fixed checks: `ux_lesson_turn` 26 ok, `ux_lesson_back` 37 ok
+- [x] switch time (Widows Field copy, 29 MB, sandbox), four runs: to Widows Field 1.6–2.8 s on a quiet
+      machine (3.3–3.9 s at full load), to a small map 0.2–0.5 s (0.3 s by the clock at full load; the
+      editor's own number then reads 3.5–10 s because frames wait); the 24 unsaved changes came back every
+      time. Over a second the strip says «Открываю …» with a spinner and the status bar shows the load stage
+      (frame `tabspeed_switching_to_wf`)
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
   with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
   behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.

@@ -656,3 +656,49 @@ pub fn tile(ui: &mut egui::Ui, g: &mut Groups, set: &IconSet, group: Group, st: 
     g.tiles.insert(group, r);
     clicked
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_items() -> Vec<Item> {
+        let shown: Vec<&'static ToolDef> = of(Group::Build).collect();
+        let mut items = Vec::new();
+        for (i, d) in shown.iter().enumerate() {
+            if i > 0 && SPLITS.contains(&d.id) {
+                items.push(Item::Split);
+            }
+            items.push(Item::Tool(*d));
+        }
+        items
+    }
+
+    fn tools(cols: &[Vec<Item>]) -> Vec<&'static str> {
+        cols.iter().flatten().filter_map(|it| if let Item::Tool(d) = it { Some(d.id) } else { None }).collect()
+    }
+
+    #[test]
+    fn columns_keep_every_tool_in_order() {
+        let items = build_items();
+        let all = tools(&[items.clone()]);
+        for n in 1..=4 {
+            let cols = columns(&items, n);
+            assert!(cols.len() <= n && !cols.is_empty(), "{n}: {} columns", cols.len());
+            assert_eq!(tools(&cols), all, "{n} columns lose or reorder tools");
+            for c in &cols {
+                assert!(!c.is_empty());
+                assert!(!matches!(c.first(), Some(Item::Split)) && !matches!(c.last(), Some(Item::Split)), "{n}: a column starts or ends on a line");
+            }
+        }
+    }
+
+    #[test]
+    fn columns_share_the_height() {
+        let items = build_items();
+        let total: f32 = items.iter().map(Item::h).sum();
+        let cols = columns(&items, 2);
+        assert_eq!(cols.len(), 2);
+        let tallest = cols.iter().map(|c| c.iter().map(Item::h).sum::<f32>()).fold(0.0, f32::max);
+        assert!(tallest <= total / 2.0 + LINE_H + 0.5, "tallest {tallest} of {total}");
+    }
+}

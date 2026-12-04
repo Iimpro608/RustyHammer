@@ -513,11 +513,16 @@ impl Trouble {
             Trouble::Floating => Icon::WarnFloating,
             Trouble::Sunk => Icon::WarnSunk,
             Trouble::Twin => Icon::WarnTwin,
-            Trouble::Banned | Trouble::NoModel => Icon::WarnBanned,
+            Trouble::Banned => Icon::WarnBanned,
+            Trouble::NoModel => Icon::WarnNoModel,
             Trouble::NotStatic => Icon::WarnNotStatic,
             Trouble::Outside => Icon::WarnOutside,
-            Trouble::NoSpawn | Trouble::SpawnStuck => Icon::EntSpawn,
-            Trouble::BrokenLink | Trouble::TiltedHinge | Trouble::Portal | Trouble::LostDecal => Icon::WarnOutside,
+            Trouble::NoSpawn => Icon::WarnNoSpawn,
+            Trouble::SpawnStuck => Icon::WarnSpawnStuck,
+            Trouble::BrokenLink => Icon::WarnBrokenLink,
+            Trouble::TiltedHinge => Icon::WarnTiltedHinge,
+            Trouble::Portal => Icon::WarnPortal,
+            Trouble::LostDecal => Icon::WarnLostDecal,
         }
     }
 }

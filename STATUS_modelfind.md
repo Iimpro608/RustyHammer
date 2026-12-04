@@ -49,6 +49,22 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
   leaked too, so the check now moves only `func_detail` blocks (never seal the map); with that the walk is clean
   (block 18555 moved, draft built, no findings). gm_bigcity not run.
 
+## One icon, one function
+- `icons::tests::one_icon_one_function` walks the command table, the tool rows (a row with a mode is its own
+  function, a plain row is its command), the tool groups and every «Проблемы» kind; one icon for two functions
+  fails. Allowed with a reason (`SAME_FUNCTION`): «Выровнять» ×7, «Зеркально» ×2, «Расставить поровну» ×2 (axes of
+  one action), «Объекты игры» = its only tool, the catalogue. A stale allowance fails too.
+- `icons::tests::no_two_files_draw_the_same`: no two files byte-equal or with the same drawing body.
+- Found 21 icons serving more than one function (60 rows); 4 allowed, 17 resolved with 27 new drawings:
+  tool_foliage, tool_ladder, tool_cutout, tool_decal, build_ramp, build_tower, build_arch, build_edit,
+  terrain_new, terrain_image, act_props, act_hollow, act_merge, act_subtract, act_tie, act_ground_delete,
+  view_heavy (also the «Оптимизация» group), view_limits, view_daylight, view_world, warn_no_model,
+  warn_no_spawn, warn_spawn_stuck, warn_broken_link, warn_tilted_hinge, warn_portal, warn_lost_decal.
+  Three takes each, picked on a sheet at 16/24 px beside neighbours.
+- Not covered: the vector-only pairs drawn by one `paint_vector` arm (ToolBuild/BuildRoom,
+  KindTerrain/ViewTerrain) have no files, so the file test does not see that they look alike; icons outside the four
+  tables (cards, menus, mechanisms) are not walked.
+
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,
   only `.sw.vtx`, refused even with `.dx90.vtx`): the words now say «на месте, но программа сборки её не приняла».

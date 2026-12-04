@@ -174,6 +174,25 @@ pub fn on(world: &World, ctrl: bool) -> bool {
     !ctrl && world.get_resource::<crate::settings::Settings>().is_none_or(|s| s.stick)
 }
 
+/// Something new being put down, its box `lo`..`hi` (Bevy) where the pointer is: the move from where the
+/// step put it, `free` behind the pointer, that lays it against a neighbour along the ground; zero when
+/// nothing is near. Shows the cue either way.
+pub fn ground_axes(world: &World, ctrl: bool, lo: Vec3, hi: Vec3, free: Vec3, at: Vec3) -> Vec3 {
+    let Some(reach) = on(world, ctrl).then(|| reach_in(world, at)).flatten() else {
+        clear();
+        return Vec3::ZERO;
+    };
+    let (a, b) = (crate::scene::to_source(lo), crate::scene::to_source(hi));
+    let slo = [0, 1, 2].map(|k| a[k].min(b[k]) as f64);
+    let shi = [0, 1, 2].map(|k| a[k].max(b[k]) as f64);
+    let fs = crate::scene::to_source(free).map(|v| v as f64);
+    let planes = around(world.resource::<Brushes>(), slo, shi, &HashSet::new());
+    let (by, caught) = snap(&planes, slo, shi, [[true; 2], [true; 2], [false; 2]], reach, None);
+    let mv = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { fs[k] + by[k] } else { 0.0 });
+    show(caught, [0, 1, 2].map(|k| slo[k] - fs[k] + mv[k]), [0, 1, 2].map(|k| shi[k] - fs[k] + mv[k]));
+    Vec3::new(mv[0] as f32, 0.0, -mv[1] as f32)
+}
+
 // ------------------------------------------------------------------------------------------------- cue
 
 /// What the drag in progress caught, for the cue: the neighbours' faces, the moved face and the words.

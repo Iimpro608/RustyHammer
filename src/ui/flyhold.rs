@@ -44,6 +44,20 @@ pub fn track(buttons: Res<ButtonInput<MouseButton>>, cam: Query<&Transform, With
     }
 }
 
+/// The main camera's place and turn.
+pub fn view(world: &World) -> Option<Transform> {
+    let mut q = world.try_query_filtered::<&Transform, With<crate::MainCam>>()?;
+    q.single(world).ok().copied()
+}
+
+/// Whether the view has turned or moved since `was`.
+pub fn moved(world: &World, was: Option<Transform>) -> bool {
+    match (was, view(world)) {
+        (Some(a), Some(b)) => a.rotation.angle_between(b.rotation) >= STILL_TURN || a.translation.distance(b.translation) >= STILL_MOVE,
+        _ => false,
+    }
+}
+
 /// On unless switched off in the settings.
 pub fn on(world: &World) -> bool {
     world.get_resource::<Settings>().is_none_or(|s| s.move_while_placing)

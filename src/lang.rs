@@ -653,6 +653,15 @@ mod tests {
     }
 
     #[test]
+    fn heavy_verdict_sentences_are_in_the_dictionary() {
+        let d = parse(BUILT_IN);
+        let first = by_pattern(&d, "Больше всего занято: швы — 99 % предела движка.", 0).unwrap();
+        assert!(!has_cyrillic(&first), "{first}");
+        let top = by_pattern(&d, " Больше всех берёт «Постройка: балки, дерево» — 7,5 %.", 0).unwrap();
+        assert!(top.starts_with(' ') && top.ends_with("7,5 %.") && !has_cyrillic(&top), "{top}");
+    }
+
+    #[test]
     fn russian_plural_forms_stay_when_russian() {
         assert_eq!(plural(1, "блок", "блока", "блоков"), "блок");
         assert_eq!(plural(3, "блок", "блока", "блоков"), "блока");

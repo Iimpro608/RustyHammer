@@ -418,10 +418,11 @@ pub fn panel(
     let mut retry = false;
     match &cat.state {
         LoadState::Exporting(_, t) => {
-            ui.horizontal(|ui| {
+            let r = ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::dim(format!("Собираю каталог моделей… {:.0} с", t.elapsed().as_secs_f32())));
             });
+            theme::mark(ui.ctx(), "browser:collecting", r.response.rect);
             if cat.first_build {
                 ui.label(theme::faint("Первый запуск: программа просматривает модели игры и пакетов. Обычно это меньше минуты, потом каталог открывается сразу."));
             }

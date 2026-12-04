@@ -85,9 +85,16 @@ How to do it (about a week with checks):
 - [x] unit tests: mapclip (3), prefab, mech — 26 passed
 - [x] release build of 1d8312d: `target-tabs/release/rusty-hammer.exe`, no errors
 - [ ] `cargo test --workspace`
-- [ ] `scripts/checks/tabs_clip.py` 1.0 (real keys, two editors through the stand-in clipboard), the frames at
-      1.25 / 1.5, compile of B (`h_vbsp.py` with the sandbox path), text_fit, keyhints, all `ux_lesson_*`
-- [ ] read-only review, fixes
+- [x] `tabs_clip.py` 1.0 on the 1d8312d build: 21 ok / 0 fail (real Ctrl+C / Ctrl+V / Ctrl+Z / Ctrl+Y; two editors
+      through the stand-in clipboard); map B compiled in the sandbox: vbsp++ exit 0, 0 problems
+- [x] review: fixes in 57ba881 (Ctrl+X definition — its menu row crashed the 1d8312d build at 1.25 —, cut set,
+      own copy vs. stale clipboard, picture vs. piece, pasted blocks selected, kept names reserved, ground
+      start corner, safe file copy, counts from the piece)
+- [ ] rebuild of 57ba881 (queued), then: `cargo test --workspace`, tabs_clip 1.0 again, frames 1.25 / 1.5,
+      text_fit, keyhints, all `ux_lesson_*`
+- Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
+  with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
+  behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.
 - [x] part 2: the plan above; tabs not in this branch
 
 For the merge: the `server` branch's viewer list must refuse `Cmd::Cut` / `Action::Cut` like Paste.

@@ -151,6 +151,15 @@ def column(code, mode):
         row = until(lambda: ui().get('tool_row') == pick[0], 3)
         e.check(bool(row), f'{mode} «{code}»: a click on «{pick[1]}» takes it ({ui().get("tool_row")})')
         e.check(e.mark(f'group:row:{code}') is not None, f'{mode} «{code}»: the column stays with its tool in hand')
+        # the tool in hand brings up its keys panel in the corner below: the whole column stays above it,
+        # or the panel would take the clicks of the lowest lines
+        more = e.mark(f'group:more:{code}')
+        if more:
+            e.click(centre(more), frames=6)
+            e.settle(6)
+        col, keys = e.mark(f'group:row:{code}'), rects().get('keys:panel')
+        if col and keys:
+            e.check(not overlap(col, keys), f'{mode} «{code}»: the column {col} ends above the keys panel {keys}')
         e.shot(f'col_{mode}_{code}_picked')
 
 

@@ -18,6 +18,9 @@ const TITLE_MAX: f32 = 190.0;
 #[allow(clippy::too_many_arguments)]
 pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: bool, loading: bool, opening: Option<&Path>, actions: &mut Actions) {
     let list = tabs::list();
+    // many tabs narrow down to fit the window, as in a browser; past the narrowest they scroll
+    let room = ui.available_width() - 40.0 - if opening.is_some() { 200.0 } else { 0.0 };
+    let title_max = (room / list.len().max(1) as f32 - 46.0).clamp(48.0, TITLE_MAX);
     egui::ScrollArea::horizontal().id_salt("tabs_strip").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -25,7 +28,7 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
                 let on = current.is_some_and(|c| same_path(c, &t.path));
                 let unsaved = if on { dirty } else { t.parked };
                 let busy = opening.is_some_and(|o| same_path(o, &t.path));
-                tab(ui, set, i, &t.title(), &t.path, on, unsaved, busy, loading, actions);
+                tab(ui, set, i, &t.title(), &t.path, title_max, on, unsaved, busy, loading, actions);
             }
             ui.add_space(4.0);
             let r = theme::icon_button_sized(ui, set, Icon::TabNew, "Открыть ещё одну карту в новой вкладке", false, !loading, 24.0);
@@ -47,11 +50,13 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
+fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, title_max: f32, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
     let font = FontId::proportional(13.0);
     let color = if on { TEXT } else { TEXT_DIM };
-    let galley = ui.painter().layout_no_wrap(title.to_string(), font, color);
-    let text_w = galley.size().x.min(TITLE_MAX);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(title_max);
+    let galley = ui.painter().layout_job(job);
+    let text_w = galley.size().x.min(title_max);
     let (dot_w, close_w, pad) = (12.0, 18.0, 8.0);
     let w = pad + dot_w + text_w + 6.0 + close_w + pad * 0.5;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, HEIGHT - 4.0), Sense::click());

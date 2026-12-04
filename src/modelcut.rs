@@ -1,0 +1,623 @@
+//! «Под модель»: a door, a window or any model pushed into a wall gets the opening it needs, cut by the same
+//! code as «Проём». Nothing ties the hole to the model in the file: the hole a model owns is the one its own
+//! box would cut where it stands, so a map saved and opened again still knows which hole goes with which door.
+
+use bevy::prelude::*;
+use bevy_egui::egui;
+
+use crate::brush::V3;
+use crate::brushes::Brushes;
+use crate::build::UNITS_PER_M;
+use crate::build::geom::V2;
+use crate::cutout::{self, Frame, Plan, Shape};
+use crate::doc::Ent;
+use crate::editor::Editor;
+
+/// Room a door leaf needs at its sides and top so it swings without rubbing the frame, Source units.
+pub const DOOR_GAP: f64 = 2.0;
+/// A model standing this close above the wall's bottom gets a hole right down to it (a doorway, no sill).
+pub const FLOOR_REACH: f64 = 4.0;
+/// Less than this into the wall is a model leaning on it, not pushed into it.
+pub const MIN_PUSH: f64 = 2.0;
+/// A hole is a model's own when every side is within this of where its box puts them, units.
+const SAME: f64 = 1.5;
+
+/// The opening a model needs: the wall brush, its frame turned toward the model, and the hole in (u, v).
+#[derive(Clone, Debug)]
+pub struct Cut {
+    pub brush: u64,
+    pub frame: Frame,
+    pub lo: V2,
+    pub hi: V2,
+}
+
+impl Cut {
+    /// Two corners of the hole on the wall's face, as `cutout::plan_add` takes them.
+    pub fn corners(&self) -> (V3, V3) {
+        (self.frame.at(self.lo, self.frame.front), self.frame.at(self.hi, self.frame.front))
+    }
+
+    pub fn size(&self) -> V2 {
+        [self.hi[0] - self.lo[0], self.hi[1] - self.lo[1]]
+    }
+
+    /// The hole's outline just off the face, for drawing: four Source points.
+    pub fn outline(&self) -> [V3; 4] {
+        let f = &self.frame;
+        let w = f.front + 0.5;
+        [f.at(self.lo, w), f.at([self.hi[0], self.lo[1]], w), f.at(self.hi, w), f.at([self.lo[0], self.hi[1]], w)]
+    }
+
+    pub fn plan(&self, b: &Brushes, ed: &Editor) -> Result<Plan, String> {
+        let (lo, hi) = self.corners();
+        let mut p = cutout::plan_add(b, ed, self.brush, self.frame.n, lo, hi, Shape::Rect, 0)?;
+        p.label = "Проём под модель";
+        Ok(p)
+    }
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Whether a model spanning w0..w1 across a wall between ack and ront is in it rather than leaning on it:
+/// [MIN_PUSH] deep, or half its own depth for a leaf thinner than that.
+fn pushed(w0: f64, w1: f64, front: f64, back: f64) -> bool {
+    w1.min(front) - w0.max(back) >= MIN_PUSH.min(0.5 * (w1 - w0))
+}
+
+fn span(xs: impl Iterator<Item = f64>) -> (f64, f64) {
+    xs.fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)))
+}
+
+/// Whether a model is hung in a doorway: it gets room round it to swing.
+pub fn is_door(class: &str, model: &str) -> bool {
+    class.eq_ignore_ascii_case("prop_door_rotating") || {
+        let m = model.to_ascii_lowercase();
+        let name = m.rsplit('/').next().unwrap_or(&m);
+        name.contains("door") && !name.contains("frame")
+    }
+}
+
+/// The eight corners of a model's box (its own space, Bevy axes) placed by `tf`, in Source coordinates.
+pub fn corners(tf: &Transform, min: Vec3, max: Vec3) -> [V3; 8] {
+    let m = tf.to_matrix();
+    std::array::from_fn(|i| {
+        let p = Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z });
+        let s = crate::scene::to_source(m.transform_point3(p));
+        [s[0] as f64, s[1] as f64, s[2] as f64]
+    })
+}
+
+/// The hole (u, v box, whole units) the model's corners need in a wall with frame `f` whose bottom is at
+/// `bottom`: the model's outline across the wall, room round a door, down to the bottom when it stands there.
+pub fn hole_for(f: &Frame, pts: &[V3; 8], door: bool, bottom: f64) -> (V2, V2) {
+    let (u0, u1) = span(pts.iter().map(|p| f.uv(*p)[0]));
+    let (v0, v1) = span(pts.iter().map(|p| p[2]));
+    let gap = if door { DOOR_GAP } else { 0.0 };
+    let mut a = [(u0 - gap).floor(), v0.floor().max(bottom)];
+    if a[1] - bottom <= FLOOR_REACH {
+        a[1] = bottom;
+    }
+    let c = [(u1 + gap).ceil(), (v1 + gap).ceil().max(a[1] + cutout::MIN_SIZE)];
+    (a, c)
+}
+
+/// The hole a model with these corners needs, and in which wall. `Ok(None)`: the model is in no block at all.
+/// `Err`: it is in one but no hole can be made, said for a beginner.
+pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Option<Cut>, String> {
+    let lo: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).0);
+    let hi: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).1);
+    let mut why: Option<String> = None;
+    let mut best: Option<(f64, Cut)> = None;
+    let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| (0..3).all(|k| i.geo.lo[k] < hi[k] + 0.01 && i.geo.hi[k] > lo[k] - 0.01)).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    for id in ids {
+        let g = &b.info[&id].geo;
+        if g.tools || g.water {
+            continue;
+        }
+        // standing on a floor or hanging under a ceiling is not being pushed into a wall
+        let rise = hi[2].min(g.hi[2]) - lo[2].max(g.lo[2]);
+        if rise < 0.5 * (hi[2] - lo[2]).min(g.hi[2] - g.lo[2]) {
+            continue;
+        }
+        if g.disp {
+            why.get_or_insert_with(|| "Землю так не прорезать — проём под модель режется только в стене из блоков".into());
+            continue;
+        }
+        let Some(text) = ed.doc.solid(id) else { continue };
+        let Some(f) = cutout::frames(text).into_iter().next() else { continue };
+        let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
+        let push = w1.min(f.front) - w0.max(f.back);
+        if !pushed(w0, w1, f.front, f.back) {
+            why.get_or_insert_with(|| "Модель только касается стены — вдвиньте её в стену, тогда под ней будет проём".into());
+            continue;
+        }
+        // the face the model stands out of is the front
+        let f = if (w0 + w1) / 2.0 < (f.front + f.back) / 2.0 { cutout::frame_of(text, [-f.n[0], -f.n[1], 0.0]).unwrap_or(f) } else { f };
+        let Some((wlo, whi, _)) = cutout::extent(b, ed, id, &f) else { continue };
+        let (a, c) = hole_for(&f, pts, door, wlo[1]);
+        if c[0] - a[0] > whi[0] - wlo[0] - 2.0 * cutout::MIN_SIZE + 0.5 {
+            why = Some(format!(
+                "Модель шире стены ({:.2} м против {:.2} м) — проём под ней не прорезать, от стены ничего бы не осталось",
+                (c[0] - a[0]) / UNITS_PER_M,
+                (whi[0] - wlo[0]) / UNITS_PER_M
+            ));
+            continue;
+        }
+        if c[1] > whi[1] - cutout::MIN_SIZE + 0.5 {
+            why = Some("Модель выше стены — проём под ней не прорезать: над ним не осталось бы стены".into());
+            continue;
+        }
+        if best.as_ref().is_none_or(|(p, _)| push > *p) {
+            best = Some((push, Cut { brush: id, frame: f, lo: a, hi: c }));
+        }
+    }
+    match (best, why) {
+        (Some((_, c)), _) => Ok(Some(c)),
+        (None, Some(w)) => Err(w),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Model path and whether it hangs in a doorway, for an entity that is a prop with a model.
+pub fn model_of(e: &Ent) -> Option<(String, bool)> {
+    let class = e.class();
+    if !class.to_ascii_lowercase().starts_with("prop_") {
+        return None;
+    }
+    let m = e.get("model")?.to_string();
+    let door = is_door(class, &m);
+    Some((m, door))
+}
+
+/// The hole a model standing with these corners made: a brush of that wall and the hole's number in it.
+pub fn owned(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Option<(u64, usize)> {
+    let reach = DOOR_GAP + 1.0;
+    let lo: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).0 - reach);
+    let hi: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).1 + reach);
+    let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| !i.geo.disp && (0..3).all(|k| i.geo.lo[k] < hi[k] && i.geo.hi[k] > lo[k])).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    let mut seen: Vec<u64> = Vec::new();
+    for id in ids {
+        if seen.contains(&id) {
+            continue;
+        }
+        let Some(w) = cutout::wall_of(b, ed, id) else { continue };
+        seen.extend(w.ids.iter().copied());
+        let (a, c) = hole_for(&w.frame, pts, door, w.bottom);
+        let (w0, w1) = span(pts.iter().map(|p| dot(w.frame.n, *p)));
+        if !pushed(w0, w1, w.frame.front, w.frame.back) {
+            continue;
+        }
+        if let Some(k) = w.holes.iter().position(|h| {
+            let (lo, hi) = cutout::bbox2(h);
+            (lo[0] - a[0]).abs() < SAME && (hi[0] - c[0]).abs() < SAME && (lo[1] - a[1]).abs() < SAME && (hi[1] - c[1]).abs() < SAME
+        }) {
+            return Some((id, k));
+        }
+    }
+    None
+}
+
+/// A model placed from the catalogue: its corners from its box and the entity's own place and turn.
+pub fn ent_corners(world: &World, e: &Ent) -> Option<([V3; 8], bool)> {
+    let (m, door) = model_of(e)?;
+    let m = crate::vfs::normalize(&m);
+    let info = world.get_resource::<crate::assets::Lib>()?.models.get(&m).map(|r| r.info.clone())?;
+    if !info.ok || info.min.x > info.max.x {
+        return None;
+    }
+    Some((corners(&crate::editor::ent_transform(e), info.min, info.max), door))
+}
+
+/// Where a model pointed at a wall face goes so that it is in the wall (Bevy origin and yaw): turned so its
+/// thinnest side runs through the wall (the half-turn nearest `yaw`), its middle in the middle of the wall's
+/// thickness under the pointer, a door down on the floor in front of the wall, anything else with its bottom
+/// where the pointer is. None when `n` is not a wall's face or no block is behind it.
+#[allow(clippy::too_many_arguments)]
+pub fn seat(world: &mut World, hp: Vec3, n: Vec3, min: Vec3, max: Vec3, scale: f32, yaw: f32, door: bool) -> Option<(Vec3, f32)> {
+    if n.y.abs() > 0.3 {
+        return None;
+    }
+    let n = Vec3::new(n.x, 0.0, n.z).normalize_or_zero();
+    let src = |p: Vec3| {
+        let s = crate::scene::to_source(p);
+        [s[0] as f64, s[1] as f64, s[2] as f64]
+    };
+    let (a, b) = (src(hp + n), src(hp));
+    let ns = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let (id, _) = world.resource::<Brushes>().pick_ray([b[0] + ns[0], b[1] + ns[1], b[2] + ns[2]], [-ns[0], -ns[1], -ns[2]])?;
+    let thick = {
+        let text = world.resource::<Editor>().doc.solid(id)?;
+        let f = cutout::frames(text).into_iter().find(|f| dot(f.n, ns).abs() > 0.99)?;
+        f.thick() as f32
+    };
+    // the model's thin side, in its own space
+    let ext = max - min;
+    let thin = if ext.x <= ext.z { Vec3::X } else { Vec3::Z };
+    let best = (0..360)
+        .map(|d| d as f32)
+        .filter(|d| (scene_rot(*d) * thin).dot(n).abs() > 0.9999)
+        .min_by(|a, b| ang_gap(*a, yaw).total_cmp(&ang_gap(*b, yaw)))
+        .or_else(|| (0..3600).map(|d| d as f32 / 10.0).max_by(|a, b| (scene_rot(*a) * thin).dot(n).abs().total_cmp(&(scene_rot(*b) * thin).dot(n).abs())))?;
+    let rot = scene_rot(best);
+    let mid = (min + max) * 0.5 * scale;
+    let centre = hp - n * (thick * 0.5);
+    let mut o = centre - rot * mid;
+    o.y = if door {
+        // the floor just in front of the wall
+        let from = hp + n * (ext.max_element() * scale + 4.0) + Vec3::Y * 2.0;
+        let floor = crate::editor::cast(world, from, -Vec3::Y, &Default::default(), false).map(|h| from.y - h.t)?;
+        floor - min.y * scale
+    } else {
+        hp.y - min.y * scale
+    };
+    Some((o, best))
+}
+
+fn scene_rot(yaw: f32) -> Quat {
+    crate::scene::angles_to_quat(0.0, yaw, 0.0)
+}
+
+fn ang_gap(a: f32, b: f32) -> f32 {
+    let d = (a - b).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+/// What the model in hand would do to a wall where it would go now.
+#[derive(Clone, Debug)]
+pub struct Ghost {
+    /// The hole's corners just off the wall's face, Source.
+    pub outline: [V3; 4],
+    pub size: V2,
+    /// No hole this time: the setting is off or Shift is held.
+    pub off: bool,
+    /// In a block, but no hole can be made: why.
+    pub why: Option<String>,
+    /// Where the width and the height are written, interface points.
+    pub labels: Vec<(egui::Pos2, String)>,
+}
+
+/// The opening a model being placed would get, worked out again only when it or the blocks change.
+pub fn ghost(world: &mut World, model: &str, tf: &Transform, min: Vec3, max: Vec3, want: bool) -> Option<Ghost> {
+    type Memo = Option<(String, [i64; 5], u64, Option<Ghost>)>;
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+    let q = |x: f32| (x * 8.0).round() as i64;
+    let yaw = tf.rotation.to_euler(EulerRot::YXZ).0;
+    let key = [q(tf.translation.x), q(tf.translation.y), q(tf.translation.z), q(yaw.to_degrees()), q(tf.scale.x)];
+    let rev = world.resource::<Brushes>().rev;
+    let known = MEMO.lock().ok().and_then(|m| m.as_ref().filter(|(m, k, v, _)| m == model && *k == key && *v == rev).map(|x| x.3.clone()));
+    let mut g = match known {
+        Some(g) => g,
+        None => {
+            let pts = corners(tf, min, max);
+            let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+            let g = match find(b, ed, &pts, is_door("", model)) {
+                Ok(None) => None,
+                Ok(Some(c)) => Some(Ghost { outline: c.outline(), size: c.size(), off: false, why: None, labels: Vec::new() }),
+                Err(why) => Some(Ghost { outline: [[0.0; 3]; 4], size: [0.0, 0.0], off: false, why: Some(why), labels: Vec::new() }),
+            };
+            if let Ok(mut m) = MEMO.lock() {
+                *m = Some((model.to_string(), key, rev, g.clone()));
+            }
+            g
+        }
+    }?;
+    g.off = !want;
+    if g.why.is_none() {
+        // the camera may have moved even when the model did not: the labels are placed every frame
+        let zoom = world.resource::<crate::ui::UiState>().zoom.max(0.1);
+        let mid = |a: V3, b: V3| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+        let o = g.outline;
+        for (p, text) in [(mid(o[2], o[3]), format!("ширина {}", metres(g.size[0]))), (mid(o[1], o[2]), format!("высота {}", metres(g.size[1])))] {
+            if let Some(s) = crate::ui::shapecut::screen_of(world, p) {
+                g.labels.push((egui::pos2(s.x / zoom, s.y / zoom), text));
+            }
+        }
+    }
+    Some(g)
+}
+
+fn placing(u: &crate::ui::UiState) -> bool {
+    matches!(u.tool, crate::ui::Tool::Place(_))
+}
+
+/// The hole's outline in the view: green where it will be cut, grey when not this time.
+pub fn draw(mut g: Gizmos, u: Res<crate::ui::UiState>) {
+    let Some(c) = u.model_cut.as_ref().filter(|c| c.why.is_none() && placing(&u)) else { return };
+    let col = if c.off { Color::srgba(0.7, 0.7, 0.7, 0.7) } else { Color::srgb(0.45, 0.95, 0.55) };
+    let mut strip: Vec<Vec3> = c.outline.iter().map(|p| Vec3::from_array(crate::scene::to_bevy(*p))).collect();
+    strip.push(strip[0]);
+    g.linestrip(strip, col);
+}
+
+/// Width and height by the outline, a line under the pointer on what the click will do, and the state for
+/// the `ui` command.
+pub fn overlay(mut contexts: bevy_egui::EguiContexts, u: Res<crate::ui::UiState>, mut actions: ResMut<crate::actions::Actions>) {
+    use crate::ui::theme;
+    let Ok(ctx) = contexts.ctx_mut() else { return };
+    offer_ui(ctx, &mut actions);
+    let Some(c) = u.model_cut.as_ref().filter(|_| placing(&u)) else { return };
+    let col = if c.why.is_some() { theme::WARN } else if c.off { theme::TEXT_DIM } else { egui::Color32::from_rgb(130, 220, 140) };
+    let mut shown = Vec::new();
+    let zoom = u.zoom.max(0.1);
+    let cursor = u.cursor.map(|c| egui::pos2(c.x / zoom, c.y / zoom));
+    if !u.over_ui {
+        for (i, (p, text)) in c.labels.iter().enumerate() {
+            let r = crate::ui::linelabel::paint(ctx, &format!("modelcut{i}"), *p, text.clone(), col, cursor);
+            shown.push([r.min.x, r.min.y, r.max.x, r.max.y]);
+        }
+        let note = match (&c.why, c.off) {
+            (Some(w), _) => format!("Проёма не будет: {w}"),
+            (None, true) => "Без проёма в этот раз".to_string(),
+            (None, false) => "Под моделью прорежется проём · Shift — без проёма".to_string(),
+        };
+        if let Some(cur) = cursor {
+            let r = crate::ui::linelabel::paint(ctx, "modelcut_note", egui::pos2(cur.x + 20.0, cur.y + 40.0), note, col, None);
+            theme::mark(ctx, "modelcut:note", r);
+        }
+    }
+    if actions.ui_report.is_object() {
+        actions.ui_report["model_cut"] = serde_json::json!({"outline": c.outline, "size": c.size, "off": c.off, "why": c.why, "labels": shown});
+    }
+}
+
+fn metres(units: f64) -> String {
+    format!("{} м ({} ед.)", format!("{:.2}", units / UNITS_PER_M).replace('.', ","), units.round())
+}
+
+/// Puts the new entity `id` in and cuts its opening, both in one undo step. `Ok(None)`: the model is in no
+/// wall, nothing done. `Err`: it is in one but cannot have a hole there; nothing done either.
+pub fn cut_with(world: &mut World, id: u64, e: &Ent) -> Result<Option<serde_json::Value>, String> {
+    let Some((pts, door)) = ent_corners(world, e) else { return Ok(None) };
+    let plan = {
+        let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+        let Some(cut) = find(b, ed, &pts, door)? else { return Ok(None) };
+        (cut.plan(b, ed)?, cut)
+    };
+    let (plan, cut) = plan;
+    apply(world, plan, vec![(id, Some(e.clone()))], "Модель с проёмом")?;
+    let s = cut.size();
+    Ok(Some(serde_json::json!({"brush": cut.brush, "lo": cut.lo, "hi": cut.hi, "size": s, "normal": cut.frame.n})))
+}
+
+/// A hole left behind by a model taken away or carried out of its wall, offered to be filled in.
+#[derive(Clone, Debug)]
+pub struct Offer {
+    pub brush: u64,
+    pub hole: usize,
+    pub text: String,
+}
+
+fn offer_cell() -> &'static std::sync::Mutex<Option<Offer>> {
+    static C: std::sync::Mutex<Option<Offer>> = std::sync::Mutex::new(None);
+    &C
+}
+
+const OWN: [&str; 2] = ["Модель с проёмом", "Проём под модель"];
+
+/// After each new step: a model that owned a hole and moved within its wall takes the hole along in the
+/// same step; one taken out of the wall or deleted leaves it, with an offer to fill it in. Waits while a
+/// mouse button is held, so a drag is followed once, when it ends.
+pub fn follow(world: &mut World, mut seen: Local<Option<u64>>) {
+    if world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.pressed(MouseButton::Left)) {
+        return;
+    }
+    let (branch, last) = {
+        let h = world.resource::<crate::editor::History>();
+        (h.branch, h.undo.last().map(|g| (g.label.clone(), g.changes.clone())))
+    };
+    if seen.replace(branch) == Some(branch) {
+        return;
+    }
+    // a new step: whatever was offered before may point at a hole that is no longer where it was
+    if let Ok(mut o) = offer_cell().lock() {
+        *o = None;
+    }
+    let Some((label, changes)) = last else { return };
+    if OWN.contains(&label.as_str()) {
+        return;
+    }
+    for c in changes {
+        let Some(before) = c.before.as_ref() else { continue };
+        let Some((old, door)) = ent_corners(world, before) else { continue };
+        let Some((brush, k)) = owned(world.resource::<Brushes>(), world.resource::<Editor>(), &old, door) else { continue };
+        let name = if door { "двери" } else { "модели" };
+        let after = c.after.as_ref().and_then(|e| ent_corners(world, e));
+        let Some((new, _)) = after else {
+            set_offer(Offer { brush, hole: k, text: format!("Проём от удалённой {name} остался в стене. Заделать его?") });
+            continue;
+        };
+        if old.iter().zip(new.iter()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)) {
+            continue;
+        }
+        let plan = {
+            let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+            let Some(w) = cutout::wall_of(b, ed, brush) else { continue };
+            let (w0, w1) = span(new.iter().map(|p| dot(w.frame.n, *p)));
+            if !pushed(w0, w1, w.frame.front, w.frame.back) {
+                set_offer(Offer { brush, hole: k, text: format!("{} вынесена из стены, проём остался. Заделать его?", if door { "Дверь" } else { "Модель" }) });
+                continue;
+            }
+            let (a, z) = hole_for(&w.frame, &new, door, w.bottom);
+            cutout::plan_replace(b, ed, brush, k, vec![a, [z[0], a[1]], z, [a[0], z[1]]], "Проём за моделью")
+        };
+        match plan.and_then(|p| apply(world, p, Vec::new(), "Проём за моделью")) {
+            Ok(_) => {
+                join_last_two(world);
+                *seen = Some(world.resource::<crate::editor::History>().branch);
+            }
+            Err(why) => crate::ui::toast(world, &format!("Проём остался на старом месте: {why}")),
+        }
+    }
+}
+
+fn set_offer(o: Offer) {
+    if let Ok(mut c) = offer_cell().lock() {
+        *c = Some(o);
+    }
+}
+
+/// The hole that followed its model is part of the model's own step: one undo takes back both.
+fn join_last_two(world: &mut World) {
+    let mut h = world.resource_mut::<crate::editor::History>();
+    if h.undo.len() < 2 {
+        return;
+    }
+    let g2 = h.undo.pop().unwrap();
+    let g1 = h.undo.last_mut().unwrap();
+    g1.changes.extend(g2.changes);
+    g1.solids.extend(g2.solids);
+    g1.heads.extend(g2.heads);
+    g1.world.extend(g2.world);
+    g1.forget.extend(g2.forget);
+    g1.shells.extend(g2.shells);
+}
+
+/// The offer to fill a hole a model left, over the bottom of the view.
+fn offer_ui(ctx: &egui::Context, actions: &mut crate::actions::Actions) {
+    use crate::ui::theme;
+    let Some(o) = offer_cell().lock().ok().and_then(|c| c.clone()) else { return };
+    let view = theme::work_rect();
+    let mut close = false;
+    egui::Area::new(egui::Id::new("modelcut_offer")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0)).constrain_to(view).show(ctx, |ui| {
+        egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+            ui.set_max_width(360.0);
+            ui.label(&o.text);
+            ui.horizontal(|ui| {
+                let yes = ui.button("Заделать");
+                theme::mark(ui.ctx(), "modelcut:fill", yes.rect);
+                let no = ui.button("Оставить");
+                theme::mark(ui.ctx(), "modelcut:keep", no.rect);
+                if yes.clicked() {
+                    actions.push(crate::actions::Action::Brush(crate::brushes::BrushReq { op: "cut_fill".into(), brush: Some(o.brush), side: Some(o.hole), ..Default::default() }));
+                    close = true;
+                }
+                close |= no.clicked();
+            });
+        });
+    });
+    if actions.ui_report.is_object() {
+        actions.ui_report["model_cut_offer"] = serde_json::json!({"text": o.text, "brush": o.brush, "hole": o.hole});
+    }
+    if close {
+        if let Ok(mut c) = offer_cell().lock() {
+            *c = None;
+        }
+    }
+}
+
+/// The card of «Под модель».
+pub fn options(ui: &mut egui::Ui, u: &mut crate::ui::UiState) {
+    crate::ui::cutpick::bar(ui, u, crate::build::Kind::Edit);
+    ui.label(crate::cmds::fill("{mouse:left} по двери, окну или другой модели, которая стоит в стене, — под ней прорежется проём точно по её размеру. У двери остаётся зазор, чтобы она открывалась, и проём идёт до пола."));
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new("Модель из каталога, поставленная прямо в стену, получает проём сразу. Shift при установке — без проёма. Выключить совсем — «Прорезать стену под дверь и окно» в настройках.").color(crate::ui::theme::TEXT_DIM));
+    if let Some(l) = &u.model_cut_last {
+        ui.add_space(4.0);
+        ui.colored_label(crate::ui::theme::WARN, l);
+    }
+}
+
+/// «Под модель»: the model under the pointer gets its opening, or the reason it cannot.
+pub fn click(world: &mut World) {
+    let ids = world.resource::<crate::ui::UiState>().overlay.hover.clone();
+    let id = ids.into_iter().find(|i| world.resource::<Editor>().doc.get(*i).is_some_and(|e| model_of(e).is_some()));
+    let said = match id {
+        None => Some(crate::cmds::fill("{mouse:left} по модели, которая стоит в стене")),
+        Some(id) => match cut_existing(world, id) {
+            Ok(_) => None,
+            Err(why) => Some(why),
+        },
+    };
+    world.resource_mut::<crate::ui::UiState>().model_cut_last = said;
+}
+
+/// The opening under a model already on the map, as its own step.
+pub fn cut_existing(world: &mut World, id: u64) -> Result<serde_json::Value, String> {
+    let e = world.resource::<Editor>().doc.get(id).cloned().ok_or("Такой вещи нет")?;
+    let (pts, door) = ent_corners(world, &e).ok_or("Это не модель, или она ещё не загрузилась")?;
+    let plan = {
+        let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+        if owned(b, ed, &pts, door).is_some() {
+            return Err("Под этой моделью проём уже есть".into());
+        }
+        let cut = find(b, ed, &pts, door)?.ok_or("Модель не стоит в стене — вдвиньте её в стену")?;
+        (cut.plan(b, ed)?, cut)
+    };
+    let (plan, cut) = plan;
+    apply(world, plan, Vec::new(), "Проём под модель")?;
+    world.resource_mut::<crate::editor::Selection>().ids = [id].into_iter().collect();
+    Ok(serde_json::json!({"brush": cut.brush, "lo": cut.lo, "hi": cut.hi, "size": cut.size()}))
+}
+
+/// What the port tells about a model: the hole its box needs and the hole of its wall it owns, if any.
+pub fn report(world: &mut World, id: u64) -> Result<serde_json::Value, String> {
+    let e = world.resource::<Editor>().doc.get(id).cloned().ok_or("no such entity")?;
+    let (pts, door) = ent_corners(world, &e).ok_or("not a model, or not loaded yet")?;
+    let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+    let need = find(b, ed, &pts, door);
+    let own = owned(b, ed, &pts, door);
+    let hole = own.and_then(|(brush, k)| cutout::wall_of(b, ed, brush).map(|w| (brush, k, cutout::bbox2(&w.holes[k]), w.frame.n, w.ids)));
+    Ok(serde_json::json!({
+        "door": door,
+        "corners": pts,
+        "need": need.as_ref().ok().and_then(|c| c.as_ref()).map(|c| serde_json::json!({"brush": c.brush, "lo": c.lo, "hi": c.hi, "normal": c.frame.n})),
+        "why": need.err(),
+        "owned": hole.map(|(brush, k, (lo, hi), n, ids)| serde_json::json!({"brush": brush, "hole": k, "lo": lo, "hi": hi, "normal": n, "wall": ids})),
+    }))
+}
+
+/// Writes a planned cut with entity changes in the same step.
+fn apply(world: &mut World, plan: Plan, ents: Vec<(u64, Option<Ent>)>, label: &str) -> Result<Vec<u64>, String> {
+    let (changes, mut keep) = {
+        let mut ed = world.resource_mut::<Editor>();
+        let mut changes: Vec<crate::brushes::SolidChange> = plan.remove.iter().map(|(id, o)| (*id, None, o.clone())).collect();
+        let mut made = plan.keep.clone();
+        for (t, o) in &plan.add {
+            let nid = ed.doc.alloc_id();
+            changes.push((nid, Some(crate::reshape::with_new_ids(t, nid, || ed.doc.alloc_id())), o.clone()));
+            made.push(nid);
+        }
+        (changes, made)
+    };
+    keep.sort_unstable();
+    let (made, _) = crate::brushes::apply_hand_edit_ents(world, label, changes, &keep, ents)?;
+    Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall() -> Frame {
+        // a wall along x, 16 thick, its front face toward -y
+        Frame { n: [0.0, -1.0, 0.0], t: [1.0, 0.0, 0.0], d: [0.0, -1.0, 0.0], front: 8.0, back: -8.0 }
+    }
+
+    fn boxed(lo: V3, hi: V3) -> [V3; 8] {
+        std::array::from_fn(|i| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }])
+    }
+
+    #[test]
+    fn a_door_on_the_floor_gets_room_round_it_and_no_sill() {
+        let (a, c) = hole_for(&wall(), &boxed([-26.0, -4.0, 1.0], [26.0, 4.0, 108.0]), true, 0.0);
+        assert_eq!((a, c), ([-28.0, 0.0], [28.0, 110.0]));
+    }
+
+    #[test]
+    fn a_window_keeps_its_own_outline_and_its_sill() {
+        let (a, c) = hole_for(&wall(), &boxed([-20.5, -4.0, 40.0], [20.5, 4.0, 88.2]), false, 0.0);
+        assert_eq!((a, c), ([-21.0, 40.0], [21.0, 89.0]));
+    }
+
+    #[test]
+    fn doors_are_known_by_class_or_name() {
+        assert!(is_door("prop_door_rotating", "models/props_c17/door01_left.mdl"));
+        assert!(is_door("prop_dynamic", "models/props_c17/door02_double.mdl"));
+        assert!(!is_door("prop_static", "models/props_c17/door01_frame.mdl"));
+        assert!(!is_door("prop_static", "models/props_c17/window001a.mdl"));
+    }
+}

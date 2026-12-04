@@ -684,7 +684,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
 }
 
 /// Where a Source point shows in the window, logical pixels.
-pub(super) fn screen_of(world: &mut World, p: [f64; 3]) -> Option<Vec2> {
+pub(crate) fn screen_of(world: &mut World, p: [f64; 3]) -> Option<Vec2> {
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
     let (cam, gt) = q.single(world).ok()?;
     cam.world_to_viewport(gt, Vec3::from_array(to_bevy(p))).ok()

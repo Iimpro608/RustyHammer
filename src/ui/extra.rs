@@ -183,6 +183,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.tool = Tool::ShapeCut;
         }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolModelCut => u.tool = Tool::ModelCut,
         Cmd::ToolCut => {
             let last = u.cut_kind;
             drop(u);
@@ -621,7 +622,7 @@ fn place_here(base_yaw: f32, jitter: (f32, f32), cat: Option<&Catalog>, m: &str,
         map.insert(key.into(), serde_json::Value::String(format!("{:.2}", scale)));
         kv = Some(map);
     }
-    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv }
+    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv, cut: None }
 }
 
 /// Fresh turn and size for the next varied placement.

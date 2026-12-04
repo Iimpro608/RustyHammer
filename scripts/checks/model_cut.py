@@ -1,0 +1,274 @@
+"""«Под модель», through real input: a door from the catalogue pointed at a wall of a room goes into the wall,
+its opening is drawn before the click with its width and height, and the click puts the door in with the hole
+under it, one undo step for both.
+
+- The hole is worked out here on its own from the door's box: across the wall the door's width and 2 units
+  each side, up to the door's top and 2 more, down to the bottom of the wall; the wall pieces leave exactly
+  that open, all through, and stay whole round it.
+- Ctrl+Z takes back door and hole together, Ctrl+Y puts both back.
+- The door dragged along the wall by its arrow takes its hole along in the same step; the old place is
+  closed.
+- Shift held while placing: the door goes in with no hole. «Под модель» on the card, a click on that door:
+  the hole is cut then.
+- A door pointed at a pillar narrower than itself: the reason is said before the click, and the click cuts
+  nothing.
+- Delete on a door with its hole: the editor offers to fill the hole; «Заделать» makes the wall whole.
+- Saved and opened again the hole is still the door's own; a draft build goes through the game's compilers
+  with no leak and the door is in the BSP.
+
+    WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> [WF_CUT_SCALE=1.25] python model_cut.py
+"""
+import glob, math, os
+import fixlib as F
+import freegeo as G
+from fixlib import check
+
+SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
+TAG = 'model_cut' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
+DOOR = 'models/props_c17/door01_left.mdl'
+GAP = 2
+
+
+# the view left of the card is narrower at the larger scales: the camera stands back so the same things fit
+BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
+
+
+def cam(e, pos, ang):
+    p, y = math.radians(ang[0]), math.radians(ang[1])
+    fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
+    e.call(cmd='camera', pos=[pos[k] - fwd[k] * 800 * BACK for k in range(3)], ang=ang)
+
+
+def px(e, *pts):
+    return e.call(cmd='house', op='screen', pts=[list(p) for p in pts])['px']
+
+
+def ui(e):
+    return e.call(cmd='ui')
+
+
+def text(e, i):
+    ok, r = e.try_call(cmd='brush', op='text', brush=i)
+    return r['text'] if ok else None
+
+
+def doors(e):
+    return sorted(x['id'] for x in e.call(cmd='list', model=DOOR)['entities'])
+
+
+def hole_of(e, d):
+    return e.call(cmd='brush', op='model_hole', ids=[d])
+
+
+def expected(corners, bottom):
+    """The hole a door with these corners needs in a wall along x: (u0, z0, u1, z1)."""
+    xs, zs = [p[0] for p in corners], [p[2] for p in corners]
+    z0 = math.floor(min(zs))
+    if z0 - bottom <= 4:
+        z0 = bottom
+    return (math.floor(min(xs) - GAP), z0, math.ceil(max(xs) + GAP), math.ceil(max(zs) + GAP))
+
+
+def solids(e):
+    ""Every block of the map as saved: {id: text}.""
+    r = e.call(cmd='save')
+    path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
+    return G.solids_of(open(path, encoding='utf-8', errors='replace').read())
+
+
+def wall_texts(e, ids):
+    return [t for t in (text(e, i) for i in ids) if t]
+
+
+def bottom_of(texts):
+    return min(p[2] for t in texts for p in G.corners(t)[0])
+
+
+def open_through(texts, u0, z0, u1, z1, y0, y1):
+    """Nothing solid inside the hole across the whole thickness, and solid just round it."""
+    inside = [(u0 + 1, z0 + 1), (u1 - 1, z0 + 1), ((u0 + u1) / 2, (z0 + z1) / 2), (u0 + 1, z1 - 1), (u1 - 1, z1 - 1)]
+    empty = not any(G.inside(t, [u, y, z]) for t in texts for (u, z) in inside for y in (y0 + 0.5, (y0 + y1) / 2, y1 - 0.5))
+    ring = [(u0 - 2, (z0 + z1) / 2), (u1 + 2, (z0 + z1) / 2), ((u0 + u1) / 2, z1 + 2)]
+    solid = all(any(G.inside(t, [u, (y0 + y1) / 2, z]) for t in texts) for (u, z) in ring)
+    return empty, solid
+
+
+exe = F.setup({'ui_scale': float(SCALE)})
+e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
+try:
+    e.new_map('mcut', size='small')
+    e.call(cmd='house', op='room', a=[-256, -256], b=[256, 256])
+    pillar = e.call(cmd='brush', op='box', lo=[400, -280, 0], hi=[432, -248, 192])['created']
+    e.key('Escape')
+    CAM = dict(pos=[60, -900, 140], ang=[4, 90])
+    cam(e, **CAM)
+    e.settle(10)
+    if e.rect('daylight:offer_no') is not None:
+        e.click('daylight:offer_no', frames=6)
+    before = solids(e)
+    u0 = e.status()['undo']
+
+    # ---------------------------------------------------------------- the door pointed at the south wall
+    e.call(cmd='tool', name='place', model=DOOR)
+    e.settle(10)
+    # the wall's outside face is the first thing the ray meets at y < -256
+    aim = px(e, (-40, -300, 60))[0]
+    hit = e.call(cmd='house', op='ray_at', pts=[aim])
+    e.inp({'move': [aim[0] + 8, aim[1] + 4]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
+    F.until(lambda: (ui(e).get('model_cut') or {}).get('labels'), 8)
+    g = ui(e).get('model_cut') or {}
+    check(g and g.get('why') is None and not g.get('off') and len(g.get('labels') or []) == 2, f'before the click the opening is drawn with its width and height: {g}')
+    w, h = (g.get('size') or [0, 0])
+    check(w > 40 and h > 90, f'it is a door-sized opening: {w} x {h}')
+    print(e.shot('a0_ghost'))
+    e.inp({'click': 'left'}, {'wait': 8}, frames=10)
+    F.until(lambda: len(doors(e)) == 1, 8)
+    ds = doors(e)
+    check(len(ds) == 1, f'the click put the door in: {ds}')
+    D = ds[0]
+    F.until(lambda: hole_of(e, D).get('owned'), 8)
+    r = hole_of(e, D)
+    own = r.get('owned') or {}
+    check(own, f'the wall has the door\'s own hole: {r}')
+    check(e.status()['undo'] == u0 + 1, f'door and hole are one step: {u0} -> {e.status()["undo"]}')
+    walls = wall_texts(e, own.get('wall') or [])
+    bottom = bottom_of(walls)
+    want = expected(r['corners'], bottom)
+    got = (own['lo'][0], own['lo'][1], own['hi'][0], own['hi'][1])
+    check(all(abs(a - b) < 1.01 for a, b in zip(want, got)), f'the hole is exactly the door\'s box with room round it, down to the floor: {got} vs {want}')
+    ys = [p[1] for t in walls for p in G.corners(t)[0]]
+    empty, solid = open_through(walls, *want, min(ys), max(ys))
+    check(empty, 'the hole is open right through the wall')
+    check(solid, 'and the wall round it is whole')
+    cy = sum(p[1] for p in r['corners']) / 8
+    check(min(ys) - 0.5 < cy < max(ys) + 0.5, f'the door stands in the wall\'s thickness: {cy:.1f} in {min(ys):.1f}..{max(ys):.1f}')
+    e.key('Escape', frames=6)
+    print(e.shot('a1_cut'))
+
+    # ---------------------------------------------------------------- one undo for both
+    e.call(cmd='tool', name='select')
+    e.settle(4)
+    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    e.settle(8)
+    check(doors(e) == [] and solids(e) == before, 'Ctrl+Z takes back the door and its hole together')
+    e.inp({'key_down': 'Control'}, {'key': 'Y'}, {'key_up': 'Control'}, frames=10)
+    e.settle(8)
+    check(doors(e) == [D] and hole_of(e, D).get('owned'), 'Ctrl+Y puts both back')
+
+    # ---------------------------------------------------------------- the door moved along the wall by its arrow
+    e.call(cmd='select', ids=[D])
+    e.call(cmd='tool', name='move')
+    e.settle(14)
+    hd = ui(e).get('handles') or {}
+    c, tx = hd.get('centre'), (hd.get('tips') or [None])[0]
+    u1 = e.status()['undo']
+    if check(c and tx, f'the move arrows are up: {hd}'):
+        p0 = [c[0] + (tx[0] - c[0]) * 0.85, c[1] + (tx[1] - c[1]) * 0.85]
+        n = math.hypot(tx[0] - c[0], tx[1] - c[1])
+        p1 = [p0[0] + (tx[0] - c[0]) / n * 70, p0[1] + (tx[1] - c[1]) / n * 70]
+        e.inp({'move': p0}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': p1, 'ms': 300}}, {'wait': 4}, {'release': 'left'}, frames=10)
+        F.until(lambda: e.status()['undo'] > u1 and (hole_of(e, D).get('owned') or {}).get('lo') != own['lo'], 8)
+        e.settle(6)
+    r2 = hole_of(e, D)
+    own2 = r2.get('owned') or {}
+    moved = sum(p[0] for p in r2['corners']) / 8 - sum(p[0] for p in r['corners']) / 8
+    check(abs(moved) > 8, f'the door went along the wall: {moved:.1f}')
+    walls2 = wall_texts(e, own2.get('wall') or [])
+    want2 = expected(r2['corners'], bottom)
+    got2 = (own2.get('lo', [0, 0])[0], own2.get('lo', [0, 0])[1], own2.get('hi', [0, 0])[0], own2.get('hi', [0, 0])[1])
+    check(own2 and all(abs(a - b) < 1.01 for a, b in zip(want2, got2)), f'its hole went with it: {got2} vs {want2}')
+    if walls2:
+        e2, s2 = open_through(walls2, *want2, min(ys), max(ys))
+        old_only = [want[0] + 1, want[1] + 1, want[2] - 1, want[3] - 1]
+        # the part of the old hole the door left is wall again
+        left = [x for x in (old_only[0], old_only[2]) if x < want2[0] or x > want2[2]]
+        closed = all(any(G.inside(t, [x, (min(ys) + max(ys)) / 2, (want[1] + want[3]) / 2]) for t in walls2) for x in left)
+        check(e2 and s2 and closed, f'open where the door is now, wall again where it was: {e2} {s2} {closed}')
+    check(e.status()['undo'] == u1 + 1, f'moving the door with its hole is one step: {u1} -> {e.status()["undo"]}')
+    print(e.shot('b0_moved'))
+    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    e.settle(8)
+    back = hole_of(e, D).get('owned') or {}
+    check(back.get('lo') == own['lo'] and back.get('hi') == own['hi'], f'one Ctrl+Z puts door and hole back where they were: {back}')
+    e.inp({'key_down': 'Control'}, {'key': 'Y'}, {'key_up': 'Control'}, frames=10)
+    e.settle(8)
+    e.key('Escape', frames=4)
+
+    # ---------------------------------------------------------------- Shift: no hole; then «Под модель» on it
+    cam(e, **CAM)
+    e.call(cmd='tool', name='place', model=DOOR)
+    e.settle(10)
+    aim = px(e, (150, -300, 60))[0]
+    n0 = len(solids(e))
+    e.inp({'move': aim}, {'wait': 4}, {'key_down': 'Shift'}, {'wait': 8}, frames=6)
+    g = ui(e).get('model_cut') or {}
+    check(g.get('off') is True, f'with Shift held the opening is shown as not this time: {g.get("off")}')
+    e.inp({'click': 'left'}, {'wait': 6}, {'key_up': 'Shift'}, frames=8)
+    F.until(lambda: len(doors(e)) == 2, 8)
+    D2 = [d for d in doors(e) if d != D]
+    check(len(D2) == 1 and not hole_of(e, D2[0]).get('owned') and len(solids(e)) == n0, 'Shift + click: the door goes in, the wall is not cut')
+    e.key('Escape', frames=4)
+    e.call(cmd='tool', name='cutout')
+    e.settle(6)
+    e.click('cutkind:tool.modelcut', frames=8)
+    print(e.shot('c0_card'))
+    if D2:
+        c2 = sum(p[0] for p in hole_of(e, D2[0])['corners']) / 8
+        q = px(e, (c2, -262, 60))[0]
+        u2 = e.status()['undo']
+        e.inp({'move': [q[0] + 6, q[1] + 4]}, {'wait': 4}, {'move': q}, {'wait': 8}, {'click': 'left'}, frames=10)
+        F.until(lambda: hole_of(e, D2[0]).get('owned'), 8)
+        check(hole_of(e, D2[0]).get('owned') and e.status()['undo'] == u2 + 1, f'«Под модель», a click on that door: its hole is cut, one step ({u2} -> {e.status()["undo"]})')
+        print(e.shot('c1_tool_cut'))
+
+    # ---------------------------------------------------------------- a pillar narrower than the door
+    e.call(cmd='tool', name='place', model=DOOR)
+    e.settle(10)
+    aim = px(e, (416, -280, 60))[0]
+    e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
+    F.until(lambda: (ui(e).get('model_cut') or {}).get('why'), 6)
+    g = ui(e).get('model_cut') or {}
+    check(g.get('why') and 'шире' in g['why'], f'pointed at a pillar narrower than itself the reason is said before the click: {g.get("why")}')
+    print(e.shot('d0_refused'))
+    pt = text(e, pillar)
+    e.inp({'click': 'left'}, {'wait': 6}, frames=8)
+    e.settle(6)
+    check(text(e, pillar) == pt, 'and the click cuts nothing')
+    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    e.key('Escape', frames=4)
+
+    # ---------------------------------------------------------------- Delete: the hole is offered to be filled
+    e.call(cmd='tool', name='select')
+    e.call(cmd='select', ids=D2[:1])
+    e.settle(6)
+    hole2 = hole_of(e, D2[0]).get('owned') if D2 else None
+    e.key('Delete', frames=8)
+    F.until(lambda: ui(e).get('model_cut_offer'), 6)
+    off = ui(e).get('model_cut_offer') or {}
+    check(off.get('text') and 'Заделать' in off['text'], f'deleting the door offers to fill its hole: {off}')
+    print(e.shot('e0_offer'))
+    e.click('modelcut:fill', frames=10)
+    e.settle(8)
+    if hole2:
+        t3 = [t for t in solids(e).values() if t]
+        u_mid = (hole2['lo'][0] + hole2['hi'][0]) / 2
+        check(any(G.inside(t, [u_mid, (min(ys) + max(ys)) / 2, 50]) for t in t3), '«Заделать»: the wall is whole where that door was')
+    check(hole_of(e, D).get('owned'), 'the other door keeps its hole')
+
+    # ---------------------------------------------------------------- saved, opened again, built
+    r = e.call(cmd='save')
+    path = (r.get('path') if isinstance(r, dict) else None) or e.status().get('map')
+    e.call(cmd='open', path=path)
+    e.wait_loaded()
+    F.until(lambda: hole_of(e, D).get('owned') if D in doors(e) else None, 15)
+    check(D in doors(e) and hole_of(e, D).get('owned'), 'opened again, the door still has its own hole')
+    cam(e, **CAM)
+    e.settle(8)
+    print(e.shot('f0_reopened'))
+    bsp = G.draft_build(e, F, check)
+    if bsp:
+        data = open(bsp, 'rb').read().lower()
+        check(DOOR.encode() in data, 'the door is in the BSP')
+finally:
+    e.stop()
+F.finish()

@@ -240,8 +240,8 @@ pub fn each(group: Group) -> impl Iterator<Item = &'static ToolDef> {
 pub fn lit(d: &ToolDef, tool: &Tool, mode: Option<&str>) -> bool {
     match holding(tool, mode) {
         Some(h) => merged(h.id) == d.id,
-        // the frame cut-out has no row of its own: it is a variant of «Проём / вырез»
-        None => d.id == "tool.cut" && *tool == Tool::Cutout,
+        // the frame cut-out and the cut under a model have no rows of their own: variants of «Проём / вырез»
+        None => d.id == "tool.cut" && matches!(tool, Tool::Cutout | Tool::ModelCut),
     }
 }
 

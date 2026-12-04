@@ -44,6 +44,8 @@ pub enum Origin {
 pub struct Vfs {
     map: HashMap<String, Src>,
     vpks: Vec<source_vpk::Vpk>,
+    /// Beside `vpks`: the VPK ships with Garry's Mod itself (see [`stock_vpk`]).
+    stock: Vec<bool>,
     pub roots: Vec<PathBuf>,
     pub vpk_paths: Vec<PathBuf>,
     pub gma_paths: Vec<PathBuf>,
@@ -97,6 +99,20 @@ fn safe_part(p: &str) -> bool {
     let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
     let numbered = (stem.starts_with("com") || stem.starts_with("lpt")) && stem.chars().count() == 4 && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c));
     !DEVICES.contains(&stem.as_str()) && !numbered
+}
+
+/// A VPK every Garry's Mod player has: the game's own two in garrysmod/, or one in sourceengine/ beside it. VPKs of
+/// other games the project mounts (Counter-Strike: Source and the like) are not: they are bought apart, and a game
+/// mounted here may be missing at a friend's.
+pub fn stock_vpk(p: &Path) -> bool {
+    let low = |s: Option<&std::ffi::OsStr>| s.map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let (dir, name) = (low(p.parent().and_then(|d| d.file_name())), low(p.file_name()));
+    let beside_game = p.parent().and_then(|d| d.parent()).is_some_and(|g| g.join("garrysmod").join("gameinfo.txt").is_file());
+    match dir.as_str() {
+        "garrysmod" => ["garrysmod_dir.vpk", "fallbacks_dir.vpk"].contains(&name.as_str()),
+        "sourceengine" => beside_game,
+        _ => false,
+    }
 }
 
 /// What the game itself shows: garrysmod/, its addon folders, then the game's and sourceengine's VPKs.
@@ -308,6 +324,7 @@ impl Vfs {
 
         let mut map: HashMap<String, Src> = HashMap::new();
         let mut vpks = Vec::new();
+        let mut stock = Vec::new();
         let mut kept_vpks = Vec::new();
         let mut gmas = Vec::new();
         let mut gma_titles = Vec::new();
@@ -330,6 +347,7 @@ impl Vfs {
                         }
                     }
                     vpks.push(v);
+                    stock.push(stock_vpk(p));
                     kept_vpks.push(p.clone());
                 }
                 Source::Gma(p) if gma_paths.get(gi) == Some(p) => {
@@ -348,7 +366,7 @@ impl Vfs {
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default(), library: Default::default() }
+        Self { map, vpks, stock, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default(), library: Default::default() }
     }
 
     pub fn set_borrowed(&self, roots: Vec<PathBuf>) {
@@ -490,6 +508,12 @@ impl Vfs {
         }
     }
 
+    /// The game's own copy of a file, past any addon that shadows it.
+    pub fn read_stock(&self, rel: &str) -> Option<Vec<u8>> {
+        let key = normalize(rel);
+        self.vpks.iter().zip(&self.stock).filter(|(_, s)| **s).find_map(|(v, _)| v.contains(&key).then(|| v.read(&key).ok()).flatten())
+    }
+
     /// Indexed files whose path starts with `prefix` (lowercase, forward slashes).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = self.map.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
@@ -554,8 +578,9 @@ impl Vfs {
         }
     }
 
-    /// Where a player gets the file from: `Base` for the game's own VPKs (every player has them), else the place
-    /// it is read from here — the project, an addon or a folder — with its size. None when it is nowhere.
+    /// Where a player gets the file from: `Base` for Garry's Mod's own VPKs (every player has them), else the place
+    /// it is read from here — the project, an addon, a folder, another game's VPK — with its size. None when it
+    /// is nowhere.
     pub fn source_of(&self, rel: &str) -> Option<Origin> {
         let key = normalize(rel);
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
@@ -566,12 +591,18 @@ impl Vfs {
             let bytes = self.lib_file(&key).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
             return Some(Origin::Own { from: format!("набор «{title}»"), bytes });
         }
-        // an addon here may shadow a game file; the player still has the game's own
-        if self.vpks.iter().any(|v| v.contains(&key)) {
+        // an addon here may shadow a game file; the player still has the game's own, and a map that packed the
+        // addon's copy would put it over the game's for everyone on the server
+        if self.vpks.iter().zip(&self.stock).any(|(v, s)| *s && v.contains(&key)) {
             return Some(Origin::Base);
         }
         Some(match self.map.get(&key)? {
-            Src::Vpk(_) => Origin::Base,
+            Src::Vpk(i) if self.stock[*i as usize] => Origin::Base,
+            Src::Vpk(i) => {
+                let p = &self.vpk_paths[*i as usize];
+                let from = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Origin::Own { from, bytes: self.vpks[*i as usize].entry(&key).map_or(0, |e| e.len()) }
+            }
             Src::Gma(i, _, len) => Origin::Own { from: self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), bytes: *len },
             Src::Loose(p) => {
                 let root = self.roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.as_os_str().len());
@@ -579,6 +610,13 @@ impl Vfs {
                 Origin::Own { from, bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
             }
         })
+    }
+
+    /// Folders that hold the game's own VPKs (garrysmod, sourceengine).
+    pub fn stock_dirs(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.vpk_paths.iter().zip(&self.stock).filter(|(_, s)| **s).filter_map(|(p, _)| p.parent().map(Path::to_path_buf)).collect();
+        v.dedup();
+        v
     }
 
     pub fn origin(&self, rel: &str) -> Option<String> {

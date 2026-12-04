@@ -551,6 +551,17 @@ fn search_text(it: &Item) -> String {
             text.push_str(&cmds::fill(s));
         }
     }
+    // the English words too: the query is typed in the interface language
+    if crate::lang::en() {
+        for part in [it.label, it.group.map_or("", |g| g.label()), cmds::def(it.cmd).words] {
+            text.push(' ');
+            text.push_str(&crate::lang::tr(part));
+        }
+        if let Some(e) = entry(it.id) {
+            text.push(' ');
+            text.push_str(&crate::lang::tr(e.about));
+        }
+    }
     text.to_lowercase()
 }
 
@@ -561,8 +572,9 @@ pub struct GuideUi {
     pub keys: bool,
     focus: bool,
     was_open: bool,
-    /// Every item with its searchable text, made once.
+    /// Every item with its searchable text, made once per interface language.
     texts: Vec<(Item, String)>,
+    texts_en: bool,
     /// The items the query finds, and the query they were found for.
     found: Vec<Item>,
     found_for: Option<String>,
@@ -570,8 +582,10 @@ pub struct GuideUi {
 
 impl GuideUi {
     fn found(&mut self) -> &[Item] {
-        if self.texts.is_empty() {
+        if self.texts.is_empty() || self.texts_en != crate::lang::en() {
+            self.texts_en = crate::lang::en();
             self.texts = items().into_iter().map(|it| (it, search_text(&it))).collect();
+            self.found_for = None;
         }
         if self.found_for.as_deref() != Some(self.query.as_str()) {
             let words = stems(&self.query);
@@ -730,7 +744,9 @@ fn group_head(ui: &mut egui::Ui, u: &UiState, g: Option<Group>) {
         Some(g) => (g.icon(), g.label(), g.about()),
         None => (Icon::Select, "Главное", "Выбрать и передвинуть то, что уже стоит"),
     };
-    ui.horizontal(|ui| {
+    // wrapping rows: a label in a plain horizontal row never wraps, and one longer than the window (English at
+    // 150 %) widens the window past the screen's edge
+    ui.horizontal_wrapped(|ui| {
         let (r, _) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
         icons::paint(ui.painter(), r, icon, theme::ACCENT, &u.icons);
         ui.label(egui::RichText::new(title).strong().size(16.0).color(theme::ACCENT));
@@ -755,7 +771,7 @@ fn card(ui: &mut egui::Ui, u: &UiState, it: &Item, s: &Settings, ready: bool, le
             let (r, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
             icons::paint(ui.painter(), r, it.icon, theme::TEXT, &u.icons);
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(it.label).strong().size(15.0));
                     let keys = take_keys(it, s);
                     if !keys.is_empty() {
@@ -781,7 +797,7 @@ fn card(ui: &mut egui::Ui, u: &UiState, it: &Item, s: &Settings, ready: bool, le
                     ui.add(egui::Label::new(theme::dim(cmds::fill(&e.keys.join(" · ")))).wrap());
                 }
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let b = ui
                         .add_enabled(ready, egui::Button::new(egui::RichText::new("Показать").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)))
                         .on_hover_text("Взять этот инструмент")

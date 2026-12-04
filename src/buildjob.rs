@@ -19,9 +19,9 @@ use crate::editor::{Editor, Selection};
 use crate::ui::theme;
 
 pub const MODES: [(&str, &str, &str); 3] = [
-    ("draft", "Черновик", "Быстрый свет без HDR и мягких теней, видимость по-быстрому. Проверить, как всё стоит и выглядит."),
+    ("draft", "Черновик", "Быстрый свет без HDR и мягких теней, видимость по-быстрому. Только проверить, как всё стоит, — друзьям такую карту не отдавать."),
     ("area", "Область", "Только кусок карты вокруг камеры или выбранного, запечатанный небом. Быстрый взгляд на одно место."),
-    ("full", "Полная", "Полный расчёт видимости и света — дольше всех, зато как в готовой карте. Перед выкладкой."),
+    ("full", "Полная", "Полный расчёт видимости и света, обычного и HDR, — дольше всех. Эту собирайте, чтобы играть и отдавать карту друзьям."),
 ];
 
 fn mode_label(m: &str) -> &'static str {
@@ -1014,6 +1014,53 @@ fn lost_words(lost: &[String]) -> String {
     )
 }
 
+/// What the build put into the map from addons, mounted folders and other games, with the files by addon on
+/// demand; what stayed out, and what a friend sees in its place.
+fn addons_said(ui: &mut egui::Ui, a: &Value) {
+    let count = |x: Option<&Value>| x.and_then(|x| x.as_u64()).unwrap_or(0);
+    let n = count(a.get("files")) as usize;
+    let from: Vec<&Value> = a.get("from").and_then(|x| x.as_array()).map(|v| v.iter().collect()).unwrap_or_default();
+    let left: Vec<&Value> = a.get("left").and_then(|x| x.as_array()).map(|v| v.iter().collect()).unwrap_or_default();
+    let s = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if n > 0 {
+        let text = format!(
+            "Из дополнений в карту положено: {} из {}, {}. У друга без этих дополнений карта будет выглядеть так же.",
+            crate::names::count(n, "файл", "файла", "файлов"),
+            crate::names::count(from.len(), "дополнения", "дополнений", "дополнений"),
+            crate::content::mb(count(a.get("bytes")))
+        );
+        let r = ui.add(egui::Label::new(theme::dim(text)).wrap());
+        theme::mark(ui.ctx(), "job:addons", r.rect);
+        let h = egui::CollapsingHeader::new(theme::dim("Какие файлы")).id_salt("job_addons_list").show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("job_addons_scroll").max_height(160.0).show(ui, |ui| {
+                const SHOWN: usize = 20;
+                for f in &from {
+                    let files: Vec<&str> = f.get("files").and_then(|x| x.as_array()).map(|v| v.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                    ui.label(egui::RichText::new(format!("«{}» — {}, {}", s(f, "title"), crate::names::count(files.len(), "файл", "файла", "файлов"), crate::content::mb(count(f.get("bytes"))))).size(12.5).color(theme::TEXT));
+                    for file in files.iter().take(SHOWN) {
+                        ui.label(theme::faint(*file));
+                    }
+                    if files.len() > SHOWN {
+                        ui.label(theme::faint(format!("и ещё {}", files.len() - SHOWN)));
+                    }
+                }
+            });
+        });
+        theme::mark(ui.ctx(), "job:addons:list", h.header_response.rect);
+    }
+    if !left.is_empty() {
+        let mut text = format!("Не положено в карту: {}.", crate::names::count(left.len(), "файл", "файла", "файлов"));
+        for l in left.iter().take(3) {
+            text += &format!("\n{} — {}. У друга будет {}.", s(l, "rel"), s(l, "why"), s(l, "see"));
+        }
+        if left.len() > 3 {
+            text += &format!("\nИ ещё {} — в «Подробностях».", left.len() - 3);
+        }
+        let r = ui.add(egui::Label::new(egui::RichText::new(text).color(theme::WARN).size(12.5)).wrap());
+        theme::mark(ui.ctx(), "job:addons:left", r.rect);
+    }
+}
+
 /// What happened to the map's .nav when the map was put into the game; true when it asks for a step.
 fn nav_words(nav: Option<&Value>) -> Option<(String, bool)> {
     let nav = nav.filter(|v| v.is_object())?;
@@ -1195,10 +1242,12 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 let r = ui.label(theme::dim(format!("Свои ресурсы в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
                 theme::mark(ui.ctx(), "job:own", r.rect);
             }
-            if let Some(n) = st.pak.as_ref().and_then(|p| p.get("workshop_files")).and_then(|n| n.as_u64()) {
-                let bytes = st.pak.as_ref().and_then(|p| p.get("workshop_bytes")).and_then(|n| n.as_u64()).unwrap_or(0);
-                let r = ui.label(theme::dim(format!("Модели мастерской в карте: {}, {}", crate::names::count(n as usize, "файл", "файла", "файлов"), crate::content::mb(bytes))));
-                theme::mark(ui.ctx(), "job:workshop", r.rect);
+            if let Some(a) = st.pak.as_ref().and_then(|p| p.get("addons")) {
+                addons_said(ui, a);
+            }
+            if matches!(job.mode.as_str(), "draft" | "area") {
+                let r = ui.add(egui::Label::new(egui::RichText::new("Это черновик: свет упрощён и без HDR. Чтобы играть и отдать карту друзьям, соберите «Полную».").color(theme::WARN).size(12.5)).wrap());
+                theme::mark(ui.ctx(), "job:draft", r.rect);
             }
             for (k, n) in st.notes.iter().enumerate() {
                 let r = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN).size(12.5)).wrap());
@@ -1225,6 +1274,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         copy = Some(format!("map {map}"));
                     }
                 });
+                if f.get("replaced").and_then(|x| x.as_bool()) == Some(true) {
+                    let text = format!("Карта в игре заменена новой. У кого уже есть прошлая {map}.bsp, пусть удалит её из папок garrysmod/maps и garrysmod/download/maps — иначе у них останется старая.");
+                    let r = ui.add(egui::Label::new(theme::dim(text)).wrap());
+                    theme::mark(ui.ctx(), "job:stale", r.rect);
+                }
                 if let Some((text, warn)) = nav_words(f.get("nav")) {
                     let r = ui.add(egui::Label::new(if warn { egui::RichText::new(text).color(theme::WARN).size(12.5) } else { theme::dim(text) }).wrap());
                     theme::mark(ui.ctx(), "job:nav", r.rect);
@@ -1262,7 +1316,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         });
         ui.horizontal(|ui| {
             if running {
-                let r = ui.button("Отменить");
+                let r = ui.button(crate::lang::tr_in("Отменить", "сборка").into_owned());
                 theme::mark(ui.ctx(), "build:cancel", r.rect);
                 if r.clicked() {
                     cancel = true;

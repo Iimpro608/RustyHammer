@@ -265,11 +265,7 @@ pub fn forget() {
 }
 
 fn plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
-    match (n % 10, n % 100) {
-        (1, h) if h != 11 => one,
-        (2..=4, h) if !(12..=14).contains(&h) => few,
-        _ => many,
-    }
+    crate::lang::plural(n, one, few, many)
 }
 
 /// Selected things, for the button that takes them; counted where the world is at hand.

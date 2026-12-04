@@ -51,3 +51,8 @@ opt-level = 3
 
 [profile.release]
 debug = false
+
+# epaint with one hook added (vendor/epaint/src/text/fonts.rs, set_text_hook): the interface language
+# rewrites text where egui lays it out
+[patch.crates-io]
+epaint = { path = "vendor/epaint" }

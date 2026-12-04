@@ -551,6 +551,17 @@ fn search_text(it: &Item) -> String {
             text.push_str(&cmds::fill(s));
         }
     }
+    // the English words too: the query is typed in the interface language
+    if crate::lang::en() {
+        for part in [it.label, it.group.map_or("", |g| g.label()), cmds::def(it.cmd).words] {
+            text.push(' ');
+            text.push_str(&crate::lang::tr(part));
+        }
+        if let Some(e) = entry(it.id) {
+            text.push(' ');
+            text.push_str(&crate::lang::tr(e.about));
+        }
+    }
     text.to_lowercase()
 }
 
@@ -561,8 +572,9 @@ pub struct GuideUi {
     pub keys: bool,
     focus: bool,
     was_open: bool,
-    /// Every item with its searchable text, made once.
+    /// Every item with its searchable text, made once per interface language.
     texts: Vec<(Item, String)>,
+    texts_en: bool,
     /// The items the query finds, and the query they were found for.
     found: Vec<Item>,
     found_for: Option<String>,
@@ -570,8 +582,10 @@ pub struct GuideUi {
 
 impl GuideUi {
     fn found(&mut self) -> &[Item] {
-        if self.texts.is_empty() {
+        if self.texts.is_empty() || self.texts_en != crate::lang::en() {
+            self.texts_en = crate::lang::en();
             self.texts = items().into_iter().map(|it| (it, search_text(&it))).collect();
+            self.found_for = None;
         }
         if self.found_for.as_deref() != Some(self.query.as_str()) {
             let words = stems(&self.query);

@@ -1579,8 +1579,8 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             shared().dialog_open = true;
             crate::bg::spawn(move || {
                 let r = rfd::FileDialog::new()
-                    .set_title("Добавить в ресурсы проекта")
-                    .add_filter("Картинки, модели, материалы, звуки", &["png", "jpg", "jpeg", "tga", "bmp", "mdl", "vmt", "vtf", "wav", "mp3", "ogg"])
+                    .set_title(crate::lang::tr("Добавить в ресурсы проекта"))
+                    .add_filter(crate::lang::tr("Картинки, модели, материалы, звуки"), &["png", "jpg", "jpeg", "tga", "bmp", "mdl", "vmt", "vtf", "wav", "mp3", "ogg"])
                     .pick_files();
                 *PICKED.lock().unwrap() = Some(r.unwrap_or_default());
             });
@@ -1611,11 +1611,11 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             shared().dialog_open = true;
             crate::bg::spawn(move || {
-                let d = rfd::FileDialog::new().set_title("Добавить набор");
+                let d = rfd::FileDialog::new().set_title(crate::lang::tr("Добавить набор"));
                 let r = if folder {
                     d.pick_folder().map(|p| vec![p])
                 } else {
-                    d.add_filter("Наборы: аддон .gma, пакет .vpk, архив .zip", &["gma", "vpk", "zip"]).pick_files()
+                    d.add_filter(crate::lang::tr("Наборы: аддон .gma, пакет .vpk, архив .zip"), &["gma", "vpk", "zip"]).pick_files()
                 };
                 *PICKED_PACKS.lock().unwrap() = Some(r.unwrap_or_default());
             });
@@ -1667,7 +1667,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
                     shared().dialog_open = true;
                     let name = format!("{}.zip", import::slug(&p.m.name));
                     crate::bg::spawn(move || {
-                        let r = rfd::FileDialog::new().set_title("Выгрузить набор одним файлом").set_file_name(&name).add_filter("Архив zip", &["zip"]).save_file();
+                        let r = rfd::FileDialog::new().set_title(crate::lang::tr("Выгрузить набор одним файлом")).set_file_name(&name).add_filter(crate::lang::tr("Архив zip"), &["zip"]).save_file();
                         *PICKED_EXPORT.lock().unwrap() = Some((id, r));
                     });
                 }
@@ -1692,7 +1692,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
                         return Ok(json!({"dialog": "waiting"}));
                     }
                     crate::bg::spawn(move || {
-                        let r = rfd::FileDialog::new().set_title("Отдать карту товарищу: куда положить файл").set_file_name(format!("{stem}.zip")).add_filter("Архив zip", &["zip"]).save_file();
+                        let r = rfd::FileDialog::new().set_title(crate::lang::tr("Отдать карту товарищу: куда положить файл")).set_file_name(format!("{stem}.zip")).add_filter(crate::lang::tr("Архив zip"), &["zip"]).save_file();
                         *PICKED_SHARE.lock().unwrap() = Some((whole_mine, r));
                     });
                 }
@@ -1745,7 +1745,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             shared().dialog_open = true;
             crate::bg::spawn(move || {
-                let r = rfd::FileDialog::new().set_title("Своя текстура из картинки").add_filter("Картинки", &["png", "jpg", "jpeg", "tga", "bmp"]).pick_files();
+                let r = rfd::FileDialog::new().set_title(crate::lang::tr("Своя текстура из картинки")).add_filter(crate::lang::tr("Картинки"), &["png", "jpg", "jpeg", "tga", "bmp"]).pick_files();
                 *PICKED.lock().unwrap() = Some(r.unwrap_or_default());
             });
             Ok(json!({"dialog": "open"}))

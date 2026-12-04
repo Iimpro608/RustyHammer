@@ -1262,7 +1262,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         });
         ui.horizontal(|ui| {
             if running {
-                let r = ui.button("Отменить");
+                let r = ui.button(crate::lang::tr_in("Отменить", "сборка").into_owned());
                 theme::mark(ui.ctx(), "build:cancel", r.rect);
                 if r.clicked() {
                     cancel = true;

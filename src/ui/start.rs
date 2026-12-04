@@ -316,7 +316,8 @@ struct CardOut {
 fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::Entry, rect: egui::Rect, k: usize, big: bool, selected: bool) -> CardOut {
     let exists = e.path.exists();
     let resp = ui.interact(rect, egui::Id::new(("recent_card", k)), egui::Sense::click());
-    theme::mark(ui.ctx(), format!("recent:{k}"), rect);
+    // a card half under the fold of the grid is marked by the part that shows
+    theme::mark(ui.ctx(), format!("recent:{k}"), rect.intersect(ui.clip_rect()));
     let hov = resp.hovered();
     let pic = if big { rect } else { egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), (rect.width() * 9.0 / 16.0).round())) };
     let p = ui.painter().clone();
@@ -725,11 +726,11 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
             .rect;
         top = r.bottom() + 18.0;
     }
-    let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), right.max);
+    // the corner line may reach under this side: then this side ends above it
+    let low = if gr.right() > right.left() { (vy - 18.0).min(right.bottom()) } else { right.bottom() };
+    let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low));
     if s.recent.is_empty() {
-        // the corner line may reach under this side on a narrow window
-        let low = if gr.right() > right.left() { vy - 14.0 } else { right.bottom() };
-        first_steps(ui, egui::Rect::from_min_max(right.min, egui::pos2(right.right(), low.min(right.bottom()))));
+        first_steps(ui, right);
     } else {
         recent_grid(ui, st, set, s, actions, right, busy, loading);
     }

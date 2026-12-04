@@ -118,6 +118,8 @@ pub enum Tool {
     Bevel,
     Cutout,
     ShapeCut,
+    /// «Под модель»: a click on a model standing in a wall cuts the opening under it.
+    ModelCut,
     Ladder,
     Decal,
 }
@@ -149,6 +151,7 @@ impl Tool {
             Tool::Clip => ("Резать", "{mouse:left} дважды по грани блока — линия разреза; мышь вверх-вниз — наклон; Enter — оставить обе части, {mouse:left} по части — убрать её"),
             Tool::Bevel => ("Срезать угол", "{mouse:drag} от ребра блока поперёк грани — на сколько срезать; {mouse:right} — отмена, Esc — хватит"),
             Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера; Ctrl — без сетки, {mouse:right} — отмена, Esc — хватит"),
+            Tool::ModelCut => ("Под модель", "{mouse:left} по двери, окну или другой модели, вдвинутой в стену — проём под неё; Esc — хватит"),
             Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; Enter — вырезать, Esc — отмена"),
             Tool::Ladder => ("Лестница", "{mouse:drag} по стене снизу вверх; {mouse:left} по модели лестницы — путь под неё; Esc — хватит"),
             Tool::Decal => ("Наклейка", "{mouse:left} по стене, полу или земле — положить картинку, {mouse:drag} — размер; кружок — повернуть; Esc — хватит"),
@@ -209,10 +212,10 @@ pub struct UiState {
     ghost: Option<(Entity, String)>,
     pub ghost_origin: Option<Vec3>,
     press: Option<Vec2>,
-    cursor: Option<Vec2>,
+    pub(crate) cursor: Option<Vec2>,
     /// Where the cursor ray meets the ground, with the surface normal.
     pub hit: Option<(Vec3, Vec3)>,
-    over_ui: bool,
+    pub(crate) over_ui: bool,
     typing: bool,
     /// The focused field gives up its focus on the next frame, so it writes what was typed.
     focus_drop: bool,
@@ -306,6 +309,10 @@ pub struct UiState {
     pub cut: cutout::CutUi,
     /// «Вырезать форму»: the outline on a block's face and what it gives.
     pub shape: shapecut::ShapeUi,
+    /// The opening the model in hand would get where it would go now.
+    pub model_cut: Option<crate::modelcut::Ghost>,
+    /// Why the last click of «Под модель» cut nothing.
+    pub model_cut_last: Option<String>,
     pub shape_refresh: bool,
     /// The way of «Проём / вырез» used last, by its id in [`cutpick::KINDS`].
     pub cut_kind: &'static str,
@@ -320,7 +327,7 @@ pub struct UiState {
     pub(crate) lift: lift::Lift,
     browser: browser::BrowserUi,
     card: card::CardUi,
-    overlay: overlay::Overlay,
+    pub(crate) overlay: overlay::Overlay,
     /// A pointer set over the control port; stands in for the mouse until released.
     settings_open: bool,
     /// Interface scale being dragged in settings, applied on release.
@@ -473,6 +480,8 @@ impl UiState {
             bevel: Default::default(),
             cut: Default::default(),
             shape: Default::default(),
+            model_cut: None,
+            model_cut_last: None,
             shape_refresh: false,
             cut_kind: "build.opening",
             ladder: Default::default(),
@@ -531,6 +540,8 @@ pub fn add(app: &mut App) {
         .add_systems(Update, cutout::draw.after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, shapecut::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, shapecut::draw.after(actions::run_actions))
+        .add_systems(EguiPrimaryContextPass, crate::modelcut::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
+        .add_systems(Update, (crate::modelcut::draw, crate::modelcut::follow).after(actions::run_actions))
         .insert_gizmo_config(cutline::OverBlocks, GizmoConfig { depth_bias: -1.0, ..default() })
         .add_systems(EguiPrimaryContextPass, cutline::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(Update, cutline::draw.after(actions::run_actions))
@@ -1751,7 +1762,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let gizmo_busy = world.resource::<UiState>().hd.busy();
-    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
+    let want_hover = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate | Tool::Vertex | Tool::ModelCut) && !gizmo_busy && !world.resource::<UiState>().grips.busy() && !buttons.pressed(MouseButton::Right);
     if tool != Tool::Block && world.resource::<UiState>().block_seen {
         world.resource_mut::<UiState>().block_seen = false;
     }
@@ -1863,23 +1874,33 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             }
             let vary = world.resource::<Settings>().place_vary && place_model.is_some();
             let (jy, js) = if vary { world.resource::<UiState>().extra.jitter } else { (0.0, 1.0) };
-            let yaw = (world.resource::<UiState>().place_yaw + jy).rem_euclid(360.0);
+            let mut yaw = (world.resource::<UiState>().place_yaw + jy).rem_euclid(360.0);
             let mut ghost_origin = None;
+            let want_cut = world.resource::<Settings>().cut_for_models && !shift;
             if let (Some(p), Some(m)) = (origin, &place_model) {
                 let info = world.resource::<Lib>().models.get(m).map(|r| r.info.clone());
                 if let Some(info) = info {
                     let mut o = Vec3::new(p.x, p.y + info.rest_lift - info.min.y * js, p.z);
+                    // pointed at a wall, a model to get its opening goes into the wall, turned across it
+                    let seat = hit.filter(|_| want_cut && !kitbar::building()).and_then(|(hp, n)| crate::modelcut::seat(world, hp, n, info.min, info.max, js, yaw, crate::modelcut::is_door("", m)));
+                    if let Some((so, sy)) = seat {
+                        o = so;
+                        yaw = sy;
+                    }
                     // a kit piece lands flush against the pieces around it; Ctrl puts it down freely
                     let rot = scene::angles_to_quat(0.0, yaw, 0.0);
                     let (lo, hi) = crate::pick::transform_aabb(&Mat4::from_scale_rotation_translation(Vec3::splat(js), rot, o), info.min, info.max);
                     let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
-                    } else if info.rest_lift > 0.0 {
+                    } else if info.rest_lift > 0.0 && seat.is_none() {
                         o.y += crate::ground::flat_rest(world, lo, hi, p.y, &HashSet::new()) - p.y;
                     }
                     crate::kit::set_last(kit);
                     ghost_origin = Some(o);
+                    let tf = Transform::from_translation(o).with_rotation(rot).with_scale(Vec3::splat(js));
+                    let g = crate::modelcut::ghost(world, m, &tf, info.min, info.max, want_cut);
+                    world.resource_mut::<UiState>().model_cut = g;
                     if let Some((g, _)) = world.resource::<UiState>().ghost.clone() {
                         world.entity_mut(g).insert((Transform::from_translation(o).with_rotation(scene::angles_to_quat(0.0, yaw, 0.0)).with_scale(Vec3::splat(js)), Visibility::Inherited));
                     }
@@ -1896,6 +1917,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     world.entity_mut(g).insert(Visibility::Hidden);
                 }
             }
+            if ghost_origin.is_none() || place_model.is_none() {
+                world.resource_mut::<UiState>().model_cut = None;
+            }
+            let cut_now = place_model.is_some() && want_cut;
             world.resource_mut::<UiState>().ghost_origin = ghost_origin;
             let clicked = buttons.just_pressed(MouseButton::Left) && !over_ui;
             // a model just taken from the catalogue loads for a few frames: a click before its ghost shows is
@@ -1941,6 +1966,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                             color: None,
                             brightness: None,
                             kv: scale_kv,
+                            cut: Some(cut_now),
                         },
                         None => {
                             let n = hit.map_or(Vec3::Y, |h| h.1);
@@ -2158,6 +2184,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         Tool::Cutout => {
             world.resource_mut::<UiState>().ghost_origin = None;
             cutout::viewport(world, ray, over_ui, &buttons, ctrl);
+        }
+        Tool::ModelCut => {
+            world.resource_mut::<UiState>().ghost_origin = None;
+            if buttons.just_pressed(MouseButton::Left) && !over_ui {
+                crate::modelcut::click(world);
+            }
         }
         Tool::ShapeCut => {
             world.resource_mut::<UiState>().ghost_origin = None;
@@ -3396,7 +3428,7 @@ fn ui_system(
                 theme::rule(ui);
                 if in_mode {
                     // the frame cut-out has no row of its own: it lights «Проём / вырез»
-                    let row = toolgroups::holding(&t, mode).map(|d| d.id).or((t == Tool::Cutout).then_some("tool.cut"));
+                    let row = toolgroups::holding(&t, mode).map(|d| d.id).or(matches!(t, Tool::Cutout | Tool::ModelCut).then_some("tool.cut"));
                     modebar::strip(ui, set, work, simple, &mut u.mode_more, row, h, ready, &mut run, &mut u.tg.mode_req);
                 } else {
                     for g in &groups {
@@ -4539,6 +4571,12 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
             frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 shapecut::options(ui, u, actions)
+            });
+        }
+        Tool::ModelCut => {
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                crate::modelcut::options(ui, u)
             });
         }
         Tool::Clip => {

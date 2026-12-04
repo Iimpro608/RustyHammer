@@ -253,6 +253,10 @@ pub enum Action {
         brightness: Option<f32>,
         #[serde(default)]
         kv: Option<Map<String, Value>>,
+        /// A model pushed into a wall gets its opening in the same step (`modelcut`). Requests from outside
+        /// leave walls alone unless they ask.
+        #[serde(default)]
+        cut: Option<bool>,
     },
     Hide {
         #[serde(default)]
@@ -2182,7 +2186,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::mechcount::tidy(world)?;
             Ok(r)
         })(),
-        Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv } => (|| {
+        Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv, cut } => (|| {
             let at_bevy = match pos {
                 Some(p) => Vec3::from_array(to_bevy32(p)),
                 None => view_ground(world).ok_or("the view centre does not point at the ground")?,
@@ -2222,7 +2226,25 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
             }
             let id = world.resource_mut::<Editor>().doc.alloc_id();
-            edited(world, "Новая вещь", vec![(id, Some(e.clone()))])?;
+            // pushed into a wall: the model and its opening are one step
+            let mut refused = None;
+            let opened = if cut == Some(true) && !ground && model.is_some() {
+                match crate::modelcut::cut_with(world, id, &e) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        refused = Some(why);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if opened.is_none() {
+                edited(world, "Новая вещь", vec![(id, Some(e.clone()))])?;
+            }
+            if let Some(why) = &refused {
+                crate::ui::toast(world, &format!("Проём не прорезан: {why}"));
+            }
             // only a prop is set down; the step is part of the same undo
             if ground && model.is_some() {
                 let skip: HashSet<u64> = [id].into_iter().collect();
@@ -2247,7 +2269,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             world.resource_mut::<Selection>().ids = [id].into_iter().collect();
             let e = get_ent(world, id);
-            Ok(json!({"id": id, "entity": ent_json(id, &e, world)}))
+            Ok(json!({"id": id, "entity": ent_json(id, &e, world), "opening": opened, "refused": refused}))
         })(),
         Action::Hide { ids } => (|| {
             let ids = target_ids(world, &ids)?;

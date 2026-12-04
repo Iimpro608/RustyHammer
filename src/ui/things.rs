@@ -585,6 +585,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         color: None,
         brightness: None,
         kv: Some(kv),
+        cut: None,
     });
 }
 

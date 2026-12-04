@@ -22,6 +22,7 @@ pub static KINDS: &[Kind] = &[
     Kind { id: "tool.cutout", label: "Рамкой", icon: Icon::CutFrame, tip: "Растяните рамку на стене от угла до угла: прямоугольник, арка, круг или овал насквозь. Здесь же «Вычесть» — дыра по блоку своей формы", cmd: Cmd::ToolCutout, mode: None },
     Kind { id: "tool.hole", label: "Отверстие", icon: Icon::Hole, tip: "Круглое, квадратное или арка от середины, насквозь или на глубину; на любой грани блока", cmd: Cmd::ToolHole, mode: Some("hole") },
     Kind { id: "tool.shapecut", label: "Своя форма", icon: Icon::ShapeCut, tip: "Нарисуйте форму на грани блока — по углам или готовую — и вырежьте дыру или оставьте от блока только её", cmd: Cmd::ToolShapeCut, mode: Some("shape") },
+    Kind { id: "tool.modelcut", label: "Под модель", icon: Icon::ModelCut, tip: "Дверь, окно или другая модель, вдвинутая в стену, получает проём точно под себя. Модель из каталога, поставленная в стену, получает его сразу", cmd: Cmd::ToolModelCut, mode: None },
 ];
 
 /// The way in hand, if the tool is one of them.
@@ -29,6 +30,7 @@ pub fn now(tool: &Tool, build: crate::build::Kind, hole: bool) -> Option<&'stati
     match tool {
         Tool::Build if build == crate::build::Kind::Opening => Some("build.opening"),
         Tool::Cutout => Some("tool.cutout"),
+        Tool::ModelCut => Some("tool.modelcut"),
         Tool::ShapeCut => Some(if hole { "tool.hole" } else { "tool.shapecut" }),
         _ => None,
     }

@@ -19,8 +19,11 @@ install_copy()
 for d in (W + '/packs', W + '/out', W + '/autosave', W + '/lad'):
     shutil.rmtree(d, ignore_errors=True)
 vmf = make_map()
-spot_png = png(f'{FILES}/Пятно.png', 128, 128, lambda x, y: (250, 250, 250) if (x - 64) ** 2 + (y - 30) ** 2 < 13 ** 2 else (35, 40, 45))
-HEAD = dict(pos=[60, 256, 128], ang=[0, 0])
+# a big spot near the top, a small one to its right (the picture's +u) and a middle one below it (+v): from them a
+# frame tells which way the picture lies on the wall (a wall may show it mirrored, as the game does too)
+# all three within a third of the picture: the same spot of the next repeat is always farther
+MARKS = ((64, 30, 13), (100, 30, 6), (64, 64, 9))
+spot_png = png(f'{FILES}/Пятно.png', 128, 128, lambda x, y: (250, 250, 250) if any((x - a) ** 2 + (y - b) ** 2 < r * r for a, b, r in MARKS) else (35, 40, 45))
 
 
 def wait(pred, what, timeout=60):
@@ -66,7 +69,7 @@ def card_fits(ed, where):
 
 
 def spots(path, box):
-    """Centres of the bright blobs inside `box` of a frame (step 2 grid, 4-connected)."""
+    """Bright blobs inside `box` of a frame (step 2 grid, 4-connected): (x, y, size)."""
     rows = png_rows(path)
     x0, y0, x1, y1 = [int(v) for v in box]
     vals = [rows[y][x] for y in range(y0, y1, 2) for x in range(x0, x1, 2)]
@@ -83,42 +86,72 @@ def spots(path, box):
                 if n in on:
                     on.remove(n)
                     stack.append(n)
-        if len(xs) > 6:
-            out.append((sum(xs) / len(xs), sum(ys) / len(ys)))
+        if len(xs) > 4:
+            out.append((sum(xs) / len(xs), sum(ys) / len(ys), len(xs)))
     return out
 
 
+def marks(found, centre):
+    """The big spot nearest the middle, and the small and middle ones of the same picture beside it."""
+    if not found:
+        return None
+    top = max(s[2] for s in found)
+    big = [s for s in found if s[2] > 0.7 * top]
+    mid = [s for s in found if 0.3 * top < s[2] <= 0.7 * top]
+    small = [s for s in found if s[2] <= 0.3 * top]
+    if not (big and mid and small):
+        return None
+    b = min(big, key=lambda s: math.dist(s[:2], centre))
+    u = min(small, key=lambda s: math.dist(s[:2], b[:2]))
+    v = min(mid, key=lambda s: math.dist(s[:2], b[:2]))
+    return b[:2], (u[0] - b[0], u[1] - b[1]), (v[0] - b[0], v[1] - b[1])
+
+
 def follow(ed, name, box, centre):
-    """The spot nearest the middle in one frame and where it is in a frame a moment later."""
-    for attempt in range(5):
-        ed.shot(f'{name}_a{attempt}')
+    """The big spot and the picture's axes in one frame, where that spot is a moment later, and the axes then."""
+    for attempt in range(6):
+        pa = ed.shot(f'{name}_a{attempt}')
         t0 = time.time()
         time.sleep(0.4)
-        ed.shot(f'{name}_b{attempt}')
+        pb = ed.shot(f'{name}_b{attempt}')
         dt = time.time() - t0
-        a = spots(f'{SHOTS}/{tag}_{name}_a{attempt}.png', box)
-        b = spots(f'{SHOTS}/{tag}_{name}_b{attempt}.png', box)
+        a = marks(spots(pa, box), centre)
+        b = spots(pb, box)
         if not a or not b:
             continue
-        pa = min(a, key=lambda p: math.dist(p, centre))
-        pb = min(b, key=lambda p: math.dist(p, pa))
+        top = max(s[2] for s in b)
+        nb = min((s[:2] for s in b if s[2] > 0.7 * top), key=lambda p: math.dist(p, a[0]))
         # a spot that wrapped round the wall between the frames is a different one: look again
-        if 1.5 < math.dist(pa, pb) < (box[2] - box[0]) / 4:
-            return pa, pb, dt
+        if 1.5 < math.dist(a[0], nb) < (box[2] - box[0]) / 4:
+            return a, nb, dt, marks(b, centre)
     return None
-
 
 def drawn_box(ed):
     v = ed.view()
-    return (v[0] + 4, v[1] + 4, v[2] - 4, v[3] - 4), ((v[0] + v[2]) / 2, (v[1] + v[3]) / 2)
+    # the wall fills the view at this camera; the key hints and messages lie over its lower part
+    return (v[0] + 20, v[1] + 60, v[2] - 20, v[1] + 480), ((v[0] + v[2]) / 2, v[1] + 270)
 
 
 def head(ed):
     ed.key('Escape', frames=4)
     ed.key('Escape', frames=4)
     ed.call(cmd='select', ids=[])
-    ed.call(cmd='camera', **HEAD)
-    ed.settle(12)
+    # the message about the made texture fades
+    time.sleep(4)
+    # nearest place from which the picture's three spots are seen whole: how large the picture lies on the wall
+    # is the face's business, not this check's
+    # the build tool's bar lies over the top of the view: back to «Двигать»
+    ed.key('q', frames=6)
+    # near enough that the dark wall fills the view (bricks around would read as spots), far enough for all three
+    for x in (430, 400, 370, 340, 300):
+        ed.call(cmd='camera', pos=[x, 256, 128], ang=[0, 0])
+        ed.settle(12)
+        box, centre = drawn_box(ed)
+        found = spots(ed.shot(f'head_{x}'), box)
+        if marks(found, centre):
+            print(f'  the camera stands at x={x}')
+            return
+    print('  the picture\'s spots were not found from any place')
 
 
 def open_edit(ed):
@@ -139,7 +172,6 @@ if __name__ == '__main__':
         check(fi.get('selected') == 1, f'the +x wall face is picked: {fi.get("material")}')
         ed.drop(spot_png)
         ed.wait_rect('card:create')
-        card_click(ed, 'card:fit:fit')
         card_click(ed, 'card:motion:flow')
         card_click(ed, 'card:motion:right')
         ed.settle(4)
@@ -157,8 +189,10 @@ if __name__ == '__main__':
         f = follow(ed, '2_flow', box, centre)
         check(f is not None, 'the spot moves between two frames')
         if f:
-            (ax, ay), (bx, by), dt = f
-            check(bx - ax > abs(by - ay), f'the spot is seen going right: ({ax:.0f},{ay:.0f}) → ({bx:.0f},{by:.0f}) in {dt:.2f} s')
+            ((ax, ay), u, _), (bx, by), dt, _ = f
+            # «вправо» is towards the picture's right edge, wherever the wall shows that edge
+            along = ((bx - ax) * u[0] + (by - ay) * u[1]) / max(math.hypot(*u), 1e-6)
+            check(along > 0.8 * math.dist((ax, ay), (bx, by)), f"the spot goes towards the picture's right edge: ({ax:.0f},{ay:.0f}) → ({bx:.0f},{by:.0f}) in {dt:.2f} s, its +u on screen {u[0]:+.0f},{u[1]:+.0f}")
 
         card = open_edit(ed)
         check(card['motion'].get('kind') == 'flow', f'the card opened again flows: {card["motion"]}')
@@ -175,11 +209,17 @@ if __name__ == '__main__':
         f = follow(ed, '4_spin', box, centre)
         check(f is not None, 'the turning spot moves between two frames')
         if f:
-            (ax, ay), (bx, by), dt = f
-            # screen y runs down: a clockwise turn is a growing atan2
-            turn = math.degrees(math.atan2(by - centre[1], bx - centre[0]) - math.atan2(ay - centre[1], ax - centre[0]))
-            turn = (turn + 180) % 360 - 180
-            check(turn > 2, f'the spot turns clockwise about the middle of the wall: {turn:+.1f}° in {dt:.2f} s')
+            ((ax, ay), u, v), (bx, by), dt, later = f
+            # the picture's own +u arrow, not one spot: a plain flow moves a spot round any point but never turns
+            # the arrow. Screen y runs down, so a clockwise turn grows atan2. A wall that shows the picture mirrored
+            # turns it the other way on screen, as the game does: clockwise is as the picture is seen on the card
+            mirrored = u[0] * v[1] - u[1] * v[0] < 0
+            check(later is not None, "the picture's axes are found again a moment later")
+            if later:
+                u2 = later[1]
+                turn = math.degrees(math.atan2(u2[1], u2[0]) - math.atan2(u[1], u[0]))
+                turn = (turn + 180) % 360 - 180
+                check((-turn if mirrored else turn) > 2, f'the picture turns clockwise as it lies: its +u arrow {turn:+.1f}° on screen in {dt:.2f} s, mirrored on this wall: {mirrored}')
         ed.ctrl('s', frames=10)
         wait(lambda: ed.unsaved() is False, 'saved')
     finally:

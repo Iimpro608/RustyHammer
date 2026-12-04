@@ -134,6 +134,11 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
 
 /// Reads `materials/<name>.vmt` and follows `patch` includes. Returns the shader block.
 fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
+    load_raw(vfs, path, depth).map(|(s, p)| (s, for_this_hardware(p)))
+}
+
+/// The shader block with patches applied, DirectX blocks still as written.
+fn load_raw(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     if depth > 8 {
         return None;
     }
@@ -144,18 +149,40 @@ fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     let shader = root.key.to_ascii_lowercase();
     if shader == "patch" {
         let inc = root.get("include")?;
-        let (sh, mut params) = load_vmt(vfs, &normalize(inc), depth + 1)?;
-        for sect in ["insert", "replace"] {
-            if let Some(b) = root.block(sect) {
-                for n in b.children() {
-                    params.retain(|p| !p.key.eq_ignore_ascii_case(&n.key));
-                    params.push(n.clone());
-                }
+        let (sh, mut params) = load_raw(vfs, &normalize(inc), depth + 1)?;
+        apply_patch(&mut params, &root);
+        return Some((sh, params));
+    }
+    Some((shader, root.children().to_vec()))
+}
+
+/// A patch as the game applies it: `insert` sets a key, adding it when missing; `replace` changes only keys the
+/// included material has.
+fn apply_patch(params: &mut Vec<Node>, patch: &Node) {
+    if let Some(b) = patch.block("insert") {
+        merge(params, b.children(), true);
+    }
+    if let Some(b) = patch.block("replace") {
+        merge(params, b.children(), false);
+    }
+}
+
+/// A block of a patch onto the material's: a block meets a block key by key (vbsp patches one line of a DirectX
+/// block and leaves the rest), a line takes the place of the line.
+fn merge(params: &mut Vec<Node>, with: &[Node], add: bool) {
+    for n in with {
+        let mut found = false;
+        for p in params.iter_mut().filter(|p| p.key.eq_ignore_ascii_case(&n.key)) {
+            found = true;
+            match (&mut p.value, &n.value) {
+                (kv::Value::Block(mine), kv::Value::Block(theirs)) => merge(mine, theirs, add),
+                _ => *p = n.clone(),
             }
         }
-        return Some((sh, for_this_hardware(params)));
+        if !found && add {
+            params.push(n.clone());
+        }
     }
-    Some((shader, for_this_hardware(root.children().to_vec())))
 }
 
 /// The DirectX level the editor draws as: today's cards run the dx9 path with shader model 2.0b and up.
@@ -217,6 +244,16 @@ pub fn vtf_path(name: &str) -> String {
     let n = normalize(name);
     let n = n.strip_suffix(".vtf").unwrap_or(&n).to_string();
     if n.starts_with("materials/") { format!("{n}.vtf") } else { format!("materials/{n}.vtf") }
+}
+
+/// A material as the game reads it here: its shader and parameters, patches followed and DirectX blocks resolved.
+pub fn expanded(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_vmt(vfs, &vmt_path(name), 0)
+}
+
+/// A material with its patches applied and its blocks for other DirectX levels kept: to be written out again.
+pub fn as_written(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw(vfs, &vmt_path(name), 0)
 }
 
 /// One parameter of a material, as written (patches and includes followed).
@@ -322,6 +359,23 @@ mod tests {
         assert_eq!(get("$basetexture").as_deref(), Some("Models/a_noalpha"));
         assert_eq!(get("$bumpmap").as_deref(), Some("a_normal"));
         assert_eq!((dx_test(">=dx90"), dx_test("<dx90"), dx_test("dx95"), dx_test("$color")), (Some(true), Some(false), Some(true), None));
+    }
+
+    #[test]
+    fn a_patch_inserts_and_replaces_as_the_game_does() {
+        let mut params = kv::parse("\"LightmappedGeneric\" { \"$basetexture\" \"a\" \"$envmap\" \"env_cubemap\" }")[0].children().to_vec();
+        let patch = kv::parse("\"patch\" { \"include\" \"materials/x.vmt\" \"insert\" { \"$envmaptint\" \".5 .5 .5\" } \"replace\" { \"$envmap\" \"maps/m/c\" \"$bumpmap\" \"a_normal\" } }");
+        apply_patch(&mut params, &patch[0]);
+        assert_eq!(value(&params, "$envmaptint").as_deref(), Some(".5 .5 .5"));
+        assert_eq!(value(&params, "$envmap").as_deref(), Some("maps/m/c"));
+        // replace changes only what the included material has
+        assert_eq!(value(&params, "$bumpmap"), None);
+        // one line of a DirectX block patched, its other lines kept
+        let mut params = kv::parse("\"LightmappedGeneric\" { \">=dx90\" { \"$envmap\" \"env_cubemap\" \"$detail\" \"d\" } }")[0].children().to_vec();
+        let patch = kv::parse("\"patch\" { \"replace\" { \">=dx90\" { \"$envmap\" \"maps/m/c\" } } }");
+        apply_patch(&mut params, &patch[0]);
+        let b = params.iter().find(|n| n.key == ">=dx90").unwrap();
+        assert_eq!((b.get("$envmap"), b.get("$detail")), (Some("maps/m/c"), Some("d")));
     }
 
     fn read(text: &str) -> Vec<Node> {

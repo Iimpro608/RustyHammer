@@ -478,7 +478,7 @@ fn connected(world: &mut World) {
             Mode::Accounts => format!("С сервера «{}»", if c.server_name.is_empty() { c.addr.clone() } else { c.server_name.clone() }),
             Mode::Code => format!("Из комнаты «{}»", c.map_name.trim_end_matches(".vmf")),
         };
-        (c.content_key(), c.outbox(), title, format!("общая правка, {}", c.addr))
+        (c.content_key(), c.outbox(), title, format!("Онлайн, {}", c.addr))
     };
     let vfs = world.get_resource::<Lib>().map(|l| l.vfs.clone());
     let mut x = world.resource_mut::<Xfer>();
@@ -1138,10 +1138,12 @@ fn list_window(world: &mut World, ctx: &egui::Context) {
         rows.iter().filter(|e| e.refused.is_none() && seen.insert(e.hash.clone())).map(|e| e.bytes).sum()
     };
     let height = (ctx.content_rect().height() - 220.0).clamp(120.0, 520.0);
-    let r = egui::Window::new("Общее содержимое карты").id(egui::Id::new("content_list")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(560.0).max_width(ctx.content_rect().width() - 40.0).show(ctx, |ui| {
-        ui.set_max_width(560.0);
+    // a large interface in a small window leaves less than 560 points: the list keeps inside the screen with its frame
+    let width = (ctx.content_rect().width() - 60.0).clamp(240.0, 560.0);
+    let r = egui::Window::new("Общее содержимое карты").id(egui::Id::new("content_list")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(width).max_width(width).show(ctx, |ui| {
+        ui.set_max_width(width);
         let head = if !live {
-            "Подключитесь к общей правке, чтобы увидеть содержимое карты.".to_string()
+            "Подключитесь к серверу или к комнате в меню «Онлайн», чтобы увидеть содержимое карты.".to_string()
         } else if rows.is_empty() {
             "Пока никто не ставил на карту вещей, которых нет в самой игре.".to_string()
         } else {

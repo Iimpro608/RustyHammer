@@ -6,6 +6,7 @@ mod app;
 mod arrange;
 mod assets;
 mod drop;
+mod lang;
 mod fgd;
 mod gameobj;
 mod phy;
@@ -627,7 +628,10 @@ fn main() {
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
-        .insert_resource(settings::Settings::load())
+        .insert_resource({
+            lang::install();
+            settings::Settings::load()
+        })
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
         .init_resource::<drop::Dropping>()

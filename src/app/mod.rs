@@ -589,19 +589,19 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
     std::thread::Builder::new()
         .name("file-dialog".into())
         .spawn(move || {
-            let mut d = rfd::FileDialog::new().add_filter("Карта Source (*.vmf)", &["vmf"]);
+            let mut d = rfd::FileDialog::new().add_filter(crate::lang::tr("Карта Source (*.vmf)"), &["vmf"]);
             if let Some(dir) = start_dir {
                 d = d.set_directory(dir);
             }
             let r = match kind {
-                DialogKind::Open => d.set_title("Открыть карту").pick_file(),
-                DialogKind::Import => d.set_title("Вставить карту в открытую").pick_file(),
+                DialogKind::Open => d.set_title(crate::lang::tr("Открыть карту")).pick_file(),
+                DialogKind::Import => d.set_title(crate::lang::tr("Вставить карту в открытую")).pick_file(),
                 DialogKind::Export => {
                     let stem = name.as_deref().and_then(|n| n.rsplit_once('.')).map(|(s, _)| s.to_string()).unwrap_or_else(|| "map".into());
-                    d.set_title("Сохранить выбранное").set_file_name(format!("{stem}_part.vmf")).save_file()
+                    d.set_title(crate::lang::tr("Сохранить выбранное")).set_file_name(format!("{stem}_part.vmf")).save_file()
                 }
                 DialogKind::SaveAs => {
-                    let d = d.set_title("Сохранить карту как");
+                    let d = d.set_title(crate::lang::tr("Сохранить карту как"));
                     match name {
                         Some(n) => d.set_file_name(n).save_file(),
                         None => d.save_file(),
@@ -728,7 +728,7 @@ fn window_title(s: Res<Session>, ed: Option<Res<Editor>>, mut win: Query<&mut Wi
         }
         _ => NAME.to_string(),
     };
-    let t = if crate::input::port_only() { format!("{t} — {}", crate::input::MARK) } else { t };
+    let t = if crate::input::port_only() { format!("{t} — {}", crate::lang::tr(crate::input::MARK)) } else { t };
     if w.title != t {
         w.title = t;
     }

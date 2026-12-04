@@ -805,7 +805,12 @@ pub fn overlay(mut contexts: EguiContexts, mut ur: ResMut<UiState>, mut actions:
     if let (Some(at), true) = (ur.shape.bar_at, ur.shape.placed()) {
         let u = &mut *ur;
         let can = u.shape.why.is_none() && u.shape.grab.is_none();
-        let r = egui::Area::new(egui::Id::new("shape_bar")).order(egui::Order::Foreground).fixed_pos(egui::pos2(at.x / zoom + 14.0, at.y / zoom - 40.0)).constrain_to(theme::work_rect()).show(ctx, |ui| {
+        // inside the 3D view: a sketch by its right edge must not push the bar over the card beside it
+        let view = u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / zoom).to_pos2(), (v.max.to_vec2() / zoom).to_pos2())).unwrap_or_else(theme::work_rect);
+        let width = ctx.memory(|m| m.area_rect(egui::Id::new("shape_bar"))).map_or(240.0, |r| r.width());
+        let x = (at.x / zoom + 14.0).min(view.right() - width - 6.0).max(view.left() + 6.0);
+        let y = (at.y / zoom - 40.0).max(view.top() + 6.0);
+        let r = egui::Area::new(egui::Id::new("shape_bar")).order(egui::Order::Foreground).fixed_pos(egui::pos2(x, y)).constrain_to(view).show(ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;

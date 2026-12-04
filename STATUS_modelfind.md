@@ -41,6 +41,11 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
 - `scripts/checks/newmap_modelfind.py`, game compilers and tools++: green. The same check on the 0.9.1 exe:
   «Нет модели» for both whole models, empty static prop list, nothing in the pak.
 - `newmap_addonpack.py`, game compilers and tools++: green.
+- Game on another disk (`WF_GAME_OTHER_DISK=1`, game compilers): `newmap_modelfind` and `newmap_addonpack`
+  green both with the stand-in on the game's disk (23–38 ms) and with the VPKs copied (0.2–1.2 s); nothing left.
+- `assets_addons`, `assets_workshop`, `newmap_noproblems`: green. `newmap_workshop` on gm_construct_rainy: opens,
+  walk, save and reopen fine; the draft leaks after the walk moved a block (as pass 1 saw on other maps);
+  gm_bigcity not run (GPU slots).
 
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,

@@ -2255,7 +2255,7 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
     theme::mark(ctx, "lesson:end", r.response.rect);
     if let Some(q) = guide {
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("wf_guide_query"), q);
+            d.insert_temp(egui::Id::new("wf_guide_query"), crate::lang::tr(&q).into_owned());
             d.insert_temp(egui::Id::new("wf_open_guide"), true);
         });
     }

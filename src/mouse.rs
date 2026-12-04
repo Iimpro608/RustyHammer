@@ -16,11 +16,13 @@ pub struct Act {
     pub words: &'static str,
     /// The name inside the chip, beside the mouse.
     pub label: &'static str,
+    words_en: &'static str,
+    label_en: &'static str,
     base: char,
     press: char,
 }
 
-const fn act(id: &'static str, words: &'static str, label: &'static str, n: u32) -> Act {
+const fn act(id: &'static str, words: &'static str, label: &'static str, words_en: &'static str, label_en: &'static str, n: u32) -> Act {
     // the font maps the emblems at U+E000 + n and their pressed parts at U+E010 + n
     let base = match char::from_u32(0xE000 + n) {
         Some(c) => c,
@@ -30,17 +32,17 @@ const fn act(id: &'static str, words: &'static str, label: &'static str, n: u32)
         Some(c) => c,
         None => ' ',
     };
-    Act { id, words, label, base, press }
+    Act { id, words, label, words_en, label_en, base, press }
 }
 
 pub const ACTS: &[Act] = &[
-    act("left", "ЛКМ", "ЛКМ", 0),
-    act("right", "ПКМ", "ПКМ", 1),
-    act("middle", "средняя кнопка", "средняя", 2),
-    act("wheel", "колесо", "колесо", 3),
-    act("double", "двойной щелчок ЛКМ", "2×ЛКМ", 4),
-    act("drag", "тянуть с ЛКМ", "ЛКМ", 5),
-    act("rdrag", "тянуть с ПКМ", "ПКМ", 6),
+    act("left", "ЛКМ", "ЛКМ", "LMB", "LMB", 0),
+    act("right", "ПКМ", "ПКМ", "RMB", "RMB", 1),
+    act("middle", "средняя кнопка", "средняя", "middle button", "middle", 2),
+    act("wheel", "колесо", "колесо", "wheel", "wheel", 3),
+    act("double", "двойной щелчок ЛКМ", "2×ЛКМ", "double-click LMB", "2×LMB", 4),
+    act("drag", "тянуть с ЛКМ", "ЛКМ", "drag with LMB", "LMB", 5),
+    act("rdrag", "тянуть с ПКМ", "ПКМ", "drag with RMB", "RMB", 6),
 ];
 
 /// The empty glyphs that open and close a chip: they take the room of its padding.
@@ -52,13 +54,18 @@ pub fn by_id(id: &str) -> Option<&'static Act> {
 }
 
 impl Act {
+    /// The words for plain text in the interface language.
+    pub fn word(&self) -> &'static str {
+        if crate::lang::en() { self.words_en } else { self.words }
+    }
+
     /// The characters of the chip.
     pub fn glyphs(&self) -> String {
         let mut s = String::with_capacity(16);
         s.push(CHIP_L);
         s.push(self.base);
         s.push(self.press);
-        s.push_str(self.label);
+        s.push_str(if crate::lang::en() { self.label_en } else { self.label });
         s.push(CHIP_R);
         s
     }
@@ -105,15 +112,24 @@ fn replace(text: &str, with: impl Fn(&Act) -> String) -> String {
     out
 }
 
+/// Chips back to their tokens, `{mouse:left}`: a laid-out hint is translated as the sentence it was written
+/// as. `None` when the text has no chip.
+pub fn unfill(text: &str) -> Option<String> {
+    if !text.chars().any(is_ours) {
+        return None;
+    }
+    Some(words_as(text, |a| format!("{{mouse:{}}}", a.id)))
+}
+
 /// Chips and tokens as words: «ЛКМ по стене». For text that cannot carry a picture.
 pub fn words(text: &str) -> String {
-    words_as(&replace(text, |a| a.glyphs()), |a| a.words.to_string())
+    words_as(&replace(text, |a| a.glyphs()), |a| a.word().to_string())
 }
 
 /// The same with the words in brackets, «[ЛКМ] по стене»: the `ui` report, so a check tells a chip from a
 /// written «ЛКМ».
 pub fn marked(text: &str) -> String {
-    words_as(&replace(text, |a| a.glyphs()), |a| format!("[{}]", a.words))
+    words_as(&replace(text, |a| a.glyphs()), |a| format!("[{}]", a.word()))
 }
 
 /// Every chip of `text` as `w` of its action; the chip's own label goes with it.
@@ -149,8 +165,8 @@ fn words_as(text: &str, w: impl Fn(&Act) -> String) -> String {
 /// (filled only when drawn) gets its keys and chips first.
 pub fn mark_json(v: &mut serde_json::Value) {
     match v {
-        serde_json::Value::String(s) if s.contains("{mouse:") || s.contains("{key:") => *s = words_as(&crate::cmds::fill(s), |a| format!("[{}]", a.words)),
-        serde_json::Value::String(s) if s.chars().any(is_ours) => *s = words_as(s, |a| format!("[{}]", a.words)),
+        serde_json::Value::String(s) if s.contains("{mouse:") || s.contains("{key:") => *s = words_as(&crate::cmds::fill(s), |a| format!("[{}]", a.word())),
+        serde_json::Value::String(s) if s.chars().any(is_ours) => *s = words_as(s, |a| format!("[{}]", a.word())),
         serde_json::Value::Array(a) => a.iter_mut().for_each(mark_json),
         serde_json::Value::Object(o) => o.values_mut().for_each(mark_json),
         _ => {}
@@ -160,7 +176,7 @@ pub fn mark_json(v: &mut serde_json::Value) {
 /// Painted texts: chips as bracketed words, a token left as written (on screen it is a bug a check must see).
 pub fn mark_painted(v: &mut serde_json::Value) {
     match v {
-        serde_json::Value::String(s) if s.chars().any(is_ours) => *s = words_as(s, |a| format!("[{}]", a.words)),
+        serde_json::Value::String(s) if s.chars().any(is_ours) => *s = words_as(s, |a| format!("[{}]", a.word())),
         serde_json::Value::Array(a) => a.iter_mut().for_each(mark_painted),
         _ => {}
     }

@@ -461,6 +461,13 @@ pub fn refs(doc: &crate::doc::Doc) -> Refs {
                 r.sounds.entry(s).or_default().push(id);
             }
         }
+        // a material put on a part of a model: its textures go with the map like any other's
+        for s in crate::slots::swaps(e) {
+            let v = r.materials.entry(s.mat).or_default();
+            if v.last() != Some(&id) {
+                v.push(id);
+            }
+        }
     }
     if let Some(d) = doc.world_key("detailmaterial").filter(|d| !d.trim().is_empty()) {
         r.materials.entry(normalize(&d)).or_default();
@@ -1887,6 +1894,16 @@ pub fn packs_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_material_put_on_a_model_part_is_named_by_the_map() {
+        let vmf = "versioninfo\n{\n}\nworld\n{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\n}\nentity\n{\n\"id\" \"7\"\n\"classname\" \"prop_static\"\n\"model\" \"models/props/crate.mdl\"\n\"rh_mat0\" \"models/props/crate_wood>mypack/planks\"\n\"rh_mat1\" \"models/props/crate_metal>mypack/planks\"\n}\n";
+        let doc = crate::doc::Doc::from_text(PathBuf::from("t.vmf"), vmf.into()).unwrap();
+        let r = refs(&doc);
+        let (id, _) = doc.points().next().unwrap();
+        assert_eq!(r.materials.get("mypack/planks"), Some(&vec![id]));
+        assert!(r.models.contains_key("models/props/crate.mdl"));
+    }
 
     fn pack(id: &str, uid: &str, on: bool) -> library::Pack {
         library::Pack { id: id.into(), dir: PathBuf::from(id), m: library::Manifest { name: id.into(), uid: uid.into(), on, ..Default::default() } }

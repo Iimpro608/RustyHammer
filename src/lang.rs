@@ -294,8 +294,36 @@ fn exact(d: &Dict, s: &str) -> Option<Option<String>> {
     None
 }
 
+fn kept() -> &'static std::sync::RwLock<std::collections::HashSet<String>> {
+    static K: OnceLock<std::sync::RwLock<std::collections::HashSet<String>>> = OnceLock::new();
+    K.get_or_init(Default::default)
+}
+
+/// A name the person typed (a bookmark, a building): shown as written, alone or inside a sentence, instead of
+/// being read as dictionary words with a number or brackets around them. A name that is itself a dictionary
+/// entry («Стена») is still translated: it may be the editor's own word in the same place.
+pub fn keep(name: &str) {
+    let n = name.trim();
+    if !en() || n.is_empty() || !has_cyrillic(n) || exact(dict(), n).is_some() || kept().read().unwrap().contains(n) {
+        return;
+    }
+    kept().write().unwrap().insert(n.to_string());
+    // texts with the name may already be remembered translated
+    if let Ok(mut m) = memo().lock() {
+        m.clear();
+    }
+}
+
+fn is_kept(s: &str) -> bool {
+    let k = kept().read().unwrap();
+    !k.is_empty() && k.contains(s.trim())
+}
+
 fn translate(s: &str, depth: u8) -> Option<String> {
     let d = dict();
+    if is_kept(s) {
+        return None;
+    }
     if let Some(v) = exact(d, s) {
         return v;
     }
@@ -477,7 +505,7 @@ fn match_pieces<'a>(pieces: &[String], s: &'a str, greedy: bool) -> Option<Vec<&
 fn fill_en(en: &str, caps: &[&str], depth: u8) -> String {
     let sub = |i: usize| -> String {
         let c = caps.get(i).copied().unwrap_or("");
-        if has_cyrillic(c) { translate(c, depth + 1).unwrap_or_else(|| c.to_string()) } else { c.to_string() }
+        if has_cyrillic(c) && !is_kept(c) { translate(c, depth + 1).unwrap_or_else(|| c.to_string()) } else { c.to_string() }
     };
     let mut out = String::with_capacity(en.len() + 16);
     let mut next = 0usize;

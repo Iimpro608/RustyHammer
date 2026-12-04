@@ -2121,6 +2121,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
             }
         }
         for b in &u.extra.bookmarks {
+            crate::lang::keep(&b.name);
             if let Some(s) = score(&q, &b.name, "закладка вид камера") {
                 items.push((s, PalItem::Bookmark(b.name.clone()), format!("Закладка: {}", b.name), String::new(), true));
             }
@@ -2137,6 +2138,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
         }
         if let Some(cat) = cx.cat {
             for n in cat.structures.keys() {
+                crate::lang::keep(n);
                 if let Some(s) = score(&q, n, "постройка блоки здание имя") {
                     items.push((s, PalItem::Structure(n.clone()), format!("Постройка: {n}"), String::new(), ready));
                 }

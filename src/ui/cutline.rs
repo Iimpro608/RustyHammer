@@ -196,7 +196,7 @@ fn pick_face(world: &mut World, o: V3, d: V3) -> Option<Result<(Face, V3), &'sta
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().cutl.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().cutl.busy() {
         world.resource_mut::<UiState>().cutl.reset();
         return;
     }
@@ -636,7 +636,7 @@ fn bevel_apply(world: &mut World) {
 }
 
 pub fn bevel_viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().bevel.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().bevel.busy() {
         let mut u = world.resource_mut::<UiState>();
         u.bevel.drag = None;
         u.bevel.preview = None;

@@ -1,6 +1,6 @@
 """The standing server's windows in the editor at interface scale 1.0, 1.25 and 1.5: connect, trust, «Кто что
 сделал», «Люди сервера» with a new invitation, password and upload. Each is opened by real clicks on the menu
-«Править вместе»; no text runs out of its box and no two lines of a box lie over each other (`ui` → `texts`).
+«Онлайн»; no text runs out of its box and no two lines of a box lie over each other (`ui` → `texts`).
 One editor at a time, through ownport.py; the server is our own process in a sandbox folder.
 
     python -I scripts/checks/server_textfit.py [scales...]      (WF_COLLAB_EXE, RH_SERVER_EXE)
@@ -31,7 +31,7 @@ def audit(ed, where, start=False):
 
 def menu(ed, item):
     ed.key('Escape')
-    ed.click('menu:Править вместе')
+    ed.click('menu:Онлайн')
     ed.click(item)
 
 

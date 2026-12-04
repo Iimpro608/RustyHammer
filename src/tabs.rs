@@ -57,6 +57,8 @@ struct Saved {
 struct Kept {
     stamp: Option<doc::Stamp>,
     base_hash: u64,
+    /// The list ends on unsaved work, which has to be laid back before the list fits again.
+    dirty: bool,
     history: History,
     touched: std::collections::HashSet<u64>,
     found: HashMap<u64, Option<doc::Ent>>,
@@ -76,6 +78,8 @@ struct State {
     ask_close: Option<PathBuf>,
     /// The open map is being closed from the strip: its neighbour comes next, not the start screen.
     neighbour: bool,
+    /// The map a close waits a picture for.
+    closing: Option<PathBuf>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -113,7 +117,11 @@ fn norm(p: &Path) -> PathBuf {
     match p.canonicalize() {
         Ok(c) => {
             let s = c.to_string_lossy().to_string();
-            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+            match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+                (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+                (None, Some(local)) => PathBuf::from(local),
+                _ => c,
+            }
         }
         Err(_) => p.to_path_buf(),
     }
@@ -167,6 +175,14 @@ pub fn load_failed() {
 
 pub fn take_neighbour() -> bool {
     with(|st| std::mem::take(&mut st.neighbour))
+}
+
+pub fn set_closing(path: Option<PathBuf>) {
+    with(|st| st.closing = path);
+}
+
+pub fn take_closing() -> Option<PathBuf> {
+    with(|st| st.closing.take())
 }
 
 /// Opening another map with unsaved changes needs no question when they can be parked.
@@ -238,13 +254,15 @@ pub fn leaving(world: &mut World, next: &Path) {
             }
         }
     }
-    if !parked {
+    // a failed parking leaves the last good one where it was
+    if !parked && !failed {
         let _ = std::fs::remove_file(&file);
     }
+    let parked = parked || (failed && file.exists());
     let kept = (park && !failed).then(|| {
         let history = std::mem::take(&mut *world.resource_mut::<History>());
         let mut ed = world.resource_mut::<Editor>();
-        Kept { stamp: ed.doc.disk, base_hash: ed.doc.base_hash(), history, touched: std::mem::take(&mut ed.touched), found: std::mem::take(&mut ed.found) }
+        Kept { stamp: ed.doc.disk, base_hash: ed.doc.base_hash(), dirty, history, touched: std::mem::take(&mut ed.touched), found: std::mem::take(&mut ed.found) }
     });
     with(|st| {
         let tab = Tab { path: norm(&path), parked, cam, points, solids };
@@ -291,7 +309,8 @@ pub fn arrived(world: &mut World) {
     };
     let mut kept_history = false;
     // the kept list belongs to exactly this file with exactly the work laid back
-    if let Some(k) = kept.filter(|k| k.stamp == stamp && k.base_hash == hash && matches!(back, Back::Laid(_) | Back::Nothing)) {
+    let fits = |k: &Kept| if k.dirty { matches!(back, Back::Laid(_)) } else { matches!(back, Back::Nothing) };
+    if let Some(k) = kept.filter(|k| k.stamp == stamp && k.base_hash == hash && fits(k)) {
         *world.resource_mut::<History>() = k.history;
         let mut ed = world.resource_mut::<Editor>();
         ed.touched = k.touched;
@@ -350,9 +369,14 @@ fn put_back(world: &mut World, path: &Path) -> Back {
             match crate::lay_back(world, "Правки до перехода на другую вкладку", c) {
                 Ok(n) => {
                     // a crash copy left by a dead editor and older than the parked work would take it back
+                    // if offered; it goes beside the parked copies instead, kept but not offered
                     for f in crashcopy::find(path, &[]) {
                         if parked_at.is_some_and(|p| f.modified <= p) {
-                            crashcopy::remove(&f.file);
+                            let to = aside(&f.file, "older");
+                            match std::fs::rename(&f.file, &to) {
+                                Ok(()) => wlog!("вкладка {}: копия на случай сбоя старее отложенных правок, убрана в {}", path.display(), to.display()),
+                                Err(e) => wlog!("вкладка {}: старую копию {} убрать не удалось: {e}", path.display(), f.file.display()),
+                            }
                         }
                     }
                     Back::Laid(n)
@@ -399,8 +423,7 @@ fn put_back(world: &mut World, path: &Path) -> Back {
 /// A parked copy that could not go back is moved out of the way under a name nothing cleans up, and the
 /// user is told where it is.
 fn set_apart(world: &mut World, path: &Path, file: &Path, why: String) {
-    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let to = (1..).map(|n| file.with_file_name(format!("{stem}.kept{n}.vmf"))).find(|p| !p.exists()).unwrap();
+    let to = aside(file, "kept");
     let lines = match std::fs::rename(file, &to) {
         Ok(()) => vec![why, format!("Они целы в файле {} — его можно открыть как карту.", to.display())],
         Err(e) => vec![why, format!("Они остались в файле {} ({e}).", file.display())],
@@ -408,6 +431,13 @@ fn set_apart(world: &mut World, path: &Path, file: &Path, why: String) {
     wlog!("вкладка {}: {}", path.display(), lines.join(" "));
     forget_parked(path);
     world.resource_mut::<Actions>().report = Some(Report { title: "Правки не вернулись".into(), lines, warnings: vec![], error: true });
+}
+
+/// A free name in the tabs folder for a copy nothing offers or cleans up.
+fn aside(file: &Path, what: &str) -> PathBuf {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let _ = std::fs::create_dir_all(dir());
+    (1..).map(|n| dir().join(format!("{stem}.{what}{n}.vmf"))).find(|p| !p.exists()).unwrap_or_else(|| dir().join(format!("{stem}.{what}.vmf")))
 }
 
 fn forget_parked(path: &Path) {
@@ -441,8 +471,17 @@ pub fn renamed(was: &Path, now: &Path) {
         let _ = std::fs::remove_file(parked_file(was));
         take_kept(st, was);
         if let Some(i) = find(st, now) {
-            // the new file had a tab of its own: it is this one now
-            let _ = std::fs::remove_file(parked_file(now));
+            // the new file had a tab of its own: it is this one now; what was parked for it no longer fits
+            // the file, so it is kept aside, not thrown away
+            let old = parked_file(now);
+            if old.exists() {
+                let to = aside(&old, "kept");
+                match std::fs::rename(&old, &to) {
+                    Ok(()) => wlog!("вкладка {}: файл записан поверх, её отложенные правки убраны в {}", now.display(), to.display()),
+                    Err(e) => wlog!("вкладка {}: отложенные правки остались в {} ({e})", now.display(), old.display()),
+                }
+            }
+            take_kept(st, now);
             st.saved.tabs.remove(i);
         }
         match find(st, was) {

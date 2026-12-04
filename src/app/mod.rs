@@ -510,11 +510,23 @@ fn thumb_shot(world: &mut World, path: &Path) -> Option<Action> {
 fn close_after_shot(world: &mut World) -> AppOut {
     let path = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
     let shot_done = std::mem::take(&mut world.resource_mut::<Session>().closing_shot);
+    // the close queued behind the picture is for the map the picture was of: a tab switch in between put
+    // another one on screen, and that one stays
+    if shot_done {
+        if let Some(was) = crate::tabs::take_closing() {
+            if !path.as_ref().is_some_and(|p| recent::same_path(p, &was)) {
+                crate::wlog!("закрытие {} отменено: на экране уже другая карта", was.display());
+                crate::tabs::take_neighbour();
+                return AppOut::Done(Ok(json!({"closed": false})));
+            }
+        }
+    }
     // a map closed before its scene warmed up keeps the picture from its last save
     let warm = world.resource::<crate::Loaded>().at.is_some_and(|a| a.elapsed() >= world.resource::<Actions>().warmup);
-    let shot = path.filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
+    let shot = path.clone().filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
     if let Some(shot) = shot {
         world.resource_mut::<Session>().closing_shot = true;
+        crate::tabs::set_closing(path.clone());
         world.resource_mut::<Actions>().push_quiet(shot);
         world.resource_mut::<Actions>().push(Action::App(AppReq::Close { force: true }));
         return AppOut::Done(Ok(json!({"closing": true})));
@@ -800,6 +812,9 @@ fn remember_on_exit(world: &mut World, mut ev: Local<bool>) {
         crate::drop_autosave(world, false);
     } else if world.resource::<Actions>().discard_on_exit {
         crate::drop_autosave(world, true);
+        if let Some(p) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
+            crate::tabs::clean(&p);
+        }
     }
 }
 

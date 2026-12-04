@@ -148,6 +148,8 @@ try:
     sky0 = re.search(r'"skyname" "([^"]*)"', t3).group(1)
     if not cells:
         print('NOT COVERED: no skies in the connected games, the choice is empty')
+        print('  ground:sky', rects(e).get('ground:sky'), 'card:view', rects(e).get('card:view'))
+        print(e.shot('sky_missing'))
         check(wait_rect(e, 'world:sky_pick', 3) is not None, '«Небо…» opens the sky choice')
     else:
         print(e.shot('sky'))

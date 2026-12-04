@@ -33,11 +33,17 @@ def click(e, name, frames=6):
         check(False, f'«{name}» on screen')
         return False
     # a button of the card below its fold (bigger letters, more buttons): roll the card to it as a beginner would
+    rolled = False
     for _ in range(20):
         v = rects(e).get('card:view')
         if not v or not (v[0] <= mid(r)[0] <= v[2]) or (v[1] - 1 <= r[1] and r[3] <= v[3] + 1):
             break
         e.inp({'move': mid(v)}, {'wait': 2}, {'wheel': -2 if r[3] > v[3] else 2}, frames=4)
+        rolled = True
+        r = rects(e).get(name) or r
+    if rolled:
+        # the roll is animated: aim where the button comes to rest, not where it was passing
+        e.settle(20)
         r = rects(e).get(name) or r
     e.inp({'move': mid(r)}, {'wait': 2}, {'click': 'left'}, frames=frames)
     return True

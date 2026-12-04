@@ -1,4 +1,5 @@
-"""«Свой вид воды» on the water card, through real input:
+"""«Свой вид воды» on the water card, through real input, in «Простой» (the layout a fresh install starts in):
+- a click on the water selects it and opens its card;
 - the card of a water of the game opens «Свой вид воды»: a ready colour, how far one sees in, «течёт» «на север»
   with its note in plain words, ripples from an own picture (the system dialog is asked for; its answer is given
   through the control port, as a person picking a file would);
@@ -10,7 +11,7 @@
 - draft builds with the game's compilers and with tools++ pack the own water byte for byte and the BSP names it.
 Not checked: how the game draws the water (no game run).
 Usage: assets_water.py   (WF_EXE: the editor; RH_ASSETS_SB: the sandbox)"""
-import os, re, shutil, sys, time
+import json, os, re, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(__file__))
 from assetslib import *  # noqa
@@ -44,8 +45,8 @@ def look(ed):
     return ed.call(cmd='water', op='info').get('look') or {}
 
 
-def from_above(ed, name, at=(256, 256)):
-    ed.call(cmd='camera', pos=[at[0], at[1], 230], ang=[89, 0])
+def from_above(ed, name, at=(120, 120), z=180):
+    ed.call(cmd='camera', pos=[at[0], at[1], z], ang=[89, 0])
     ed.settle(12)
     time.sleep(0.5)
     v = ed.view()
@@ -53,11 +54,20 @@ def from_above(ed, name, at=(256, 256)):
     return mean_rgb(ed.shot(name), (cx - 40, cy - 40, cx + 40, cy + 40), step=4), (cx, cy)
 
 
-def pick_water(ed, brush=40):
-    """Selects a water body (a click on water is t4.py's to prove); the card is what this check drives."""
+def simple_mode(ed, where):
+    """Checks run in «Простой», the layout a fresh install starts in."""
+    p = f'{W}/lad/RustyHammer/settings.json'
+    s = json.load(open(p, encoding='utf-8')) if os.path.isfile(p) else {}
+    check(s.get('simple', True) is True, f'{where}: the editor is in «Простой»')
+
+
+def pick_water(ed, at=(120, 120), z=180):
+    """Selects the water by a click in the middle of the view, from above, away from the light and the spawn: a
+    marker in front takes the click (a camera right over the light sees its box across half the view)."""
     ed.key('Escape', frames=4)
-    ed.call(cmd='water', op='select', brush=brush)
-    wait(lambda: (ed.call(cmd='water', op='info').get('water') or None), 'water selected', 20)
+    _, (cx, cy) = from_above(ed, 'pick', at, z)
+    ed.click_at(cx, cy, frames=8)
+    wait(lambda: (ed.call(cmd='water', op='info').get('water') or None), 'water selected by a click', 20)
     ed.settle(6)
 
 
@@ -101,6 +111,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf], extra_env={'WF_PICK_DRY': '1'})
     try:
         ed.wait_loaded()
+        simple_mode(ed, 'scale 1.0')
         pick_water(ed)
         lk = look(ed)
         check(lk.get('material') == GAME_WATER and lk.get('own') is False, f'the map starts with the game water: {lk}')
@@ -154,7 +165,7 @@ if __name__ == '__main__':
         ed.shot('5_changed')
 
         # water standing in the air says why it looks wrong where it is chosen
-        pick_water(ed, 41)
+        pick_water(ed, at=(688, 112), z=300)
         warn = ' '.join((ed.call(cmd='water', op='info').get('water') or {}).get('warnings') or [])
         check('всегда ровная' in warn and 'не стекает' in warn, f'water above its bank: the card says water is always level: {warn[:160]}')
         ed.shot('6_slab_warning')
@@ -176,6 +187,7 @@ if __name__ == '__main__':
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale, extra_env={'WF_PICK_DRY': '1'})
         try:
             ed.wait_loaded()
+            simple_mode(ed, f'scale {scale}')
             pick_water(ed)
             open_own(ed)
             scrolled_click(ed, 'water:own:still')

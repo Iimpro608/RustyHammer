@@ -298,7 +298,7 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),
-        Action::Assets(A::Import { .. } | A::Card { .. } | A::Create { .. } | A::EditOwn { .. } | A::PastePicture { .. } | A::PickPicture | A::Pick | A::PickResult { .. } | A::Windows { .. }) => Some("Своя текстура"),
+        Action::Assets(A::Import { .. } | A::Card { .. } | A::Create { .. } | A::EditOwn { .. } | A::CopyStock { .. } | A::PastePicture { .. } | A::PickPicture | A::Pick | A::PickResult { .. } | A::Windows { .. }) => Some("Своя текстура"),
         _ => None,
     }
 }

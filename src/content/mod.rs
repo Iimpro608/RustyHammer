@@ -8,6 +8,7 @@ pub mod glow;
 pub mod import;
 pub mod library;
 pub mod pak;
+pub mod recolor;
 pub mod sendpack;
 pub mod share;
 pub mod vtf;
@@ -137,6 +138,11 @@ pub struct Card {
     pub error: Option<String>,
     /// The own texture this card makes again under its name («Изменить»), not a new one.
     pub editing: Option<String>,
+    /// A recoloured copy of this game material («Сделать свою копию»): only the colour is chosen.
+    pub copy_of: Option<String>,
+    pub tone: recolor::Tone,
+    /// Said on the card in warning colour: where a copied picture comes from when not every player has it.
+    pub note: Option<String>,
 }
 
 /// Something the map uses that is nowhere: neither in the project folder nor in the game.
@@ -218,7 +224,7 @@ static DONE_TX: std::sync::LazyLock<Mutex<Option<mpsc::Sender<Done>>>> = std::sy
 static PICKED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 
 enum Done {
-    Material { card: Card, pack: String, result: Result<Vec<String>, String>, material: String, epoch: Option<u64> },
+    Material { card: Card, result: Result<Vec<String>, String>, noted: Result<(), String>, material: String, epoch: Option<u64> },
     CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool },
     Added { from: PathBuf, result: Result<library::Added, String>, last: bool },
     Exported { name: String, to: PathBuf, result: Result<u64, String> },
@@ -692,7 +698,7 @@ fn new_card(image: PathBuf) -> u64 {
     // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None });
     crate::bg::spawn(move || {
         let pic = import::load_picture(&image).ok();
         let size = pic.as_ref().map(|p| p.dimensions());
@@ -748,6 +754,8 @@ fn edit_own(material: &str) -> Result<Value, String> {
         Use::Ground => look.second_texture.clone().map(Second::Texture).or_else(|| import::remake_source(&pack.dir, &format!("{m}_b")).map(Second::Image)),
         _ => None,
     };
+    // a copy whose game picture did not come with the pack starts from its own, already turned colour
+    let from_own = look.copy_of.is_some() && import::kept_source(&pack.dir, &m).is_none();
     let title = Some(note.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(&m).to_string());
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
     let id = {
@@ -775,6 +783,9 @@ fn edit_own(material: &str) -> Result<Value, String> {
             alpha: false,
             error: None,
             editing: Some(m.clone()),
+            copy_of: look.copy_of.clone(),
+            tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
+            note: from_own.then(|| "Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string()),
         });
         id
     };
@@ -802,7 +813,82 @@ fn look_of_card(card: &Card) -> import::Look {
             Some(Second::Texture(t)) => Some(t.clone()),
             _ => None,
         },
+        copy_of: card.copy_of.clone(),
+        tone: card.copy_of.as_ref().map(|_| card.tone),
     }
+}
+
+/// «Сделать свою копию»: a card for a game material, its picture taken out of the game files.
+fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
+    let m = normalize(material).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    if m.is_empty() || m.split('/').any(|c| c.is_empty() || c == "..") {
+        return Err("нет такой текстуры".into());
+    }
+    if editable(&m).is_some() {
+        return Err("Это уже своя текстура — её можно изменить".into());
+    }
+    let (_, params) = crate::material::expanded(&vfs, &m).ok_or("Такой текстуры нет ни в игре, ни в карте")?;
+    let get = |k: &str| params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|s| s.trim().to_string());
+    let base = get("$basetexture").filter(|b| !b.is_empty()).ok_or("У этой текстуры нет картинки, которую можно перекрасить")?;
+    let vtf_rel = crate::material::vtf_path(&base);
+    let bytes = vfs.read(&vtf_rel).ok_or("картинки этой текстуры нет в файлах игры")?;
+    // a folder per card: «a/b_c» and «a_b/c» never share a file, and the card shows the plain name
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let all = std::env::temp_dir().join(format!("rh_copies_{}", std::process::id()));
+    // pictures of copy cards closed or made since: nothing reads them any more (while a texture is being made its
+    // card is off the list, so nothing goes then)
+    {
+        let s = shared();
+        let busy = !MAKING.lock().unwrap().is_empty();
+        for e in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            if !busy && !s.cards.iter().any(|c| c.image.starts_with(e.path())) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let dir = all.join(nanos.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let image = dir.join(format!("{}.vtf", m.rsplit('/').next().unwrap_or(&m)));
+    std::fs::write(&image, &bytes).map_err(|e| format!("{}: {e}", image.display()))?;
+    // a game not every Garry's Mod player owns: the map carries the copy, but the picture is that game's
+    let note = match vfs.source_of(&vtf_rel) {
+        Some(crate::vfs::Origin::Own { from, .. }) => Some(format!("Картинка взята из «{from}»: у игроков без этого её нет, копия упакуется в карту. Она принадлежит авторам «{from}» — для своей карты на сервере это обычно не мешает.")),
+        _ => None,
+    };
+    let short = m.rsplit('/').next().unwrap_or(&m).to_string();
+    let size = crate::texture::vtf_size(&bytes);
+    let id = {
+        let mut s = shared();
+        s.cards.retain(|c| c.copy_of.as_deref() != Some(m.as_str()) || c.editing.is_some());
+        s.next_card += 1;
+        let id = s.next_card;
+        s.cards.push_front(Card {
+            id,
+            image: image.clone(),
+            title: format!("{short} своя"),
+            usage: Use::Wall,
+            second: None,
+            surface: get("$surfaceprop").unwrap_or_else(|| "rock".into()).to_ascii_lowercase(),
+            fit: false,
+            clear: Clear::None,
+            glow: false,
+            relief: false,
+            depth: vtf::RELIEF_DEFAULT,
+            shiny: false,
+            grain: false,
+            motion: import::Motion::Still,
+            size,
+            alpha: false,
+            error: None,
+            editing: None,
+            copy_of: Some(m.clone()),
+            tone: recolor::Tone::default(),
+            note,
+        });
+        id
+    };
+    Ok(json!({"card": id, "copy_of": m}))
 }
 
 /// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
@@ -922,12 +1008,42 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     MAKING.lock().unwrap().insert(material.clone());
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion } };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, copy: None };
+    let mut job = job;
+    if card.copy_of.is_some() && card.editing.is_some() {
+        // a copy made before keeps its own material text: the game it came from may be switched off since
+        job.copy = Some(import::CopyJob { vmt: None, tone: card.tone });
+    } else if let Some(stock) = &card.copy_of {
+        // the original as the game reads it now, every line but its picture kept
+        let Some((shader, params)) = crate::material::as_written(&vfs, stock) else {
+            MAKING.lock().unwrap().remove(&material);
+            let mut s = shared();
+            s.busy -= 1;
+            let e = format!("текстуры {stock} больше нет в игре");
+            s.cards.push_front(Card { error: Some(e.clone()), ..card });
+            return Err(e);
+        };
+        job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
+    }
     let root = pack.dir.clone();
-    let id = pack.id.clone();
+    let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
     crate::bg::spawn(move || {
-        let result = if card.editing.is_some() { import::remake_material(&root, &job) } else { import::make_material(&root, &job) };
-        send_done(Done::Material { card, pack: id, result, material: job.material, epoch });
+        // files and their note in pack.json under one hold: two editors saving the same texture never mix them
+        let (result, noted) = match library::lock(&root) {
+            Ok(_held) => {
+                let result = if card.editing.is_some() { import::remake_held(&root, &job) } else { import::make_held(&root, &job) };
+                let noted = match &result {
+                    Ok(files) => {
+                        let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
+                        library::note_held(&root, &m, note)
+                    }
+                    Err(_) => Ok(()),
+                };
+                (result, noted)
+            }
+            Err(e) => (Err(e), Ok(())),
+        };
+        send_done(Done::Material { card, result, noted, material: job.material, epoch });
     });
     Ok(json!({"material": material, "busy": true}))
 }
@@ -945,15 +1061,13 @@ fn finished(world: &mut World) {
     let got: Vec<Done> = DONE.lock().unwrap().as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
     for d in got {
         match d {
-            Done::Material { card, pack, result, material, epoch } => {
+            Done::Material { card, result, noted, material, epoch } => {
                 shared().busy -= 1;
                 MAKING.lock().unwrap().remove(&material);
                 match result {
                     Ok(files) => {
                         let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
-                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
-                        let noted = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ()));
                         if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
                         }
@@ -1539,6 +1653,8 @@ pub enum AssetsReq {
         grain: Option<bool>,
         #[serde(default)]
         motion: Option<import::Motion>,
+        #[serde(default)]
+        tone: Option<recolor::Tone>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -1624,6 +1740,8 @@ pub enum AssetsReq {
     /// The card of an own texture of «Мои текстуры» opened again, set as it was made; «Сохранить» makes it anew
     /// under the same name.
     EditOwn { material: String },
+    /// «Сделать свою копию» of a game material.
+    CopyStock { material: String },
     Cancel {
         #[serde(default)]
         id: Option<u64>,
@@ -1657,7 +1775,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note})
         })
         .collect();
     json!({
@@ -1690,7 +1808,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone } => {
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -1740,12 +1858,16 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(x) = motion {
                 c.motion = x;
             }
+            if let Some(x) = tone {
+                c.tone = x;
+            }
             c.error = None;
             drop(s);
             Ok(state_json())
         }
         AssetsReq::Create { id } => create(world, id),
         AssetsReq::EditOwn { material } => edit_own(&material),
+        AssetsReq::CopyStock { material } => copy_stock(world, &material),
         AssetsReq::PackWorkshop { on } => {
             let label = if on { "Вложить модели мастерской" } else { "Не вкладывать модели мастерской" };
             crate::editor::apply_world_key_stroke(world, label, workshop::KEY, (!on).then(|| "0".to_string()), None)?;

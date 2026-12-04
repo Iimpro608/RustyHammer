@@ -109,27 +109,16 @@ def floor_colour(bsp, split_x):
     return near[1] / max(near[0], 1e-6), far[1] / max(far[0], 1e-6)
 
 
-def surface_lights(bsp, material):
-    """emit_surface world lights vrad made from faces of `material` (or a vbsp patch of it)."""
+def surface_lights(bsp):
+    """emit_surface world lights vrad made: (origin, intensity). The game's vrad leaves their texinfo at 0, so they are
+    told apart by where they stand."""
     b = open(bsp, 'rb').read()
-    L = lumps(b)
-    wl = L(15) if len(L(15)) else L(54)
-    ti, td, table, strings = L(6), L(2), L(44), L(43)
+    wl = bsp_lump(b, 15) if len(bsp_lump(b, 15)) else bsp_lump(b, 54)
     out = []
     for k in range(len(wl) // 88):
-        ix, iy, iz = struct.unpack_from('<3f', wl, k * 88 + 12)
-        typ = struct.unpack_from('<i', wl, k * 88 + 40)[0]
-        tinfo = struct.unpack_from('<i', wl, k * 88 + 80)[0]
-        if typ != 0 or tinfo < 0:
-            continue
-        tdi = struct.unpack_from('<i', ti, tinfo * 72 + 68)[0]
-        sid = struct.unpack_from('<i', td, tdi * 32 + 12)[0]
-        o = struct.unpack_from('<i', table, sid * 4)[0]
-        name = strings[o:strings.index(b'\0', o)].decode('latin1').lower()
-        if material in name:
-            out.append((ix, iy, iz, name))
+        if struct.unpack_from('<i', wl, k * 88 + 40)[0] == 0:
+            out.append((struct.unpack_from('<3f', wl, k * 88), struct.unpack_from('<3f', wl, k * 88 + 12)))
     return out
-
 
 if __name__ == '__main__':
     # ------------------------------------------------------------ made plain, then made to glow through its card
@@ -235,10 +224,12 @@ if __name__ == '__main__':
                 check(pak.get(f'materials/{m}.{e}') == open(f'{base}.{e}', 'rb').read(), f'{label}: {m}.{e} packed byte for byte')
             patched = {n for n in bsp_texdata_names(bsp) if n.startswith('maps/') and m in n}
             check(patched, f'{label}: vbsp renamed the shiny wall for its reflection point: {sorted(patched)[:2]}')
-            sl = surface_lights(bsp, m)
-            check(len(sl) > 0 and all(i[3] in patched for i in sl), f'{label}: vrad made the wall a light under its renamed material: {len(sl)} surface lights {sorted({i[3] for i in sl})[:2]}')
-            if sl:
-                check(all(i[2] > i[0] for i in sl), f'{label}: they shine blue like the picture: {[i[:3] for i in sl[:2]]}')
+            # the glowing wall is the room's only emitting face: its lights stand on the +x wall (x = 512)
+            sl = surface_lights(bsp)
+            on_wall = [s for s in sl if s[0][0] > 500]
+            check(on_wall and len(on_wall) == len(sl), f'{label}: vrad made the renamed shiny wall a light: {len(on_wall)} of {len(sl)} surface lights on it')
+            if on_wall:
+                check(all(i[2] > i[0] for _, i in on_wall), f'{label}: it shines blue like the picture: {[tuple(round(v) for v in i) for _, i in on_wall[:2]]}')
             near, far = floor_colour(bsp, 400)
             check(near > far * 1.15, f'{label}: the floor by the wall is bluer than across the room: blue/red {near:.2f} against {far:.2f}')
         finally:

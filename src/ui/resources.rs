@@ -15,6 +15,7 @@ use super::{Tool, UiState};
 use crate::actions::{Action, Actions};
 use crate::catalog::Catalog;
 use crate::content::import::{Clear, Motion, SURFACES, Second, Use};
+use crate::content::recolor::Tone;
 use crate::content::{self, Kind};
 use crate::editor::Selection;
 use crate::icons::{self, Icon};
@@ -43,6 +44,9 @@ struct Tab {
     tx: Option<mpsc::Sender<(String, PathBuf, bool)>>,
     rx: Option<mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>>,
     rev: u64,
+    /// The small pictures as pixels, for the recoloured sample of a copy.
+    raw: HashMap<String, (u32, u32, Vec<u8>)>,
+    toned: Option<(String, Tone, egui::TextureHandle)>,
 }
 
 static TAB: std::sync::LazyLock<Mutex<Tab>> = std::sync::LazyLock::new(Default::default);
@@ -74,6 +78,9 @@ impl Tab {
         }
         if let Some(rx) = &self.rx {
             for (k, img) in rx.try_iter().collect::<Vec<_>>() {
+                if let Some(i) = &img {
+                    self.raw.insert(k.clone(), i.clone());
+                }
                 let p = match img {
                     Some((w, h, px)) => Pic::Ready(ctx.load_texture(format!("res:{k}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR)),
                     None => Pic::None,
@@ -93,6 +100,27 @@ impl Tab {
                 None
             }
         }
+    }
+}
+
+impl Tab {
+    /// The small picture with a copy's colour turned: made again only when the colour changes.
+    fn toned(&mut self, ctx: &egui::Context, key: &str, file: &Path, vtf: bool, tone: Tone) -> Option<TextureId> {
+        let plain = self.pic(ctx, key, file, vtf);
+        if tone.is_plain() {
+            return plain;
+        }
+        if let Some((k, t, h)) = &self.toned {
+            if k == key && *t == tone {
+                return Some(h.id());
+            }
+        }
+        let (w, h, mut px) = self.raw.get(key)?.clone();
+        tone.apply(&mut px);
+        let handle = ctx.load_texture("res:toned", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR);
+        let id = handle.id();
+        self.toned = Some((key.to_string(), tone, handle));
+        Some(id)
     }
 }
 
@@ -494,13 +522,17 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     let mut tab = TAB.lock().unwrap();
     let mut edit = card.clone();
     let (mut create, mut cancel) = (false, false);
-    let title = if card.editing.is_some() { "Изменить свою текстуру" } else { "Своя текстура из картинки" };
+    let title = match (&card.copy_of, &card.editing) {
+        (Some(_), None) => "Своя копия текстуры",
+        (_, Some(_)) => "Изменить свою текстуру",
+        _ => "Своя текстура из картинки",
+    };
     egui::Window::new(title).id(egui::Id::new("res_card")).constrain_to(theme::work_rect()).collapsible(false).resizable(false).default_width(500.0).anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
         theme::mark(ui.ctx(), "card:window", ui.max_rect());
         ui.horizontal(|ui| {
             let key = format!("img:{}", card.image.display());
             let vtf = card.image.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtf"));
-            let t = tab.pic(&ctx, &key, &card.image, vtf);
+            let t = if card.copy_of.is_some() { tab.toned(&ctx, &key, &card.image, vtf, edit.tone) } else { tab.pic(&ctx, &key, &card.image, vtf) };
             preview(ui, t, 128.0);
             ui.vertical(|ui| {
                 ui.label(theme::dim(card.image.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
@@ -524,6 +556,11 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         // only the choices scroll: «Создать» stays in sight on a small window
         let body = (theme::work_rect().height() - 300.0).max(160.0);
         let scroll = egui::ScrollArea::vertical().id_salt("card_body").max_height(body).auto_shrink([false, true]).show(ui, |ui| {
+            // a copy keeps every line of the game's material: only its colour is chosen here
+            if card.copy_of.is_some() {
+                tone_choice(ui, &mut edit.tone, card.note.as_deref());
+                return;
+            }
             // what a made texture is for stays as it was: another use is another texture
             if card.editing.is_none() {
                 ui.label("Для чего");
@@ -711,7 +748,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion);
+            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone);
             if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
@@ -725,6 +762,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.shiny = edit.shiny;
                 c.grain = edit.grain;
                 c.motion = edit.motion;
+                c.tone = edit.tone;
                 c.error = None;
             }
         }
@@ -736,6 +774,36 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         push(&mut actions, json!({"cmd": "assets", "op": "cancel", "id": card.id}));
     }
     Ok(())
+}
+
+/// The colour of a copy of a game texture; the sample at the top of the card shows it at once.
+fn tone_choice(ui: &mut egui::Ui, tone: &mut Tone, note: Option<&str>) {
+    ui.label("Цвет");
+    for (code, left, right, v, range) in [
+        ("hue", "оттенок", "", &mut tone.hue, -180.0..=180.0),
+        ("saturation", "серее", "ярче", &mut tone.saturation, 0.0..=2.0),
+        ("light", "темнее", "светлее", &mut tone.light, 0.3..=2.0),
+    ] {
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.add_sized(vec2(70.0, 18.0), egui::Label::new(theme::faint(left)));
+            let s = ui.add(egui::Slider::new(v, range).show_value(false));
+            theme::mark(ui.ctx(), format!("card:tone:{code}"), s.rect);
+            if !right.is_empty() {
+                ui.label(theme::faint(right));
+            }
+        });
+    }
+    let b = ui.button("Как было");
+    theme::mark(ui.ctx(), "card:tone:reset", b.rect);
+    if b.clicked() {
+        *tone = Tone::default();
+    }
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(theme::faint("Рельеф, блеск и звук шагов останутся как у текстуры игры. Копия ляжет в «Мои текстуры» и упакуется в карту.")).wrap());
+    if let Some(n) = note {
+        ui.add(egui::Label::new(egui::RichText::new(n).color(theme::WARN)).wrap());
+    }
 }
 
 /// «Движется» of the card. The directions are as the picture is seen on a wall laid the usual way; the numbers
@@ -773,7 +841,7 @@ fn motion_choice(ui: &mut egui::Ui, m: &mut Motion) {
                 ui.add_space(24.0);
                 // a scroll moves the texture matrix: the picture is seen going the other way
                 for (a, code, label) in [(180.0, "right", "вправо"), (0.0, "left", "влево"), (90.0, "up", "вверх"), (270.0, "down", "вниз")] {
-                    let r = ui.radio((*angle - a).abs() < 0.5, label);
+                    let r = ui.radio((*angle - a).abs() < 0.5, label).on_hover_text("Куда сдвигается рисунок — как на картинке вверху карточки. На грани, где картинка лежит зеркально, и движение зеркальное, как в игре");
                     theme::mark(ui.ctx(), format!("card:motion:{code}"), r.rect);
                     if r.clicked() {
                         *angle = a;

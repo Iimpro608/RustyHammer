@@ -596,8 +596,8 @@ def hold_and_put(ed, screen, slug, x, y, turns):
     return rep
 
 
-def png_rows(p):
-    """Luminance rows of an editor frame (8-bit RGB or RGBA PNG)."""
+def png_lines(p):
+    """Unfiltered rows of an 8-bit RGB or RGBA PNG: (width, bytes per pixel, rows)."""
     import zlib
     data = open(p, 'rb').read()
     w, h = struct.unpack_from('>II', data, 16)
@@ -625,6 +625,25 @@ def png_rows(p):
                 pp = a + b - c
                 pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
                 line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-        out.append([line[x * bpp] * 0.3 + line[x * bpp + 1] * 0.59 + line[x * bpp + 2] * 0.11 for x in range(w)])
+        out.append(line)
         prev = line
-    return out
+    return w, bpp, out
+
+
+def png_rows(p):
+    """Luminance rows of an editor frame (8-bit RGB or RGBA PNG)."""
+    w, bpp, lines = png_lines(p)
+    return [[l[x * bpp] * 0.3 + l[x * bpp + 1] * 0.59 + l[x * bpp + 2] * 0.11 for x in range(w)] for l in lines]
+
+
+def mean_rgb(p, box, step=3):
+    """Mean colour of a box of a frame."""
+    w, bpp, lines = png_lines(p)
+    x0, y0, x1, y1 = [int(v) for v in box]
+    s, n = [0, 0, 0], 0
+    for y in range(y0, y1, step):
+        for x in range(x0, x1, step):
+            for k in range(3):
+                s[k] += lines[y][x * bpp + k]
+            n += 1
+    return [v / max(n, 1) for v in s]

@@ -47,12 +47,19 @@ pub fn add(app: &mut App) {
 }
 
 /// A picture that flows or turns needs frames while nothing else happens; the map is looked through twice a second.
-fn moving_pace(mats: Res<Assets<crate::render::WfMaterial>>, mut settings: ResMut<WinitSettings>, mut last: Local<Option<Instant>>) {
+fn moving_pace(
+    mats: Res<Assets<crate::render::WfMaterial>>,
+    shown: Query<(&MeshMaterial3d<crate::render::WfMaterial>, &ViewVisibility)>,
+    mut settings: ResMut<WinitSettings>,
+    mut last: Local<Option<Instant>>,
+) {
     if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
         return;
     }
     *last = Some(Instant::now());
-    let moving = mats.iter().any(|(_, m)| m.params.motion.truncate() != Vec3::ZERO);
+    // only what the camera draws: a moving texture taken off its last face still sits in the cache, one behind the camera moves nobody
+    let moving_ids: Vec<_> = mats.iter().filter(|(_, m)| m.params.motion.truncate() != Vec3::ZERO).map(|(id, _)| id).collect();
+    let moving = !moving_ids.is_empty() && shown.iter().any(|(h, v)| v.get() && moving_ids.contains(&h.0.id()));
     let want = UpdateMode::reactive(if moving { MOVING_WAIT } else { FOCUSED_WAIT });
     if settings.focused_mode != want {
         settings.focused_mode = want;

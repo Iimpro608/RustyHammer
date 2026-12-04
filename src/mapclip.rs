@@ -215,6 +215,7 @@ pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) ->
     let groups = groups.iter().map(|g| g.iter().copied().filter(|id| inside.contains(id)).collect::<Vec<u64>>()).filter(|g| g.len() > 1).collect();
     let meta = Meta { from: doc.path.display().to_string(), things: parts.things(), blocks: parts.solids.len(), files: Vec::new(), groups };
     let taken = parts.points.iter().map(|(id, _)| *id).collect();
+    Ok((Piece { meta, vmf }, left, taken))
 }
 
 /// Copies the named things and brushes, or what is selected. Returns the piece and what it was made of.
@@ -231,6 +232,7 @@ pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>)
     };
     let groups: Vec<Vec<u64>> = world.resource::<crate::tools::Groups>().list.values().cloned().collect();
     // what is cut is what went into the piece: a decal that could not be copied stays on the map
+    let (mut piece, left, ids) = piece_of(&world.resource::<Editor>().doc, &ids, &brushes, &groups)?;
     piece.meta.files = own_files(world, &piece);
     let text = piece.text();
     let system = put_system(&text);

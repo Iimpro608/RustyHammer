@@ -107,6 +107,13 @@ impl Walk<'_> {
         }
     }
 
+    /// A player gets this file from the game itself, and what it names with it: an addon's copy over it here
+    /// names files of its own that no player needs.
+    fn base(&self, rel: &str) -> bool {
+        let r = normalize(rel);
+        !self.pak.contains(&r) && self.vfs.source_of(&r) == Some(Origin::Base)
+    }
+
     fn exists(&self, rel: &str) -> bool {
         let r = normalize(rel);
         self.pak.contains(&r) || self.vfs.exists(&r)
@@ -115,7 +122,7 @@ impl Walk<'_> {
     fn material(&mut self, m: &str, why: &str, depth: u32) {
         let m = normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
         let rel = format!("materials/{m}.vmt");
-        if depth > 4 || m.is_empty() || self.seen.contains(&rel) || !self.file(&rel, why, true) {
+        if depth > 10 || m.is_empty() || self.seen.contains(&rel) || !self.file(&rel, why, true) || self.base(&rel) {
             return;
         }
         let text = self.pak_vmt.get(&rel).cloned().or_else(|| self.vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
@@ -135,7 +142,7 @@ impl Walk<'_> {
 
     fn model(&mut self, m: &str, why: &str) {
         let m = normalize(m);
-        if self.seen.contains(&m) || !self.file(&m, why, true) {
+        if self.seen.contains(&m) || !self.file(&m, why, true) || self.base(&m) {
             return;
         }
         let base = m.trim_end_matches(".mdl").to_string();
@@ -143,7 +150,8 @@ impl Walk<'_> {
         for p in super::import::MODEL_PARTS {
             self.file(&format!("{base}.{p}"), &part_why, false);
         }
-        let bytes = self.vfs.read(&m).or_else(|| self.pak_mdl.get(&m).cloned());
+        // the map's own copy is the one the game loads
+        let bytes = self.pak_mdl.get(&m).cloned().or_else(|| self.vfs.read(&m));
         let Some(head) = bytes.and_then(|b| super::import::mdl_head(&b).ok()) else { return };
         let mat_why = format!("материал модели {m}");
         for cands in head.textures {
@@ -196,11 +204,23 @@ fn sound_rel(v: &str) -> Option<String> {
     ([".wav", ".mp3", ".ogg"].iter().any(|e| l.ends_with(e))).then(|| format!("sound/{}", normalize(&l).trim_start_matches("sound/")))
 }
 
+/// .pcf files the game lists in its own particle manifest: they sit loose in garrysmod/particles, yet every player
+/// has them.
+fn stock_particles(vfs: &Vfs) -> HashSet<String> {
+    const MANIFEST: &str = "particles/particles_manifest.txt";
+    // only the game's own manifest: an addon's copy over it would call the addon's files the game's
+    let game = vfs.origin(MANIFEST).map(PathBuf::from).and_then(|p| Some(p.parent()?.parent()?.to_path_buf())).is_some_and(|g| g.join("gameinfo.txt").is_file());
+    let Some(b) = vfs.read(MANIFEST).filter(|_| game) else { return HashSet::new() };
+    let t = String::from_utf8_lossy(&b);
+    t.lines().filter_map(|l| l.split('"').filter(|s| !s.trim().is_empty()).nth(1)).map(|v| normalize(v.trim_start_matches('!'))).filter(|v| v.ends_with(".pcf")).collect()
+}
+
 /// Particle files players do not have: the project's, mounted folders', addons' and packages' — not the game's.
 fn particle_files(vfs: &Vfs) -> Vec<(String, String)> {
+    let stock = stock_particles(vfs);
     vfs.files_under("particles/")
         .into_iter()
-        .filter(|r| r.ends_with(".pcf"))
+        .filter(|r| r.ends_with(".pcf") && !stock.contains(r))
         .filter_map(|r| match vfs.source_of(&r) {
             Some(Origin::Own { from, .. }) => Some((r, from)),
             _ => None,
@@ -248,7 +268,8 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
             } else if k == "model" && (v.to_ascii_lowercase().ends_with(".vmt") || v.to_ascii_lowercase().ends_with(".spr")) {
                 // a sprite names its material as a model
                 w.material(v.trim().trim_end_matches(".spr"), &why, 0);
-            } else if ["texture", "material", "ropematerial", "texturename"].contains(&k.as_str()) && !v.trim().is_empty() && class != "worldspawn" {
+            // a number in «material» is a breakable's kind (wood, glass), not a file
+            } else if ["texture", "material", "ropematerial", "texturename", "smokematerial"].contains(&k.as_str()) && !v.trim().is_empty() && !v.trim().bytes().all(|b| b.is_ascii_digit()) && class != "worldspawn" {
                 w.material(v, &why, 0);
             } else if k == "effect_name" && !v.trim().is_empty() {
                 effects.push(v.trim().to_string());
@@ -260,10 +281,14 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
     // a particle file of the map's own folders goes in when it holds an effect the map names
     effects.sort();
     effects.dedup();
-    let files = particle_files(vfs);
+    let files = if effects.is_empty() { Vec::new() } else { particle_files(vfs) };
     let mut packed_pcf = Vec::new();
     let mut known = HashSet::new();
     for (rel, from) in &files {
+        // a .pcf is read whole to find effect names in it
+        if vfs.source_of(rel).is_some_and(|o| matches!(o, Origin::Own { bytes, .. } if bytes > super::addonpack::FILE_LIMIT)) {
+            continue;
+        }
         let Some(data) = vfs.read(rel) else { continue };
         let hits: Vec<&String> = effects.iter().filter(|fx| holds_name(&data, fx)).collect();
         if hits.is_empty() {
@@ -355,6 +380,8 @@ struct State {
     plan: Option<Result<Plan, String>>,
     /// The last «Упаковать»: bytes added, or why not.
     done: Option<Result<u64, String>>,
+    /// The built map has the draft's light.
+    draft: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -373,6 +400,10 @@ pub fn close() {
 
 pub fn snapshot() -> (Option<Result<Plan, String>>, Option<Result<u64, String>>) {
     with(|s| (s.plan.clone(), s.done.clone()))
+}
+
+pub fn draft() -> bool {
+    with(|s| s.draft)
 }
 
 fn compute(world: &World) -> Result<(Plan, std::sync::Arc<Vfs>), String> {
@@ -404,7 +435,7 @@ pub fn state_json() -> Value {
         Ok(b) => json!({"added": b}),
         Err(e) => json!({"error": e}),
     });
-    json!({"open": is_open(), "plan": plan, "done": done})
+    json!({"open": is_open(), "plan": plan, "done": done, "draft": draft()})
 }
 
 pub fn op(world: &mut World, r: SendReq) -> crate::actions::ActionResult {
@@ -412,10 +443,12 @@ pub fn op(world: &mut World, r: SendReq) -> crate::actions::ActionResult {
         "state" => {}
         "open" | "refresh" => {
             let p = compute(world).map(|(p, _)| p);
+            let draft = p.as_ref().is_ok_and(|p| crate::plainbuild::draft_light(&p.bsp));
             with(|s| {
                 s.open = true;
                 s.plan = Some(p);
                 s.done = None;
+                s.draft = draft;
             });
         }
         "pack" => {

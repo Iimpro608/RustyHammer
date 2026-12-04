@@ -551,10 +551,18 @@ impl Vfs {
         v
     }
 
-    /// The file is read from an addon package, which the compilers cannot open.
+    /// The file is read from a package the compilers cannot open: an addon .gma, or a VPK of another game that only
+    /// the editor mounts. They are given loose folders and the game's own VPKs, nothing else.
     pub fn in_package(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        !self.project.read().unwrap().files.contains_key(&key) && self.lib_file(&key).is_none() && matches!(self.map.get(&key), Some(Src::Gma(..)))
+        if self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() {
+            return false;
+        }
+        match self.map.get(&key) {
+            Some(Src::Gma(..)) => true,
+            Some(Src::Vpk(i)) => !self.stock[*i as usize],
+            _ => false,
+        }
     }
 
     /// The title of the package a file is read from (an addon .gma or a borrowed folder), and the file's size.

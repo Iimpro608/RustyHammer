@@ -319,6 +319,22 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             }
             rows.push(Row { key: format!("missing_{}", match kind { crate::content::Kind::Model => "model", crate::content::Kind::Material => "material", _ => "sound" }), stop, text: format!("{what}: {}", names(&list)), why: why.into(), button: "Показать".into(), go });
         }
+        if let Some(first) = u.broken.first() {
+            let list: Vec<String> = u.broken.iter().map(|b| b.name.clone()).collect();
+            let ids: Vec<u64> = u.broken.iter().flat_map(|b| b.ids.iter().copied()).collect();
+            let file = first.part.rsplit('/').next().unwrap_or(&first.part);
+            rows.push(Row {
+                key: "broken_model".into(),
+                stop: true,
+                text: format!("Модели без своих файлов: {}", names(&list)),
+                why: format!(
+                    "У модели «{}» {} нет файла {}. Без него её не видно ни здесь (вместо неё стоит ящик-заглушка), ни в игре, и сборка её выбросит. Поставьте другую модель или добавьте недостающий файл.",
+                    first.name, first.from, file
+                ),
+                button: "Показать".into(),
+                go: select_focus(doc, &ids),
+            });
+        }
     }
 
     // reflections: shiny brushes with no point to reflect from, or points whose pictures the game has not taken

@@ -15,6 +15,8 @@ import newmap_bsp as B
 MAPS = W + '/maps'
 scale = float(os.environ.get('TER_SCALE') or 1)
 tag = f'tsz{int(scale * 100)}'
+# bigger letters make the panels wider and the view narrower: step back so all four edges stay in sight
+FAR = scale * scale
 from tierlib import *  # noqa: F401,F403
 
 os.makedirs(SHOTS, exist_ok=True)
@@ -43,7 +45,7 @@ try:
     check(len(g0) == 64 and sky_x(t_new) == (-2064.0, 2064.0), f'a small map: {len(g0)} squares, sky {sky_x(t_new)}')
 
     # a hill at the east edge with «Лепить», so «heights kept» means something
-    e.call(cmd='camera', pos=[1700, 0, 2600], ang=[89.9, 90])
+    e.call(cmd='camera', pos=[2000, 0, 2600], ang=[89.9, 90])
     e.settle(10)
     to_select(e)
     click(e, 'tool:Земля', frames=8)
@@ -61,7 +63,7 @@ try:
     check(hill > 8, f'the east edge has a hill ({hill:.0f} units)')
 
     # ---------------------------------------------------------------- the handles, east side out by two squares
-    e.call(cmd='camera', pos=[600, -3600, 2600], ang=[40, 90])
+    e.call(cmd='camera', pos=[600 * FAR, -3600 * FAR, 2600 * FAR], ang=[40, 90])
     e.settle(10)
     s = take_ground(e, (0, -1000, 0))
     check(s['count'] == 64 and s.get('piece') == {'lo': [-2048.0, -2048.0], 'hi': [2048.0, 2048.0]}, f'a click takes the ground and its piece {s.get("piece")}')
@@ -108,7 +110,7 @@ try:
     # ---------------------------------------------------------------- the west side past the spawn: asked first
     s = take_ground(e, (1500, -1000, 0))
     before = text_of(save(e))
-    e.call(cmd='camera', pos=[-600, -3600, 2600], ang=[40, 90])
+    e.call(cmd='camera', pos=[-600 * FAR, -3600 * FAR, 2600 * FAR], ang=[40, 90])
     e.settle(10)
     edge_drag(e, 'west', 2048 + 2 * TILE, 0)
     check(wait_rect(e, 'ground:size:ask:title', 5) is not None, 'cutting under the spawn asks first')

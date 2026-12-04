@@ -47,7 +47,10 @@ try:
     e.settle(6)
     check(wait_rect(e, 'limits:wide', 4) is not None, 'the window explains the width in words')
     print(e.shot('window'))
-    e.key('Escape', frames=4)
+    # Esc does not close this window; at bigger letters it covers the ground the next click aims at
+    e.call(cmd='limits', open=False)
+    e.settle(6)
+    check(wait_rect(e, 'limits:wide', 1) is None, 'the window is closed again')
 
     e.call(cmd='camera', pos=[0, -20000, 9000], ang=[30, 90])
     e.settle(10)

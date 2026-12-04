@@ -83,7 +83,8 @@ How to do it (about a week with checks):
 
 - [x] part 1 code: clipboard between maps, Ctrl+X, icon `act_clip_cut`, commit 1d8312d
 - [x] unit tests: mapclip (3), prefab, mech — 26 passed
-- [ ] release build (was running when the machine was handed to the merge), `cargo test --workspace`
+- [x] release build of 1d8312d: `target-tabs/release/rusty-hammer.exe`, no errors
+- [ ] `cargo test --workspace`
 - [ ] `scripts/checks/tabs_clip.py` 1.0 (real keys, two editors through the stand-in clipboard), the frames at
       1.25 / 1.5, compile of B (`h_vbsp.py` with the sandbox path), text_fit, keyhints, all `ux_lesson_*`
 - [ ] read-only review, fixes

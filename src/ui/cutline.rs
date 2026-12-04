@@ -232,6 +232,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             _ => None,
         },
     };
+    // looked away from the face with the button held: the line keeps the last point on it
+    let here = here.or_else(|| world.resource::<UiState>().cutl.held().then(|| world.resource::<UiState>().cutl.pointer).flatten());
     world.resource_mut::<UiState>().cutl.pointer = here;
     // which half the pointer is over
     if stage == 2 {

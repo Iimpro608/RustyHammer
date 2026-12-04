@@ -26,6 +26,16 @@ SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
 TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
 
 
+# the view left of the card is narrower at the larger scales: the camera stands back so the same things fit
+BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
+
+
+def cam(e, pos, ang):
+    p, y = math.radians(ang[0]), math.radians(ang[1])
+    fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
+    e.call(cmd='camera', pos=[pos[k] - fwd[k] * 800 * BACK for k in range(3)], ang=ang)
+
+
 def px(e, *pts):
     return e.call(cmd='house', op='screen', pts=[list(p) for p in pts])['px']
 
@@ -105,8 +115,11 @@ try:
     e.key('Escape')
     whole1, whole2 = G.volume(text(e, W1)), G.volume(text(e, W2))
     CAM = dict(pos=[192, -820, 220], ang=[6, 90])
-    e.call(cmd='camera', **CAM)
+    cam(e, **CAM)
     e.settle(8)
+    # at the larger scales the offer to show the map's weather lies over the first wall
+    if e.rect('daylight:offer_no') is not None:
+        e.click('daylight:offer_no', frames=6)
 
     # ---------------------------------------------------------------- A: «Отверстие» that stays
     e.call(cmd='tool', name='select')
@@ -131,13 +144,13 @@ try:
     e.inp({'move': q}, {'wait': 2}, {'press': 'right'}, {'drag': {'to': [q[0] + 120, q[1] + 30], 'frames': 12}}, {'wait': 2}, {'release': 'right'}, frames=6)
     check(json.dumps(e.status().get('camera')) != cam0, 'the right button did turn the camera')
     unchanged(e, o0, 'the camera turned with the right button')
-    e.call(cmd='camera', **CAM)
+    cam(e, **CAM)
     e.settle(6)
     cam0 = json.dumps(e.status().get('camera'))
     e.inp({'move': q}, {'press': 'right'}, {'key_down': 'W'}, {'sleep': 250}, {'key_up': 'W'}, {'release': 'right'}, frames=6)
     check(json.dumps(e.status().get('camera')) != cam0, 'W did fly the camera')
     unchanged(e, o0, 'flying with W')
-    e.call(cmd='camera', **CAM)
+    cam(e, **CAM)
     e.settle(6)
     for k in ('Shift', 'Control', 'F7'):
         e.key(k)
@@ -207,7 +220,7 @@ try:
     check(same(o5, o4) and sk(e).get('brush') == W2 and text(e, W2) is not None, f'Delete takes that very point away, not the block: {o5} vs {o4}')
     e.inp({'move': q}, {'press': 'right'}, {'drag': {'to': [q[0] - 100, q[1] + 20], 'frames': 10}}, {'release': 'right'}, frames=6)
     unchanged(e, o5, 'own shape: the camera turned')
-    e.call(cmd='camera', **CAM)
+    cam(e, **CAM)
     e.settle(8)
     u1, t2 = e.status()['undo'], text(e, W2)
     print(e.shot('a4_points'))
@@ -225,7 +238,7 @@ try:
 
     # a crossing outline is refused in words; Esc drops a sketch
     e.key('Escape')
-    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    cam(e, pos=[-200, -700, 150], ang=[5, 90])
     e.settle(8)
     W3 = e.call(cmd='brush', op='box', lo=[-512, -32, 0], hi=[-256, 32, 192])['created']
     e.key('Escape')
@@ -247,7 +260,7 @@ try:
     # ---------------------------------------------------------------- C, D: the ruler
     e.key('Escape')
     e.key('Escape')
-    e.call(cmd='camera', pos=[0, -900, 500], ang=[30, 90])
+    cam(e, pos=[0, -900, 500], ang=[30, 90])
     e.settle(8)
     Z = 0
     r = e.call(cmd='save')
@@ -305,7 +318,7 @@ try:
     e.key('Escape')
 
     # «Резать»: the line to the pointer, level along the third wall
-    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    cam(e, pos=[-200, -700, 150], ang=[5, 90])
     e.settle(8)
     e.call(cmd='tool', name='select')
     e.settle(4)
@@ -323,7 +336,7 @@ try:
     e.key('Escape')
 
     # «Блок» by points: the side being drawn
-    e.call(cmd='camera', pos=[0, -900, 500], ang=[30, 90])
+    cam(e, pos=[0, -900, 500], ang=[30, 90])
     e.settle(8)
     e.call(cmd='tool', name='block')
     e.settle(6)
@@ -344,7 +357,7 @@ try:
 
     # ---------------------------------------------------------------- the first click on «Оставить только это»
     # straight from the viewport onto the button and pressed at once: it must take on that first click
-    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    cam(e, pos=[-200, -700, 150], ang=[5, 90])
     e.settle(8)
     e.call(cmd='tool', name='shapecut')
     e.settle(6)
@@ -374,6 +387,8 @@ try:
     saved = G.solids_of(open(path, encoding='utf-8', errors='replace').read())
     check(all(i in saved for i in parts + parts2), f'the saved map has every piece: {len(parts) + len(parts2)} in {len(saved)}')
     # one measurement left on the map when it is opened again
+    cam(e, pos=[0, -900, 500], ang=[30, 90])
+    e.settle(8)
     e.key('R', frames=6)
     click3(e, (-200, -300, Z))
     click3(e, (56, -300, Z))

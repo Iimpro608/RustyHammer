@@ -51,52 +51,50 @@ Branch `tabs` (worktree `wfedit-tabs`), from `integration` 86613c0.
 - A viewer of a shared map cannot paste: `Paste` is already among the viewer's refused edits in the
   `server` branch; `Cut` must be added there on merge.
 
-### Tabs (part 2) — not in this branch, the plan
-Decided: tabs are not shipped now. Copy between maps works without them: Ctrl+C in one map, «Открыть» the
-other (the clipboard stays), Ctrl+V; or two editor windows side by side. Half-working tabs would lose work.
+### Tabs (part 2) — simplified, in this branch
+Owner's choice: tabs «как в Chrome», one map loaded at a time.
+- **Strip** above the view: a tab per map (name, an orange dot when unsaved, × on hover), «+» opens
+  «Открыть карту…» into a new tab. A click switches, middle click closes. Icons `tab_new`, `tab_close`,
+  `tab_unsaved`, `tab_next`, `tab_prev` (drawn by Codex per ICON_RULE, one of three variants kept each).
+- **Switching** loads the other map from its file. The map left is *parked* (`tabs::leaving`, called in
+  `poll_loader` when the new scene is ready, before the old one goes): unsaved work → `<data>/tabs/<key>.parked.vmf`
+  (whole map + the crash-copy ident block, `crashcopy::park`), never the user's file; camera, pick, undo list,
+  «my edits» marks kept in memory. Coming back (`tabs::arrived`): `crashcopy::load` against the file, the
+  difference laid over as one step (`changes_between` / `lay_back`, the same code as «Восстановить»), then the
+  kept undo list replaces it if the file is the one it was made against; camera and pick back.
+- **Restart / crash**: `tabs.json` and parked copies stay; after a restart the work comes back as one undo
+  step and a note says so once. The parked copy stays until the map is saved or undone to its file
+  (`tabs::clean` from `autosave`), so a crash right after a switch loses nothing; the crash copy of a parked
+  map is removed when it is parked (it would offer the same work twice).
+- **File changed on disk while parked**: the work is not laid over it; it is written as `<map>_copy.vmf`
+  beside it (as «Восстановить» does for an old crash copy) and the user is told.
+- Opening another map (menu, «+», recent) no longer asks to save: the current one is parked. A forced open
+  (control port `force`, «Не сохранять») drops changes as before.
+- Ctrl+Tab / Ctrl+Shift+Tab; Ctrl+W and «Закрыть карту» close the tab (the usual question if unsaved), and
+  the neighbour tab takes the window. × on a tab not on screen with parked work asks: «Открыть вкладку» /
+  «Закрыть без сохранения» / «Отмена».
+- **«Онлайн»**: while editing together the tab cannot be left — a click or Ctrl+Tab says «Сейчас вы правите
+  карту вместе с другими. Чтобы перейти на другую вкладку, сначала выйдите из совместной правки». Leaving
+  the room silently would surprise a beginner; parking a shared map is meaningless (the server keeps it).
+- Lessons, the build and the clipboard: unchanged. A lesson or a build belongs to the map on screen; the
+  clipboard outlives a switch, so Ctrl+C in one tab and Ctrl+V in another needs nothing extra.
+- Control port: `tabs` op state / switch (index|path) / next (back) / close (index|path, choice).
+- Not kept across a switch: the current tool, hidden things, the working copy's «not recorded for the
+  generator» flag (the map stays unsaved; saving it records as usual).
 
-Why not now — the map is one global, and switching would have to swap all of it:
-- the scene (`WorldPart`, `EntRoot`, `BrushLive` entities), `Editor`, `History`, `Selection`, `BrushSel`,
-  `BrushView`, `Ents`, `Brushes`, `Terrain`, `tools::Groups`, `HideSteps`, `ViewState.hidden`, `work::*`;
-- about 85 statics in 48 files, many of them per map: `crashcopy` (one copy per window), `objhist`,
-  `prefab`, `repeat`, `pivot`, `visgroups`, `content` (project, VFS, shared files), `opt::*`, `cubemaps`,
-  `leak`, `ready`, `bounds`, `textblock`;
-- the project and its VFS: two maps from two projects see different files;
-- the build job, lessons and «Править вместе» hold one map each.
-
-How to do it (about a week with checks):
-1. `tabs.rs`: `Tab { path, base_hash, diff (crashcopy::Snapshot), history, selection, brush_sel, hidden,
-   hide_steps, camera, next_id, groups }`. A strip under the menu: name, a dot when unsaved, ×.
-2. Leaving a tab: `crashcopy::snapshot` of the open map + the resources above, moved out (not cloned).
-3. Going to a tab: `start_reload(path)`; when loaded, replay the diff like «Восстановить» does
-   (`apply_mixed` / `apply_world_key`) without making an undo step, then put back its history, selection,
-   camera, hidden things and groups; the crash-copy offer is not shown for the tab's own diff. If the file
-   changed on disk meanwhile (`base_hash`), the diff is kept as a separate copy and the user is told.
-4. Every per-map static above gets a reset on switch (today `close_map` already resets most): each one is
-   checked by a test that opens A, edits, switches to B and back.
-5. Limits: while «Править вместе» runs the tab cannot be left (the room belongs to it; said on the strip);
-   a lesson ends when its tab is left; a running build keeps going and its window names its map.
-6. Closing a tab with unsaved changes asks for that map only (`app::ask` with `After::CloseTab`).
-7. Checks: two maps, an edit and undo in one leave the other alone; switching back keeps the edit, the
-   undo list, the selection and the camera; closing asks; Ctrl+Tab.
 ## State
 
-- [x] part 1 code: clipboard between maps, Ctrl+X, icon `act_clip_cut`, commit 1d8312d
-- [x] unit tests: mapclip (3), prefab, mech — 26 passed
-- [x] release build of 1d8312d: `target-tabs/release/rusty-hammer.exe`, no errors
-- [ ] `cargo test --workspace`
-- [x] `tabs_clip.py` 1.0 on the 1d8312d build: 21 ok / 0 fail (real Ctrl+C / Ctrl+V / Ctrl+Z / Ctrl+Y; two editors
-      through the stand-in clipboard); map B compiled in the sandbox: vbsp++ exit 0, 0 problems
-- [x] review: fixes in 57ba881 (Ctrl+X definition — its menu row crashed the 1d8312d build at 1.25 —, cut set,
-      own copy vs. stale clipboard, picture vs. piece, pasted blocks selected, kept names reserved, ground
-      start corner, safe file copy, counts from the piece)
-- [ ] rebuild of 57ba881 (queued), then: `cargo test --workspace`, tabs_clip 1.0 again, frames 1.25 / 1.5,
-      text_fit, keyhints, all `ux_lesson_*`
+- [x] part 1: clipboard between maps, Ctrl+X, icon `act_clip_cut` (1d8312d … 4be279b)
+- [x] review of part 1, fixes in 57ba881; regression test `every_command_has_a_definition` (eb6a391)
+- [x] on the 57ba881+ build: `cargo test --workspace` 658 ok / 0 failed; `tabs_clip` 1.0 ALL OK, 1.25 / 1.5
+      exit 0 (1.25 menu frame looked at: Копировать / Вырезать, no crash); keyhints 1.0: 110 ok; text_fit 1.0 /
+      1.25 / 1.5: 8 ok each; all 30 `ux_lesson_*` 1.0 green
+- [x] part 2 code: d227dc4 (tabs)
+- [ ] part 2 checks: `tabs_switch.py` 1.0 / 1.25 / 1.5, `tabs_speed.py` (Widows Field copy), text_fit ×3,
+      `cargo test --workspace`, lessons again, review
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
   with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
   behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.
-- [x] part 2: the plan above; tabs not in this branch
-
 For the merge: the `server` branch's viewer list must refuse `Cmd::Cut` / `Action::Cut` like Paste.
 New strings for translation: «Вырезать», «Вырезать в буфер ({key:sel.cut})», «Скопировано: …»,
 «Вставлено: …», «свои файлы перенесены в ресурсы этой карты: N», «в общей правке свои файлы другой карты
@@ -104,3 +102,10 @@ New strings for translation: «Вырезать», «Вырезать в буф�
 или игру, где они есть», «Буфер пуст: сначала выберите и скопируйте (…)», «Наклейки копируются только вместе
 с блоками, на которых лежат», «наклейки не копируются: они лежат на гранях блоков», «в буфере испорченный
 кусок карты: …», «В буфере пустой кусок карты», вещь/вещи/вещей, блок/блока/блоков.
+Tabs, new strings for translation: «Следующая вкладка», «Предыдущая вкладка», «Открыть ещё одну карту в новой
+вкладке», «Закрыть вкладку», «Есть несохранённые правки», «Закрыть вкладку?», «В карте … есть несохранённые
+правки. Чтобы их сохранить, откройте вкладку и нажмите «Сохранить».», «Открыть вкладку», «Закрыть без
+сохранения», «Правки вкладки на месте», «Несохранённые правки карты «…» вернулись.», «Прежние шаги отмены этой
+карты после перезапуска не сохраняются: отмена вернёт карту сразу к сохранённому файлу.», «Правки до перехода на
+другую вкладку», «Правки не отложены», «Правки не вернулись», «Карта изменилась», the «Онлайн» and lesson
+refusals, «Карта ещё открывается.», icon meanings `tab_*`.

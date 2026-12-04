@@ -80,10 +80,14 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, on:
     let full = path.display().to_string();
     let tip = if unsaved { format!("{full}\nЕсть несохранённые правки") } else { full };
     let close = close.on_hover_text("Закрыть вкладку");
-    if close.clicked() || resp.middle_clicked() {
-        actions.push(Action::Tabs(TabsReq::Close { index: Some(i), path: None, choice: None }));
-    } else if resp.on_hover_text(tip).clicked() && !on && !loading {
-        actions.push(Action::Tabs(TabsReq::Switch { index: Some(i), path: None }));
+    // by file, not by place: a close that lands after another one must not hit the neighbour; nothing while
+    // a map is loading
+    if loading {
+        resp.on_hover_text(tip);
+    } else if close.clicked() || resp.middle_clicked() {
+        actions.push(Action::Tabs(TabsReq::Close { index: None, path: Some(path.to_path_buf()), choice: None }));
+    } else if resp.on_hover_text(tip).clicked() && !on {
+        actions.push(Action::Tabs(TabsReq::Switch { index: None, path: Some(path.to_path_buf()) }));
     }
 }
 

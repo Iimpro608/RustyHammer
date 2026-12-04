@@ -133,6 +133,8 @@ pub struct Card {
     /// The picture has transparent parts.
     pub alpha: bool,
     pub error: Option<String>,
+    /// The own texture this card makes again under its name («Изменить»), not a new one.
+    pub editing: Option<String>,
 }
 
 /// Something the map uses that is nowhere: neither in the project folder nor in the game.
@@ -688,7 +690,7 @@ fn new_card(image: PathBuf) -> u64 {
     // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, size, alpha: false, error: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, size, alpha: false, error: None, editing: None });
     crate::bg::spawn(move || {
         let pic = import::load_picture(&image).ok();
         let size = pic.as_ref().map(|p| p.dimensions());
@@ -696,6 +698,113 @@ fn new_card(image: PathBuf) -> u64 {
         send_done(Done::CardInfo { id, size, alpha });
     });
     id
+}
+
+/// The own texture `material` is, when it can be made again: a material of «Мои текстуры».
+pub fn editable(material: &str) -> Option<library::Pack> {
+    let m = normalize(material);
+    library::get(library::MINE).filter(|p| p.dir.join(format!("materials/{m}.vmt")).is_file() && import::remake_source(&p.dir, &m).is_some())
+}
+
+/// [`editable`] for a button drawn every frame: the disk is looked at once per material and library state.
+pub fn can_edit(material: &str) -> bool {
+    static LAST: Mutex<Option<(String, u64, bool)>> = Mutex::new(None);
+    let rev = library::rev();
+    let mut last = LAST.lock().unwrap();
+    if let Some((m, r, yes)) = last.as_ref() {
+        if m == material && *r == rev {
+            return *yes;
+        }
+    }
+    let yes = editable(material).is_some();
+    *last = Some((material.to_string(), rev, yes));
+    yes
+}
+
+/// Opens the card of an own texture again, set as it was made.
+fn edit_own(material: &str) -> Result<Value, String> {
+    let m = normalize(material).trim_start_matches("materials/").to_string();
+    let pack = editable(&m).ok_or("Это не своя текстура: изменить можно только сделанную из картинки")?;
+    if MAKING.lock().unwrap().contains(&m) {
+        return Err("Эта текстура ещё делается".into());
+    }
+    let note = pack.m.textures.get(&m).cloned().unwrap_or_default();
+    let look = match note.look.clone() {
+        Some(l) => l,
+        None => {
+            let vmt = std::fs::read_to_string(pack.dir.join(format!("materials/{m}.vmt"))).map_err(|e| e.to_string())?;
+            import::look_of_vmt(&vmt, &m)
+        }
+    };
+    let image = import::remake_source(&pack.dir, &m).ok_or("картинки этой текстуры нет")?;
+    let second = match look.usage {
+        Use::Ground => look.second_texture.clone().map(Second::Texture).or_else(|| import::remake_source(&pack.dir, &format!("{m}_b")).map(Second::Image)),
+        _ => None,
+    };
+    let title = Some(note.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(&m).to_string());
+    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
+    let id = {
+        let mut s = shared();
+        // one card per texture: asking again brings the open one forward
+        s.cards.retain(|c| c.editing.as_deref() != Some(m.as_str()));
+        s.next_card += 1;
+        let id = s.next_card;
+        s.cards.push_front(Card {
+            id,
+            image: image.clone(),
+            title,
+            usage: look.usage,
+            second,
+            surface: look.surface.clone(),
+            fit: note.fit,
+            clear: look.clear,
+            glow: look.glow,
+            relief: look.relief.is_some(),
+            depth: look.relief.unwrap_or(vtf::RELIEF_DEFAULT).clamp(*vtf::RELIEF_RANGE.start(), *vtf::RELIEF_RANGE.end()),
+            shiny: look.shiny,
+            grain: look.grain,
+            size,
+            alpha: false,
+            error: None,
+            editing: Some(m.clone()),
+        });
+        id
+    };
+    crate::bg::spawn(move || {
+        let pic = import::load_picture(&image).ok();
+        let size = pic.as_ref().map(|p| p.dimensions());
+        let alpha = pic.as_ref().is_some_and(|p| p.pixels().any(|x| x.0[3] < 250));
+        send_done(Done::CardInfo { id, size, alpha });
+    });
+    Ok(json!({"card": id, "material": m}))
+}
+
+/// What a card was set to, kept with the texture.
+fn look_of_card(card: &Card) -> import::Look {
+    import::Look {
+        usage: card.usage,
+        surface: card.surface.clone(),
+        clear: card.clear,
+        glow: card.glow,
+        relief: card.relief.then_some(card.depth),
+        shiny: card.shiny,
+        grain: card.grain,
+        second_texture: match &card.second {
+            Some(Second::Texture(t)) => Some(t.clone()),
+            _ => None,
+        },
+    }
+}
+
+/// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
+fn redraw_material(world: &mut World, m: &str) {
+    if let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() {
+        let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
+        lib.tex.retain(|k, _| !own.iter().any(|o| k.trim_end_matches(crate::scene::LINEAR) == o));
+    }
+    if world.get_resource::<crate::brushes::Brushes>().is_some() {
+        crate::brushes::material_arrived(world, m);
+    }
 }
 
 /// Materials whose files a worker is writing now.
@@ -744,6 +853,10 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
             s.cards[k].error = Some("Для земли выберите вторую картинку — с ней первая будет смешиваться".into());
             return Err("для земли нужна вторая картинка".into());
         }
+        if c.editing.as_ref().is_some_and(|m| MAKING.lock().unwrap().contains(m)) {
+            s.cards[k].error = Some("Эта текстура ещё делается".into());
+            return Err("эта текстура ещё делается".into());
+        }
         s.cards.remove(k);
         s.busy += 1;
         c
@@ -760,7 +873,10 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         }
     };
     let own = if card.usage == Use::Sticker { format!("overlays/{folder}") } else { folder };
-    let material = free_material(&vfs, &pack.dir, &own, &card.title);
+    let material = match &card.editing {
+        Some(m) => m.clone(),
+        None => free_material(&vfs, &pack.dir, &own, &card.title),
+    };
     MAKING.lock().unwrap().insert(material.clone());
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
@@ -768,7 +884,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let root = pack.dir.clone();
     let id = pack.id.clone();
     crate::bg::spawn(move || {
-        let result = import::make_material(&root, &job);
+        let result = if card.editing.is_some() { import::remake_material(&root, &job) } else { import::make_material(&root, &job) };
         send_done(Done::Material { card, pack: id, result, material: job.material, epoch });
     });
     Ok(json!({"material": material, "busy": true}))
@@ -794,11 +910,18 @@ fn finished(world: &mut World) {
                     Ok(files) => {
                         let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
-                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall };
+                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
                         if let Err(e) = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ())) {
                             crate::wlog!("ресурсы: {e}");
                         }
                         remount(world);
+                        let files: Vec<String> = files.into_iter().filter(|f| f.starts_with("materials/")).collect();
+                        if card.editing.is_some() {
+                            redraw_material(world, &m);
+                            shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
+                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена — везде, где она лежит", card.title));
+                            continue;
+                        }
                         let mut s = shared();
                         s.last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» готова", card.title)] });
                         drop(s);
@@ -1448,6 +1571,9 @@ pub enum AssetsReq {
         #[serde(default)]
         id: Option<u64>,
     },
+    /// The card of an own texture of «Мои текстуры» opened again, set as it was made; «Сохранить» makes it anew
+    /// under the same name.
+    EditOwn { material: String },
     Cancel {
         #[serde(default)]
         id: Option<u64>,
@@ -1481,7 +1607,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "size": c.size, "alpha": c.alpha, "error": c.error})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing})
         })
         .collect();
     json!({
@@ -1524,7 +1650,8 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(t) = title {
                 c.title = t;
             }
-            if let Some(u) = usage {
+            // what a made texture is for stays: a wall becoming a sticker is a new texture
+            if let (Some(u), None) = (usage, &c.editing) {
                 c.usage = u;
             }
             if let Some(x) = surface {
@@ -1565,6 +1692,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Create { id } => create(world, id),
+        AssetsReq::EditOwn { material } => edit_own(&material),
         AssetsReq::PackWorkshop { on } => {
             let label = if on { "Вложить модели мастерской" } else { "Не вкладывать модели мастерской" };
             crate::editor::apply_world_key_stroke(world, label, workshop::KEY, (!on).then(|| "0".to_string()), None)?;
@@ -1808,7 +1936,7 @@ pub fn starter_windows(world: &mut World) -> Result<Vec<(String, &'static str, b
     let fresh = made.iter().any(|(m, k)| library::note_of(m).is_none_or(|n| n.title != k.title));
     if fresh {
         for (m, k) in &made {
-            library::set_texture(&pack.id, m, library::TexNote { title: k.title.into(), fit: false })?;
+            library::set_texture(&pack.id, m, library::TexNote { title: k.title.into(), fit: false, ..Default::default() })?;
         }
         library::recount(&pack.id)?;
         remount(world);
@@ -1823,7 +1951,7 @@ pub fn starter_colors(world: &mut World) -> Result<Vec<(String, &'static str)>, 
     let fresh = made.iter().any(|(m, p)| library::note_of(m).is_none_or(|n| n.title != p.title));
     if fresh {
         for (m, p) in &made {
-            library::set_texture(&pack.id, m, library::TexNote { title: p.title.into(), fit: false })?;
+            library::set_texture(&pack.id, m, library::TexNote { title: p.title.into(), fit: false, ..Default::default() })?;
         }
         library::recount(&pack.id)?;
         remount(world);
@@ -1837,7 +1965,7 @@ pub fn own_color(world: &mut World, rgb: [u8; 3]) -> Result<String, String> {
     let m = colors::ensure_own(&pack.dir, &folder, rgb)?;
     if library::note_of(&m).is_none() {
         let title = format!("Цвет #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-        library::set_texture(&pack.id, &m, library::TexNote { title, fit: false })?;
+        library::set_texture(&pack.id, &m, library::TexNote { title, fit: false, ..Default::default() })?;
         library::recount(&pack.id)?;
         remount(world);
     }

@@ -518,6 +518,86 @@ pub struct MaterialJob {
     pub grain: bool,
 }
 
+/// What the card of an own texture was set to, kept in the pack so the card opens again the same.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Look {
+    pub usage: Use,
+    #[serde(default)]
+    pub surface: String,
+    #[serde(default)]
+    pub clear: Clear,
+    #[serde(default)]
+    pub glow: bool,
+    #[serde(default)]
+    pub relief: Option<f32>,
+    #[serde(default)]
+    pub shiny: bool,
+    #[serde(default)]
+    pub grain: bool,
+    /// The ground's second texture when it is one of the game or the map rather than a picture of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_texture: Option<String>,
+}
+
+/// Folder of a pack that keeps the pictures its textures were made from. Outside materials/: never mounted for the
+/// game, never packed into a map.
+pub const SOURCES: &str = "sources";
+
+/// The card's choices read back from the material itself, for a texture made before the pack remembered them.
+pub fn look_of_vmt(text: &str, material: &str) -> Look {
+    let nodes = crate::kv::parse(text);
+    let root = nodes.iter().find(|n| matches!(n.value, crate::kv::Value::Block(_)));
+    let shader = root.map(|r| r.key.to_ascii_lowercase()).unwrap_or_default();
+    let get = |k: &str| root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|s| s.trim().to_string()));
+    let on = |k: &str| get(k).is_some_and(|v| v != "0" && !v.is_empty());
+    let usage = if shader.contains("worldvertextransition") {
+        Use::Ground
+    } else if on("$decal") {
+        Use::Sticker
+    } else {
+        Use::Wall
+    };
+    let clear = if on("$alphatest") {
+        Clear::Cut
+    } else if on("$translucent") {
+        Clear::Soft
+    } else {
+        Clear::None
+    };
+    let own_b = format!("{}_b", normalize(material));
+    Look {
+        usage,
+        surface: get("$surfaceprop").unwrap_or_else(|| "rock".into()).to_ascii_lowercase(),
+        clear,
+        glow: on("$selfillum"),
+        // the strength is not in the material: the middle of the slider
+        relief: get("$bumpmap").map(|_| super::vtf::RELIEF_DEFAULT),
+        shiny: get("$envmap").is_some(),
+        grain: get("$detail").is_some(),
+        second_texture: get("$basetexture2").map(|t| normalize(&t)).filter(|t| *t != own_b),
+    }
+}
+
+/// Where the picture a texture was made from is kept in its pack.
+pub fn source_rel(material: &str, picture: &Path) -> String {
+    let ext = ext_of(picture);
+    let ext = if IMAGE_EXT.contains(&ext.as_str()) || ext == "vtf" { ext } else { "png".to_string() };
+    format!("{SOURCES}/{material}.{ext}")
+}
+
+/// The kept picture of a material in a pack, whatever its extension.
+pub fn kept_source(root: &Path, material: &str) -> Option<PathBuf> {
+    let base = root.join(SOURCES).join(material);
+    let dir = base.parent()?;
+    let stem = base.file_name()?.to_os_string();
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.is_file() && p.file_stem() == Some(stem.as_os_str()))
+}
+
+/// The picture that makes `material` again: the kept one, else the texture itself (made before pictures were kept).
+pub fn remake_source(root: &Path, material: &str) -> Option<PathBuf> {
+    kept_source(root, material).or_else(|| Some(root.join(format!("materials/{material}.vtf"))).filter(|p| p.is_file()))
+}
+
 /// The game's own grey noise for `$detail`: every player has it, so nothing extra goes into the map.
 pub const GRAIN_TEXTURE: &str = "detail/noise_detail_01";
 /// Reflection strength of «Блестит»: polished tile, not a mirror.
@@ -546,8 +626,13 @@ pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
 
 /// The material's files in the project folder. Returns the paths written.
 pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
+    make_in(root, root, job)
+}
+
+/// Writes into `root`; `home` is the pack the files end up in, where the kept pictures are looked for.
+fn make_in(root: &Path, home: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
     let mut written = Vec::new();
-    let r = write_material(root, job, &mut written);
+    let r = write_material(root, home, job, &mut written);
     if r.is_err() {
         // a material half made (the disk filled up, the second picture did not open) leaves nothing behind
         for rel in &written {
@@ -557,7 +642,66 @@ pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, Stri
     r.map(|_| written)
 }
 
-fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> Result<(), String> {
+/// Makes an existing material again under the same name. Everything is written aside first: a picture that does not
+/// open leaves the old texture whole. Part files the new look no longer has (relief turned off) go.
+pub fn remake_material(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
+    let stage = home.join(".remake").join(job.material.replace('/', "_"));
+    let _ = std::fs::remove_dir_all(&stage);
+    let written = match make_in(&stage, home, job) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+    };
+    let mut moved = Ok(());
+    for rel in &written {
+        let dst = home.join(rel);
+        if let Some(d) = dst.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Err(e) = std::fs::rename(stage.join(rel), &dst) {
+            moved = Err(format!("{}: {e}", dst.display()));
+            break;
+        }
+        // a kept picture of another kind (.jpg replaced by .png) would be the one found next time
+        if rel.starts_with(SOURCES) {
+            let stem = dst.file_stem().map(|s| s.to_os_string());
+            if let (Some(dir), Some(stem)) = (dst.parent(), stem) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    if e.path() != dst && e.path().file_stem() == Some(stem.as_os_str()) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage);
+    let _ = std::fs::remove_dir(home.join(".remake"));
+    moved?;
+    for part in ["_normal", "_b"] {
+        let name = format!("{}{part}", job.material);
+        let rel = format!("materials/{name}.vtf");
+        // a texture of its own that only happens to end so keeps its picture
+        if !written.contains(&rel) && !home.join(format!("materials/{name}.vmt")).exists() {
+            let _ = std::fs::remove_file(home.join(&rel));
+        }
+    }
+    Ok(written)
+}
+
+/// Copies the picture a texture is made from into the pack, unless it is already the kept one or the texture itself.
+fn keep_source(home: &Path, picture: &Path, material: &str, write: &mut impl FnMut(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
+    let rel = source_rel(material, picture);
+    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+    if same(&home.join(&rel), picture) || picture.canonicalize().ok().is_some_and(|p| home.join("materials").canonicalize().is_ok_and(|m| p.starts_with(m))) {
+        return Ok(());
+    }
+    let bytes = std::fs::read(picture).map_err(|e| format!("{}: {e}", picture.display()))?;
+    write(&rel, &bytes)
+}
+
+fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec<String>) -> Result<(), String> {
     if job.usage == Use::Ground && job.second.is_none() {
         return Err("для земли нужна вторая картинка: её смешивают с первой".into());
     }
@@ -578,6 +722,11 @@ fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> 
     let a = super::vtf::encode(&img);
     let tex_a = job.material.clone();
     write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
+    // the picture itself, so the card can make the texture again from it rather than from the compressed copy
+    keep_source(home, &job.image, &tex_a, &mut write)?;
+    if let (Use::Ground, Some(Second::Image(p))) = (job.usage, &job.second) {
+        keep_source(home, p, &format!("{tex_a}_b"), &mut write)?;
+    }
     // relief and shine are for walls and floors; grain suits the ground too
     let mut surface_extra = String::new();
     if job.usage == Use::Wall {
@@ -652,7 +801,7 @@ mod tests {
         j.shiny = true;
         j.grain = true;
         let files = make_material(&dir, &j).unwrap();
-        assert_eq!(files, vec!["materials/mytex_t/stone.vtf", "materials/mytex_t/stone_normal.vtf", "materials/mytex_t/stone.vmt"]);
+        assert_eq!(files, vec!["materials/mytex_t/stone.vtf", "sources/mytex_t/stone.png", "materials/mytex_t/stone_normal.vtf", "materials/mytex_t/stone.vmt"]);
         let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
         for k in ["\"$bumpmap\" \"mytex_t/stone_normal\"", "\"$envmap\" \"env_cubemap\"", "\"$envmaptint\"", &format!("\"$detail\" \"{GRAIN_TEXTURE}\""), "\"$detailscale\"", "\"$detailblendfactor\""] {
             assert!(vmt.contains(k), "{k} in {vmt}");
@@ -678,6 +827,59 @@ mod tests {
         make_material(&dir, &p).unwrap();
         let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/plain.vmt")).unwrap();
         assert!(!vmt.contains("$bumpmap") && !vmt.contains("$detail") && !vmt.contains("$envmap"), "{vmt}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_texture_is_made_again_under_its_name() {
+        let dir = std::env::temp_dir().join(format!("rh_import_remake_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = job(&dir, Use::Wall);
+        make_material(&dir, &j).unwrap();
+        // the card opens again from the kept picture, not from the compressed texture
+        let src = remake_source(&dir, &j.material).unwrap();
+        assert_eq!(src, dir.join("sources/mytex_t/stone.png"));
+        assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(dir.join("pic.png")).unwrap());
+        let plain = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, second_texture: None });
+
+        // relief and glow on, from the kept picture
+        j.image = src.clone();
+        j.relief = Some(4.0);
+        j.glow = true;
+        let files = remake_material(&dir, &j).unwrap();
+        assert!(files.contains(&"materials/mytex_t/stone_normal.vtf".to_string()) && !files.iter().any(|f| f.starts_with("sources/")), "{files:?}");
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        let look = look_of_vmt(&vmt, &j.material);
+        assert!(look.glow && look.relief.is_some(), "{vmt}");
+        assert!(dir.join("materials/mytex_t/stone_normal.vtf").is_file() && src.is_file());
+        assert!(!dir.join(".remake").exists(), "nothing staged is left behind");
+
+        // relief off again: its map goes; a texture of its own that ends in _normal would stay
+        j.relief = None;
+        remake_material(&dir, &j).unwrap();
+        assert!(!dir.join("materials/mytex_t/stone_normal.vtf").exists());
+        assert!(!std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap().contains("$bumpmap"));
+
+        // a picture that does not open leaves the old texture whole
+        let before = std::fs::read(dir.join("materials/mytex_t/stone.vtf")).unwrap();
+        j.image = dir.join("missing.png");
+        assert!(remake_material(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/stone.vtf")).unwrap(), before);
+        assert!(std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap().contains("$selfillum"));
+
+        // the ground's second picture kept beside it; a game texture as the second is remembered by name
+        let g = job(&dir, Use::Ground);
+        let mut g = MaterialJob { material: "mytex_t/field".into(), ..g };
+        make_material(&dir, &g).unwrap();
+        assert!(kept_source(&dir, "mytex_t/field_b").is_some());
+        g.second = Some(Second::Texture("nature/grass01".into()));
+        g.image = remake_source(&dir, "mytex_t/field").unwrap();
+        remake_material(&dir, &g).unwrap();
+        assert!(!dir.join("materials/mytex_t/field_b.vtf").exists());
+        let look = look_of_vmt(&std::fs::read_to_string(dir.join("materials/mytex_t/field.vmt")).unwrap(), "mytex_t/field");
+        assert_eq!((look.usage, look.second_texture.as_deref()), (Use::Ground, Some("nature/grass01")));
         let _ = std::fs::remove_dir_all(dir);
     }
 

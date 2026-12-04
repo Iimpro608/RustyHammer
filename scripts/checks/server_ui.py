@@ -40,7 +40,9 @@ def reach(ed, name, *over):
     """Scrolls the list under the mark over with the wheel, as a hand does, until 
 ame shows."""
     for _ in range(10):
-        if ed.rect(name):
+        # marks are clipped to the list: a sliver at its bottom edge is not yet a button a hand can press
+        m = ed.rect(name)
+        if m and m[3] - m[1] >= 18 * float(SCALE):
             return
         r = next((x for x in map(ed.rect, over) if x), None)
         if not r:
@@ -57,7 +59,15 @@ def room(ed):
     return ed.st().get('room') or {}
 
 
-BASE_CUT = {'Выбор · клавиши', 'Расставить'}
+BASE_CUT = {'Расставить'}
+
+
+def in_keys_panel(ed, c):
+    """A cut text starts inside the key-hint panel (it runs out of it, so only its corner is inside). Marks come
+    in window pixels, the text audit in interface points."""
+    p = [v / float(SCALE) for v in ed.rect('keys:panel') or []]
+    r = c.get('rect')
+    return bool(p and r) and p[0] - 1 <= r[0] <= p[2] and p[1] - 1 <= r[1] <= p[3]
 
 
 def fit(ed, where):
@@ -67,12 +77,26 @@ def fit(ed, where):
     cut, over = t.get('cut') or [], t.get('overlap') or []
     # Cut at 1.25 / 1.5 in 1280x800 on the base branch too (key-hint panel, the selection bar's «Расставить»):
     # said, not failed here, so this check stays about the server windows.
-    base = [c for c in cut if c['text'] in BASE_CUT or c['text'].startswith('[тянуть с')]
+    base = [c for c in cut if c['text'] in BASE_CUT or in_keys_panel(ed, c)]
     cut = [c for c in cut if c not in base]
+    if cut:
+        print(f'     cut at {where}: keys:panel {ed.rect("keys:panel")} {[(c["text"], c.get("rect"), c.get("box")) for c in cut][:4]}')
     if base:
         print(f'     base cut at {where}: {[c["text"] for c in base][:4]}')
     ed.shot(where)
     return check(not cut and not over, f'{ed.who} {where}: none cut, none over another {[c["text"] for c in cut][:4]} {[(o["a"], o["b"]) for o in over][:3]}')
+
+
+def heights(ed, marks):
+    return {m: (lambda r: r and r[3] - r[1])(ed.rect(m)) for m in marks}
+
+
+def whole(ed, full, where):
+    """Each mark is on screen at the height it has when whole (full: mark -> height). Marks are clipped to
+    their window, so a widget half under the scroll edge comes back shorter and one scrolled away not at all."""
+    now = heights(ed, full)
+    bad = [m for m in full if not full[m] or not now[m] or now[m] < full[m] - 1.0]
+    return check(not bad, f'{ed.who} {where}: whole without scrolling {now} (whole: {full})')
 
 
 def cli(f, *words):
@@ -176,11 +200,14 @@ try:
     B.click('together:leave:plain')
     until('B off', lambda: phase(B) in ('off', 'refused'), 20)
     server_window(B, 'Боря', 'неверный-пароль')
+    B.settle(4)
+    login = heights(B, ['together:srv:user', 'together:srv:pass', 'together:srv:go'])
     B.click('together:srv:go')
     r = until('wrong password', lambda: (lambda s: s['phase'] == 'refused' and s['refusal'])(B.st()), 30)
     check(bool(r) and 'пароль' in r.lower(), f'a wrong password, said plainly: {r}')
     check(room(B).get('dialog') == 'server', 'the window stays for another try')
     fit(B, '5_wrong_password')
+    whole(B, login, '5_wrong_password: name, password, «Подключиться»')
     typed(B, 'together:srv:pass', PW_B)
     B.click('together:srv:go')
     s = until('B back without the trust question', lambda: (lambda s: s['phase'] in ('live', 'trust') and s)(B.st()), 60)
@@ -215,6 +242,17 @@ try:
     fit(A, '8_invite_code')
     A.click('admin:invite:done')
     until('people list back', lambda: A.rect('admin:role:0'), 10)
+    A.settle(4)
+    names = [u['name'] for u in (A.st().get('people') or {}).get('users') or []]
+    if check('Аня' in names and 'Боря' in names, f'both are in the list after «Готово»: {names}'):
+        a, b = names.index('Аня'), names.index('Боря')
+        # Аня's own row is the measure of a whole row: same widgets, only disabled.
+        row = heights(A, [f'admin:role:{a}', f'admin:revert:{a}'])
+        # At 1.5 in 1280x800 the list is left about 250 px, less than two rows of three lines each: there the
+        # second row is only asked to be reachable, which reach() below does by the wheel.
+        if float(SCALE) <= 1.25:
+            whole(A, {f'admin:role:{b}': row[f'admin:role:{a}'], f'admin:revert:{b}': row[f'admin:revert:{a}']},
+                  '8b_after_done: Боря\'s row')
     reach(A, 'admin:role:1', 'admin:role:0')
     fit(A, '8b_after_done')
     users = (A.st().get('people') or {}).get('users') or []

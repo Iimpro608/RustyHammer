@@ -25,7 +25,22 @@ Branch `modelfind` from `batch-next2` (1c1a8f7), copy `wfedit-modelfind`, target
   disks; a gameinfo line to the VPK is ignored by GMod's vbsp — tested). Not fixable without writing on the game's
   disk; the build window now says so and what to do (build folder on the game's disk).
 
+- A loose .mdl whose .vvd / .vtx come from a package: parts are unpacked one by one, not by the .mdl's origin.
+
+## Checks
+- `cargo test --workspace` (release): green. `what_the_view_shows_the_build_finds` fails when `in_package`
+  forgets foreign VPKs (tried).
+- `scripts/checks/newmap_modelfind.py`, game compilers and tools++: green. The same check on the 0.9.1 exe:
+  «Нет модели» for both whole models, empty static prop list, nothing in the pak.
+- `newmap_addonpack.py`, game compilers and tools++: green.
+
 ## Not covered
 - A gma model whose files are all there and consistent that vbsp still refuses (seen: `models/sal/buffalo.mdl`,
   only `.sw.vtx`, refused even with `.dx90.vtx`): the words now say «на месте, но программа сборки её не приняла».
 - The cross-disk case could not be reproduced: this machine has one disk.
+- `no_model` is skipped while only the project folder and library packs are loaded (`file_count()` counts the
+  game's index); a marker stays until the next rescan after a missing part is added.
+- A model named `x.mdl.mdl`: `model_gap` names `x.vvd`. An addon that shadows a stock path is said «из игры».
+- A second GMod install mounted by hand: its garrysmod VPK counts as stock and is not unpacked.
+- The check reads «Проблемы» through `cmd problems` (fresh scan); the view marker and the «Проверить карту» row
+  are not asserted.

@@ -473,7 +473,8 @@ fn refused_model(line: &str, vfs: &crate::vfs::Vfs, seen: bool) -> Option<String
         return None;
     }
     let m = crate::vfs::normalize(&named(line));
-    if !vfs.exists(&m) || (vfs.in_package(&m) && !seen) {
+    // without the stand-in the game's vbsp sees nothing outside the game folder: «no file» is the truth then
+    if !seen || !m.ends_with(".mdl") || !vfs.exists(&m) {
         return None;
     }
     let from = crate::content::from_words(vfs, &m);
@@ -2017,7 +2018,7 @@ fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option
             // a hard link cannot cross disks: with the game on another disk than the temporary folder and the
             // output folder the stand-in is not made, and every model of an addon package goes missing
             s.notes.push(
-                "Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты в карту не попадут. Чаще всего так бывает, когда игра стоит на другом диске: укажите в «Настройки сборки» папку сборки на том же диске, что и игра, и соберите снова."
+                "Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты могут не попасть в карту. Чаще всего так бывает, когда игра стоит на другом диске: укажите в «Настройки сборки» папку сборки на том же диске, что и игра, и соберите снова."
                     .into(),
             );
             None
@@ -2382,14 +2383,20 @@ const UNPACKED_PARTS: [&str; 7] = [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", 
 
 fn unpack_models(vfs: &crate::vfs::Vfs, models: &[String], dir: &Path) -> Result<usize, String> {
     let mut n = 0;
-    for m in models.iter().filter(|m| vfs.in_package(m)) {
+    for m in models {
         let stem = m.trim_end_matches(".mdl");
+        // part by part: a loose .mdl may take its .vvd or .vtx from a package
+        let mut any = false;
         for ext in UNPACKED_PARTS {
             let rel = format!("{stem}{ext}");
+            if !vfs.in_package(&rel) {
+                continue;
+            }
             let Some(b) = vfs.read(&rel) else { continue };
             write_unpacked(dir, &rel, &b)?;
+            any = true;
         }
-        n += 1;
+        n += any as usize;
     }
     Ok(n)
 }
@@ -3875,6 +3882,8 @@ mod tests {
             // an old model with no .dx90.vtx
             model("models/rh/gma/old", &["mdl", "vvd", "dx80.vtx"]),
             model("models/rh/gma/onlymdl", &["mdl"]),
+            // the rest of a model whose .mdl lies loose
+            model("models/rh/split/door", &["vvd", "dx90.vtx"]),
         ]
         .concat();
         gma(&package, "Руины", &in_gma);
@@ -3882,7 +3891,7 @@ mod tests {
         vpk(&root.join("cstrike/cstrike_pak_dir.vpk"), &other_game);
         let stock = model("models/rh/stock/cube", &["mdl", "vvd", "dx90.vtx"]);
         vpk(&game.join("garrysmod_dir.vpk"), &stock);
-        for (n, d) in model("models/rh/loose/lamp", &["mdl", "vvd", "dx90.vtx"]) {
+        for (n, d) in [model("models/rh/loose/lamp", &["mdl", "vvd", "dx90.vtx"]), model("models/rh/split/door", &["mdl"])].concat() {
             let p = loose.join(&n);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, d).unwrap();
@@ -3903,6 +3912,7 @@ mod tests {
             "models/rh/css/barrel.mdl",
             "models/rh/stock/cube.mdl",
             "models/rh/loose/lamp.mdl",
+            "models/rh/split/door.mdl",
         ]
         .map(String::from)
         .to_vec();
@@ -3927,9 +3937,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(shown, 6, "every model but the one with only its .mdl is shown");
+        assert_eq!(shown, 7, "every model but the one with only its .mdl is shown");
         // what the compilers see already is not copied: the game's VPK and the loose addon stay where they are
         assert!(!out.join("models/rh/stock").exists() && !out.join("models/rh/loose").exists());
+        assert!(!out.join("models/rh/split/door.mdl").exists() && out.join("models/rh/split/door.vvd").exists());
 
         // the one the view cannot draw is said before any build, with the file and where the model came from
         let mut r = crate::content::Refs::default();

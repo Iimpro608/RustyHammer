@@ -25,8 +25,17 @@ TAG = 'srvui_' + SCALE.replace('.', '')
 PW_A, PW_B = 'аня-пароль-1', 'боря-пароль-2'
 
 
+def press(ed, name):
+    try:
+        ed.click(name)
+    except RuntimeError:
+        rects = (ed.call(cmd='ui') or {}).get('rects') or {}
+        print('     marks now:', sorted(k for k in rects if k.split(':')[0] in ('together', 'admin', 'journal')))
+        raise
+
+
 def typed(ed, field, text):
-    ed.click(field)
+    press(ed, field)
     ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'key': 'Backspace'}, {'text': text}, frames=4)
 
 
@@ -187,7 +196,7 @@ try:
     users = (A.st().get('people') or {}).get('users') or []
     k = next((i for i, u in enumerate(users) if u['name'] == 'Боря'), None)
     check(k is not None, f'Боря is in the list: {[u["name"] for u in users]}')
-    A.click(f'admin:role:{k}')
+    press(A, f'admin:role:{k}')
     A.click(f'admin:role:{k}:viewer')
     v = until('B is a viewer', lambda: B.st().get('role') == 'viewer', 20)
     check(bool(v), 'B sees his role is now Зритель')

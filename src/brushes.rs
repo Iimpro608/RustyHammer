@@ -1951,6 +1951,13 @@ fn update(world: &mut World) {
 #[derive(Resource, Default)]
 pub struct BrushViewRev(u64);
 
+/// The card is read again next frame: something it shows changed outside the brushes (a material's file).
+pub fn stale_view(world: &mut World) {
+    if let Some(mut r) = world.get_resource_mut::<BrushViewRev>() {
+        r.0 = u64::MAX;
+    }
+}
+
 fn refresh_view(world: &mut World) {
     // the card of water drawn by points offers the ground's paints for its bank
     let first = world.resource::<BrushSel>().ids.iter().next().copied();
@@ -2114,6 +2121,7 @@ fn refresh_view(world: &mut World) {
         if let Some(w) = v.water.as_mut() {
             w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
             w.material = crate::water::water_material(world);
+            w.look = crate::water::look_of(world, &w.material);
         }
         // a bank takes one of the ground's own paints
         if v.water.as_ref().is_some_and(|w| w.shape.is_some()) {

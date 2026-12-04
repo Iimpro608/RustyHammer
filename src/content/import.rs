@@ -176,6 +176,26 @@ pub fn vmt_refs(text: &str) -> (Vec<String>, Option<String>) {
     (tex, include)
 }
 
+/// Other materials a .vmt names: the underside of a water, the overlay seen from under it, a fallback.
+pub fn vmt_materials(text: &str) -> Vec<String> {
+    fn walk(n: &crate::kv::Node, out: &mut Vec<String>) {
+        for c in n.children() {
+            match c.str() {
+                Some(v) if ["$bottommaterial", "$underwateroverlay", "$fallbackmaterial"].iter().any(|k| c.key.eq_ignore_ascii_case(k)) && !v.trim().is_empty() => {
+                    out.push(normalize(v.trim()).trim_start_matches("materials/").trim_end_matches(".vmt").to_string());
+                }
+                Some(_) => {}
+                None => walk(c, out),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for n in &crate::kv::parse(text) {
+        walk(n, &mut out);
+    }
+    out
+}
+
 // ------------------------------------------------------------------------------------------ the plan
 
 /// One file to copy into the project.

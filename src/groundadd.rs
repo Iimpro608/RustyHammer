@@ -161,11 +161,12 @@ pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn
         let base_sky = base.and_then(|b| b.shell).and_then(|k| f.shells.get(k)).or(f.shell.as_ref());
         let sky = base_sky.map_or_else(|| crate::app::newmap::sky_for(sx, sy), |s| s.hi[2] - s.lo[2] - DEPTH).max(HEADROOM * 4.0);
         let (z0, top) = if w.place == Place::Below {
-            let low = f.shells.iter().map(|s| s.lo[2]).fold(f64::MAX, f64::min).min(all.iter().map(|p| p.z[0]).fold(f64::MAX, f64::min));
+            // everything counts, walls the editor does not read as a sky box included
+            let low = f.shells.iter().map(|s| s.lo[2]).fold(f64::MAX, f64::min).min(all.iter().map(|p| p.z[0]).fold(f64::MAX, f64::min)).min(f.items.iter().map(|i| i.lo[2]).fold(f64::MAX, f64::min));
             let top = (low - 2.0 * WALL - GAP).floor();
             (top - sky - DEPTH, top)
         } else {
-            let high = f.shells.iter().map(|s| s.hi[2]).fold(f64::MIN, f64::max).max(all.iter().map(|p| p.z[1]).fold(f64::MIN, f64::max));
+            let high = f.shells.iter().map(|s| s.hi[2]).fold(f64::MIN, f64::max).max(all.iter().map(|p| p.z[1]).fold(f64::MIN, f64::max)).max(f.items.iter().map(|i| i.hi[2]).fold(f64::MIN, f64::max));
             let z0 = (high + 2.0 * WALL + GAP).ceil();
             (z0, z0 + DEPTH + sky)
         };
@@ -232,7 +233,8 @@ pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn
                     out.solids.push((sid, Some(crate::water::box_text(sid, &sides, a, z, mat, nl).replace("TOOLS/TOOLSNODRAW", mat)), SolidOwner::World));
                 }
             }
-        } else if !f.shells.is_empty() {
+        } else {
+            // a map with no sky box the editor reads: its walls are unknown, ground could go right through them
             return Err("Здесь нет неба карты: земля легла бы в пустоту, и карта не соберётся. Положите её рядом с другой землёй или ярусом.".into());
         }
     }
@@ -320,12 +322,17 @@ const ZONE: f64 = 128.0;
 /// Where on piece `p` the crossing zone stands (its low corner) and where one arrives: the zone near the low
 /// corner, the arrival in the middle, or in the far corner when the middle is too near the zone.
 pub fn crossing_spots(p: &Piece) -> ([f64; 2], [f64; 2]) {
-    let x0 = (p.lo[0] + TILE / 2.0 - ZONE / 2.0).min(p.hi[0] - ZONE).max(p.lo[0]);
-    let y0 = (p.lo[1] + TILE / 2.0 - ZONE / 2.0).min(p.hi[1] - ZONE).max(p.lo[1]);
-    let mid = [(p.lo[0] + p.hi[0]) / 2.0, (p.lo[1] + p.hi[1]) / 2.0];
+    crossing_spots_in(p.lo, p.hi)
+}
+
+/// `crossing_spots` on ground `lo`..`hi`.
+pub fn crossing_spots_in(lo: [f64; 2], hi: [f64; 2]) -> ([f64; 2], [f64; 2]) {
+    let x0 = (lo[0] + TILE / 2.0 - ZONE / 2.0).min(hi[0] - ZONE).max(lo[0]);
+    let y0 = (lo[1] + TILE / 2.0 - ZONE / 2.0).min(hi[1] - ZONE).max(lo[1]);
+    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     // one stands 32 across: more than that between the arrival and the zone
     let clear = |q: [f64; 2]| q[0] < x0 - 64.0 || q[0] > x0 + ZONE + 64.0 || q[1] < y0 - 64.0 || q[1] > y0 + ZONE + 64.0;
-    let at = if clear(mid) { mid } else { [p.hi[0] - 48.0, p.hi[1] - 48.0] };
+    let at = if clear(mid) { mid } else { [hi[0] - 48.0, hi[1] - 48.0] };
     ([x0, y0], at)
 }
 

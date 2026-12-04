@@ -14,7 +14,7 @@ const POWER: u32 = 3;
 /// Ground brushes run this far below the surface.
 const GROUND_DEPTH: f64 = 64.0;
 /// Thickness of the sky walls.
-const WALL: f64 = 16.0;
+pub const WALL: f64 = 16.0;
 pub const ENGINE_LIMIT: f64 = 16384.0;
 
 pub struct SizePreset {
@@ -42,9 +42,9 @@ pub const MAX_SIDE: f64 = 2.0 * (((ENGINE_LIMIT - WALL) / TILE) as u64 as f64) *
 /// More ground squares than «Большая» has: slower to open, build and light, so the card warns first.
 pub const HEAVY_TILES: usize = 1024;
 
-/// Lightmap density of the ground: one light point per this many units. A square of 512 at 16 costs 33 × 33 points
-/// of 4 bytes; past «Большая» that would fill the engine's 16 MB of lightmaps with the ground alone (62 × 62 squares
-/// take 99.8 %), leaving nothing for a second tier, so bigger grounds are lit at 32 (a quarter of it).
+/// Lightmap density of the ground: one light point per this many units. A square of 512 at 16 has extents of 33 and
+/// is lit with 34 × 34 samples of 4 bytes plus an average, 4 628 bytes; past «Большая» the ground alone would
+/// outgrow the engine's 16 MB of lightmaps (62 × 62 squares need 106 %), so bigger grounds are lit at 32: 1 300 bytes.
 pub fn light_scale(tiles: usize) -> u32 {
     if tiles > HEAVY_TILES { 32 } else { 16 }
 }

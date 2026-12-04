@@ -264,9 +264,14 @@ pub struct BuildUi {
     pub house_turn: usize,
     pub house_leaf: bool,
     /// A copy of a whole house following the cursor: its parts and quarter turns.
-    pub copy: Option<(Vec<u64>, usize)>,    /// Rooms and walls on bare ground stand on a stone plinth this high over the ground.
+    pub copy: Option<(Vec<u64>, usize)>,
+    /// Rooms and walls on bare ground stand on a plinth this high over the ground, flush with the walls or
+    /// standing out past them.
     pub plinth: bool,
     pub plinth_h: f64,
+    pub plinth_out: bool,
+    /// The plinth takes `stone` and `stone_top`; else the walls' outer side.
+    pub plinth_own: bool,
     pub stone: String,
     pub stone_top: String,
     /// Working level: walls stand on this height instead of the ground.
@@ -316,17 +321,23 @@ pub struct Shape {
     pub crenel_h: f64,
     pub plinth: bool,
     pub plinth_h: f64,
+    pub plinth_out: bool,
 }
 
 impl Default for Shape {
     fn default() -> Self {
-        Self { height: 144.0, thick: 12.0, sink: 16.0, crenel: false, crenel_h: 24.0, plinth: true, plinth_h: 16.0 }
+        Self { height: 144.0, thick: 12.0, sink: 16.0, crenel: false, crenel_h: 24.0, plinth: true, plinth_h: 16.0, plinth_out: false }
     }
 }
 
-/// Kinds whose card shows the wall numbers.
+/// Kinds that keep their own wall numbers.
 pub fn has_shape(k: Kind) -> bool {
-    matches!(k, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::Ceiling)
+    matches!(k, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::Ceiling | Kind::House)
+}
+
+/// A whole house is built of rooms: it keeps the numbers of «Комната».
+fn shape_of(k: Kind) -> Kind {
+    if k == Kind::House { Kind::Room } else { k }
 }
 
 /// Everything `edit::select` writes into the card.
@@ -423,8 +434,11 @@ impl Default for BuildUi {
             house_rooms: 2,
             house_turn: 0,
             house_leaf: false,
-            copy: None,            plinth: true,
+            copy: None,
+            plinth: true,
             plinth_h: 16.0,
+            plinth_out: false,
+            plinth_own: false,
             stone: "STONE/STONEWALL013".into(),
             stone_top: "CONCRETE/CONCRETEFLOOR001A".into(),
             preset_for: None,
@@ -481,11 +495,21 @@ impl BuildUi {
     }
 
     pub fn shape(&self) -> Shape {
-        Shape { height: self.height, thick: self.thick, sink: self.sink, crenel: self.crenel, crenel_h: self.crenel_h, plinth: self.plinth, plinth_h: self.plinth_h }
+        Shape { height: self.height, thick: self.thick, sink: self.sink, crenel: self.crenel, crenel_h: self.crenel_h, plinth: self.plinth, plinth_h: self.plinth_h, plinth_out: self.plinth_out }
+    }
+
+    /// The plinth new walls on the ground get: none, or its ledge with its top and side materials.
+    /// `on` and `out` stand in for the card's; `wall_out` is the outer side of the walls going on it.
+    pub fn plinth_spec(&self, on: Option<bool>, out: Option<bool>, wall_out: &str) -> Option<(f64, String, String)> {
+        if !on.unwrap_or(self.plinth) {
+            return None;
+        }
+        let ledge = if out.unwrap_or(self.plinth_out) { plinth::LEDGE } else { 0.0 };
+        Some(if self.plinth_own { (ledge, self.stone_top.clone(), self.stone.clone()) } else { (ledge, wall_out.to_string(), wall_out.to_string()) })
     }
 
     fn set_shape(&mut self, s: Shape) {
-        (self.height, self.thick, self.sink, self.crenel, self.crenel_h, self.plinth, self.plinth_h) = (s.height, s.thick, s.sink, s.crenel, s.crenel_h, s.plinth, s.plinth_h);
+        (self.height, self.thick, self.sink, self.crenel, self.crenel_h, self.plinth, self.plinth_h, self.plinth_out) = (s.height, s.thick, s.sink, s.crenel, s.crenel_h, s.plinth, s.plinth_h, s.plinth_out);
     }
 
     fn params(&self) -> Params {
@@ -536,12 +560,12 @@ impl BuildUi {
             }
         } else if has_shape(old) {
             let s = self.shape();
-            self.shapes.insert(old, s);
+            self.shapes.insert(shape_of(old), s);
         }
         if k == Kind::Edit {
             self.before_edit = Some(self.params());
         } else if has_shape(k) {
-            let s = self.shapes.get(&k).copied().unwrap_or_default();
+            let s = self.shapes.get(&shape_of(k)).copied().unwrap_or_default();
             self.set_shape(s);
         }
         self.kind = k;
@@ -1554,6 +1578,12 @@ pub struct HouseReq {
     pub plinth: Option<bool>,
     #[serde(default)]
     pub plinth_h: Option<f64>,
+    /// The plinth stands out past the walls instead of flush with them.
+    #[serde(default)]
+    pub plinth_out: Option<bool>,
+    /// The plinth takes the card's own stone instead of the walls' outer side (op settings).
+    #[serde(default)]
+    pub plinth_own: Option<bool>,
     #[serde(default)]
     pub ent: Option<u64>,
     /// For checks: compute only, change nothing.
@@ -1620,7 +1650,7 @@ fn part_json_of(f: &Found) -> Value {
     match &f.built.part {
         Part::Wall(w) => json!({"ent": f.ent, "kind": "wall", "a": w.a, "b": w.b, "bottom": w.bottom, "base": w.base, "top": w.top, "t": w.t,
             "brushes": f.solids.len(), "openings": w.openings.len(), "ops": w.openings.iter().map(|o| json!({"kind": o.kind, "at": o.at, "w": o.w, "z0": o.z0, "h": o.h, "arch": o.arch, "leaf": o.leaf, "flip": o.flip})).collect::<Vec<_>>(), "solids": f.solids, "group": f.built.group, "mats": [w.mats.out, w.mats.inn, w.mats.edge], "crenel": w.crenel}),
-        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "ladders": s.ladders.iter().map(|l| json!({"hole": l.hole, "edge": l.edge, "z0": l.z0})).collect::<Vec<_>>(), "mats": [s.top, s.bottom], "brushes": f.solids.len(), "group": f.built.group}),
+        Part::Slab(s) => json!({"ent": f.ent, "kind": s.kind, "poly": s.poly, "z": [s.z0, s.z1], "holes": s.holes, "ladders": s.ladders.iter().map(|l| json!({"hole": l.hole, "edge": l.edge, "z0": l.z0})).collect::<Vec<_>>(), "mats": [s.top, s.bottom], "rim": s.rim, "brushes": f.solids.len(), "group": f.built.group}),
         Part::Stair(s) => json!({"ent": f.ent, "kind": "stair", "a": s.a, "b": s.b, "w": s.w, "z": [s.bottom, s.z0, s.z1], "steps": s.steps(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Fence(x) => json!({"ent": f.ent, "kind": "fence", "fence": x.kind, "a": x.a, "b": x.b, "z": [x.bottom, x.base], "h": x.h, "gates": x.gates, "posts": x.posts().iter().map(|(u, lo, hi)| { let d = unit2(sub2(x.b, x.a)); let p = add2(x.a, mul2(d, *u)); [p[0], p[1], *lo, *hi] }).collect::<Vec<_>>(), "brushes": f.solids.len(), "group": f.built.group}),
         Part::Ramp(x) => json!({"ent": f.ent, "kind": "ramp", "a": x.a, "b": x.b, "w": x.w, "z": [x.bottom, x.z0, x.z1], "brushes": f.solids.len(), "group": f.built.group}),
@@ -1691,6 +1721,9 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
                 "card": card,
             });
             v["alt"] = json!(u.alt_hold.is_some());
+            v["plinth_out"] = json!(u.plinth_out);
+            v["plinth_own"] = json!(u.plinth_own);
+            v["stone"] = json!([u.stone, u.stone_top]);
             v["plain"] = plain::info(&u.plain);
             v["hatch_slide"] = json!(u.hatch_slide.map(|s| json!({"ent": s.0, "idx": s.1})));
             v["lift"] = json!(world.resource::<GhostLines>().lift.map(|(a, b)| [to_source(a), to_source(b)]));
@@ -1753,7 +1786,13 @@ pub fn op(world: &mut World, r: HouseReq) -> ActionResult {
             if let Some(v) = r.plinth_h {
                 u.plinth_h = v.clamp(4.0, 64.0);
             }
-            Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h}))
+            if let Some(v) = r.plinth_out {
+                u.plinth_out = v;
+            }
+            if let Some(v) = r.plinth_own {
+                u.plinth_own = v;
+            }
+            Ok(json!({"kind": u.kind.code(), "height": u.height, "thick": u.thick, "sink": u.sink, "level": u.level, "plinth": u.plinth, "plinth_h": u.plinth_h, "plinth_out": u.plinth_out, "plinth_own": u.plinth_own}))
         }
         "wall" | "arch" => {
             let p = wall_plan(world, &r)?;
@@ -2114,12 +2153,12 @@ fn wall_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let upper = r.upper.unwrap_or(level_at_point(world, a).is_some());
     let plinth = {
         let u = world.resource::<BuildUi>();
-        (!upper && r.plinth.unwrap_or(u.plinth)).then(|| (r.plinth_h.unwrap_or(u.plinth_h), u.stone_top.clone(), u.stone.clone()))
+        u.plinth_spec(r.plinth, r.plinth_out, &mats.out).filter(|_| !upper).map(|(ledge, st, ss)| (ledge, r.plinth_h.unwrap_or(u.plinth_h), st, ss))
     };
     match plinth {
-        Some((ph, st, ss)) => {
+        Some((ledge, ph, st, ss)) => {
             let c = world.resource::<BuiltCache>();
-            let pl = plinth::under_wall(world, &c.parts, a, b, thick, ph, sink, &st, &ss)?;
+            let pl = plinth::under_wall(world, &c.parts, a, b, thick, ledge, ph, sink, &st, &ss)?;
             let top = pl.top + (top - base);
             let mut w = Wall { a, b, bottom: pl.top, base: pl.top, top, t: thick, mats, openings: vec![], crenel };
             if r.op == "arch" {
@@ -2192,10 +2231,9 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             }
             let t = r.thick.unwrap_or(u.thick);
             let group = room::next_group(parts);
-            let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
-                Some(plinth::under_room(world, parts, a, b, t, r.plinth_h.unwrap_or(u.plinth_h), r.sink.unwrap_or(u.sink), &u.stone_top, &u.stone, &group)?)
-            } else {
-                None
+            let pl = match u.plinth_spec(r.plinth, r.plinth_out, &u.mats.out).filter(|_| !upper) {
+                Some((ledge, st, ss)) => Some(plinth::under_room(world, parts, a, b, t, ledge, r.plinth_h.unwrap_or(u.plinth_h), r.sink.unwrap_or(u.sink), &st, &ss, &group)?),
+                None => None,
             };
             // without a plinth the floor goes by the highest ground under the room, never into the slope,
             // unless it joins a house already standing at this level
@@ -2723,10 +2761,9 @@ fn op_plan(world: &World, r: &HouseReq) -> Result<Plan, String> {
             }
             let group = room::next_group(parts);
             let sink = r.sink.unwrap_or(u.sink);
-            let pl = if !upper && r.plinth.unwrap_or(u.plinth) {
-                Some(plinth::under_room(world, parts, sub2(c, [half, half]), add2(c, [half, half]), t, r.plinth_h.unwrap_or(u.plinth_h), sink, &u.stone_top, &u.stone, &group)?)
-            } else {
-                None
+            let pl = match u.plinth_spec(r.plinth, r.plinth_out, &u.mats.out).filter(|_| !upper) {
+                Some((ledge, st, ss)) => Some(plinth::under_room(world, parts, sub2(c, [half, half]), add2(c, [half, half]), t, ledge, r.plinth_h.unwrap_or(u.plinth_h), sink, &st, &ss, &group)?),
+                None => None,
             };
             let (base, top) = match (&pl, upper) {
                 (None, false) if !walls.iter().any(|w| (w.base - base).abs() < 0.5) => {
@@ -4115,7 +4152,7 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
             u.arch_pier,
             u.thick,
             u.crenel_now(),
-            u.plinth,
+            format!("{}{}{}", u.plinth, u.plinth_out, u.plinth_own),
             world.resource::<BuiltCache>().rev
         )
     };
@@ -4307,7 +4344,7 @@ fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
             u.tower_floor,
             u.tower_deck,
             u.mats,
-            u.plinth,
+            format!("{}{}{}", u.plinth, u.plinth_out, u.plinth_own),
             u.sink,
             world.resource::<BuiltCache>().rev
         )
@@ -4401,7 +4438,7 @@ fn house_frame(world: &mut World, f: Frame, typing: bool) {
             u.height,
             u.thick,
             u.mats,
-            u.plinth,
+            format!("{}{}{}", u.plinth, u.plinth_out, u.plinth_own),
             u.pitch,
             u.over,
             u.level,
@@ -4869,6 +4906,38 @@ mod tests {
 
     fn wall(a: &str, b: &str) -> Built {
         parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=STONE/STONEWALL006A mi=PLASTER/PLASTERWALL003A me=WOOD/WOODBEAM001A g=r1")).unwrap()
+    }
+
+    #[test]
+    fn the_plinth_choice_on_the_card() {
+        let mut u = BuildUi::default();
+        // fresh: flush with the walls, in their outer material
+        assert_eq!(u.plinth_spec(None, None, "BRICK/W"), Some((0.0, "BRICK/W".into(), "BRICK/W".into())));
+        // «выступает»
+        u.plinth_out = true;
+        assert_eq!(u.plinth_spec(None, None, "BRICK/W"), Some((plinth::LEDGE, "BRICK/W".into(), "BRICK/W".into())));
+        // its own stone, picked apart from the walls
+        u.plinth_own = true;
+        assert_eq!(u.plinth_spec(None, None, "BRICK/W"), Some((plinth::LEDGE, u.stone_top.clone(), u.stone.clone())));
+        // «нет», and a request standing in for the card
+        u.plinth = false;
+        assert_eq!(u.plinth_spec(None, None, "BRICK/W"), None);
+        assert_eq!(u.plinth_spec(Some(true), Some(false), "BRICK/W").map(|p| p.0), Some(0.0));
+        // each kind keeps its own choice
+        u.plinth = true;
+        u.set_kind(Kind::Room);
+        assert!(!u.plinth_out, "a room starts flush");
+        u.plinth_out = true;
+        u.set_kind(Kind::Wall);
+        u.set_kind(Kind::Room);
+        assert!(u.plinth_out, "and keeps «выступает» once chosen");
+        // a whole house is built of rooms and goes with their choice both ways
+        u.set_kind(Kind::House);
+        assert!(u.plinth_out);
+        u.plinth_out = false;
+        u.set_kind(Kind::Wall);
+        u.set_kind(Kind::Room);
+        assert!(!u.plinth_out);
     }
 
     #[test]

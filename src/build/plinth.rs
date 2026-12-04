@@ -1,8 +1,11 @@
-//! «Цоколь»: a low stone block under a room or a free-standing wall built on bare ground. Walls standing
+//! «Цоколь»: a low block under a room or a free-standing wall built on bare ground. Walls standing
 //! in the ground cut the ground brushes' faces along their foot, and every such joint is a t-junction
 //! vbsp has to patch (two rooms cost about +270 indices of BSP lump 39 on Widows Field, against +63 on
 //! a block). The block's top stands over the highest ground under it, its bottom under the lowest; the
-//! walls stand on its top, a ledge in from its edges, so their corners never land on its edges.
+//! walls stand on its top, flush with its edges or a ledge in from them.
+//!
+//! Which of the two a plinth is, is saved nowhere: it is read off its outline against its walls
+//! ([`ledge_of`]), so a plinth keeps its ledge, or the lack of one, when its walls move.
 //! A plinth next to an existing one takes its top, and where the two make one rectangle they become one
 //! block.
 
@@ -14,8 +17,28 @@ use super::parts::{Built, Part, Slab};
 use super::{geom, ground, room, Found};
 use super::geom::{add2, dot2, left, mul2, sub2, unit2, V2, Wall};
 
-/// How far the block stands out past the walls' faces.
+/// How far a plinth that stands out goes past the walls' faces.
 pub const LEDGE: f64 = 4.0;
+
+/// The ledge of plinth `s` under walls `ws`: [`LEDGE`] or 0, by how far its sides stand past the walls'
+/// faces. A side may stand anywhere when it is shared with another room or cut short beside another
+/// plinth, so one side at either distance decides; a plinth with none is taken as an old one, with the
+/// ledge.
+pub fn ledge_of(s: &Slab, ws: &[Wall]) -> f64 {
+    let ex = if Rect::of(&s.poly).is_some() || s.poly.len() < 2 { [1.0, 0.0] } else { unit2(sub2(s.poly[1], s.poly[0])) };
+    let ey = left(ex);
+    let to = |p: V2| [dot2(p, ex), dot2(p, ey)];
+    let local: Vec<Wall> = ws.iter().map(|w| Wall { a: to(w.a), b: to(w.b), ..w.clone() }).collect();
+    let (Some(p), Some(b)) = (Rect::of(&s.poly.iter().map(|q| to(*q)).collect::<Vec<_>>()), walls_box(&local, 0.0)) else { return LEDGE };
+    let out = [b.x0 - p.x0, b.y0 - p.y0, p.x1 - b.x1, p.y1 - b.y1];
+    if out.iter().any(|d| (d - LEDGE).abs() < 0.5) {
+        LEDGE
+    } else if out.iter().any(|d| d.abs() < 0.5) {
+        0.0
+    } else {
+        LEDGE
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Rect {
@@ -124,9 +147,21 @@ fn plinths(parts: &[Found]) -> Vec<(u64, Slab, Option<String>)> {
 
 /// The plinth under a rectangular room with corners `a`, `b` (wall centrelines) and walls `t` thick.
 #[allow(clippy::too_many_arguments)]
-pub fn under_room(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str, group: &str) -> Result<Plinth, String> {
-    let e = t / 2.0 + LEDGE;
-    let mut f = Rect { x0: a[0].min(b[0]) - e, y0: a[1].min(b[1]) - e, x1: a[0].max(b[0]) + e, y1: a[1].max(b[1]) + e };
+pub fn under_room(world: &World, parts: &[Found], a: V2, b: V2, t: f64, ledge: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str, group: &str) -> Result<Plinth, String> {
+    let rect = |l: f64| {
+        let e = t / 2.0 + l;
+        Rect { x0: a[0].min(b[0]) - e, y0: a[1].min(b[1]) - e, x1: a[0].max(b[0]) + e, y1: a[1].max(b[1]) + e }
+    };
+    // built against a plinth already here, the room takes its edge: the two become one block, not two
+    // overlapping a ledge apart
+    let next = plinths(parts).into_iter().find(|(_, s, _)| Rect::of(&s.poly).is_some_and(|p| rect(ledge).meets(&p)));
+    let ledge = next
+        .and_then(|(e, s, _)| {
+            let ws = walls_on(parts, e);
+            (!ws.is_empty()).then(|| ledge_of(&s, &ws))
+        })
+        .unwrap_or(ledge);
+    let mut f = rect(ledge);
     let (lo, hi) = ground_span(world, &f.poly()).ok_or("под комнатой нет земли")?;
     let need = (hi + h).round();
     let mut z0 = (lo - sink).floor();
@@ -153,14 +188,17 @@ pub fn under_room(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, 
 
 /// The strip under a wall from `a` to `b`, `t` thick, and the tops of the plinths its ends stand on. An end
 /// standing on another plinth stops at it; a free end gets the ledge past it.
-fn strip(others: &[(u64, Slab, Option<String>)], a: V2, b: V2, t: f64) -> (Vec<V2>, Option<f64>, Option<f64>) {
+fn strip(others: &[(u64, Slab, Option<String>)], a: V2, b: V2, t: f64, ledge: f64) -> (Vec<V2>, Option<f64>, Option<f64>) {
     let d = unit2(sub2(b, a));
     let n = left(d);
-    let w2 = t / 2.0 + LEDGE;
+    let w2 = t / 2.0 + ledge;
     let on = |p: V2| others.iter().find(|(_, s, _)| room::inside(&s.poly, p)).map(|(_, s, _)| s.z1);
     let (ta, tb) = (on(a), on(b));
-    let ea = if ta.is_some() { 0.0 } else { w2 };
-    let eb = if tb.is_some() { 0.0 } else { w2 };
+    // a free wall's end face is at its end point: a flush strip stops there, one that stands out goes
+    // round it as round the sides
+    let free = if ledge > 0.0 { w2 } else { 0.0 };
+    let ea = if ta.is_some() { 0.0 } else { free };
+    let eb = if tb.is_some() { 0.0 } else { free };
     let (p0, p1) = (sub2(a, mul2(d, ea)), add2(b, mul2(d, eb)));
     (vec![sub2(p0, mul2(n, w2)), sub2(p1, mul2(n, w2)), add2(p1, mul2(n, w2)), add2(p0, mul2(n, w2))], ta, tb)
 }
@@ -168,8 +206,8 @@ fn strip(others: &[(u64, Slab, Option<String>)], a: V2, b: V2, t: f64) -> (Vec<V
 /// The plinth under a free-standing wall from `a` to `b`: a strip a ledge wider than the wall, past its
 /// ends where they stand free, up to them where they stand on a plinth already.
 #[allow(clippy::too_many_arguments)]
-pub fn under_wall(world: &World, parts: &[Found], a: V2, b: V2, t: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str) -> Result<Plinth, String> {
-    let (poly, ta, tb) = strip(&plinths(parts), a, b, t);
+pub fn under_wall(world: &World, parts: &[Found], a: V2, b: V2, t: f64, ledge: f64, h: f64, sink: f64, top_mat: &str, side_mat: &str) -> Result<Plinth, String> {
+    let (poly, ta, tb) = strip(&plinths(parts), a, b, t, ledge);
     let (lo, hi) = ground_span(world, &poly).ok_or("под стеной нет земли")?;
     let top = match ta.or(tb) {
         Some(z) if z >= hi + 1.0 => z,
@@ -258,6 +296,10 @@ fn riders_all(parts: &[Found]) -> HashMap<u64, Vec<u64>> {
     m
 }
 
+fn walls_on(parts: &[Found], ent: u64) -> Vec<Wall> {
+    riders(parts, ent).into_iter().filter_map(|w| parts.iter().find(|f| f.ent == w)).filter_map(|f| if let Part::Wall(w) = &f.built.part { Some(w.clone()) } else { None }).collect()
+}
+
 /// The walls standing on plinth `ent`.
 pub fn riders(parts: &[Found], ent: u64) -> Vec<u64> {
     riders_all(parts).remove(&ent).unwrap_or_default()
@@ -338,6 +380,8 @@ pub fn fitted_after(parts: &[Found], e: u64, gone: &[u64], kept: &[(u64, Built)]
     let to = |p: V2| [dot2(p, ex), dot2(p, ey)];
     let back = |q: V2| add2(mul2(ex, q[0]), mul2(ey, q[1]));
     let p = Rect::of(&s.poly.iter().map(|q| to(*q)).collect::<Vec<_>>())?;
+    let all: Vec<Wall> = r.iter().filter_map(|w| parts.iter().find(|x| x.ent == *w)).filter_map(|x| if let Part::Wall(w) = &x.built.part { Some(w.clone()) } else { None }).collect();
+    let ledge = ledge_of(s, &all);
     // one box per room standing on it, then boxes that meet joined
     let mut groups: Vec<Option<String>> = stay.iter().map(|x| x.1.clone()).collect();
     groups.sort();
@@ -346,7 +390,7 @@ pub fn fitted_after(parts: &[Found], e: u64, gone: &[u64], kept: &[(u64, Built)]
         .into_iter()
         .filter_map(|g| {
             let ws: Vec<Wall> = stay.iter().filter(|x| x.1 == g).map(|x| Wall { a: to(x.0.a), b: to(x.0.b), ..x.0.clone() }).collect();
-            let b = walls_box(&ws)?;
+            let b = walls_box(&ws, ledge)?;
             let q = Rect { x0: p.x0.max(b.x0), y0: p.y0.max(b.y0), x1: p.x1.min(b.x1), y1: p.y1.min(b.y1) };
             (q.area() > 0.0).then(|| (q, vec![g]))
         })
@@ -385,13 +429,13 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
     a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
-fn wall_box(w: &Wall) -> Rect {
-    let e = w.t / 2.0 + LEDGE;
+fn wall_box(w: &Wall, ledge: f64) -> Rect {
+    let e = w.t / 2.0 + ledge;
     Rect { x0: w.a[0].min(w.b[0]) - e, y0: w.a[1].min(w.b[1]) - e, x1: w.a[0].max(w.b[0]) + e, y1: w.a[1].max(w.b[1]) + e }
 }
 
-fn walls_box(ws: &[Wall]) -> Option<Rect> {
-    ws.iter().map(wall_box).reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
+fn walls_box(ws: &[Wall], ledge: f64) -> Option<Rect> {
+    ws.iter().map(|w| wall_box(w, ledge)).reduce(|a, b| Rect { x0: a.x0.min(b.x0), y0: a.y0.min(b.y0), x1: a.x1.max(b.x1), y1: a.y1.max(b.y1) })
 }
 
 /// Plinths under the walls an edit writes again, refitted to them: `remove[i]` becomes `add[i]`. A free
@@ -419,9 +463,10 @@ pub fn refit(parts: &[Found], remove: &[u64], add: &[Built], low: &dyn Fn(&[V2])
         if old.iter().zip(&new).all(|(o, n)| o.a == n.a && o.b == n.b && o.t == n.t) {
             continue;
         }
+        let ledge = ledge_of(s, &old);
         let poly = if f.built.group.is_none() && new.len() == 1 {
             let others: Vec<(u64, Slab, Option<String>)> = plinths(parts).into_iter().filter(|x| x.0 != f.ent).collect();
-            strip(&others, new[0].a, new[0].b, new[0].t).0
+            strip(&others, new[0].a, new[0].b, new[0].t, ledge).0
         } else {
             // a room turned off the axes has its plinth square to its own walls: work in its axes
             let ex = if Rect::of(&s.poly).is_some() || s.poly.len() < 2 { [1.0, 0.0] } else { unit2(sub2(s.poly[1], s.poly[0])) };
@@ -430,7 +475,7 @@ pub fn refit(parts: &[Found], remove: &[u64], add: &[Built], low: &dyn Fn(&[V2])
             let back = |q: V2| add2(mul2(ex, q[0]), mul2(ey, q[1]));
             let local = |ws: &[Wall]| ws.iter().map(|w| Wall { a: to(w.a), b: to(w.b), ..w.clone() }).collect::<Vec<_>>();
             let lp: Vec<V2> = s.poly.iter().map(|p| to(*p)).collect();
-            let (Some(p), Some(bo), Some(bn)) = (Rect::of(&lp), walls_box(&local(&old)), walls_box(&local(&new))) else { continue };
+            let (Some(p), Some(bo), Some(bn)) = (Rect::of(&lp), walls_box(&local(&old), ledge), walls_box(&local(&new), ledge)) else { continue };
             let mut q = p;
             let near = |a: f64, b: f64| (a - b).abs() < 0.5;
             if near(p.x0, bo.x0) {
@@ -512,7 +557,7 @@ mod tests {
     #[test]
     fn a_plinth_goes_with_the_walls_standing_on_it() {
         let (a, b) = ([0.0, 0.0], [256.0, 0.0]);
-        let s = strip(&[], a, b, 8.0).0;
+        let s = strip(&[], a, b, 8.0, LEDGE).0;
         let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, s.clone(), 16.0, None)];
         assert_eq!(of_wall(&parts, 1), Some(2));
         assert_eq!(riders(&parts, 2), vec![1]);
@@ -626,7 +671,7 @@ mod tests {
     #[test]
     fn a_free_walls_strip_is_laid_again_along_it() {
         let (a, b) = ([0.0, 0.0], [256.0, 0.0]);
-        let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, strip(&[], a, b, 8.0).0, 16.0, None)];
+        let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, strip(&[], a, b, 8.0, LEDGE).0, 16.0, None)];
         let edit = |f: &dyn Fn(&mut Wall)| {
             let mut n = parts[0].built.clone();
             if let Part::Wall(w) = &mut n.part {
@@ -680,6 +725,51 @@ mod tests {
         let (remove, add) = room::move_wall(&parts, 1, -32.0).unwrap();
         // wall 1 runs (0,0) to (256,0): its left normal is +y, so -32 moves it south and the block with it
         assert_eq!(bbox(&refit(&parts, &remove, &add, &|_: &[V2]| None)[0].1).0.y0, -40.0);
+    }
+
+    #[test]
+    fn a_flush_plinth_stays_flush_and_an_old_one_keeps_its_ledge() {
+        let slab = |f: &Found| match &f.built.part {
+            Part::Slab(s) => s.clone(),
+            _ => panic!("not a slab"),
+        };
+        let walls = |v: &[Found]| v.iter().filter_map(|f| if let Part::Wall(w) = &f.built.part { Some(w.clone()) } else { None }).collect::<Vec<_>>();
+        // a flush room: the plinth is the walls' outline itself
+        let mut flush = room_parts(16.0);
+        if let Part::Slab(s) = &mut flush[4].built.part {
+            s.poly = room::rect([-4.0, -4.0], [260.0, 196.0]);
+        }
+        assert_eq!(ledge_of(&slab(&flush[4]), &walls(&flush)), 0.0);
+        assert_eq!(ledge_of(&slab(&room_parts(16.0)[4]), &walls(&room_parts(16.0))), LEDGE);
+        // its east wall moved out by its arrow: the side follows and stays flush
+        let (remove, add) = room::move_wall(&flush, 2, -32.0).unwrap();
+        let r = refit(&flush, &remove, &add, &|_: &[V2]| None);
+        assert_eq!(bbox(&r[0].1).0, Rect { x0: -4.0, y0: -4.0, x1: 292.0, y1: 196.0 });
+        // the old one moved the same way keeps its ledge
+        let old = room_parts(16.0);
+        let (remove, add) = room::move_wall(&old, 2, -32.0).unwrap();
+        assert_eq!(bbox(&refit(&old, &remove, &add, &|_: &[V2]| None)[0].1).0.x1, 296.0);
+
+        // a free wall's strip, flush: the wall's own footprint, and laid again so when the wall moves
+        let (a, b) = ([0.0, 0.0], [256.0, 0.0]);
+        let s = strip(&[], a, b, 8.0, 0.0).0;
+        assert_eq!(Rect::of(&s), Some(Rect { x0: 0.0, y0: -4.0, x1: 256.0, y1: 4.0 }));
+        let parts = vec![wall(1, a, b, 16.0, 8.0, None), found(2, s, 16.0, None)];
+        assert_eq!(of_wall(&parts, 1), Some(2), "a wall on a flush strip still goes with it");
+        let mut n = parts[0].built.clone();
+        if let Part::Wall(w) = &mut n.part {
+            w.b[0] = 320.0;
+            w.t = 16.0;
+        }
+        let r = refit(&parts, &[1], &[n], &|_: &[V2]| None);
+        assert_eq!(bbox(&r[0].1).0, Rect { x0: 0.0, y0: -8.0, x1: 320.0, y1: 8.0 });
+
+        // two flush rooms on one plinth, the second removed: the first keeps a flush plinth
+        let mut two = room_at(1, 0.0, 16.0, "r1", true);
+        two.extend(room_at(5, 256.0, 16.0, "r2", false));
+        two.push(found(20, room::rect([-4.0, -4.0], [516.0, 196.0]), 16.0, Some("r1")));
+        let p = fitted_after(&two, 20, &[5, 6, 7], &[]).expect("cut back");
+        assert_eq!(p.iter().map(|x| Rect::of(&x.0)).collect::<Vec<_>>(), vec![Some(Rect { x0: -4.0, y0: -4.0, x1: 260.0, y1: 196.0 })]);
     }
 
     #[test]

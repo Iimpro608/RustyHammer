@@ -1876,6 +1876,11 @@ pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
 }
 
+/// Whether a lesson step is up and pointing at something (as of the last frame).
+pub fn pointing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| !p.is_empty())
+}
+
 const LINKS: &str = "wf_lesson_links";
 const ASK: &str = "wf_start_lesson";
 

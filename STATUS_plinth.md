@@ -87,5 +87,11 @@
   flush card: unchanged, and keeps its ledge when its wall moves) and h16 `out`; not tried on a map made
   by an older build.
 
+- Merged `integration` 247d6de in (845ecc8): `cargo test --workspace` 666 passed, 0 failed. The editor
+  checks above ran before that merge and were not run again after it.
+- `scripts/i18n.py missing` after the merge: exactly the 14 new strings of `src/ui/build.rs` listed above
+  have no English entry yet (`assets/lang/en.json` belongs to the English branch).
+
 ## Next
-- Integrator: merge `plinth`; the lesson failures above are older than it.
+- Integrator: merge `plinth`; the lesson failures above are older than it. English entries for the 14
+  strings.

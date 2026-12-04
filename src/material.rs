@@ -21,6 +21,12 @@ pub struct MatDesc {
     pub alpha: f32,
     pub found: bool,
     pub parse_failed: bool,
+    /// `$bumpmap`: a tangent-space normal map (self-shadowed bump maps are left out, they store something else).
+    pub bump: Option<String>,
+    /// `$detail` in the plain multiply mode, its `$detailscale` and `$detailblendfactor`.
+    pub detail: Option<(String, f32, f32)>,
+    /// `$envmap`: how strongly it reflects, from `$envmaptint`; 0 when it does not.
+    pub shine: f32,
 }
 
 /// Shaders the engine draws without lighting.
@@ -248,8 +254,30 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.alpha = 0.85;
         let fog = get("$fogcolor").and_then(parse_color).unwrap_or([0.05, 0.07, 0.08]);
         d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
+        return d;
+    }
+    let lit_surface = d.shader == "lightmappedgeneric" || d.shader.contains("worldvertextransition");
+    if lit_surface && !is_true(get("$ssbump")) {
+        d.bump = get("$bumpmap").filter(|s| !s.trim().is_empty()).map(vtf_path);
+    }
+    // blend mode 0 is the plain «twice the detail» multiply; the others mix in ways the view does not copy
+    let mode = get("$detailblendmode").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+    if let Some(t) = get("$detail").filter(|s| !s.trim().is_empty() && mode == 0) {
+        let scale = get("$detailscale").and_then(|v| v.split_whitespace().next()?.trim_matches(['[', ']']).parse::<f32>().ok()).unwrap_or(4.0);
+        let factor = get("$detailblendfactor").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        d.detail = Some((vtf_path(t), scale.max(0.01), factor.clamp(0.0, 1.0)));
+    }
+    if get("$envmap").is_some_and(|v| !v.trim().is_empty()) {
+        let t = get("$envmaptint").and_then(parse_color).unwrap_or([1.0; 3]);
+        d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
     }
     d
+}
+
+/// The material lives in the map's project or a library pack: one the person made or brought.
+pub fn is_own(vfs: &Vfs, name: &str) -> bool {
+    let p = vmt_path(name);
+    vfs.is_project(&p) || vfs.is_library(&p)
 }
 
 #[cfg(test)]

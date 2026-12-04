@@ -510,7 +510,18 @@ pub struct MaterialJob {
     pub clear: Clear,
     /// Lit by itself in the dark (`$selfillum`; the opaque parts glow when the picture has transparent ones).
     pub glow: bool,
+    /// «Объёмная поверхность»: a relief map made from the picture, at this strength.
+    pub relief: Option<f32>,
+    /// «Блестит»: reflects the nearest reflection point (`$envmap env_cubemap`).
+    pub shiny: bool,
+    /// «Зернистость вблизи»: the game's own fine noise over the picture up close (`$detail`).
+    pub grain: bool,
 }
+
+/// The game's own grey noise for `$detail`: every player has it, so nothing extra goes into the map.
+pub const GRAIN_TEXTURE: &str = "detail/noise_detail_01";
+/// Reflection strength of «Блестит»: polished tile, not a mirror.
+const SHINE_TINT: &str = "[.25 .25 .25]";
 
 /// Longest side of an overlay picture at its natural size, in units (1,8 m).
 const STICKER_LONG: f64 = 96.0;
@@ -567,6 +578,22 @@ fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> 
     let a = super::vtf::encode(&img);
     let tex_a = job.material.clone();
     write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
+    // relief and shine are for walls and floors; grain suits the ground too
+    let mut surface_extra = String::new();
+    if job.usage == Use::Wall {
+        if let Some(s) = job.relief {
+            let n = super::vtf::encode_normal(&img, s);
+            let t = format!("{tex_a}_normal");
+            write(&format!("materials/{t}.vtf"), &n.bytes)?;
+            surface_extra += &format!("\t\"$bumpmap\" \"{t}\"\r\n");
+        }
+        if job.shiny {
+            surface_extra += &format!("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$envmaptint\" \"{SHINE_TINT}\"\r\n");
+        }
+    }
+    if job.grain && job.usage != Use::Sticker {
+        surface_extra += &format!("\t\"$detail\" \"{GRAIN_TEXTURE}\"\r\n\t\"$detailscale\" \"6\"\r\n\t\"$detailblendfactor\" \"0.65\"\r\n");
+    }
     let vmt = match (job.usage, &job.second) {
         (Use::Ground, Some(second)) => {
             let tex_b = match second {
@@ -579,13 +606,13 @@ fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> 
                 }
             };
             format!(
-                "\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{s}\"\r\n\t\"$basetexture2\" \"{tex_b}\"\r\n\t\"$surfaceprop2\" \"{s}\"\r\n}}\r\n",
+                "\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{s}\"\r\n\t\"$basetexture2\" \"{tex_b}\"\r\n\t\"$surfaceprop2\" \"{s}\"\r\n{surface_extra}}}\r\n",
                 s = job.surface
             )
         }
         (Use::Ground, None) => return Err("для земли нужна вторая картинка: её смешивают с первой".into()),
         (Use::Wall | Use::Sticker, _) => {
-            let mut extra = String::new();
+            let mut extra = surface_extra;
             match (job.clear, a.alpha) {
                 (Clear::Cut, true) => extra += "\t\"$alphatest\" \"1\"\r\n",
                 (Clear::Soft, true) => extra += "\t\"$translucent\" \"1\"\r\n",
@@ -608,6 +635,51 @@ fn write_material(root: &Path, job: &MaterialJob, written: &mut Vec<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn job(dir: &Path, usage: Use) -> MaterialJob {
+        let pic = dir.join("pic.png");
+        image::RgbaImage::from_fn(96, 64, |x, y| image::Rgba([(x * 2) as u8, (y * 3) as u8, 60, 255])).save(&pic).unwrap();
+        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false }
+    }
+
+    #[test]
+    fn relief_shine_and_grain_go_into_the_material() {
+        let dir = std::env::temp_dir().join(format!("rh_import_relief_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = job(&dir, Use::Wall);
+        j.relief = Some(3.0);
+        j.shiny = true;
+        j.grain = true;
+        let files = make_material(&dir, &j).unwrap();
+        assert_eq!(files, vec!["materials/mytex_t/stone.vtf", "materials/mytex_t/stone_normal.vtf", "materials/mytex_t/stone.vmt"]);
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        for k in ["\"$bumpmap\" \"mytex_t/stone_normal\"", "\"$envmap\" \"env_cubemap\"", "\"$envmaptint\"", &format!("\"$detail\" \"{GRAIN_TEXTURE}\""), "\"$detailscale\"", "\"$detailblendfactor\""] {
+            assert!(vmt.contains(k), "{k} in {vmt}");
+        }
+        // the packing walk finds the relief map by the material
+        assert_eq!(vmt_refs(&vmt).0, vec!["mytex_t/stone", "mytex_t/stone_normal", GRAIN_TEXTURE]);
+        let n = std::fs::read(dir.join("materials/mytex_t/stone_normal.vtf")).unwrap();
+        assert_eq!(u32::from_le_bytes(n[20..24].try_into().unwrap()) & 0x80, 0x80);
+
+        // ground: grain only, the relief and shine choices of a wall do not apply
+        let mut g = job(&dir, Use::Ground);
+        g.material = "mytex_t/field".into();
+        g.relief = Some(3.0);
+        g.shiny = true;
+        g.grain = true;
+        make_material(&dir, &g).unwrap();
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/field.vmt")).unwrap();
+        assert!(vmt.starts_with("\"WorldVertexTransition\"") && vmt.contains("$detail") && !vmt.contains("$bumpmap") && !vmt.contains("$envmap"), "{vmt}");
+
+        // a plain wall stays as it was
+        let mut p = job(&dir, Use::Wall);
+        p.material = "mytex_t/plain".into();
+        make_material(&dir, &p).unwrap();
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/plain.vmt")).unwrap();
+        assert!(!vmt.contains("$bumpmap") && !vmt.contains("$detail") && !vmt.contains("$envmap"), "{vmt}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn slugs() {

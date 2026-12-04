@@ -123,6 +123,11 @@ pub struct Card {
     pub fit: bool,
     pub clear: Clear,
     pub glow: bool,
+    /// «Объёмная поверхность» and its depth (the relief strength of the normal map).
+    pub relief: bool,
+    pub depth: f32,
+    pub shiny: bool,
+    pub grain: bool,
     /// Picture size, read when the card opens: the card says what size the game gets.
     pub size: Option<(u32, u32)>,
     /// The picture has transparent parts.
@@ -683,7 +688,7 @@ fn new_card(image: PathBuf) -> u64 {
     // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, size, alpha: false, error: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, size, alpha: false, error: None });
     crate::bg::spawn(move || {
         let pic = import::load_picture(&image).ok();
         let size = pic.as_ref().map(|p| p.dimensions());
@@ -752,7 +757,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     MAKING.lock().unwrap().insert(material.clone());
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain };
     let root = pack.dir.clone();
     let id = pack.id.clone();
     crate::bg::spawn(move || {
@@ -1346,6 +1351,14 @@ pub enum AssetsReq {
         clear: Option<Clear>,
         #[serde(default)]
         glow: Option<bool>,
+        #[serde(default)]
+        relief: Option<bool>,
+        #[serde(default)]
+        depth: Option<f32>,
+        #[serde(default)]
+        shiny: Option<bool>,
+        #[serde(default)]
+        grain: Option<bool>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -1461,7 +1474,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "size": c.size, "alpha": c.alpha, "error": c.error})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "size": c.size, "alpha": c.alpha, "error": c.error})
         })
         .collect();
     json!({
@@ -1494,7 +1507,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain } => {
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -1527,6 +1540,18 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             if let Some(g) = glow {
                 c.glow = g;
+            }
+            if let Some(r) = relief {
+                c.relief = r;
+            }
+            if let Some(d) = depth {
+                c.depth = d.clamp(*vtf::RELIEF_RANGE.start(), *vtf::RELIEF_RANGE.end());
+            }
+            if let Some(x) = shiny {
+                c.shiny = x;
+            }
+            if let Some(x) = grain {
+                c.grain = x;
             }
             c.error = None;
             drop(s);

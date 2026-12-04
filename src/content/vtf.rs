@@ -8,7 +8,9 @@ pub const MAX_SIDE: u32 = 1024;
 
 const FMT_DXT1: u32 = 13;
 const FMT_DXT5: u32 = 15;
+const FMT_BGR888: u32 = 3;
 const FLAG_EIGHTBITALPHA: u32 = 0x2000;
+const FLAG_NORMAL: u32 = 0x80;
 
 pub struct Encoded {
     pub bytes: Vec<u8>,
@@ -60,6 +62,83 @@ pub fn encode(rgba: &image::RgbaImage) -> Encoded {
     Encoded { bytes, w, h, alpha }
 }
 
+/// Biggest side of a relief map: it is stored uncompressed (DXT blocks break up the slopes into steps), and at
+/// half the colour's detail nobody sees the difference in the game.
+pub const NORMAL_MAX_SIDE: u32 = 512;
+
+/// Relief strength the card starts at, and its range: how steep a full black-to-white step in the picture is.
+pub const RELIEF_DEFAULT: f32 = 2.0;
+pub const RELIEF_RANGE: std::ops::RangeInclusive<f32> = 0.5..=6.0;
+
+/// A tangent-space normal map from the picture's brightness: light parts stand out, dark ones (mortar, cracks) sink.
+/// Stored the way the game's own maps are (checked against the stock HL2 bricks and concrete): red leans to the
+/// picture's right, green to the picture's bottom, BGR888 with every mip, the normal-map flag set.
+pub fn encode_normal(rgba: &image::RgbaImage, strength: f32) -> Encoded {
+    let (w, h) = (target_side(rgba.width()).min(NORMAL_MAX_SIDE), target_side(rgba.height()).min(NORMAL_MAX_SIDE));
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Triangle) };
+    let n0 = normals(&img, strength);
+    let mut mips = vec![(w, h, n0)];
+    while {
+        let l = mips.last().unwrap();
+        l.0 > 1 || l.1 > 1
+    } {
+        let (lw, lh, l) = mips.last().unwrap();
+        let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+        let mut out = vec![[0.0f32; 3]; (nw * nh) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut s = [0.0f32; 3];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = ((x * 2 + dx).min(lw - 1), (y * 2 + dy).min(lh - 1));
+                    let v = l[(sy * lw + sx) as usize];
+                    for k in 0..3 {
+                        s[k] += v[k];
+                    }
+                }
+                out[(y * nw + x) as usize] = unit(s);
+            }
+        }
+        mips.push((nw, nh, out));
+    }
+    let mut bytes = header_of(w, h, FLAG_NORMAL, FMT_BGR888, mips.len() as u8, 1, [0.5; 3]);
+    for (_, _, m) in mips.iter().rev() {
+        for v in m {
+            let b = |c: f32| ((c * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            bytes.extend([b(v[2]), b(v[1]), b(v[0])]);
+        }
+    }
+    Encoded { bytes, w, h, alpha: false }
+}
+
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l < 1e-6 { [0.0, 0.0, 1.0] } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+
+/// Per-pixel normals (x right, y down the picture, z out of the wall) from a Sobel slope of brightness. The
+/// picture wraps at its edges, as it tiles on the wall.
+fn normals(img: &image::RgbaImage, strength: f32) -> Vec<[f32; 3]> {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let lum: Vec<f32> = img.pixels().map(|p| (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32) / 255.0).collect();
+    let at = |x: i64, y: i64| lum[(y.rem_euclid(h) * w + x.rem_euclid(w)) as usize];
+    // the slope per pixel scales with the picture's size; per texture width it does not, so a 128 and a 512
+    // picture of the same wall get the same relief
+    let k = strength * (w.max(h) as f32 / 256.0);
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1)) / 8.0;
+            let dy = (at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1)) / 8.0;
+            out.push(unit([-dx * k, -dy * k, 1.0]));
+        }
+    }
+    out
+}
+
 fn half(src: &image::RgbaImage) -> image::RgbaImage {
     let (w, h) = ((src.width() / 2).max(1), (src.height() / 2).max(1));
     let mut out = image::RgbaImage::new(w, h);
@@ -96,6 +175,10 @@ fn reflectivity(img: &image::RgbaImage) -> [f32; 3] {
 }
 
 fn header(w: u32, h: u32, alpha: bool, mips: u8, refl: [f32; 3]) -> Vec<u8> {
+    header_of(w, h, if alpha { FLAG_EIGHTBITALPHA } else { 0 }, if alpha { FMT_DXT5 } else { FMT_DXT1 }, mips, 1, refl)
+}
+
+fn header_of(w: u32, h: u32, flags: u32, format: u32, mips: u8, frames: u16, refl: [f32; 3]) -> Vec<u8> {
     let mut b = vec![0u8; 80];
     b[0..4].copy_from_slice(b"VTF\0");
     b[4..8].copy_from_slice(&7u32.to_le_bytes());
@@ -103,13 +186,13 @@ fn header(w: u32, h: u32, alpha: bool, mips: u8, refl: [f32; 3]) -> Vec<u8> {
     b[12..16].copy_from_slice(&80u32.to_le_bytes());
     b[16..18].copy_from_slice(&(w as u16).to_le_bytes());
     b[18..20].copy_from_slice(&(h as u16).to_le_bytes());
-    b[20..24].copy_from_slice(&(if alpha { FLAG_EIGHTBITALPHA } else { 0 }).to_le_bytes());
-    b[24..26].copy_from_slice(&1u16.to_le_bytes());
+    b[20..24].copy_from_slice(&flags.to_le_bytes());
+    b[24..26].copy_from_slice(&frames.to_le_bytes());
     for k in 0..3 {
         b[32 + k * 4..36 + k * 4].copy_from_slice(&refl[k].to_le_bytes());
     }
     b[48..52].copy_from_slice(&1.0f32.to_le_bytes());
-    b[52..56].copy_from_slice(&(if alpha { FMT_DXT5 } else { FMT_DXT1 }).to_le_bytes());
+    b[52..56].copy_from_slice(&format.to_le_bytes());
     b[56] = mips;
     // no low-res thumbnail: the engine takes format -1 with size 0
     b[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -284,6 +367,37 @@ mod tests {
         let p = at(100, 40);
         assert!((p[2] as i32 - 90).abs() < 12, "{p:?}");
         assert!((p[1] as i32 - 80 * 130 / 128).abs() < 24, "{p:?}");
+    }
+
+    #[test]
+    fn relief_leans_away_from_the_slope() {
+        // a bright vertical band in the middle of a dark picture, a bright horizontal band lower down
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let v = if (24..40).contains(&x) || (44..52).contains(&y) { 230 } else { 30 };
+            image::Rgba([v, v, v, 255])
+        });
+        let e = encode_normal(&img, RELIEF_DEFAULT);
+        assert_eq!((e.w, e.h), (64, 64));
+        let flags = u32::from_le_bytes(e.bytes[20..24].try_into().unwrap());
+        let fmt = u32::from_le_bytes(e.bytes[52..56].try_into().unwrap());
+        assert_eq!((flags & FLAG_NORMAL, fmt), (FLAG_NORMAL, FMT_BGR888));
+        assert_eq!(e.bytes.len(), 80 + (1..=64u32).filter(|s| s.is_power_of_two()).map(|s| (s * s * 3) as usize).sum::<usize>());
+        let (w, _, px) = crate::texture::load_rgba(&e.bytes).expect("own relief map reads back");
+        let at = |x: u32, y: u32| &px[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
+        // left edge of the band climbs to the right: the normal leans left (red low); right edge the other way
+        assert!(at(23, 10)[0] < 100 && at(40, 10)[0] > 156, "{:?} {:?}", at(23, 10), at(40, 10));
+        // top edge of the lower band climbs downwards: green (down the picture) low; bottom edge high
+        assert!(at(10, 43)[1] < 100 && at(10, 52)[1] > 156, "{:?} {:?}", at(10, 43), at(10, 52));
+        // flat parts face straight out
+        let f = at(4, 20);
+        assert!((f[0] as i32 - 128).abs() <= 2 && (f[1] as i32 - 128).abs() <= 2 && f[2] > 250, "{f:?}");
+    }
+
+    #[test]
+    fn relief_stays_small_and_uncompressed() {
+        let e = encode_normal(&image::RgbaImage::from_pixel(2000, 1000, image::Rgba([100, 100, 100, 255])), RELIEF_DEFAULT);
+        assert_eq!((e.w, e.h), (512, 512));
+        assert_eq!(u32::from_le_bytes(e.bytes[52..56].try_into().unwrap()), FMT_BGR888);
     }
 
     #[test]

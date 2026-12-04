@@ -24,6 +24,8 @@ pub struct TexData {
     /// Mips from largest to smallest, tightly packed (wgpu mip-major order).
     pub data: Vec<u8>,
     pub src_format: ImageFormat,
+    /// Data, not colour (a relief map): uploaded without the sRGB curve.
+    pub linear: bool,
 }
 
 /// Largest mip uploaded; bigger images drop their top levels.
@@ -86,6 +88,7 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
                 mip_count: levels,
                 data,
                 src_format: fmt,
+                linear: false,
             })
         }
         _ => {
@@ -105,6 +108,7 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
                 mip_count: levels,
                 data,
                 src_format: fmt,
+                linear: false,
             })
         }
     }

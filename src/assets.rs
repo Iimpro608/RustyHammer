@@ -58,6 +58,7 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
             (false, true) => -1.0,
             (false, false) => 0.0,
         }),
+        extra: Vec4::new(if m.bump.is_some() { 1.0 } else { 0.0 }, m.detail.as_ref().map_or(0.0, |d| d.1), m.detail.as_ref().map_or(0.0, |d| d.2), m.shine),
     };
     (p, mode)
 }
@@ -90,7 +91,7 @@ impl Lib {
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0 };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
@@ -108,7 +109,25 @@ impl Lib {
         if name == scene::MISSING_MODEL_MAT || name.starts_with("models/") {
             p.xf1a.w = 1.0;
         }
-        mats.add(WfMaterial { params: p, tex1, tex2: tex2.unwrap_or_else(|| self.white.clone()), lit: crate::lit::BUFFER, lightmap: crate::lit::ATLAS, dim: crate::cordon::DIM, mode })
+        let tex3 = m.bump.as_ref().and_then(|p| self.tex.get(p).cloned());
+        let tex4 = m.detail.as_ref().and_then(|d| self.tex.get(&d.0).cloned());
+        if tex3.is_none() {
+            p.extra.x = 0.0;
+        }
+        if tex4.is_none() {
+            p.extra.y = 0.0;
+        }
+        mats.add(WfMaterial {
+            params: p,
+            tex1,
+            tex2: tex2.unwrap_or_else(|| self.white.clone()),
+            lit: crate::lit::BUFFER,
+            lightmap: crate::lit::ATLAS,
+            dim: crate::cordon::DIM,
+            tex3: tex3.unwrap_or_else(|| self.white.clone()),
+            tex4: tex4.unwrap_or_else(|| self.white.clone()),
+            mode,
+        })
     }
 
     /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe
@@ -212,7 +231,7 @@ mod tests {
         let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
         let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
-        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false };
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0 };
         let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
         lib.upload(batch, &mut images, &mut meshes, &mut mats);
         let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;

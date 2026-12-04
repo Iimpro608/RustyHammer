@@ -45,6 +45,8 @@ act_delete                  18  Удалить
 act_ground_all              18  Выбрать всю землю
 act_ground_material         18  Материал всей земли
 act_ground_lay              18  Положить землю туда, где её нет
+act_ground_add              18  Добавить землю: рядом или ярусом
+act_sky_pick                18  Выбрать небо карты
 act_group                   18  Сгруппировать
 act_ungroup                 18  Разгруппировать
 act_random_yaw              18  Случайный поворот

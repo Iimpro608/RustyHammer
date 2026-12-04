@@ -291,8 +291,12 @@ pub type Mark = (String, Rect, f32);
 /// The scale is read here, inside the pass, because a scale set during a pass takes effect only on the next
 /// one: whoever reports the mark a frame later may already be at another scale.
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
+    let name = name.into();
+    if crate::lessons::points_at(ctx, &name) {
+        crate::lessons::bring_into_view(ctx, &name, r);
+    }
     let px = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0);
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name.into(), r, px)));
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name, r, px)));
 }
 
 pub fn take_marks(ctx: &egui::Context) -> Vec<Mark> {

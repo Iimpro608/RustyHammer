@@ -556,7 +556,7 @@ e.inp({'key': 'F1'}, frames=10)
 b = until(lambda: e.mark('help:lessons'), 4)
 if e.check(b is not None, '«Как пользоваться» has «Обучение»'):
     e.click(centre(b), frames=10)
-p = until(lambda: e.mark('lesson:pick:build'), 4)
+p = until(lambda: e.mark('lesson:pick:home'), 4)
 for _ in range(6):
     # a small window shows the picker's list partly: scroll it to the lesson
     if p is not None:
@@ -565,12 +565,12 @@ for _ in range(6):
     if any_pick is None:
         break
     e.inp({'move': centre(any_pick)}, {'wait': 2}, {'wheel': -3}, frames=6)
-    p = until(lambda: e.mark('lesson:pick:build'), 1)
+    p = until(lambda: e.mark('lesson:pick:home'), 1)
 e.shot('lesson_picker')
-if e.check(p is not None, 'the build lesson is on the picker'):
+if e.check(p is not None, 'the house lesson is on the picker'):
     e.click(centre(p), frames=10)
-ok = until(lambda: e.call(cmd='status').get('loaded') and (e.ui().get('lesson') or {}).get('id') == 'build', 120)
-e.check(bool(ok), f'the build lesson runs ({e.ui().get("lesson")})')
+ok = until(lambda: e.call(cmd='status').get('loaded') and (e.ui().get('lesson') or {}).get('id') == 'home', 120)
+e.check(bool(ok), f'the house lesson runs ({e.ui().get("lesson")})')
 e.settle(20)
 alt(2)
 e.check(mode() == 'models', f'the lesson map is put in «Модели» ({mode()})')

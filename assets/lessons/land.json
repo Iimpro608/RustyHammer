@@ -1,0 +1,698 @@
+{
+  "id": "land",
+  "title": "Земля: вся земля, холмы, краска, вода и дороги",
+  "about": "Выбрать, удалить и положить землю, её материал, холм и яма, краска, вода, река, растения, дорога и площадка",
+  "minutes": 18,
+  "part": "Земля и вода",
+  "picture": "tool_terrain",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [],
+  "tools": [
+    "tool.terrain",
+    "terrain.paint",
+    "terrain.new",
+    "water.create",
+    "tool.foliage",
+    "ground.road_points",
+    "ground.flat_points",
+    "water.points"
+  ],
+  "replaces": [
+    "ground",
+    "road"
+  ],
+  "steps": [
+    {
+      "chapter": "Вся земля",
+      "say": "Нажмите {mouse:left} по земле.\nВыберется вся земля карты, справа откроется её карточка.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "ground_picked": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [0, 400]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "ground_sel",
+          "op": "select",
+          "all": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите справа «Удалить землю…».\nРедактор сначала спросит.",
+      "point": [
+        "ground:delete"
+      ],
+      "done": {
+        "mark": "ground:ask:yes"
+      },
+      "show": [
+        {
+          "cmd": "ground_sel",
+          "op": "ask_delete"
+        }
+      ]
+    },
+    {
+      "say": "Прочитайте, что будет, и нажмите «Удалить землю».\nЗемля пропадёт; вернуть её можно в любой момент.",
+      "point": [
+        "ground:ask:yes"
+      ],
+      "done": {
+        "label": "Удалить землю",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "ground:ask:yes"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {key:view.palette}, напишите «положить землю» и нажмите Enter.\nОткроется окно «Положить землю».",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "ground:lay:yes"
+      },
+      "show": [
+        {
+          "cmd": "ground_sel",
+          "op": "lay_open"
+        }
+      ]
+    },
+    {
+      "say": "Выберите «Земля» и нажмите «Положить».\nПо всей карте снова ляжет ровная земля.",
+      "point": [
+        "ground:lay:dirt",
+        "ground:lay:yes"
+      ],
+      "done": {
+        "label": "Положить землю",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "ground:lay:dirt"
+            },
+            {
+              "mark": "ground:lay:yes"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по земле и выберите справа «Трава».\nВся земля разом станет травой.",
+      "point": [
+        "ground:look:grass",
+        "view"
+      ],
+      "done": {
+        "label": "Материал земли",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [0, 400]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "ground_sel",
+          "op": "select",
+          "all": true
+        },
+        {
+          "cmd": "ground_sel",
+          "op": "material",
+          "ground": "grass"
+        }
+      ]
+    },
+    {
+      "say": "«Новый рельеф» в ряду «Земля» рисует землю прямоугольником там, где её нет.\n«Из картинки» поднимет холмы по серой картинке высот.",
+      "point": [
+        "tool:Новый рельеф",
+        "group:ground"
+      ],
+      "done": {
+        "ack": true
+      }
+    },
+    {
+      "chapter": "Холм, яма и склон",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, -1700, 1500],
+            [45, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Откройте «Земля» слева и возьмите «Лепить».\nПоявятся кисти для холмов и ям.",
+      "point": [
+        "tool:Лепить",
+        "group:ground"
+      ],
+      "done": {
+        "row": "tool.terrain"
+      }
+    },
+    {
+      "say": "Кистью «Поднять» водите {mouse:drag} туда-сюда по кружку на земле.\nЗемля там поднимется, и вырастет холм.",
+      "point": [
+        "terrain:brush:raise",
+        "view"
+      ],
+      "done": {
+        "rise": 72
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [200, 250]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "stroke",
+          "brush": "raise",
+          "pts": [
+            [100, 250],
+            [300, 250],
+            [100, 250],
+            [300, 250],
+            [100, 250],
+            [300, 250],
+            [200, 250]
+          ],
+          "hold": 400
+        }
+      ]
+    },
+    {
+      "say": "Выберите справа «Опустить», зажмите {mouse:left} и поводите в стороне от холма.\nЗемля уйдёт вниз, и получится яма.",
+      "point": [
+        "terrain:brush:lower"
+      ],
+      "done": {
+        "brush": "lower",
+        "dig": 48
+      },
+      "show": [
+        {
+          "cmd": "stroke",
+          "brush": "lower",
+          "pts": [
+            [-500, -100],
+            [-300, -100],
+            [-500, -100],
+            [-300, -100],
+            [-500, -100],
+            [-300, -100],
+            [-400, -100]
+          ],
+          "hold": 400
+        }
+      ]
+    },
+    {
+      "say": "Выберите «Сгладить», зажмите {mouse:left} и проведите по склону холма.\nКрутой край станет мягче и ровнее.",
+      "point": [
+        "terrain:brush:smooth"
+      ],
+      "done": {
+        "brush": "smooth",
+        "label": "Рельеф",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "stroke",
+          "brush": "smooth",
+          "pts": [
+            [0, 100],
+            [200, 400],
+            [400, 250]
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Краска",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [150, -900, 1000],
+            [45, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Возьмите «Красить», выберите другой цвет справа и ведите {mouse:left} по склону.\nВодите, пока цвет не сменится.",
+      "point": [
+        "paint:swatch:0",
+        "paint:swatch:1",
+        "tool:Красить",
+        "group:ground"
+      ],
+      "done": {
+        "brush": "paint",
+        "painted": true
+      },
+      "show": [
+        {
+          "cmd": "stroke",
+          "brush": "paint",
+          "swatch": "other",
+          "pts": [
+            [0, 200],
+            [300, 350],
+            [100, 450],
+            [0, 200],
+            [300, 350]
+          ],
+          "hold": 900
+        }
+      ]
+    },
+    {
+      "chapter": "Вода, река и растения",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-200, -1800, 1700],
+            [45, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "В ряду «Земля» возьмите «Вода» и протяните {mouse:drag} прямоугольник поверх ямы.\nЯма наполнится водой и станет озером.",
+      "point": [
+        "tool:Вода",
+        "group:ground"
+      ],
+      "done": {
+        "label": "Создать воду",
+        "n": 1,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "stroke",
+          "water": true,
+          "pts": [
+            [-650, -300],
+            [-150, 100]
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Выберите «Река», ставьте точки русла {mouse:left}, завершите {mouse:double}.\nТак задаётся путь реки от истока.",
+      "needs": "terrain.river",
+      "point": [
+        "tool:Река",
+        "group:ground"
+      ],
+      "done": {
+        "label": "Река",
+        "n": 1
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [-1300, 900],
+            [-1000, 1100],
+            [-700, 1000]
+          ]
+        }
+      ]
+    },
+    {
+      "say": "«Область»: {mouse:left} по каждому углу участка.\nЕго можно покрасить или засадить целиком.",
+      "needs": "terrain.area",
+      "point": [
+        "tool:Область",
+        "group:ground"
+      ],
+      "done": {
+        "label": "Область",
+        "n": 1
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [900, 700],
+          "to": [1300, 1000]
+        }
+      ]
+    },
+    {
+      "say": "Выберите слева «Река по точкам», отметьте {mouse:left} все точки и Enter.\nРедактор сам выкопает русло с водой.",
+      "point": [
+        "tool:Река по точкам",
+        "group:more:ground",
+        "group:ground",
+        "view"
+      ],
+      "done": {
+        "label": "Река",
+        "dig": 12,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [-1000, 500],
+            [-700, 700],
+            [-400, 900]
+          ]
+        },
+        {
+          "cmd": "ring",
+          "at": [-1000, 500]
+        },
+        {
+          "cmd": "ring",
+          "at": [-700, 700]
+        },
+        {
+          "cmd": "ring",
+          "at": [-400, 900]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [-700, -250, 1000],
+            [50, 90]
+          ],
+          "do": [
+            {
+              "key": "Escape"
+            },
+            {
+              "key": "Escape"
+            },
+            {
+              "row": "water.points"
+            },
+            {
+              "tap": [-1000, 500]
+            },
+            {
+              "tap": [-700, 700]
+            },
+            {
+              "tap": [-400, 900]
+            },
+            {
+              "key": "Enter"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Откройте «Вещи», затем «Растения», выберите дерево и ведите {mouse:left}.\nПроведите кистью по стрелке на земле.",
+      "point": [
+        "tool:Растения",
+        "group:things"
+      ],
+      "done": {
+        "label": "Растения",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [300, -300],
+            [500, -100],
+            [700, -300]
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Дорога и площадка",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, -1900, 1300],
+            [40, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Откройте слева «Земля» и выберите «Дорога».\nЗемля под будущей дорогой выровняется сама.",
+      "point": [
+        "tool:Дорога",
+        "group:more:ground",
+        "group:ground"
+      ],
+      "done": {
+        "mark": "shape:edge:2"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "ground.road_points"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Сверху в «Края» выберите «обочина», отметьте {mouse:left} три точки и Enter.\nДорога пройдёт через эти точки.",
+      "point": [
+        "shape:edge:2",
+        "view"
+      ],
+      "done": {
+        "label": "Дорога",
+        "block": 1,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [-480, -670],
+            [-96, -606],
+            [256, -734]
+          ]
+        },
+        {
+          "cmd": "ring",
+          "at": [-480, -670]
+        },
+        {
+          "cmd": "ring",
+          "at": [-96, -606]
+        },
+        {
+          "cmd": "ring",
+          "at": [256, -734]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [-64, -1450, 800],
+            [42, 90]
+          ],
+          "do": [
+            {
+              "mark": "shape:edge:2"
+            },
+            {
+              "tap": [-480, -670]
+            },
+            {
+              "tap": [-96, -606]
+            },
+            {
+              "tap": [256, -734]
+            },
+            {
+              "key": "Enter"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "В строке «Обочина» на карточке справа выберите «Бетон».\nПолотно дороги останется прежним.",
+      "point": [
+        "road:edge_mat:0"
+      ],
+      "done": {
+        "road_mat": "edge"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "road:edge_mat:0",
+              "in": "card:view"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Esc, возьмите слева «Площадка», отметьте {mouse:left} четыре угла вокруг холма и Enter.\nСклон внутри контура станет плоским.",
+      "point": [
+        "tool:Площадка",
+        "group:more:ground",
+        "group:ground",
+        "view"
+      ],
+      "done": {
+        "label": "Ровная площадка",
+        "dig": 12,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [64, 114],
+            [336, 114],
+            [336, 386],
+            [64, 386],
+            [64, 114]
+          ]
+        },
+        {
+          "cmd": "ring",
+          "at": [64, 114]
+        },
+        {
+          "cmd": "ring",
+          "at": [336, 114]
+        },
+        {
+          "cmd": "ring",
+          "at": [336, 386]
+        },
+        {
+          "cmd": "ring",
+          "at": [64, 386]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [200, -500, 900],
+            [50, 90]
+          ],
+          "do": [
+            {
+              "key": "Escape"
+            },
+            {
+              "key": "Escape"
+            },
+            {
+              "row": "ground.flat_points"
+            },
+            {
+              "tap": [64, 114]
+            },
+            {
+              "tap": [336, 114]
+            },
+            {
+              "tap": [336, 386]
+            },
+            {
+              "tap": [64, 386]
+            },
+            {
+              "key": "Enter"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Выбор»: {mouse:left} по земле — вся земля; справа её материал одной плиткой",
+    "«Удалить землю…» и «Положить землю» ({key:view.palette}) — убрать и вернуть землю",
+    "«Лепить»: «Поднять», «Опустить», «Сгладить»; {mouse:wheel} — размер кисти; «Красить» — второй цвет",
+    "«Вода» — прямоугольник над ямой; «Река по точкам» — русло с водой; «Растения» — деревья кистью",
+    "«Дорога» — {mouse:left} по точкам и Enter, на карточке «Обочина»; «Площадка» — ровно внутри углов",
+    "«Новый рельеф» — земля прямоугольником там, где её нет"
+  ],
+  "guide": [
+    "tool.terrain",
+    "terrain.paint",
+    "terrain.new",
+    "water.create",
+    "water.points",
+    "ground.road_points",
+    "ground.flat_points"
+  ],
+  "next": "objects"
+}

@@ -83,6 +83,22 @@ def panels_apart(rs):
     return ps, [(a, b) for a in ps for b in ps if a < b and group(a) != group(b) and crossed(ps[a], ps[b])]
 
 
+def legend_on():
+    return bool(((e.call(cmd='settings') or {}).get('settings') or {}).get('legend'))
+
+
+def reopen(back):
+    e.call(cmd='app', op='open', path=back, force=True)
+    until(lambda: e.call(cmd='app', op='state').get('map') == back and e.call(cmd='status').get('loaded'), 120)
+    e.wait_loaded()
+    e.settle(20)
+    e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
+    e.settle(10)
+
+
+# «Значки на карте» is a saved setting the window list below turns on: put back as it was at the end, so one
+# run does not change the next
+legend0 = legend_on()
 n0 = look('start')
 e.check(n0 > 20, f'the audit reads the text on screen ({n0} texts)')
 ps, over = panels_apart(rects())
@@ -99,14 +115,20 @@ if 'starter:panel' not in ps:
     ps, over, took, first = panels_settled()
     over = over if took <= 1.0 else over or first
     e.shot('fit_new_map_panels')
-    e.call(cmd='app', op='open', path=back, force=True)
-    until(lambda: e.call(cmd='app', op='state').get('map') == back and e.call(cmd='status').get('loaded'), 120)
-    e.wait_loaded()
-    e.settle(20)
-    e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
-    e.settle(10)
+    reopen(back)
 e.check('keys:panel' in ps and 'starter:panel' in ps and not over,
         f'{SIZE}: on a new map the keys panel and «С чего начать» are both shown and neither covers the other: {sorted(ps)}, over {over}' + (f' (apart after {took} s, first {first})' if 'took' in dir() else ''))
+
+# a person who keeps «Значки на карте» open: the window docks at the top of the view, the tiles at its bottom
+back = e.call(cmd='app', op='state').get('map')
+e.call(cmd='settings', set={'legend': True})
+new_map(e, 'fit_legend')
+e.settle(30)
+tiles = until(lambda: rects().get('starter:panel'), 20)
+e.shot('fit_new_map_legend')
+e.check(legend_on() and bool(tiles), f'{SIZE}: with «Значки на карте» kept open a new map still shows «С чего начать» (legend {legend_on()}, tiles {tiles})')
+e.call(cmd='settings', set={'legend': legend0})
+reopen(back)
 
 # ---------------------------------------------------------------- a toast clear of the panels at the bottom
 # saving the sandbox's map says «Сохранено: …» in a toast, with the keys panel and the light offer shown
@@ -181,4 +203,6 @@ wins = [w for w, n in seen if w.startswith('win_')]
 e.check(len(menus) == 5 and len([w for w in seen if w[0].startswith('mode')]) >= 9 and len(wins) == len(WINDOWS), f'{SIZE}: walked {len(seen)} places: {len(menus)} menus, the modes, {len(wins)} windows')
 e.check(not [b for b in bad if b[1] == 'overlap'], f'{SIZE}: no lines over each other ({len([b for b in bad if b[1] == "overlap"])})')
 e.check(not [b for b in bad if b[1] == 'cut'], f'{SIZE}: no text cut at the side of its box ({len([b for b in bad if b[1] == "cut"])})')
+e.call(cmd='settings', set={'legend': legend0})
+e.check(legend_on() == legend0, f'«Значки на карте» is left as it was before the run ({legend0})')
 sys.exit(1 if e.done() else 0)

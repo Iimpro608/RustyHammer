@@ -1,0 +1,538 @@
+{
+  "id": "objects",
+  "title": "Свет, огонь и свои заготовки",
+  "about": "Факел, вечер, ночь и туман; огонь, звук и точка появления; своя заготовка из двух вещей",
+  "minutes": 10,
+  "part": "Вещи для игры",
+  "picture": "tool_light",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "house",
+      "op": "wall",
+      "a": [-256, 160],
+      "b": [256, 160]
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [1096, 160, 0],
+      "ground": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_junk/wood_crate001a.mdl",
+      "pos": [1016, 160, 20],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "tools": [
+    "world.panel",
+    "tool.thing"
+  ],
+  "replaces": [
+    "light",
+    "things",
+    "prefab"
+  ],
+  "steps": [
+    {
+      "chapter": "Свет и время суток",
+      "say": "Откройте «Свет» слева и возьмите «Поставить».\nЗдесь собраны факелы и фонари.",
+      "point": [
+        "tool:Поставить",
+        "group:light"
+      ],
+      "done": {
+        "row": "tool.light"
+      }
+    },
+    {
+      "say": "Выберите справа «Факел» и нажмите {mouse:left} по земле возле стены.\nСтену озарит тёплый свет огня.",
+      "point": [
+        "lamp:kind:torch",
+        "view"
+      ],
+      "done": {
+        "class": "light",
+        "n": 1,
+        "in_ghost": true
+      },
+      "show": [
+        {
+          "cmd": "place",
+          "class": "light",
+          "pos": [0, 96, 64],
+          "color": [255, 170, 90],
+          "brightness": 220
+        }
+      ]
+    },
+    {
+      "say": "Справа вверху откройте вкладку «Мир» и нажмите «Сумерки».\nНа всей карте сразу наступит вечер.",
+      "point": [
+        "world:preset:dusk",
+        "tab:world"
+      ],
+      "done": {
+        "weather": "dusk"
+      },
+      "show": [
+        {
+          "cmd": "world",
+          "op": "preset",
+          "preset": "dusk"
+        }
+      ]
+    },
+    {
+      "say": "Нажмите плитку «Ночь».\nВ темноте огонь факела станет виден намного лучше.",
+      "point": [
+        "world:preset:moon_night"
+      ],
+      "done": {
+        "weather": "moon_night"
+      },
+      "show": [
+        {
+          "cmd": "world",
+          "op": "preset",
+          "preset": "moon_night"
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Туман»\nНад землёй появится дымка, скрывающая даль.",
+      "point": [
+        "world:preset:misty_morning"
+      ],
+      "done": {
+        "weather": "misty_morning"
+      },
+      "show": [
+        {
+          "cmd": "world",
+          "op": "preset",
+          "preset": "misty_morning"
+        }
+      ]
+    },
+    {
+      "say": "Строить удобнее днём: нажмите плитку «День».\nВыбранная погода сохраняется вместе с картой.",
+      "point": [
+        "world:preset:day"
+      ],
+      "done": {
+        "weather": "day"
+      },
+      "show": [
+        {
+          "cmd": "world",
+          "op": "preset",
+          "preset": "day"
+        }
+      ]
+    },
+    {
+      "chapter": "Огонь, звук и точка появления",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, 150, 400],
+            [35, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите слева «Объекты» или клавишу {key:group.game}.\nЗдесь лежит всё для игры: огонь, звук, точка старта.",
+      "point": [
+        "tool:Объекты",
+        "group:game"
+      ],
+      "done": {
+        "row": "tool.thing",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "tool.thing"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «огонь», выберите «Огонь» и нажмите {mouse:left} по отметке.\nВ игре здесь загорится костёр.",
+      "point": [
+        "thing:find",
+        "thing:kind:fire",
+        "view"
+      ],
+      "done": {
+        "class": "env_fire",
+        "ground": true,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-192, 842]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [0, 150, 400],
+            [35, 90]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "огонь"
+            },
+            {
+              "mark": "thing:kind:fire",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [-192, 842]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «звук», выберите «Звук в точке», нажмите {mouse:left} у огня.\nЗвук заиграет, когда игрок подойдёт близко.",
+      "point": [
+        "thing:find",
+        "thing:kind:sound",
+        "view"
+      ],
+      "done": {
+        "class": "ambient_generic",
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [0, 842]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [0, 150, 400],
+            [35, 90]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "звук"
+            },
+            {
+              "mark": "thing:kind:sound",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [0, 842]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «появ», выберите «Точка появления игрока», нажмите {mouse:left} по отметке.\nЗдесь начнётся игра для игрока.",
+      "point": [
+        "thing:find",
+        "thing:kind:spawn",
+        "view"
+      ],
+      "done": {
+        "class": "info_player_start",
+        "ground": true,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, 842]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [0, 150, 400],
+            [35, 90]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "появ"
+            },
+            {
+              "mark": "thing:kind:spawn",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [192, 842]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Своя заготовка",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [1000, -800, 500],
+            [32, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по бочке, затем с Shift — по ящику рядом.\nВыберутся обе вещи сразу.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "oildrum",
+        "selected": 2,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1096, 160, 24],
+          "ground": true
+        },
+        {
+          "cmd": "ring",
+          "at": [1016, 160, 20],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum|wood_crate"
+        }
+      ]
+    },
+    {
+      "say": "На карточке справа нажмите «Сохранить как заготовку».\nТак вы запомните пару для будущих карт.",
+      "point": [
+        "card:Сохранить как заготовку",
+        "brush:prefab"
+      ],
+      "done": {
+        "mark": "prefab:name",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "card:Сохранить как заготовку"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите название, например «Бочка и ящик», и нажмите «Запомнить».\nПо имени её легко найти в каталоге.",
+      "point": [
+        "prefab:name",
+        "prefab:save"
+      ],
+      "done": {
+        "prefab_saved": true,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "prefab:name"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "Бочка и ящик"
+            },
+            {
+              "mark": "prefab:save"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Справа откройте «Каталог», затем «Заготовки» и нажмите на свою.\nЗаготовка окажется в руке.",
+      "point": [
+        "prefab:item:*",
+        "cat:prefabs",
+        "seg:Каталог"
+      ],
+      "done": {
+        "prefab_held": true,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "seg:Вещи"
+            },
+            {
+              "mark": "seg:Каталог"
+            },
+            {
+              "mark": "cat:prefabs"
+            },
+            {
+              "mark": "prefab:item:*"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по земле на левой отметке.\nНа это место встанет вся пара целиком.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Заготовка «*»",
+        "model": "oildrum",
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [776, -160]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [1000, -800, 500],
+            [32, 90]
+          ],
+          "do": [
+            {
+              "tap": [776, -160]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по правой отметке.\nКаждое нажатие ставит ещё одну такую же пару.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Заготовка «*»",
+        "model": "oildrum",
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1224, -160]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [1000, -800, 500],
+            [32, 90]
+          ],
+          "do": [
+            {
+              "tap": [1224, -160]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Свет» → «Поставить»: фонарь, факел; вкладка «Мир» — день, сумерки, ночь, туман",
+    "«Объекты» — огонь, звук, точка появления: {mouse:left} по месту; R или {mouse:wheel} — повернуть",
+    "«Сохранить как заготовку» — выбранное для всех карт; «Каталог» → «Заготовки» — поставить"
+  ],
+  "guide": [
+    "tool.light",
+    "world.panel",
+    "tool.thing"
+  ],
+  "next": "mechs"
+}

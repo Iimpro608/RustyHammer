@@ -34,5 +34,6 @@ L.done(5, 'what does not work yet, read')
 st = e.call(cmd='collab', op='status') or {}
 e.check(st.get('phase') == 'off', f'no room started, no link ({st.get("phase")})')
 e.check(len(e.call(cmd='history')['undo']) == undo0, 'the map is untouched')
-L.end_card(nxt='game')
+L.end_card()
+e.check(L.rects().get('lesson:next') is None, 'the last lesson of the list has no «Дальше»')
 sys.exit(L.finish())

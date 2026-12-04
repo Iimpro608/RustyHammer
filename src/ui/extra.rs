@@ -275,6 +275,11 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
                 Cmd::RoadPoints => crate::shape::What::Road,
                 _ => crate::shape::What::Fence,
             };
+            // a brush left in hand keeps its own panel on the right, and the new road's or river's card never
+            // shows; the group reopens with its last tool, so «Красить» is often still held here
+            if matches!(u.tool, Tool::Terrain | Tool::Foliage | Tool::Scatter | Tool::Erase) {
+                u.tool = Tool::Select;
+            }
             drop(u);
             world.resource_mut::<Actions>().push(crate::actions::Action::Shape(crate::shape::ShapeReq { op: "arm".into(), what: Some(what), ..Default::default() }));
         }

@@ -2,6 +2,7 @@
 //! it (Source files at their own game paths, pictures as new materials), the content index sees them at once,
 //! and a build packs the ones the map uses into the BSP.
 
+pub mod addonpack;
 pub mod clip;
 pub mod import;
 pub mod library;
@@ -438,7 +439,10 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     if own(vfs, &rel) {
         out.insert(rel.clone());
     }
-    let text = vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    // players get the game's own material, so its textures are what the project may override; an addon's copy
+    // over it names files no one needs
+    let bytes = if vfs.source_of(&rel) == Some(crate::vfs::Origin::Base) { vfs.read_stock(&rel) } else { vfs.read(&rel) };
+    let text = bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let (tex, include) = import::vmt_refs(&text);
     for t in tex {
         let r = format!("materials/{t}.vtf");
@@ -575,13 +579,13 @@ pub fn pack_files(world: &World) -> Vec<(String, PathBuf)> {
     usage(&lib.vfs, &refs(&ed.doc), &entries).pack
 }
 
-/// The map's workshop models with their materials, read out of the packages, when the owner chose to pack them.
-pub fn workshop_files(world: &World) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else { return Ok(Vec::new()) };
-    if ed.doc.world_key(workshop::KEY).is_none() {
-        return Ok(Vec::new());
+/// The map's workshop models with their files when the author chose «Не вкладывать»: the build leaves them out.
+pub fn workshop_held(world: &World) -> BTreeSet<String> {
+    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else { return BTreeSet::new() };
+    if workshop::packed(&ed.doc) {
+        return BTreeSet::new();
     }
-    workshop::read_files(&lib.vfs, &workshop::report(&lib.vfs, &refs(&ed.doc), true))
+    workshop::report(&lib.vfs, &refs(&ed.doc), false).files.into_iter().collect()
 }
 
 /// What the map takes from workshop packages, as last counted for the build dialog and «Проблемы».
@@ -1287,7 +1291,7 @@ fn refresh_usage(world: &mut World, force: bool) {
     let entries = shared().entries.clone();
     let r = refs(&ed.doc);
     let mut u = usage(&lib.vfs, &r, &entries);
-    u.workshop = workshop::report(&lib.vfs, &r, ed.doc.world_key(workshop::KEY).is_some());
+    u.workshop = workshop::report(&lib.vfs, &r, workshop::packed(&ed.doc));
     u.key = Some(key);
     shared().usage = u;
 }
@@ -1531,7 +1535,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
         AssetsReq::Create { id } => create(world, id),
         AssetsReq::PackWorkshop { on } => {
             let label = if on { "Вложить модели мастерской" } else { "Не вкладывать модели мастерской" };
-            crate::editor::apply_world_key_stroke(world, label, workshop::KEY, on.then(|| "1".to_string()), None)?;
+            crate::editor::apply_world_key_stroke(world, label, workshop::KEY, (!on).then(|| "0".to_string()), None)?;
             refresh_usage(world, true);
             Ok(state_json())
         }

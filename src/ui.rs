@@ -2920,6 +2920,7 @@ fn ui_system(
                 ui.label(theme::faint("Мои закладки"));
                 let mut del = None;
                 for b in &u.extra.bookmarks {
+                    crate::lang::keep(&b.name);
                     ui.horizontal(|ui| {
                         if ui.button(&b.name).clicked() {
                             actions.push(Action::Bookmark { save: None, go: Some(b.name.clone()), delete: None });

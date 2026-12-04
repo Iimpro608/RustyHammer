@@ -292,7 +292,13 @@ mod tests {
         // the game's own: a material over which the addon has its own copy, and a texture an addon material uses
         vpk(
             &game.join("garrysmod_dir.vpk"),
-            &[("materials/stock/floor.vmt", b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"stock/floor\"\n}\n"), ("materials/stock/floor.vtf", b"stockvtf"), ("materials/stock/noise.vtf", b"noise")],
+            &[
+                ("materials/stock/floor.vmt", b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"stock/floor\"\n}\n"),
+                ("materials/stock/floor.vtf", b"stockvtf"),
+                ("materials/stock/noise.vtf", b"noise"),
+                ("materials/sprites/laserbeam.vmt", b"\"UnlitGeneric\"\n{\n\"$basetexture\" \"sprites/laserbeam\"\n}\n"),
+                ("materials/sprites/laserbeam.vtf", b"beam"),
+            ],
         );
         vpk(&other.join("cstrike_pak_dir.vpk"), &[("materials/css/tile.vmt", b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"css/tile\"\n}\n"), ("materials/css/tile.vtf", b"cssvtf")]);
         put(&addon, "materials/stock/floor.vmt", b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"rh/shadow\"\n}\n");
@@ -314,6 +320,13 @@ mod tests {
             put(&addon, &format!("materials/models/rh/{s}.vmt"), format!("\"VertexLitGeneric\"\n{{\n\"$basetexture\" \"models/rh/{s}\"\n}}\n").as_bytes());
             put(&addon, &format!("materials/models/rh/{s}.vtf"), s.as_bytes());
         }
+        // a beam sprite and a projected texture of the addon, and a particle file drawing with an addon material
+        put(&addon, "materials/sprites/rhbeam.vmt", b"\"UnlitGeneric\"\n{\n\"$basetexture\" \"sprites/rhbeam\"\n}\n");
+        put(&addon, "materials/sprites/rhbeam.vtf", b"rhbeam");
+        put(&addon, "materials/effects/rhflash.vtf", b"flash");
+        put(&addon, "particles/rh_fx.pcf", b"<!-- dmx -->\0\x05rh_fire\0\x02particle/rh/spark.vmt\0");
+        put(&addon, "materials/particle/rh/spark.vmt", b"\"SpriteCard\"\n{\n\"$basetexture\" \"particle/rh/spark\"\n}\n");
+        put(&addon, "materials/particle/rh/spark.vtf", b"spark");
         let vfs = Vfs::build(&[Source::Folder(addon), Source::Vpk(other.join("cstrike_pak_dir.vpk")), Source::Vpk(game.join("garrysmod_dir.vpk"))]);
         let bsp = root.join("m.bsp");
         Rig { root, vfs, bsp }
@@ -375,6 +388,23 @@ mod tests {
         let mut out = BTreeSet::new();
         crate::content::material_files(&r.vfs, "stock/floor", &mut out, 0);
         assert_eq!(out.into_iter().collect::<Vec<_>>(), ["materials/stock/floor.vtf"], "the game's floor.vmt names floor.vtf; the addon's names rh/shadow");
+    }
+
+    #[test]
+    fn sprites_projected_textures_and_particle_materials() {
+        let r = rig("fx");
+        let ents = "{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"env_beam\"\n\"texture\" \"sprites/laserbeam.spr\"\n}\n\
+            {\n\"classname\" \"env_laser\"\n\"texture\" \"sprites/rhbeam.spr\"\n}\n\
+            {\n\"classname\" \"env_projectedtexture\"\n\"texturename\" \"effects/rhflash\"\n}\n\
+            {\n\"classname\" \"info_particle_system\"\n\"effect_name\" \"rh_fire\"\n}\n";
+        bsp(&r.bsp, &[], ents);
+        let g = gather(&r.vfs, &r.bsp, "m", &BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let got = names(&g);
+        assert!(g.left.is_empty(), "the game's beam sprite is not missing: {:?}", g.left.iter().map(|l| &l.rel).collect::<Vec<_>>());
+        for f in ["materials/sprites/rhbeam.vmt", "materials/sprites/rhbeam.vtf", "materials/effects/rhflash.vtf", "particles/rh_fx.pcf", "materials/particle/rh/spark.vmt", "materials/particle/rh/spark.vtf", "maps/m_particles.txt"] {
+            assert!(got.contains(f), "{f} in {got:?}");
+        }
+        assert!(!got.iter().any(|f| f.contains("laserbeam")), "{got:?}");
     }
 
     #[test]

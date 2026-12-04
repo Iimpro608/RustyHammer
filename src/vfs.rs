@@ -612,6 +612,13 @@ impl Vfs {
         })
     }
 
+    /// Folders that hold the game's own VPKs (garrysmod, sourceengine).
+    pub fn stock_dirs(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.vpk_paths.iter().zip(&self.stock).filter(|(_, s)| **s).filter_map(|(p, _)| p.parent().map(Path::to_path_buf)).collect();
+        v.dedup();
+        v
+    }
+
     pub fn origin(&self, rel: &str) -> Option<String> {
         if let Some(p) = self.own_file(rel) {
             return Some(p.display().to_string());

@@ -140,6 +140,38 @@ impl Walk<'_> {
         }
     }
 
+    /// A sprite or texture an entity names: env_beam and env_sprite say «sprites/x.spr» for materials/sprites/x.vmt,
+    /// env_projectedtexture names a bare .vtf with no material.
+    fn sprite(&mut self, v: &str, why: &str, texture: bool) {
+        let n = normalize(v.trim());
+        let n = n.trim_start_matches("materials/");
+        let stem = [".spr", ".vmt", ".vtf"].iter().find_map(|e| n.strip_suffix(e)).unwrap_or(n).to_string();
+        let vmt = format!("materials/{stem}.vmt");
+        let vtf = format!("materials/{stem}.vtf");
+        if texture || (!self.exists(&vmt) && self.exists(&vtf)) {
+            self.file(&vtf, why, true);
+        } else {
+            self.material(&stem, why, 0);
+        }
+    }
+
+    /// Materials a particle file draws with: their names sit in it as plain strings ending in .vmt.
+    fn particle_materials(&mut self, data: &[u8], why: &str) {
+        let mut names: Vec<String> = data
+            .split(|b| *b == 0)
+            .filter_map(|s| {
+                let start = s.iter().rposition(|b| !(b.is_ascii_graphic() || *b == b' ')).map_or(0, |i| i + 1);
+                let t = std::str::from_utf8(&s[start..]).ok()?.trim();
+                (t.len() > 4 && t.to_ascii_lowercase().ends_with(".vmt")).then(|| t.to_string())
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        for n in names {
+            self.material(&n, why, 0);
+        }
+    }
+
     fn model(&mut self, m: &str, why: &str) {
         let m = normalize(m);
         if self.seen.contains(&m) || !self.file(&m, why, true) || self.base(&m) {
@@ -187,7 +219,7 @@ fn material_keys(text: &str) -> Vec<(&'static str, String)> {
     for line in text.lines() {
         let l = line.trim();
         let low = l.to_ascii_lowercase();
-        for (k, word) in [("$bottommaterial", "дно"), ("$underwateroverlay", "вид из-под воды"), ("$crackmaterial", "трещины")] {
+        for (k, word) in [("$bottommaterial", "дно"), ("$underwateroverlay", "вид из-под воды"), ("$crackmaterial", "трещины"), ("$fallbackmaterial", "запасной материал")] {
             if low.starts_with(&format!("\"{k}\"")) || low.starts_with(&format!("{k} ")) || low.starts_with(&format!("{k}\t")) {
                 let v: Vec<&str> = l.split('"').filter(|s| !s.trim().is_empty()).collect();
                 if let Some(val) = v.last().filter(|v| !v.to_ascii_lowercase().contains(k)) {
@@ -207,12 +239,15 @@ fn sound_rel(v: &str) -> Option<String> {
 /// .pcf files the game lists in its own particle manifest: they sit loose in garrysmod/particles, yet every player
 /// has them.
 fn stock_particles(vfs: &Vfs) -> HashSet<String> {
-    const MANIFEST: &str = "particles/particles_manifest.txt";
-    // only the game's own manifest: an addon's copy over it would call the addon's files the game's
-    let game = vfs.origin(MANIFEST).map(PathBuf::from).and_then(|p| Some(p.parent()?.parent()?.to_path_buf())).is_some_and(|g| g.join("gameinfo.txt").is_file());
-    let Some(b) = vfs.read(MANIFEST).filter(|_| game) else { return HashSet::new() };
-    let t = String::from_utf8_lossy(&b);
-    t.lines().filter_map(|l| l.split('"').filter(|s| !s.trim().is_empty()).nth(1)).map(|v| normalize(v.trim_start_matches('!'))).filter(|v| v.ends_with(".pcf")).collect()
+    // only the game's own manifest, read from the game's folder: an addon's or the project's copy over it would
+    // call the addon's files the game's, or hide the game's own list
+    let mut out = HashSet::new();
+    for g in vfs.stock_dirs().into_iter().filter(|g| g.join("gameinfo.txt").is_file()) {
+        let Ok(b) = std::fs::read(g.join("particles/particles_manifest.txt")) else { continue };
+        let t = String::from_utf8_lossy(&b);
+        out.extend(t.lines().filter_map(|l| l.split('"').filter(|s| !s.trim().is_empty()).nth(1)).map(|v| normalize(v.trim_start_matches('!'))).filter(|v| v.ends_with(".pcf")));
+    }
+    out
 }
 
 /// Particle files players do not have: the project's, mounted folders', addons' and packages' — not the game's.
@@ -267,10 +302,10 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
                 w.material(v, "травинки на земле", 0);
             } else if k == "model" && (v.to_ascii_lowercase().ends_with(".vmt") || v.to_ascii_lowercase().ends_with(".spr")) {
                 // a sprite names its material as a model
-                w.material(v.trim().trim_end_matches(".spr"), &why, 0);
+                w.sprite(v, &why, false);
             // a number in «material» is a breakable's kind (wood, glass), not a file
             } else if ["texture", "material", "ropematerial", "texturename", "smokematerial"].contains(&k.as_str()) && !v.trim().is_empty() && !v.trim().bytes().all(|b| b.is_ascii_digit()) && class != "worldspawn" {
-                w.material(v, &why, 0);
+                w.sprite(v, &why, k == "texturename" && class == "env_projectedtexture");
             } else if k == "effect_name" && !v.trim().is_empty() {
                 effects.push(v.trim().to_string());
             } else if let Some(s) = sound_rel(v) {
@@ -299,12 +334,13 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
         if !w.seen.insert(rel.clone()) {
             continue;
         }
+        let why = format!("частицы «{}»", hits.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("», «"));
         if w.pak.contains(rel) {
             w.plan.packed += 1;
         } else {
-            let why = format!("частицы «{}»", hits.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("», «"));
-            w.plan.items.push(Item { rel: rel.clone(), kind: "particles", bytes: data.len() as u64, from: from.clone(), why });
+            w.plan.items.push(Item { rel: rel.clone(), kind: "particles", bytes: data.len() as u64, from: from.clone(), why: why.clone() });
         }
+        w.particle_materials(&data, &format!("материал {why}"));
     }
     w.plan.effects_unknown = effects.into_iter().filter(|e| !known.contains(e)).collect();
     let manifest = format!("maps/{}_particles.txt", map_name.to_ascii_lowercase());

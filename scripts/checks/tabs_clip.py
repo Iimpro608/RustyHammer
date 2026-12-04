@@ -182,8 +182,10 @@ try:
     ed.shot('a_picked')
     if scale != '1.0':
         # only the frames: the menu of a picked thing with «Копировать» and «Вырезать»
-        lamp = px((-1000, -900, 40))[0]
-        ed.inp({'move': lamp}, {'wait': 3}, {'click': 'right'}, frames=10)
+        # the «Сохранено» note goes in a few seconds; the roof stays clear of the weather offer at any scale
+        time.sleep(5)
+        roof = px((-1000, -900, 150))[0]
+        ed.inp({'move': roof}, {'wait': 3}, {'click': 'right'}, frames=10)
         ed.shot('menu_things')
         ed.key('Escape')
         ed.stop()

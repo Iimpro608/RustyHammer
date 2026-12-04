@@ -108,6 +108,10 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
+    /// A dragged or drawn block, side, corner or thing lands flush on a neighbour's face, on its level or on the ground when it comes near; Ctrl ignores it.
+    pub stick: bool,
+    /// While a drag or a placement is held the camera still flies, turns and zooms.
+    pub move_while_placing: bool,
 }
 
 impl Default for Settings {
@@ -164,6 +168,8 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
+            stick: true,
+            move_while_placing: true,
         }
     }
 }

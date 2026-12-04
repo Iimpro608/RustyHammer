@@ -579,7 +579,7 @@ pub fn update(world: &mut World) {
     world.resource_mut::<UiState>().hd.above = above;
 
     if world.resource::<UiState>().hd.drag.is_some() {
-        if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
+        if keys.just_pressed(KeyCode::Escape) || super::flyhold::cancels(world) {
             end(world, false);
         } else if !buttons.pressed(MouseButton::Left) {
             // a move or a modifier change in the release frame is part of the drag: take it before committing
@@ -948,6 +948,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
     if !snap_on && matches!(d.target, Target::Brushes) && ring_of(d.part).is_none() {
         d.t = d.t.round();
     }
+    stick_carried(world, &mut d, ctrl, shift);
     let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
     // R turns a carried thing a quarter, Shift+R an eighth
     if carried && keys.just_pressed(KeyCode::KeyR) {
@@ -974,9 +975,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         format!("{} {deg}°{}", ["крен", "наклон", "поворот"][i], if off { " · не прямой угол: углы не на сетке" } else { "" })
     } else {
         // rounded before printing, so a hair below zero does not show as "-0"
-        let s = to_source(d.t).map(|v| v.round() + 0.0);
+        // a block laid on a neighbour off whole units moves by a fraction: shown as it is, not rounded away
+        let n = |v: f32| {
+            let r = (v * 100.0).round() / 100.0 + 0.0;
+            if r.fract() == 0.0 { format!("{r:+.0}") } else { format!("{r:+}").replace('.', ",") }
+        };
+        let s = to_source(d.t);
         let len = d.t.length();
-        format!("{}сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
+        format!("{}сдвиг  X {}  Y {}  Z {}   ·   {} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, n(s[0]), n(s[1]), n(s[2]), n(len).trim_start_matches('+'), len / crate::tools::UNITS_PER_M)
     };
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
@@ -1028,6 +1034,78 @@ fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
     let skip = items.iter().map(|x| x.0).collect();
     let around = crate::kit::around(world, lo, hi, &skip);
     Some(crate::kit::snap(lo, hi, g, &around))
+}
+
+/// Lays the moving sides of what is carried on a neighbour's face, its level or the ground when they come
+/// within a few pixels of it. Blocks keep the exact move for the drop, so a neighbour off whole units is
+/// met with no gap.
+fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
+    crate::stick::set_move(None);
+    // Shift keeps a carry on one ground axis: only that one may be pulled to a neighbour
+    let one = if d.t.x.abs() >= d.t.z.abs() { &[0][..] } else { &[1][..] };
+    let axes: &[usize] = match d.part {
+        Part::X => &[0],
+        Part::Y => &[1],
+        Part::Z => &[2],
+        Part::XY => &[0, 1],
+        Part::XZ => &[0, 2],
+        Part::YZ => &[1, 2],
+        Part::Centre | Part::Body if d.lifting => &[2],
+        Part::Centre | Part::Body if shift => one,
+        Part::Centre | Part::Body => &[0, 1],
+        _ => &[],
+    };
+    // the boxes below are the unturned ones; a carry turned with R is left to the step
+    let turned = (d.yaw / TAU - (d.yaw / TAU).round()).abs() > 1e-4;
+    if axes.is_empty() || turned || !crate::stick::on(world, ctrl) {
+        crate::stick::clear();
+        return;
+    }
+    let blocks = matches!(d.target, Target::Brushes);
+    let (lo0, hi0, skip) = if blocks {
+        let s = world.resource::<crate::brushes::BrushSel>();
+        let ids: std::collections::BTreeSet<u64> = s.ids.iter().chain(&s.carried_solids).copied().collect();
+        let Some((lo, hi)) = world.resource::<crate::brushes::Brushes>().bounds(&ids) else { return };
+        (lo, hi, ids.into_iter().collect::<std::collections::HashSet<u64>>())
+    } else {
+        let boxes = start_boxes(world, d);
+        if boxes.is_empty() {
+            return;
+        }
+        let (a, b) = boxes.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), (l, h)| (a.min(*l), b.max(*h)));
+        let (sa, sb) = (to_source(a), to_source(b));
+        let lo = [0, 1, 2].map(|k| sa[k].min(sb[k]) as f64);
+        let hi = [0, 1, 2].map(|k| sa[k].max(sb[k]) as f64);
+        (lo, hi, Default::default())
+    };
+    let t = to_source(d.t).map(|v| v as f64);
+    let t = if blocks { t.map(f64::round) } else { t };
+    // a press that has not moved yet must not pull anything onto a wall
+    if t.iter().all(|v| v.abs() < 1e-6) {
+        crate::stick::clear();
+        return;
+    }
+    let (lo, hi) = ([0, 1, 2].map(|k| lo0[k] + t[k]), [0, 1, 2].map(|k| hi0[k] + t[k]));
+    let mid = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, ((lo[2] + hi[2]) / 2.0) as f32]));
+    let Some(reach) = crate::stick::reach_in(world, mid) else { return };
+    let mut sides = [[false; 2]; 3];
+    for k in axes {
+        sides[*k] = [true, true];
+    }
+    let b = world.resource::<crate::brushes::Brushes>();
+    let planes = crate::stick::around(b, lo, hi, &skip);
+    let ground = sides[2][0].then(|| b.ground_z((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2] + reach.max(8.0), reach.max(64.0), &skip)).flatten();
+    let (by, caught) = crate::stick::snap(&planes, lo, hi, sides, reach, ground);
+    let (lo1, hi1) = ([0, 1, 2].map(|k| lo[k] + by[k]), [0, 1, 2].map(|k| hi[k] + by[k]));
+    crate::stick::show(caught.clone(), lo1, hi1);
+    if caught.is_empty() {
+        return;
+    }
+    let mv = [0, 1, 2].map(|k| t[k] + by[k]);
+    d.t = Vec3::from_array(crate::scene::to_bevy32(mv.map(|v| v as f32)));
+    if blocks {
+        crate::stick::set_move(Some(mv));
+    }
 }
 
 /// World boxes of the dragged things where the drag began; a thing without a model gets a small cube.
@@ -1089,6 +1167,7 @@ pub(super) fn cancel(world: &mut World) {
 
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
+    crate::stick::clear();
     {
         let mut u = world.resource_mut::<UiState>();
         u.drag = None;

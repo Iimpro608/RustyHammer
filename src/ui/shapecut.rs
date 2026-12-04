@@ -262,7 +262,7 @@ pub fn apply(u: &mut ShapeUi, actions: &mut Actions, outcome: Outcome) {
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().shape.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().shape.busy() {
         world.resource_mut::<UiState>().shape.reset();
         return;
     }

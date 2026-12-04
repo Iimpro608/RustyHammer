@@ -1250,6 +1250,25 @@ impl Brushes {
         })
     }
 
+    /// Brushes whose columns meet the ground rectangle of `lo`..`hi` (Source), each once; map-sized ones left out.
+    pub fn in_columns(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<u64> {
+        let cols = self.columns();
+        let (a, b) = (Self::col(lo[0], lo[1]), Self::col(hi[0], hi[1]));
+        let huge: HashSet<u64> = cols.get(&(i64::MIN, i64::MIN)).map(|v| v.iter().copied().collect()).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for x in a.0..=b.0 {
+            for y in a.1..=b.1 {
+                for id in cols.get(&(x, y)).into_iter().flatten() {
+                    if !huge.contains(id) && seen.insert(*id) {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn adjacency(&mut self) -> &HashMap<u64, Vec<u64>> {
         if self.adj.is_none() {
             let g = 512.0;
@@ -4964,6 +4983,7 @@ pub fn drag_apply(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3) {
 
 /// Puts the preview back; with `commit` the move becomes one edit.
 pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool) {
+    let exact = crate::stick::take_move();
     let Some((_, ents)) = world.resource_mut::<BrushSel>().drag.take() else { return };
     let roots: Vec<Entity> = world.resource::<Brushes>().live.values().copied().collect();
     for e in roots {
@@ -4996,7 +5016,8 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     // the drag already went by its step; whole units keep corners that were on them where they were, and
     // corners off them keep their own offset, as the move is relative
     let mv = to_source(t);
-    let mv = [mv[0] as f64, mv[1] as f64, mv[2] as f64].map(f64::round);
+    // a move laid on a neighbour's face is taken as it is: the face may be off whole units
+    let mv = exact.unwrap_or([mv[0] as f64, mv[1] as f64, mv[2] as f64].map(f64::round));
     let rp = [
         r[0][0] * pivot[0] + r[0][1] * pivot[1] + r[0][2] * pivot[2],
         r[1][0] * pivot[0] + r[1][1] * pivot[1] + r[1][2] * pivot[2],

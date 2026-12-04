@@ -411,6 +411,8 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     Some(r.response.rect)
 }
 
+pub const STICK_TIP: &str = "Подведённый близко блок, его сторона, угол или вещь встают вплотную к соседнему, на его уровень или на землю — без щели и без нахлёста. Голубая рамка показывает, к чему прилипло. Ctrl во время перетаскивания — без прилипания";
+
 /// The step strip shown while moving or turning things: how far one step goes, smaller and larger, and
 /// whether steps are on at all. Changes go out as view actions, the same the `[` `]` keys make.
 pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate::editor::ViewState, blocks: bool, st: &Settings, out: &mut Vec<crate::actions::Action>) {
@@ -470,6 +472,16 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                 theme::mark(ui.ctx(), "step:snap", c.rect);
                 if c.changed() {
                     out.push(set(None, None, Some(on)));
+                }
+                if !turn {
+                    let mut stick = st.stick;
+                    let c = ui.checkbox(&mut stick, "К соседним").on_hover_text(STICK_TIP);
+                    theme::mark(ui.ctx(), "step:stick", c.rect);
+                    if c.changed() {
+                        let mut m = serde_json::Map::new();
+                        m.insert("stick".into(), serde_json::Value::Bool(stick));
+                        out.push(Action::Settings { set: Some(m) });
+                    }
                 }
             });
         });

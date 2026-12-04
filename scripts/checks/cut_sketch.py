@@ -12,6 +12,7 @@ their length and angle. Real input through the control port; the results are ass
   after another tool is taken and are gone from the saved map; «Убрать» takes one, «Убрать замеры» the rest.
 - A fence by points with a right-angle corner says «поворот 90°»; so does the side drawn of «Блок» by points;
   the line of «Резать» says its length and that it is level.
+- «Оставить только это» takes on the very first click, made straight from the view with no hover before it.
 - Saved and opened again the pieces are there; a draft build goes through with no leak.
 
     WF_FIX_EXE=<exe> WF_FIX_SB=<sandbox> [WF_CUT_SCALE=1.25] python cut_sketch.py
@@ -338,6 +339,32 @@ try:
     check(len(pts) == 2 and 'поворот 90°' in side and 'ровно' in side, f'«Блок» by points: the side drawn says its right-angle turn: {side!r}')
     print(e.shot('d2_blockpts'))
     e.key('Escape')
+    e.key('Escape')
+    e.key('Escape')
+
+    # ---------------------------------------------------------------- the first click on «Оставить только это»
+    # straight from the viewport onto the button and pressed at once: it must take on that first click
+    e.call(cmd='camera', pos=[-200, -700, 150], ang=[5, 90])
+    e.settle(8)
+    e.call(cmd='tool', name='shapecut')
+    e.settle(6)
+    e.click('shape:kind:points', frames=6)
+    K = [(-464, -32, 40), (-304, -32, 40), (-304, -32, 152), (-464, -32, 152)]
+    for p in K:
+        click3(e, p, frames=6)
+    click3(e, K[0], frames=8)
+    s = sk(e)
+    check(s.get('placed') and s.get('why') is None and s.get('brush') == W3, f'a fresh outline on the third wall: {s.get("placed")} {s.get("why")}')
+    whole3, u3 = G.volume(text(e, W3)), e.status()['undo']
+    kr = e.wait_rect('shape:do:keep')
+    e.inp({'move': [(kr[0] + kr[2]) / 2, (kr[1] + kr[3]) / 2]}, {'click': 'left'}, frames=10)
+    F.until(lambda: e.status()['undo'] == u3 + 1, 5)
+    kept = picked(e)
+    ktexts = [text(e, i) for i in kept]
+    check(e.status()['undo'] == u3 + 1 and ktexts and all(ktexts), f'the first click on «Оставить только это» cuts: undo {u3} -> {e.status()["undo"]}')
+    kvol = sum(G.volume(t) for t in ktexts if t)
+    check(abs(kvol - 160 * 112 * 64) < 1.0, f'and only the shape is left of the block: {kvol:.0f} vs {160 * 112 * 64} (whole {whole3:.0f})')
+    print(e.shot('e0_keep'))
     e.key('Escape')
     e.key('Escape')
 

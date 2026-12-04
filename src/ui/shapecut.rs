@@ -57,6 +57,8 @@ pub struct ShapeUi {
     pub bar_at: Option<Vec2>,
     /// The other way («Отверстие» or «Своя форма») with its own sketch and settings, waiting to be taken back.
     other: Option<Box<ShapeUi>>,
+    /// A cut asked for before its preview was worked out: made as soon as it is.
+    want: Option<Outcome>,
 }
 
 /// A part of a sketch put down.
@@ -119,6 +121,7 @@ impl Default for ShapeUi {
             face_text: None,
             bar_at: None,
             other: None,
+            want: None,
         }
     }
 }
@@ -172,6 +175,7 @@ impl ShapeUi {
         self.grab = None;
         self.face_text = None;
         self.bar_at = None;
+        self.want = None;
     }
 
     /// The sketch is put down and waits for «Вырезать» or «Отмена».
@@ -198,6 +202,7 @@ impl ShapeUi {
             prev.pointer = None;
             prev.enter = false;
             prev.pop = false;
+            prev.want = None;
             self.other = Some(Box::new(prev));
         }
         if hole && !matches!(self.kind, Kind::Circle | Kind::Rect | Kind::Arch) {
@@ -348,8 +353,19 @@ fn refresh_preview(world: &mut World, face: &Face) {
 
 /// The outline cut with `outcome`.
 pub fn apply(u: &mut ShapeUi, actions: &mut Actions, outcome: Outcome) {
-    if let Some(a) = cut_now(u, outcome) {
-        actions.push(a);
+    // a click lands in the same frame the pointer reaches the button: the preview shown is still of the other
+    // outcome or not worked out yet. The request waits for it and is cut by `refresh`, so no click is lost.
+    if u.preview_for.unwrap_or(Outcome::Hole) != outcome {
+        u.preview_for = Some(outcome);
+        u.preview.clear();
+        u.why = None;
+        u.want = Some(outcome);
+        return;
+    }
+    match cut_now(u, outcome) {
+        Some(a) => actions.push(a),
+        None if u.why.is_none() && u.grab.is_none() && u.preview.is_empty() && u.outline.is_some() => u.want = Some(outcome),
+        None => {}
     }
 }
 
@@ -489,6 +505,16 @@ fn place_bar(world: &mut World) {
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
+    // Delete takes the point under the pointer now, not the one it was over a frame ago
+    let fresh = {
+        let s = &world.resource::<UiState>().shape;
+        (s.pop && s.placed() && !s.hole && s.grab.is_none()).then(|| s.face.clone().zip(s.outline.clone())).flatten()
+    };
+    if let (Some((f, o)), Some((screen, r))) = (fresh, ray.as_ref()) {
+        let here = on_plane(&f, src(r.origin), src(*r.direction));
+        let hot = hot_at(world, &f, &o, *screen, here);
+        world.resource_mut::<UiState>().shape.hot = hot;
+    }
     // the right button turns the camera: a sketch stays through it, only Esc or «Отмена» drop it
     if std::mem::take(&mut world.resource_mut::<UiState>().shape.pop) {
         let mut u = world.resource_mut::<UiState>();
@@ -973,7 +999,6 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             let r = theme::chip(ui, &u.icons, Some(Icon::Hole), "Вырезать отверстие", None, false).on_hover_text(crate::cmds::fill("Стена перестроится ровными кусками без швов. {key:edit.undo} вернёт как было"));
             theme::mark(ui.ctx(), "hole:go", r.rect);
             if taken(&r) && u.shape.why.is_none() {
-                u.shape.preview_for = Some(Outcome::Hole);
                 apply(&mut u.shape, actions, Outcome::Hole);
             }
             let r = ui.button("Отмена").on_hover_text("Убрать отверстие, ничего не вырезая (Esc)");
@@ -1083,12 +1108,13 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
                 if r.hovered() {
                     hovered = Some(o);
                 }
-                if taken(&r) && u.shape.why.is_none() {
+                // a reason shown for the other outcome does not stop this one: apply works it out afresh
+                if taken(&r) && (u.shape.why.is_none() || u.shape.preview_for != Some(o)) {
                     apply(&mut u.shape, actions, o);
                 }
             }
             // the preview follows the button under the pointer and goes back to the hole once it leaves
-            let want = hovered.unwrap_or(Outcome::Hole);
+            let want = u.shape.want.or(hovered).unwrap_or(Outcome::Hole);
             if u.shape.outline.is_some() && u.shape.preview_for.unwrap_or(Outcome::Hole) != want {
                 u.shape.preview_for = Some(want);
                 u.shape.preview.clear();
@@ -1159,6 +1185,19 @@ pub fn refresh(world: &mut World) {
     }
     let Some(face) = world.resource::<UiState>().shape.face.clone() else { return };
     refresh_preview(world, &face);
+    // the cut clicked before this preview: made now, or refused in words
+    let mut u = world.resource_mut::<UiState>();
+    let Some(o) = u.shape.want.take() else { return };
+    match cut_now(&mut u.shape, o) {
+        Some(a) => {
+            drop(u);
+            world.resource_mut::<Actions>().push(a);
+        }
+        None => {
+            let why = u.shape.why.clone().unwrap_or_default();
+            u.shape.last = Some(format!("Не вырезано: {why}"));
+        }
+    }
 }
 
 #[cfg(test)]

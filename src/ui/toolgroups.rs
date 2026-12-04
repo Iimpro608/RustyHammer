@@ -324,14 +324,13 @@ const LINE_PX: f32 = 13.0;
 /// Inner margin of the column's frame and the gap between two columns.
 const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
-/// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards, the starter
-/// tiles of an empty map and the chip of hidden things.
-const CORNER: [(&str, egui::Order); 6] = [
+/// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
+/// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
+const CORNER: [(&str, egui::Order); 5] = [
     ("keys_now", egui::Order::Middle),
     ("lesson_card", egui::Order::Tooltip),
     ("lesson_end", egui::Order::Foreground),
     ("lesson_offer", egui::Order::Foreground),
-    ("starter_tiles", egui::Order::Middle),
     ("hidden_chip", egui::Order::Middle),
 ];
 
@@ -344,9 +343,18 @@ enum Item {
 
 impl Item {
     fn h(&self) -> f32 {
-        if matches!(self, Item::Split) { SPLIT_H } else { LINE_H }
+        self.at(LINE_H)
+    }
+
+    /// The height with lines of `lh`.
+    fn at(&self, lh: f32) -> f32 {
+        if matches!(self, Item::Split) { SPLIT_H } else { lh }
     }
 }
+
+/// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
+/// scrolling while any of them fits.
+const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
 
 /// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
 /// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
@@ -385,9 +393,9 @@ fn columns(items: &[Item], n: usize) -> Vec<Vec<Item>> {
 
 /// One tool of the column: icon, name, and its key at the right end. True when pressed.
 #[allow(clippy::too_many_arguments)]
-fn line(ui: &mut egui::Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, w: f32, cap: Option<&keycap::Cap>) -> egui::Response {
+fn line(ui: &mut egui::Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, w: f32, lh: f32, cap: Option<&keycap::Cap>) -> egui::Response {
     use theme::{ACCENT, ACCENT_BG, RADIUS, SURFACE_HI, TEXT_FAINT};
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, LINE_H), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, lh), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let p = ui.painter();
     let bg = if active {
         ACCENT_BG
@@ -508,13 +516,15 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
     // past three columns it reads as a sheet rather than a list: it scrolls instead
     let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
-    let tallest = |cols: &[Vec<Item>]| cols.iter().map(|c| c.iter().map(Item::h).sum::<f32>()).fold(0.0, f32::max);
-    let mut cols = columns(&items, 1);
-    while tallest(&cols) > room_h && cols.len() < fit {
-        let n = cols.len() + 1;
-        cols = columns(&items, n);
-    }
-    let body_h = tallest(&cols);
+    let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+    // more columns first, then lower lines; it scrolls only when neither is enough
+    let (cols, lh) = LINE_HS
+        .iter()
+        .flat_map(|&lh| (1..=fit).map(move |n| (n, lh)))
+        .map(|(n, lh)| (columns(&items, n), lh))
+        .find(|(c, lh)| tallest(c, *lh) <= room_h)
+        .unwrap_or_else(|| (columns(&items, fit), LINE_HS[LINE_HS.len() - 1]));
+    let body_h = tallest(&cols, lh);
     let scroll = body_h > room_h;
     let outer_h = body_h.min(room_h) + 2.0 * PAD;
     let top = tile.top().min(low - 4.0 - outer_h).max(work.top() + 4.0);
@@ -538,7 +548,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                                         Item::Tool(d) => {
                                             let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
                                             let cap = line_cap(d);
-                                            let resp = line(ui, set, d.icon, d.label, &tip, held == Some(d.id), ready || d.always, col_w, cap.as_ref());
+                                            let resp = line(ui, set, d.icon, d.label, &tip, held == Some(d.id), ready || d.always, col_w, lh, cap.as_ref());
                                             theme::mark(ui.ctx(), format!("tool:{}", d.label), resp.rect);
                                             if resp.clicked() {
                                                 run.push(d.cmd);
@@ -551,7 +561,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                                         }
                                         Item::More => {
                                             let tip = format!("Показать остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", "));
-                                            let resp = line(ui, set, Icon::More, MORE, &tip, false, true, col_w, None);
+                                            let resp = line(ui, set, Icon::More, MORE, &tip, false, true, col_w, lh, None);
                                             theme::mark(ui.ctx(), format!("group:more:{code}"), resp.rect);
                                             if resp.clicked() {
                                                 g.more = true;

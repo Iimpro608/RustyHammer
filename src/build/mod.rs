@@ -2845,6 +2845,20 @@ fn raw_point(world: &World, ray: &Ray3d, level: Option<f64>) -> Option<(V2, f64)
     Some(([p[0], p[1]], p[2]))
 }
 
+/// A stepped corner `at` moved, along each ground axis on its own, onto a block face's line within a few
+/// pixels of the pointer's point `raw` (Source); left as it is along an axis that catches nothing.
+fn stick_corner(world: &World, ctrl: bool, at: V2, raw: [f64; 3]) -> V2 {
+    let Some(reach) = crate::stick::on(world, ctrl).then(|| crate::stick::reach_in(world, Vec3::from_array(to_bevy(raw)))).flatten() else {
+        crate::stick::clear();
+        return at;
+    };
+    let planes = crate::stick::around(world.resource::<crate::brushes::Brushes>(), raw, raw, &HashSet::new());
+    let (by, caught) = crate::stick::snap(&planes, raw, raw, [[true; 2], [true; 2], [false; 2]], reach, None);
+    let p = [0, 1].map(|k| if caught.iter().any(|c| c.axis == k) { raw[k] + by[k] } else { at[k] });
+    crate::stick::show(caught, [p[0], p[1], raw[2]], [p[0], p[1], raw[2]]);
+    p
+}
+
 fn snap(walls: &[Wall], raw: V2, free: bool, draw: Option<&Draw>, grid: f64, reach: f64) -> Snap {
     if free {
         return Snap { p: [raw[0].round(), raw[1].round()], kind: SnapKind::Free, level: None };
@@ -3072,6 +3086,14 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
     }
     let chain = if matches!(kind, Kind::Wall | Kind::Stairs | Kind::Fence | Kind::Ramp | Kind::Arch) { draw.as_ref() } else { None };
     let sn = hit.map(|(p, _)| snap(&walls, p, ctrl || !use_grid, chain, grid, reach));
+    // a corner off the built walls lines up with the faces of the blocks around it
+    let sn = match (sn, hit) {
+        (Some(s), Some((p, z))) if s.kind == SnapKind::Grid && matches!(kind, Kind::Wall | Kind::Room) => Some(Snap { p: stick_corner(world, ctrl, s.p, [p[0], p[1], z]), ..s }),
+        _ => {
+            crate::stick::clear();
+            sn
+        }
+    };
     let (sn, hit) = alt_height(world, kind, ray, over_ui, sn, hit, ctrl || !use_grid, grid);
     if world.resource::<BuildUi>().alt_hold.is_some() {
         draw = world.resource::<BuildUi>().draw.clone();
@@ -4354,7 +4376,7 @@ fn tower_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
 /// Where a house put down by the cursor stands: its middle on the grid.
 fn house_spot(f: &Frame) -> Option<V2> {
     let s = f.sn?;
-    let g = if f.free { 1.0 } else { f.grid.max(8.0) };
+    let g = if f.free { 1.0 } else { f.grid.max(1.0) };
     Some([(s.p[0] / g).round() * g, (s.p[1] / g).round() * g])
 }
 

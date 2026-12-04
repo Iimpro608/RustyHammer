@@ -96,7 +96,7 @@ fn start(world: &mut World, r: Ray3d) {
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().ladder.drag.is_some() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().ladder.drag.is_some() {
         world.resource_mut::<UiState>().ladder.drag = None;
         return;
     }

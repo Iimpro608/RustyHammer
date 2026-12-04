@@ -414,11 +414,17 @@ pub enum Action {
         #[serde(default)]
         ungroup: bool,
     },
+    /// The selection (or these things and brushes) to the clipboard, in a form any map and any running editor
+    /// can paste.
     Copy {
         #[serde(default)]
         ids: Option<Vec<u64>>,
+        #[serde(default)]
+        brushes: Option<Vec<u64>>,
     },
-    /// Paste the copied entities with their bottom centre at `pos` (default: where the view centre meets the ground).
+    /// Copy the selection, then delete it.
+    Cut,
+    /// Paste the clipboard with its bottom middle at `pos` (default: where the view centre meets the ground).
     Paste {
         #[serde(default)]
         pos: Option<[f32; 3]>,
@@ -872,7 +878,7 @@ impl Action {
     pub const NAMES: &[&str] = &[
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
-        "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
+        "copy", "cut", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
         "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
@@ -1339,7 +1345,7 @@ fn status(world: &mut World) -> Value {
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
         v["groups"] = json!(world.resource::<tools::Groups>().list.len());
-        v["clipboard"] = json!(world.resource::<tools::Clip>().ents.len());
+        v["clipboard"] = json!(world.resource::<tools::Clip>().count());
         v["figures"] = json!(world.resource::<tools::Figures>().0.len());
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
@@ -2427,13 +2433,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ids = target_ids(world, &ids)?;
             tools::group(world, &ids, ungroup)
         })(),
-        Action::Copy { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
-            tools::copy(world, &ids)
-        })(),
+        Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
+        Action::Cut => match crate::mapclip::cut(world) {
+            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply }),
+            Err(e) => Err(e),
+        },
         Action::Paste { pos } => (|| {
             let at = at_or_view(world, pos)?;
-            tools::paste(world, at)
+            crate::mapclip::paste(world, at)
         })(),
         Action::Measure { a, b, ids } => (|| match (a, b, ids) {
             (Some(a), Some(b), _) => Ok(tools::measure(a, b)),

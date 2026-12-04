@@ -710,13 +710,25 @@ fn lay_plan(world: &mut World) -> Option<Vec<([f64; 4], f64)>> {
         let (r, top) = shell(world)?;
         vec![(r, top, [f64::MIN, f64::MAX])]
     } else {
-        // the box's inside starts at the ground's bottom
-        f.shells.iter().map(|s| ([s.lo[0], s.lo[1], s.hi[0], s.hi[1]], s.lo[2] + DEPTH, [s.lo[2], s.hi[2]])).collect()
+        f.shells.iter().map(|s| ([s.lo[0], s.lo[1], s.hi[0], s.hi[1]], ground_top(&f, s), [s.lo[2], s.hi[2]])).collect()
     };
     let t = world.get_resource::<Terrain>()?;
     let all = all_ground(world);
-    let have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    // what is drawn and what is in the map: a hidden square is not drawn but still lies there
+    let mut have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    have.extend(f.tiles.iter().map(|t| (t.lo, t.hi)));
+    have.extend(f.items.iter().filter(|i| i.ground).map(|i| (i.lo, i.hi)));
     Some(boxes.iter().flat_map(|(r, top, z)| lay_cells(*r, *z, &have).into_iter().map(move |c| (c, *top))).collect())
+}
+
+/// The height most of the ground squares in sky box `s` have their top at; on an empty box the one «Новая карта»
+/// gives, the box's floor plus the ground's depth. A box grown down for a lower piece keeps its ground's height.
+fn ground_top(f: &crate::bounds::Found, s: &crate::bounds::Shell) -> f64 {
+    let mut n: HashMap<i64, usize> = HashMap::new();
+    for t in crate::bounds::tiles_of(f, s) {
+        *n.entry(t.hi[2].round() as i64).or_default() += 1;
+    }
+    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(s.lo[2] + DEPTH, |(z, _)| z as f64)
 }
 
 /// The squares of `r` cut as «Новая карта» cuts them that no ground of `have` between heights `z` covers.

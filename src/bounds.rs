@@ -213,7 +213,13 @@ pub fn find(doc: &Doc, cache: &mut InfoCache) -> Found {
             items.push(Item { id, solid: false, ground: false, lo: p, hi: p });
         }
     }
-    let shells = shells_of(&sky, &floors);
+    let mut shells = shells_of(&sky, &floors);
+    // the box players start in is the main one, however the others grow or shrink
+    let starts: Vec<[f64; 3]> = doc.points().filter(|(_, e)| e.class().starts_with("info_player_")).filter_map(|(_, e)| e.vec3("origin")).map(|o| o.map(f64::from)).collect();
+    if let Some(k) = shells.iter().position(|s| starts.iter().any(|p| s.holds(*p))) {
+        let m = shells.remove(k);
+        shells.insert(0, m);
+    }
     let shell = shells.first().cloned();
     // tool-only brushes that are not a shell are ordinary content
     let in_shell = |id: u64| shells.iter().any(|s| s.slabs.iter().any(|x| x.1 == id));
@@ -412,35 +418,36 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
 }
 
 /// Pulls the grown edges of `out` back so the main sky box stays `GAP` away from every other one; true when it had
-/// to. A box that already touches another is left as it is: there is nothing to keep.
+/// to. Toward a box that already stands too near, the edges do not grow at all.
 fn keep_off_tiers(f: &Found, s: &Shell, out: &mut Fit) -> bool {
     use crate::groundsize::GAP;
-    let w = s.wall;
+    // the slabs are written anew at the standard thickness, whatever they had
+    let w = crate::app::newmap::WALL;
     let outer = |lo: [f64; 3], hi: [f64; 3], w: f64| (lo.map(|v| v - w), hi.map(|v| v + w));
     let touch = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])| (0..3).all(|k| a.0[k] < b.1[k] + GAP && b.0[k] < a.1[k] + GAP);
-    let now = outer(s.lo, s.hi, w);
-    let others: Vec<([f64; 3], [f64; 3])> = f.shells.iter().filter(|o| o.lo != s.lo || o.hi != s.hi).map(|o| outer(o.lo, o.hi, o.wall)).filter(|o| !touch(now, *o)).collect();
+    let now = outer(s.lo, s.hi, s.wall);
     let boxed = |b: &Fit| outer([b.lo[0], b.lo[1], s.lo[2]], [b.hi[0], b.hi[1], b.top], w);
-    let mut moved = false;
-    for o in &others {
-        if !touch(boxed(out), *o) {
+    let asked = out.clone();
+    for o in f.shells.iter().filter(|o| o.lo != s.lo || o.hi != s.hi) {
+        let o = outer(o.lo, o.hi, o.wall);
+        if !touch(boxed(out), o) {
             continue;
         }
-        moved = true;
+        let near = touch(now, o);
         // the edge that crossed into the gap goes back to the last step that keeps it
         for a in 0..2 {
-            if out.hi[a] > s.hi[a] + EPS && o.0[a] >= now.1[a] - EPS {
+            if out.hi[a] > s.hi[a] + EPS && o.0[a] >= s.hi[a] - EPS {
                 out.hi[a] = (((o.0[a] - GAP - w) / TILE).floor() * TILE).clamp(s.hi[a], out.hi[a]);
             }
-            if out.lo[a] < s.lo[a] - EPS && o.1[a] <= now.0[a] + EPS {
+            if out.lo[a] < s.lo[a] - EPS && o.1[a] <= s.lo[a] + EPS {
                 out.lo[a] = (((o.1[a] + GAP + w) / TILE).ceil() * TILE).clamp(out.lo[a], s.lo[a]);
             }
         }
-        if out.top > s.hi[2] + EPS && o.0[2] >= now.1[2] - EPS {
+        if out.top > s.hi[2] + EPS && o.0[2] >= s.hi[2] - EPS {
             out.top = (((o.0[2] - GAP - w) / SKY_STEP).floor() * SKY_STEP).clamp(s.hi[2], out.top);
         }
         // grown on a slant past a corner: no single edge is to blame, the grown ones go back
-        if touch(boxed(out), *o) {
+        if !near && touch(boxed(out), o) {
             for a in 0..2 {
                 out.hi[a] = out.hi[a].min(s.hi[a]);
                 out.lo[a] = out.lo[a].max(s.lo[a]);
@@ -448,7 +455,7 @@ fn keep_off_tiers(f: &Found, s: &Shell, out: &mut Fit) -> bool {
             out.top = out.top.min(s.hi[2]);
         }
     }
-    moved
+    *out != asked
 }
 
 /// The brushes that make the map fill `b`: the shell's six slabs and the ground squares along the moved edges.
@@ -588,6 +595,8 @@ pub struct BoundsState {
     pub found: Option<Found>,
     /// Message of the last move that stopped short.
     pub note: Option<String>,
+    /// (stroke, a slab of the box it moves): one drag keeps moving the box it started on.
+    pin: Option<(u64, u64)>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
@@ -706,7 +715,12 @@ pub fn op(world: &mut World, r: BoundsReq) -> ActionResult {
         }
     }
     if r.lo.is_some() || r.hi.is_some() || r.top.is_some() {
-        let f = world.resource::<BoundsState>().found.clone().unwrap_or_default();
+        let mut f = world.resource::<BoundsState>().found.clone().unwrap_or_default();
+        let pin = world.resource::<BoundsState>().pin.filter(|p| r.stroke == Some(p.0));
+        if let Some(held) = pin.and_then(|p| f.shells.iter().find(|s| s.slab_ids().contains(&p.1))) {
+            f.shell = Some(held.clone());
+        }
+        world.resource_mut::<BoundsState>().pin = r.stroke.zip(f.shell.as_ref().and_then(|s| s.slab_ids().first().copied()));
         let Some(s) = &f.shell else {
             return Err("У этой карты нет неба-коробки «Новой карты»: её границы здесь только показываются.".into());
         };

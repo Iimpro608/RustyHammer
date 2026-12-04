@@ -1795,6 +1795,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         (hit, hover)
     };
     world.resource_mut::<UiState>().hit = hit;
+    let esc = keys.just_pressed(KeyCode::Escape);
+    // placing ground by mouse was asked for last: it takes the click before any tool left armed
+    if crate::groundadd::input(world, ray.map(|r| r.1), buttons.just_pressed(MouseButton::Left) && !over_ui, esc, over_ui) {
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
+        return;
+    }
     if crate::water::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
@@ -1805,7 +1811,6 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
-    let esc = keys.just_pressed(KeyCode::Escape);
     if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
         return;
     }
@@ -1820,10 +1825,6 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     }
     let pointer = ray.map(|r| r.0).filter(|_| !over_ui);
     let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
-    if crate::groundadd::input(world, ray.map(|r| r.1), left.0, esc, over_ui) {
-        world.resource_mut::<UiState>().overlay.hover = Vec::new();
-        return;
-    }
     if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
         // the label of what is under the cursor would cover the handles; theirs is drawn with them
         world.resource_mut::<UiState>().overlay.hover = Vec::new();

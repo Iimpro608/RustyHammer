@@ -199,8 +199,14 @@ pub fn plan(doc: &mut Doc, f: &Found, p: &Piece, lo: [f64; 2], hi: [f64; 2]) -> 
             keep_out = Some((nlo, nhi));
         }
     }
+    if shell.is_none() && !out.added.is_empty() {
+        // walls the editor does not read as a sky box: new ground could go right through them
+        out.refuse = Some("Вокруг этой земли нет неба «Новой карты», какое редактор умеет двигать, — растить её здесь нельзя, только уменьшать. Больше земли — «Добавить землю…» ярусом.".into());
+    }
     // what goes with the ground: over a square that goes, or outside the sky as it will be
     let top = shell.map_or(z1 + 4096.0, |s| s.hi[2]);
+    let mut zones: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    let mut arrivals = Vec::new();
     for it in &f.items {
         if it.ground {
             continue;
@@ -214,17 +220,62 @@ pub fn plan(doc: &mut Doc, f: &Found, p: &Piece, lo: [f64; 2], hi: [f64; 2]) -> 
         if !(over || outside) {
             continue;
         }
-        // the arrival point keeps the tier alive in the build: it moves to the middle of what stays
+        // a crossing's zone moves onto what stays, so the way across is not lost
+        if it.solid && is_crossing(doc, it.id) {
+            let (at, _) = crate::groundadd::crossing_spots_in(lo, hi);
+            let size = [it.hi[0] - it.lo[0], it.hi[1] - it.lo[1]];
+            let (a, b) = ([at[0], at[1], it.lo[2]], [at[0] + size[0], at[1] + size[1], it.hi[2]]);
+            if let (Some(text), Some(owner)) = (doc.solid(it.id), doc.solid_owner(it.id)) {
+                let sides = side_ids(text);
+                if sides.len() == 6 {
+                    let t = crate::water::box_text(it.id, &sides, a, b, "TOOLS/TOOLSTRIGGER", nl).replace("TOOLS/TOOLSNODRAW", "TOOLS/TOOLSTRIGGER");
+                    out.solids.push((it.id, Some(t), owner.clone()));
+                    zones.push((a, b));
+                    continue;
+                }
+            }
+        }
+        // the arrival point keeps the tier alive in the build: it moves onto what stays, clear of any zone
         let arrival = (!it.solid).then(|| doc.get(it.id)).flatten().filter(|e| e.class().eq_ignore_ascii_case("info_teleport_destination")).cloned();
         match arrival {
-            Some(mut e) => {
-                e.set("origin", format!("{} {} {}", (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, mid[2].max(z1 + 16.0)));
-                out.ents.push((it.id, Some(e)));
-            }
+            Some(e) => arrivals.push((it.id, e, mid[2].max(z1 + 16.0))),
             None => out.things.push(it.clone()),
         }
     }
+    // zones that stay on the piece count too
+    for it in f.items.iter().filter(|i| i.solid && is_crossing(doc, i.id) && !zones_moved(&out, i.id)) {
+        let mid = [(it.lo[0] + it.hi[0]) / 2.0, (it.lo[1] + it.hi[1]) / 2.0];
+        if mid[0] >= lo[0] && mid[0] <= hi[0] && mid[1] >= lo[1] && mid[1] <= hi[1] && it.hi[2] >= z0 - EPS && it.lo[2] <= top {
+            zones.push((it.lo, it.hi));
+        }
+    }
+    for (id, mut e, z) in arrivals {
+        let at = arrival_spot(lo, hi, &zones);
+        e.set("origin", format!("{} {} {}", at[0], at[1], z));
+        out.ents.push((id, Some(e)));
+    }
     out
+}
+
+/// Brush `id` belongs to a zone that carries to another place.
+fn is_crossing(doc: &Doc, id: u64) -> bool {
+    let class = match doc.solid_owner(id) {
+        Some(SolidOwner::New { kv, .. }) => kv.iter().find(|(k, _)| k == "classname").map(|(_, v)| v.clone()),
+        Some(o) => o.entity().and_then(|e| doc.get(e)).map(|e| e.class().to_string()),
+        None => None,
+    };
+    class.is_some_and(|c| c.eq_ignore_ascii_case("trigger_teleport"))
+}
+
+fn zones_moved(p: &Plan, id: u64) -> bool {
+    p.solids.iter().any(|s| s.0 == id)
+}
+
+/// A spot on `lo`..`hi` more than a stride from every zone: the middle if it is clear, else a corner.
+fn arrival_spot(lo: [f64; 2], hi: [f64; 2], zones: &[([f64; 3], [f64; 3])]) -> [f64; 2] {
+    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let clear = |q: [f64; 2]| zones.iter().all(|(a, b)| q[0] < a[0] - 64.0 || q[0] > b[0] + 64.0 || q[1] < a[1] - 64.0 || q[1] > b[1] + 64.0);
+    [mid, [hi[0] - 48.0, hi[1] - 48.0], [lo[0] + 48.0, hi[1] - 48.0], [hi[0] - 48.0, lo[1] + 48.0], [lo[0] + 48.0, lo[1] + 48.0]].into_iter().find(|q| clear(*q)).unwrap_or([hi[0] - 48.0, hi[1] - 48.0])
 }
 
 /// The slab brushes of sky box `s` in the order of `newmap::shell_boxes`, with their side ids.
@@ -888,6 +939,49 @@ mod tests {
         assert_eq!(f.shells.len(), 1);
         assert_eq!(f.shell.as_ref().map(|s| (s.lo[0], s.hi[0])), Some((-2048.0, 3072.0)));
         assert_eq!(pieces(&f).len(), 1);
+    }
+
+    #[test]
+    fn a_cut_tier_keeps_its_crossing_apart() {
+        use crate::groundadd::{Place, Want, link_plan, plan_ids};
+        let mut d = small();
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let base = pieces(&f).remove(0);
+        let w = Want { place: Place::Below, n: [3, 1], rise: 0.0, at: None, material: "NATURE/ROCKFLOOR001A".into(), alpha: 0.0 };
+        let p = plan_ids(&mut d, &f, Some(&base), &w).unwrap();
+        for (id, t, o) in &p.solids {
+            d.add_solid(*id, t.clone().unwrap(), o.clone()).unwrap();
+        }
+        for (id, e) in &p.ents {
+            d.put(*id, e.clone()).unwrap();
+        }
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let ps = pieces(&f);
+        let low = ps.iter().find(|q| q.ids.len() == 3).unwrap().clone();
+        let (ents, solids) = link_plan(&mut d, &ps[0], &low, &|q: &Piece, _, _| q.z[1]);
+        for (id, t, o) in solids {
+            d.add_solid(id, t.unwrap(), o).unwrap();
+        }
+        for (id, e) in ents {
+            d.put(id, e).unwrap();
+        }
+        // only the western square stays: the arrival that stood in the middle moves, not into the zone
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let low = pieces(&f).into_iter().find(|q| q.ids.len() == 3).unwrap();
+        let pl = plan(&mut d, &f, &low, low.lo, [low.lo[0] + TILE, low.hi[1]]);
+        assert!(pl.refuse.is_none(), "{:?}", pl.refuse);
+        apply(&mut d, &pl);
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let low = pieces(&f).into_iter().find(|q| q.ids.len() == 1).unwrap();
+        let zone = f.items.iter().find(|i| i.solid && is_crossing(&d, i.id) && i.hi[2] < 0.0).expect("the zone stays");
+        assert!(zone.lo[0] >= low.lo[0] && zone.hi[0] <= low.hi[0]);
+        let dests: Vec<[f64; 3]> = d.points().filter(|(_, e)| e.class() == "info_teleport_destination").filter_map(|(_, e)| e.vec3("origin")).map(|o| o.map(f64::from)).filter(|o| o[2] < 0.0).collect();
+        assert!(!dests.is_empty());
+        for o in dests {
+            assert!(o[0] > low.lo[0] && o[0] < low.hi[0] && o[1] > low.lo[1] && o[1] < low.hi[1], "{o:?}");
+            let inside = o[0] >= zone.lo[0] - 32.0 && o[0] <= zone.hi[0] + 32.0 && o[1] >= zone.lo[1] - 32.0 && o[1] <= zone.hi[1] + 32.0;
+            assert!(!inside, "{o:?} in {zone:?}");
+        }
     }
 
     #[test]

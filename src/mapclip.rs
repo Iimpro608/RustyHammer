@@ -50,13 +50,19 @@ impl Piece {
 
     /// Ours, or nothing: any other text, a broken head or a VMF that does not read.
     pub fn read(text: &str) -> Option<Piece> {
+        if text.len() > MAX_TEXT || !text.starts_with(HEAD) {
+            return None;
+        }
         let mut lines = text.splitn(3, '\n');
         if lines.next()?.trim_end() != HEAD {
             return None;
         }
-        let meta: Meta = serde_json::from_str(lines.next()?.trim()).ok()?;
+        let mut meta: Meta = serde_json::from_str(lines.next()?.trim()).ok()?;
         let vmf = lines.next()?.to_string();
-        Doc::from_text(PathBuf::from("clip.vmf"), vmf.clone()).ok()?;
+        let doc = Doc::from_text(PathBuf::from("clip.vmf"), vmf.clone()).ok()?;
+        // the counts shown come from the piece itself, not from what the text says about it
+        let parts = Parts::whole(&doc);
+        (meta.things, meta.blocks) = (parts.things(), parts.solids.len());
         Some(Piece { meta, vmf })
     }
 
@@ -77,6 +83,9 @@ fn without_layers(vmf: &str) -> String {
         .collect()
 }
 
+/// A piece bigger than this is not a copy of part of a map: such clipboard text is not read at all.
+const MAX_TEXT: usize = 256 << 20;
+
 /// The last copy made in this window, or found in the system clipboard from another editor.
 #[derive(Resource, Default)]
 pub struct Clip {
@@ -92,7 +101,7 @@ pub struct Clip {
 
 impl Clip {
     pub fn count(&self) -> usize {
-        self.things + self.blocks
+        self.things.saturating_add(self.blocks)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -127,6 +136,11 @@ fn system_text() -> Option<String> {
         return std::fs::read_to_string(f).ok();
     }
     arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// The system clipboard holds a piece of map: whatever picture was there before, this copy came after it.
+pub fn system_holds_piece() -> bool {
+    system_text().is_some_and(|t| t.starts_with(HEAD))
 }
 
 /// Changes whenever anything is put in the system clipboard; 0 when it cannot be read.
@@ -187,7 +201,7 @@ fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
 
 /// The piece of `doc` made of these things and brushes, standing on its bottom middle; the things left out
 /// (decals) counted.
-pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) -> Result<(Piece, usize), String> {
+pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) -> Result<(Piece, usize, Vec<u64>), String> {
     let parts = Parts::of(doc, ids, brushes);
     let left = ids.iter().filter(|id| doc.is_point(**id)).count().saturating_sub(parts.points.len());
     if parts.points.is_empty() && parts.solids.is_empty() {
@@ -200,7 +214,7 @@ pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) ->
     let inside: HashSet<u64> = parts.points.iter().map(|(id, _)| *id).collect();
     let groups = groups.iter().map(|g| g.iter().copied().filter(|id| inside.contains(id)).collect::<Vec<u64>>()).filter(|g| g.len() > 1).collect();
     let meta = Meta { from: doc.path.display().to_string(), things: parts.things(), blocks: parts.solids.len(), files: Vec::new(), groups };
-    Ok((Piece { meta, vmf }, left))
+    let taken = parts.points.iter().map(|(id, _)| *id).collect();
 }
 
 /// Copies the named things and brushes, or what is selected. Returns the piece and what it was made of.
@@ -216,7 +230,7 @@ pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>)
         }
     };
     let groups: Vec<Vec<u64>> = world.resource::<crate::tools::Groups>().list.values().cloned().collect();
-    let (mut piece, left) = piece_of(&world.resource::<Editor>().doc, &ids, &brushes, &groups)?;
+    // what is cut is what went into the piece: a decal that could not be copied stays on the map
     piece.meta.files = own_files(world, &piece);
     let text = piece.text();
     let system = put_system(&text);
@@ -261,11 +275,15 @@ fn own_files(world: &World, piece: &Piece) -> Vec<(String, String)> {
 
 /// The piece to paste: another editor's newer copy in the system clipboard, else this window's.
 fn current(world: &mut World) -> Option<Piece> {
-    if let Some(p) = system_text().and_then(|t| Piece::read(&t)) {
+    // what this window last copied or took stays the piece until something else is put in the clipboard: a
+    // copy that could not be written there must not lose to an older piece still in it
+    let seq = system_seq();
+    let newer = seq != 0 && seq != world.resource::<Clip>().seen;
+    if let Some(p) = newer.then(system_text).flatten().and_then(|t| Piece::read(&t)) {
         let text = p.text();
         let mut clip = world.resource_mut::<Clip>();
         clip.hold(text, &p.meta);
-        clip.seen = system_seq();
+        clip.seen = seq;
         return Some(p);
     }
     world.resource::<Clip>().text.as_ref().and_then(|t| Piece::read(t))
@@ -303,7 +321,13 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
             groups += 1;
         }
     }
-    crate::prefab::select_placed(world, &new_points, &new_solids);
+    // things and blocks are never selected together: with blocks in the piece the blocks are what the hand
+    // moves next, and the things on them go along
+    if new_solids.is_empty() {
+        world.resource_mut::<crate::editor::Selection>().ids = new_points.iter().copied().collect();
+    } else {
+        crate::brushes::select(world, new_solids.clone(), false, new_solids.first().copied(), None);
+    }
     let lacking = lacking(world, &src);
     let mut said: Vec<String> = Vec::new();
     said.push(format!("Вставлено: {}", count_words(piece.meta.things, piece.meta.blocks)));
@@ -328,6 +352,9 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
     Ok(v)
 }
 
+/// What a map's own resources are made of; nothing else is copied along.
+const CONTENT: &[&str] = &["vmt", "vtf", "mdl", "vvd", "vtx", "phy", "ani", "wav", "mp3", "ogg", "pcf"];
+
 #[derive(Default)]
 struct Brought {
     copied: usize,
@@ -338,13 +365,20 @@ fn bring_files(world: &mut World, files: &[(String, String)]) -> Brought {
     let mut b = Brought::default();
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return b };
     let Some(root) = vfs.project_root() else { return b };
+    let Ok(root_real) = std::fs::canonicalize(&root) else { return b };
     for (rel, from) in files {
         let from = Path::new(from);
-        if vfs.exists(rel) || !crate::vfs::safe_rel(rel) || !from.is_file() {
+        // the clipboard text may come from anywhere: only a file that is the game path it claims to be, into
+        // a folder that really is inside the project, and never over a file already there
+        let fits = from.to_string_lossy().replace('\\', "/").to_ascii_lowercase().ends_with(&format!("/{}", rel.to_ascii_lowercase()));
+        let content = Path::new(rel).extension().is_some_and(|e| CONTENT.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
+        if vfs.exists(rel) || !crate::vfs::safe_rel(rel) || !fits || !content || !from.is_file() {
             continue;
         }
         let to = root.join(rel);
-        let ok = to.parent().is_none_or(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::copy(from, &to).is_ok();
+        let inside = to.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok() && std::fs::canonicalize(d).is_ok_and(|d| d.starts_with(&root_real)));
+        let ok = inside
+            && std::fs::OpenOptions::new().write(true).create_new(true).open(&to).and_then(|mut out| std::fs::File::open(from).and_then(|mut inp| std::io::copy(&mut inp, &mut out))).is_ok();
         if ok {
             b.copied += 1;
         } else {
@@ -504,6 +538,21 @@ mod tests {
         assert!(!p.doc(false).unwrap().render().contains("visgroupid"));
     }
 
+    #[test]
+    fn a_name_kept_is_not_taken_by_a_copy_renamed_before_it() {
+        // the target has «lampa»; the piece has «lampa» and «lampa_2»: the first is renamed, the second keeps its own
+        let ent = |id: u64, name: &str, x: i32| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"light\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{x} 0 0\"\n}}\n");
+        let text = format!("versioninfo\n{{\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}{}", ent(2, "lampa", 0), ent(3, "lampa_2", 64));
+        let src = Doc::from_text("a.vmf".into(), text).unwrap();
+        let mut b = Doc::from_text("b.vmf".into(), map_b()).unwrap();
+        let placed = crate::prefab::plan(&mut b, &src, &Rigid::translate([0.0, 0.0, 0.0]), 1, true);
+        let name = |src_id: u64| {
+            let id = placed.ids[&src_id];
+            placed.ents.iter().find(|(i, _)| *i == id).and_then(|(_, e)| e.as_ref()).and_then(|e| e.get("targetname")).unwrap().to_string()
+        };
+        assert_eq!(name(3), "lampa_2");
+        assert!(!name(2).eq_ignore_ascii_case("lampa") && !name(2).eq_ignore_ascii_case("lampa_2"), "{}", name(2));
+    }
     #[test]
     fn pasting_renumbers_renames_and_keeps_links_and_the_building() {
         let a = Doc::from_text("a.vmf".into(), map_a()).unwrap();

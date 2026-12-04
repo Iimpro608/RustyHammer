@@ -7,7 +7,8 @@ button still drives its lamp and door, the house is still a house (its rooms gro
 Ctrl+Z takes the whole paste, Ctrl+Y brings it back. A second Ctrl+V gives every name anew. B saved and
 opened again reads back byte for byte; A is never written. Then a second editor started afresh on another
 copy of B pastes the same piece from the clipboard the first one left — two editors through the system
-clipboard. The system clipboard is the file in WF_CLIPBOARD_TEXT_FILE here: the owner's is never touched.
+clipboard. The system clipboard is the file in WF_CLIPBOARD_TEXT_FILE here, and the picture one (WF_CLIPBOARD_FILE)
+a file that is not there: the owner's clipboard is never read or touched.
 usage: tabs_clip.py [scale]   (a scale other than 1.0 only takes the frames of the menus)"""
 import hashlib, os, re, shutil, sys, time
 from hlib import *
@@ -56,7 +57,7 @@ def ent(kv, solids='', conn=None):
 
 
 # A: the mechanism a few steps east of where the house goes; B: a lamp of its own with the same name
-mech = (ent({'classname': 'light', 'targetname': 'lampa', 'origin': '-560 -1100 96', '_light': '255 220 150 200', 'spawnflags': '1'})
+mech = (ent({'classname': 'light', 'targetname': 'lampa', 'origin': '-1000 -900 40', '_light': '255 220 150 200', 'spawnflags': '1'})
         + ent({'classname': 'func_door', 'targetname': 'dver', 'movedir': '0 90 0', 'speed': '100', 'wait': '-1', 'lip': '4'}, box(-640, -1240, 0, -576, -1232, 112))
         + ent({'classname': 'func_button', 'targetname': 'knopka', 'spawnflags': '1025', 'wait': '1', 'speed': '5', 'movedir': '0 0 0'},
               box(-520, -1240, 48, -512, -1232, 56), conn=[('OnPressed', 'lampa,Toggle,,0,-1'), ('OnPressed', 'dver,Open,,0,-1')]))
@@ -131,7 +132,7 @@ fails0 = len(FAILS)
 
 
 def start(map_path):
-    e = Ed(tag + '_' + os.path.basename(map_path).split('.')[0], {'WF_SCALE': scale, 'WF_CLIPBOARD_TEXT_FILE': CLIP, 'WF_MAPS_DIR': W + '/maps', 'WF_WINDOW': '1280x800'}, args=(map_path,))
+    e = Ed(tag + '_' + os.path.basename(map_path).split('.')[0], {'WF_SCALE': scale, 'WF_CLIPBOARD_TEXT_FILE': CLIP, 'WF_CLIPBOARD_FILE': W + '/no_picture.png', 'WF_MAPS_DIR': W + '/maps', 'WF_WINDOW': '1280x800'}, args=(map_path,))
     e.wait_loaded()
     time.sleep(2)
     return e
@@ -151,9 +152,8 @@ def ground_at(x, y):
 
 
 try:
-    a_hash = sha(A)
     ed = start(A)
-    # the house: «Дом целиком» put down as the build tool does it, then everything around picked as a box
+    # the house: «Дом целиком» put down as the build tool does it and saved into A; from here on A must not change
     ed.call(cmd='camera', pos=[-800, -2300, 900], ang=[35, 90])
     ed.settle(8)
     ok, h = ed.try_call(cmd='house', op='house', a=[-1000, -900], size='m', rooms=2, turn=0, leaf=True)
@@ -163,18 +163,31 @@ try:
         h = ed.house(op='house', a=[-1000, -900], size='m', rooms=2, turn=0, leaf=False)
     check(len(h.get('ents') or []) > 4, f'map A has a house: {h}')
     ed.settle(8)
-    sel = ed.call(cmd='select', min=[-1500, -1500, -64], max=[-400, -300, 600])
+    ed.call(cmd='save')
+    a_hash = sha(A)
+    # the picking as in «Блоки»: the house, the door and the button; the lamp inside the house and the leaves go along
+    ta, ea = read(A)
+    solids = []
+    for k, b in ea:
+        if 'rh_part' in k or k.get('classname') in ('func_door', 'func_button'):
+            solids += [int(x) for x in re.findall(r'\tsolid\n\t\{\n\t\t"id" "(\d+)"', b)]
+    # «Всё» (Alt+1): blocks and things picked together; a narrower mode would drop one kind
+    ed.inp({'key_down': 'Alt'}, {'key': '1'}, {'key_up': 'Alt'}, frames=6)
+    ed.call(cmd='brush', op='select', ids=solids)
+    print('   after brush select', {k: (len(v) if isinstance(v, list) else v) for k, v in ed.call(cmd='brush', op='info').items() if 'sel' in k or k == 'ids'})
+    bi = ed.call(cmd='brush', op='info')
+    print('   brush sel', {k: (len(v) if isinstance(v, list) else v) for k, v in bi.items() if 'sel' in k or k == 'ids'})
     st = ed.call(cmd='status')
-    print('   picked', st.get('selected'), st.get('brushes_selected', ''))
+    print('   picked things', st.get('selected'), 'blocks', len(solids))
     ed.shot('a_picked')
-
     if scale != '1.0':
         # only the frames: the menu of a picked thing with «Копировать» and «Вырезать»
-        lamp = px((-560, -1100, 96))[0]
+        lamp = px((-1000, -900, 40))[0]
         ed.inp({'move': lamp}, {'wait': 3}, {'click': 'right'}, frames=10)
         ed.shot('menu_things')
         ed.key('Escape')
         ed.stop()
+        ed = None
         sys.exit(1 if FAILS else 0)
 
     # Ctrl+C by real keys; the clipboard now holds our piece
@@ -239,10 +252,10 @@ try:
     # one undo takes the whole paste, redo brings it back
     ctrl('z')
     ed.call(cmd='save')
-    check(len(read(B)[1]) == n0, f'one Ctrl+Z takes the whole paste ({len(read(B)[1])} entities, {n0} before)')
+    check(read(B)[0] == t0, f'one Ctrl+Z takes the whole paste: B is as it was before, blocks and wires too ({len(read(B)[1])} entities, {n0} before)')
     ctrl('y')
     ed.call(cmd='save')
-    check(len(read(B)[1]) == len(e1), 'Ctrl+Y brings it back')
+    check(read(B)[0] == t1, 'Ctrl+Y brings back exactly what was pasted')
 
     # a second paste a little further: all names new again
     p2 = px((-800, 1500, 0))[0]
@@ -261,6 +274,8 @@ try:
     ed.wait_loaded()
     time.sleep(1)
     back = f'{W}/maps/{tag}_b_again.vmf'
+    if os.path.exists(back):
+        os.remove(back)
     ed.call(cmd='save', path=back)
     check(sha(back) == b_hash, 'B opened again and written out is byte for byte the same')
     check(sha(A) == a_hash, 'map A is still unchanged')

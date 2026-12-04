@@ -265,7 +265,7 @@ impl Parts {
                 (*id, e)
             })
             .collect();
-        let solids = self.solids.iter().map(|(t, o)| (brushedit::transform(t, m), *o)).collect();
+        let solids = self.solids.iter().map(|(t, o)| (move_start(&brushedit::transform(t, m), m), *o)).collect();
         Parts { points, solids, owners }
     }
 
@@ -538,6 +538,26 @@ impl Placed {
     }
 }
 
+/// A ground tile keeps the corner its rows start from in `startposition`; left behind, the engine picks
+/// another corner and the relief comes out turned.
+fn move_start(t: &str, m: &Rigid) -> String {
+    if !t.contains("\"startposition\"") {
+        return t.to_string();
+    }
+    t.split_inclusive('\n')
+        .map(|l| {
+            let Some(i) = l.find("\"startposition\" \"[") else { return l.to_string() };
+            let a = i + "\"startposition\" \"[".len();
+            let Some(b) = l[a..].find(']').map(|b| a + b) else { return l.to_string() };
+            let v: Vec<f64> = l[a..b].split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() != 3 {
+                return l.to_string();
+            }
+            let p = m.point([v[0], v[1], v[2]]);
+            format!("{}{}{}", &l[..a], p.iter().map(|x| brushedit::fmt(*x, 2)).collect::<Vec<_>>().join(" "), &l[b..])
+        })
+        .collect()
+}
 /// Selects what was put down: its blocks (with the building they make) and its things.
 pub(crate) fn select_placed(world: &mut World, points: &[u64], solids: &[u64]) {
     if !solids.is_empty() {
@@ -564,6 +584,18 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
     // names of their own, shared where the originals shared one, and the wiring between the copies
     let mut names = crate::mech::Names::of(doc);
     let mut shared: HashMap<String, (String, Option<String>)> = HashMap::new();
+    // the names that stay are taken first: a copy renamed early must not take a name another one keeps
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if keep_names {
+        let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let heads = parts.points.iter().map(|(_, e)| e).filter(|e| !crate::rope::is_node(e)).map(|e| Head { kv: e.kv.clone(), conn: String::new() }).chain(parts.owners.values().cloned());
+        for h in heads {
+            let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { continue };
+            if tried.insert(old.clone()) && names.keep(&h) {
+                kept.insert(old);
+            }
+        }
+    }
     let mut rename = |h: &mut Head| {
         let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { return };
         if let Some((t, plain)) = shared.get(&old) {
@@ -573,7 +605,7 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
             }
             return;
         }
-        if !(keep_names && names.keep(h)) {
+        if !kept.contains(&old) {
             names.fresh_copy(h);
         }
         shared.insert(old, (h.get("targetname").unwrap_or("").to_string(), h.get(crate::mech::NAME_KEY).map(str::to_string)));

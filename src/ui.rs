@@ -19,6 +19,7 @@ mod cubemaps;
 mod sendpack;
 mod card;
 mod extra;
+mod fade;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod shapecut;
@@ -3458,18 +3459,26 @@ fn ui_system(
 
     u.extra.marks.insert("tools", tools_r.response.rect);
     theme::mark(&ctx, "strip", tools_r.response.rect);
+    // panels over the map step back while the pointer is elsewhere; a lesson step keeps them up, since it may
+    // point into them
+    let fade_on = settings.fade_panels.unwrap_or_else(|| cli.control_port.is_none());
+    let fade_hold = crate::lessons::pointing(&ctx);
     {
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         let row = if view.mode == crate::modes::Mode::All {
-            // the row stays over the 3D view: over the right panel it covered the card under it
+            // the column stays over the 3D view: over the right panel it covered the card under it
             let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
-            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, &mut run)
+            let alpha = fade::opacity(&ctx, fade::TOOLS, fade_on, fade_hold);
+            let r = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, alpha, &mut run);
+            fade::drawn(&ctx, fade::TOOLS, r);
+            r
         } else {
             // no group rows in a mode; «Свет и мир» keeps the light bar beside the strip
             let world_mode = view.mode == crate::modes::Mode::World;
             u.tg.light_at = world_mode.then(|| egui::pos2(tools_r.response.rect.right() + 4.0, tools_r.response.rect.top() + 6.0));
             u.tg.light_row = None;
+            fade::drawn(&ctx, fade::TOOLS, None);
             None
         };
         u.extra.cmds.extend(run);
@@ -3482,9 +3491,16 @@ fn ui_system(
         if steps && ready {
             // in «Свет и мир» the light bar stands where the row would: the strip goes under it
             let light_bar = (view.mode == crate::modes::Mode::World).then(|| ctx.memory(|m| m.area_rect(egui::Id::new("light_bar")))).flatten();
-            let top = row.or(light_bar).map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+            // beside a tool column (under it would be far down the screen), unless the light bar has that place
+            let at = match row {
+                Some(r) if u.tg.light_at.is_none() => egui::pos2(r.right() + 4.0, r.top()),
+                _ => {
+                    let top = row.or(light_bar).map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+                    egui::pos2(tools_r.response.rect.right() + 4.0, top)
+                }
+            };
             let mut out = Vec::new();
-            toolgroups::step_strip(&ctx, egui::pos2(tools_r.response.rect.right() + 4.0, top), u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
+            toolgroups::step_strip(&ctx, at, u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
             for a in out {
                 actions.push(a);
             }
@@ -3492,7 +3508,9 @@ fn ui_system(
     }
 
     // right panel
-    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=(ctx.content_rect().width() - 400.0).clamp(300.0, 760.0)).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
+    let side_alpha = fade::opacity(&ctx, fade::SIDE, fade_on, fade_hold);
+    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=(ctx.content_rect().width() - 400.0).clamp(300.0, 760.0)).resizable(true).frame(egui::Frame::new().fill(fade::fill(theme::PANEL, side_alpha)).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
+        ui.set_opacity(side_alpha);
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
         if view.mode == crate::modes::Mode::Opt {
             let cur = if u.tab == Tab::Opt { 0 } else { 1 };
@@ -3589,6 +3607,7 @@ fn ui_system(
 
     u.extra.marks.insert("side", side_r.response.rect);
     theme::mark(&ctx, "side", side_r.response.rect);
+    fade::drawn(&ctx, fade::SIDE, Some(side_r.response.rect));
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
     theme::set_view_rect(view_rect);
@@ -4188,6 +4207,8 @@ fn ui_system(
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "class": u.thing.class(), "fgd": crate::fgd::current().map(|f| f.list().len()), "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["prefab"] = prefabs::report(u);
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
+        actions.ui_report["fade"] = fade::json(&ctx);
+        actions.ui_report["group_tools"] = toolgroups::json();
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);
         actions.ui_report["cordon"] = crate::cordon::json(&cordon_ui);

@@ -108,6 +108,9 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
+    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
+    /// except when the editor is driven through the control port, so checks of other things see them opaque.
+    pub fade_panels: Option<bool>,
 }
 
 impl Default for Settings {
@@ -164,6 +167,7 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
+            fade_panels: None,
         }
     }
 }

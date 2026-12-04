@@ -1,5 +1,5 @@
-//! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's row of tools opens to the
-//! right of the strip and stays while one of its tools is in hand; keys 1–4 open them, Esc goes back to
+//! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's tools open as a column to
+//! the right of the strip (still called its row in marks and reports) and stay while one of them is in hand; keys 1–4 open them, Esc goes back to
 //! «Двигать». A new tool is one row in [`TOOLS`]; the work modes (`crate::modes`) take their tools from
 //! the same rows.
 
@@ -188,17 +188,14 @@ pub static TOOLS: &[ToolDef] = &[
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
-/// The cap of a tool row: its command's key, unless rows share the command (the kinds of «Строить» all take
-/// the build tool; its key brings back the last kind, not this row's).
-fn row_key(d: &ToolDef) -> Option<String> {
-    if TOOLS.iter().filter(|t| t.cmd == d.cmd).count() > 1 {
-        return None;
-    }
-    keycap::cmd(d.cmd)
-}
-
 /// At most this many tools of a group in «Простой»; the rest behind «…».
 pub const SIMPLE_ROW: usize = 5;
+
+/// Each group's tools as `[id, name]`, for the `ui` report: a check finds every line of a column by its name.
+pub fn json() -> serde_json::Value {
+    let m: serde_json::Map<String, serde_json::Value> = Group::ALL.iter().map(|g| (g.code().to_string(), of(*g).map(|d| serde_json::json!([d.id, d.label])).collect::<Vec<_>>().into())).collect();
+    m.into()
+}
 
 pub fn def(id: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|d| d.id == id)
@@ -315,10 +312,114 @@ impl Groups {
     }
 }
 
-/// The open group's row of tools, to the right of the strip next to its tile.
+/// Rows a thin line goes above once a column is long: they start another kind of work. An id that is no
+/// longer in [`TOOLS`] only loses its line.
+const SPLITS: &[&str] = &["tool.place", "tool.measure", "tool.faces", "water.create", "ground.flat_points"];
+/// A column of fewer rows goes without lines.
+const SPLIT_MIN: usize = 7;
+const LINE_H: f32 = 28.0;
+const SPLIT_H: f32 = 7.0;
+const LINE_ICON: f32 = 18.0;
+const LINE_PX: f32 = 13.0;
+/// Inner margin of the column's frame and the gap between two columns.
+const PAD: f32 = 3.0;
+const COL_GAP: f32 = 4.0;
+
+#[derive(Clone, Copy)]
+enum Item {
+    Tool(&'static ToolDef),
+    Split,
+    More,
+}
+
+impl Item {
+    fn h(&self) -> f32 {
+        if matches!(self, Item::Split) { SPLIT_H } else { LINE_H }
+    }
+}
+
+/// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
+/// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
+fn line_cap(d: &ToolDef) -> Option<keycap::Cap> {
+    if TOOLS.iter().filter(|t| t.cmd == d.cmd).count() > 1 {
+        return None;
+    }
+    keycap::cap(d.cmd)
+}
+
+/// The items cut into `n` columns of about the same height, top to bottom then left to right. No column
+/// starts or ends on a line.
+fn columns(items: &[Item], n: usize) -> Vec<Vec<Item>> {
+    let total: f32 = items.iter().map(Item::h).sum();
+    let target = total / n as f32;
+    let mut cols: Vec<Vec<Item>> = vec![Vec::new()];
+    let mut acc = 0.0;
+    for it in items {
+        let cur = cols.last_mut().unwrap();
+        if !cur.is_empty() && acc + it.h() > target + 0.5 && cols.len() < n {
+            while matches!(cols.last().and_then(|c| c.last()), Some(Item::Split)) {
+                cols.last_mut().unwrap().pop();
+            }
+            cols.push(Vec::new());
+            acc = 0.0;
+        }
+        let cur = cols.last_mut().unwrap();
+        if cur.is_empty() && matches!(it, Item::Split) {
+            continue;
+        }
+        acc += it.h();
+        cur.push(*it);
+    }
+    cols
+}
+
+/// One tool of the column: icon, name, and its key at the right end. True when pressed.
 #[allow(clippy::too_many_arguments)]
-/// The open group's row beside the strip; returns where it was drawn.
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
+fn line(ui: &mut egui::Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, w: f32, cap: Option<&keycap::Cap>) -> egui::Response {
+    use theme::{ACCENT, ACCENT_BG, RADIUS, SURFACE_HI, TEXT_FAINT};
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, LINE_H), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let p = ui.painter();
+    let bg = if active {
+        ACCENT_BG
+    } else if resp.hovered() && enabled {
+        SURFACE_HI
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        TEXT_FAINT.gamma_multiply(0.7)
+    } else if active {
+        ACCENT
+    } else {
+        egui::Color32::from_gray(205)
+    };
+    p.rect_filled(rect.shrink2(egui::vec2(1.0, 1.0)), RADIUS, bg);
+    if active {
+        p.rect_filled(egui::Rect::from_min_size(rect.left_top() + egui::vec2(1.0, 7.0), egui::vec2(2.5, rect.height() - 14.0)), 1, ACCENT);
+    }
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + LINE_ICON / 2.0, rect.center().y), egui::vec2(LINE_ICON, LINE_ICON));
+    crate::icons::paint(p, ir, icon, fg, set);
+    let mut room = rect.right() - 6.0 - (ir.right() + 7.0);
+    if let Some(c) = cap {
+        let s = keycap::size(p, &c.slot);
+        room -= s.x + 6.0;
+        if let Some(k) = c.text.as_deref().filter(|_| enabled) {
+            let ks = keycap::size(p, k);
+            keycap::paint_at(p, egui::pos2(rect.right() - 6.0 - ks.x, rect.center().y - ks.y / 2.0), k, active);
+            keycap::note(ui.ctx(), format!("tool:{label}"), k);
+        }
+    }
+    let tw = p.layout_no_wrap(label.to_string(), egui::FontId::proportional(LINE_PX), fg).size().x;
+    let px = if tw > room { (LINE_PX * room / tw).max(9.0) } else { LINE_PX };
+    p.text(egui::pos2(ir.right() + 7.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(px), fg);
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+}
+
+/// The open group's tools as a column beside the strip, level with the group's tile and moved up as far as
+/// it needs to stay on screen. A group too long for one column gets more, side by side, while they fit over
+/// the 3D view; past that the column scrolls. `alpha` is its opacity (see `fade`). Returns where it was drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, alpha: f32, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
     g.light_float = g.open.is_none() && g.light_pin;
@@ -352,58 +453,104 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     } else {
         (all.clone(), Vec::new())
     };
-    let h = tile.height().clamp(30.0, 50.0);
-    let w: f32 = if h < 44.0 { 40.0 } else { 70.0 };
-    let px = if h < 44.0 { 10.5 } else { 11.5 };
-    // a long caption («Новый рельеф») widens its tile instead of running into the next one
-    let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
-    // egui squeezes tiles to the room left on screen and their captions then run together: what does not
-    // fit goes behind «…» instead (a large interface on a small window)
-    let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
-    let (mut front, mut back) = (front, back);
-    let held_id = holding(tool, mode).map(|h| h.id);
-    loop {
-        let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
-        let more = if !back.is_empty() && !g.more { w + 2.0 } else { 0.0 };
-        let total: f32 = shown.iter().map(|d| tile_w(d.label) + 2.0).sum::<f32>() + more + 8.0;
-        // with «…» open everything is shown, on two lines if need be
-        if g.more || total <= room || front.len() <= 1 {
-            break;
+    let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
+    let mut items: Vec<Item> = Vec::new();
+    for (i, d) in shown.iter().enumerate() {
+        if shown.len() >= SPLIT_MIN && i > 0 && SPLITS.contains(&d.id) {
+            items.push(Item::Split);
         }
-        let Some(i) = front.iter().rposition(|d| Some(d.id) != held_id) else { break };
-        back.insert(0, front.remove(i));
+        items.push(Item::Tool(*d));
     }
+    const MORE: &str = "Остальные";
+    if !back.is_empty() && !g.more {
+        items.push(Item::More);
+    }
+    // one width for every line: the longest name, its icon and the room of its key
+    let text_w = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(LINE_PX), egui::Color32::WHITE).size().x);
+    let cap_w = |c: &keycap::Cap| ctx.fonts_mut(|f| f.layout_no_wrap(c.slot.clone(), egui::FontId::proportional(9.5), egui::Color32::WHITE).size().x) + 6.0 + 6.0;
+    let col_w = items
+        .iter()
+        .map(|it| match it {
+            Item::Tool(d) => text_w(d.label) + line_cap(d).as_ref().map_or(0.0, cap_w),
+            Item::More => text_w(MORE),
+            Item::Split => 0.0,
+        })
+        .fold(0.0, f32::max)
+        .ceil()
+        + 8.0
+        + LINE_ICON
+        + 7.0
+        + 8.0;
+    let col_w = col_w.max(110.0);
+    let work = theme::work_rect();
+    let left = strip.right() + 4.0;
+    // the room over the 3D view, and from the top bar down to the status line
+    let room_w = work.right().min(right) - left - 4.0 - 2.0 * PAD;
+    let room_h = (work.height() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().max(1.0) as usize;
+    let tallest = |cols: &[Vec<Item>]| cols.iter().map(|c| c.iter().map(Item::h).sum::<f32>()).fold(0.0, f32::max);
+    let mut cols = columns(&items, 1);
+    while tallest(&cols) > room_h && cols.len() < fit {
+        let n = cols.len() + 1;
+        cols = columns(&items, n);
+    }
+    let body_h = tallest(&cols);
+    let scroll = body_h > room_h;
+    let outer_h = body_h.min(room_h) + 2.0 * PAD;
+    let top = tile.top().min(work.bottom() - 4.0 - outer_h).max(work.top() + 4.0);
+    let held = holding(tool, mode).map(|h| h.id);
+    let code = open.code();
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
-        .fixed_pos(egui::pos2(strip.right() + 4.0, tile.top()))
-        .constrain_to(theme::work_rect())
+        .fixed_pos(egui::pos2(left, top))
+        .constrain_to(work)
         .show(ctx, |ui| {
-            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                ui.set_max_width(room);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
-                    let held = holding(tool, mode).map(|h| h.id);
-                    for d in shown {
-                        let on = held == Some(d.id);
-                        let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
-                        let clicked = ui.allocate_ui(egui::vec2(tile_w(d.label), h), |ui| theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, row_key(d).as_deref())).inner;
-                        if clicked {
-                            run.push(d.cmd);
-                            g.mode_req = d.mode;
+            ui.set_opacity(alpha);
+            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
+                let mut body = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(COL_GAP, 0.0);
+                    ui.horizontal_top(|ui| {
+                        for col in &cols {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for it in col {
+                                    match it {
+                                        Item::Tool(d) => {
+                                            let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
+                                            let cap = line_cap(d);
+                                            let resp = line(ui, set, d.icon, d.label, &tip, held == Some(d.id), ready || d.always, col_w, cap.as_ref());
+                                            theme::mark(ui.ctx(), format!("tool:{}", d.label), resp.rect);
+                                            if resp.clicked() {
+                                                run.push(d.cmd);
+                                                g.mode_req = d.mode;
+                                            }
+                                        }
+                                        Item::Split => {
+                                            let (r, _) = ui.allocate_exact_size(egui::vec2(col_w, SPLIT_H), egui::Sense::hover());
+                                            ui.painter().hline(r.x_range().shrink(6.0), r.center().y, egui::Stroke::new(1.0, theme::LINE));
+                                        }
+                                        Item::More => {
+                                            let tip = format!("Показать остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", "));
+                                            let resp = line(ui, set, Icon::More, MORE, &tip, false, true, col_w, None);
+                                            theme::mark(ui.ctx(), format!("group:more:{code}"), resp.rect);
+                                            if resp.clicked() {
+                                                g.more = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         }
-                    }
-                    if !back.is_empty() && !g.more {
-                        let r = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, Icon::More, "…", &format!("Остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", ")), false, true, h));
-                        theme::mark(ui.ctx(), format!("group:more:{}", open.code()), r.response.rect);
-                        if r.inner {
-                            g.more = true;
-                        }
-                    }
-                });
+                    });
+                };
+                if scroll {
+                    egui::ScrollArea::vertical().id_salt(("tool_group_scroll", code)).max_height(room_h).show(ui, body);
+                } else {
+                    body(ui);
+                }
             });
         });
-    theme::mark(ctx, format!("group:row:{}", open.code()), r.response.rect);
+    theme::mark(ctx, format!("group:row:{code}"), r.response.rect);
     if open == Group::Light {
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
         g.light_row = Some(r.response.rect);

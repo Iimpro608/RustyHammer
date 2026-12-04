@@ -3225,7 +3225,7 @@ fn ui_system(
                     ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
                     ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
                     ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
-                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Нажмите — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Нажмите — править при ровном свете, всё видно".into() }, Cmd::Daylight),
+                    ("even", Icon::Daylight, even, if even { "Править при свете: карта освещена ровно, всё видно. Нажмите — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Нажмите — править при ровном свете, всё видно".into() }, Cmd::Daylight),
                     ("snap", Icon::Snap, view.snap, snap_tip, Cmd::Snap),
                     ("grid", Icon::ViewGrid, s.ground_grid, "Сетка на земле: линии через равные метры и край карты с её размером".into(), Cmd::GroundGrid),
                 ];
@@ -3507,7 +3507,7 @@ fn ui_system(
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
         if view.mode == crate::modes::Mode::Opt {
             let cur = if u.tab == Tab::Opt { 0 } else { 1 };
-            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Stats, "Оптимизация", "Что нагружает карту и лимиты"), (Icon::Select, &props, "Карточка выбранного")], cur) {
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Heavy, "Оптимизация", "Что нагружает карту и лимиты"), (Icon::Props, &props, "Карточка выбранного")], cur) {
                 u.tab = [Tab::Opt, Tab::Props][k];
             }
         } else {
@@ -3519,7 +3519,7 @@ fn ui_system(
                 Tab::Props | Tab::Opt => 1,
                 Tab::World => 2,
             };
-            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Props, &props, "Карточка выбранного"), (Icon::World, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
                 u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
             }
         }

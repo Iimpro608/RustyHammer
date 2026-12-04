@@ -8385,6 +8385,18 @@
 "онлайн править вместе общая правка имя сеть": "online edit together shared editing name network",
 "Онлайн · адрес комнаты": "Online · room address",
 "Этот адрес подставляется при входе в комнату друга": "This address is filled in when you join a friend’s room",
-"онлайн править вместе общая правка адрес сервер сеть": "online edit together shared editing address server network"
+"онлайн править вместе общая правка адрес сервер сеть": "online edit together shared editing address server network",
+"Модели без своих файлов: {}": "Models missing their own files: {0}",
+"У модели «{}» {} нет файла {}. Без него её не видно ни здесь (вместо неё стоит ящик-заглушка), ни в игре, и сборка её выбросит. Поставьте другую модель или добавьте недостающий файл.": "The model “{0}” {1} has no file {2}. Without it the model isn’t visible here (a placeholder box stands instead) or in the game, and the build will throw it out. Place another model or add the missing file.",
+"Модель «{}» {} не попала в карту: у неё нет файла {}. Поставьте другую модель или добавьте этот файл.": "The model “{0}” {1} didn’t go into the map: it has no file {2}. Place another model or add that file.",
+"Модель «{}» {} на месте, но программа сборки её не приняла и выбросила. Поставьте другую модель или эту же как динамическую вещь (prop_dynamic).": "The model “{0}” {1} is there, but the build program didn’t accept it and threw it out. Place another model, or this one as a dynamic thing (prop_dynamic).",
+"Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты могут не попасть в карту. Ей нужен примерно 1 ГБ свободного места во временной папке ({}). Освободите место и соберите снова.": "The build couldn’t prepare the game folder for the build programs, so models from addons and the map’s own materials may not go into the map. It needs about 1 GB of free space in the temporary folder ({}). Free some space and build again.",
+"из дополнения «{}»": "from the addon “{0}”",
+"модели нет — в карту не попадёт": "model missing — won’t go into the map",
+"Редактор не нашёл файл этой модели — какой и откуда она, написано в строке. Здесь вместо неё стоит ящик-заглушка, в игре будет красная надпись ERROR, а неподвижную сборка выбросит. Поставьте другую модель или добавьте недостающий файл.": "The editor didn’t find a file of this model — the line says which one and where the model comes from. A placeholder box stands here instead, the game will show a red ERROR sign, and the build will throw a static one out. Place another model or add the missing file.",
+"нет файла {} ни в игре, ни в дополнениях": "no file {0} in the game or in the addons",
+"нет файла {}, модель {}": "no file {0}, the model is {1}",
+"из папки проекта": "from the project folder",
+"из игры": "from the game"
 }
 }

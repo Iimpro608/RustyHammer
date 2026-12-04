@@ -467,6 +467,26 @@ pub fn say_line(line: &str, tie: &str) -> Option<String> {
     Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru })
 }
 
+/// vbsp dropping a model the editor does read («Error loading studio model», or «Bad geometry on» when its .vvd or
+/// .vtx is missing), when the compilers were given every place it reads from (`seen`: the stand-in or tools++): the
+/// words say what is wrong with the model instead of «no file».
+fn refused_model(line: &str, vfs: &crate::vfs::Vfs, seen: bool) -> Option<String> {
+    let l = line.to_ascii_lowercase();
+    if !l.contains("error loading studio model") && !l.contains("bad geometry on") {
+        return None;
+    }
+    let m = crate::vfs::normalize(&named(line));
+    // without the stand-in the game's vbsp sees nothing outside the game folder: «no file» is the truth then
+    if !seen || !m.ends_with(".mdl") || !vfs.exists(&m) {
+        return None;
+    }
+    let from = crate::content::from_words(vfs, &m);
+    Some(match crate::content::model_gap(vfs, &m) {
+        Some(part) => format!("Модель «{m}» {from} не попала в карту: у неё нет файла {}. Поставьте другую модель или добавьте этот файл.", part.rsplit('/').next().unwrap_or(&part)),
+        None => format!("Модель «{m}» {from} на месте, но программа сборки её не приняла и выбросила. Поставьте другую модель или эту же как динамическую вещь (prop_dynamic)."),
+    })
+}
+
 /// Runs one compiler, its log beside the map, progress from its 0...1...2 dots.
 fn run(st: &Arc<Mutex<JobState>>, stage: &str, exe: &Path, args: &[String], log: &Path, gentle: bool) -> Result<(i32, Vec<String>), String> {
     let mut c = Command::new(exe);
@@ -1996,7 +2016,13 @@ fn stand_in(st: &Arc<Mutex<JobState>>, setup: &mut Setup, work: &Path) -> Option
             Some(s)
         }
         Err(e) => {
-            st.lock().unwrap().lines.push(format!("программы игры не увидят свои материалы и модели карты: {e}"));
+            let mut s = st.lock().unwrap();
+            s.lines.push(format!("программы игры не увидят свои материалы и модели карты: {e}"));
+            // every place was tried, the last one copying the game's VPKs: what is left is a full or locked disk
+            s.notes.push(format!(
+                "Сборка не смогла подготовить папку игры для программ сборки, и модели из дополнений и свои материалы карты могут не попасть в карту. Ей нужен примерно 1 ГБ свободного места во временной папке ({}). Освободите место и соберите снова.",
+                std::env::temp_dir().display()
+            ));
             None
         }
     }
@@ -2171,8 +2197,10 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 }
                 // what the compiler threw away and went on: said in words, a few of each
                 let mut said: Vec<String> = Vec::new();
+                let seen = setup.view.is_some() || is_pp(&setup.tools[0]);
                 for l in &lines {
-                    if let Some(ru) = say_line(l, &setup.tie_key).filter(|r| !said.contains(r)) {
+                    let ru = vfs.and_then(|v| refused_model(l, v, seen)).or_else(|| say_line(l, &setup.tie_key));
+                    if let Some(ru) = ru.filter(|r| !said.contains(r)) {
                         said.push(ru);
                     }
                 }
@@ -2349,15 +2377,28 @@ fn unpack_addon_models(world: &World, dir: &Path) -> Result<usize, String> {
     let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Ok(0) };
     // the models of the file the compilers get, not of what is spawned in the view: a brush's plants may not be
     let models: Vec<String> = world.get_resource::<Editor>().map(|ed| crate::content::refs(&ed.doc).models.into_keys().collect()).unwrap_or_default();
+    unpack_models(&lib.vfs, &models, dir)
+}
+
+/// Every file the view reads a model from (see `model::load`) goes out with it, each read through the same lookup.
+const UNPACKED_PARTS: [&str; 7] = [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"];
+
+fn unpack_models(vfs: &crate::vfs::Vfs, models: &[String], dir: &Path) -> Result<usize, String> {
     let mut n = 0;
-    for m in models.iter().filter(|m| lib.vfs.in_package(m)) {
+    for m in models {
         let stem = m.trim_end_matches(".mdl");
-        for ext in [".mdl", ".vvd", ".phy", ".vtx", ".dx90.vtx", ".dx80.vtx", ".sw.vtx"] {
+        // part by part: a loose .mdl may take its .vvd or .vtx from a package
+        let mut any = false;
+        for ext in UNPACKED_PARTS {
             let rel = format!("{stem}{ext}");
-            let Some(b) = lib.vfs.read(&rel) else { continue };
+            if !vfs.in_package(&rel) {
+                continue;
+            }
+            let Some(b) = vfs.read(&rel) else { continue };
             write_unpacked(dir, &rel, &b)?;
+            any = true;
         }
-        n += 1;
+        n += any as usize;
     }
     Ok(n)
 }
@@ -3773,5 +3814,184 @@ mod tests {
             }
         }
         assert!(args(&setup, 2, "draft", Path::new("C:/b"), false).contains(&"-fast".to_string()));
+    }
+
+    /// A .gma of version 3 with `files` under the names given.
+    fn gma(path: &Path, title: &str, files: &[(String, Vec<u8>)]) {
+        let mut b = b"GMAD\x03".to_vec();
+        b.extend([0u8; 16]);
+        // no required content, then title, description, author, addon version
+        b.push(0);
+        for s in [title, "", "someone"] {
+            b.extend(s.as_bytes());
+            b.push(0);
+        }
+        b.extend(1u32.to_le_bytes());
+        for (i, (n, d)) in files.iter().enumerate() {
+            b.extend((i as u32 + 1).to_le_bytes());
+            b.extend(n.as_bytes());
+            b.push(0);
+            b.extend((d.len() as i64).to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+        }
+        b.extend(0u32.to_le_bytes());
+        for (_, d) in files {
+            b.extend(d);
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// A VPK v1 with every file as preload bytes inside the _dir file.
+    fn vpk(path: &Path, files: &[(String, Vec<u8>)]) {
+        use std::collections::BTreeMap;
+        let mut by: BTreeMap<String, BTreeMap<String, Vec<(String, Vec<u8>)>>> = BTreeMap::new();
+        for (rel, data) in files {
+            let (dir, file) = rel.rsplit_once('/').unwrap();
+            let (stem, ext) = file.rsplit_once('.').unwrap();
+            by.entry(ext.into()).or_default().entry(dir.into()).or_default().push((stem.into(), data.clone()));
+        }
+        let mut t = Vec::new();
+        let cstr = |t: &mut Vec<u8>, s: &str| {
+            t.extend(s.as_bytes());
+            t.push(0);
+        };
+        for (ext, dirs) in by {
+            cstr(&mut t, &ext);
+            for (dir, stems) in dirs {
+                cstr(&mut t, &dir);
+                for (stem, data) in stems {
+                    cstr(&mut t, &stem);
+                    t.extend(0u32.to_le_bytes());
+                    t.extend((data.len() as u16).to_le_bytes());
+                    t.extend(0x7fffu16.to_le_bytes());
+                    t.extend([0u8; 8]);
+                    t.extend(0xffffu16.to_le_bytes());
+                    t.extend(data);
+                }
+                t.push(0);
+            }
+            t.push(0);
+        }
+        t.push(0);
+        let mut b = Vec::new();
+        b.extend(0x55aa_1234u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend((t.len() as u32).to_le_bytes());
+        b.extend(t);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn model(stem: &str, parts: &[&str]) -> Vec<(String, Vec<u8>)> {
+        parts.iter().map(|p| (format!("{stem}.{p}"), format!("{stem}.{p} bytes").into_bytes())).collect()
+    }
+
+    /// The editor's view and the build asked about the same models, one from each place the view reads. The view
+    /// finds a model when it reads its .mdl, .vvd and a .vtx (as `model::load`); the build finds a file when the
+    /// game's compilers do: in a loose folder they are given (the game's, its addons'), in the game's own VPKs, or
+    /// among the files unpacked for them. Every file the view reads must reach the build byte for byte.
+    #[test]
+    fn what_the_view_shows_the_build_finds() {
+        let root = std::env::temp_dir().join(format!("rh_modelfind_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("GarrysMod/garrysmod");
+        let loose = game.join("addons/loose_addon");
+        let package = root.join("steamapps/workshop/content/4000/1/addon.gma");
+        let in_gma: Vec<(String, Vec<u8>)> = [
+            model("models/rh/gma/crate", &["mdl", "vvd", "dx90.vtx", "phy"]),
+            // the author's mixed-case names
+            model("Models/OptinvFallout/HouseRuined1", &["mdl", "vvd", "dx90.vtx", "dx80.vtx", "sw.vtx", "phy"]),
+            // an old model with no .dx90.vtx
+            model("models/rh/gma/old", &["mdl", "vvd", "dx80.vtx"]),
+            model("models/rh/gma/onlymdl", &["mdl"]),
+            // the rest of a model whose .mdl lies loose
+            model("models/rh/split/door", &["vvd", "dx90.vtx"]),
+        ]
+        .concat();
+        gma(&package, "Руины", &in_gma);
+        let other_game = model("models/rh/css/barrel", &["mdl", "vvd", "dx90.vtx"]);
+        vpk(&root.join("cstrike/cstrike_pak_dir.vpk"), &other_game);
+        let stock = model("models/rh/stock/cube", &["mdl", "vvd", "dx90.vtx"]);
+        vpk(&game.join("garrysmod_dir.vpk"), &stock);
+        for (n, d) in [model("models/rh/loose/lamp", &["mdl", "vvd", "dx90.vtx"]), model("models/rh/split/door", &["mdl"])].concat() {
+            let p = loose.join(&n);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, d).unwrap();
+        }
+        use crate::vfs::Source;
+        let vfs = crate::vfs::Vfs::build(&[
+            Source::Folder(game.clone()),
+            Source::Folder(loose.clone()),
+            Source::Gma(package),
+            Source::Vpk(root.join("cstrike/cstrike_pak_dir.vpk")),
+            Source::Vpk(game.join("garrysmod_dir.vpk")),
+        ]);
+        let models: Vec<String> = [
+            "models/rh/gma/crate.mdl",
+            "models/optinvfallout/houseruined1.mdl",
+            "models/rh/gma/old.mdl",
+            "models/rh/gma/onlymdl.mdl",
+            "models/rh/css/barrel.mdl",
+            "models/rh/stock/cube.mdl",
+            "models/rh/loose/lamp.mdl",
+            "models/rh/split/door.mdl",
+        ]
+        .map(String::from)
+        .to_vec();
+        let out = root.join("work/.rh_addon_models");
+        unpack_models(&vfs, &models, &out).unwrap();
+
+        let build_has = |rel: &str| -> Option<Vec<u8>> {
+            [&game, &loose, &out].iter().find_map(|r| std::fs::read(r.join(rel)).ok()).or_else(|| stock.iter().find(|(n, _)| n == rel).map(|(_, d)| d.clone()))
+        };
+        let view_shows = |m: &str| {
+            let base = m.trim_end_matches(".mdl");
+            vfs.read(m).is_some() && vfs.read(&format!("{base}.vvd")).is_some() && ["dx90.vtx", "vtx", "dx80.vtx", "sw.vtx"].iter().any(|e| vfs.read(&format!("{base}.{e}")).is_some())
+        };
+        let mut shown = 0;
+        for m in models.iter().filter(|m| view_shows(m)) {
+            shown += 1;
+            let base = m.trim_end_matches(".mdl");
+            for ext in UNPACKED_PARTS {
+                let rel = format!("{base}{ext}");
+                if let Some(seen) = vfs.read(&rel) {
+                    assert_eq!(build_has(&rel).as_deref(), Some(seen.as_slice()), "the view reads {rel}: the build must find the same bytes");
+                }
+            }
+        }
+        assert_eq!(shown, 7, "every model but the one with only its .mdl is shown");
+        // what the compilers see already is not copied: the game's VPK and the loose addon stay where they are
+        assert!(!out.join("models/rh/stock").exists() && !out.join("models/rh/loose").exists());
+        assert!(!out.join("models/rh/split/door.mdl").exists() && out.join("models/rh/split/door.vvd").exists());
+
+        // the one the view cannot draw is said before any build, with the file and where the model came from
+        let mut r = crate::content::Refs::default();
+        for (i, m) in models.iter().enumerate() {
+            r.models.insert(m.clone(), vec![i as u64 + 1]);
+        }
+        let u = crate::content::usage(&vfs, &r, &[]);
+        assert!(u.missing.is_empty(), "every .mdl is there: {:?}", u.missing);
+        assert_eq!(u.broken.len(), 1, "{:?}", u.broken);
+        assert_eq!((u.broken[0].name.as_str(), u.broken[0].part.as_str()), ("models/rh/gma/onlymdl.mdl", "models/rh/gma/onlymdl.vvd"));
+        assert_eq!(u.broken[0].from, "из дополнения «Руины»");
+        assert_eq!(u.broken[0].ids, vec![4]);
+        // and in «Проблемы», thing by thing
+        assert_eq!(crate::content::model_trouble(&vfs, "models/rh/gma/onlymdl.mdl").as_deref(), Some("нет файла onlymdl.vvd, модель из дополнения «Руины»"));
+        assert_eq!(crate::content::model_trouble(&vfs, "models/nowhere/x.mdl").as_deref(), Some("нет файла x.mdl ни в игре, ни в дополнениях"));
+        assert!(models.iter().filter(|m| view_shows(m)).all(|m| crate::content::model_trouble(&vfs, m).is_none()));
+
+        // vbsp's line about a model the editor reads says what is wrong with it, not «no file anywhere»
+        let said = |l: &str, seen| refused_model(l, &vfs, seen);
+        let only = said("Error loading studio model STATIC \"models/rh/gma/onlymdl.mdl\"!", true).unwrap();
+        assert!(only.contains("нет файла onlymdl.vvd") && only.contains("«Руины»"), "{only}");
+        // what the game's vbsp says when the .mdl loads and its .vvd does not
+        assert_eq!(said("Bad geometry on \"models/rh/gma/onlymdl.mdl\"!", true).as_deref(), Some(only.as_str()));
+        let refused = said("Error loading studio model STATIC \"models/rh/gma/crate.mdl\"!", true).unwrap();
+        assert!(refused.contains("не приняла"), "{refused}");
+        // the compilers were not given the package (no stand-in): the plain words stay
+        assert_eq!(said("Error loading studio model STATIC \"models/rh/gma/crate.mdl\"!", false), None);
+        assert_eq!(said("Error loading studio model STATIC \"models/nowhere/x.mdl\"!", true), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

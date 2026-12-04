@@ -5753,7 +5753,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
-        let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
+        let b = theme::chip(ui, set, Some(Icon::Cutout), "Проём…", None, false)
             .on_hover_text(crate::cmds::fill("Дыра насквозь через стену или любой блок: прямоугольник, арка, круг или овал. Выберите форму, зажмите {mouse:left} на грани и тяните — так задаются место и размер.
 Своей формой: поставьте блок там, где нужна дыра, выберите его вместе с тем, что резать, и нажмите «Вычесть»."));
         theme::mark(ui.ctx(), "brush:cut", b.rect);

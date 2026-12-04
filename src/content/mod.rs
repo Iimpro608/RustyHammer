@@ -138,11 +138,55 @@ pub struct Missing {
     pub ids: Vec<u64>,
 }
 
+/// A model whose .mdl is there but a file it cannot do without is not: the view draws a box for it and the build
+/// drops it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Broken {
+    pub name: String,
+    /// The missing file, inside the game.
+    pub part: String,
+    /// Where the .mdl is read from, in words: «из дополнения «…»».
+    pub from: String,
+    pub ids: Vec<u64>,
+}
+
+/// Where a file is read from, as words to put in a sentence.
+pub fn from_words(vfs: &Vfs, rel: &str) -> String {
+    match vfs.source_of(rel) {
+        Some(crate::vfs::Origin::Own { from, .. }) if from == "проект" => "из папки проекта".into(),
+        Some(crate::vfs::Origin::Own { from, .. }) if from.starts_with("набор ") => format!("из {}", from.replacen("набор", "набора", 1)),
+        Some(crate::vfs::Origin::Own { from, .. }) if !from.is_empty() => format!("из дополнения «{from}»"),
+        _ => "из игры".into(),
+    }
+}
+
+/// The file a present model lacks to be drawn and built: the same parts `model::load` reads.
+pub fn model_gap(vfs: &Vfs, m: &str) -> Option<String> {
+    if !vfs.exists(m) {
+        return None;
+    }
+    let base = m.trim_end_matches(".mdl");
+    if !vfs.exists(&format!("{base}.vvd")) {
+        return Some(format!("{base}.vvd"));
+    }
+    (!["dx90.vtx", "vtx", "dx80.vtx", "sw.vtx"].iter().any(|e| vfs.exists(&format!("{base}.{e}")))).then(|| format!("{base}.dx90.vtx"))
+}
+
+/// A model the editor cannot draw and the build cannot put in, in a line for «Проблемы»; `None` when it is whole.
+pub fn model_trouble(vfs: &Vfs, m: &str) -> Option<String> {
+    let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    if !vfs.exists(m) {
+        return Some(format!("нет файла {} ни в игре, ни в дополнениях", file(m)));
+    }
+    model_gap(vfs, m).map(|part| format!("нет файла {}, модель {}", file(&part), from_words(vfs, m)))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
     /// Entry rel → things on the map that use it.
     pub used: BTreeMap<String, Vec<u64>>,
     pub missing: Vec<Missing>,
+    pub broken: Vec<Broken>,
     /// Project files the build packs: path inside the game, file.
     pub pack: Vec<(String, PathBuf)>,
     pub pack_bytes: u64,
@@ -494,6 +538,9 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     for (m, ids) in &r.models {
         if vfs.exists(m) {
             model_files(vfs, m, &mut pack);
+            if let Some(part) = model_gap(vfs, m) {
+                u.broken.push(Broken { name: m.clone(), part, from: from_words(vfs, m), ids: ids.clone() });
+            }
         } else {
             u.missing.push(Missing { kind: Kind::Model, name: m.clone(), ids: ids.clone() });
         }
@@ -1473,6 +1520,7 @@ pub fn state_json() -> Value {
         "cards": cards,
         "busy": s.busy,
         "missing": s.usage.missing,
+        "broken": s.usage.broken,
         "unused": s.entries.iter().filter(|e| !s.usage.used.contains_key(&e.rel)).map(|e| e.rel.clone()).collect::<Vec<_>>(),
         "pack": s.usage.pack.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
         "pack_bytes": s.usage.pack_bytes,

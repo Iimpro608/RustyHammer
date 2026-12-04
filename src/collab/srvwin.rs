@@ -137,7 +137,7 @@ fn window<'a>(area: egui::Rect, title: &'a str, id: &str, width: f32) -> egui::W
     egui::Window::new(title).id(egui::Id::new(id))
         .collapsible(false).resizable(false)
         .default_width(width).min_width(width).max_width(width)
-        // Offer the full work height even after a short reply. Short lists still shrink to their rows.
+        // egui deducts the title and frame from this outer height. Short lists still shrink to their rows.
         .min_height(area.height())
         .default_pos(area.center_top() + egui::vec2(-width * 0.5, 8.0))
         .constrain_to(area)
@@ -550,7 +550,7 @@ impl Admin {
             }
             if let Some((ok, text)) = &self.note {
                 let line = egui::RichText::new(text);
-                ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).wrap());
+                ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).truncate());
             }
             if self.confirm.is_some() {
                 self.confirmation(ui);
@@ -910,10 +910,12 @@ mod tests {
 
     #[test]
     fn long_lists_scroll_within_the_window_at_each_scale() {
+        use egui::emath::GuiRounding;
+
         let mut world = World::new();
         let mut c = Collab::default();
         let mut j = Journal { thing: Some(1), more: true, ..Default::default() };
-        let mut a = Admin::default();
+        let mut a = Admin { note: Some((false, "Нет ответа сервера.\n".repeat(30))), ..Default::default() };
         let mut people = super::super::proto::People::default();
         for seq in 1..=40 {
             let name = format!("Александр Александрович {seq}");
@@ -939,11 +941,12 @@ mod tests {
             }
             for (id, limit) in [("together_journal", 420.0), ("together_admin", 520.0)] {
                 let rect = ctx.memory(|m| m.area_rect(egui::Id::new(id))).unwrap();
-                assert!(work.expand(0.5).contains_rect(rect) && rect.width() <= limit + 1.0, "{scale} {id} {rect:?}");
+                assert!(work.round_to_pixels(scale).contains_rect(rect.round_to_pixels(scale)), "{scale} {id} {rect:?}");
+                assert!(rect.width() <= limit + 1.0, "{scale} {id} {rect:?}");
                 assert!((rect.height() - work.height()).abs() < 1.0, "{scale} {id} {rect:?}");
             }
             for mark in ["journal:refresh", "journal:close", "journal:more", "journal:who", "journal:thing",
-                "admin:invite:go", "admin:role:0"] {
+                "admin:refresh", "admin:close", "admin:invite:role", "admin:invite:go", "admin:role:0"] {
                 let rect = theme::marked(&ctx, mark).unwrap_or_else(|| panic!("{scale} {mark}"));
                 assert!(work.contains_rect(rect) && rect.height() >= ctx.global_style().spacing.interact_size.y - 1.0,
                     "{scale} {mark} {rect:?}");

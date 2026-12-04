@@ -261,7 +261,7 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room, area: egu
             };
             spinner(ui, progress);
         } else if let Some(err) = &r.error {
-            ui.colored_label(theme::WARN, err);
+            ui.add(egui::Label::new(egui::RichText::new(err).color(theme::WARN)).truncate());
         }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!f.waiting, |ui| {
@@ -523,6 +523,7 @@ mod tests {
         let mut r = Room::default();
         open_server(&world, &mut r);
         assert_eq!(r.server.login.addr, "сервер-11.example.test:41414");
+        let long_error = "Ошибка подключения. ".repeat(30);
         for count in [12, 3, 2, 1, 0] {
             world.resource_mut::<Settings>().servers.truncate(count);
             for scale in [1.0, 1.25, 1.5] {
@@ -531,7 +532,7 @@ mod tests {
                 let (input, work) = layout_input(scale);
                 for invite in [false, true] {
                     r.server.login.invite_on = invite;
-                    for error in [None, Some(client::BAD_LOGIN)] {
+                    for error in [None, Some(client::BAD_LOGIN), Some(long_error.as_str())] {
                         r.error = error.map(str::to_owned);
                         for _ in 0..3 {
                             ctx.run_ui(input.clone(), |_| {

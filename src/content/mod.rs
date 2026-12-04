@@ -439,11 +439,10 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     if own(vfs, &rel) {
         out.insert(rel.clone());
     }
-    // players get the game's own material; what an addon's copy over it names is no one's need
-    if vfs.source_of(&rel) == Some(crate::vfs::Origin::Base) {
-        return;
-    }
-    let text = vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    // players get the game's own material, so its textures are what the project may override; an addon's copy
+    // over it names files no one needs
+    let bytes = if vfs.source_of(&rel) == Some(crate::vfs::Origin::Base) { vfs.read_stock(&rel) } else { vfs.read(&rel) };
+    let text = bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let (tex, include) = import::vmt_refs(&text);
     for t in tex {
         let r = format!("materials/{t}.vtf");

@@ -366,6 +366,18 @@ mod tests {
     }
 
     #[test]
+    fn a_project_texture_under_a_game_material_is_own_and_the_addon_copy_is_not_read() {
+        let r = rig("projtex");
+        let proj = r.root.join("project");
+        put(&proj, "materials/stock/floor.vtf", b"projvtf");
+        put(&proj, "materials/rh/shadow.vtf", b"projshadow");
+        r.vfs.set_project(Some(proj));
+        let mut out = BTreeSet::new();
+        crate::content::material_files(&r.vfs, "stock/floor", &mut out, 0);
+        assert_eq!(out.into_iter().collect::<Vec<_>>(), ["materials/stock/floor.vtf"], "the game's floor.vmt names floor.vtf; the addon's names rh/shadow");
+    }
+
+    #[test]
     fn skipped_held_and_missing_are_said() {
         let r = rig("left");
         bsp(&r.bsp, &["rh/base", "rh/nowhere"], "{\n\"classname\" \"worldspawn\"\n}\n{\n\"classname\" \"prop_dynamic\"\n\"model\" \"models/rh/crate.mdl\"\n}\n");

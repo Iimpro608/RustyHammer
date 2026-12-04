@@ -127,7 +127,7 @@ pub struct MatCpu {
     pub nofog: bool,
     /// Texture key of the relief map (ends in [`LINEAR`]).
     pub bump: Option<String>,
-    /// Detail texture key, scale and blend factor.
+    /// Detail texture key (ends in [`LINEAR`]), scale and blend factor.
     pub detail: Option<(String, f32, f32)>,
     /// Reflection strength, 0 = matte.
     pub shine: f32,
@@ -861,8 +861,10 @@ pub fn build_assets(
 
     let mut tex_paths: HashSet<String> = HashSet::new();
     for (_, d) in &descs {
+        // the game reads relief and detail without the sRGB curve: both are data, not colour
         let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}"));
-        for b in [d.base.as_ref(), d.base2.as_ref(), bump.as_ref(), d.detail.as_ref().map(|x| &x.0)].into_iter().flatten() {
+        let detail = d.detail.as_ref().map(|x| format!("{}{LINEAR}", x.0));
+        for b in [d.base.as_ref(), d.base2.as_ref(), bump.as_ref(), detail.as_ref()].into_iter().flatten() {
             if !have_tex.contains(b) {
                 tex_paths.insert(b.clone());
             }
@@ -941,7 +943,7 @@ pub fn build_assets(
         };
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
         let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}")).filter(|b| tex_ok.contains(b));
-        let detail = d.detail.clone().filter(|x| tex_ok.contains(&x.0));
+        let detail = d.detail.clone().map(|(p, s, f)| (format!("{p}{LINEAR}"), s, f)).filter(|x| tex_ok.contains(&x.0));
         out.materials.push((
             name.clone(),
             MatCpu {

@@ -252,8 +252,9 @@ def run(exe, swaps, tag2):
         e.stop()
 
 
-job, bsp = run(os.environ.get('WF_EXE', nmlib.BUILT), True, tag)
-data = open(bsp, 'rb').read() if os.path.isfile(bsp) else b''
+only_base = os.environ.get('WF_ONLY_COMPARE') == '1'
+job, bsp = run(os.environ.get('WF_EXE', nmlib.BUILT), True, tag) if not only_base else (None, '')
+data = open(bsp, 'rb').read() if bsp and os.path.isfile(bsp) else b''
 if data:
     names, uses = static_props(data)
     copies = sorted(n for n in names if n.startswith('models/rh_slots/'))
@@ -262,7 +263,8 @@ if data:
     check(uses.count(copies[0] if copies else '') == 2 and STOVE in uses, f'two stoves use the copy, the plain one its model: {uses}')
     ents = entities(data)
     phys = [x for x in ents if x.get('classname') == 'prop_physics']
-    check(len(phys) == 1 and phys[0].get('model', '').lower().startswith('models/rh_slots/'), f'the physics prop points at its copy: {[x.get("model") for x in phys]}')
+    # the crate and the addon's crate both come out as physics props
+    check(len(phys) == 2 and all(x.get('model', '').lower().startswith('models/rh_slots/') for x in phys), f'the physics props point at their copies: {[x.get("model") for x in phys]}')
     dyn = [x.get('model', '').lower() for x in ents if x.get('classname', '').startswith('prop_')]
     check(not [x for x in ents for k in x if k.startswith('rh_mat')], 'no editor key reaches the map')
     pk = pak(data)
@@ -309,7 +311,9 @@ if base:
     strip = lambda ents: [{k: v for k, v in x.items() if k not in ('hammerid',)} for x in ents]
     check(strip(entities(d0)) == strip(entities(d1)), 'without swaps: the entities are the same as before')
     check(static_props(d0) == static_props(d1), 'without swaps: the static props are the same as before')
-    p0, p1 = pak(d0), pak(d1)
+    # each new map of the sandbox gets the next free name (slotsbuild_2, _3): its cubemaps live under that name
+    own = lambda p: {re.sub(r'^materials/maps/[^/]+/', 'materials/maps/<map>/', k): v for k, v in p.items()}
+    p0, p1 = own(pak(d0)), own(pak(d1))
     check(p0 == p1, f'without swaps: the pak is the same as before (only before {sorted(set(p0) - set(p1))[:5]}, only now {sorted(set(p1) - set(p0))[:5]}, '
                     f'different {[k for k in p0 if k in p1 and p0[k] != p1[k]][:5]})')
 print('tools:', 'game' if game_tools else 'tools++')

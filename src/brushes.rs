@@ -1201,6 +1201,12 @@ impl Brushes {
         best
     }
 
+    /// The ground probe ([`Self::ground_z`]) knows the terrain: its surface is built in the background after a load
+    /// or a sculpt, and until then a point on the ground finds nothing under it.
+    pub fn ground_ready(&self) -> bool {
+        self.terrain_job.is_none()
+    }
+
     /// A mesh rebuild or a picking job still to finish.
     pub fn working(&self) -> bool {
         self.terrain_job.is_some() || self.bvh_job.is_some() || self.bvh_dirty || !self.dirty_chunks.is_empty()

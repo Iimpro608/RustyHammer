@@ -161,6 +161,8 @@ pub struct ShapeDraw {
     pub report: serde_json::Value,
     /// Segment lengths on screen (egui points) for the overlay.
     pub labels: Vec<([f32; 2], String)>,
+    /// How level each segment is and how it turns, the line under its length.
+    pub tilts: Vec<String>,
     /// What the shape will make, for the preview: lines in Source units.
     ghost: Vec<Vec<V3>>,
     drape: Vec<Vec<V3>>,
@@ -192,6 +194,7 @@ impl Default for ShapeDraw {
             last: None,
             report: serde_json::Value::Null,
             labels: Vec::new(),
+            tilts: Vec::new(),
             ghost: Vec::new(),
             drape: Vec::new(),
             pts_px: Vec::new(),
@@ -1728,7 +1731,7 @@ fn info(world: &mut World) -> ActionResult {
         "sel": d.sel.as_ref().map(|(r, s, ids)| json!({"record": r, "what": s.what.code(), "pts": s.pts, "widths": s.widths, "closed": s.closed, "depth": s.depth, "bank": s.bank, "mat": s.mat, "edge": s.edge, "mats": s.mats, "ids": ids, "bands": crate::road::bands_text(&s.bands)})),
         "mats": d.mats,
         "pts_px": d.pts_px,
-        "edit": d.edit.pts, "labels": d.labels, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
+        "edit": d.edit.pts, "labels": d.labels, "tilts": d.tilts, "cur": d.cur, "lengths": d.pts.lengths().iter().map(|x| x.1).collect::<Vec<_>>(),
     }))
 }
 
@@ -2249,6 +2252,7 @@ fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Q
     let (Ok((cam, gt)), Some(ui)) = (cams.single(), ui) else { return };
     let src = if d.armed { d.pts.lengths() } else if d.sel.is_some() { d.edit.lengths() } else {
         d.labels.clear();
+        d.tilts.clear();
         return;
     };
     let zoom = ui.zoom.max(0.1);
@@ -2258,13 +2262,27 @@ fn labels(mut d: ResMut<ShapeDraw>, ui: Option<Res<crate::ui::UiState>>, cams: Q
         .iter()
         .map(|p| cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]))).ok().map(|px| [px.x, px.y]))
         .collect();
-    d.labels = src
+    let n = pts.len();
+    let closed = if d.armed { d.pts.closed && d.pts.finished } else { d.edit.closed && d.edit.finished };
+    let tilt = |i: usize| {
+        if n < 2 {
+            return String::new();
+        }
+        let prev = if i > 0 { Some(pts[i - 1]) } else if closed && n > 2 { Some(pts[n - 1]) } else { None };
+        let g = crate::ui::linelabel::angles(pts[i % n], pts[(i + 1) % n], prev);
+        [crate::ui::linelabel::slope_words(&g), crate::ui::linelabel::plan_words(&g)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    };
+    // a segment whose middle is behind the camera has no label: its words go with it, not to the next one
+    let (labels, tilts): (Vec<_>, Vec<_>) = src
         .iter()
-        .filter_map(|(m, len)| {
+        .enumerate()
+        .filter_map(|(i, (m, len))| {
             let px = cam.world_to_viewport(gt, Vec3::from_array(to_bevy32([m[0] as f32, m[1] as f32, m[2] as f32 + 24.0]))).ok()?;
-            Some(([px.x / zoom, px.y / zoom], format!("{:.1} м", len / crate::populate::METRE as f64)))
+            Some((([px.x / zoom, px.y / zoom], format!("{:.1} м", len / crate::populate::METRE as f64)), tilt(i)))
         })
-        .collect();
+        .unzip();
+    d.labels = labels;
+    d.tilts = tilts;
 }
 
 fn draw(d: Res<ShapeDraw>, mut g: Gizmos<ShapeLines>) {
@@ -2308,15 +2326,16 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
     if !shown {
         return;
     }
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "shape_lengths".into()));
+    let cursor = ctx.pointer_hover_pos();
     for (k, (p, s)) in d.labels.iter().enumerate() {
         if view.is_some_and(|v| !v.shrink(8.0).contains(egui::pos2(p[0], p[1]))) {
             continue;
         }
-        let g = painter.layout_no_wrap(s.clone(), egui::FontId::proportional(13.0), egui::Color32::WHITE);
-        let r = egui::Rect::from_center_size(egui::pos2(p[0], p[1]), g.size() + egui::vec2(10.0, 4.0));
-        painter.rect_filled(r, 4.0, theme::OVER_VIEW);
-        painter.galley(r.min + egui::vec2(5.0, 2.0), g, egui::Color32::WHITE);
+        let s = match d.tilts.get(k).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{s}\n{t}"),
+            None => s.clone(),
+        };
+        let r = crate::ui::linelabel::paint(ctx, "shape_lengths", egui::pos2(p[0], p[1]), s, egui::Color32::WHITE, cursor);
         theme::mark(ctx, format!("shape:len:{k}"), r);
     }
     if !d.armed {

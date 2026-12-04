@@ -148,6 +148,7 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.wall", Group::Build, Cmd::ToolBuild, Icon::BuildWall, "Стена", "{mouse:drag} по земле — стена; {mouse:left} по точкам — цепочка стен", true, "wall"),
     tm("build.floor", Group::Build, Cmd::ToolBuild, Icon::BuildFloor, "Пол", "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник", false, "floor"),
     tm("build.ceiling", Group::Build, Cmd::ToolBuild, Icon::BuildCeiling, "Потолок", "{mouse:left} внутри стен — потолок под их верхом; {mouse:drag} — прямоугольник", false, "ceiling"),
+    t("tool.cut", Group::Build, Cmd::ToolCut, Icon::ToolCut, "Проём / вырез", "Дверь, окно, отверстие или дыра своей формы в стене или любом блоке; как именно — на карточке справа", true, false),
     tm("build.opening", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Проём", "Дверь, окно, арка или ворота в стене или в любом блоке", true, "opening"),
     tm("build.roof", Group::Build, Cmd::ToolBuild, Icon::BuildRoof, "Крыша", "{mouse:left} по комнате — крыша на её стены; две комнаты буквой Г или Т получают одну крышу", true, "roof"),
     tm("build.stairs", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Лестница", "Зажмите {mouse:left} внизу и тяните вверх — прямая лестница на этаж; если тянуть к двери — до её порога", true, "stairs"),
@@ -204,8 +205,44 @@ pub fn def(id: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|d| d.id == id)
 }
 
+/// Rows shown on the strip as one entry: (row, entry). Each keeps its id, command and lit state, so keys,
+/// the command search, lessons and checks that name it go on working; the entry's card picks among them.
+pub static FOLDED: &[(&str, &str)] = &[("build.opening", "tool.cut"), ("tool.hole", "tool.cut"), ("tool.shapecut", "tool.cut")];
+
+/// The entry a row is shown as on the strip: itself unless folded.
+pub fn merged(id: &str) -> &str {
+    FOLDED.iter().find(|f| f.0 == id).map_or(id, |f| f.1)
+}
+
+/// The rows folded into entry `id`.
+pub fn folded_into(id: &str) -> impl Iterator<Item = &'static ToolDef> + '_ {
+    FOLDED.iter().filter(move |f| f.1 == id).filter_map(|f| def(f.0))
+}
+
+/// Tile captions of the folded rows, kept as marks on their entry's tile.
+pub fn alias_marks(id: &str) -> Vec<String> {
+    let mut v: Vec<String> = folded_into(id).map(|d| format!("tool:{}", d.label)).collect();
+    v.dedup();
+    v
+}
+
+/// The strip's rows of a group, folded rows left out.
 pub fn of(group: Group) -> impl Iterator<Item = &'static ToolDef> {
-    TOOLS.iter().filter(move |d| d.group == group)
+    TOOLS.iter().filter(move |d| d.group == group && merged(d.id) == d.id)
+}
+
+/// Every tool of a group one by one, as the guide lists them: the folded rows, not the entry they fold into.
+pub fn each(group: Group) -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS.iter().filter(move |d| d.group == group && !FOLDED.iter().any(|f| f.1 == d.id))
+}
+
+/// Whether the strip's row `d` is lit for the tool in hand: its own row, or one folded into it.
+pub fn lit(d: &ToolDef, tool: &Tool, mode: Option<&str>) -> bool {
+    match holding(tool, mode) {
+        Some(h) => merged(h.id) == d.id,
+        // the frame cut-out has no row of its own: it is a variant of «Проём / вырез»
+        None => d.id == "tool.cut" && *tool == Tool::Cutout,
+    }
 }
 
 /// The tool of a group that has only one.
@@ -218,7 +255,8 @@ pub fn single(group: Group) -> Option<&'static ToolDef> {
 /// Whether «Простой» gives the tool a tile of its own: the first [`SIMPLE_ROW`] simple tools of its group,
 /// as [`row`] lays them out. A tool not on the strip at all counts as shown.
 pub fn in_simple(id: &str) -> bool {
-    let Some(d) = def(id) else { return true };
+    let Some(d) = def(merged(id)) else { return true };
+    let id = d.id;
     of(d.group).filter(|t| t.simple).take(SIMPLE_ROW).any(|t| t.id == id)
 }
 
@@ -342,7 +380,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                 back.push(*d);
             }
         }
-        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == h.id)) {
+        if let Some(i) = holding(tool, mode).and_then(|h| back.iter().position(|d| d.id == merged(h.id))) {
             g.extra.insert(open, back[i].id);
         }
         if let Some(i) = g.extra.get(&open).and_then(|id| back.iter().position(|d| d.id == *id)) {
@@ -361,7 +399,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // fit goes behind «…» instead (a large interface on a small window)
     let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
     let (mut front, mut back) = (front, back);
-    let held_id = holding(tool, mode).map(|h| h.id);
+    let held_id = holding(tool, mode).map(|h| merged(h.id));
     loop {
         let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
         let more = if !back.is_empty() && !g.more { w + 2.0 } else { 0.0 };
@@ -383,11 +421,14 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
-                    let held = holding(tool, mode).map(|h| h.id);
                     for d in shown {
-                        let on = held == Some(d.id);
+                        let on = lit(d, tool, mode);
                         let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
-                        let clicked = ui.allocate_ui(egui::vec2(tile_w(d.label), h), |ui| theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, row_key(d).as_deref())).inner;
+                        let r = ui.allocate_ui(egui::vec2(tile_w(d.label), h), |ui| theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, row_key(d).as_deref()));
+                        for m in alias_marks(d.id) {
+                            theme::mark(ui.ctx(), m, r.response.rect);
+                        }
+                        let clicked = r.inner;
                         if clicked {
                             run.push(d.cmd);
                             g.mode_req = d.mode;

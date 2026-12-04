@@ -261,6 +261,8 @@ icon_table! {
     BuildFloor "build_floor" 18 "Пол";
     BuildCeiling "build_ceiling" 18 "Потолок";
     BuildOpening "build_opening" 18 "Проём, дверь, окно";
+    ToolCut "tool_cut" 18 "Проём / вырез: дверь, окно, отверстие или своя форма";
+    CutFrame "act_cut_frame" 16 "Проём рамкой от угла до угла";
     BuildRoof "build_roof" 18 "Крыша";
     BuildStairs "build_stairs" 18 "Лестница";
     BuildFence "build_fence" 18 "Ограда";

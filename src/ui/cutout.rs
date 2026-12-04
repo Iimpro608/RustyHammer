@@ -247,6 +247,7 @@ pub(crate) fn taken(r: &egui::Response) -> bool {
 /// The tool's card: the shape, the sides of a round one, and the way to cut with a block of one's own.
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    super::cutpick::bar(ui, u, crate::build::Kind::Edit);
     prop::title(ui, "Проём насквозь");
     prop::row(ui, "Форма", "", |ui| {
         let cells: Vec<prop::Cell> = Shape::ALL.iter().map(|s| prop::Cell::new(s.label(), format!("cut:shape:{}", s.code()))).collect();

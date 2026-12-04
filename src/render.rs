@@ -27,6 +27,9 @@ pub struct WfParams {
     /// x: 1 = relief map in tex3, y: detail scale over the base (0 = no detail), z: detail blend factor,
     /// w: shine ($envmap strength, 0 = matte)
     pub extra: Vec4,
+    /// x, y: the base picture scrolls this many widths a second along u and v; z: turns this many degrees a
+    /// second about its middle (own materials' Proxies)
+    pub motion: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]

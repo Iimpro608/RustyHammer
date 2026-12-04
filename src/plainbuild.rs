@@ -1916,11 +1916,17 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     if let Some(v) = vfs.as_deref() {
                         match crate::content::glow::write_beside(&base, v) {
                             Ok(g) if !g.is_empty() => {
-                                let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
+                                let names: Vec<String> = g.iter().filter(|g| !g.material.starts_with("maps/")).map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
                                 st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
                             }
                             Ok(_) => {}
-                            Err(e) => crate::wlog!("свечение своих текстур: {e}"),
+                            Err(e) => {
+                                crate::wlog!("свечение своих текстур: {e}");
+                                let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
+                                let mut s = st.lock().unwrap();
+                                s.lines.push(line.clone());
+                                s.note = Some((line, true));
+                            }
                         }
                     }
                     // removed when dropped, also if the build panics

@@ -516,6 +516,53 @@ pub struct MaterialJob {
     pub shiny: bool,
     /// «Зернистость вблизи»: the game's own fine noise over the picture up close (`$detail`).
     pub grain: bool,
+    /// «Движется»: the picture flows or turns on its face.
+    pub motion: Motion,
+}
+
+/// How a picture moves on its face, the way the game's material proxies move it.
+#[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Motion {
+    #[default]
+    Still,
+    /// TextureScroll: `angle` in degrees of the texture's own axes (0 = along u), `speed` in picture widths a second.
+    Flow { angle: f32, speed: f32 },
+    /// LinearRamp into TextureTransform: degrees a second about the picture's middle.
+    Spin { speed: f32 },
+}
+
+impl Motion {
+    /// Back from the movement a material makes ([`crate::material::parse_motion`]).
+    pub fn of(m: [f32; 3]) -> Motion {
+        if m[2] != 0.0 {
+            Motion::Spin { speed: m[2] }
+        } else {
+            Motion::Flow { angle: m[1].atan2(m[0]).to_degrees().rem_euclid(360.0), speed: m[0].hypot(m[1]) }
+        }
+    }
+
+    /// The material lines and the proxies that move the picture (and its relief map with it).
+    fn vmt(&self, relief: bool) -> (String, String) {
+        let vars: &[&str] = if relief { &["$basetexturetransform", "$bumptransform"] } else { &["$basetexturetransform"] };
+        match *self {
+            Motion::Still => (String::new(), String::new()),
+            Motion::Flow { angle, speed } => {
+                let mut p = String::new();
+                for v in vars {
+                    p += &format!("\t\t\"TextureScroll\"\r\n\t\t{{\r\n\t\t\t\"texturescrollvar\" \"{v}\"\r\n\t\t\t\"texturescrollrate\" \"{speed:.3}\"\r\n\t\t\t\"texturescrollangle\" \"{angle:.1}\"\r\n\t\t}}\r\n");
+                }
+                (String::new(), p)
+            }
+            Motion::Spin { speed } => {
+                let mut p = format!("\t\t\"LinearRamp\"\r\n\t\t{{\r\n\t\t\t\"rate\" \"{speed:.2}\"\r\n\t\t\t\"initialValue\" \"0\"\r\n\t\t\t\"resultVar\" \"$rh_angle\"\r\n\t\t}}\r\n");
+                for v in vars {
+                    p += &format!("\t\t\"TextureTransform\"\r\n\t\t{{\r\n\t\t\t\"rotateVar\" \"$rh_angle\"\r\n\t\t\t\"resultVar\" \"{v}\"\r\n\t\t}}\r\n");
+                }
+                ("\t\"$rh_angle\" \"0\"\r\n".to_string(), p)
+            }
+        }
+    }
 }
 
 /// What the card of an own texture was set to, kept in the pack so the card opens again the same.
@@ -534,6 +581,8 @@ pub struct Look {
     pub shiny: bool,
     #[serde(default)]
     pub grain: bool,
+    #[serde(default)]
+    pub motion: Motion,
     /// The ground's second texture when it is one of the game or the map rather than a picture of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_texture: Option<String>,
@@ -574,6 +623,7 @@ pub fn look_of_vmt(text: &str, material: &str) -> Look {
         relief: get("$bumpmap").map(|_| super::vtf::RELIEF_DEFAULT),
         shiny: get("$envmap").is_some(),
         grain: get("$detail").is_some(),
+        motion: root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"))).and_then(crate::material::parse_motion).map(Motion::of).unwrap_or_default(),
         second_texture: get("$basetexture2").map(|t| normalize(&t)).filter(|t| *t != own_b),
     }
 }
@@ -626,6 +676,7 @@ pub fn load_picture(p: &Path) -> Result<image::RgbaImage, String> {
 
 /// The material's files in the project folder. Returns the paths written.
 pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
+    let _lock = super::library::lock(root)?;
     make_in(root, root, job)
 }
 
@@ -646,6 +697,8 @@ fn make_in(root: &Path, home: &Path, job: &MaterialJob) -> Result<Vec<String>, S
 /// with the old files kept until all of it is there: a picture that does not open or a file Windows will not replace
 /// leaves the old texture as it was. Part files the new look no longer names (relief turned off) go.
 pub fn remake_material(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
+    // another editor on the same library waits: its files and these never mix
+    let _lock = super::library::lock(home)?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     // one folder per job: two editors on one library never share it
     let stage = home.join(".remake").join(format!("{}-{}-{nanos}", job.material.replace('/', "_"), std::process::id()));
@@ -663,7 +716,7 @@ pub fn remake_material(home: &Path, job: &MaterialJob) -> Result<Vec<String>, St
     let stale: Vec<String> = ["_normal", "_b"]
         .iter()
         .map(|p| format!("{}{p}", job.material))
-        .filter(|n| !vmt.contains(&format!("\"{n}\"")) && !home.join(format!("materials/{n}.vmt")).exists())
+        .filter(|n| !vmt.contains(&format!("\"{n}\"")) && owns(home, &job.material, n))
         .map(|n| format!("materials/{n}.vtf"))
         .filter(|r| home.join(r).is_file() && !written.contains(r))
         .collect();
@@ -708,17 +761,26 @@ pub fn remake_material(home: &Path, job: &MaterialJob) -> Result<Vec<String>, St
         Ok(())
     };
     let r = step();
-    if r.is_err() {
+    if let Err(e) = &r {
         for rel in &placed {
             let _ = std::fs::remove_file(home.join(rel));
         }
-        for rel in &aside {
-            let _ = std::fs::rename(old.join(rel), home.join(rel));
+        let stuck: Vec<&String> = aside.iter().filter(|rel| std::fs::rename(old.join(rel), home.join(rel)).is_err()).collect();
+        if !stuck.is_empty() {
+            // the old files stay where they are rather than go with the folder
+            return Err(format!("{e}; прежние файлы текстуры не вернулись на место и лежат в {}", old.display()));
         }
     }
     let _ = std::fs::remove_dir_all(&stage);
     let _ = std::fs::remove_dir(home.join(".remake"));
     r.map(|_| written)
+}
+
+/// The material as it is now names `part` (its relief map or second picture) and no texture of that name exists:
+/// the file is this material's to replace or remove.
+fn owns(home: &Path, material: &str, part: &str) -> bool {
+    !home.join(format!("materials/{part}.vmt")).exists()
+        && std::fs::read_to_string(home.join(format!("materials/{material}.vmt"))).is_ok_and(|t| t.to_ascii_lowercase().contains(&format!("\"{}\"", part.to_ascii_lowercase())))
 }
 
 /// Copies the picture a texture is made from into the pack, unless it is already the kept one or the texture itself
@@ -750,10 +812,16 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
         Ok(())
     };
     let img = load_picture(&job.image)?;
-    let a = super::vtf::encode(&img);
+    let a = super::vtf::encode_as(&img, job.glow && job.usage != Use::Ground);
     let tex_a = job.material.clone();
-    // a part file named like another texture of the pack would overwrite that texture's picture
-    let part_free = |t: &str| if home.join(format!("materials/{t}.vmt")).exists() { Err(format!("имя {t} занято другой текстурой — дайте этой другое название")) } else { Ok(()) };
+    // a part file named like another texture of the pack, or a file this material did not make, is not overwritten
+    let part_free = |t: &str| {
+        if home.join(format!("materials/{t}.vmt")).exists() || (home.join(format!("materials/{t}.vtf")).exists() && !owns(home, &tex_a, t)) {
+            Err(format!("имя {t} занято другой текстурой — дайте этой другое название"))
+        } else {
+            Ok(())
+        }
+    };
     write(&format!("materials/{tex_a}.vtf"), &a.bytes)?;
     // the picture itself, so the card can make the texture again from it rather than from the compressed copy
     keep_source(home, &job.image, &tex_a, &mut write)?;
@@ -810,6 +878,12 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
                 let scale = STICKER_LONG / a.w.max(a.h).max(1) as f64;
                 extra += &format!("\t\"$decal\" \"1\"\r\n\t\"$decalscale\" \"{scale:.4}\"\r\n");
             }
+            // the ground blends by painted alpha and does not move; walls and stickers may
+            let (vars, proxies) = job.motion.vmt(job.usage == Use::Wall && job.relief.is_some());
+            extra += &vars;
+            if !proxies.is_empty() {
+                extra += &format!("\t\"Proxies\"\r\n\t{{\r\n{proxies}\t}}\r\n");
+            }
             format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{tex_a}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n{extra}}}\r\n", job.surface)
         }
     };
@@ -823,7 +897,69 @@ mod tests {
     fn job(dir: &Path, usage: Use) -> MaterialJob {
         let pic = dir.join("pic.png");
         image::RgbaImage::from_fn(96, 64, |x, y| image::Rgba([(x * 2) as u8, (y * 3) as u8, 60, 255])).save(&pic).unwrap();
-        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false }
+        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still }
+    }
+
+    #[test]
+    fn a_picture_inside_the_pack_is_still_kept_and_glow_gets_an_alpha() {
+        let dir = std::env::temp_dir().join(format!("rh_import_keep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/mytex_t")).unwrap();
+        let mut j = job(&dir, Use::Wall);
+        let inside = dir.join("materials/mytex_t/photo.png");
+        std::fs::copy(&j.image, &inside).unwrap();
+        j.image = inside.clone();
+        j.glow = true;
+        make_material(&dir, &j).unwrap();
+        assert_eq!(std::fs::read(dir.join("sources/mytex_t/stone.png")).unwrap(), std::fs::read(&inside).unwrap());
+        let vtf = std::fs::read(dir.join("materials/mytex_t/stone.vtf")).unwrap();
+        // DXT5: the game masks $selfillum by the alpha and drops the glow of a texture without one
+        assert_eq!(u32::from_le_bytes(vtf[52..56].try_into().unwrap()), 15);
+
+        // a stray relief map the material never named is not taken over
+        std::fs::write(dir.join("materials/mytex_t/stone_normal.vtf"), b"not ours").unwrap();
+        j.image = remake_source(&dir, "mytex_t/stone").unwrap();
+        j.relief = Some(2.0);
+        assert!(remake_material(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/stone_normal.vtf")).unwrap(), b"not ours");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_moving_picture_is_written_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("rh_import_motion_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut j = job(&dir, Use::Wall);
+        j.relief = Some(2.0);
+        j.motion = Motion::Flow { angle: 90.0, speed: 0.25 };
+        make_material(&dir, &j).unwrap();
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        // the relief moves with the picture, or the bumps would slide off the bricks
+        for v in ["$basetexturetransform", "$bumptransform"] {
+            assert!(vmt.contains(&format!("\"texturescrollvar\" \"{v}\"")), "{vmt}");
+        }
+        let d = crate::kv::parse(&vmt);
+        let m = crate::material::parse_motion(d[0].block("proxies").unwrap()).unwrap();
+        assert!(m[0].abs() < 1e-4 && (m[1] - 0.25).abs() < 1e-4 && m[2] == 0.0, "{m:?}");
+        let back = look_of_vmt(&vmt, &j.material).motion;
+        let Motion::Flow { angle, speed } = back else { panic!("{back:?}") };
+        assert!((angle - 90.0).abs() < 0.01 && (speed - 0.25).abs() < 1e-4);
+
+        j.relief = None;
+        j.motion = Motion::Spin { speed: -45.0 };
+        make_material(&dir, &j).unwrap();
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
+        assert!(vmt.contains("\"$rh_angle\" \"0\"") && !vmt.contains("$bumptransform"), "{vmt}");
+        assert_eq!(look_of_vmt(&vmt, &j.material).motion, Motion::Spin { speed: -45.0 });
+
+        // the ground blends by painted alpha: it stays still whatever the job says
+        let mut g = job(&dir, Use::Ground);
+        g.material = "mytex_t/field".into();
+        g.motion = Motion::Spin { speed: 30.0 };
+        make_material(&dir, &g).unwrap();
+        assert!(!std::fs::read_to_string(dir.join("materials/mytex_t/field.vmt")).unwrap().contains("Proxies"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -877,7 +1013,7 @@ mod tests {
         assert_eq!(src, dir.join("sources/mytex_t/stone.png"));
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(dir.join("pic.png")).unwrap());
         let plain = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
-        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, second_texture: None });
+        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, second_texture: None });
 
         // relief and glow on, from the kept picture
         j.image = src.clone();

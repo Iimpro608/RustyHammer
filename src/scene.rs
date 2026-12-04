@@ -133,6 +133,8 @@ pub struct MatCpu {
     pub shine: f32,
     /// `$selfillum`: lit by itself.
     pub glow: bool,
+    /// Picture widths a second along u and v and degrees a second about its middle; zero = still.
+    pub motion: [f32; 3],
 }
 
 /// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
@@ -854,6 +856,8 @@ pub fn build_assets(
                 d.detail = None;
                 d.shine = 0.0;
                 d.selfillum = false;
+                // a moving stock material (water, conveyors) would keep the view drawing every frame
+                d.motion = None;
             }
             tick(prog, 1);
             (n.clone(), d)
@@ -963,6 +967,7 @@ pub fn build_assets(
                 detail,
                 shine: d.shine,
                 glow: d.selfillum,
+                motion: d.motion.unwrap_or_default(),
             },
         ));
     }

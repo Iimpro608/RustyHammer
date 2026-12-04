@@ -29,6 +29,31 @@ pub struct MatDesc {
     pub shine: f32,
     /// `$selfillum`: the picture lights itself where its alpha is opaque (all of it without an alpha).
     pub selfillum: bool,
+    /// How the base picture moves (TextureScroll, or a LinearRamp turning it through TextureTransform):
+    /// texture widths a second along u and v, and degrees a second about its middle.
+    pub motion: Option<[f32; 3]>,
+}
+
+/// The movement of `$basetexturetransform` the material's proxies make, in the forms the editor writes and the
+/// usual hand-made ones: a scroll at a rate and angle, or a turn at a steady rate.
+pub fn parse_motion(proxies: &Node) -> Option<[f32; 3]> {
+    let num = |n: &Node, k: &str| n.get(k).and_then(|v| v.trim().parse::<f32>().ok());
+    let is_base = |v: Option<&str>| v.is_some_and(|v| v.trim().eq_ignore_ascii_case("$basetexturetransform"));
+    let mut m = [0.0f32; 3];
+    for p in proxies.children() {
+        if p.key.eq_ignore_ascii_case("texturescroll") && is_base(p.get("texturescrollvar")) {
+            let rate = num(p, "texturescrollrate").unwrap_or(0.0);
+            let angle = num(p, "texturescrollangle").unwrap_or(0.0).to_radians();
+            m[0] += rate * angle.cos();
+            m[1] += rate * angle.sin();
+        }
+        if p.key.eq_ignore_ascii_case("texturetransform") && is_base(p.get("resultvar")) {
+            let Some(var) = p.get("rotatevar").map(|v| v.trim().to_ascii_lowercase()) else { continue };
+            let ramp = proxies.children().iter().find(|r| r.key.eq_ignore_ascii_case("linearramp") && r.get("resultvar").is_some_and(|v| v.trim().eq_ignore_ascii_case(&var)));
+            m[2] += ramp.and_then(|r| num(r, "rate")).unwrap_or(0.0);
+        }
+    }
+    (m != [0.0; 3] && m.iter().all(|v| v.is_finite())).then_some(m)
 }
 
 /// Shaders the engine draws without lighting.
@@ -274,6 +299,7 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
     }
     d.selfillum = lit_surface && is_true(get("$selfillum"));
+    d.motion = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies")).and_then(parse_motion);
     d
 }
 

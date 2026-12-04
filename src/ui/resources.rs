@@ -14,7 +14,7 @@ use super::theme::{self, ACCENT, TEXT_DIM};
 use super::{Tool, UiState};
 use crate::actions::{Action, Actions};
 use crate::catalog::Catalog;
-use crate::content::import::{Clear, SURFACES, Second, Use};
+use crate::content::import::{Clear, Motion, SURFACES, Second, Use};
 use crate::content::{self, Kind};
 use crate::editor::Selection;
 use crate::icons::{self, Icon};
@@ -587,6 +587,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 };
                 let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text(tip);
                 theme::mark(ui.ctx(), "card:glow", r.rect);
+                motion_choice(ui, &mut edit.motion);
             }
             if edit.usage == Use::Wall {
                 ui.add_space(4.0);
@@ -710,7 +711,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            let looks = (c.relief, c.depth, c.shiny, c.grain) != (edit.relief, edit.depth, edit.shiny, edit.grain);
+            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion);
             if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
@@ -723,6 +724,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.depth = edit.depth;
                 c.shiny = edit.shiny;
                 c.grain = edit.grain;
+                c.motion = edit.motion;
                 c.error = None;
             }
         }
@@ -734,6 +736,69 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         push(&mut actions, json!({"cmd": "assets", "op": "cancel", "id": card.id}));
     }
     Ok(())
+}
+
+/// «Движется» of the card. The directions are as the picture is seen on a wall laid the usual way; the numbers
+/// are those of the game's proxies (Motion).
+fn motion_choice(ui: &mut egui::Ui, m: &mut Motion) {
+    ui.add_space(6.0);
+    ui.label("Движется");
+    ui.horizontal_wrapped(|ui| {
+        for (code, label, tip, to) in [
+            ("still", "Стоит", "Картинка не движется", Motion::Still),
+            ("flow", "Течёт", "Картинка всё время сдвигается в одну сторону: вода в канале, лава, лента конвейера, бегущая строка", Motion::Flow { angle: 180.0, speed: 0.2 }),
+            ("spin", "Крутится", "Картинка поворачивается вокруг своей середины: вентилятор, водоворот, мельница", Motion::Spin { speed: -60.0 }),
+        ] {
+            let on = std::mem::discriminant(m) == std::mem::discriminant(&to);
+            let r = ui.radio(on, label).on_hover_text(tip);
+            theme::mark(ui.ctx(), format!("card:motion:{code}"), r.rect);
+            if r.clicked() && !on {
+                *m = to;
+            }
+        }
+    });
+    let speed_row = |ui: &mut egui::Ui, v: &mut f32, range: std::ops::RangeInclusive<f32>| {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(theme::faint("медленно"));
+            let s = ui.add(egui::Slider::new(v, range).logarithmic(true).show_value(false));
+            theme::mark(ui.ctx(), "card:motion:speed", s.rect);
+            ui.label(theme::faint("быстро"));
+        });
+    };
+    match m {
+        Motion::Still => {}
+        Motion::Flow { angle, speed } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0);
+                // a scroll moves the texture matrix: the picture is seen going the other way
+                for (a, code, label) in [(180.0, "right", "вправо"), (0.0, "left", "влево"), (90.0, "up", "вверх"), (270.0, "down", "вниз")] {
+                    let r = ui.radio((*angle - a).abs() < 0.5, label);
+                    theme::mark(ui.ctx(), format!("card:motion:{code}"), r.rect);
+                    if r.clicked() {
+                        *angle = a;
+                    }
+                }
+            });
+            speed_row(ui, speed, 0.02..=1.0);
+        }
+        Motion::Spin { speed } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0);
+                // turning the texture matrix one way turns the picture the other
+                for (cw, code, label) in [(true, "cw", "по часовой"), (false, "ccw", "против часовой")] {
+                    let r = ui.radio((*speed < 0.0) == cw, label);
+                    theme::mark(ui.ctx(), format!("card:motion:{code}"), r.rect);
+                    if r.clicked() {
+                        *speed = if cw { -speed.abs() } else { speed.abs() };
+                    }
+                }
+            });
+            let mut v = speed.abs();
+            speed_row(ui, &mut v, 10.0..=360.0);
+            *speed = v.copysign(*speed);
+        }
+    }
 }
 
 fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {

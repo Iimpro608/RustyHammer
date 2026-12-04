@@ -79,6 +79,26 @@ pub fn is_door(class: &str, model: &str) -> bool {
     }
 }
 
+/// Whether a model placed into a wall gets its opening by itself: a door or a window, by its class or by the
+/// name of its file. Anything else (a crate, a lamp, a shelf against a wall) leaves the wall alone; it can still
+/// be given one on purpose with «Под модель».
+pub fn opens(class: &str, model: &str) -> bool {
+    let m = model.to_ascii_lowercase();
+    let name = m.rsplit('/').next().unwrap_or(&m);
+    is_door(class, model) || name.contains("window") || name.contains("door")
+}
+
+/// Whether the model's box stands square to the wall: its sides along or across it. A box at a slant would
+/// need a crooked hole, which is refused instead.
+pub fn square(f: &Frame, pts: &[V3; 8]) -> bool {
+    let mut us: Vec<f64> = pts.iter().map(|p| f.uv(*p)[0]).collect();
+    us.sort_by(f64::total_cmp);
+    let (lo, hi) = (us[0], us[7]);
+    us.iter().all(|u| (u - lo).abs() < 0.25 || (u - hi).abs() < 0.25)
+}
+
+const SLANT: &str = "Модель стоит к стене наискось — поверните её ровно вдоль или поперёк стены, тогда проём прорежется";
+
 /// The eight corners of a model's box (its own space, Bevy axes) placed by `tf`, in Source coordinates.
 pub fn corners(tf: &Transform, min: Vec3, max: Vec3) -> [V3; 8] {
     let m = tf.to_matrix();
@@ -136,6 +156,10 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
         }
         // the face the model stands out of is the front
         let f = if (w0 + w1) / 2.0 < (f.front + f.back) / 2.0 { cutout::frame_of(text, [-f.n[0], -f.n[1], 0.0]).unwrap_or(f) } else { f };
+        if !square(&f, pts) {
+            why = Some(SLANT.into());
+            continue;
+        }
         let Some((wlo, whi, _)) = cutout::extent(b, ed, id, &f) else { continue };
         let (a, c) = hole_for(&f, pts, door, wlo[1]);
         if c[0] - a[0] > whi[0] - wlo[0] - 2.0 * cutout::MIN_SIZE + 0.5 {
@@ -378,7 +402,17 @@ pub fn cut_with(world: &mut World, id: u64, e: &Ent) -> Result<Option<serde_json
         (cut.plan(b, ed)?, cut)
     };
     let (plan, cut) = plan;
-    apply(world, plan, vec![(id, Some(e.clone()))], "Модель с проёмом")?;
+    // a door leaf put into its doorway opens on use in the game, the way «Строить» hangs its doors
+    let mut e = e.clone();
+    if door && !e.class().eq_ignore_ascii_case("prop_door_rotating") {
+        e.set("classname", "prop_door_rotating".to_string());
+        for (k, v) in crate::build::leaf::DOOR_KEYS {
+            if e.get(k).is_none() {
+                e.set(k, v.to_string());
+            }
+        }
+    }
+    apply(world, plan, vec![(id, Some(e))], "Модель с проёмом")?;
     let s = cut.size();
     Ok(Some(serde_json::json!({"brush": cut.brush, "lo": cut.lo, "hi": cut.hi, "size": s, "normal": cut.frame.n})))
 }
@@ -417,7 +451,9 @@ pub fn follow(world: &mut World, mut seen: Local<Option<u64>>) {
         *o = None;
     }
     let Some((label, changes)) = last else { return };
-    if OWN.contains(&label.as_str()) {
+    // working together, a step may be someone else's, already with its blocks: cutting here again would part
+    // the copies of the map
+    if OWN.contains(&label.as_str()) || crate::collab::client::active(world) {
         return;
     }
     for c in changes {
@@ -439,6 +475,10 @@ pub fn follow(world: &mut World, mut seen: Local<Option<u64>>) {
             let (w0, w1) = span(new.iter().map(|p| dot(w.frame.n, *p)));
             if !pushed(w0, w1, w.frame.front, w.frame.back) {
                 set_offer(Offer { brush, hole: k, text: format!("{} вынесена из стены, проём остался. Заделать его?", if door { "Дверь" } else { "Модель" }) });
+                continue;
+            }
+            if !square(&w.frame, &new) {
+                set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", SLANT.to_lowercase()) });
                 continue;
             }
             let (a, z) = hole_for(&w.frame, &new, door, w.bottom);
@@ -523,6 +563,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut crate::ui::UiState) {
 
 /// «Под модель»: the model under the pointer gets its opening, or the reason it cannot.
 pub fn click(world: &mut World) {
+    if crate::collab::client::viewer(world) {
+        crate::collab::client::viewer_refusal(world);
+        return;
+    }
     let ids = world.resource::<crate::ui::UiState>().overlay.hover.clone();
     let id = ids.into_iter().find(|i| world.resource::<Editor>().doc.get(*i).is_some_and(|e| model_of(e).is_some()));
     let said = match id {

@@ -76,7 +76,8 @@ def audit(e, where):
     e.settle(4)
     t = e.ui().get('texts') or {}
     card = e.rect('card:view')
-    inside = lambda r: card and r and r[0] < card[2] and card[0] < r[2] and r[1] < card[3] and card[1] < r[3]
+    # a text whose middle is in the card: the strip over the 3D view ends at the card's edge and is not the card's
+    inside = lambda r: card and r and card[0] <= (r[0] + r[2]) / 2 <= card[2] and card[1] <= (r[1] + r[3]) / 2 <= card[3]
     cut = [c['text'] for c in t.get('cut') or [] if inside(c.get('rect'))]
     over = [f"{o['a']} / {o['b']}" for o in t.get('overlap') or [] if inside(o.get('a_rect'))]
     check(not cut and not over, f'{where}: no text of the card cut or overlapping at {scale} ({cut[:3]} {over[:3]})')

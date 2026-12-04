@@ -8268,6 +8268,7 @@
 "Замена привязана к материалу, а не к месту на модели. В другой окраске на этом месте может оказаться другой материал — тогда замена там не видна.": "A replacement belongs to a material, not to a spot on the model. In another skin that spot may have another material — then the replacement does not show there.",
 "Вернуть свой": "Restore own",
 "у модели нет всех её файлов": "the model is missing some of its files",
-"у этой части модели имя, которое нельзя заменить": "this part of the model has a name that cannot be replaced"
+"у этой части модели имя, которое нельзя заменить": "this part of the model has a name that cannot be replaced",
+"У {} моделей заменены материалы, но эта карта собирается своей программой — в игре они будут со своими материалами.": "{0} models have replaced materials, but this map is built by its own program — in the game they keep their own materials."
 }
 }

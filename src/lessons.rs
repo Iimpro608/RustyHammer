@@ -1607,7 +1607,9 @@ pub fn check(world: &mut World) {
         let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
         let left = world.resource::<Lessons>().rebuild.as_ref().map(|r| r.1.clone());
         let fresh = left.is_none_or(|old| old.is_none() || world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone()) != old);
-        if open && loaded && fresh && world.get_resource::<crate::editor::Editor>().is_some() {
+        // the setup builds on the ground: a house placed before the ground probe is ready finds no ground
+        let ground = world.get_resource::<crate::brushes::Brushes>().is_none_or(|b| b.ground_ready());
+        if open && loaded && fresh && ground && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
             l.ended = None;

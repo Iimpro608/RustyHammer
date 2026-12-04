@@ -50,6 +50,11 @@ try:
     for _ in range(3):
         for path, key, n in ((WFM, 'wf', wf_changes), (SMALL, 'small', small_changes)):
             ctrl_tab()
+            if key == 'wf' and not times['wf']:
+                # over a second: the window has to say it is busy, not look frozen
+                mid = ed.call(cmd='tabs', op='state')
+                ed.shot('switching_to_wf')
+                check(mid.get('loading'), 'while Widows Field loads the editor says so')
             s, wall = on_screen(path)
             ed.settle(4)
             sw = ed.call(cmd='tabs', op='state').get('last_switch_s')

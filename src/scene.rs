@@ -125,7 +125,16 @@ pub struct MatCpu {
     pub multiply2: bool,
     /// `$nofog`: fog passes it by.
     pub nofog: bool,
+    /// Texture key of the relief map (ends in [`LINEAR`]).
+    pub bump: Option<String>,
+    /// Detail texture key, scale and blend factor.
+    pub detail: Option<(String, f32, f32)>,
+    /// Reflection strength, 0 = matte.
+    pub shine: f32,
 }
+
+/// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
+pub const LINEAR: &str = "\u{1}lin";
 
 pub struct MeshCpu {
     pub pos: Vec<[f32; 3]>,
@@ -835,7 +844,14 @@ pub fn build_assets(
     let descs: Vec<(String, MatDesc)> = mat_names
         .par_iter()
         .map(|n| {
-            let d = material::resolve(vfs, n);
+            let mut d = material::resolve(vfs, n);
+            // relief, detail and shine only on the person's own materials: on every game material they would
+            // double the textures a big map loads, and the stock look is what the view was tuned to
+            if !material::is_own(vfs, n) {
+                d.bump = None;
+                d.detail = None;
+                d.shine = 0.0;
+            }
             tick(prog, 1);
             (n.clone(), d)
         })
@@ -845,7 +861,8 @@ pub fn build_assets(
 
     let mut tex_paths: HashSet<String> = HashSet::new();
     for (_, d) in &descs {
-        for b in [&d.base, &d.base2].into_iter().flatten() {
+        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}"));
+        for b in [d.base.as_ref(), d.base2.as_ref(), bump.as_ref(), d.detail.as_ref().map(|x| &x.0)].into_iter().flatten() {
             if !have_tex.contains(b) {
                 tex_paths.insert(b.clone());
             }
@@ -864,10 +881,11 @@ pub fn build_assets(
     let tex_loaded: Vec<(String, TexRes)> = tex_paths
         .par_iter()
         .map(|p| {
-            let r = match vfs.read(p) {
+            let linear = p.ends_with(LINEAR);
+            let r = match vfs.read(p.trim_end_matches(LINEAR)) {
                 None => TexRes::Missing,
                 Some(b) => match texture::load(&b) {
-                    Ok(t) => TexRes::Ok(t),
+                    Ok(t) => TexRes::Ok(texture::TexData { linear, ..t }),
                     Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
                     Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
                 },
@@ -890,7 +908,7 @@ pub fn build_assets(
             }
             TexRes::Missing => st.textures_missing.push(p),
             TexRes::Bad(e) => {
-                if let Some(b) = vfs.read(&p) {
+                if let Some(b) = vfs.read(p.trim_end_matches(LINEAR)) {
                     if let Some(sz) = texture::header_size(&b) {
                         out.tex_sizes.insert(p.clone(), sz);
                     }
@@ -922,9 +940,24 @@ pub fn build_assets(
             _ => TexRef::Checker,
         };
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
+        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}")).filter(|b| tex_ok.contains(b));
+        let detail = d.detail.clone().filter(|x| tex_ok.contains(&x.0));
         out.materials.push((
             name.clone(),
-            MatCpu { tex1, tex2, tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha], mode, xf1: d.xf1.unwrap_or(IDENT), xf2: d.xf2.unwrap_or(IDENT), unlit: material::is_unlit(d), multiply2: d.multiply2, nofog: d.nofog },
+            MatCpu {
+                tex1,
+                tex2,
+                tint: [d.tint[0], d.tint[1], d.tint[2], d.alpha],
+                mode,
+                xf1: d.xf1.unwrap_or(IDENT),
+                xf2: d.xf2.unwrap_or(IDENT),
+                unlit: material::is_unlit(d),
+                multiply2: d.multiply2,
+                nofog: d.nofog,
+                bump,
+                detail,
+                shine: d.shine,
+            },
         ));
     }
 
@@ -1022,6 +1055,7 @@ pub fn checker() -> TexData {
         mip_count: 1,
         data,
         src_format: source_vtf::ImageFormat::Rgba8888,
+        linear: false,
     }
 }
 

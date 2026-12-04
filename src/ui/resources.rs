@@ -522,7 +522,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         ui.add_space(8.0);
         // only the choices scroll: «Создать» stays in sight on a small window
         let body = (theme::work_rect().height() - 300.0).max(160.0);
-        egui::ScrollArea::vertical().id_salt("card_body").max_height(body).auto_shrink([false, true]).show(ui, |ui| {
+        let scroll = egui::ScrollArea::vertical().id_salt("card_body").max_height(body).auto_shrink([false, true]).show(ui, |ui| {
             ui.label("Для чего");
             ui.horizontal_wrapped(|ui| {
                 for (u, code, label, tip) in [
@@ -577,6 +577,26 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 ui.add_space(4.0);
                 let r = ui.checkbox(&mut edit.glow, "Светится в темноте").on_hover_text("Картинка видна и без ламп: светящееся окно, вывеска. Сама вокруг не светит — для этого поставьте рядом лампу");
                 theme::mark(ui.ctx(), "card:glow", r.rect);
+            }
+            if edit.usage == Use::Wall {
+                ui.add_space(4.0);
+                let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
+                theme::mark(ui.ctx(), "card:relief", r.rect);
+                if edit.relief {
+                    ui.horizontal(|ui| {
+                        ui.add_space(24.0);
+                        ui.label(theme::faint("мелко"));
+                        let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
+                        theme::mark(ui.ctx(), "card:depth", s.rect);
+                        ui.label(theme::faint("глубоко"));
+                    });
+                }
+                let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
+                theme::mark(ui.ctx(), "card:shiny", r.rect);
+            }
+            if edit.usage != Use::Sticker {
+                let r = ui.checkbox(&mut edit.grain, "Зернистость вблизи").on_hover_text("Вплотную картинка не расплывается в гладкое пятно: поверх неё видна мелкая зернистость, как у настоящего камня или земли");
+                theme::mark(ui.ctx(), "card:grain", r.rect);
             }
             if edit.usage == Use::Ground {
                 ui.add_space(8.0);
@@ -657,6 +677,8 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 }
             });
         });
+        // the part of the choices in sight: a choice outside it has a mark but no click lands on it
+        theme::mark(ui.ctx(), "card:body", scroll.inner_rect);
         if let Some(e) = &card.error {
             ui.colored_label(theme::ERROR, e);
         }
@@ -678,7 +700,8 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            if c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
+            let looks = (c.relief, c.depth, c.shiny, c.grain) != (edit.relief, edit.depth, edit.shiny, edit.grain);
+            if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
                 c.second = edit.second;
@@ -686,6 +709,10 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.fit = edit.fit;
                 c.clear = edit.clear;
                 c.glow = edit.glow;
+                c.relief = edit.relief;
+                c.depth = edit.depth;
+                c.shiny = edit.shiny;
+                c.grain = edit.grain;
                 c.error = None;
             }
         }

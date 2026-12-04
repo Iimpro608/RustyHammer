@@ -24,6 +24,9 @@ pub struct WfParams {
     pub xf2a: Vec4,
     pub xf2b: Vec4,
     pub flags: Vec4,
+    /// x: 1 = relief map in tex3, y: detail scale over the base (0 = no detail), z: detail blend factor,
+    /// w: shine ($envmap strength, 0 = matte)
+    pub extra: Vec4,
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
@@ -45,6 +48,14 @@ pub struct WfMaterial {
     /// The build areas the view dims around (cordon.rs), the same for every material.
     #[storage(8, read_only)]
     pub dim: Handle<bevy::render::storage::ShaderBuffer>,
+    /// Relief (normal) map, uploaded linear; white when the material has none.
+    #[texture(9)]
+    #[sampler(10)]
+    pub tex3: Handle<Image>,
+    /// Detail texture ($detail); white when none.
+    #[texture(11)]
+    #[sampler(12)]
+    pub tex4: Handle<Image>,
     pub mode: AlphaMode,
 }
 
@@ -84,13 +95,17 @@ pub fn sampler() -> ImageSampler {
 }
 
 pub fn make_image(t: TexData) -> Image {
-    let fmt = match t.format {
-        GpuFormat::Bc1 => TextureFormat::Bc1RgbaUnormSrgb,
-        GpuFormat::Bc2 => TextureFormat::Bc2RgbaUnormSrgb,
-        GpuFormat::Bc3 => TextureFormat::Bc3RgbaUnormSrgb,
-        GpuFormat::Bc4 => TextureFormat::Bc4RUnorm,
-        GpuFormat::Bc5 => TextureFormat::Bc5RgUnorm,
-        GpuFormat::Rgba8 => TextureFormat::Rgba8UnormSrgb,
+    let fmt = match (t.format, t.linear) {
+        (GpuFormat::Bc1, false) => TextureFormat::Bc1RgbaUnormSrgb,
+        (GpuFormat::Bc1, true) => TextureFormat::Bc1RgbaUnorm,
+        (GpuFormat::Bc2, false) => TextureFormat::Bc2RgbaUnormSrgb,
+        (GpuFormat::Bc2, true) => TextureFormat::Bc2RgbaUnorm,
+        (GpuFormat::Bc3, false) => TextureFormat::Bc3RgbaUnormSrgb,
+        (GpuFormat::Bc3, true) => TextureFormat::Bc3RgbaUnorm,
+        (GpuFormat::Bc4, _) => TextureFormat::Bc4RUnorm,
+        (GpuFormat::Bc5, _) => TextureFormat::Bc5RgUnorm,
+        (GpuFormat::Rgba8, false) => TextureFormat::Rgba8UnormSrgb,
+        (GpuFormat::Rgba8, true) => TextureFormat::Rgba8Unorm,
     };
     let mut img = Image::new_uninit(
         Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },

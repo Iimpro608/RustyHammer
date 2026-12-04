@@ -13,6 +13,8 @@ struct WfParams {
     // x: alpha-test cutoff (0 = off, -0.5 blended, -2 additive), y: 1 = textured, z: 1 = two-texture blend,
     // 2 = multiplied, w: 1 = unlit material, 2 = unlit and $nofog, -1 = lit and $nofog
     flags: vec4<f32>,
+    // x: 1 = relief map in t3, y: detail scale (0 = none), z: detail blend factor, w: shine
+    extra: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -20,6 +22,10 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(2) var s1: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(3) var t2: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(4) var s2: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(9) var t3: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(10) var s3: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(11) var t4: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(12) var s4: sampler;
 // light data shared by every map material, laid out by lit.rs (flat f32 addressing)
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
@@ -231,6 +237,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let uv2 = vec2<f32>(dot(p.xf2a.xyz, uv), dot(p.xf2b.xyz, uv));
     var c = textureSample(t1, s1, uv1);
     let c2 = textureSample(t2, s2, uv2);
+    // every sample and derivative before the first discard: they need all four pixels of a quad
+    let relief = textureSample(t3, s3, uv1).rgb * 2.0 - vec3<f32>(1.0);
+    let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+    let dp1 = dpdx(in.world_position.xyz);
+    let dp2 = dpdy(in.world_position.xyz);
+    let duv1 = dpdx(uv1);
+    let duv2 = dpdy(uv1);
     if (p.flags.y < 0.5) {
         c = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
@@ -242,13 +255,26 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         c = vec4<f32>(mix(c.rgb, c2.rgb, clamp(in.color.a, 0.0, 1.0)), c.a);
     }
 #endif
+    if (p.extra.y > 0.0) {
+        // $detailblendmode 0: base × 2 × detail in gamma space, faded by the blend factor
+        let twice = pow(2.0 * pow(det, vec3<f32>(1.0 / 2.2)), vec3<f32>(2.2));
+        c = vec4<f32>(c.rgb * mix(vec3<f32>(1.0), twice, p.extra.z), c.a);
+    }
     c = c * p.tint;
     if (p.flags.x > 0.0 && c.a < p.flags.x) {
         discard;
     }
-    var n = normalize(in.world_normal);
-    if (!front) {
-        n = -n;
+    let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
+    var n = n_geo;
+    if (p.extra.x > 0.5) {
+        // tangent frame from the screen-space change of position and texture coordinates: red along the
+        // texture's u, green along its v (down the picture), as the game's normal maps store them
+        let dp2perp = cross(dp2, n_geo);
+        let dp1perp = cross(n_geo, dp1);
+        let tu = dp2perp * duv1.x + dp1perp * duv2.x;
+        let tv = dp2perp * duv1.y + dp1perp * duv2.y;
+        let inv = inverseSqrt(max(max(dot(tu, tu), dot(tv, tv)), 1e-20));
+        n = normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(relief.z, 0.05));
     }
     let sky = 0.5 + 0.5 * n.y;
     let flag = lights.ambient_color.a;
@@ -285,6 +311,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
                 let layer = floor(in.uv_b.x);
                 light = textureSampleLevel(lm_tex, lm_smp, vec2<f32>(in.uv_b.x - layer, in.uv_b.y), i32(layer), 0.0).rgb;
                 baked = true;
+                if (p.extra.x > 0.5) {
+                    // the lightmap holds no direction: shade the relief against light from above and in front
+                    let ld = normalize(n_geo + vec3<f32>(0.0, 1.2, 0.0));
+                    let rf = (0.45 + 0.55 * max(dot(n, ld), 0.0)) / (0.45 + 0.55 * max(dot(n_geo, ld), 0.0));
+                    light = light * clamp(rf, 0.4, 1.6);
+                }
             }
 #endif
             if (!baked && tag > 0u) {
@@ -337,6 +369,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             light = vec3<f32>(1.0);
         }
         out = vec4<f32>(c.rgb * light, c.a);
+    }
+    if (p.extra.w > 0.0 && overlay < 0.5) {
+        // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,
+        // as bright as the light on the surface, stronger at a grazing look
+        let eye = normalize(view.world_position - in.world_position.xyz);
+        let r = reflect(-eye, n);
+        let fres = 0.2 + 0.8 * pow(1.0 - max(dot(n, eye), 0.0), 4.0);
+        let around = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.75, 0.82, 0.92), clamp(0.5 + 0.5 * r.y, 0.0, 1.0));
+        let level = min(dot(light, vec3<f32>(0.3333)), 2.0);
+        out = vec4<f32>(out.rgb + around * level * p.extra.w * fres, out.a);
     }
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG

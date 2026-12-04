@@ -571,6 +571,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                         (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
                         (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
                         (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
+                        (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
                     ] {
                         let on = edit.usage == u;
                         let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
@@ -599,7 +600,10 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                     }
                 });
             }
-            if edit.usage != Use::Ground {
+            if edit.usage == Use::Sky {
+                sky_note(ui, &card);
+            }
+            if matches!(edit.usage, Use::Wall | Use::Sticker) {
                 if card.alpha {
                     ui.add_space(6.0);
                     ui.label("Прозрачные места картинки");
@@ -647,7 +651,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
                 theme::mark(ui.ctx(), "card:shiny", r.rect);
             }
-            if edit.usage != Use::Sticker {
+            if matches!(edit.usage, Use::Wall | Use::Ground) {
                 let r = ui.checkbox(&mut edit.grain, "Зернистость вблизи").on_hover_text("Вплотную картинка не расплывается в гладкое пятно: поверх неё видна мелкая зернистость, как у настоящего камня или земли");
                 theme::mark(ui.ctx(), "card:grain", r.rect);
             }
@@ -695,6 +699,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 });
             }
             ui.add_space(8.0);
+            if edit.usage != Use::Sky {
             ui.horizontal(|ui| {
                 ui.label("Звук шагов");
                 let cur = SURFACES.iter().find(|(k, _)| *k == edit.surface).map(|(_, r)| *r).unwrap_or("камень");
@@ -707,6 +712,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 });
                 theme::mark(ui.ctx(), "card:surface", c.response.rect);
             });
+            }
             ui.add_space(6.0);
             egui::CollapsingHeader::new("Картинка из генератора по описанию").id_salt("card_ai").show(ui, |ui| {
                 ui.add(
@@ -783,6 +789,22 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         push(&mut actions, json!({"cmd": "assets", "op": "cancel", "id": card.id}));
     }
     Ok(())
+}
+
+/// What the sky is made from, and in plain words when the picture will not make a good one.
+fn sky_note(ui: &mut egui::Ui, card: &content::Card) {
+    ui.add_space(6.0);
+    if card.sides.len() == 6 {
+        let names: Vec<String> = card.sides.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+        ui.add(egui::Label::new(format!("Шесть сторон неба: {}", names.join(", "))).wrap());
+    } else if card.size.is_some() && !content::is_panorama(card.size) {
+        let (w, h) = card.size.unwrap_or_default();
+        let r = ui.add(egui::Label::new(egui::RichText::new(format!("Картинка {w}×{h} — не снимок «360°»: для неба нужна вдвое шире своей высоты и не меньше 1024 точек. Эта растянется по кругу и будет мутной.")).color(theme::WARN)).wrap());
+        theme::mark(ui.ctx(), "card:sky:warn", r.rect);
+    } else {
+        ui.label("Снимок «360°»: середина картинки будет на востоке карты, верх — над головой.");
+    }
+    ui.add(egui::Label::new(theme::faint("Небо окружит всю карту: в окне видно сразу, в игре — после сборки. Солнце и свет неба настраиваются в «Мир».")).wrap());
 }
 
 /// «Одна анимация»: whether the frames play, their pace and what they add to the map.

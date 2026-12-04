@@ -144,6 +144,13 @@ pub struct Card {
     /// Said on the card in warning colour: where a copied picture comes from when not every player has it.
     pub note: Option<String>,
     pub anim: CardAnim,
+    /// «Небо» from six pictures dropped together, in [`import::SKY_SIDES`] order; empty: the picture is a panorama.
+    pub sides: Vec<PathBuf>,
+}
+
+/// A picture that looks like a panorama shot all round: twice as wide as high, and big enough to be one.
+pub fn is_panorama(size: Option<(u32, u32)>) -> bool {
+    size.is_some_and(|(w, h)| w >= 1024 && h > 0 && (w as f32 / h as f32 - 2.0).abs() < 0.1)
 }
 
 /// «Одна анимация» of a card.
@@ -511,6 +518,12 @@ pub fn refs(doc: &crate::doc::Doc) -> Refs {
     if let Some(d) = doc.world_key("detailmaterial").filter(|d| !d.trim().is_empty()) {
         r.materials.entry(normalize(&d)).or_default();
     }
+    // the sky's six faces go with the map when they are the editor's to pack
+    if let Some(sky) = doc.world_key("skyname").filter(|s| !s.trim().is_empty()) {
+        for suf in import::SKY_SIDES {
+            r.materials.entry(normalize(&format!("skybox/{}{suf}", sky.trim()))).or_default();
+        }
+    }
     r
 }
 
@@ -738,9 +751,29 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     for (n, why) in &plan.refused {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
-    let cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
+    let mut cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
+    // six pictures named by the sides of a sky are one sky: one card for them all
+    let sides: Vec<Option<usize>> = plan.images.iter().map(|p| p.file_stem().and_then(|s| import::side_of(&s.to_string_lossy()))).collect();
+    let sky = plan.images.len() == 6 && (0..6).all(|k| sides.iter().filter(|s| **s == Some(k)).count() == 1);
+    if sky {
+        let mut ordered = vec![PathBuf::new(); 6];
+        for (p, s) in plan.images.iter().zip(&sides) {
+            ordered[s.unwrap()] = p.clone();
+        }
+        let mut s = shared();
+        let keep = s.cards.iter().find(|c| c.image == ordered[1] && cards.contains(&c.id)).map(|c| c.id);
+        s.cards.retain(|c| !cards.contains(&c.id) || Some(c.id) == keep);
+        if let Some(c) = s.cards.iter_mut().find(|c| Some(c.id) == keep) {
+            c.usage = Use::Sky;
+            c.sides = ordered;
+            // «nebo ft» is named after the sky, not its side
+            let t = c.title.clone();
+            c.title = t.rsplit_once(' ').map(|(a, _)| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(t);
+        }
+        cards.retain(|id| Some(*id) == keep);
+    }
     // several pictures at once may be the frames of one animation: the first card offers it, in name order
-    if (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
+    if !sky && (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
         let mut all = plan.images.clone();
         all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
         let mut s = shared();
@@ -787,18 +820,21 @@ fn new_card(image: PathBuf) -> u64 {
     let mut s = shared();
     s.next_card += 1;
     let id = s.next_card;
+    // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
+    // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
+    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
+    let lower = title.to_lowercase();
     let usage = if s.sticker_next {
         Use::Sticker
+    } else if is_panorama(size) || ["небо", "sky", "панорам", "panorama"].iter().any(|w| lower.contains(w)) {
+        Use::Sky
     } else if import::guess_surface(&title, Use::Wall) == "grass" {
         Use::Ground
     } else {
         Use::Wall
     };
     let surface = import::guess_surface(&title, usage).to_string();
-    // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
-    // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
-    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() } });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new() });
     crate::bg::spawn(move || {
         send_done(card_info(id, &image));
     });
@@ -835,6 +871,9 @@ pub fn can_edit(material: &str) -> bool {
 fn edit_own(material: &str) -> Result<Value, String> {
     let m = normalize(material).trim_start_matches("materials/").to_string();
     let pack = editable(&m).ok_or("Это не своя текстура: изменить можно только сделанную из картинки")?;
+    if m.starts_with("skybox/") {
+        return Err("Небо меняется целиком: перетащите картинку в окно ещё раз и выберите «Небо»".into());
+    }
     if MAKING.lock().unwrap().contains(&m) {
         return Err("Эта текстура ещё делается".into());
     }
@@ -884,6 +923,7 @@ fn edit_own(material: &str) -> Result<Value, String> {
             editing: Some(m.clone()),
             copy_of: look.copy_of.clone(),
             tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
+            sides: Vec::new(),
             anim: CardAnim { frames: kept.clone(), group: Vec::new(), in_file: 1, on: look.fps.is_some(), fps: look.fps.unwrap_or(ANIM_FPS) },
             note: if from_own {
                 Some("Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string())
@@ -989,6 +1029,7 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
             tone: recolor::Tone::default(),
             note,
             anim: CardAnim::default(),
+            sides: Vec::new(),
         });
         id
     };
@@ -1040,6 +1081,14 @@ fn redraw_material(world: &mut World, m: &str) {
 /// Materials whose files a worker is writing now.
 static MAKING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
+/// The sky last asked for and the map's sky at that moment. A sky that finishes later than a newer one, or after the
+/// sky was changed by hand, is made but not put on the map.
+static SKY_ASKED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+
+fn map_sky(world: &World) -> Option<String> {
+    world.get_resource::<Editor>().and_then(|ed| ed.doc.world_key("skyname").map(|s| s.to_string()))
+}
+
 /// A material name not taken yet in the project, the library, the game, the pack folder itself (it may be switched
 /// off) or by a card still being made.
 fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
@@ -1060,6 +1109,28 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
             || PARTS[1..].iter().any(|p| m.strip_suffix(p).is_some_and(|b| used(b)))
             || making.iter().any(|x| PARTS.iter().any(|p| *x == format!("{m}{p}") || m == format!("{x}{p}")))
     };
+    while taken(&m) {
+        m = format!("{base}_{k}");
+        k += 1;
+    }
+    m
+}
+
+/// A sky name not taken yet: the engine reads `skybox/<name>ft` and the other five, flat in that folder.
+fn free_sky(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
+    let base = format!("skybox/{}_{}", own.replace('/', "_"), import::slug(title));
+    let making = MAKING.lock().unwrap();
+    let taken = |m: &str| {
+        making.contains(m)
+            || import::SKY_SIDES.iter().any(|s| {
+                ["vmt", "vtf"].iter().any(|e| {
+                    let f = format!("materials/{m}{s}.{e}");
+                    vfs.exists(&f) || dir.join(&f).exists()
+                })
+            })
+    };
+    let mut m = base.clone();
+    let mut k = 2;
     while taken(&m) {
         m = format!("{base}_{k}");
         k += 1;
@@ -1107,12 +1178,16 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let own = if card.usage == Use::Sticker { format!("overlays/{folder}") } else { folder };
     let material = match &card.editing {
         Some(m) => m.clone(),
+        None if card.usage == Use::Sky => free_sky(&vfs, &pack.dir, &own, &card.title),
         None => free_material(&vfs, &pack.dir, &own, &card.title),
     };
     MAKING.lock().unwrap().insert(material.clone());
+    if card.usage == Use::Sky {
+        *SKY_ASKED.lock().unwrap() = Some((material.clone(), map_sky(world)));
+    }
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, anim: card.anim.job().filter(|_| card.usage != Use::Ground), copy: None };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, sides: card.sides.clone(), anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)), copy: None };
     let mut job = job;
     if card.copy_of.is_some() && card.editing.is_some() {
         // a copy made before keeps its own material text: the game it came from may be switched off since
@@ -1138,7 +1213,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
                 let result = if card.editing.is_some() { import::remake_held(&root, &job) } else { import::make_held(&root, &job) };
                 let noted = match &result {
                     Ok(files) => {
-                        let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
+                        let m = if job.usage == Use::Sky { job.material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
                         library::note_held(&root, &m, note)
                     }
                     Err(_) => Ok(()),
@@ -1170,7 +1245,8 @@ fn finished(world: &mut World) {
                 MAKING.lock().unwrap().remove(&material);
                 match result {
                     Ok(files) => {
-                        let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
+                        // a sky is six materials named after it
+                        let m = if card.usage == Use::Sky { material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
                         if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
@@ -1552,6 +1628,25 @@ fn used_packs(packs: &[library::Pack], u: &Usage, named: &BTreeSet<String>, old:
 fn after_made(world: &mut World, card: &Card, material: &str) -> String {
     match card.usage {
         Use::Ground => "она в «Красить» у земли".into(),
+        Use::Sky => {
+            let name = material.trim_start_matches("skybox/").to_string();
+            if let Some(mut w) = world.get_resource_mut::<crate::world::WorldUi>() {
+                w.skies = None;
+            }
+            let latest = SKY_ASKED.lock().unwrap().as_ref().is_some_and(|(m, was)| m == material && *was == map_sky(world));
+            if !latest {
+                return "небо карты не менялось: выбрать его — «Мир» → «Сменить небо…»".to_string();
+            }
+            if !library::get(library::MINE).is_some_and(|p| p.m.on) {
+                return "набор «Мои текстуры» выключен — включите его в «Ресурсы», тогда небо можно выбрать в «Мир»".to_string();
+            }
+            // seen at once, as a sky picked in «Мир», even where the flat view had the sky off
+            crate::env::show_weather(world);
+            match crate::editor::apply_world_key(world, "Своё небо", "skyname", name) {
+                Ok(_) => crate::cmds::fill("это теперь небо карты, в игре — после сборки (отменить — {key:edit.undo})"),
+                Err(e) => format!("небо карты не сменилось: {e}"),
+            }
+        }
         Use::Sticker => {
             if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
                 u.decal.material = material.to_string();
@@ -1900,7 +1995,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
         })
         .collect();
     json!({

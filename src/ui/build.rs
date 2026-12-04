@@ -173,10 +173,26 @@ fn crenel_row(ui: &mut egui::Ui, b: &mut BuildUi) {
     toggle_row(ui, "Зубцы", tip, "crenel", &mut b.crenel, Some(("crenel_h", &mut b.crenel_h, &[(16.0, None), (24.0, None), (32.0, None)])));
 }
 
-/// «Цоколь» with its height.
+/// «Цоколь» with its height and its edge: flush with the walls or standing out. The switch stays a switch:
+/// lessons tick it off by its mark.
 fn plinth_row(ui: &mut egui::Ui, b: &mut BuildUi) {
-    let tip = "Каменное основание под стенами на голой земле: верх над самой высокой землёй, низ под самой низкой, пол не тонет и щелей нет. Без него стены режут грани земли, и швов карты уходит вчетверо больше.";
+    let tip = "Основание под стенами на голой земле: верх над самой высокой землёй, низ под самой низкой, пол не тонет и щелей нет. Без него стены режут грани земли, и швов карты уходит вчетверо больше.";
     toggle_row(ui, "Цоколь", tip, "plinth", &mut b.plinth, Some(("plinth_h", &mut b.plinth_h, &[(8.0, None), (16.0, None)])));
+    let on = b.plinth;
+    prop::row(ui, "Край", "Где край цоколя: вровень со стенами или шире них", |ui| {
+        prop::dependent(ui, on, |ui| {
+            let cells = [
+                prop::Cell::new("Вровень со стенами", "build:plinth_edge:flush").tip("Цоколь не шире стен: снаружи стена просто продолжается вниз до земли"),
+                prop::Cell::new(format!("Выступает на {}", metres_short(crate::build::plinth::LEDGE)), "build:plinth_edge:out").tip("Цоколь шире стен: вокруг дома виден бортик"),
+            ];
+            if let Some(k) = prop::choice(ui, "plinth_edge", &cells, Some(b.plinth_out as usize)) {
+                b.plinth_out = k == 1;
+            }
+        });
+    });
+    if !on {
+        prop::note(ui, "Без цоколя стены уходят прямо в землю: на склоне снизу могут остаться щели, а карте нужно больше швов.");
+    }
 }
 
 /// A small plan of a house: its outline split into rooms, with the front door marked.
@@ -246,6 +262,8 @@ fn house_card(ui: &mut egui::Ui, b: &mut BuildUi) {
     prop::section(ui, "Вид");
     chips(ui, "Крыша", "roof", &mut b.roof_shape, &crate::build::roof::SHAPES.iter().map(|s| s.1).collect::<Vec<_>>());
     prop::toggle(ui, "Двери и ставни", "В проёмы встанут модели двери и ставней", "build:house_leaf", &mut b.house_leaf);
+    prop::section(ui, "Низ");
+    plinth_row(ui, b);
     prop::note(ui, crate::cmds::fill("Нажмите {mouse:left} — дом встанет целиком, одним шагом; {key:edit.undo} убирает его. R поворачивает дверь в другую сторону. Потом любую стену, проём или крышу меняет «Править»."));
 }
 
@@ -447,8 +465,21 @@ fn material_rows(ui: &mut egui::Ui, b: &mut BuildUi, f: &mut FaceUi, vfs: Option
     if matches!(view, Kind::Wall | Kind::Room | Kind::Tower | Kind::Arch | Kind::House) {
         material_row(ui, b, f, vfs, Slot::Out, "Снаружи", "Лицевая сторона: справа, если смотреть вдоль стены от начала к концу");
         material_row(ui, b, f, vfs, Slot::In, "Внутри", "Сторона слева; у комнаты — внутри");
-        if if editing { has_found } else { b.plinth } {
+        if editing && has_found {
             material_row(ui, b, f, vfs, Slot::Stone, "Цоколь", "Кладка цоколя; верх — как у фундамента");
+        } else if !editing && b.plinth {
+            prop::row(ui, "Цоколь", "Из чего цоколь новой постройки", |ui| {
+                let cells = [
+                    prop::Cell::new("Как стены", "build:plinth_mat:same").tip("Цоколь того же материала, что стены снаружи"),
+                    prop::Cell::new("Свой", "build:plinth_mat:own").tip("Выбрать материал цоколя отдельно"),
+                ];
+                if let Some(k) = prop::choice(ui, "plinth_mat", &cells, Some(b.plinth_own as usize)) {
+                    b.plinth_own = k == 1;
+                }
+            });
+            if b.plinth_own {
+                material_row(ui, b, f, vfs, Slot::Stone, "Кладка", "Бока цоколя; верх — как у фундамента");
+            }
         }
     }
     if !matches!(view, Kind::Wall | Kind::Roof | Kind::Arch) && !site {

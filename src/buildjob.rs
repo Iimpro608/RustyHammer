@@ -546,6 +546,16 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     }
     let own = crate::content::shared().root.clone().filter(|d| d.is_dir());
     let (pid, state) = spawn(&python, &script, &args, own.as_deref())?;
+    // the generator's own build knows nothing of «Материалы модели»
+    {
+        let swapped = world.resource::<Editor>().doc.points().filter(|(_, e)| !crate::slots::keys_of(e).is_empty()).count();
+        if swapped > 0 {
+            let ru = format!("У {swapped} моделей заменены материалы, но эта карта собирается своей программой — в игре они будут со своими материалами.");
+            let mut s = state.lock().unwrap();
+            s.lines.push(format!("внимание: {ru}"));
+            s.notes.push(ru);
+        }
+    }
     // ground or water dug under the map's floor is lost in the game; this flow cannot lower the floor
     {
         let (text, st) = (world.resource::<Editor>().doc.render(), state.clone());

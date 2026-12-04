@@ -70,7 +70,8 @@ pub struct EntRoot {
 
 #[derive(Component, Clone, PartialEq, Debug)]
 pub enum Kind {
-    Model { path: String, skin: usize },
+    /// `mats`: materials drawn in place of the model's own textures («Материалы модели»).
+    Model { path: String, skin: usize, mats: Vec<crate::slots::Swap> },
     Marker([u8; 3]),
 }
 
@@ -387,7 +388,11 @@ fn marker_color(e: &Ent) -> [u8; 3] {
 
 pub fn kind_of(e: &Ent) -> Kind {
     match prop_model(e).or_else(|| crate::things::world_model(e)) {
-        Some(path) => Kind::Model { path, skin: e.get("skin").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as usize },
+        Some(path) => Kind::Model {
+            path,
+            skin: e.get("skin").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0).max(0) as usize,
+            mats: crate::slots::swaps(e),
+        },
         None => Kind::Marker(marker_color(e)),
     }
 }
@@ -395,24 +400,38 @@ pub fn kind_of(e: &Ent) -> Kind {
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
-    spawn_model_with(world, path, skin, (tf, Visibility::default()), layers)
+    spawn_model_with(world, path, skin, &[], (tf, Visibility::default()), layers)
 }
 
 /// [`spawn_model`] with the root's own components given at once, so the root is not moved between
-/// archetypes as they are added one by one.
-fn spawn_model_with(world: &mut World, path: &str, skin: usize, root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
+/// archetypes as they are added one by one. `swaps` put other materials on the parts of some textures.
+fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::slots::Swap], root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
     world.resource_scope(|world, mut lib: Mut<Lib>| {
+        let mut over: Vec<(usize, Handle<WfMaterial>)> = Vec::new();
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 world.resource_scope(|_, mut mats: Mut<Assets<WfMaterial>>| {
                     lib.ensure(&[path.to_string()], &mut images, &mut meshes, &mut mats);
+                    // a swap made for another state of the model is not drawn: the build leaves it out too
+                    let fit: Vec<&crate::slots::Swap> = swaps.iter().filter(|s| crate::slots::fits(s, &lib.models[path].info.textures)).collect();
+                    for s in fit {
+                        let h = lib.model_material(&s.mat, &mut images, &mut meshes, &mut mats);
+                        over.push((s.index, h));
+                    }
                 })
             })
         });
-        let parts: Vec<_> = lib.models[path]
+        let rt = &lib.models[path];
+        let parts: Vec<_> = rt
             .parts
             .iter()
-            .map(|(m, aabb, skins)| (m.clone(), *aabb, skins.get(skin).or_else(|| skins.first()).cloned().unwrap()))
+            .enumerate()
+            .map(|(i, (m, aabb, skins))| {
+                let tex = rt.info.part_tex.get(i).and_then(|t| t.get(skin).or_else(|| t.first())).copied();
+                let own = skins.get(skin).or_else(|| skins.first()).cloned().unwrap();
+                let mat = tex.and_then(|t| over.iter().find(|(k, _)| *k == t)).map(|(_, h)| h.clone()).unwrap_or(own);
+                (m.clone(), *aabb, mat)
+            })
             .collect();
         let root = world.spawn(root).id();
         if let Some(l) = &layers {
@@ -434,7 +453,7 @@ fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
     let bundle = (tf, vis, EntRoot { id }, kind.clone());
     let root = match &kind {
-        Kind::Model { path, skin } => spawn_model_with(world, path, *skin, bundle, None),
+        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, bundle, None),
         // drawn as icons over the view; the pick box stands in for the body
         Kind::Marker(_) => world.spawn(bundle).id(),
     };

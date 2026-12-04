@@ -417,7 +417,7 @@ fn metres(u: f64) -> String {
 }
 
 /// Finds the map's ground and sky boxes again, reusing the per-brush parse.
-fn found(world: &mut World) -> Found {
+pub(crate) fn found(world: &mut World) -> Found {
     let mut cache = std::mem::take(&mut world.resource_mut::<SizeUi>().cache);
     let f = bounds::find(&world.resource::<Editor>().doc, &mut cache);
     world.resource_mut::<SizeUi>().cache = cache;

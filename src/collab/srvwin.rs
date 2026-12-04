@@ -118,34 +118,29 @@ fn draw(world: &mut World) {
         return;
     }
     let Some(ctx) = context(world) else { return };
+    let area = theme::work_rect().intersect(ctx.viewport_rect());
     world.resource_scope(|world, mut w: Mut<Windows>| {
-        if let Some(j) = &mut w.journal && !j.show(world, &ctx) {
+        if let Some(j) = &mut w.journal && !j.show(world, &ctx, area) {
             w.journal = None;
         }
         if let Some(a) = &mut w.admin {
             let open = world.resource_scope(|world, mut c: Mut<Collab>| {
-                a.show(&mut c, &world.resource::<crate::ui::UiState>().icons, &ctx)
+                a.show(&mut c, &world.resource::<crate::ui::UiState>().icons, &ctx, area)
             });
             if !open { w.admin = None; }
         }
     });
 }
 
-fn window<'a>(ctx: &egui::Context, title: &'a str, id: &str, width: f32) -> egui::Window<'a> {
-    let area = theme::work_rect().intersect(ctx.viewport_rect());
+fn window<'a>(area: egui::Rect, title: &'a str, id: &str, width: f32) -> egui::Window<'a> {
     let width = width.min(area.width() - 24.0);
     egui::Window::new(title).id(egui::Id::new(id))
         .collapsible(false).resizable(false)
         .default_width(width).min_width(width).max_width(width)
-        .max_height((area.height() - 52.0).max(80.0))
+        // Offer the full work height even after a short reply. Short lists still shrink to their rows.
+        .min_height(area.height())
         .default_pos(area.center_top() + egui::vec2(-width * 0.5, 8.0))
         .constrain_to(area)
-}
-
-// A non-resizable window sizes to last frame's content, so a list that grows after a reply
-// would stay squeezed into the old height without a floor here.
-fn list_floor(ctx: &egui::Context) -> f32 {
-    (theme::work_rect().intersect(ctx.viewport_rect()).height() - 200.0).clamp(120.0, 600.0)
 }
 
 fn mark(ui: &egui::Ui, name: &str, r: egui::Response) -> egui::Response {
@@ -396,16 +391,21 @@ impl Journal {
         crate::actions::focus_ids(world, &ids).map(|_| ()).map_err(|_| "Не удалось показать место на карте".into())
     }
 
-    fn show(&mut self, world: &World, ctx: &egui::Context) -> bool {
+    fn show(&mut self, world: &World, ctx: &egui::Context, area: egui::Rect) -> bool {
         let c = world.resource::<Collab>();
         let sel = selected(world);
         let doc = map(world);
         let today = time::local(SystemTime::now());
         let mut open = true;
-        window(ctx, "Кто что сделал", "together_journal", 420.0).show(ctx, |ui| {
+        window(area, "Кто что сделал", "together_journal", 420.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if button(ui, "journal:refresh", "Обновить").clicked() { self.reload(); }
                 open = !button(ui, "journal:close", "Закрыть").clicked();
+                if self.more && self.rows.len() < MAX_ROWS && self.waiting.is_none() && self.next.is_none()
+                    && button(ui, "journal:more", "Показать раньше").clicked()
+                    && let Some((&n, _)) = self.rows.first_key_value() {
+                    self.next = Some(Page::Before(n));
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 let mut changed = false;
@@ -434,7 +434,7 @@ impl Journal {
                 if changed { self.reload(); }
             });
             if let Some(s) = &self.note { ui.label(theme::dim(s)); }
-            egui::ScrollArea::vertical().auto_shrink([false, true]).min_scrolled_height(list_floor(ui.ctx())).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).min_scrolled_height(0.0).show(ui, |ui| {
                 if self.waiting.is_some() || self.next.is_some() { loading(ui); }
                 else if self.rows.is_empty() && self.note.is_none() {
                     ui.label(match (self.who.is_some(), self.thing.is_some()) {
@@ -476,10 +476,6 @@ impl Journal {
                 if picked.is_some() { self.pick = picked; }
                 if self.more && self.rows.len() == MAX_ROWS {
                     ui.label(theme::dim(format!("Показаны последние {MAX_ROWS} правок")));
-                } else if self.more && self.waiting.is_none() && self.next.is_none()
-                    && button(ui, "journal:more", "Показать раньше").clicked()
-                    && let Some((&n, _)) = self.rows.first_key_value() {
-                    self.next = Some(Page::Before(n));
                 }
             });
         });
@@ -533,9 +529,9 @@ impl Admin {
         }
     }
 
-    fn show(&mut self, c: &mut Collab, icons: &IconSet, ctx: &egui::Context) -> bool {
+    fn show(&mut self, c: &mut Collab, icons: &IconSet, ctx: &egui::Context, area: egui::Rect) -> bool {
         let mut open = true;
-        window(ctx, "Люди сервера", "together_admin", 520.0).show(ctx, |ui| {
+        window(area, "Люди сервера", "together_admin", 520.0).show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if button(ui, "admin:refresh", "Обновить").clicked() {
                     self.note = None;
@@ -548,55 +544,56 @@ impl Admin {
                 self.code = Some(code);
                 self.copied = false;
             }
-            let page = if self.code.is_some() { "code" } else if self.confirm.is_some() { "confirm" } else { "people" };
-            egui::ScrollArea::vertical().id_salt(page).auto_shrink([false, true]).min_scrolled_height(list_floor(ui.ctx())).show(ui, |ui| {
-                if self.code.is_none() && let Some((ok, text)) = &self.note {
-                    let line = egui::RichText::new(text);
-                    ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).wrap());
-                }
-                if self.code.is_some() {
-                    self.invite_box(ui);
-                } else if self.confirm.is_some() {
-                    self.confirmation(ui);
-                } else {
-                    ui.add_enabled_ui(self.busy.is_none(), |ui| {
-                        theme::section(ui, "Пригласить");
-                        ui.horizontal_wrapped(|ui| {
-                            role_combo(ui, "admin:invite:role", &mut self.invite_role);
-                            let b = theme::chip(ui, icons, Some(Icon::Invite), "Создать приглашение", None, false);
-                            if mark(ui, "admin:invite:go", b).clicked() {
-                                self.act = Some(AdminAct::Invite { role: self.invite_role });
-                            }
-                        });
-                        let Some(people) = &c.people else {
-                            if let Some(sent) = c.people_pending() {
-                                if sent.elapsed() < REPLY_WAIT { loading(ui); } else { ui.label(theme::dim(RETRY)); }
-                            }
-                            return;
-                        };
-                        if !people.invites.is_empty() {
-                            theme::section(ui, "Открытые приглашения");
-                            for (k, inv) in people.invites.iter().enumerate() {
-                                let row = ui.make_persistent_id(("invite", &inv.hint));
-                                ui.scope_builder(egui::UiBuilder::new().id(row), |ui| ui.horizontal_wrapped(|ui| {
-                                    ui.monospace(format!("{}…", inv.hint));
-                                    ui.label(inv.role.word());
-                                    if let Some(user) = &inv.for_user { ui.label(format!("для {user}")); }
-                                    if let Some(t) = stamp(inv.expires) { ui.label(theme::dim(format!("до {}", day(t)))); }
-                                    if button(ui, &format!("admin:invite:cancel:{k}"), "Отменить").clicked() {
-                                        self.act = Some(AdminAct::CancelInvite { hint: inv.hint.clone() });
-                                    }
-                                }));
-                            }
+            if self.code.is_some() {
+                self.invite_box(ui);
+                return;
+            }
+            if let Some((ok, text)) = &self.note {
+                let line = egui::RichText::new(text);
+                ui.add(egui::Label::new(if *ok { line } else { line.color(theme::WARN) }).wrap());
+            }
+            if self.confirm.is_some() {
+                self.confirmation(ui);
+                return;
+            }
+            ui.add_enabled_ui(self.busy.is_none(), |ui| {
+                theme::section(ui, "Пригласить");
+                ui.horizontal_wrapped(|ui| {
+                    role_combo(ui, "admin:invite:role", &mut self.invite_role);
+                    let b = theme::chip(ui, icons, Some(Icon::Invite), "Создать приглашение", None, false);
+                    if mark(ui, "admin:invite:go", b).clicked() {
+                        self.act = Some(AdminAct::Invite { role: self.invite_role });
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("people").auto_shrink([false, true]).min_scrolled_height(0.0).show(ui, |ui| {
+                    let Some(people) = &c.people else {
+                        if let Some(sent) = c.people_pending() {
+                            if sent.elapsed() < REPLY_WAIT { loading(ui); } else { ui.label(theme::dim(RETRY)); }
                         }
-                        theme::section(ui, "Люди");
-                        if people.users.is_empty() { ui.label(theme::dim("Пока никого нет")); }
-                        for (k, u) in people.users.iter().enumerate() {
-                            ui.push_id(("user", &u.name), |ui| self.person(ui, c, k, u));
-                            ui.separator();
+                        return;
+                    };
+                    theme::section(ui, "Люди");
+                    if people.users.is_empty() { ui.label(theme::dim("Пока никого нет")); }
+                    for (k, u) in people.users.iter().enumerate() {
+                        ui.push_id(("user", &u.name), |ui| self.person(ui, c, k, u));
+                        ui.separator();
+                    }
+                    if !people.invites.is_empty() {
+                        theme::section(ui, "Открытые приглашения");
+                        for (k, inv) in people.invites.iter().enumerate() {
+                            let row = ui.make_persistent_id(("invite", &inv.hint));
+                            ui.scope_builder(egui::UiBuilder::new().id(row), |ui| ui.horizontal_wrapped(|ui| {
+                                ui.monospace(format!("{}…", inv.hint));
+                                ui.label(inv.role.word());
+                                if let Some(user) = &inv.for_user { ui.label(format!("для {user}")); }
+                                if let Some(t) = stamp(inv.expires) { ui.label(theme::dim(format!("до {}", day(t)))); }
+                                if button(ui, &format!("admin:invite:cancel:{k}"), "Отменить").clicked() {
+                                    self.act = Some(AdminAct::CancelInvite { hint: inv.hint.clone() });
+                                }
+                            }));
                         }
-                    });
-                }
+                    }
+                });
             });
         });
         open
@@ -614,8 +611,6 @@ impl Admin {
             ui.strong(&u.name);
             if myself { ui.label(theme::dim("(вы)")); }
             if u.blocked { ui.colored_label(theme::WARN, "заблокирован"); }
-        });
-        ui.horizontal_wrapped(|ui| {
             let seen = if u.online { "сейчас здесь".into() }
                 else if u.last_seen == 0 { "ещё не входил(а)".into() }
                 else { stamp(u.last_seen).map(|t| format!("был(а) {}", when(t, None))).unwrap_or_default() };
@@ -815,7 +810,7 @@ mod tests {
             for _ in 0..2 {
                 ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |_| {
                     theme::take_marks(&ctx);
-                    admin.show(&mut world.resource_mut::<Collab>(), &icons, &ctx);
+                    admin.show(&mut world.resource_mut::<Collab>(), &icons, &ctx, rect);
                 }).textures_delta.clear();
             }
         };
@@ -867,10 +862,57 @@ mod tests {
     }
 
     #[test]
+    fn both_people_fit_after_dismissing_the_invitation_at_each_scale() {
+        use super::super::proto::{InviteInfo, People};
+
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            theme::setup(&ctx);
+            let icons = crate::icons::load(&ctx);
+            let (input, work) = super::super::srvui::layout_input(scale);
+            let mut c = Collab::default();
+            c.name = "Аня".into();
+            c.people = Some(People {
+                users: [("Аня", Role::Owner), ("Боря", Role::Editor)].into_iter().map(|(name, role)| UserInfo {
+                    name: name.into(), role, online: true, blocked: false, last_seen: 0, changes: 1,
+                }).collect(),
+                invites: vec![InviteInfo { hint: "ABC".into(), role: Role::Editor, for_user: None, expires: 1_700_000_000 }],
+            });
+            let message = "Приглашение («Редактор») действует 7 дней, один раз";
+            c.admin_codes.push_back((message.into(), "TEST-CODE".into()));
+            let mut admin = Admin { note: Some((true, message.into())), ..Default::default() };
+            let mut frame = |events| {
+                let raw = egui::RawInput { events, ..input.clone() };
+                ctx.run_ui(raw, |_| {
+                    theme::take_marks(&ctx);
+                    admin.show(&mut c, &icons, &ctx, work);
+                }).textures_delta.clear();
+            };
+            for _ in 0..3 { frame(vec![]); }
+            let pos = theme::marked(&ctx, "admin:invite:done").unwrap().center();
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            for _ in 0..3 { frame(vec![]); }
+            assert!(admin.code.is_none(), "{scale}");
+            let window = ctx.memory(|m| m.area_rect("together_admin")).unwrap();
+            assert!(work.expand(0.5).contains_rect(window), "{scale} {window:?}");
+            for mark in ["admin:refresh", "admin:close", "admin:invite:role", "admin:invite:go",
+                "admin:role:0", "admin:revert:0", "admin:role:1", "admin:revert:1"] {
+                let rect = theme::marked(&ctx, mark).unwrap_or_else(|| panic!("{scale} {mark}"));
+                assert!(work.contains_rect(rect) && rect.height() >= ctx.global_style().spacing.interact_size.y - 1.0,
+                    "{scale} {mark} {rect:?}");
+            }
+        }
+    }
+
+    #[test]
     fn long_lists_scroll_within_the_window_at_each_scale() {
         let mut world = World::new();
         let mut c = Collab::default();
-        let mut j = Journal::default();
+        let mut j = Journal { thing: Some(1), more: true, ..Default::default() };
         let mut a = Admin::default();
         let mut people = super::super::proto::People::default();
         for seq in 1..=40 {
@@ -887,21 +929,26 @@ mod tests {
             let ctx = egui::Context::default();
             theme::setup(&ctx);
             let icons = crate::icons::load(&ctx);
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0) / scale);
+            let (input, work) = super::super::srvui::layout_input(scale);
             for _ in 0..3 {
-                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+                ctx.run_ui(input.clone(), |_| {
                     theme::take_marks(&ctx);
-                    j.show(&world, &ctx);
-                    a.show(&mut world.resource_mut::<Collab>(), &icons, &ctx);
+                    j.show(&world, &ctx, work);
+                    a.show(&mut world.resource_mut::<Collab>(), &icons, &ctx, work);
                 }).textures_delta.clear();
             }
             for (id, limit) in [("together_journal", 420.0), ("together_admin", 520.0)] {
                 let rect = ctx.memory(|m| m.area_rect(egui::Id::new(id))).unwrap();
-                assert!(screen.contains_rect(rect) && rect.width() <= limit + 1.0, "{scale} {id} {rect:?}");
+                assert!(work.expand(0.5).contains_rect(rect) && rect.width() <= limit + 1.0, "{scale} {id} {rect:?}");
+                assert!((rect.height() - work.height()).abs() < 1.0, "{scale} {id} {rect:?}");
             }
-            for mark in ["journal:thing:0:0", "admin:invite:go", "admin:role:0"] {
-                assert!(theme::marked(&ctx, mark).is_some(), "{scale} {mark}");
+            for mark in ["journal:refresh", "journal:close", "journal:more", "journal:who", "journal:thing",
+                "admin:invite:go", "admin:role:0"] {
+                let rect = theme::marked(&ctx, mark).unwrap_or_else(|| panic!("{scale} {mark}"));
+                assert!(work.contains_rect(rect) && rect.height() >= ctx.global_style().spacing.interact_size.y - 1.0,
+                    "{scale} {mark} {rect:?}");
             }
+            assert!(work.contains_rect(theme::marked(&ctx, "journal:thing:0:0").unwrap()));
             assert!(theme::marked(&ctx, "journal:thing:39:0").is_none());
             assert!(theme::marked(&ctx, "admin:role:39").is_none());
         }

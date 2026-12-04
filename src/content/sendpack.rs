@@ -321,6 +321,26 @@ pub fn plan(vfs: &Vfs, bsp: &Path, map_name: &str) -> Result<Plan, String> {
     Ok(w.plan)
 }
 
+/// What things of a map need that not every player has, from their names in the map: models, materials,
+/// sounds (under sound/), the sky. Files every player has (the game's own) are left out; `missing` are files
+/// needed and found nowhere here.
+pub fn closure(vfs: &Vfs, models: &[String], materials: &[String], sounds: &[String], sky: Option<&str>) -> (Vec<Item>, Vec<Gap>) {
+    let mut w = Walk { vfs, pak: HashSet::new(), pak_vmt: BTreeMap::new(), pak_mdl: BTreeMap::new(), seen: HashSet::new(), plan: Plan::default() };
+    for m in models {
+        w.model(m, "модель");
+    }
+    for m in materials {
+        w.material(m, "материал", 0);
+    }
+    for s in sounds {
+        w.file(&format!("sound/{s}"), "звук", true);
+    }
+    if let Some(s) = sky.filter(|s| !s.trim().is_empty()) {
+        w.sky(s.trim());
+    }
+    (w.plan.items, w.plan.missing)
+}
+
 fn holds_name(data: &[u8], name: &str) -> bool {
     let n = name.as_bytes();
     data.windows(n.len() + 1).any(|w| &w[..n.len()] == n && w[n.len()] == 0)

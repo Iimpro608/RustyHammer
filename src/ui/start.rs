@@ -277,12 +277,14 @@ fn action_button(ui: &mut egui::Ui, set: &IconSet, rect: egui::Rect, icon: Icon,
         )
     };
     p.rect(rect, 8, bg, stroke, egui::StrokeKind::Inside);
-    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let compact = sub.is_empty() && keys.is_empty();
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + if compact { 18.0 } else { 28.0 }, rect.center().y), egui::vec2(22.0, 22.0));
     icons::paint(p, ir, icon, fg, set);
-    let x = rect.left() + 54.0;
+    let x = rect.left() + if compact { 35.0 } else { 54.0 };
     let tw = rect.right() - x - if keys.is_empty() { 14.0 } else { 70.0 };
-    if sub.is_empty() {
-        p.galley(egui::pos2(x, rect.center().y - 10.0), fit(p, title, 16.5, fg, tw), fg);
+    if compact {
+        let label = p.layout(title.into(), egui::FontId::proportional(14.0), fg, tw);
+        p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, fg);
     } else {
         p.galley(egui::pos2(x, rect.center().y - 20.0), fit(p, title, 16.5, fg, tw), fg);
         p.galley(egui::pos2(x, rect.center().y + 2.0), fit(p, sub, 12.5, sub_c, tw), sub_c);
@@ -586,9 +588,16 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
     y += bh + gap;
-    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::EntSpawn, "Править вместе…", "Подключиться к карте друга по адресу и коду", "", false, "start:together").clicked() && !busy {
+    let half = (lw - gap) / 2.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(half, bh));
+    if action_button(ui, set, r, Icon::RoomJoin, "Онлайн", "Комната друга", "", false, "start:together")
+        .on_hover_text("Войти в комнату друга по адресу и коду").clicked() && !busy {
         crate::collab::room::open_join(ui.ctx());
+    }
+    let r = r.translate(egui::vec2(half + gap, 0.0));
+    if action_button(ui, set, r, Icon::ServerJoin, "Подключиться к серверу…", "", "", false, "start:server")
+        .on_hover_text("К постоянному серверу по адресу, имени и паролю").clicked() && !busy {
+        crate::collab::room::open_server(ui.ctx());
     }
     y += bh + gap;
     if wf {

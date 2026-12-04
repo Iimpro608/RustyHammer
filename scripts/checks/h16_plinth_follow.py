@@ -4,17 +4,18 @@ given a door, deleted — after each the strip lies under it a ledge of 4 past i
 wall's base (or is gone with it), and one Ctrl+Z brings both back. A room wall moved by its arrow takes
 that side of the room's plinth. Under the brush tool the whole wall moved, copied and deleted takes its
 strip along. «Отвязать цоколь» leaves the block in place when the wall moves. Saved and opened again,
-the links still hold.
-usage: h16_plinth_follow.py"""
+the links still hold. Run once as the card starts (flush with the walls) and once with `out` (a ledge of 4).
+usage: h16_plinth_follow.py [out]"""
 import shutil, sys, time
 from hlib import *
 
-tag = 'h16'
+OUT = 'out' in sys.argv[1:]
+tag = 'h16o' if OUT else 'h16'
 MAP = f'{W}/maps/{tag}.vmf'
 shutil.copy2(TESTMAP, MAP)
 install_copy()
 
-LEDGE = 4
+LEDGE = 4 if OUT else 0
 WY = -800             # the free wall's line
 RA, RB = [-256, 0], [128, 320]   # the room
 ed = None
@@ -64,9 +65,11 @@ def wall():
 
 
 def want(w):
-    """Where the strip under an east-west wall must lie: a ledge past its faces and its free ends."""
+    """Where the strip under an east-west wall must lie: a ledge past its faces and its free ends; flush, it
+    stops at the ends."""
     e = w['t'] / 2 + LEDGE
-    return [min(w['a'][0], w['b'][0]) - e, w['a'][1] - e, max(w['a'][0], w['b'][0]) + e, w['a'][1] + e]
+    x = e if LEDGE else 0
+    return [min(w['a'][0], w['b'][0]) - x, w['a'][1] - e, max(w['a'][0], w['b'][0]) + x, w['a'][1] + e]
 
 
 def strips():
@@ -128,10 +131,10 @@ try:
     ed.click('group:build') if ed.rect('tool:Стена') is None else None
     ed.click('tool:Стена')
     ed.click('seg:Стена')
-    ed.house(op='settings', plinth=True)
+    ed.house(op='settings', plinth=True, plinth_out=OUT)
     ed.house(op='wall', a=[-256, WY], b=[128, WY])
     ed.click('seg:Комната')
-    ed.house(op='settings', plinth=True)
+    ed.house(op='settings', plinth=True, plinth_out=OUT)
     ed.house(op='room', a=RA, b=RB)
     w0, s0 = strip_ok('a free wall built on the plinth')
 

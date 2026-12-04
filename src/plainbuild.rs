@@ -283,7 +283,10 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
     }
     match (stage, mode) {
         (1, "draft" | "area") => a.push("-fast".into()),
-        (2, "draft" | "area") => a.extend(["-ldr", "-fast", "-bounce", "2", "-noextra", "-fastambient"].map(String::from)),
+        // no -noextra: Garry's Mod's own vrad given -fast together with -noextra leaves the last luxel row and
+        // column of every displacement black, a dark grid along the ground squares in the game. Without it the
+        // light of a medium new map still takes seconds
+        (2, "draft" | "area") => a.extend(["-ldr", "-fast", "-bounce", "2", "-fastambient"].map(String::from)),
         (2, _) => a.extend(["-both", "-final", "-smooth", "45"].map(String::from)),
         _ => {}
     }
@@ -3749,5 +3752,26 @@ mod tests {
         assert_eq!(game_of(1), "C:/out/.rh_build/1/.rh_game");
         assert_eq!(game_of(2), "C:/out/.rh_build/1/.rh_game");
         assert!(!args(&setup, 2, "draft", Path::new("C:/b"), false).contains(&"-insert_search_path".to_string()));
+    }
+
+    #[test]
+    fn a_quick_light_never_pairs_fast_with_noextra() {
+        let setup = Setup {
+            game: PathBuf::from("C:/game/garrysmod"),
+            tools: ["C:/game/bin/vbsp.exe", "C:/game/bin/vvis.exe", "C:/game/bin/vrad.exe"].map(PathBuf::from),
+            search: vec![],
+            skipped: vec![],
+            out: PathBuf::from("C:/out"),
+            name: "a".into(),
+            tie_key: String::new(),
+            view: None,
+        };
+        for mode in ["draft", "area", "full"] {
+            for gentle in [false, true] {
+                let a = args(&setup, 2, mode, Path::new("C:/b"), gentle);
+                assert!(!(a.contains(&"-fast".to_string()) && a.contains(&"-noextra".to_string())), "{mode}: {a:?}");
+            }
+        }
+        assert!(args(&setup, 2, "draft", Path::new("C:/b"), false).contains(&"-fast".to_string()));
     }
 }

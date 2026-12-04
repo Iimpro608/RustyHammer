@@ -404,8 +404,51 @@ pub fn fit(f: &Found, lo: [f64; 2], hi: [f64; 2], top: f64) -> Option<Fit> {
         note = Some("Выше нельзя: за 16 384 движок ломает физику и видимость.".to_string());
     }
     out.top = out.top.clamp(low, high);
+    if keep_off_tiers(f, s, &mut out) {
+        note = Some("Дальше нельзя: там другой ярус со своим небом. Между небами нужен зазор, иначе игра рисует один ярус из другого.".to_string());
+    }
     out.note = note;
     Some(out)
+}
+
+/// Pulls the grown edges of `out` back so the main sky box stays `GAP` away from every other one; true when it had
+/// to. A box that already touches another is left as it is: there is nothing to keep.
+fn keep_off_tiers(f: &Found, s: &Shell, out: &mut Fit) -> bool {
+    use crate::groundsize::GAP;
+    let w = s.wall;
+    let outer = |lo: [f64; 3], hi: [f64; 3], w: f64| (lo.map(|v| v - w), hi.map(|v| v + w));
+    let touch = |a: ([f64; 3], [f64; 3]), b: ([f64; 3], [f64; 3])| (0..3).all(|k| a.0[k] < b.1[k] + GAP && b.0[k] < a.1[k] + GAP);
+    let now = outer(s.lo, s.hi, w);
+    let others: Vec<([f64; 3], [f64; 3])> = f.shells.iter().filter(|o| o.lo != s.lo || o.hi != s.hi).map(|o| outer(o.lo, o.hi, o.wall)).filter(|o| !touch(now, *o)).collect();
+    let boxed = |b: &Fit| outer([b.lo[0], b.lo[1], s.lo[2]], [b.hi[0], b.hi[1], b.top], w);
+    let mut moved = false;
+    for o in &others {
+        if !touch(boxed(out), *o) {
+            continue;
+        }
+        moved = true;
+        // the edge that crossed into the gap goes back to the last step that keeps it
+        for a in 0..2 {
+            if out.hi[a] > s.hi[a] + EPS && o.0[a] >= now.1[a] - EPS {
+                out.hi[a] = (((o.0[a] - GAP - w) / TILE).floor() * TILE).clamp(s.hi[a], out.hi[a]);
+            }
+            if out.lo[a] < s.lo[a] - EPS && o.1[a] <= now.0[a] + EPS {
+                out.lo[a] = (((o.1[a] + GAP + w) / TILE).ceil() * TILE).clamp(out.lo[a], s.lo[a]);
+            }
+        }
+        if out.top > s.hi[2] + EPS && o.0[2] >= now.1[2] - EPS {
+            out.top = (((o.0[2] - GAP - w) / SKY_STEP).floor() * SKY_STEP).clamp(s.hi[2], out.top);
+        }
+        // grown on a slant past a corner: no single edge is to blame, the grown ones go back
+        if touch(boxed(out), *o) {
+            for a in 0..2 {
+                out.hi[a] = out.hi[a].min(s.hi[a]);
+                out.lo[a] = out.lo[a].max(s.lo[a]);
+            }
+            out.top = out.top.min(s.hi[2]);
+        }
+    }
+    moved
 }
 
 /// The brushes that make the map fill `b`: the shell's six slabs and the ground squares along the moved edges.

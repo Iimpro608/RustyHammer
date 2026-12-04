@@ -701,18 +701,33 @@ fn shell(world: &World) -> Option<([f64; 4], f64)> {
     (r[2] - r[0] >= 256.0 && r[3] - r[1] >= 256.0).then_some((r, floor + DEPTH))
 }
 
-/// The squares «Положить землю» lays inside the sky box: cut as «Новая карта» cuts them, the ones where no ground
-/// square lies already.
-fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
-    let (r, top) = shell(world)?;
+/// The squares «Положить землю» lays: in every sky box «Новая карта» or a new tier made, cut as «Новая карта» cuts
+/// them, where no ground lies already; each with its ground's top. A map whose boxes are not recognised falls back
+/// to the walls round the whole map.
+fn lay_plan(world: &mut World) -> Option<Vec<([f64; 4], f64)>> {
+    let f = crate::groundsize::found(world);
+    let boxes: Vec<([f64; 4], f64, [f64; 2])> = if f.shells.is_empty() {
+        let (r, top) = shell(world)?;
+        vec![(r, top, [f64::MIN, f64::MAX])]
+    } else {
+        // the box's inside starts at the ground's bottom
+        f.shells.iter().map(|s| ([s.lo[0], s.lo[1], s.hi[0], s.hi[1]], s.lo[2] + DEPTH, [s.lo[2], s.hi[2]])).collect()
+    };
     let t = world.get_resource::<Terrain>()?;
+    let all = all_ground(world);
+    let have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    Some(boxes.iter().flat_map(|(r, top, z)| lay_cells(*r, *z, &have).into_iter().map(move |c| (c, *top))).collect())
+}
+
+/// The squares of `r` cut as «Новая карта» cuts them that no ground of `have` between heights `z` covers.
+fn lay_cells(r: [f64; 4], z: [f64; 2], have: &[(V3, V3)]) -> Vec<[f64; 4]> {
     let cut = |a: f64, b: f64| -> Vec<f64> {
         let n = ((b - a) / crate::disp_make::TILE).ceil().max(1.0) as usize;
         (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect()
     };
     let (xs, ys) = (cut(r[0], r[2]), cut(r[1], r[3]));
-    let all = all_ground(world);
-    let have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    // ground of another tier lies right under or over this box and must not count
+    let have: Vec<(V3, V3)> = have.iter().filter(|(a, c)| c[2] > z[0] - 1.0 && a[2] < z[1] + 1.0).copied().collect();
     let cell = |v: f64| (v / crate::disp_make::TILE).floor() as i64;
     let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (k, (a, c)) in have.iter().enumerate() {
@@ -735,12 +750,12 @@ fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
             }
         }
     }
-    Some((out, top))
+    out
 }
 
 /// Flat ground of the asked material where the plan finds none, one undo step; the new ground is selected.
 fn lay(world: &mut World, r: &GroundReq) -> Result<(), String> {
-    let Some((tiles, top)) = lay_plan(world) else {
+    let Some(tiles) = lay_plan(world) else {
         return Err("Не нашёл, где у этой карты края: землю целиком кладут на карте из «Новой карты». Здесь нарисуйте её — «Новый рельеф».".into());
     };
     if tiles.is_empty() {
@@ -752,7 +767,8 @@ fn lay(world: &mut World, r: &GroundReq) -> Result<(), String> {
     let alpha = ready_alpha(material).unwrap_or(0.0);
     let scale = crate::app::newmap::light_scale(all_ground(world).len() + tiles.len());
     let mut solids = Vec::new();
-    for r in &tiles {
+    for (r, top) in &tiles {
+        let top = *top;
         let (sid, text) = {
             let mut ed = world.resource_mut::<Editor>();
             let sid = ed.doc.alloc_id();
@@ -864,7 +880,7 @@ fn refresh_view(world: &mut World, force: bool) {
     }
     let plan = lay_plan(world);
     v.sealed = plan.is_some();
-    v.can_lay = plan.map_or(0, |p| p.0.len());
+    v.can_lay = plan.map_or(0, |p| p.len());
     if !ids.is_empty() {
         if let Some(p) = crate::groundsize::selected_piece(world) {
             v.piece = Some((p.lo, p.hi));
@@ -1390,6 +1406,19 @@ mod tests {
 
     /// The card and «Положить землю» offer the grounds of «Новая карта», in its order, and a ground set from a
     /// tile lights that same tile again, whatever map name its own blend carries.
+    #[test]
+    fn laying_counts_only_this_tiers_ground() {
+        let r = [0.0, 0.0, 1024.0, 1024.0];
+        let sq = |x: f64, y: f64, z: f64| ([x, y, z - 64.0], [x + 512.0, y + 512.0, z]);
+        // this tier's ground at 0 covers one square; a tier below covers the whole of it from above
+        let have = vec![sq(0.0, 0.0, 0.0), sq(0.0, 0.0, -2000.0), sq(512.0, 0.0, -2000.0), sq(0.0, 512.0, -2000.0), sq(512.0, 512.0, -2000.0)];
+        let cells = lay_cells(r, [-64.0, 3000.0], &have);
+        assert_eq!(cells.len(), 3, "{cells:?}");
+        assert!(!cells.contains(&[0.0, 0.0, 512.0, 512.0]));
+        // and the tier below sees only its own
+        assert!(lay_cells(r, [-2064.0, -1000.0], &have).is_empty());
+    }
+
     #[test]
     fn ground_choices_are_the_new_maps() {
         let keys: Vec<&str> = GROUNDS.iter().map(|g| g.key).collect();

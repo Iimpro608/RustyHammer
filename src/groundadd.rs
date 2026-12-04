@@ -895,6 +895,54 @@ mod tests {
     }
 
     #[test]
+    fn world_bounds_keep_off_a_tier() {
+        let mut d = small();
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let base = pieces(&f).remove(0);
+        let p = plan_ids(&mut d, &f, Some(&base), &want(Place::Above, [2, 2])).unwrap();
+        apply(&mut d, &p);
+        let f = bounds::find(&d, &mut InfoCache::new());
+        assert_eq!(f.shells.len(), 2);
+        let s = f.shell.clone().unwrap();
+        let up = f.shells.iter().find(|o| o.lo[2] > s.hi[2]).unwrap().clone();
+        // the tier above sits a gap over the sky: raising it stays put and says why
+        let b = bounds::fit(&f, [s.lo[0], s.lo[1]], [s.hi[0], s.hi[1]], bounds::LIMIT).unwrap();
+        assert_eq!(b.top, s.hi[2]);
+        assert!(b.top + s.wall + GAP <= up.lo[2] - up.wall, "{} {:?}", b.top, up.lo);
+        assert!(b.note.unwrap().contains("ярус"));
+        // lowering it is still free
+        let b = bounds::fit(&f, [s.lo[0], s.lo[1]], [s.hi[0], s.hi[1]], s.hi[2] - 512.0).unwrap();
+        assert_eq!((b.top, b.note), (s.hi[2] - 512.0, None));
+        // under it the map still grows freely to the side
+        let b = bounds::fit(&f, [s.lo[0] - 2048.0, s.lo[1]], [s.hi[0], s.hi[1]], s.hi[2]).unwrap();
+        assert_eq!((b.lo[0], b.note), (s.lo[0] - 2048.0, None));
+    }
+
+    #[test]
+    fn world_bounds_keep_off_a_box_beside() {
+        // a second sky box east of the main one at the same height, as an older map may have
+        let mut d = small();
+        let nl = d.line_break();
+        for (a, z, mat) in crate::app::newmap::shell_boxes([4608.0, -1024.0, -64.0], [6656.0, 1024.0, 2048.0]) {
+            let sid = d.alloc_id();
+            let sides: Vec<u64> = (0..6).map(|_| d.alloc_id()).collect();
+            d.add_solid(sid, crate::water::box_text(sid, &sides, a, z, mat, nl).replace("TOOLS/TOOLSNODRAW", mat), SolidOwner::World).unwrap();
+        }
+        let f = bounds::find(&d, &mut InfoCache::new());
+        assert_eq!(f.shells.len(), 2);
+        let s = f.shell.clone().unwrap();
+        assert_eq!(s.hi[0], 2048.0);
+        // east stops a gap short of it; north is free
+        let b = bounds::fit(&f, [s.lo[0], s.lo[1]], [9000.0, s.hi[1]], s.hi[2]).unwrap();
+        assert_eq!(b.hi[0], 4096.0);
+        assert!(b.note.unwrap().contains("ярус"));
+        let b = bounds::fit(&f, [s.lo[0], s.lo[1]], [s.hi[0], s.hi[1] + 1024.0], s.hi[2]).unwrap();
+        assert_eq!((b.hi[1], b.note), (s.hi[1] + 1024.0, None));
+        let b = bounds::fit(&f, [s.lo[0] - 4096.0, s.lo[1]], [s.hi[0], s.hi[1]], s.hi[2]).unwrap();
+        assert_eq!((b.lo[0], b.note), (s.lo[0] - 4096.0, None));
+    }
+
+    #[test]
     fn one_square_tier_still_lands_outside_its_zone() {
         let p = Piece { ids: vec![1], tiles: Vec::new(), lo: [0.0, 0.0], hi: [TILE, TILE], z: [-64.0, 0.0], shell: Some(0) };
         let (z, at) = crossing_spots(&p);

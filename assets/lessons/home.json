@@ -1,0 +1,584 @@
+{
+  "id": "home",
+  "title": "Дом: стены, проёмы, крыша и лестницы",
+  "about": "Стена, комната, дверь и окно, крыша, лестница, ограда, окна в крыше, сарай, цвет стены, приставная лестница и наклейка",
+  "minutes": 16,
+  "part": "Строить",
+  "picture": "build_room",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "house",
+      "op": "room",
+      "a": [840, 572],
+      "b": [1160, 828]
+    },
+    {
+      "cmd": "house",
+      "op": "opening",
+      "kind": "door",
+      "near": [1000, 572]
+    },
+    {
+      "cmd": "house",
+      "op": "roof",
+      "at": [1000, 700]
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-840, 700, 0],
+      "hi": [-584, 956, 160],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "tools": [
+    "build.wall",
+    "build.room",
+    "build.opening",
+    "build.roof",
+    "build.stairs",
+    "tool.ladder",
+    "tool.decal"
+  ],
+  "replaces": [
+    "build",
+    "house2",
+    "new"
+  ],
+  "steps": [
+    {
+      "chapter": "Стена и комната",
+      "say": "Нажмите плитку «Строить» слева.\nОткроются готовые части для постройки дома.",
+      "point": [
+        "group:build"
+      ],
+      "done": {
+        "group": "build"
+      }
+    },
+    {
+      "say": "Возьмите «Стену», зажмите {mouse:left} и протяните линию по земле.\nВдоль линии вырастет ровная стена.",
+      "point": [
+        "tool:Стена",
+        "view"
+      ],
+      "done": {
+        "house": "wall",
+        "n": 1,
+        "ground": true,
+        "in_ghost": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "wall",
+          "a": [-320, -520],
+          "b": [320, -520]
+        }
+      ]
+    },
+    {
+      "say": "Возьмите «Комнату» и протяните {mouse:drag} прямоугольник по земле.\nВстанут четыре стены сразу.",
+      "point": [
+        "tool:Комната",
+        "view"
+      ],
+      "done": {
+        "house": "wall",
+        "n": 4,
+        "ground": true,
+        "in_ghost": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "room",
+          "a": [-320, -160],
+          "b": [-32, 128]
+        }
+      ]
+    },
+    {
+      "chapter": "Дверь и окно",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-50, -1250, 1250],
+            [55, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Возьмите «Проём», выберите справа «Дверь» и нажмите {mouse:left} по стене.\nВ комнате появится дверной проём.",
+      "point": [
+        "build:op:door",
+        "tool:Проём"
+      ],
+      "done": {
+        "opening": "door",
+        "n": 1,
+        "ground": true,
+        "in_ghost": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "opening",
+          "kind": "door",
+          "near": [-176, -160]
+        }
+      ]
+    },
+    {
+      "say": "Выберите справа «Окно» и нажмите {mouse:left} по стене сбоку от двери.\nРядом со входом появится оконный проём.",
+      "point": [
+        "build:op:window"
+      ],
+      "done": {
+        "opening": "window",
+        "n": 1,
+        "ground": true,
+        "in_ghost": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "opening",
+          "kind": "window",
+          "near": [-80, -160]
+        }
+      ]
+    },
+    {
+      "chapter": "Крыша, лестница и ограда",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-50, -1250, 1250],
+            [55, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Возьмите «Крышу» и нажмите {mouse:left} по комнате.\nДом сразу накроется крышей.",
+      "point": [
+        "tool:Крыша",
+        "view"
+      ],
+      "done": {
+        "house": "roof",
+        "n": 1,
+        "ground": true,
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "house",
+          "op": "roof",
+          "a": [-320, -160],
+          "b": [-32, 128],
+          "h": 64
+        }
+      ],
+      "show": [
+        {
+          "cmd": "house",
+          "op": "roof",
+          "at": [-176, -16]
+        }
+      ]
+    },
+    {
+      "say": "Возьмите «Лестницу», зажмите {mouse:left} на земле и тяните к двери.\nСтупеньки пойдут снизу вверх.",
+      "point": [
+        "tool:Лестница",
+        "view"
+      ],
+      "done": {
+        "house": "stair",
+        "n": 1,
+        "ground": true,
+        "to_door": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "stair",
+          "a": [-176, -260],
+          "b": [-176, -170],
+          "door": true
+        }
+      ]
+    },
+    {
+      "say": "«Ограда» — за «…» в ряду. Зажмите {mouse:left} и протяните её вдоль двора.",
+      "point": [
+        "tool:Ограда",
+        "group:more:build"
+      ],
+      "done": {
+        "house": "fence",
+        "n": 1,
+        "ground": true
+      },
+      "show": [
+        {
+          "cmd": "house",
+          "op": "fence",
+          "a": [-420, -420],
+          "b": [320, -420]
+        }
+      ]
+    },
+    {
+      "chapter": "Окна в крыше, сарай и цвет стены",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [1400, -250, 850],
+            [38, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Перед вами готовый дом с крышей. Слева в «Строить» выберите «Проём».\nИм делают окна и люки даже на скатах крыши.",
+      "point": [
+        "tool:Проём",
+        "group:build"
+      ],
+      "done": {
+        "row": "build.opening"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "build.opening"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Справа выберите «Окно в крыше» и нажмите {mouse:left} на отмеченном месте крыши.\nНа скате появится окно со стеклом.",
+      "point": [
+        "build:op:roof_window",
+        "view"
+      ],
+      "done": {
+        "roof_hole": "window",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [928, 652],
+          "top": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "top": true,
+          "cam": [
+            [1400, -250, 850],
+            [38, 90]
+          ],
+          "do": [
+            {
+              "mark": "build:op:roof_window"
+            },
+            {
+              "tap": [928, 652]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Справа в строке «В крыше» выберите «Люк» и нажмите {mouse:left} правее.\nЧерез него можно выбраться на крышу.",
+      "point": [
+        "build:op:roof_hatch",
+        "view"
+      ],
+      "done": {
+        "roof_hole": "hatch",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1072, 652],
+          "top": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "top": true,
+          "cam": [
+            [1400, -250, 850],
+            [38, 90]
+          ],
+          "do": [
+            {
+              "mark": "build:op:roof_hatch"
+            },
+            {
+              "tap": [1072, 652]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Возьмите «Комната», снимите справа галочку «Цоколь» и протяните {mouse:drag} справа от дома.\nБез цоколя — каменной подставки под стенами — сарай встанет прямо на землю.",
+      "point": [
+        "build:plinth",
+        "tool:Комната",
+        "view"
+      ],
+      "done": {
+        "house": "wall",
+        "n": 4,
+        "ground": true,
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "house",
+          "op": "room",
+          "a": [1288, 604],
+          "b": [1480, 796]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "build.room"
+            }
+          ]
+        },
+        {
+          "cmd": "house",
+          "op": "settings",
+          "plinth": false
+        },
+        {
+          "cmd": "house",
+          "op": "room",
+          "a": [1288, 604],
+          "b": [1480, 796]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Esc, затем {mouse:right} по стене и выберите «Материал: стена снаружи…».\nТак меняется цвет одной стороны стены.",
+      "point": [
+        "ctx:Материал: стена снаружи…",
+        "view"
+      ],
+      "done": {
+        "mark": "mat:search"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [904, 568, 72],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [1000, 0, 300],
+            [12, 90]
+          ],
+          "do": [
+            {
+              "key": "Escape"
+            },
+            {
+              "key": "Escape"
+            },
+            {
+              "rtap": [904, 564, 72]
+            },
+            {
+              "mark": "ctx:Материал: стена снаружи…"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Выберите в окне любой материал.\nПерекрасится только наружная сторона этой стены.",
+      "point": [
+        "mat:search"
+      ],
+      "done": {
+        "label": "Править",
+        "side_mat": "out",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "mat:*",
+              "not": [
+                "mat:search",
+                "mat:only_map",
+                "mat:pack*",
+                "mat:own*",
+                "mat:paste*"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Приставная лестница и наклейка",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-612, -250, 380],
+            [18, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Перед вами высокая площадка. Наверху нажмите «Всё» и выберите «Блоки».\nСлева останутся инструменты построек, а {mouse:left} выберет только их.",
+      "point": [
+        "top:workmode"
+      ],
+      "done": {
+        "mode": "blocks"
+      },
+      "show": [
+        {
+          "cmd": "mode",
+          "mode": "blocks"
+        }
+      ]
+    },
+    {
+      "say": "Возьмите «Приставная» в ряду слева.\nПо такой лестнице игрок залезает на стену.",
+      "point": [
+        "tool:Приставная",
+        "group:more:build"
+      ],
+      "done": {
+        "row": "tool.ladder"
+      }
+    },
+    {
+      "say": "Зажмите {mouse:left} внизу стены площадки и тяните вверх до края.\nВдоль стены встанет лестница до самого верха.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Лестница",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [-712, 688, 0],
+          "to": [-712, 688, 160],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Возьмите «Наклейка» в ряду слева.",
+      "point": [
+        "tool:Наклейка",
+        "group:more:build"
+      ],
+      "done": {
+        "row": "tool.decal"
+      }
+    },
+    {
+      "say": "Выберите картинку справа и нажмите {mouse:left} по стене площадки.\nКартинка прилипнет прямо к стене.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Наклейка",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-712, 696, 96],
+          "ground": true
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Стена» — {mouse:drag} по земле; «Комната» — четыре стены одним движением",
+    "«Проём» — дверь или окно: {mouse:left} по стене; в крыше — окно, люк",
+    "«Крыша» — {mouse:left} по комнате; «Лестница» — к двери; «Ограда» — вдоль двора",
+    "«Цоколь» на карточке «Комнаты» можно снять; {mouse:right} по стене → «Материал: …» — одна сторона",
+    "режимы наверху: «Модели», «Блоки», «Земля»; «Приставная» и «Наклейка» — на стену"
+  ],
+  "guide": [
+    "build.wall",
+    "build.room",
+    "build.opening",
+    "build.roof",
+    "build.stairs",
+    "tool.ladder",
+    "tool.decal"
+  ],
+  "next": "blockwork"
+}

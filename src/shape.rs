@@ -2323,7 +2323,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
         return;
     }
     let (pos, w) = theme::over_view(view, 460.0);
-    egui::Area::new(egui::Id::new("shape_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let card = egui::Area::new(egui::Id::new("shape_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(w);
             let water = d.what == What::Water;
@@ -2437,6 +2437,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
             });
         });
     });
+    theme::mark(ctx, "shape:card", card.response.rect);
 }
 
 /// The road's material rows: the surface, and the edge when it has one. A ready choice comes back through

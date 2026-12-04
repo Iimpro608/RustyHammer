@@ -1,9 +1,9 @@
 """The lesson follows the map both ways, by real input, on three lessons:
-- «Блоки руками и резка»: a block drawn, then {Ctrl+Z} — the lesson goes back to the block step and says so in one
+- «Блоки»: a block drawn, then {Ctrl+Z} — the lesson goes back to the block step and says so in one
   line; «Назад» from the step after the block undoes the block (the map is as that step began); a block drawn
   where the step asks for a tool is named on the card with the way back, and «Начать шаг заново» takes it away;
-- «Стена, комната и дом»: a wall, then a room, then two {Ctrl+Z} — back on the wall step, no walls left; redone;
-- «Поставить и подвинуть вещь»: a barrel put on the ground, then {Ctrl+Z} — back on that step, no barrel.
+- «Стена, комната и дом»: a wall, then a room, then two {Ctrl+Z} — back on the wall step, none of the learner's walls left; redone;
+- «Первые шаги», part 2 reached by «Пропустить» across the part border: a barrel put on the ground, then {Ctrl+Z} — back on that step, no barrel.
 The step's picture (`lesson:ghost`) is in the view on the steps that draw or place something.
 
 usage: ux_lesson_back.py   (editor started with --start; env WF_PORT, WF_SHOTS, WF_TAG)
@@ -38,7 +38,7 @@ def take(L, name):
     L.click(name)
 
 
-L = Lesson('blocks')
+L = Lesson('blockwork')
 e = L.e
 L.start()
 Z = L.ground(0, 0)
@@ -50,7 +50,7 @@ L.done(1, '«Блок» in hand')
 e.check(L.wait_mark('lesson:ghost', tries=20) is not None, 'the block step draws where the block goes')
 e.shot('back_ghost_block')
 d0 = depth(e)
-L.drag(L.px([-256, -32, Z]), L.px([256, 32, Z]))
+L.drag_w([-256, -32, Z], [256, 32, Z])
 L.done(2, 'a block')
 e.check(depth(e) == d0 + 1, f'one step in the history for the block ({depth(e)})')
 
@@ -59,12 +59,12 @@ undo(e)
 e.check(wait_step(L, 2), f'Ctrl+Z after the block: back on the block step ({L.lesson().get("step")})')
 e.check(L.wait_mark('lesson:note', tries=20) is not None, 'the card says the step was undone')
 e.shot('back_undone')
-L.drag(L.px([-256, -32, Z]), L.px([256, 32, Z]))
+L.drag_w([-256, -32, Z], [256, 32, Z])
 L.done(2, 'the block again')
 e.check(L.wait_mark('lesson:note', tries=3) is None, 'the line goes once the step is done again')
 
 # (d) a stray block where the step asks for «Резать»: the card names it and the way back
-L.drag(L.px([-256, -400, Z]), L.px([-128, -300, Z]))
+L.drag_w([-256, -400, Z], [-128, -300, Z])
 e.check(L.wait_mark('lesson:why', tries=30) is not None, 'a block drawn on the «Резать» step: the card says what was done')
 e.shot('back_stray')
 # (c) «Начать шаг заново» takes the stray block away and stays on the step
@@ -86,41 +86,63 @@ e.check(wait_step(L, 2), f'«Назад» again: on the block step ({L.lesson().
 e.check(depth(e) == d0, f'the map is as the block step began: the block is undone ({depth(e)} vs {d0})')
 e.shot('back_back')
 take(L, 'tool:Блок')
-L.drag(L.px([-256, -32, Z]), L.px([256, 32, Z]))
+L.drag_w([-256, -32, Z], [256, 32, Z])
 L.done(2, 'the block after «Назад»')
+take(L, 'tool:Резать')
+L.done(3, '«Резать» in hand')
+b = (e.call(cmd='brush', op='info') or {}).get('bounds')
+lo, hi = (b[0], b[1]) if isinstance(b, list) and len(b) == 2 else ((b or {}).get('min'), (b or {}).get('max'))
+top = (hi or [0, 0, Z + 128])[2]
+L.drag_w([64, (lo or [0, -64])[1] + 16, top], [64, (hi or [0, 64])[1] - 16, top], frames=14)
+e.inp({'key': 'Enter'}, frames=8)
+L.done(4, 'the block cut')
 
-# «Стена, комната и дом»
+# across the part border: «Назад» from the first step of part 2 lands in part 1 with the cut taken back
+e.check(wait_step(L, 5) and L.lesson().get('part') == 2, f'the cut opens part 2 ({L.lesson().get("step")}, part {L.lesson().get("part")})')
+cuts = L.labels('Разрезать блок')
+L.click('lesson:back', frames=10)
+e.check(wait_step(L, 4), f'«Назад» from part 2 goes to the last step of part 1 ({L.lesson().get("step")})')
+time.sleep(1.5)
+ls = L.lesson()
+e.check(ls.get('step') == 4 and ls.get('part') == 1 and ls.get('part_at') == 0, f'the card heads part 1 again ({ls.get("part")}, from step {ls.get("part_at")})')
+e.check(L.labels('Разрезать блок') == cuts - 1, f'and the cut is taken back ({cuts} -> {L.labels("Разрезать блок")})')
+e.shot('back_part_border')
+L.click('lesson:show', frames=20)
+e.check(wait_step(L, 5, 15) and L.lesson().get('part') == 2, f'«Показать» cuts again and the lesson is in part 2 ({L.lesson().get("step")})')
+
+# «Дом»
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
 L.click('lesson:stop', frames=10)
 e.settle(20)
 L2 = Lesson.__new__(Lesson)
-L2.e, L2.id, L2.cam, L2.notes = e, 'build', None, []
+L2.e, L2.id, L2.cam, L2.notes = e, 'home', None, []
 L2.click('top:lessons', frames=10)
-picked = L2.click('lesson:pick:build', frames=10) if L2.wait_mark('lesson:pick:build', tries=20) else False
+picked = L2.click('lesson:pick:home', frames=10) if L2.wait_mark('lesson:pick:home', tries=20) else False
 if picked:
-    L2.wait_running('build')
+    L2.wait_running('home')
     Z = L2.ground(-176, -160)
     L2.aim([-50, -1250, Z + 1250], [55, 90])
     L2.click('group:build')
     L2.done(0, '«Строить» open')
     L2.click('tool:Стена')
-    L2.drag(L2.px([-320, -520, Z]), L2.px([320, -520, Z]))
+    L2.drag_w([-320, -520, Z], [320, -520, Z])
     L2.done(1, 'a wall')
     e.inp({'key': 'Escape'}, frames=4)
     L2.click('tool:Комната')
-    L2.drag(L2.px([-320, -160, Z]), L2.px([-32, 128, Z]))
+    L2.drag_w([-320, -160, Z], [-32, 128, Z])
     L2.done(2, 'a room')
     undo(e)
     e.check(wait_step(L2, 2), f'room undone: back on the room step ({L2.lesson().get("step")})')
     undo(e)
     e.check(wait_step(L2, 1), f'wall undone too: back on the wall step ({L2.lesson().get("step")})')
-    walls = [p for p in (e.call(cmd='house', op='info') or {}).get('parts', []) if p.get('kind') == 'wall']
+    # the ready house of the lesson's part 4 stands to the east from the start
+    walls = [p for p in (e.call(cmd='house', op='info') or {}).get('parts', []) if p.get('kind') == 'wall' and max(p['a'][0], p['b'][0]) < 500]
     e.check(not walls, f'no walls left on the map ({len(walls)})')
     e.check(L2.wait_mark('lesson:ghost', tries=20) is not None, 'the wall step draws the wall and the drag')
     e.shot('back_build')
     # a wall drawn away from the picture does not count, and the card says where it belongs
     L2.click('tool:Стена')
-    L2.drag(L2.px([-320, 300, Z]), L2.px([320, 300, Z]))
+    L2.drag_w([-320, 300, Z], [320, 300, Z])
     time.sleep(2)
     e.check(L2.lesson().get('step') == 1, f'a wall away from the picture does not pass the step ({L2.lesson().get("step")})')
     e.check(L2.wait_mark('lesson:why', tries=20) is not None, 'the card says it is not where shown')
@@ -133,23 +155,29 @@ if picked:
 else:
     e.check(False, 'the picker opens from a map for the second lesson')
 
-# «Поставить и подвинуть вещь»
+# «Первые шаги», part 2
 L2.click('top:lessons', frames=10)
 L3 = Lesson.__new__(Lesson)
-L3.e, L3.id, L3.cam, L3.notes = e, 'place', None, []
-if L3.wait_mark('lesson:pick:place', tries=20) and L3.click('lesson:pick:place', frames=10):
-    L3.wait_running('place')
+L3.e, L3.id, L3.cam, L3.notes = e, 'basics', None, []
+if L3.wait_mark('lesson:pick:basics', tries=20) and L3.click('lesson:pick:basics', frames=10):
+    L3.wait_running('basics')
+    for _ in range(5):
+        n = L3.lesson().get('step')
+        L3.click('lesson:skip', frames=8)
+        wait_step(L3, n + 1)
+    e.check(L3.lesson().get('step') == 5 and L3.lesson().get('part') == 2, f'«Пропустить» crosses into part 2 ({L3.lesson().get("step")}, part {L3.lesson().get("part")})')
+    time.sleep(1.5)
     g = L3.ground(0, 0)
     L3.aim([0, -900, g + 650], [35, 90])
     L3.click('group:things')
-    L3.done(0, '«Вещи» open')
+    L3.done(5, '«Вещи» open')
     L3.click('tool:Поставить')
-    L3.done(1, '«Поставить» in hand')
+    L3.done(6, '«Поставить» in hand')
     e.check(L3.wait_mark('lesson:ghost', tries=20) is not None, 'the barrel step rings the place')
     L3.click('lesson:show', frames=20)
-    L3.done(2, 'a barrel by «Показать»')
+    L3.done(7, 'a barrel by «Показать»')
     undo(e)
-    e.check(wait_step(L3, 2), f'barrel undone: back on its step ({L3.lesson().get("step")})')
+    e.check(wait_step(L3, 7), f'barrel undone: back on its step ({L3.lesson().get("step")})')
     e.shot('back_place')
 else:
     e.check(False, 'the picker opens from a map for the third lesson')

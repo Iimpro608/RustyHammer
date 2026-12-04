@@ -1,0 +1,549 @@
+{
+  "id": "basics",
+  "title": "Первые шаги: осмотреться и вещи",
+  "about": "Вид и полёт, поставить и подвинуть вещь, копия, «Уронить» и поворот",
+  "minutes": 12,
+  "part": "Первые шаги",
+  "picture": "view_tour",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [640, 480, 0],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [192, -704, 0],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [1092, -704, 160],
+      "ground": false
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_junk/wood_crate001a.mdl",
+      "pos": [-740, -704, 20],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "tools": [
+    "tool.place",
+    "tool.light",
+    "tool.rotate"
+  ],
+  "replaces": [
+    "look",
+    "place",
+    "copy",
+    "drop",
+    "turn"
+  ],
+  "steps": [
+    {
+      "chapter": "Осмотреться",
+      "say": "Зажмите {mouse:right} над картой и поведите мышь вбок.\nВид повернётся вслед за вашей рукой.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "turn": 40
+      },
+      "ghost": [
+        {
+          "cmd": "swipe",
+          "dir": [1, 0]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "look",
+          "by": [0, 60]
+        }
+      ]
+    },
+    {
+      "say": "Держите {mouse:right} и нажмите W — полетите вперёд.\nS — назад, A и D — вбок.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "fly": 300
+      },
+      "ghost": [
+        {
+          "cmd": "swipe",
+          "dir": [0, -1]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "look",
+          "fly": 400
+        }
+      ]
+    },
+    {
+      "say": "Найдите бочку на земле и нажмите по ней {mouse:left}.\nВокруг неё появится выделение.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "oildrum"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [640, 480, 24],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum",
+          "near": [640, 480]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {key:sel.focus}.\nВид сам подлетит к выбранной бочке.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "near": "oildrum",
+        "within": 600
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [640, 480, 24],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "look",
+          "focus": true
+        }
+      ]
+    },
+    {
+      "say": "Запомните, что {key:edit.undo} отменяет ошибку.\n{key:view.palette} ищет команды по словам, {key:view.help} подскажет про инструменты.",
+      "point": [
+        "top:help"
+      ],
+      "done": {
+        "ack": true
+      }
+    },
+    {
+      "chapter": "Поставить и подвинуть вещь",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-128, -1000, 650],
+            [35, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Откройте плитку «Вещи» слева.\nЗдесь собраны инструменты для предметов на карте.",
+      "point": [
+        "group:things"
+      ],
+      "done": {
+        "group": "things",
+        "fresh": true
+      }
+    },
+    {
+      "say": "Возьмите «Поставить»\nПосле этого можно ставить вещи на землю.",
+      "point": [
+        "tool:Поставить"
+      ],
+      "done": {
+        "row": "tool.place",
+        "fresh": true
+      }
+    },
+    {
+      "say": "Напишите справа «бочка», выберите её и нажмите {mouse:left} по земле.\nБочка из каталога сразу встанет на карту.",
+      "point": [
+        "browser:search",
+        "view"
+      ],
+      "done": {
+        "model": "barrel|drum|бочк",
+        "n": 1,
+        "ground": true,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "place",
+          "class": "prop_physics",
+          "model": "models/props_c17/oildrum001.mdl",
+          "pos": [-224, 160, 0],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Esc, затем зажмите {mouse:left} на бочке и тяните в сторону.\nБочка поедет по земле.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "moved": 96,
+        "model": "barrel|drum|бочк"
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [-224, 160],
+          "to": [-32, 160]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "barrel|drum|бочк",
+          "near": [-224, 160]
+        },
+        {
+          "cmd": "move",
+          "delta": [192, 0, 0]
+        }
+      ]
+    },
+    {
+      "say": "Откройте «Свет» слева и возьмите «Поставить».",
+      "point": [
+        "tool:Поставить",
+        "group:light"
+      ],
+      "done": {
+        "row": "tool.light",
+        "fresh": true
+      }
+    },
+    {
+      "say": "Нажмите {mouse:left} рядом с бочкой.\nТам встанет фонарь и осветит её.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "class": "light",
+        "n": 1,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "place",
+          "class": "light",
+          "pos": [-96, 256, 48]
+        }
+      ]
+    },
+    {
+      "chapter": "Копия и удаление",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [192, -1500, 450],
+            [25, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по бочке перед вами.\nОна выделится для дальнейших действий.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "oildrum"
+      },
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum",
+          "near": [192, -704]
+        }
+      ],
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, -704, 24],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {key:sel.duplicate} — рядом встанет копия.\nТак же копируются блоки и постройки.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "model": "oildrum",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, -704, 24],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {key:sel.delete} — выбранная копия пропадёт.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Удаление",
+        "n": 1,
+        "fresh": true
+      }
+    },
+    {
+      "chapter": "Уронить на землю",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [1092, -1500, 450],
+            [22, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по бочке в воздухе.\nСправа откроется её карточка.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "oildrum"
+      },
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum",
+          "near": [1092, -704]
+        }
+      ],
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1092, -704, 184]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Уронить» на панели справа.\nБочка упадёт на землю и встанет как в игре.",
+      "point": [
+        "card:Уронить"
+      ],
+      "done": {
+        "model": "oildrum",
+        "moved": 96,
+        "ground": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [1092, -704, 160],
+          "to": [1092, -704, 0],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "chapter": "Повернуть и набросать",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-740, -1400, 420],
+            [25, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по ящику перед вами.\nСправа откроется его карточка.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "wood_crate"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-740, -704, 20],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate",
+          "near": [-740, -704]
+        }
+      ]
+    },
+    {
+      "say": "Слева в ряду «Вещи» возьмите «Вращать» или нажмите {key:tool.rotate}.\nВокруг ящика появятся цветные кольца поворота.",
+      "point": [
+        "tool:Вращать",
+        "group:things"
+      ],
+      "done": {
+        "row": "tool.rotate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "tool.rotate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Зажмите {mouse:left} на лежащем кольце вокруг ящика и тяните.\nЯщик начнёт поворачиваться шагами по 5°.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Поворот"
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "pts": [
+            [-676, -704],
+            [-685, -672],
+            [-708, -649],
+            [-740, -640],
+            [-772, -649]
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate",
+          "near": [-740, -704]
+        },
+        {
+          "cmd": "rotate",
+          "delta": [0, 45, 0]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Набросать» на карточке справа, в разделе «Падение по физике».\nКопии упадут кучей вокруг ящика.",
+      "point": [
+        "card:scatter"
+      ],
+      "done": {
+        "label": "Набросать",
+        "model": "wood_crate"
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-740, -704, 20],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate",
+          "near": [-740, -704]
+        },
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "card:scatter"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "{mouse:rdrag} — повернуть вид; {mouse:right} и W A S D — лететь; {key:sel.focus} — подлететь к выбранному",
+    "«Поставить» и каталог — вещь на землю; {mouse:drag} — подвинуть; «Свет» → «Поставить» — фонарь",
+    "{key:sel.duplicate} — копия рядом, {key:sel.delete} — убрать",
+    "«Уронить» — вещь ложится как в игре",
+    "«Вращать» ({key:tool.rotate}) — {mouse:drag} по кольцу; «Набросать» — кучка копий",
+    "{key:edit.undo} — отменить, {key:view.palette} — найти команду, {key:view.help} — справочник"
+  ],
+  "guide": [
+    "tool.select",
+    "tool.place",
+    "tool.light",
+    "tool.rotate"
+  ],
+  "next": "home"
+}

@@ -1,0 +1,486 @@
+{
+  "id": "mapgame",
+  "title": "Карта: история, клавиши, области и игра",
+  "about": "Вернуть одну вещь как было, свои клавиши, собрать только часть карты, собрать и сыграть",
+  "minutes": 12,
+  "part": "Карта и игра",
+  "picture": "act_build",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_junk/wood_crate001a.mdl",
+      "pos": [-224, 160, 20],
+      "ground": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [224, 320, 0],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-480, -64, 0],
+      "hi": [-352, 64, 128],
+      "ground": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [352, -64, 0],
+      "hi": [480, 64, 128],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "house",
+      "op": "room",
+      "a": [-160, -828],
+      "b": [160, -572]
+    }
+  ],
+  "tools": [
+    "opt.cordon"
+  ],
+  "replaces": [
+    "history",
+    "keys",
+    "areas",
+    "game"
+  ],
+  "steps": [
+    {
+      "chapter": "История одной вещи",
+      "say": "Зажмите {mouse:left} на ящике и тяните к отметке.\nЯщик поедет по земле.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "moved": 96,
+        "model": "wood_crate"
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [-224, 160],
+          "to": [96, 160]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate"
+        },
+        {
+          "cmd": "move",
+          "delta": [320, 0, 0]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по бочке и сдвиньте её.\nПозже вернём ящик, а бочка останется.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "moved": 96,
+        "model": "oildrum"
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [224, 320],
+          "to": [224, 96]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum"
+        },
+        {
+          "cmd": "move",
+          "delta": [0, -224, 0]
+        }
+      ]
+    },
+    {
+      "say": "Выберите ящик нажатием {mouse:left} и откройте «История» справа.\nТам показаны все прошлые правки ящика.",
+      "point": [
+        "hist:header",
+        "view"
+      ],
+      "done": {
+        "mark": "hist:back:*",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "select",
+          "model": "wood_crate"
+        },
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "hist:header",
+              "in": "card:view"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Возле нижней записи справа нажмите «Вернуть к этому виду».\nЯщик вернётся назад, а бочка останется.",
+      "point": [
+        "hist:back:*"
+      ],
+      "done": {
+        "label": "Вернуть к виду*",
+        "model": "wood_crate",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-224, 160, 20],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "hist:back:*",
+              "last": true,
+              "in": "card:view"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Свои клавиши",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        }
+      ],
+      "say": "Нажмите {key:view.keys}.\nОткроется шпаргалка: все клавиши редактора на одном листе.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "keys:sheet"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Shift",
+                "F1"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Закройте шпаргалку, нажмите {key:view.settings} и выберите слева «Клавиши».\nЗдесь можно назначить удобные сочетания клавиш.",
+      "point": [
+        "settings:section:keys"
+      ],
+      "done": {
+        "mark": "settings:keys_find"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Shift",
+                "F1"
+              ]
+            },
+            {
+              "chord": [
+                "Control",
+                ","
+              ]
+            },
+            {
+              "mark": "settings:section:keys"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Впишите в поиск «копия рядом» и нажмите на её клавишу справа в строке.\nРедактор будет ждать новое сочетание.",
+      "point": [
+        "settings:keys_find",
+        "keybind:key:sel.duplicate"
+      ],
+      "done": {
+        "mark": "keybind:wait"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "settings:keys_find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "копия рядом"
+            },
+            {
+              "mark": "keybind:key:sel.duplicate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Ctrl+J.\n«Копия рядом» будет вызываться этим сочетанием.",
+      "point": [
+        "keybind:wait"
+      ],
+      "done": {
+        "bound": "sel.duplicate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "chord": [
+                "Control",
+                "J"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите справа в этой строке «Как было».\nВернётся исходное сочетание по умолчанию.",
+      "point": [
+        "keybind:reset:sel.duplicate"
+      ],
+      "done": {
+        "unbound": "sel.duplicate"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "keybind:reset:sel.duplicate"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Области сборки",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "mode",
+          "mode": "opt"
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, -1100, 800],
+            [38, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Слева выберите «Области».\nСправа появится список областей сборки.",
+      "point": [
+        "tool:Области",
+        "group:opt"
+      ],
+      "done": {
+        "drawing_areas": true,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "opt.cordon"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Протяните {mouse:drag} по земле вокруг левого блока.\nСборка возьмёт только то, что внутри.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Новая область сборки*",
+        "area": [-416, 0],
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "box",
+          "lo": [-576, -160, 0],
+          "hi": [-256, 160, 16],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "cordon",
+          "op": "add",
+          "lo": [-576, -160, -64],
+          "hi": [-256, 160, 512]
+        }
+      ]
+    },
+    {
+      "say": "Протяните {mouse:drag} ещё раз вокруг правого блока.\nРедактор соберёт сразу обе выделенные области.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Новая область сборки*",
+        "n": 1,
+        "area": [416, 0],
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "box",
+          "lo": [256, -160, 0],
+          "hi": [576, 160, 16],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "cordon",
+          "op": "add",
+          "lo": [256, -160, -64],
+          "hi": [576, 160, 512]
+        }
+      ]
+    },
+    {
+      "chapter": "Собрать и сыграть",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "cordon",
+          "op": "off"
+        },
+        {
+          "cmd": "mode",
+          "mode": "all"
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, -1500, 600],
+            [25, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {key:file.save} или кнопку «Сохранить» слева.\nОбласти сборки теперь выключены — соберётся вся карта.",
+      "point": [
+        "tool:Сохранить"
+      ],
+      "done": {
+        "saved": true
+      },
+      "show": [
+        {
+          "cmd": "save"
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Собрать» слева.\nОткроется окно сборки карты.",
+      "point": [
+        "tool:Собрать"
+      ],
+      "done": {
+        "mark": "build:go"
+      }
+    },
+    {
+      "say": "Выберите «Черновик» и нажмите «Собрать».\nЧерновик собирается быстрее всего.",
+      "point": [
+        "build:mode:draft",
+        "build:go"
+      ],
+      "done": {
+        "built": true
+      }
+    },
+    {
+      "say": "Сыграть помогут «Положить в игру» и «Открыть в игре». Нажмите «Понятно».\nС ними Garry's Mod сразу откроет вашу карту.",
+      "point": [
+        "build:launch",
+        "build:install",
+        "tool:Собрать"
+      ],
+      "done": {
+        "ack": true
+      }
+    }
+  ],
+  "learned": [
+    "«История» на карточке — вернуть только эту вещь; {key:edit.undo} отменит и это",
+    "{key:view.keys} — шпаргалка; «Настройки» → «Клавиши» — свои сочетания, «Как было» вернёт",
+    "«Оптимизация» → «Области» — сборка возьмёт только то, что внутри",
+    "{key:file.save} — сохранить; «Собрать» → «Черновик»; «Положить в игру» и «Открыть в игре»"
+  ],
+  "guide": [
+    "opt.cordon"
+  ],
+  "next": "together"
+}

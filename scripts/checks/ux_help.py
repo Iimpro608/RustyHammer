@@ -38,7 +38,7 @@ def dialog():
 
 maps = new_map(e, 'help')
 if FIRST:
-    e.check(until(lambda: ui().get('lesson_offer') == 'look', 20), 'first start: the first lesson is offered by itself')
+    e.check(until(lambda: ui().get('lesson_offer') == 'basics', 20), 'first start: the first lesson is offered by itself')
     u = ui()
     e.check(not is_open() and 'lesson:offer:yes' in (u.get('rects') or {}), f'the offer has «Начать урок» and the help window is not under it (help {u.get("help")})')
     e.shot('help_offer')

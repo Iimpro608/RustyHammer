@@ -1,0 +1,429 @@
+{
+  "id": "forms",
+  "title": "Формы блоков, надписи и материал",
+  "about": "Труба, купол, срезанный угол, звезда, надпись на стене и материал на одной стороне",
+  "minutes": 10,
+  "part": "Строить",
+  "picture": "act_block_text",
+  "map": {
+    "size": "small",
+    "ground": "dirt",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-64, -448, 0],
+      "hi": [64, -320, 128],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-224, 810, 0],
+      "hi": [352, 842, 192],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "house",
+      "op": "wall",
+      "a": [744, 0],
+      "b": [1256, 0]
+    }
+  ],
+  "tools": [
+    "tool.bevel",
+    "tool.faces"
+  ],
+  "replaces": [
+    "shapes",
+    "figures",
+    "faces"
+  ],
+  "steps": [
+    {
+      "chapter": "Труба, купол и срез",
+      "say": "Возьмите «Блок» под кнопкой «…» в ряду «Строить».\nОн умеет делать разные фигуры.",
+      "point": [
+        "tool:Блок",
+        "group:more:build",
+        "group:build"
+      ],
+      "done": {
+        "row": "tool.block",
+        "fresh": true
+      }
+    },
+    {
+      "say": "Выберите справа «Труба» и протяните {mouse:drag} по земле.\nТруба повторит ваше движение.",
+      "point": [
+        "block:shape:pipe",
+        "view"
+      ],
+      "done": {
+        "label": "Новый блок: труба",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "box",
+          "lo": [-128, -128, 0],
+          "hi": [128, 128, 128],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Теперь «Купол» — протяните {mouse:drag} рядом с трубой.",
+      "point": [
+        "block:shape:dome",
+        "view"
+      ],
+      "done": {
+        "label": "Новый блок: купол",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "box",
+          "lo": [192, -128, 0],
+          "hi": [448, 128, 128],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите Esc, выберите ящик впереди {mouse:left} и включите справа «Срезать угол».\nТак вы подготовите ящик к срезу.",
+      "point": [
+        "brush:bevel",
+        "view"
+      ],
+      "done": {
+        "row": "tool.bevel",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [0, -384, 128],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Зажмите {mouse:left} на верхнем ребре и тяните поперёк верха.\nУгол срежется ровно.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Срезать угол",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [0, -448, 128],
+          "to": [0, -416, 128],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "chapter": "Звезда и надпись",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-200, -500, 700],
+            [40, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Откройте слева «Строить», нажмите «…» и возьмите «Блок».\nСправа на его карточке спрятаны готовые фигуры и текст.",
+      "point": [
+        "tool:Блок",
+        "group:more:build",
+        "group:build"
+      ],
+      "done": {
+        "row": "tool.block",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "tool.block"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Выберите справа «Фигуры», затем «Звезда» и протяните {mouse:drag} по земле.\nЗвезда встанет по размеру протяжки.",
+      "point": [
+        "block:fig:star",
+        "block:shape:figure",
+        "view"
+      ],
+      "done": {
+        "label": "Новый блок: звезда",
+        "block": 1,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "box",
+          "lo": [-448, 234, 0],
+          "hi": [-192, 490, 64],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [-64, -250, 500],
+            [28, 90]
+          ],
+          "do": [
+            {
+              "mark": "block:shape:figure"
+            },
+            {
+              "mark": "block:fig:star"
+            },
+            {
+              "drag": [
+                [-448, 234, 0],
+                [-192, 490, 0]
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Выберите справа «Надпись»: в «Цвет букв» красный, в «Фон» серый.\nПолучится красная надпись на серой табличке.",
+      "point": [
+        "block:text_back:cvet_seryi",
+        "block:text_mat:cvet_krasnyi",
+        "block:shape:text"
+      ],
+      "done": {
+        "mark": "block:text_plate",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "block:shape:text",
+              "in": "block:panel"
+            },
+            {
+              "mark": "block:text_mode:raised",
+              "in": "block:panel"
+            },
+            {
+              "mark": "block:text_mat:cvet_krasnyi",
+              "in": "block:panel"
+            },
+            {
+              "mark": "block:text_back:cvet_seryi",
+              "in": "block:panel"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по стене в отмеченном месте.\nСлово из поля справа выступит из стены.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Надпись «*»",
+        "block": 1,
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-96, 810, 96],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [64, 90, 220],
+            [10, 90]
+          ],
+          "do": [
+            {
+              "tap": [-96, 810, 96]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Переключите справа на «Вырезанный» и нажмите {mouse:left} правее.\nНадпись не выступит, а углубится в стену.",
+      "point": [
+        "block:text_mode:cut",
+        "view"
+      ],
+      "done": {
+        "label": "Надпись «*»",
+        "n": 1,
+        "hole": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, 812, 96],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [64, 90, 220],
+            [10, 90]
+          ],
+          "do": [
+            {
+              "mark": "block:text_mode:cut",
+              "in": "block:panel"
+            },
+            {
+              "tap": [192, 810, 96]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "chapter": "Материал на гранях",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [1000, -650, 260],
+            [15, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Откройте «Строить» и возьмите «Грани» — в узком окне она под «…».",
+      "point": [
+        "tool:Грани",
+        "group:more:build",
+        "group:build"
+      ],
+      "done": {
+        "row": "tool.faces",
+        "fresh": true
+      }
+    },
+    {
+      "say": "Нажмите {mouse:left} по стене.\nВыделится только одна её сторона.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "faces": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1000, -8, 64],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите справа «Сменить…» и выберите любой материал.\nОн сразу ляжет на стену.",
+      "point": [
+        "face:browse",
+        "face:swatch"
+      ],
+      "done": {
+        "label": "Материал",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [1000, -8, 64],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Закройте «Материалы» (Esc) и нажмите справа «По размеру».\nКартинка ляжет ровно один раз.",
+      "point": [
+        "face:По размеру"
+      ],
+      "done": {
+        "label": "По размеру грани",
+        "n": 1,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "face",
+          "op": "fit"
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Блок» → справа формы: труба, купол, «Фигуры» (звезда, стрелка…), «Надпись»",
+    "«Срезать угол» — {mouse:drag} по ребру блока",
+    "«Надпись» — слово выпуклым или вырезанным, своим цветом и на табличке",
+    "«Грани»: {mouse:left} по стороне, «Сменить…» — материал, «По размеру» — ровно"
+  ],
+  "guide": [
+    "tool.block",
+    "tool.bevel",
+    "tool.faces"
+  ],
+  "next": "land"
+}

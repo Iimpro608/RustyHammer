@@ -10,7 +10,7 @@ import sys, time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from uxlib import Ed, centre
 
-IDS = sys.argv[1:] or ['build']
+IDS = sys.argv[1:] or ['home']
 e = Ed()
 
 

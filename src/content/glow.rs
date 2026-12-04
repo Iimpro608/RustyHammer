@@ -17,39 +17,34 @@ pub struct Glow {
     pub brightness: u32,
 }
 
-/// Materials on the faces of the map's blocks (overlays cast nothing in vrad).
+/// Materials on the faces of the map's blocks (overlays cast nothing in vrad). A name with a space is left out:
+/// vrad reads a `.rad` line only to the first space.
 pub fn face_materials(vmf: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut in_side = 0usize;
-    let mut depth = 0usize;
-    for line in vmf.lines() {
-        let t = line.trim();
-        if t.eq_ignore_ascii_case("side") {
-            in_side = depth + 1;
-            continue;
-        }
-        match t {
-            "{" => depth += 1,
-            "}" => {
-                if in_side == depth {
-                    in_side = 0;
+    fn walk(nodes: &[crate::kv::Node], out: &mut BTreeSet<String>) {
+        for n in nodes {
+            if n.key.eq_ignore_ascii_case("side") {
+                if let Some(v) = n.get("material").map(|v| v.trim()).filter(|v| !v.is_empty() && !v.contains(char::is_whitespace)) {
+                    out.insert(normalize(v).trim_start_matches("materials/").to_string());
                 }
-                depth = depth.saturating_sub(1);
+            } else if !n.children().is_empty() {
+                walk(n.children(), out);
             }
-            _ if in_side > 0 && in_side == depth => {
-                let mut parts = t.splitn(2, char::is_whitespace);
-                let key = parts.next().unwrap_or("").trim_matches('"');
-                if key.eq_ignore_ascii_case("material") {
-                    let v = parts.next().unwrap_or("").trim().trim_matches('"');
-                    if !v.is_empty() {
-                        out.insert(normalize(v).trim_start_matches("materials/").to_string());
-                    }
-                }
-            }
-            _ => {}
         }
     }
+    let mut out = BTreeSet::new();
+    walk(&crate::kv::parse(vmf), &mut out);
     out
+}
+/// Where the map's reflection points stand, as vbsp writes them into the names of the materials it patches for them.
+pub fn cubemaps(vmf: &str) -> Vec<[i64; 3]> {
+    crate::kv::parse(vmf)
+        .iter()
+        .filter(|n| n.key.eq_ignore_ascii_case("entity") && n.get("classname").is_some_and(|c| c.trim().eq_ignore_ascii_case("env_cubemap")))
+        .filter_map(|n| {
+            let v: Vec<f64> = n.get("origin")?.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+            (v.len() == 3).then(|| [v[0].trunc() as i64, v[1].trunc() as i64, v[2].trunc() as i64])
+        })
+        .collect()
 }
 
 /// The light of one own glowing material: the mean colour of its glowing part (where the alpha is opaque), as bright
@@ -100,7 +95,18 @@ pub fn rad_text(glows: &[Glow]) -> String {
 /// otherwise. Returns what glows.
 pub fn write_beside(base: &Path, vfs: &Vfs) -> Result<Vec<Glow>, String> {
     let vmf = std::fs::read_to_string(base.with_extension("vmf")).map_err(|e| format!("{}: {e}", base.display()))?;
-    let glows: Vec<Glow> = face_materials(&vmf).iter().filter_map(|m| of_material(vfs, m)).collect();
+    let mut glows: Vec<Glow> = face_materials(&vmf).iter().filter_map(|m| of_material(vfs, m)).collect();
+    // a shiny face gets vbsp's copy of its material for the nearest reflection point, and the game's vrad looks
+    // the light up by that copy's name: one line per point, the ones no face got are never asked for
+    let map = base.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let points = cubemaps(&vmf);
+    for g in glows.clone() {
+        if crate::material::resolve(vfs, &g.material).shine > 0.0 {
+            for p in &points {
+                glows.push(Glow { material: format!("maps/{map}/{}_{}_{}_{}", g.material, p[0], p[1], p[2]), ..g.clone() });
+            }
+        }
+    }
     let rad = base.with_extension("rad");
     if glows.is_empty() {
         let _ = std::fs::remove_file(&rad);
@@ -116,9 +122,15 @@ mod tests {
 
     #[test]
     fn the_faces_materials_and_not_the_rest() {
-        let vmf = "world\n{\n\t\"classname\" \"worldspawn\"\n\tsolid\n\t{\n\t\tside\n\t\t{\n\t\t\t\"id\" \"1\"\n\t\t\t\"material\" \"MYTEX_A/Sign\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"material\" \"no/such\"\n\t\t\t}\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"material\" \"brick/brickwall001a\"\n\t\t}\n\t}\n}\nentity\n{\n\t\"classname\" \"info_overlay\"\n\t\"material\" \"overlays/x\"\n}\n";
+        let vmf = "world\n{\n\t\"classname\" \"worldspawn\"\n\tsolid\n\t{\n\t\tside {\n\t\t\t\"id\" \"1\"\n\t\t\t\"material\" \"MYTEX_A/Sign\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"material\" \"no/such\"\n\t\t\t}\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"material\" \"brick/brickwall001a\" // the old wall\n\t\t}\n\t\tside\n\t\t{\n\t\t\t\"material\" \"my tex/with space\"\n\t\t}\n\t}\n}\nentity\n{\n\t\"classname\" \"info_overlay\"\n\t\"material\" \"overlays/x\"\n}\n";
         let m: Vec<String> = face_materials(vmf).into_iter().collect();
         assert_eq!(m, vec!["brick/brickwall001a", "mytex_a/sign"]);
+    }
+
+    #[test]
+    fn reflection_points_as_vbsp_names_them() {
+        let vmf = "entity\n{\n\t\"classname\" \"env_cubemap\"\n\t\"origin\" \"256 -12.5 128\"\n}\nentity\n{\n\t\"classname\" \"light\"\n\t\"origin\" \"1 2 3\"\n}\n";
+        assert_eq!(cubemaps(vmf), vec![[256, -12, 128]]);
     }
 
     #[test]

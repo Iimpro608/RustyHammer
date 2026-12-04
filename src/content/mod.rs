@@ -129,6 +129,7 @@ pub struct Card {
     pub depth: f32,
     pub shiny: bool,
     pub grain: bool,
+    pub motion: import::Motion,
     /// Picture size, read when the card opens: the card says what size the game gets.
     pub size: Option<(u32, u32)>,
     /// The picture has transparent parts.
@@ -691,7 +692,7 @@ fn new_card(image: PathBuf) -> u64 {
     // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, size, alpha: false, error: None, editing: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None });
     crate::bg::spawn(move || {
         let pic = import::load_picture(&image).ok();
         let size = pic.as_ref().map(|p| p.dimensions());
@@ -769,6 +770,7 @@ fn edit_own(material: &str) -> Result<Value, String> {
             depth: look.relief.unwrap_or(vtf::RELIEF_DEFAULT).clamp(*vtf::RELIEF_RANGE.start(), *vtf::RELIEF_RANGE.end()),
             shiny: look.shiny,
             grain: look.grain,
+            motion: look.motion,
             size,
             alpha: false,
             error: None,
@@ -795,6 +797,7 @@ fn look_of_card(card: &Card) -> import::Look {
         relief: card.relief.then_some(card.depth),
         shiny: card.shiny,
         grain: card.grain,
+        motion: card.motion,
         second_texture: match &card.second {
             Some(Second::Texture(t)) => Some(t.clone()),
             _ => None,
@@ -820,6 +823,16 @@ fn redraw_material(world: &mut World, m: &str) {
     // everything else drawn with the old look (stickers, model parts) takes the new one
     let new = world.resource::<crate::assets::Lib>().mats.get(m).cloned();
     let new_copy = old_copy.map(|_| world.resource_scope(|w, mut mats: Mut<Assets<WfMaterial>>| w.resource_mut::<crate::assets::Lib>().model_mat(m, &mut mats)));
+    // models placed later take their skins from the cache
+    if let (Some(old_copy), Some(n)) = (old_copy, &new_copy) {
+        for rt in world.resource_mut::<crate::assets::Lib>().models.values_mut() {
+            for h in rt.parts.iter_mut().flat_map(|p| p.2.iter_mut()) {
+                if h.id() == old_copy {
+                    *h = n.clone();
+                }
+            }
+        }
+    }
     let mut q = world.query::<&mut MeshMaterial3d<WfMaterial>>();
     for mut h in q.iter_mut(world) {
         if Some(h.0.id()) == old {
@@ -909,7 +922,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     MAKING.lock().unwrap().insert(material.clone());
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion } };
     let root = pack.dir.clone();
     let id = pack.id.clone();
     crate::bg::spawn(move || {
@@ -1524,6 +1537,8 @@ pub enum AssetsReq {
         shiny: Option<bool>,
         #[serde(default)]
         grain: Option<bool>,
+        #[serde(default)]
+        motion: Option<import::Motion>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -1642,7 +1657,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing})
         })
         .collect();
     json!({
@@ -1675,7 +1690,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion } => {
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -1721,6 +1736,9 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             if let Some(x) = grain {
                 c.grain = x;
+            }
+            if let Some(x) = motion {
+                c.motion = x;
             }
             c.error = None;
             drop(s);

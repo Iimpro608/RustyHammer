@@ -37,7 +37,14 @@ pub fn target_side(v: u32) -> u32 {
 }
 
 /// RGBA8 picture of any size into a VTF.
+/// [`encode_as`] with the alpha channel only when the picture has see-through places.
 pub fn encode(rgba: &image::RgbaImage) -> Encoded {
+    encode_as(rgba, false)
+}
+
+/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
+/// game turns the glow off for a texture that has none.
+pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
     let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
     // judged on the picture itself: scaling down can blur a grate's thin holes away
     let alpha = rgba.pixels().any(|p| p.0[3] < 250);
@@ -55,9 +62,10 @@ pub fn encode(rgba: &image::RgbaImage) -> Encoded {
         let l = mips.last().unwrap();
         mips.push(half(l));
     }
-    let mut bytes = header(w, h, alpha, mips.len() as u8, reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]));
+    let dxt5 = alpha || with_alpha;
+    let mut bytes = header(w, h, dxt5, mips.len() as u8, reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]));
     for m in mips.iter().rev() {
-        bytes.extend(compress(m, alpha));
+        bytes.extend(compress(m, dxt5));
     }
     Encoded { bytes, w, h, alpha }
 }

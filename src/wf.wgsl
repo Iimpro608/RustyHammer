@@ -1,5 +1,5 @@
 #import bevy_pbr::forward_io::VertexOutput
-#import bevy_pbr::mesh_view_bindings::{view, lights, clustered_lights}
+#import bevy_pbr::mesh_view_bindings::{view, lights, clustered_lights, globals}
 #import bevy_pbr::mesh_functions::get_tag
 #import bevy_pbr::clustered_forward as clustering
 #import bevy_pbr::shadows
@@ -15,6 +15,8 @@ struct WfParams {
     flags: vec4<f32>,
     // x: 1 = relief map in t3, y: detail scale (0 = none), z: detail blend factor, w: shine
     extra: vec4<f32>,
+    // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
+    motion: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;
@@ -233,7 +235,16 @@ fn heat(l: f32) -> vec3<f32> {
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = vec3<f32>(in.uv, 1.0);
-    let uv1 = vec2<f32>(dot(p.xf1a.xyz, uv), dot(p.xf1b.xyz, uv));
+    var uv1 = vec2<f32>(dot(p.xf1a.xyz, uv), dot(p.xf1b.xyz, uv));
+    if (any(p.motion.xyz != vec3<f32>(0.0))) {
+        // the game's proxies: TextureScroll moves the texture matrix, TextureTransform turns it about the middle.
+        // fract keeps the offset small: the clock wraps every hour and far offsets lose precision
+        let a = radians(fract(p.motion.z * globals.time / 360.0) * 360.0);
+        let cs = cos(a);
+        let sn = sin(a);
+        let d = uv1 - vec2<f32>(0.5);
+        uv1 = vec2<f32>(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + vec2<f32>(0.5) + fract(p.motion.xy * globals.time);
+    }
     let uv2 = vec2<f32>(dot(p.xf2a.xyz, uv), dot(p.xf2b.xyz, uv));
     var c = textureSample(t1, s1, uv1);
     let c2 = textureSample(t2, s2, uv2);
@@ -375,8 +386,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     // ambient g is the overlay only under the game light; elsewhere it is a plain ambient colour
     let game_overlay = flag < -0.5 && flag > -1.5 && overlay > 0.5;
     if (p.xf1b.w > 0.0 && !game_overlay) {
-        // $selfillum: the game adds the picture itself on top of its light, where the base alpha is opaque
-        out = vec4<f32>(out.rgb + c.rgb * clamp(c.a, 0.0, 1.0) * p.xf1b.w, out.a);
+        // $selfillum: where the base alpha is opaque the game shows the picture itself in place of its lit colour
+        out = vec4<f32>(mix(out.rgb, c.rgb, clamp(c.a, 0.0, 1.0) * p.xf1b.w), out.a);
     }
     if (p.extra.w > 0.0 && !game_overlay) {
         // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,

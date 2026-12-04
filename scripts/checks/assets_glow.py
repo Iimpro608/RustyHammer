@@ -16,7 +16,8 @@ TOOLSPP = 'C:/Users/user/Desktop/RustyHammer/toolsplusplus/tools++_windows'
 install_copy()
 for d in (W + '/packs', W + '/out', W + '/autosave', W + '/lad'):
     shutil.rmtree(d, ignore_errors=True)
-vmf = make_map()
+# a reflection point: vbsp renames a shiny material per point, and the light must still be found under that name
+vmf = make_map(extra='entity\n{\n\t"id" "102"\n\t"classname" "env_cubemap"\n\t"origin" "256 256 128"\n}\n')
 blue_png = png(f'{FILES}/Синяя панель.png', 128, 128, lambda x, y: (40, 90 + (x + y) % 20, 235))
 
 
@@ -126,7 +127,7 @@ def surface_lights(bsp, material):
         o = struct.unpack_from('<i', table, sid * 4)[0]
         name = strings[o:strings.index(b'\0', o)].decode('latin1').lower()
         if material in name:
-            out.append((ix, iy, iz))
+            out.append((ix, iy, iz, name))
     return out
 
 
@@ -156,10 +157,14 @@ if __name__ == '__main__':
         ed.inp({'move': [(lambda r: (r[0] + r[2]) / 2)(ed.wait_rect('card:glow')), (lambda r: (r[1] + r[3]) / 2)(ed.wait_rect('card:glow'))]}, frames=30)
         ed.shot('2_card_tip')
         card_click(ed, 'card:glow')
+        card_click(ed, 'card:shiny')
         ed.click('card:create', frames=6)
         p = next(x for x in ed.assets(op='packs')['packs'] if x['name'] == 'Мои текстуры')
         base = f'{p["dir"]}/materials/{m}'
         wait(lambda: '"$selfillum" "1"' in open(base + '.vmt', encoding='utf-8').read(), 'the material glows')
+        check('"$envmap"' in open(base + '.vmt', encoding='utf-8').read(), 'and shines')
+        vtf = open(base + '.vtf', 'rb').read()
+        check(struct.unpack_from('<i', vtf, 52)[0] == 15, 'the glowing picture carries an alpha mask (DXT5): the game glows only by it')
         ed.key('Escape', frames=4)
         ed.key('Escape', frames=4)
         ed.call(cmd='select', ids=[])
@@ -170,7 +175,9 @@ if __name__ == '__main__':
         cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
         box = (cx - 150, cy - 100, cx + 150, cy + 100)
         a, b2 = mean_lum(f'{SHOTS}/{tag}_1_plain.png', box), mean_lum(f'{SHOTS}/{tag}_3_glow.png', box)
-        check(b2 > a * 1.15, f'the wall lights itself in the view: {a:.0f} → {b2:.0f}')
+        # the glowing part shows the picture as it is, unlit (0.3 R + 0.59 G + 0.11 B of the panel is about 97);
+        # the shine adds a little on top
+        check(abs(b2 - 97) < 25 and abs(b2 - a) > 5, f'the wall shows its own picture in the view: {a:.0f} → {b2:.0f}')
         ed.ctrl('s', frames=10)
         wait(lambda: ed.unsaved() is False, 'saved')
     finally:
@@ -192,6 +199,7 @@ if __name__ == '__main__':
         finally:
             ed.stop()
 
+    check(os.path.isfile(TOOLSPP + '/vrad.exe') or os.path.isfile(TOOLSPP + '/bin/vrad.exe') or any(f.lower().startswith('vrad') for f in os.listdir(TOOLSPP)), f'tools++ is there: {TOOLSPP}')
     for label, tools in (('game compilers', 'none'), ('tools++', TOOLSPP)):
         shutil.rmtree(W + '/out', ignore_errors=True)
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
@@ -212,13 +220,25 @@ if __name__ == '__main__':
             check(job.get('exit') == 0, f'{label}: draft build: exit {job.get("exit")} {job.get("error")}')
             ed.shot(f'4_built_{"game" if tools == "none" else "pp"}')
             bsp = ((job.get('finished') or {}).get('out')) or W + '/out/rhtest/rhtest.bsp'
+            # what vrad was given and made, kept for a look when a check fails
+            keep = f'{W}/keep_glow_{"game" if tools == "none" else "pp"}'
+            shutil.rmtree(keep, ignore_errors=True)
+            os.makedirs(keep)
+            shutil.copy(bsp, keep)
+            for d in {os.path.dirname(bsp), os.path.dirname(vmf)}:
+                for f in os.listdir(d):
+                    if f.lower().endswith(('.rad', '.log')):
+                        shutil.copy(os.path.join(d, f), keep)
+            print('  kept in', keep, os.listdir(keep), 'job:', {k: v for k, v in job.items() if k != 'lines'})
             pak = bsp_pak_names(bsp)
             for e in ('vmt', 'vtf'):
                 check(pak.get(f'materials/{m}.{e}') == open(f'{base}.{e}', 'rb').read(), f'{label}: {m}.{e} packed byte for byte')
+            patched = {n for n in bsp_texdata_names(bsp) if n.startswith('maps/') and m in n}
+            check(patched, f'{label}: vbsp renamed the shiny wall for its reflection point: {sorted(patched)[:2]}')
             sl = surface_lights(bsp, m)
-            check(len(sl) > 0, f'{label}: vrad made the wall a light: {len(sl)} surface lights of {m}')
+            check(len(sl) > 0 and all(i[3] in patched for i in sl), f'{label}: vrad made the wall a light under its renamed material: {len(sl)} surface lights {sorted({i[3] for i in sl})[:2]}')
             if sl:
-                check(all(i[2] > i[0] for i in sl), f'{label}: they shine blue like the picture: {sl[:2]}')
+                check(all(i[2] > i[0] for i in sl), f'{label}: they shine blue like the picture: {[i[:3] for i in sl[:2]]}')
             near, far = floor_colour(bsp, 400)
             check(near > far * 1.15, f'{label}: the floor by the wall is bluer than across the room: blue/red {near:.2f} against {far:.2f}')
         finally:

@@ -6,8 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{import, Refs};
 use crate::vfs::Vfs;
 
-/// World key the owner's «Вложить в карту» choice is saved under, so it survives a reopen.
+/// World key the author's «Не вкладывать» is saved under ("0"), so it survives a reopen. Without it the build
+/// puts the models into the map; "1" of older maps means the same.
 pub const KEY: &str = "rh_pack_workshop";
+
+/// The build puts the map's workshop models into it.
+pub fn packed(doc: &crate::doc::Doc) -> bool {
+    doc.world_key(KEY).as_deref().map(str::trim) != Some("0")
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Addon {
@@ -27,7 +33,7 @@ pub struct Report {
     /// Package files that would go into the map: the models, their parts, materials and textures.
     pub files: Vec<String>,
     pub bytes: u64,
-    /// The owner asked for them to be packed.
+    /// The build puts them into the map (unless the author chose «Не вкладывать»).
     pub packed: bool,
 }
 
@@ -35,9 +41,10 @@ impl Report {
     pub fn line(&self) -> Option<String> {
         (self.things > 0).then(|| {
             format!(
-                "{} из мастерской и чужих пакетов ({}): у игроков без них — ошибка",
+                "{} из мастерской и чужих пакетов ({}): {}",
                 crate::names::count(self.things, "модель", "модели", "моделей"),
-                crate::names::count(self.addons.len(), "пакет", "пакета", "пакетов")
+                crate::names::count(self.addons.len(), "пакет", "пакета", "пакетов"),
+                if self.packed { "сборка вложит их в карту, и аддоны игрокам не понадобятся" } else { "не вкладываются — у игроков без этих аддонов будет ошибка" }
             )
         })
     }
@@ -111,9 +118,4 @@ pub fn report(vfs: &Vfs, refs: &Refs, packed: bool) -> Report {
     r.addons.sort_by(|a, b| b.things.cmp(&a.things).then_with(|| a.title.cmp(&b.title)));
     r.files = files.into_iter().collect();
     r
-}
-
-/// The files themselves, read out of their packages, for the build to put into the map.
-pub fn read_files(vfs: &Vfs, r: &Report) -> Result<Vec<(String, Vec<u8>)>, String> {
-    r.files.iter().map(|f| vfs.read(f).map(|b| (f.clone(), b)).ok_or_else(|| format!("{f} не читается из пакета"))).collect()
 }

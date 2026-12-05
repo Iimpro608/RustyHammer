@@ -1636,19 +1636,42 @@ const TOAST_AVOIDS: [(&str, egui::Order); 8] = [
     ("lesson_end", egui::Order::Foreground),
 ];
 
-/// Where the toast stands, as its bottom centre: near the bottom of the view, raised above every such panel
-/// it would lie over (sizes from the frame before). When the panels stand so tall that no gap is left under
-/// them in the middle (a large interface stacks the keys, the light switch and a lesson card), it moves
-/// sideways to the nearest place that is free from top to bottom.
-fn toast_at(ctx: &egui::Context, view: egui::Rect) -> egui::Pos2 {
-    let size = ctx.memory(|m| m.area_rect(egui::Id::new("toast"))).map_or(egui::vec2(420.0, 34.0), |r| r.size());
-    let panels: Vec<egui::Rect> = TOAST_AVOIDS
+/// Inner margin of the toast's frame, and the width it keeps at least while the view allows: a message wrapped
+/// narrower than this breaks inside words.
+const TOAST_MARGIN: egui::Vec2 = egui::vec2(14.0, 8.0);
+const TOAST_MIN_W: f32 = 300.0;
+const TOAST_ROWS: usize = 3;
+
+/// The toast's text laid out before it is placed, so its place is found for the size it will have: whole words
+/// only, a short message on one line, a long one about a third of its length wide, at most three lines (the
+/// status line keeps the whole of it).
+fn toast_galley(ctx: &egui::Context, text: &str, view: egui::Rect, color: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(14.0);
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let natural = painter.layout_no_wrap(text.to_string(), font.clone(), color).size().x;
+    let most = (view.width() - 2.0 * TOAST_MARGIN.x - 32.0).clamp(160.0, 560.0);
+    let w = natural.min((natural / TOAST_ROWS as f32 + 24.0).max(TOAST_MIN_W)).min(most);
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, w);
+    job.wrap.max_rows = TOAST_ROWS;
+    job.wrap.break_anywhere = false;
+    painter.layout_job(job)
+}
+
+/// Where the toast of `size` stands, as its bottom centre: near the bottom of the view, raised above every such
+/// panel it would lie over (sizes from the frame before), clear of the pointer, where the action goes on. When
+/// the panels stand so tall that no gap is left under them in the middle, it moves sideways to the nearest place
+/// that is free from top to bottom.
+fn toast_at(ctx: &egui::Context, view: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    let mut panels: Vec<egui::Rect> = TOAST_AVOIDS
         .iter()
         .filter_map(|(id, order)| {
             let id = egui::Id::new(*id);
             ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id))).0.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
         })
         .collect();
+    if let Some(p) = ctx.pointer_latest_pos().filter(|p| view.contains(*p)) {
+        panels.push(egui::Rect::from_center_size(p, egui::vec2(48.0, 48.0)));
+    }
     let lowest = view.bottom() - 18.0;
     let highest = view.top() + size.y + 8.0;
     // the bottom under which it lies clear at `x`, raised past each panel in its way; None when it runs out of view
@@ -3726,13 +3749,18 @@ fn ui_system(
         } else {
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
-            let at = toast_at(&ctx, view_rect);
+            let galley = toast_galley(&ctx, m, view_rect, theme::TEXT.gamma_multiply(alpha));
+            let rows = galley.rows.len();
+            let at = toast_at(&ctx, view_rect, galley.size() + 2.0 * TOAST_MARGIN + egui::vec2(2.0, 2.0));
             egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(at).show(&ctx, |ui| {
-                egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                    let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
+                let margin = egui::Margin::symmetric(TOAST_MARGIN.x as i8, TOAST_MARGIN.y as i8);
+                let f = egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(margin).show(ui, |ui| {
+                    let r = ui.add(egui::Label::new(galley).wrap_mode(egui::TextWrapMode::Extend));
                     theme::mark(ui.ctx(), "toast", r.rect);
                 });
+                theme::mark(ui.ctx(), "toast:frame", f.response.rect);
             });
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("toast_rows"), rows));
         }
     }
     modebar::note(&ctx, u, view_rect);
@@ -4282,6 +4310,7 @@ fn ui_system(
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));
         actions.ui_report["typing"] = serde_json::json!(u.typing);
+        actions.ui_report["toast_rows"] = serde_json::json!(u.toast.as_ref().and_then(|_| ctx.data(|d| d.get_temp::<usize>(egui::Id::new("toast_rows")))));
         // what egui takes the window for, and whether a text field holds the caret
         actions.ui_report["egui_focused"] = serde_json::json!(ctx.input(|i| i.focused));
         actions.ui_report["caret"] = serde_json::json!(ctx.text_edit_focused());

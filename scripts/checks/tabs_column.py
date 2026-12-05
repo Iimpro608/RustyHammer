@@ -69,6 +69,9 @@ try:
         rs = rects()
         row = rs.get(f'group:row:{code}')
         if not row:
+            # a group of one tool takes it at once, without a column
+            one = len([k for k in rs if k.startswith(f'group:more:{code}')]) == 0 and code == 'game'
+            check(one, f'{code}: a click on the tile opens its column')
             continue
         opened += 1
         # the column's own lines: tool marks across its span (the top bar has tool marks of its own)

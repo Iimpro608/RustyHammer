@@ -71,9 +71,17 @@ def sky():
     return (ed.call(cmd='world', op='info') or {}).get('sky')
 
 
+def ground_box():
+    """Where the ground lies, not only how many pieces: a tier back in the wrong place or height shows here."""
+    ed.call(cmd='ground_sel', op='select', all=True)
+    i = ed.call(cmd='ground_sel', op='info')
+    ed.call(cmd='ground_sel', op='clear')
+    return [round(v) for v in (i.get('lo') or []) + (i.get('hi') or [])], i.get('tiers')
+
+
 def state(pid):
     x = ent(pid)
-    return {'ground': ground_count(), 'mats': sorted((m['index'], m['material']) for m in (x.get('mats') or [])), 'sky': sky()}
+    return {'ground': ground_count(), 'box': ground_box(), 'mats': sorted((m['index'], m['material']) for m in (x.get('mats') or [])), 'sky': sky()}
 
 
 try:

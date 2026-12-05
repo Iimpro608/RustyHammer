@@ -61,6 +61,8 @@ def mine(ed):
 def open_edit(ed):
     ed.key('g', frames=6)
     fi = pick_face(ed, [120, 256, 128], [0, 0])
+    if fi.get('selected') != 1:
+        ed.shot('pick_missed')
     check(fi.get('selected') == 1, f'the wall face is picked: {fi.get("material")}')
     ed.click('face:browse', frames=8)
     ed.click('mat:edit_own', frames=8)

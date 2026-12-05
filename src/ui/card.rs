@@ -125,9 +125,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             // go above the block card and leave the mechanism and set blocks under it
             let first = super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_first(ui, u, actions, ed, b);
             if !first {
-                super::things::brush_other(ui, u, actions, ed, b);
+                super::things::brush_other(ui, u, actions, ed, b, false);
             }
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
+            if !first {
+                super::things::brush_other(ui, u, actions, ed, b, true);
+            }
             // a road is ground to drive on: doors and invisible walls make no sense for it
             if !first && b.road.is_none() {
                 super::mech::brush_block(ui, u, actions, ed, b);

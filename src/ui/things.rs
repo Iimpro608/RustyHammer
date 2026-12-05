@@ -1140,12 +1140,17 @@ pub fn zone_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: 
 }
 
 /// Any other brush class of the game's descriptions that no card speaks for: the card made from them.
-pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView) -> bool {
+/// `under`: the call after the block card. The mirror's and the screen's own cards speak for them, so their game
+/// keys come only there and only in «Полный»; the keys of other brush things go above the card.
+pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView, under: bool) -> bool {
     let Some((id, h)) = super::mech::brush_owner(ed, v) else { return false };
     let lc = h.class().to_ascii_lowercase();
-    // the mirror's and the screen's own cards speak for them; «Полный» keeps the game's keys under them
-    if lc == "func_detail" || (u.simple && (lc == crate::mirror::CLASS || lc == crate::screen::CLASS)) || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
+    let own_card = lc == crate::mirror::CLASS || lc == crate::screen::CLASS;
+    if lc == "func_detail" || under != own_card || (own_card && u.simple) || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
         return false;
+    }
+    if under {
+        theme::rule(ui);
     }
     theme::section(ui, &crate::names::class_ru(&lc));
     fgd_more(ui, u, actions, id, &h, false);

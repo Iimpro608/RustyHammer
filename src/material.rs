@@ -332,6 +332,11 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
         return d;
     }
+    if d.shader == "lightmappedreflective" && d.base.is_none() {
+        // a mirror draws what is in front of it, which the view cannot: a silvery sheen stands for it
+        d.tint = [0.78, 0.84, 0.9];
+        return d;
+    }
     let lit_surface = d.shader == "lightmappedgeneric" || d.shader.contains("worldvertextransition");
     if lit_surface && !is_true(get("$ssbump")) {
         d.bump = get("$bumpmap").filter(|s| !s.trim().is_empty()).map(vtf_path);

@@ -548,7 +548,7 @@ fn look_row(ui: &mut egui::Ui, actions: &mut Actions, v: &crate::brushes::BrushV
 
 /// Under the card of plain blocks: make them a mechanism.
 pub fn brush_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &Editor, v: &crate::brushes::BrushView) {
-    if v.ids.is_empty() || v.water.is_some() {
+    if v.ids.is_empty() || v.water.is_some() || v.mirror.is_some() {
         return;
     }
     let head = brush_owner(ed, v);

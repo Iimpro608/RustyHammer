@@ -89,6 +89,7 @@ pub fn class_ru(class: &str) -> String {
         "func_breakable" => "Разбиваемый блок",
         "func_wall_toggle" => "Часть из блоков",
         "func_rotating" => "Крутящаяся часть",
+        "func_reflective_glass" => "Зеркало",
         "func_movelinear" => "Подвижная часть",
         "trigger_multiple" | "trigger_once" => "Зона",
         "trigger_hurt" => "Зона: урон",

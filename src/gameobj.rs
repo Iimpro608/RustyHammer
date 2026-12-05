@@ -30,6 +30,19 @@ pub enum GameReq {
         #[serde(default)]
         text: Option<String>,
     },
+    /// A mirror hung on the wall at `at`, facing `normal` (Source); `w` × `h` units, else the usual size.
+    Mirror {
+        at: [f64; 3],
+        normal: [f64; 3],
+        #[serde(default)]
+        w: Option<f64>,
+        #[serde(default)]
+        h: Option<f64>,
+    },
+    /// The mirror of `brush` made `w` × `h`, its middle where it was.
+    MirrorSize { brush: u64, w: f64, h: f64 },
+    /// Every mirror on the map and what its card warns of.
+    Mirrors,
     /// The game's descriptions of a class (keys, choices, flags) or, with `query`, the classes found.
     Fgd {
         #[serde(default)]
@@ -42,6 +55,9 @@ pub enum GameReq {
 pub fn action(world: &mut World, r: GameReq) -> ActionResult {
     match r {
         GameReq::Zone { kind, class, lo, hi, yaw, text } => zone(world, kind.as_deref(), class.as_deref(), lo, hi, yaw.unwrap_or(0.0), text),
+        GameReq::Mirror { at, normal, w, h } => crate::mirror::place(world, at, normal, w, h),
+        GameReq::MirrorSize { brush, w, h } => crate::mirror::resize(world, brush, w, h),
+        GameReq::Mirrors => Ok(crate::mirror::info(world)),
         GameReq::Fgd { class, query } => {
             let f = crate::fgd::current().ok_or("описания игровых объектов не прочитаны: нет папки игры")?;
             if let Some(c) = class {

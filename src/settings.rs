@@ -218,6 +218,11 @@ pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
 
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
 
+/// «Размер интерфейса» range. Past 125 % the tool column and the side panel leave too little of the view at
+/// 1280×800; a larger size saved by an older build opens at 125 %.
+pub const UI_SCALE_MIN: f32 = 0.75;
+pub const UI_SCALE_MAX: f32 = 1.25;
+
 /// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
 /// «Как в игре (быстро)» (index into `lit::QUALITY`).
 pub const PRESETS: [(&str, f32, f32, usize); 3] = [("Низко", 20000.0, 3000.0, 0), ("Средне", 40000.0, 6000.0, 1), ("Высоко", 60000.0, 0.0, 2)];
@@ -274,7 +279,7 @@ impl Settings {
         self.fly_speed = self.fly_speed.clamp(25.0, 20000.0);
         self.fly_accel = self.fly_accel.clamp(0.0, 2.0);
         self.fov = self.fov.clamp(30.0, 110.0);
-        self.ui_scale = self.ui_scale.clamp(0.75, 2.0);
+        self.ui_scale = self.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         self.autosave_min = self.autosave_min.clamp(1, 60);
         self.marker_size = self.marker_size.clamp(0.5, 2.5);
         self.handle_size = self.handle_size.clamp(0.75, 2.0);
@@ -492,5 +497,16 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
+    }
+
+    #[test]
+    fn interface_size_over_125_opens_at_125() {
+        for (saved, opens) in [(1.5, 1.25), (2.0, 1.25), (1.25, 1.25), (1.1, 1.1), (0.5, 0.75)] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"ui_scale": {saved}}}"#)).unwrap();
+            assert_eq!(s.clamped().ui_scale, opens, "saved {saved}");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("ui_scale".into(), 1.5.into());
+        assert_eq!(Settings::default().merged(&m).unwrap().ui_scale, UI_SCALE_MAX);
     }
 }

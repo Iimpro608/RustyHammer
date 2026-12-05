@@ -41,9 +41,7 @@ def wait(pred, what, timeout=60):
 
 
 def simple_mode(ed, where):
-    p = f'{W}/lad/RustyHammer/settings.json'
-    s = json.load(open(p, encoding='utf-8')) if os.path.isfile(p) else {}
-    check(s.get('simple', True) is True, f'{where}: the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is True, f'{where}: the editor is in «Простой»')
 
 
 def mirrors(ed):

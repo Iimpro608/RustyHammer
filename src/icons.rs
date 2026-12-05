@@ -141,6 +141,7 @@ icon_table! {
     EntText "ent_text" 26 "Надпись в воздухе";
     EntHint "ent_hint" 26 "Подсказка в зоне";
     EntMirror "ent_mirror" 26 "Зеркало на стене: отражает комнату, вещи и других игроков";
+    EntCameraScreen "ent_camera_screen" 26 "Экран на стене: показывает, что видит камера";
     EntMore "ent_more" 26 "Любой объект игры: класс из описаний игры";
     EntDoorSlide "ent_door_slide" 26 "Дверь, которая едет";
     EntDoorSwing "ent_door_swing" 26 "Дверь на петлях";

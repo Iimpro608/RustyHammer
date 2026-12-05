@@ -23,6 +23,8 @@ pub enum Mount {
     /// An invisible box standing on the clicked floor, this wide, deep and high (Source units): a brush
     /// entity the game feels, not sees.
     Zone([f32; 3]),
+    /// A panel this wide and high hung flat on the clicked wall, its middle at the click.
+    Wall([f32; 2]),
 }
 
 pub struct Kind {
@@ -54,6 +56,7 @@ pub static GROUPS: &[(&str, &str)] = &[
     ("fire", "Огонь, дым, пар, искры"),
     ("rope", "Верёвки и провода"),
     ("text", "Надписи"),
+    ("glass", "Зеркала и экраны"),
     ("other", "Прочее"),
 ];
 
@@ -438,6 +441,30 @@ pub static KINDS: &[Kind] = &[
         mount: Mount::Zone([64.0, 64.0, 64.0]),
         keys: &[],
         group: "doors",
+        variants: &[],
+    },
+    // a brush of its own, see `mirror`
+    Kind {
+        key: "mirror",
+        class: crate::mirror::CLASS,
+        label: "Зеркало",
+        what: "Висит на стене и отражает комнату, вещи и других игроков. Видно в игре, после сборки.",
+        icon: Icon::EntMirror,
+        mount: Mount::Wall(crate::mirror::SIZE),
+        keys: &[],
+        group: "glass",
+        variants: &[],
+    },
+    // a brush and a camera of their own, see `screen`
+    Kind {
+        key: "camera_screen",
+        class: crate::screen::CLASS,
+        label: "Экран с камеры",
+        what: "Экран на стене показывает, что видит камера в другом месте карты. Видно в игре, после сборки.",
+        icon: Icon::EntCameraScreen,
+        mount: Mount::Wall(crate::screen::SIZE),
+        keys: &[],
+        group: "glass",
         variants: &[],
     },
     // put down by clicks of its own, see `ui::rope`

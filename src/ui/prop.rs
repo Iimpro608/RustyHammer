@@ -36,10 +36,13 @@ pub fn frame() -> egui::Frame {
 /// the part that shows; marks inside are not clipped, so it tells checks what a hand can reach.
 pub fn scroll<R>(ui: &mut Ui, id: &str, mark: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-    let out = egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+    let key = egui::Id::new(("prop_scroll", id));
+    let from = theme::marks_made(ui.ctx());
+    let out = theme::lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false])).show(ui, |ui| {
         theme::mark(ui.ctx(), mark, ui.clip_rect());
         add(ui)
     });
+    theme::lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
     let r = out.inner_rect;
     let below = out.content_size.y - out.state.offset.y - r.height();
     // the frame's own margin below the last row is not "more"

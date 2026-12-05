@@ -952,7 +952,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     if big && std::mem::take(&mut u.browser.big_top) {
         area = area.vertical_scroll_offset(0.0);
     }
-    area.show_rows(ui, row_h, rows, |ui, range| {
+    let grid = area.show_rows(ui, row_h, rows, |ui, range| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         for r in range {
             let idx: Vec<usize> = if shown == View::Rows { vec![r] } else { (r * cols..((r + 1) * cols).min(n)).collect() };
@@ -1042,6 +1042,9 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
             });
         }
     });
+    if !big {
+        theme::mark(ui.ctx(), "cat:view", grid.inner_rect);
+    }
     for p in want.into_iter().take(64) {
         cat.thumb(&p);
     }

@@ -51,6 +51,26 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The last finished build's water the game does not treat as water, and the map it was built from.
+static DRY: Mutex<Option<(PathBuf, Vec<([f32; 3], [f32; 3])>)>> = Mutex::new(None);
+
+/// What the build of `map` found about its water, for the next scan.
+pub fn set_dry(map: &std::path::Path, boxes: Vec<([f32; 3], [f32; 3])>) {
+    *DRY.lock().unwrap() = Some((map.to_path_buf(), boxes));
+}
+
+/// Water brushes of the open map whose box is one the last build of this map left without water.
+fn dry_water(world: &World, path: &std::path::Path) -> Vec<u64> {
+    let Some((map, boxes)) = DRY.lock().unwrap().clone() else { return vec![] };
+    let Some(b) = world.get_resource::<crate::brushes::Brushes>() else { return vec![] };
+    if map != path || boxes.is_empty() {
+        return vec![];
+    }
+    let near = |a: [f64; 3], c: [f32; 3]| (0..3).all(|k| (a[k] - c[k] as f64).abs() < 1.5);
+    let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| i.geo.water && boxes.iter().any(|(lo, hi)| near(i.geo.lo, *lo) && near(i.geo.hi, *hi))).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    ids
+}
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -393,6 +413,17 @@ pub fn scan(world: &mut World) -> Vec<Row> {
         });
     }
 
+    let dry = dry_water(world, &path);
+    if !dry.is_empty() {
+        rows.push(Row {
+            key: "dry_water".into(),
+            stop: false,
+            text: "В этой воде предметы не будут плавать".into(),
+            why: "По последней сборке игра не считает её водой: она целиком ниже пола карты или за её стенами, там для движка камень. Поднимите воду выше пола карты и соберите снова.".into(),
+            button: "Показать".into(),
+            go: vec![json!({"cmd": "brush", "op": "select", "ids": dry}), json!({"cmd": "focus", "ids": dry})],
+        });
+    }
     if world.resource::<Editor>().doc.is_dirty() {
         rows.push(Row {
             key: "unsaved".into(),

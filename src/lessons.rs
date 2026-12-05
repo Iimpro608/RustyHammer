@@ -2026,19 +2026,54 @@ const SEEN: &str = "wf_lesson_point_seen";
 /// A control the step points at, as it is named: when its scrolling card or list has it out of sight, the
 /// list scrolls to it, so the step never asks for a button a newcomer would have to look for below the fold.
 /// Whether it was fully in sight goes into the port report (`lesson.point`) for the checks. Only the control
-/// with the highlight scrolls (see `lead`).
+/// with the highlight scrolls (see `lead`); once it is in sight, the first other one out of sight scrolls in
+/// as little as it can (a tile the step names under a search field). When that pushes the lead out, the
+/// pair at that distance is given up, and the lead keeps the list.
 pub fn bring_into_view(ctx: &egui::Context, name: &str, r: egui::Rect) {
-    let scroll = lead(ctx).as_deref() == Some(name);
+    type Seen = std::collections::HashMap<String, (u64, Option<bool>)>;
+    let pass = ctx.cumulative_pass_nr();
     // the widget just placed with this rect; its interact rect is the part its clip (the scroll area) leaves
     let hit = ctx.viewport(|v| v.this_pass.widgets.layers().find_map(|(_, ws)| ws.iter().rev().find(|w| w.rect == r).map(|w| (w.id, w.interact_rect))));
     // a field sized to the panel can run a few points past its side clip; no list scrolls that way
     let seen = hit.map(|(_, ir)| ir.width() >= r.width() - 8.0 && ir.height() >= r.height() - 1.0);
-    if let (true, Some(false), Some((id, _))) = (scroll, seen, hit) {
-        if let Some(resp) = ctx.read_response(id) {
-            resp.scroll_to_me(Some(egui::Align::Center));
+    let lead = lead(ctx);
+    let (lead_at, last_extra) = (egui::Id::new("wf_lesson_lead_at"), egui::Id::new("wf_lesson_extra_scroll"));
+    let given_up = egui::Id::new("wf_lesson_extra_given_up");
+    if lead.as_deref() == Some(name) {
+        ctx.data_mut(|d| {
+            d.insert_temp(lead_at, r);
+            // the lead went out of sight right after another control scrolled in: they do not fit together
+            if seen == Some(false) {
+                if let Some((_, key)) = d.get_temp::<(u64, (String, i32))>(last_extra).filter(|(p, _)| pass.saturating_sub(*p) <= 3) {
+                    d.get_temp_mut_or_default::<Vec<(String, i32)>>(given_up).push(key);
+                    d.remove::<(u64, (String, i32))>(last_extra);
+                }
+            }
+        });
+        if let (Some(false), Some((id, _))) = (seen, hit) {
+            if let Some(resp) = ctx.read_response(id) {
+                resp.scroll_to_me(Some(egui::Align::Center));
+            }
+        }
+    } else if seen == Some(false) {
+        let key = ctx.data(|d| d.get_temp::<egui::Rect>(lead_at)).map(|l| (name.to_string(), ((r.center().y - l.center().y) / 8.0).round() as i32));
+        let go = key.as_ref().is_some_and(|key| {
+            ctx.data(|d| {
+                let (Some(m), Some(pointed)) = (d.get_temp::<Seen>(egui::Id::new(SEEN)), d.get_temp::<Vec<String>>(egui::Id::new(POINTED))) else { return false };
+                let fresh = |n: &(u64, Option<bool>)| pass.saturating_sub(n.0) <= 2;
+                let lead_seen = lead.as_deref().and_then(|l| m.get(l)).filter(|e| fresh(e)).and_then(|e| e.1) == Some(true);
+                // the first, in the step's order, of the other controls drawn and cut
+                let first = m.iter().filter(|(n, e)| fresh(e) && e.1 == Some(false) && Some(n.as_str()) != lead.as_deref()).filter_map(|(n, _)| pointed.iter().position(|q| names(q, n)).map(|i| (i, n.clone()))).min();
+                lead_seen && first.is_none_or(|(_, n)| n == name) && !d.get_temp::<Vec<(String, i32)>>(given_up).is_some_and(|g| g.contains(key))
+            })
+        });
+        if let (true, Some(key), Some((id, _))) = (go, key, hit) {
+            if let Some(resp) = ctx.read_response(id) {
+                resp.scroll_to_me(None);
+                ctx.data_mut(|d| d.insert_temp(last_extra, (pass, key)));
+            }
         }
     }
-    let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<std::collections::HashMap<String, (u64, Option<bool>)>>(egui::Id::new(SEEN)).insert(name.to_string(), (pass, seen));
     });
@@ -2201,12 +2236,11 @@ pub fn system(
         })
     }).map(|r| r.expand(12.0));
     let was = ctx.memory(|m| m.area_rect(egui::Id::new("lesson_card")));
-    // a window that is not modal steps the card aside too when the control the step points at is in it and the
-    // card would cover that control («Собрать» low in the build window on a large interface)
+    // a window that is not modal steps the card aside too when the step points into it: the step is worked in
+    // that window, all of it («Собрать» low in the build window, the tiles under the search of «Материалы»)
     let home_of = |c: egui::Rect| egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), egui::vec2(w + 36.0, c.height()));
-    let pointed_win = was.and_then(|c| {
-        let home = home_of(c);
-        let hit: Vec<egui::Rect> = u.extra.rects.iter().filter(|(k, r, _)| r.intersects(home) && step.point.iter().any(|m| names(m, k))).map(|(_, r, _)| *r).collect();
+    let pointed_win = was.and_then(|_| {
+        let hit: Vec<egui::Rect> = u.extra.rects.iter().filter(|(k, _, _)| step.point.iter().any(|m| names(m, k))).map(|(_, r, _)| *r).collect();
         // the view and the side panels lie under everything: only a window or card over them moves the card
         ctx.viewport(|v| {
             v.prev_pass.widgets.layers().find_map(|(l, ws)| {
@@ -2216,12 +2250,12 @@ pub fn system(
     }).and_then(|l| ctx.memory(|m| m.area_rect(l.id))).map(|r| r.expand(12.0));
     let modal = modal.or(pointed_win);
     // a small interface (1.5 on a 1280×800 window leaves about 850×530): the card keeps one line of the step and
-    // its buttons, and opens in full on request; the first step of a part is always in full, it says where one is
+    // its buttons, and opens in full on request; the first step of a part adds one line of which part it is
     let small = screen.height() < 600.0;
     let open_id = egui::Id::new("wf_lesson_card_open");
     // opened for this step only: the next step is short again
     let opened = ctx.data(|d| d.get_temp::<(usize, usize)>(open_id)) == Some((li, si));
-    let mut compact = small && !opened && !(chapter.is_some() && at == 1 && modal.is_none());
+    let mut compact = small && !opened;
     let mut room = view;
     let mut behind = false;
     if let (Some(m), Some(c)) = (modal, was) {
@@ -2262,6 +2296,10 @@ pub fn system(
                 if compact {
                     let say = crate::cmds::fill(&step.say);
                     let main = say.split_once('\n').map_or(say.as_str(), |(m, _)| m);
+                    if let (Some((k, n, name, _)), 1) = (&chapter, at) {
+                        let h = ui.add(egui::Label::new(theme::faint(format!("Часть {k} из {n}: {name}"))).truncate());
+                        theme::mark(ui.ctx(), "lesson:part", h.rect);
+                    }
                     if let Some(n) = note {
                         let b = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::ACCENT)).truncate());
                         theme::mark(ui.ctx(), "lesson:note", b.rect);

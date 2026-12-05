@@ -29,6 +29,8 @@ def px(*pts):
 
 
 def drag(a, b):
+    # a large interface leaves a small open view: slide the camera until both ends are in it
+    L.fit([a, b])
     p, q = px(a, b)
     e.inp({'move': [p[0] + 6, p[1] + 4]}, {'wait': 3}, {'move': p}, {'wait': 2}, {'press': 'left'},
           {'drag': {'to': [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2], 'frames': 8}}, {'drag': {'to': q, 'frames': 8}}, {'wait': 3}, {'release': 'left'}, frames=10)

@@ -1247,10 +1247,13 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
         }
         match (r.est, d.est) {
             (Some(e), _) => {
-                let delta = r.last.map(|l| e - l).filter(|x| x.abs() >= 0.5).map(|x| format!(" ({}{})", if x > 0.0 { "+" } else { "" }, fmt_val(x, d.unit))).unwrap_or_default();
+                // the blanks of «· сейчас {}{}{}{}» stand side by side and reach the dictionary as one piece, which
+                // no entry matches: each part is put into English on its own
+                let tr = |s: String| crate::lang::tr(&s).into_owned();
+                let delta = r.last.map(|l| e - l).filter(|x| x.abs() >= 0.5).map(|x| format!(" ({}{})", if x > 0.0 { "+" } else { "" }, tr(fmt_val(x, d.unit)))).unwrap_or_default();
                 let pct = d.limit.map(|l| format!(" {:.0}%", e / l as f64 * 100.0)).unwrap_or_default();
-                let rough = if d.est == Est::Scaled { "≈ грубо " } else { "≈ " };
-                ui.label(egui::RichText::new(format!("· сейчас {rough}{}{pct}{delta}", fmt_val(e, d.unit))).size(12.5).color(theme::TEXT_DIM));
+                let rough = if d.est == Est::Scaled { format!("≈ {} ", tr("грубо".into())) } else { "≈ ".into() };
+                ui.label(egui::RichText::new(format!("· сейчас {rough}{}{pct}{delta}", tr(fmt_val(e, d.unit)))).size(12.5).color(theme::TEXT_DIM));
             }
             (None, Est::Never) => {
                 ui.label(theme::faint("· до сборки не оценить"));

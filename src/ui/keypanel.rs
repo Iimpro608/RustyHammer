@@ -52,6 +52,7 @@ const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стен
 const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const THING: &[(&str, &str)] = &[("{mouse:left} по земле", "поставить объект"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
+const MIRROR: &[(&str, &str)] = &[("{mouse:left} по стене", "повесить зеркало"), ("Esc", "хватит")];
 const PREFAB: &[(&str, &str)] = &[("{mouse:left} по земле или стене", "поставить копию"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
@@ -71,6 +72,7 @@ pub const FIXED: &[(&str, &[(&str, &str)])] = &[
     ("Рисуете блок", BLOCK_DRAG),
     ("Ставите вещь", PLACE),
     ("Ставите игровой объект", THING),
+    ("Вешаете зеркало", MIRROR),
     ("Ставите заготовку", PREFAB),
     ("Лепите землю", TERRAIN),
     ("Растения", FOLIAGE),
@@ -158,6 +160,7 @@ pub fn table(world: &World) -> Table {
         Tool::Block => t("block", "Блок", rows(BLOCK)),
         Tool::Place(_) => t("place", "Ставите вещь", rows(PLACE)),
         Tool::Light => t("light", "Ставите свет", rows(LIGHT)),
+        Tool::Thing if u.thing.kind == "mirror" => t("mirror", "Вешаете зеркало", rows(MIRROR)),
         Tool::Thing => t("thing", "Ставите игровой объект", rows(THING)),
         Tool::Prefab(s) if !s.is_empty() => t("prefab", "Ставите заготовку", rows(PREFAB)),
         Tool::Terrain => t("terrain", "Лепите землю", rows(TERRAIN)),

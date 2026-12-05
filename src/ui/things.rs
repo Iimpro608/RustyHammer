@@ -365,6 +365,11 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
         "push" => {
             super::prop::note(ui, "{mouse:left} по полу — встанет зона. Стрелка показывает, куда она толкает; Z / X её поворачивают.");
         }
+        "mirror" => {
+            super::prop::note(ui, "{mouse:left} по стене — повесить зеркало, его середина встанет на это место. Размер — потом в его карточке.");
+            let r = ui.add(egui::Label::new(theme::faint("Игра рисует одно отражение за раз: из двух зеркал в разных стенах, когда их видно вместе, верно отражает одно, а рядом с водой зеркало может ничего не отразить. Несколько зеркал в одной стене работают вместе.")).wrap());
+            theme::mark(ui.ctx(), "thing:mirror:limit", r.rect);
+        }
         _ if mech => {
             super::prop::note(ui, "{mouse:left} по земле или полу — встанет блок, который это делает. Z / X — повернуть. Размер меняют, потянув за края; любой свой блок делают таким же в его карточке, раздел «Механизм».");
         }
@@ -503,6 +508,16 @@ pub fn spot(world: &World, mount: Mount, hit: (Vec3, Vec3), yaw: f32) -> Option<
             let o = if flat { snap(p) } else { p };
             Some((o + n * off, things::angles_along(n), n))
         }
+        Mount::Wall(_) => {
+            let src = crate::scene::to_source(n);
+            let level = crate::mirror::level([src[0] as f64, src[1] as f64, src[2] as f64])?;
+            let n = Vec3::new(level[0] as f32, level[2] as f32, -level[1] as f32);
+            let mut q = p;
+            if view.snap {
+                q.y = editor::snap_value(q.y, view.grid);
+            }
+            Some((q, things::angles_along(n), n))
+        }
     }
 }
 
@@ -527,6 +542,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         (Some(_), None) if matches!(mount, Mount::Zone(_)) && !other && things::mech_of(k).is_some() => Some("Ставится на землю или пол"),
         (Some(_), None) if matches!(mount, Mount::Zone(_)) => Some("Зону ставят на землю или пол"),
         (Some(_), None) if k.key == "fire" && !other => Some("Огонь горит только на земле или полу"),
+        (Some(_), None) if matches!(mount, Mount::Wall(_)) => Some("Зеркало вешают на стену"),
         (Some(_), None) => Some("Сюда не встанет: только на землю или пол"),
         _ => None,
     };
@@ -536,9 +552,19 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         u.thing.refuse = refuse;
         u.ghost_origin = g.map(|g| g.0);
     }
-    let Some((o, angles, _)) = g.filter(|_| clicked) else {
+    let Some((o, angles, n)) = g.filter(|_| clicked) else {
         return;
     };
+    if let Mount::Wall(s) = mount {
+        let (at, normal) = (crate::scene::to_source(o), crate::scene::to_source(n));
+        world.resource_mut::<Actions>().push(Action::Game(crate::gameobj::GameReq::Mirror {
+            at: at.map(|v| v as f64),
+            normal: normal.map(|v| v as f64),
+            w: Some(s[0] as f64),
+            h: Some(s[1] as f64),
+        }));
+        return;
+    }
     if let (Mount::Zone(s), Some(m)) = (mount, things::mech_of(k).filter(|_| !other)) {
         let (lo, hi) = zone_box(crate::scene::to_source(o), things::turned(s, angles[1]));
         world.resource_mut::<Actions>().push(Action::Mech(crate::mech::MechReq::Make { kind: m.to_string(), ids: None, lo: Some(lo), hi: Some(hi) }));
@@ -1062,7 +1088,8 @@ pub fn zone_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: 
 pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView) -> bool {
     let Some((id, h)) = super::mech::brush_owner(ed, v) else { return false };
     let lc = h.class().to_ascii_lowercase();
-    if lc == "func_detail" || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
+    // the mirror's own card speaks for it
+    if lc == "func_detail" || lc == crate::mirror::CLASS || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
         return false;
     }
     theme::section(ui, &crate::names::class_ru(&lc));

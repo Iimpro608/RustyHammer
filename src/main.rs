@@ -105,6 +105,7 @@ mod mechset;
 mod mechspin;
 mod mechzone;
 mod ladder;
+mod mirror;
 mod rope;
 mod sculpt;
 mod water;

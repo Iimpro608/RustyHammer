@@ -2609,6 +2609,16 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             let mount = ui.thing.mount();
             let other = ui.thing.kind == crate::things::OTHER;
             match k.key {
+                _ if matches!(mount, crate::things::Mount::Wall(_)) => {
+                    let crate::things::Mount::Wall(s) = mount else { unreachable!() };
+                    // the panel flat on the wall, a hair out so it is not lost in it
+                    let (up, side) = (Vec3::Y, n.cross(Vec3::Y).normalize_or(Vec3::X));
+                    let c0 = o + n * 1.5;
+                    let (hw, hh) = (side * s[0] * 0.5, up * s[1] * 0.5);
+                    gizmos.linestrip([c0 - hw - hh, c0 + hw - hh, c0 + hw + hh, c0 - hw + hh, c0 - hw - hh], c);
+                    gizmos.line(c0 - hw * 0.5 + hh * 0.1, c0 - hw * 0.1 + hh * 0.5, c);
+                    gizmos.arrow(c0, c0 + n * 24.0, c.with_alpha(0.6));
+                }
                 _ if matches!(mount, crate::things::Mount::Zone(_)) => {
                     let crate::things::Mount::Zone(s) = mount else { unreachable!() };
                     let s = if !other && crate::things::mech_of(k).is_some() { crate::things::turned(s, a[1]) } else { s };

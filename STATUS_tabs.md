@@ -205,13 +205,21 @@ Open (known, not fixed here):
       `tabs_column` 1.0 / 1.25 ALL OK (frame looked at), `tabs_clip` 1.0 ALL OK.
       `ux_column` 1.0 / 1.25 in «Простой» and «Полный»: 272 ok each. `text_fit` Russian 1.0 / 1.25: ALL OK;
       English 1.0 after the heading fix ALL OK (11). `cargo test --workspace` 792 ok / 0 failed (35a5e87).
-- Not run in round 4 (paused for the publication): English `text_fit` 1.25 after the fix, `tabs_state` 1.25
-  «Полный» (the run before died on a lost video device, «СБОЙ видеокарты: DeviceLost»), `tabs_start_fit`
-  Russian / English 1.0 / 1.25, `tabs_room`, `tabs_two`, `tabs_clip` 1.25 «Полный»; nothing on c161240 yet.
-
+- [x] round 5 (06.12): merged `batch-next2` 38e1d38 (bafcfda; one conflict in `ui/starter.rs`: the lower tiles
+      under the tab strip kept, the title and buttons on two lines from batch-next2). 652457c is not in
+      batch-next2 yet. `tabs_gestures` (new, 0ff9766 / 2505523): a cut line, a road by points and a plant stroke
+      carried through Ctrl+Tab leave B as it was; on the build before the map-change rule (35a5e87) the road was
+      built on B and the stroke planted there (5 FAIL), on 2505523 ALL OK.
+      On bafcfda+ (1280×800): «Простой» — `tabs_drag` 1.0 / 1.25 ALL OK (9), `tabs_gestures` 1.0 / 1.25 ALL OK
+      (24), `tabs_start_fit` Russian and English 1.0 / 1.25 ALL OK, `tabs_clip` 1.25 menu frames, `tabs_room`
+      ALL OK (8), `tabs_two` ALL OK (19); «Полный» — `tabs_state` 1.25 ALL OK (20), `tabs_drag` 1.0 / 1.25 ALL OK,
+      `tabs_gestures` 1.0 / 1.25 ALL OK; English `text_fit` 1.25 ALL OK (11). No lost video device this time.
+      `cargo test --workspace` 799 ok / 0 failed on bafcfda. Logs and frames: `scratchpad/tabs/keep`.
+- Seen, not tabs: at 1.25 with a column and the road panel open the weather offer still stands in the middle
+  of the view (frame `keep/tabsgest_125_s_road_points_on_a.png`, on bafcfda with 38e1d38).
 Next, in order:
-1. When editors are allowed again: build c161240, then the runs above (`scratchpad final.ps1` order).
-2. The second review's points are fixed by one rule (code and unit tests; not yet proved with the editor):
+1. Merge 652457c when it reaches batch-next2; run `tabs_column` and `tabs_gestures` at 1.0 / 1.25 again.
+2. The second review's points are fixed by one rule (unit tests; proved with the editor by `tabs_drag` and `tabs_gestures`, round 5):
    when another map is put in place (`drop::map_replaced`, from the loader before the new document goes in, and
    on close), everything the old map holds or has waiting ends without doing anything —
    - the hand lets go: held mouse buttons and keys are released in the input state (Ctrl, Shift, Alt stay, so
@@ -228,8 +236,6 @@ Next, in order:
    `unfinished_lines_cuts_and_roads_of_the_old_map_are_dropped`, `a_stroke_held_over_a_map_change_is_forgotten`,
    `the_old_grounds_patch_numbers_are_not_read_on_new_ground`, `a_stop_pressed_for_the_old_erosion_does_not_stop_the_next_maps_first`.
    `cargo test --workspace` 799 ok / 0 failed.
-   To prove with the editor after the pause: `tabs_drag` again, plus a walk with a cut line, a road by points
-   and a held scatter stroke through Ctrl+Tab.
 - The lost video device in `tabs_state` 1.25 «Полный» (21:44): the editor started at 21:44:40 after waiting
   2520 s for a slot, opened the small test map B at 21:44:42 and lost the device at 21:44:45, before the check's
   first input («СБОЙ видеокарты: DeviceLost Device is lost», bevy «Caught DeviceLost error: Unknown»). The log

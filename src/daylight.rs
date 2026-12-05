@@ -87,7 +87,8 @@ fn switch(
     let game = lit.mode != Mode::Flat || lit.want.is_some_and(|m| m != Mode::Flat);
     // the flat view's night preview, the way a map with weather opens: the game light is offered once
     // a small view (a large interface) keeps only the switch: the offer and the hint wait for a bigger window
-    let roomy = view.width() >= 480.0 && view.height() >= 500.0;
+    // and while a lesson step is up they wait too: they would sit over what the step asks to press or reach
+    let roomy = view.width() >= 480.0 && view.height() >= 500.0 && !crate::lessons::pointing(&ctx);
     let offer = !settings.game_view_hint_seen && !even && !game && roomy;
     let hint = !settings.daylight_hint_seen && game && dark(&ed) && roomy;
     let mut pick = None;

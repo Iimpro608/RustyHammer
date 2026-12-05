@@ -168,7 +168,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::Ladder, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, "shape"),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф»: {mouse:drag} по земле — поднять, опустить, сгладить, выровнять; {mouse:wheel} — размер", true, "sculpt"),
-    tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
+    tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::TerrainPaint, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::TerrainNew, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
     t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::TerrainImage, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Зажмите {mouse:left} и протяните прямоугольник на земле — озеро или пруд", true, false),

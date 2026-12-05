@@ -171,6 +171,15 @@ enum Tab {
     Opt,
 }
 
+/// A drag held while another map takes the window (Ctrl+Tab, a tab click) belongs to the old map: a block of
+/// the new one may have the same id, so the drag ends without doing anything.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        u.grips.drag = None;
+        u.hd.drag = None;
+    }
+}
+
 /// Shows the card tab (the selection's settings).
 pub fn open_card(world: &mut World) {
     if let Some(mut u) = world.get_resource_mut::<UiState>() {

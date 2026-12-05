@@ -139,10 +139,22 @@ try:
     check(sa['unsaved'] and sa['undo'] >= 4, f'A has its unsaved steps ({sa["undo"]})')
     ed.shot('a_before')
 
+    # «Добавить землю» left open on A with a material picked by hand
+    own = None
+    for m in ('nature/grassfloor002a', 'nature/dirtfloor003a', 'nature/blendgrassgravel001a', 'nature/rockfloor005a'):
+        ok, _ = ed.try_call(cmd='ground_sel', op='add_own', material=m)
+        if ok:
+            own = m
+            break
+    adding = ed.call(cmd='ground_sel', op='info').get('adding') or {}
+    check(own is not None and adding.get('own') == own and adding.get('open'), f'«Добавить землю» is open on A with its own material ({adding.get("own")})')
+
     # to B and back
     ed.call(cmd='tabs', op='switch', path=B)
     on_screen(B)
     check(not ed.call(cmd='status').get('unsaved'), 'B is on screen, clean')
+    adding = ed.call(cmd='ground_sel', op='info').get('adding') or {}
+    check(not adding.get('open') and adding.get('own') is None, f'on B «Добавить землю» is closed and A\'s material is not carried over ({adding})')
     ed.call(cmd='tabs', op='switch', path=A)
     s = on_screen(A)
     back = state(pid)

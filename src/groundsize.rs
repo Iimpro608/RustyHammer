@@ -475,6 +475,8 @@ pub fn map_replaced(world: &mut World) {
         a.placing = false;
         a.ghost = None;
         a.note = None;
+        // a material of the old map's own may be missing from this one
+        a.own = None;
     }
 }
 

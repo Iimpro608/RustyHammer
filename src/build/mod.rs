@@ -636,6 +636,14 @@ pub struct BuiltCache {
     pub parts: Vec<Found>,
 }
 
+/// The built parts found on the old map: revisions start again at 0 on the next one, so a cache kept by
+/// revision alone could pass for the new map's.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut c) = world.get_resource_mut::<BuiltCache>() {
+        *c = BuiltCache::default();
+    }
+}
+
 #[derive(Component)]
 struct GhostMesh;
 
@@ -4903,6 +4911,15 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_map_does_not_take_the_old_maps_built_parts() {
+        let mut w = World::new();
+        w.insert_resource(BuiltCache { rev: 1, parts: Vec::new() });
+        map_replaced(&mut w);
+        // revision 1 on the next map must not count as already found
+        assert_eq!(w.resource::<BuiltCache>().rev, 0);
+    }
 
     fn wall(a: &str, b: &str) -> Built {
         parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=STONE/STONEWALL006A mi=PLASTER/PLASTERWALL003A me=WOOD/WOODBEAM001A g=r1")).unwrap()

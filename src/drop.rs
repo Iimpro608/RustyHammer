@@ -168,6 +168,8 @@ pub fn on_exit(world: &mut World) {
 pub fn map_replaced(world: &mut World) {
     MAP.fetch_add(1, Ordering::Relaxed);
     crate::groundsize::map_replaced(world);
+    crate::build::map_replaced(world);
+    crate::ui::map_replaced(world);
     if let Some(mut d) = world.get_resource_mut::<Dropping>() {
         if d.run.take().is_some() {
             d.last = Some(json!({"cancelled": true, "map_closed": true}));

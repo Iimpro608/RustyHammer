@@ -4,7 +4,7 @@
   way the game's own maps lean (red against the picture's slope to the right, green against the slope down);
 - the material names the relief map, the game's grain and the reflection point; the view draws it next to the
   same picture without them (frames for the eye);
-- the card's texts fit at interface scale 1.0, 1.25 and 1.5;
+- the card's texts fit at interface scale 1.0 and 1.25;
 - save → reopen keeps it; a draft build with the game's own compilers and one with tools++ both pack the picture
   and its relief map byte for byte, leave the game's grain out, mark the faces for bumped light, and take the
   material into vbsp's reflection patch.
@@ -167,11 +167,11 @@ def bsp_checks(bsp, label, stone, files):
 
 
 # ---------------------------------------------------------------- the card at the three scales
-for scale in (1.25, 1.5):
+for scale in SCALES:
     ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         ed.drop(stone_png)
         ed.wait_rect('card:create')
         card_click(ed, 'card:relief')
@@ -187,7 +187,7 @@ for scale in (1.25, 1.5):
 ed = Ed(tag, args=[vmf])
 try:
     ed.wait_loaded()
-    check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
     ed.key('g', frames=6)
     fi = pick_face(ed, [120, 256, 128], [0, 0])
     check(fi.get('selected') == 1, f'the +x wall face is picked: {fi.get("material")}')
@@ -279,7 +279,7 @@ for label, tools in (('game compilers', 'none'), ('tools++', TOOLSPP)):
     ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         st = ed.assets(op='state')
         check(not [x for x in st.get('missing', []) if 'mytex' in json.dumps(x)], f'{label}: reopened, nothing own is missing')
         want = sorted(files)

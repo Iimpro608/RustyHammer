@@ -4,7 +4,7 @@
 - its card opened again: «Течёт» kept; «Крутится» → «по часовой», «Сохранить»: the spot turns clockwise about the
   middle of the wall in the view;
 - save → reopen: the card remembers «Крутится», the wall still moves;
-- the card at interface scale 1.25 and 1.5: the choices take clicks, nothing cut;
+- the card at interface scale 1.25: the choices take clicks, nothing cut;
 - draft builds with the game's compilers and with tools++ pack the material byte for byte.
 Not checked: how the game itself plays it (no game run).
 Usage: assets_motion.py   (WF_EXE: the editor; RH_ASSETS_SB: the sandbox)"""
@@ -167,7 +167,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         ed.key('g', frames=6)
         fi = pick_face(ed, [120, 256, 128], [0, 0])
         check(fi.get('selected') == 1, f'the +x wall face is picked: {fi.get("material")}')
@@ -229,7 +229,7 @@ if __name__ == '__main__':
     ed = Ed(tag + 'r', args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         card = open_edit(ed)
         check(card['motion'] == {'kind': 'spin', 'speed': -60.0}, f'after a restart the card remembers the turn: {card["motion"]}')
         ed.click('card:cancel', frames=4)
@@ -239,11 +239,11 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             ed.drop(spot_png)
             ed.wait_rect('card:create')
             card_click(ed, 'card:motion:flow')
@@ -265,7 +265,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

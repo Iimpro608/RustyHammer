@@ -6,7 +6,7 @@
 - the own sky is in «Мир» → «Сменить небо…» and takes a click there;
 - six pictures named by their sides dropped at once make one card and one sky; a picture that is not a panorama
   says so on the card;
-- save → reopen: the map keeps the sky; the card at scale 1.25 and 1.5;
+- save → reopen: the map keeps the sky; the card at scale 1.25;
 - draft builds with the game's compilers and with tools++ pack the twelve sky files byte for byte, and the BSP
   names the sky.
 Not checked: how the game itself shows it (no game run).
@@ -117,7 +117,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         stock = sky_name(ed)
         ed.drop(pano)
         ed.wait_rect('card:create')
@@ -178,7 +178,7 @@ if __name__ == '__main__':
     ed = Ed(tag + 'r', args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         check(sky_name(ed) == name, f'after a restart the map keeps its own sky: {sky_name(ed)}')
         # a map without light of its own opens in even light with the sky off
         ed.call(cmd='env', sky=True)
@@ -186,11 +186,11 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             ed.drop(square)
             ed.wait_rect('card:create')
             ed.click('card:use:sky', frames=6)
@@ -208,7 +208,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

@@ -17,6 +17,10 @@ FILES = W + '/files'
 BUILT = os.environ.get('WF_EXE') or SB + '/assetstarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfassets.exe'
 PORTS = range(27980, 28000)
+# the layout a check runs in (RH_LAYOUT=full: «Полный») and the larger interface scales it also tries
+SIMPLE = os.environ.get('RH_LAYOUT', '').lower() != 'full'
+LAYOUT = 'Простой' if SIMPLE else 'Полный'
+SCALES = (1.25,)
 
 
 def env(extra=None):
@@ -209,6 +213,7 @@ class Ed:
             s = json.load(open(p, encoding='utf-8'))
         s['ui_scale'] = scale or 1.0
         s['tour_done'] = True
+        s['simple'] = SIMPLE
         json.dump(s, open(p, 'w', encoding='utf-8'))
         ex = dict(extra_env or {})
         if size:

@@ -156,7 +156,7 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
     let lo: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).0);
     let hi: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).1);
     let mut why: Option<String> = None;
-    let mut best: Option<(f64, Cut)> = None;
+    let mut found: Vec<(f64, f64, Cut)> = Vec::new();
     let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| (0..3).all(|k| i.geo.lo[k] < hi[k] + 0.01 && i.geo.hi[k] > lo[k] - 0.01)).map(|(id, _)| *id).collect();
     ids.sort_unstable();
     for id in ids {
@@ -205,13 +205,24 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
             why = Some("Модель выше стены — проём под ней не прорезать: над ним не осталось бы стены".into());
             continue;
         }
-        if best.as_ref().is_none_or(|(p, _)| push > *p) {
-            best = Some((push, Cut { brush: id, frame: f, lo: a, hi: c }));
+        // the wall the model goes through the short way first: at a T the return wall may hold it as deep,
+        // but along its own width, not its thickness
+        let fill = if w1 - w0 > 1e-6 { push / (w1 - w0) } else { 1.0 };
+        found.push((fill, push, Cut { brush: id, frame: f, lo: a, hi: c }));
+    }
+    found.sort_by(|x, y| y.0.total_cmp(&x.0).then(y.1.total_cmp(&x.1)));
+    // the first wall the hole can really be cut in, else why the best one cannot
+    let mut first: Option<String> = None;
+    for (_, _, c) in found {
+        match c.plan(b, ed) {
+            Ok(_) => return Ok(Some(c)),
+            Err(e) => {
+                first.get_or_insert(e);
+            }
         }
     }
-    match (best, why) {
-        (Some((_, c)), _) => Ok(Some(c)),
-        (None, Some(w)) => Err(w),
+    match (first, why) {
+        (Some(w), _) | (None, Some(w)) => Err(w),
         (None, None) => Ok(None),
     }
 }
@@ -572,38 +583,47 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
     // every hole is matched to its model before any block changes: a door may be moved into the place another
     // one is leaving, so each wall is cut once with all its holes in their new places
     let mut walls: Vec<WallMoves> = Vec::new();
+    // an offer to fill a hole is found again once the walls are cut: the cut gives them new blocks
+    let mut offer: Option<([V3; 8], bool, String)> = None;
     {
         let w: &World = world;
         let (b, ed) = (w.resource::<Brushes>(), w.resource::<Editor>());
+        let moving: Vec<u64> = changes.iter().map(|c| c.id).collect();
         for c in changes {
             let Some(before) = c.before.as_ref() else { continue };
             let Some((old, door)) = ent_corners(w, before) else { continue };
             let Some((brush, k)) = owned(b, ed, &old, door) else { continue };
+            let Some(wall) = cutout::wall_of(b, ed, brush) else { continue };
+            // another model left standing in the same hole keeps it: the one that went needs its own
+            let shared = held_by_other(w, &wall, k, &moving);
             let name = if door { "двери" } else { "модели" };
             let after = c.after.as_ref().and_then(|e| ent_corners(w, e));
             let Some((new, _)) = after else {
-                set_offer(Offer { brush, hole: k, text: format!("Проём от удалённой {name} остался в стене. Заделать его?") });
+                if !shared {
+                    offer = Some((old, door, format!("Проём от удалённой {name} остался в стене. Заделать его?")));
+                }
                 continue;
             };
             if old.iter().zip(new.iter()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)) {
                 continue;
             }
-            let Some(wall) = cutout::wall_of(b, ed, brush) else { continue };
             let (w0, w1) = span(new.iter().map(|p| dot(wall.frame.n, *p)));
-            if !pushed(w0, w1, wall.frame.front, wall.frame.back) {
-                set_offer(Offer { brush, hole: k, text: format!("{} вынесена из стены, проём остался. Заделать его?", if door { "Дверь" } else { "Модель" }) });
-                continue;
-            }
-            if !square(&wall.frame, &new) {
-                set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", SLANT.to_lowercase()) });
-                continue;
-            }
+            let stays = if !pushed(w0, w1, wall.frame.front, wall.frame.back) {
+                Some(format!("{} вынесена из стены, проём остался. Заделать его?", if door { "Дверь" } else { "Модель" }))
+            } else if !square(&wall.frame, &new) {
+                Some(format!("Проём остался на месте: {}. Или заделать его?", SLANT.to_lowercase()))
+            } else {
+                None
+            };
             let to = hole_for(&wall.frame, &new, door, wall.bottom);
-            if !door && to.0[1] < wall.bottom + cutout::MIN_SIZE - 0.5 {
-                set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", LOW.to_lowercase()) });
+            let stays = stays.or_else(|| (!door && to.0[1] < wall.bottom + cutout::MIN_SIZE - 0.5).then(|| format!("Проём остался на месте: {}. Или заделать его?", LOW.to_lowercase())));
+            if let Some(text) = stays {
+                if !shared {
+                    offer = Some((old, door, text));
+                }
                 continue;
             }
-            let from = hole_for(&wall.frame, &old, door, wall.bottom);
+            let from = (!shared).then(|| hole_for(&wall.frame, &old, door, wall.bottom));
             match walls.iter_mut().find(|m| m.ids.contains(&brush)) {
                 Some(m) => m.moves.push((from, to)),
                 None => walls.push(WallMoves { ids: wall.ids.clone(), brush, moves: vec![(from, to)] }),
@@ -614,11 +634,17 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
         let plan = {
             let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
             cutout::wall_of(b, ed, m.brush).ok_or_else(|| "стены больше нет".to_string()).and_then(|w| {
-                let mut moved: Vec<(usize, Vec<V2>)> = Vec::new();
+                let mut moved: Vec<(Option<usize>, Vec<V2>)> = Vec::new();
                 for (from, (a, z)) in &m.moves {
-                    let Some(k) = w.holes.iter().position(|h| is_rect(h, from.0, from.1)) else { continue };
+                    let k = match from {
+                        Some(from) => match w.holes.iter().position(|h| is_rect(h, from.0, from.1)) {
+                            Some(k) => Some(k),
+                            None => continue,
+                        },
+                        None => None,
+                    };
                     // two models standing in one hole: neither can say where it goes
-                    if moved.iter().any(|(j, _)| *j == k) {
+                    if k.is_some() && moved.iter().any(|(j, _)| *j == k) {
                         return Err("в нём стояли две модели".to_string());
                     }
                     moved.push((k, vec![*a, [z[0], a[1]], *z, [a[0], z[1]]]));
@@ -634,22 +660,48 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
             Ok(Some(p)) => Ok(p),
             Err(why) => Err(why),
         };
+        let fresh = m.moves.iter().all(|(from, _)| from.is_none());
         match plan.and_then(|p| apply(world, p, Vec::new(), "Проём за моделью")) {
             Ok(_) => {
                 join_last_two(world);
                 let h = world.resource::<crate::editor::History>();
                 *seen = Some((h.branch, h.undo.len()));
             }
+            Err(why) if fresh => crate::ui::toast(world, &format!("Под сдвинутой моделью проём не прорезан: {why}")),
             Err(why) => crate::ui::toast(world, &format!("Проём остался на старом месте: {why}")),
+        }
+    }
+    if let Some((old, door, text)) = offer {
+        let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+        if let Some((brush, hole)) = owned(b, ed, &old, door) {
+            set_offer(Offer { brush, hole, text });
         }
     }
 }
 
-/// The holes of one wall that follow their models: where each was and where it goes, (lo, hi) on the wall.
+/// Whether a model other than those in `moving` stands in hole `k` of `wall` as its own.
+fn held_by_other(w: &World, wall: &cutout::CutWall, k: usize, moving: &[u64]) -> bool {
+    let Some(hole) = wall.holes.get(k) else { return false };
+    w.resource::<Editor>().doc.points().any(|(id, e)| {
+        if moving.contains(&id) {
+            return false;
+        }
+        let Some((pts, door)) = ent_corners(w, e) else { return false };
+        let (w0, w1) = span(pts.iter().map(|p| dot(wall.frame.n, *p)));
+        if !pushed(w0, w1, wall.frame.front, wall.frame.back) {
+            return false;
+        }
+        let (a, c) = hole_for(&wall.frame, &pts, door, wall.bottom);
+        is_rect(hole, a, c)
+    })
+}
+
+/// The holes of one wall that follow their models: where each was (none: the model left a hole another one
+/// keeps, and gets a new one) and where it goes, (lo, hi) on the wall.
 struct WallMoves {
     ids: Vec<u64>,
     brush: u64,
-    moves: Vec<((V2, V2), (V2, V2))>,
+    moves: Vec<(Option<(V2, V2)>, (V2, V2))>,
 }
 
 fn set_offer(o: Offer) {

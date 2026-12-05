@@ -1158,9 +1158,10 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
     recut_with(&w, holes, changed, label)
 }
 
-/// Holes of the wall `id` belongs to, each `(k, hole)` taking the new outline (u, v on the same wall) whatever
-/// its shape was. The wall is cut once for all of them, so a hole may take the place another is leaving.
-pub fn plan_replace_all(b: &Brushes, ed: &Editor, id: u64, moved: Vec<(usize, Vec<V2>)>, label: &'static str) -> Result<Plan, String> {
+/// Holes of the wall `id` belongs to, each `(Some(k), hole)` taking the new outline (u, v on the same wall)
+/// whatever its shape was, each `(None, hole)` a new one. The wall is cut once for all of them, so a hole may
+/// take the place another is leaving.
+pub fn plan_replace_all(b: &Brushes, ed: &Editor, id: u64, moved: Vec<(Option<usize>, Vec<V2>)>, label: &'static str) -> Result<Plan, String> {
     let w = wall_of(b, ed, id).ok_or("У этого блока нет проёмов, которые можно править")?;
     if w.frame.shift() >= 0.5 {
         return Err(SKEW.into());
@@ -1168,8 +1169,16 @@ pub fn plan_replace_all(b: &Brushes, ed: &Editor, id: u64, moved: Vec<(usize, Ve
     let mut holes = w.holes.clone();
     let mut changed = Vec::with_capacity(moved.len());
     for (k, hole) in moved {
-        *holes.get_mut(k).ok_or(format!("нет проёма {}", k + 1))? = hole;
-        changed.push(k);
+        match k {
+            Some(k) => {
+                *holes.get_mut(k).ok_or(format!("нет проёма {}", k + 1))? = hole;
+                changed.push(k);
+            }
+            None => {
+                holes.push(hole);
+                changed.push(holes.len() - 1);
+            }
+        }
     }
     recut_with(&w, holes, &changed, label)
 }

@@ -8645,6 +8645,7 @@
 "в нём стояли две модели": "two models stood in it",
 "Проём за моделью": "Opening follows the model",
 "Проём остался на старом месте: {}": "The opening stayed in its old place: {}",
+"Под сдвинутой моделью проём не прорезан: {}": "No opening was cut under the moved model: {}",
 "Оставить": "Keep",
 "{mouse:left} по двери, окну или другой модели в стене или вплотную к ней — она встанет в стену, и под ней прорежется проём точно по её размеру. У двери остаётся зазор, чтобы она открывалась, и проём идёт до пола.": "{mouse:left} on a door, window or another model in a wall or right against it — it goes into the wall and an opening exactly its size is cut under it. A door keeps a gap so it opens, and its opening goes down to the floor.",
 "Модель из каталога, поставленная прямо в стену, получает проём сразу. Shift при установке — без проёма. Выключить совсем — «Прорезать стену под дверь и окно» в настройках.": "A model from the catalogue placed right into a wall gets its opening at once. Shift while placing — no opening. To turn it off for good — “Cut the wall for doors and windows” in the settings.",

@@ -238,6 +238,30 @@ pub fn json(t: &Table, open: bool) -> serde_json::Value {
 /// Rows shown at most: the panel stays small, the rest is in «Шпаргалка клавиш».
 const MAX_ROWS: usize = 8;
 
+/// Places that need the panel's corner: an open tool column taller than the room above the keys, the picture of a
+/// lesson step. A claim holds for the frame it was made in and the next one, since the claimants draw before or
+/// after the panel, and lapses by itself once they are gone.
+const CLAIMS: &str = "wf_keys_claims";
+
+/// Claim (`Some`) or let go (`None`) a place of the view the open keys panel must not cover.
+pub fn claim(ctx: &egui::Context, who: &'static str, at: Option<egui::Rect>) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let all = d.get_temp_mut_or_default::<Vec<(&'static str, u64, egui::Rect)>>(egui::Id::new(CLAIMS));
+        all.retain(|(w, p, _)| *w != who && pass <= p + 1);
+        if let Some(r) = at {
+            all.push((who, pass, r));
+        }
+    });
+}
+
+/// The panel open as `full` would cover a claimed place: it keeps to its title line meanwhile.
+fn claimed(ctx: &egui::Context, full: egui::Rect) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<Vec<(&'static str, u64, egui::Rect)>>(egui::Id::new(CLAIMS)))
+        .is_some_and(|all| all.iter().any(|(_, p, r)| pass <= p + 1 && r.intersects(full)))
+}
+
 /// Bottom left of the 3D view; folded to one line by its title, remembered in the settings.
 pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rect) {
     let t = &u.keys_now;
@@ -278,11 +302,8 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if bottom - 26.0 < view.top() + 4.0 {
         return;
     }
-    // open over the picture of a lesson step it would hide what the step asks to draw or press: it keeps to its
-    // title line meanwhile
     let full = egui::Rect::from_min_size(egui::pos2(view.left() + 10.0, bottom - full_h), egui::vec2(w, full_h));
-    let over_picture = crate::lessons::ghost_at(ctx).is_some_and(|g| g.intersects(full));
-    let open = s.keys_panel && !crowded && !over_picture;
+    let open = s.keys_panel && !crowded && !claimed(ctx, full);
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

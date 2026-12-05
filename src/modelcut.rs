@@ -128,6 +128,16 @@ pub fn hole_for(f: &Frame, pts: &[V3; 8], door: bool, bottom: f64) -> (V2, V2) {
     (a, c)
 }
 
+/// The wall frame of a block the model goes through the short way: a square pillar has two, and a door
+/// pointed at its face is across the one whose faces it looks at, not the other.
+fn across(text: &str, pts: &[V3; 8]) -> Option<Frame> {
+    let depth = |f: &Frame| {
+        let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
+        w1 - w0
+    };
+    cutout::frames(text).into_iter().min_by(|a, b| depth(a).total_cmp(&depth(b)))
+}
+
 /// The hole a model with these corners needs, and in which wall. `Ok(None)`: the model is in no block at all.
 /// `Err`: it is in one but no hole can be made, said for a beginner.
 pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Option<Cut>, String> {
@@ -152,7 +162,7 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
             continue;
         }
         let Some(text) = ed.doc.solid(id) else { continue };
-        let Some(f) = cutout::frames(text).into_iter().next() else { continue };
+        let Some(f) = across(text, pts) else { continue };
         let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
         let push = w1.min(f.front) - w0.max(f.back);
         if !pushed(w0, w1, f.front, f.back) {
@@ -169,9 +179,9 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
         let (a, c) = hole_for(&f, pts, door, wlo[1]);
         if c[0] - a[0] > whi[0] - wlo[0] - 2.0 * cutout::MIN_SIZE + 0.5 {
             why = Some(format!(
-                "Модель шире стены ({:.2} м против {:.2} м) — проём под ней не прорезать, от стены ничего бы не осталось",
-                (c[0] - a[0]) / UNITS_PER_M,
-                (whi[0] - wlo[0]) / UNITS_PER_M
+                "Модель шире стены ({} м против {} м) — проём под ней не прорезать, от стены ничего бы не осталось",
+                format!("{:.2}", (c[0] - a[0]) / UNITS_PER_M).replace('.', ","),
+                format!("{:.2}", (whi[0] - wlo[0]) / UNITS_PER_M).replace('.', ",")
             ));
             continue;
         }
@@ -188,6 +198,50 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
         (None, Some(w)) => Err(w),
         (None, None) => Ok(None),
     }
+}
+
+/// How far to move a model standing against a wall's face, square to it, so that it is in the middle of the
+/// wall's thickness, a door also down to the bottom of the wall. None when it stands against no wall, is turned
+/// to it at a slant, or is thicker than it.
+fn into_wall(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Option<V3> {
+    const NEAR: f64 = 4.0;
+    let lo: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).0);
+    let hi: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).1);
+    let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| (0..3).all(|k| i.geo.lo[k] < hi[k] + NEAR && i.geo.hi[k] > lo[k] - NEAR)).map(|(id, _)| *id).collect();
+    ids.sort_unstable();
+    let mut best: Option<(f64, V3)> = None;
+    for id in ids {
+        let g = &b.info[&id].geo;
+        if g.tools || g.water || g.disp {
+            continue;
+        }
+        let rise = hi[2].min(g.hi[2]) - lo[2].max(g.lo[2]);
+        if rise < 0.5 * (hi[2] - lo[2]).min(g.hi[2] - g.lo[2]) {
+            continue;
+        }
+        let Some(text) = ed.doc.solid(id) else { continue };
+        let Some(f) = across(text, pts) else { continue };
+        if f.n[2].abs() > 0.01 || !square(&f, pts) {
+            continue;
+        }
+        let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
+        let gap = (w0 - f.front).max(f.back - w1);
+        if gap > NEAR || w1 - w0 >= f.front - f.back {
+            continue;
+        }
+        // the model's side across the wall must face it, not run past its end
+        let (u0, u1) = span(pts.iter().map(|p| f.uv(*p)[0]));
+        let Some((wlo, whi, _)) = cutout::extent(b, ed, id, &f) else { continue };
+        if u1 <= wlo[0] || u0 >= whi[0] {
+            continue;
+        }
+        let by = (f.front + f.back) / 2.0 - (w0 + w1) / 2.0;
+        if best.as_ref().is_none_or(|(gb, _)| gap < *gb) {
+            let down = if door { wlo[1] - lo[2] } else { 0.0 };
+            best = Some((gap, [f.n[0] * by, f.n[1] * by, down]));
+        }
+    }
+    best.map(|(_, d)| d)
 }
 
 /// Model path and whether it hangs in a doorway, for an entity that is a prop with a model.
@@ -409,19 +463,26 @@ pub fn cut_with(world: &mut World, id: u64, e: &Ent) -> Result<Option<serde_json
         (cut.plan(b, ed)?, cut)
     };
     let (plan, cut) = plan;
-    // a door leaf put into its doorway opens on use in the game, the way «Строить» hangs its doors
     let mut e = e.clone();
-    if door && !e.class().eq_ignore_ascii_case("prop_door_rotating") {
-        e.set("classname", "prop_door_rotating".to_string());
-        for (k, v) in crate::build::leaf::DOOR_KEYS {
-            if e.get(k).is_none() {
-                e.set(k, v.to_string());
-            }
-        }
+    if door {
+        hinge(&mut e);
     }
     apply(world, plan, vec![(id, Some(e))], "Модель с проёмом")?;
     let s = cut.size();
     Ok(Some(serde_json::json!({"brush": cut.brush, "lo": cut.lo, "hi": cut.hi, "size": s, "normal": cut.frame.n})))
+}
+
+/// A door leaf put into its doorway opens on use in the game, the way «Строить» hangs its doors.
+fn hinge(e: &mut Ent) {
+    if e.class().eq_ignore_ascii_case("prop_door_rotating") {
+        return;
+    }
+    e.set("classname", "prop_door_rotating".to_string());
+    for (k, v) in crate::build::leaf::DOOR_KEYS {
+        if e.get(k).is_none() {
+            e.set(k, v.to_string());
+        }
+    }
 }
 
 /// A hole left behind by a model taken away or carried out of its wall, offered to be filled in.
@@ -559,7 +620,7 @@ fn offer_ui(ctx: &egui::Context, actions: &mut crate::actions::Actions) {
 /// The card of «Под модель».
 pub fn options(ui: &mut egui::Ui, u: &mut crate::ui::UiState) {
     crate::ui::cutpick::bar(ui, u, crate::build::Kind::Edit);
-    ui.label(crate::cmds::fill("{mouse:left} по двери, окну или другой модели, которая стоит в стене, — под ней прорежется проём точно по её размеру. У двери остаётся зазор, чтобы она открывалась, и проём идёт до пола."));
+    ui.label(crate::cmds::fill("{mouse:left} по двери, окну или другой модели в стене или вплотную к ней — она встанет в стену, и под ней прорежется проём точно по её размеру. У двери остаётся зазор, чтобы она открывалась, и проём идёт до пола."));
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Модель из каталога, поставленная прямо в стену, получает проём сразу. Shift при установке — без проёма. Выключить совсем — «Прорезать стену под дверь и окно» в настройках.").color(crate::ui::theme::TEXT_DIM));
     if let Some(l) = &u.model_cut_last {
@@ -577,7 +638,7 @@ pub fn click(world: &mut World) {
     let ids = world.resource::<crate::ui::UiState>().overlay.hover.clone();
     let id = ids.into_iter().find(|i| world.resource::<Editor>().doc.get(*i).is_some_and(|e| model_of(e).is_some()));
     let said = match id {
-        None => Some(crate::cmds::fill("{mouse:left} по модели, которая стоит в стене")),
+        None => Some(crate::cmds::fill("{mouse:left} по модели в стене или вплотную к ней")),
         Some(id) => match cut_existing(world, id) {
             Ok(_) => None,
             Err(why) => Some(why),
@@ -590,16 +651,34 @@ pub fn click(world: &mut World) {
 pub fn cut_existing(world: &mut World, id: u64) -> Result<serde_json::Value, String> {
     let e = world.resource::<Editor>().doc.get(id).cloned().ok_or("Такой вещи нет")?;
     let (pts, door) = ent_corners(world, &e).ok_or("Это не модель, или она ещё не загрузилась")?;
-    let plan = {
+    let (plan, cut, shift) = {
         let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
         if owned(b, ed, &pts, door).is_some() {
             return Err("Под этой моделью проём уже есть".into());
         }
-        let cut = find(b, ed, &pts, door)?.ok_or("Модель не стоит в стене — вдвиньте её в стену")?;
-        (cut.plan(b, ed)?, cut)
+        let (cut, shift) = match find(b, ed, &pts, door) {
+            Ok(Some(c)) => (c, None),
+            first => {
+                // standing against the wall's face rather than in it: the model goes into the wall first
+                let Some(d) = into_wall(b, ed, &pts, door) else {
+                    return Err(first.err().unwrap_or_else(|| "Модель не стоит в стене — вдвиньте её в стену".into()));
+                };
+                let moved = pts.map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
+                (find(b, ed, &moved, door)?.ok_or("Модель не стоит в стене — вдвиньте её в стену")?, Some(d))
+            }
+        };
+        (cut.plan(b, ed)?, cut, shift)
     };
-    let (plan, cut) = plan;
-    apply(world, plan, Vec::new(), "Проём под модель")?;
+    let mut moved = e.clone();
+    if let Some(d) = shift {
+        let o = moved.vec3("origin").unwrap_or([0.0; 3]);
+        moved.set("origin", crate::doc::fmt_vec3([o[0] + d[0] as f32, o[1] + d[1] as f32, o[2] + d[2] as f32]));
+    }
+    if door {
+        hinge(&mut moved);
+    }
+    let ents = if moved == e { Vec::new() } else { vec![(id, Some(moved))] };
+    apply(world, plan, ents, "Проём под модель")?;
     world.resource_mut::<crate::editor::Selection>().ids = [id].into_iter().collect();
     Ok(serde_json::json!({"brush": cut.brush, "lo": cut.lo, "hi": cut.hi, "size": cut.size()}))
 }

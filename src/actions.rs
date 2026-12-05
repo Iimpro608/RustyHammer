@@ -899,7 +899,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
-                | Action::Collab(_)
+                | Action::Collab(_) | Action::Tabs(_)
         )
     }
 }

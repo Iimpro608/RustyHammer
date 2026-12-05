@@ -522,6 +522,8 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("shots"));
     let autosave_dir = std::env::var_os("WF_AUTOSAVE_DIR").map(PathBuf::from).unwrap_or_else(|| catalog::cache_dir().join("autosave"));
     crashcopy::init(autosave_dir);
+    // a window keeps the tab list unless another window already does
+    tabs::claim(!offscreen);
     let autosave_file = crashcopy::file_for(&paths.vmf);
 
     let mut app = App::new();
@@ -682,7 +684,10 @@ fn main() {
     pivot::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
-    if app.run().is_error() {
+    let failed = app.run().is_error();
+    // the next window to start keeps the tab list
+    tabs::release();
+    if failed {
         crash_autosave();
     } else {
         crashcopy::end_session();

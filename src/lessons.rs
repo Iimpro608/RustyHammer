@@ -555,6 +555,9 @@ pub struct Lessons {
     go: Option<Go>,
     /// The picture of the step in the view, in map points.
     pub ghost: Vec<Ghost>,
+    /// The map on its way is the lesson's own practice map: its tab closes with the lesson. With the map that was
+    /// open when it was asked for, which is not the one.
+    mark: Option<Option<PathBuf>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1633,6 +1636,12 @@ pub fn check(world: &mut World) {
                 };
                 l.run = Some(Run { lesson: i, step, held: None, said: None, wrong: None, ack: false, note, stray: None, stay: note.is_some() });
                 save_progress(world);
+                // only a practice map the lesson made: not the map it was asked from, not the person's own
+                if let Some(from) = world.resource_mut::<Lessons>().mark.take() {
+                    if let Some(m) = map.as_ref().filter(|m| from.as_ref() != Some(*m) && is_practice(m)) {
+                        crate::tabs::mark_lesson(m);
+                    }
+                }
             }
         }
         return;
@@ -1683,6 +1692,7 @@ pub fn check(world: &mut World) {
                     let mut l = world.resource_mut::<Lessons>();
                     l.rebuild = Some((to, here));
                     l.pending = Some(l.list[li].id.clone());
+                    l.mark = Some(l.rebuild.as_ref().and_then(|r| r.1.clone()));
                     l.run = None;
                     new_map_req(&l.list[li], true)
                 };
@@ -1833,14 +1843,19 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
     l.ended = None;
     l.offer = None;
     l.pending = Some(x.id.clone());
-    // the empty map that is open already is the lesson's map
+    // the empty map that is open already is the lesson's map; it is the person's own and stays a tab
     if std::mem::take(&mut l.here) {
         return;
     }
+    l.mark = Some(l.open_map.clone());
     if let Some(p) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0) {
         if p.map.is_some() && p.map == l.open_map {
             return;
         }
+    }
+    // the map the person works on comes back when the lesson ends
+    crate::tabs::set_back_to(l.open_map.as_deref());
+    if let Some(p) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0) {
         if let Some(m) = p.map.as_ref().filter(|m| m.exists()) {
             actions.push(Action::Open { path: Some(m.clone()), fresh: false, force: false });
             return;
@@ -1861,6 +1876,13 @@ fn new_map_req(x: &Lesson, force: bool) -> crate::app::newmap::NewMapReq {
         force,
         ..Default::default()
     }
+}
+
+/// A map made for a lesson by [`new_map_req`], by its file name (`urok_…`).
+fn is_practice(map: &std::path::Path) -> bool {
+    let pre = crate::app::newmap::file_stem("Урок x");
+    let pre = pre.trim_end_matches('x');
+    map.file_stem().is_some_and(|s| s.to_string_lossy().starts_with(pre))
 }
 
 /// Day of the month, hours and minutes from the system clock, so each lesson map gets its own folder.
@@ -2076,8 +2098,9 @@ pub fn system(
     }
     if stop {
         l.run = None;
-        // the practice map keeps what was done, so the lesson picks up from here
+        // the practice map keeps what was done, so the lesson picks up from here; then it closes
         actions.push(Action::Save { path: None });
+        actions.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
     }
     Ok(())
 }
@@ -2256,9 +2279,13 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
     }
     if close {
         l.ended = None;
+        actions.push(Action::Save { path: None });
+        actions.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
     }
     if go_next {
         if let Some(n) = next {
+            // saved, the finished map leaves nothing behind when the next lesson's map takes its place
+            actions.push(Action::Save { path: None });
             start(l, n, settings, actions);
         }
     }

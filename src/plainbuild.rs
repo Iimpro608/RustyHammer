@@ -1947,6 +1947,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         .name("plain-build".into())
         .spawn(move || {
             let mut setup = setup;
+            // the map's own files as they are now: one changed or removed while the compilers run is packed as it was
+            let own = snapshot(&own);
             let text = match crate::slots::retarget(&source, text, &slot_props) {
                 Ok(t) => t,
                 Err(e) => {
@@ -1961,6 +1963,22 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(false) => -1,
                 Ok(true) => {
+                    if let Some(v) = vfs.as_deref() {
+                        match crate::content::glow::write_beside(&base, v) {
+                            Ok(g) if !g.is_empty() => {
+                                let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
+                                st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                crate::wlog!("свечение своих текстур: {e}");
+                                let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
+                                let mut s = st.lock().unwrap();
+                                s.lines.push(line.clone());
+                                s.note = Some((line, true));
+                            }
+                        }
+                    }
                     // removed when dropped, also if the build panics
                     let view = stand_in(&st, &mut setup, &work);
                     let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &slot_files, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());
@@ -2172,9 +2190,21 @@ fn unlit(vmf: &str, light: &Light, vbsp: &[String]) -> Option<String> {
     Some(format!("Свет не посчитан: карта собралась без освещения, в игре она будет тёмной. {why}"))
 }
 
+/// The map's own files read once, at the start of a build: (path in the map, bytes or why they did not read).
+type Snapshot = Vec<(String, Result<Vec<u8>, String>)>;
+
+fn snapshot(own: &[(String, PathBuf)]) -> Snapshot {
+    own.iter().map(|(rel, p)| (rel.clone(), std::fs::read(p).map_err(|e| format!("{}: {e}", p.display())))).collect()
+}
+
+/// What goes into the map's pak from a snapshot; the first file that did not read stops it.
+fn snapshot_files(own: &Snapshot) -> Result<Vec<(String, Vec<u8>)>, String> {
+    own.iter().map(|(rel, b)| b.clone().map(|b| (rel.clone(), b))).collect()
+}
+
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &[(String, PathBuf)], slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
@@ -2266,6 +2296,9 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели с заменёнными материалами не упаковались в карту: {e}"), "line": e}));
         return 1;
     }
+    if st.lock().unwrap().cancelled {
+        return -1;
+    }
     if !own.is_empty() || vfs.is_some() {
         {
             let mut s = st.lock().unwrap();
@@ -2273,8 +2306,14 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             s.stage_started = Some(Instant::now());
         }
         let t = Instant::now();
-        let files: Result<Vec<(String, Vec<u8>)>, String> = own.iter().map(|(rel, p)| std::fs::read(p).map(|b| (rel.clone(), b)).map_err(|e| format!("{}: {e}", p.display()))).collect();
         let skip: BTreeSet<String> = own.iter().map(|(rel, _)| crate::vfs::normalize(rel)).collect();
+        // the own files go in before the walk: it reads materials from the map first, so what it follows is the
+        // snapshot that ships, not a file changed on disk since the build began
+        let own_bytes_in: u64 = own.iter().filter_map(|(_, b)| b.as_ref().ok()).map(|b| b.len() as u64).sum();
+        if let Err(e) = snapshot_files(own).and_then(|f| crate::content::pak::add(&bsp, &f)) {
+            st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели и материалы не упаковались в карту: {e}"), "line": e}));
+            return 1;
+        }
         // what the map uses from addons, mounted folders and other games, read from the built map itself; when the
         // walk fails the build goes on as before with its own files, and says so
         // a damaged lump can panic the BSP reader; the build thread must still report its end
@@ -2291,12 +2330,11 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             }
             None => Default::default(),
         };
-        let mut own_bytes = 0;
-        let r = files.and_then(|mut f| {
-            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + extra.own.1;
-            f.append(&mut extra.files);
-            crate::content::pak::add(&bsp, &f)
-        });
+        if st.lock().unwrap().cancelled {
+            return -1;
+        }
+        let own_bytes = own_bytes_in + extra.own.1;
+        let r = crate::content::pak::add(&bsp, &extra.files);
         let mut s = st.lock().unwrap();
         match r {
             Ok(_) => {
@@ -2562,6 +2600,26 @@ pub fn cancel() {
 mod tests {
     use super::*;
     use crate::app::project::{Kind, Project};
+
+    #[test]
+    fn own_files_are_packed_as_they_were_when_the_build_began() {
+        let dir = std::env::temp_dir().join(format!("rh_snap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("water_normal.vtf"), dir.join("water.vmt"));
+        std::fs::write(&a, b"ripples").unwrap();
+        std::fs::write(&b, b"old").unwrap();
+        let own = vec![("materials/m/water_normal.vtf".to_string(), a.clone()), ("materials/m/water.vmt".to_string(), b.clone())];
+        let snap = snapshot(&own);
+        // the water goes back to the game's ripples while the compilers run: its map is removed, its text rewritten
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&b, b"new").unwrap();
+        let files = snapshot_files(&snap).unwrap();
+        assert_eq!(files, vec![("materials/m/water_normal.vtf".to_string(), b"ripples".to_vec()), ("materials/m/water.vmt".to_string(), b"old".to_vec())]);
+        // a file already gone at the start still stops the pack with its name
+        let late = snapshot(&own[..1]);
+        assert!(snapshot_files(&late).unwrap_err().contains("water_normal.vtf"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_piece_keeps_a_counter_with_what_it_opens() {

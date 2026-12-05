@@ -15,6 +15,8 @@ use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, UpdateMode, WinitSettin
 /// Longest sleep with the window focused: timers (autosave, file watching) still tick.
 const FOCUSED_WAIT: Duration = Duration::from_millis(250);
 const UNFOCUSED_WAIT: Duration = Duration::from_secs(1);
+/// With a moving picture in the map the focused window draws this often: smooth enough for a slow flow.
+const MOVING_WAIT: Duration = Duration::from_millis(33);
 /// Frames keep coming this long after the last busy one.
 const AFTERGLOW: Duration = Duration::from_millis(400);
 
@@ -41,7 +43,27 @@ pub fn add(app: &mut App) {
         .init_resource::<Awake>()
         .add_systems(Startup, keep_proxy)
         .add_systems(PreUpdate, quiet_modifiers.after(bevy_egui::EguiPreUpdateSet::ProcessInput).before(bevy_egui::EguiPreUpdateSet::BeginPass))
-        .add_systems(Last, keep_awake);
+        .add_systems(Last, (keep_awake, moving_pace));
+}
+
+/// A picture that flows or turns needs frames while nothing else happens; the map is looked through twice a second.
+fn moving_pace(
+    mats: Res<Assets<crate::render::WfMaterial>>,
+    shown: Query<(&MeshMaterial3d<crate::render::WfMaterial>, &ViewVisibility)>,
+    mut settings: ResMut<WinitSettings>,
+    mut last: Local<Option<Instant>>,
+) {
+    if last.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+        return;
+    }
+    *last = Some(Instant::now());
+    // only what the camera draws: a moving texture taken off its last face still sits in the cache, one behind the camera moves nobody
+    let moving_ids: Vec<_> = mats.iter().filter(|(_, m)| m.params.motion.truncate() != Vec3::ZERO || m.params.anim.x > 1.0).map(|(id, _)| id).collect();
+    let moving = !moving_ids.is_empty() && shown.iter().any(|(h, v)| v.get() && moving_ids.contains(&h.0.id()));
+    let want = UpdateMode::reactive(if moving { MOVING_WAIT } else { FOCUSED_WAIT });
+    if settings.focused_mode != want {
+        settings.focused_mode = want;
+    }
 }
 
 #[derive(Resource)]

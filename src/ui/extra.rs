@@ -664,7 +664,8 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     let road_part = menu.part.clone();
     let house_side = menu.house;
     let mut list_here = false;
-    let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+    // no fade-in: a half-drawn menu over a card reads as the card's text through the menu
+    let resp = egui::Area::new(egui::Id::new("ctx_menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).fade_in(false).show(ctx, |ui| {
         egui::Frame::menu(ui.style()).show(ui, |ui| {
             ui.set_max_width(MENU_W);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -967,6 +968,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
     }
     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let fresh = u.extra.ctx.as_mut().is_some_and(|m| std::mem::replace(&mut m.fresh, false));
+    crate::ui::theme::mark(ctx, "ctx_menu", resp.response.rect);
     if close || esc || (!fresh && resp.response.clicked_elsewhere()) {
         u.extra.ctx = None;
     }

@@ -1391,6 +1391,9 @@ pub fn slab_sides(poly: &[V2], z0: f64, z1: f64, top: &str, bottom: &str, rim: &
     piece_sides(&pc, &move |_| rim.clone(), &|_, _| None)
 }
 
+/// Not drawn, not solid, but vrad stops light at it.
+pub const BLOCKLIGHT: &str = "TOOLS/TOOLSBLOCKLIGHT";
+
 /// Convex pieces of convex `poly` outside convex `hole` (both counter-clockwise): piece i is what lies
 /// beyond hole edge i and inside the edges before it. Slivers under a unit wide are dropped.
 pub fn minus_convex(poly: &[V2], hole: &[V2]) -> Vec<Vec<V2>> {

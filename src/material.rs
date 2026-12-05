@@ -21,6 +21,51 @@ pub struct MatDesc {
     pub alpha: f32,
     pub found: bool,
     pub parse_failed: bool,
+    /// `$bumpmap`: a tangent-space normal map (self-shadowed bump maps are left out, they store something else).
+    pub bump: Option<String>,
+    /// `$detail` in the plain multiply mode, its `$detailscale` and `$detailblendfactor`.
+    pub detail: Option<(String, f32, f32)>,
+    /// `$envmap`: how strongly it reflects, from `$envmaptint`; 0 when it does not.
+    pub shine: f32,
+    /// `$selfillum`: the picture lights itself where its alpha is opaque (all of it without an alpha).
+    pub selfillum: bool,
+    /// How the base picture moves (TextureScroll, or a LinearRamp turning it through TextureTransform):
+    /// texture widths a second along u and v, and degrees a second about its middle.
+    pub motion: Option<[f32; 3]>,
+    /// Frames a second of an AnimatedTexture on the base picture.
+    pub anim_fps: Option<f32>,
+}
+
+/// Frames a second of an AnimatedTexture that steps the base picture's frames.
+pub fn parse_animation(proxies: &Node) -> Option<f32> {
+    proxies.children().iter().filter(|p| p.key.eq_ignore_ascii_case("animatedtexture")).find_map(|p| {
+        let var = p.get("animatedtexturevar")?;
+        if !var.trim().eq_ignore_ascii_case("$basetexture") {
+            return None;
+        }
+        p.get("animatedtextureframerate").and_then(|v| v.trim().parse::<f32>().ok()).filter(|f| *f > 0.0)
+    })
+}
+/// The movement of `$basetexturetransform` the material's proxies make, in the forms the editor writes and the
+/// usual hand-made ones: a scroll at a rate and angle, or a turn at a steady rate.
+pub fn parse_motion(proxies: &Node) -> Option<[f32; 3]> {
+    let num = |n: &Node, k: &str| n.get(k).and_then(|v| v.trim().parse::<f32>().ok());
+    let is_base = |v: Option<&str>| v.is_some_and(|v| v.trim().eq_ignore_ascii_case("$basetexturetransform"));
+    let mut m = [0.0f32; 3];
+    for p in proxies.children() {
+        if p.key.eq_ignore_ascii_case("texturescroll") && is_base(p.get("texturescrollvar")) {
+            let rate = num(p, "texturescrollrate").unwrap_or(0.0);
+            let angle = num(p, "texturescrollangle").unwrap_or(0.0).to_radians();
+            m[0] += rate * angle.cos();
+            m[1] += rate * angle.sin();
+        }
+        if p.key.eq_ignore_ascii_case("texturetransform") && is_base(p.get("resultvar")) {
+            let Some(var) = p.get("rotatevar").map(|v| v.trim().to_ascii_lowercase()) else { continue };
+            let ramp = proxies.children().iter().find(|r| r.key.eq_ignore_ascii_case("linearramp") && r.get("resultvar").is_some_and(|v| v.trim().eq_ignore_ascii_case(&var)));
+            m[2] += ramp.and_then(|r| num(r, "rate")).unwrap_or(0.0);
+        }
+    }
+    (m != [0.0; 3] && m.iter().all(|v| v.is_finite())).then_some(m)
 }
 
 /// Shaders the engine draws without lighting.
@@ -39,7 +84,7 @@ fn is_true(v: Option<&str>) -> bool {
     }
 }
 
-fn parse_color(v: &str) -> Option<[f32; 3]> {
+pub(crate) fn parse_color(v: &str) -> Option<[f32; 3]> {
     let t = v.trim();
     let (inner, div) = if let Some(s) = t.strip_prefix('[') {
         (s.trim_end_matches(']'), 1.0)
@@ -101,6 +146,11 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
 
 /// Reads `materials/<name>.vmt` and follows `patch` includes. Returns the shader block.
 fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
+    load_raw(vfs, path, depth).map(|(s, p)| (s, for_this_hardware(p)))
+}
+
+/// The shader block with patches applied, DirectX blocks still as written.
+fn load_raw(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     if depth > 8 {
         return None;
     }
@@ -111,18 +161,40 @@ fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     let shader = root.key.to_ascii_lowercase();
     if shader == "patch" {
         let inc = root.get("include")?;
-        let (sh, mut params) = load_vmt(vfs, &normalize(inc), depth + 1)?;
-        for sect in ["insert", "replace"] {
-            if let Some(b) = root.block(sect) {
-                for n in b.children() {
-                    params.retain(|p| !p.key.eq_ignore_ascii_case(&n.key));
-                    params.push(n.clone());
-                }
+        let (sh, mut params) = load_raw(vfs, &normalize(inc), depth + 1)?;
+        apply_patch(&mut params, &root);
+        return Some((sh, params));
+    }
+    Some((shader, root.children().to_vec()))
+}
+
+/// A patch as the game applies it: `insert` sets a key, adding it when missing; `replace` changes only keys the
+/// included material has.
+fn apply_patch(params: &mut Vec<Node>, patch: &Node) {
+    if let Some(b) = patch.block("insert") {
+        merge(params, b.children(), true);
+    }
+    if let Some(b) = patch.block("replace") {
+        merge(params, b.children(), false);
+    }
+}
+
+/// A block of a patch onto the material's: a block meets a block key by key (vbsp patches one line of a DirectX
+/// block and leaves the rest), a line takes the place of the line.
+fn merge(params: &mut Vec<Node>, with: &[Node], add: bool) {
+    for n in with {
+        let mut found = false;
+        for p in params.iter_mut().filter(|p| p.key.eq_ignore_ascii_case(&n.key)) {
+            found = true;
+            match (&mut p.value, &n.value) {
+                (kv::Value::Block(mine), kv::Value::Block(theirs)) => merge(mine, theirs, add),
+                _ => *p = n.clone(),
             }
         }
-        return Some((sh, for_this_hardware(params)));
+        if !found && add {
+            params.push(n.clone());
+        }
     }
-    Some((shader, for_this_hardware(root.children().to_vec())))
 }
 
 /// The DirectX level the editor draws as: today's cards run the dx9 path with shader model 2.0b and up.
@@ -184,6 +256,16 @@ pub fn vtf_path(name: &str) -> String {
     let n = normalize(name);
     let n = n.strip_suffix(".vtf").unwrap_or(&n).to_string();
     if n.starts_with("materials/") { format!("{n}.vtf") } else { format!("materials/{n}.vtf") }
+}
+
+/// A material as the game reads it here: its shader and parameters, patches followed and DirectX blocks resolved.
+pub fn expanded(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_vmt(vfs, &vmt_path(name), 0)
+}
+
+/// A material with its patches applied and its blocks for other DirectX levels kept: to be written out again.
+pub fn as_written(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw(vfs, &vmt_path(name), 0)
 }
 
 /// One parameter of a material, as written (patches and includes followed).
@@ -254,8 +336,51 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.alpha = 0.85;
         let fog = get("$fogcolor").and_then(parse_color).unwrap_or([0.05, 0.07, 0.08]);
         d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
+        return d;
     }
+    // a camera's picture exists only in the game: the stand-in the game's own tools show for it
+    let live = |p: &String| {
+        let p = p.to_ascii_lowercase().replace('\\', "/");
+        p == "materials/_rt_camera.vtf" || p == "materials/engine/camerarendertarget.vtf"
+    };
+    if d.base.as_ref().is_some_and(live) {
+        d.base = get("%tooltexture").filter(|s| !s.is_empty()).map(vtf_path);
+        d.base2 = None;
+        d.multiply2 = false;
+        d.xf2 = None;
+        return d;
+    }
+    if d.shader == "lightmappedreflective" && d.base.is_none() {
+        // a mirror draws what is in front of it, which the view cannot: a silvery sheen stands for it
+        d.tint = [0.78, 0.84, 0.9];
+        return d;
+    }
+    let lit_surface = d.shader == "lightmappedgeneric" || d.shader.contains("worldvertextransition");
+    if lit_surface && !is_true(get("$ssbump")) {
+        d.bump = get("$bumpmap").filter(|s| !s.trim().is_empty()).map(vtf_path);
+    }
+    // blend mode 0 is the plain «twice the detail» multiply; the others mix in ways the view does not copy
+    let mode = get("$detailblendmode").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+    if let Some(t) = get("$detail").filter(|s| !s.trim().is_empty() && mode == 0) {
+        let scale = get("$detailscale").and_then(|v| v.split_whitespace().next()?.trim_matches(['[', ']']).parse::<f32>().ok()).unwrap_or(4.0);
+        let factor = get("$detailblendfactor").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0);
+        d.detail = Some((vtf_path(t), scale.max(0.01), factor.clamp(0.0, 1.0)));
+    }
+    if get("$envmap").is_some_and(|v| !v.trim().is_empty()) {
+        let t = get("$envmaptint").and_then(parse_color).unwrap_or([1.0; 3]);
+        d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
+    }
+    d.selfillum = lit_surface && is_true(get("$selfillum"));
+    let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    d.motion = proxies.and_then(parse_motion);
+    d.anim_fps = proxies.and_then(parse_animation);
     d
+}
+
+/// The material lives in the map's project or a library pack: one the person made or brought.
+pub fn is_own(vfs: &Vfs, name: &str) -> bool {
+    let p = vmt_path(name);
+    vfs.is_project(&p) || vfs.is_library(&p)
 }
 
 #[cfg(test)]
@@ -271,6 +396,23 @@ mod tests {
         assert_eq!(get("$basetexture").as_deref(), Some("Models/a_noalpha"));
         assert_eq!(get("$bumpmap").as_deref(), Some("a_normal"));
         assert_eq!((dx_test(">=dx90"), dx_test("<dx90"), dx_test("dx95"), dx_test("$color")), (Some(true), Some(false), Some(true), None));
+    }
+
+    #[test]
+    fn a_patch_inserts_and_replaces_as_the_game_does() {
+        let mut params = kv::parse("\"LightmappedGeneric\" { \"$basetexture\" \"a\" \"$envmap\" \"env_cubemap\" }")[0].children().to_vec();
+        let patch = kv::parse("\"patch\" { \"include\" \"materials/x.vmt\" \"insert\" { \"$envmaptint\" \".5 .5 .5\" } \"replace\" { \"$envmap\" \"maps/m/c\" \"$bumpmap\" \"a_normal\" } }");
+        apply_patch(&mut params, &patch[0]);
+        assert_eq!(value(&params, "$envmaptint").as_deref(), Some(".5 .5 .5"));
+        assert_eq!(value(&params, "$envmap").as_deref(), Some("maps/m/c"));
+        // replace changes only what the included material has
+        assert_eq!(value(&params, "$bumpmap"), None);
+        // one line of a DirectX block patched, its other lines kept
+        let mut params = kv::parse("\"LightmappedGeneric\" { \">=dx90\" { \"$envmap\" \"env_cubemap\" \"$detail\" \"d\" } }")[0].children().to_vec();
+        let patch = kv::parse("\"patch\" { \"replace\" { \">=dx90\" { \"$envmap\" \"maps/m/c\" } } }");
+        apply_patch(&mut params, &patch[0]);
+        let b = params.iter().find(|n| n.key == ">=dx90").unwrap();
+        assert_eq!((b.get("$envmap"), b.get("$detail")), (Some("maps/m/c"), Some("d")));
     }
 
     fn read(text: &str) -> Vec<Node> {

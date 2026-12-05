@@ -24,6 +24,8 @@ pub struct TexData {
     /// Mips from largest to smallest, tightly packed (wgpu mip-major order).
     pub data: Vec<u8>,
     pub src_format: ImageFormat,
+    /// Data, not colour (a relief map): uploaded without the sRGB curve.
+    pub linear: bool,
 }
 
 /// Largest mip uploaded; bigger images drop their top levels.
@@ -86,6 +88,7 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
                 mip_count: levels,
                 data,
                 src_format: fmt,
+                linear: false,
             })
         }
         _ => {
@@ -105,6 +108,7 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
                 mip_count: levels,
                 data,
                 src_format: fmt,
+                linear: false,
             })
         }
     }
@@ -241,6 +245,89 @@ pub fn load_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (img.width as usize, img.height as usize);
     let rgba = to_rgba(vtf.header.image_format, w, h, img.data)?;
     Some((w as u32, h as u32, rgba))
+}
+
+/// Frames of an animated texture (1 for a still one).
+pub fn frame_count(bytes: &[u8]) -> u32 {
+    Vtf::from_bytes(bytes).map(|v| v.header.frame_count.max(1) as u32).unwrap_or(1)
+}
+
+/// One frame's largest mip as RGBA8.
+pub fn frame_rgba(bytes: &[u8], frame: u16) -> Option<(u32, u32, Vec<u8>)> {
+    let vtf = Vtf::from_bytes(bytes).ok()?;
+    let img = vtf.subresource(0, frame, 0, 0).ok()?;
+    let (w, h) = (img.width as usize, img.height as usize);
+    let rgba = to_rgba(vtf.header.image_format, w, h, img.data)?;
+    Some((w as u32, h as u32, rgba))
+}
+
+/// Every frame of an animated texture stacked top to bottom in one picture, frame 0 on top: the view picks the frame
+/// by where it reads. Only mips whose stack is exactly the halved one before go up, and for block formats only
+/// whole blocks; a frame size that does not fit blocks goes up as RGBA8.
+/// None for a still texture.
+pub fn load_strip(bytes: &[u8]) -> Option<(TexData, u32)> {
+    let vtf = Vtf::from_bytes(bytes).ok()?;
+    let h = &vtf.header;
+    let frames = h.frame_count.max(1);
+    if frames < 2 {
+        return None;
+    }
+    let fmt = h.image_format;
+    let mut gpu = match fmt {
+        ImageFormat::Dxt1 | ImageFormat::Dxt1OneBitAlpha => Some(GpuFormat::Bc1),
+        ImageFormat::Dxt3 => Some(GpuFormat::Bc2),
+        ImageFormat::Dxt5 => Some(GpuFormat::Bc3),
+        _ => None,
+    };
+    let mip_count = h.mip_count.max(1);
+    let mut first = 0u8;
+    while first + 1 < mip_count {
+        let (w, hh, _) = h.mip_dimensions(first);
+        if (w as u32) <= MAX_DIM && (hh as u32) * frames as u32 <= MAX_DIM * 4 {
+            break;
+        }
+        first += 1;
+    }
+    let (w0, h0, _) = h.mip_dimensions(first);
+    let n = frames as u32;
+    if w0 % 4 != 0 || h0 % 4 != 0 {
+        gpu = None;
+    }
+    let mut data = Vec::new();
+    let mut levels = 0u32;
+    for m in first..mip_count {
+        let (w, hh, _) = h.mip_dimensions(m);
+        let l = (m - first) as u32;
+        // the GPU halves the whole stack: each frame must be exactly its share of it
+        let whole = w as u32 == (w0 as u32 >> l).max(1) && hh as u32 * n == ((h0 as u32 * n) >> l).max(1);
+        let blocks = gpu.is_none() || (w % 4 == 0 && hh % 4 == 0);
+        if !whole || !blocks || (gpu.is_some() && (w < 4 || hh < 4)) {
+            break;
+        }
+        for f in 0..frames {
+            let img = vtf.subresource(m, f, 0, 0).ok()?;
+            match gpu {
+                Some(_) => data.extend_from_slice(img.data),
+                None => data.extend(to_rgba(fmt, img.width as usize, img.height as usize, img.data)?),
+            }
+        }
+        levels += 1;
+    }
+    if levels == 0 {
+        return None;
+    }
+    let t = TexData {
+        width: w0 as u32,
+        height: h0 as u32 * frames as u32,
+        src_width: h.width as u32,
+        src_height: h.height as u32,
+        format: gpu.unwrap_or(GpuFormat::Rgba8),
+        mip_count: levels,
+        data,
+        src_format: fmt,
+        linear: false,
+    };
+    Some((t, frames as u32))
 }
 
 /// The first mip no larger than `max` across, as RGBA8, and the full size of the texture.

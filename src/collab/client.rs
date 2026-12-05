@@ -571,9 +571,9 @@ pub fn shared() -> bool {
     SHARED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What the server does not carry yet: new ground made at once (megabytes in one change), decals and own textures
-/// (files in this editor's library). Made here, they would leave the others with a different map, so they are
-/// refused. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
+/// What the server does not carry: new ground made at once (megabytes in one change) and decals. Either, made here,
+/// would leave the others with a different map, so both are refused. Own textures travel as the map's shared content,
+/// like models. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
 pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
     use crate::cmds::Cmd;
     if !shared() {
@@ -657,14 +657,34 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         Io(r) => !matches!(r, crate::outputs::IoReq::Get { .. } | crate::outputs::IoReq::List),
         Mech(r) => !matches!(r, MechReq::Ropes | MechReq::SideMats { .. } | MechReq::LadderPlan { .. } | MechReq::SetView { .. } |
             MechReq::Sets | MechReq::Links { .. } | MechReq::Owner { .. } | MechReq::Broken | MechReq::Preview { .. } | MechReq::Counts { .. } | MechReq::Select { .. }),
-        Game(r) => matches!(r, crate::gameobj::GameReq::Zone { .. }),
+        Game(r) => {
+            use crate::gameobj::GameReq as G;
+            match r {
+                G::Zone { .. } | G::Mirror { .. } | G::MirrorSize { .. } | G::Screen { .. } | G::ScreenCamera { .. } | G::CameraHere { .. } |
+                G::CameraFov { .. } | G::ScreenSize { .. } | G::ScreenMaterial { .. } | G::ScreenOneCamera { .. } |
+                // it takes up the placing tool, as a tool change does
+                G::ScreenAskCamera { .. } => true,
+                G::Mirrors | G::Screens | G::CameraLook { .. } | G::ScreenSelect { .. } | G::Fgd { .. } => false,
+            }
+        }
         Prefab(r) => matches!(r, crate::prefab::PrefabReq::Place { .. }),
         Drop(r) => matches!(r, crate::drop::DropReq::Start { .. } | crate::drop::DropReq::Scatter { .. }),
         Decal(r) => !matches!(r.op.as_str(), "info" | "materials"),
         Collab(r) => edits_shared_map(r),
         App(r) => matches!(r, AppReq::Dialog { kind: DialogKind::Import } | AppReq::DialogResult { kind: DialogKind::Import, path: Some(_) }),
         Backups(r) => matches!(r, crate::app::history::BackupsReq::Restore { .. }),
-        Assets(r) => matches!(r, crate::content::AssetsReq::PastePicture { .. }),
+        Assets(r) => {
+            use crate::content::AssetsReq as A;
+            match r {
+                // own textures: made, changed, painted or taken out of the map's folder
+                A::Import { .. } | A::Card { .. } | A::Create { .. } | A::EditOwn { .. } | A::CopyStock { .. } | A::PastePicture { .. } |
+                // «Окна» makes its pictures in «Мои текстуры» on first use; the workshop switch is a key of the map
+                A::PickPicture | A::Pick | A::PickResult { .. } | A::Remove { .. } | A::Windows { .. } | A::PackWorkshop { .. } => true,
+                A::State | A::Shared | A::Packs | A::PacksWindow { .. } | A::PackAdd { .. } | A::PackPick { .. } | A::PackOn { .. } |
+                A::PackRename { .. } | A::PackRemove { .. } | A::PackExport { .. } | A::PackReveal { .. } | A::ShareMap { .. } |
+                A::ShareResult { .. } | A::Receive { .. } | A::PackRoot { .. } | A::Cancel { .. } | A::Reveal { .. } => false,
+            }
+        }
         Status | Perf { .. } | Camera { .. } | Shot { .. } | WindowShot { .. } | Open { .. } | Build { .. } | List { .. } |
         Select { .. } | Raycast { .. } | Hide { .. } | Show { .. } | Focus { .. } | Teleport { .. } | Layers { .. } |
         SelectLike { .. } | Copy { .. } | Measure { .. } | Figure { .. } | Minimap { .. } | Goto { .. } | Env { .. } |
@@ -678,12 +698,13 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
 /// The same for actions that come from a card, a drop, the clipboard or the control port.
 pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
     use crate::actions::Action;
-    use crate::content::AssetsReq as A;
     if !shared() {
         return None;
     }
     match a {
         Action::Decal(r) if !matches!(r.op.as_str(), "info" | "materials") => Some("Наклейка"),
+        // taking a window puts it in the hand of «Наклейка»
+        Action::Assets(crate::content::AssetsReq::Windows { take: true }) => Some("Наклейка"),
         Action::Disp(r) if !matches!(r.op.as_str(), "" | "info" | "auto" | "shapes" | "path" | "seams") => Some("Рельеф"),
         Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
         Action::GroundSel(r) if r.op == "add" && !r.dry => Some("Добавить землю"),
@@ -691,7 +712,6 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),
-        Action::Assets(A::Import { .. } | A::Card { .. } | A::Create { .. } | A::PastePicture { .. } | A::PickPicture | A::Pick | A::PickResult { .. } | A::Windows { .. }) => Some("Своя текстура"),
         _ => None,
     }
 }
@@ -2879,6 +2899,43 @@ mod tests {
         w.resource_mut::<Collab>().phase = Phase::Live;
         assert!(!is_shared_copy(&w, &recent));
         assert!(!is_shared_copy(&w, &server));
+    }
+
+    #[test]
+    fn a_viewer_may_not_hang_mirrors_and_screens_or_make_own_textures() {
+        use crate::actions::Action;
+        use crate::content::AssetsReq as A;
+        use crate::gameobj::GameReq as G;
+        let mut w = world_with_map("world\n{\n\t\"id\" \"1\"\n}\n");
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.phase = Phase::Live;
+            c.role = Role::Viewer;
+        }
+        let at = [0.0; 3];
+        for g in [
+            G::Mirror { at, normal: [1.0, 0.0, 0.0], w: None, h: None },
+            G::MirrorSize { brush: 2, w: 64.0, h: 64.0 },
+            G::Screen { at, normal: [1.0, 0.0, 0.0], w: None },
+            G::ScreenCamera { brush: 2, at, normal: [0.0, 0.0, 1.0] },
+            G::CameraHere { camera: 3 },
+            G::CameraFov { camera: 3, fov: 60.0 },
+            G::ScreenSize { brush: 2, w: 80.0 },
+            G::ScreenMaterial { brush: 2, material: "x".into() },
+            G::ScreenOneCamera { brush: 2 },
+            G::ScreenAskCamera { brush: 2 },
+        ] {
+            assert!(viewer_action(&w, &Action::Game(g.clone())), "{g:?}");
+        }
+        for g in [G::Mirrors, G::Screens, G::CameraLook { camera: 3 }, G::ScreenSelect { brush: 2 }] {
+            assert!(!viewer_action(&w, &Action::Game(g.clone())), "{g:?}");
+        }
+        for a in [A::Import { paths: vec![] }, A::Create { id: None }, A::EditOwn { material: "m".into() }, A::CopyStock { material: "m".into() }, A::Remove { rel: "r".into() }, A::Windows { take: false }, A::PackWorkshop { on: true }] {
+            assert!(viewer_action(&w, &Action::Assets(a.clone())), "{a:?}");
+        }
+        for a in [A::State, A::Packs, A::Reveal { rel: None }] {
+            assert!(!viewer_action(&w, &Action::Assets(a.clone())), "{a:?}");
+        }
     }
 
     #[test]

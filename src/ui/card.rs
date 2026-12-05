@@ -125,9 +125,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             // go above the block card and leave the mechanism and set blocks under it
             let first = super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_first(ui, u, actions, ed, b);
             if !first {
-                super::things::brush_other(ui, u, actions, ed, b);
+                super::things::brush_other(ui, u, actions, ed, b, false);
             }
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
+            if !first {
+                super::things::brush_other(ui, u, actions, ed, b, true);
+            }
             // a road is ground to drive on: doors and invisible walls make no sense for it
             if !first && b.road.is_none() {
                 super::mech::brush_block(ui, u, actions, ed, b);
@@ -144,6 +147,15 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         theme::mark(ui.ctx(), "card:view", ui.clip_rect());
         if let Some(r) = crate::rope::selected(&ed.doc, &sel.ids) {
             super::rope::card(ui, u, actions, &r);
+            return;
+        }
+        if let Some(v) = crate::screen::camera_view(ed, &sel.ids) {
+            crate::screen::camera_card(ui, &u.icons, actions, &v);
+            // «Полный»: the camera's keys of the game too (name, fog…)
+            if let (false, Some(e)) = (u.simple, ed.doc.get(v.camera.id)) {
+                theme::rule(ui);
+                single(ui, u, actions, ed, v.camera.id, e, c);
+            }
             return;
         }
         if sel.ids.len() > 1 {

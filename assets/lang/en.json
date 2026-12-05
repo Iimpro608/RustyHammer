@@ -1026,6 +1026,10 @@
 "Щадящий режим": "Gentle mode",
 "Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.": "The build runs in the background on half the cores: you can keep using the computer, but it takes several times longer.",
 "Уже переполнено: {}. Сборка, скорее всего, не пройдёт.": "Already over the limit: {0}. The build will most likely fail.",
+"Уже переполнено: {}": "Already over the limit: {0}",
+"Сборка, скорее всего, не пройдёт.": "The build will most likely fail.",
+"Без этого карту не собрать.": "The map can't be built without this.",
+"Как собрать": "How to build",
 "Открыть «Лимиты движка»": "Open “Engine limits”",
 "Несохранённые правки сначала запишутся в рабочую копию.": "Unsaved changes will first be written to the working copy.",
 "Собрать": "Build",
@@ -8883,6 +8887,10 @@
 "Нужна программа NavGen, а её на этом компьютере нет. Укажите, где лежит NavGen.exe: «Настройки» → «Игра и папки» → «Программа NavGen».": "This needs the NavGen program, and it is not on this computer. Give the path to NavGen.exe: “Settings” → “Game and folders” → “NavGen program”.",
 "Программы NavGen нет там, где указано: {}. Исправьте путь: «Настройки» → «Игра и папки» → «Программа NavGen».": "NavGen is not where it is set to be: {0}. Fix the path: “Settings” → “Game and folders” → “NavGen program”.",
 "Собрать навигацию: пути для ботов и NPC вместе с картой": "Build navigation: paths for bots and NPCs along with the map",
+"Черновик: быстрая сборка, только посмотреть": "Draft: a quick build, only to have a look",
+"Область: собрать часть карты вокруг камеры или выбранного": "Area: build a part of the map around the camera or the selection",
+"Полная сборка: настоящий свет и тени, можно отдавать": "Full build: real light and shadows, ready to give away",
+"После сборки: карта в игру": "After the build: the map into the game",
 "Красить землю: второй слой текстуры кистью": "Paint the ground: a second texture layer with a brush",
 "Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms"
 }

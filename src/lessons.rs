@@ -1876,6 +1876,11 @@ pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m == name))
 }
 
+/// The marks the step up names (as of the last frame).
+pub fn pointed(ctx: &egui::Context) -> Vec<String> {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).unwrap_or_default()
+}
+
 /// Whether a lesson step is up (as of the last frame), pointing at something or not.
 pub fn pointing(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some()

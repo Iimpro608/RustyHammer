@@ -13,6 +13,7 @@ under it, one undo step for both.
 - A door pointed at a pillar narrower than itself: the reason is said before the click, and the click cuts
   nothing.
 - Delete on a door with its hole: the editor offers to fill the hole; «Заделать» makes the wall whole.
+- A window put in at chest height: its own box and 1 unit round it, wall left under and over it.
 - Saved and opened again the hole is still the door's own; a draft build goes through the game's compilers
   with no leak and the door is in the BSP.
 
@@ -24,9 +25,11 @@ import freegeo as G
 from fixlib import check
 
 SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
-TAG = 'model_cut' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
+FULL = os.environ.get('WF_CUT_MODE') == 'full'
+TAG = 'model_cut' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', '')) + ('_full' if FULL else '')
 DOOR = 'models/props_c17/door01_left.mdl'
 CRATE = 'models/props_junk/wood_crate001a.mdl'
+WINDOW = 'models/props/de_dust/du_window_6x8_shutters.mdl'
 GAP = 2
 
 
@@ -116,7 +119,8 @@ def swing_blocked(texts, corners, hinge):
     return bad
 
 
-exe = F.setup({'ui_scale': float(SCALE)})
+# «Простой» as a fresh install has it is the main pass; WF_CUT_MODE=full runs the same in «Полный»
+exe = F.setup({'ui_scale': float(SCALE), 'simple': not FULL})
 e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
 try:
     e.new_map('mcut', size='small')
@@ -136,7 +140,6 @@ try:
     e.settle(10)
     # the wall's outside face is the first thing the ray meets at y < -256
     aim = px(e, (-40, -300, 60))[0]
-    hit = e.call(cmd='house', op='ray_at', pts=[aim])
     e.inp({'move': [aim[0] + 8, aim[1] + 4]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
     F.until(lambda: (ui(e).get('model_cut') or {}).get('labels'), 8)
     g = ui(e).get('model_cut') or {}
@@ -306,6 +309,33 @@ try:
         u_mid = (hole2['lo'][0] + hole2['hi'][0]) / 2
         check(any(G.inside(t, [u_mid, (min(ys) + max(ys)) / 2, 50]) for t in t3), '«Заделать»: the wall is whole where that door was')
     check(hole_of(e, D).get('owned'), 'the other door keeps its hole')
+
+    # ---------------------------------------------------------------- a window at chest height keeps its sill
+    cam(e, **CAM)
+    e.call(cmd='tool', name='place', model=WINDOW)
+    e.settle(10)
+    aim = px(e, (150, -300, 48))[0]
+    e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
+    F.until(lambda: (ui(e).get('model_cut') or {}).get('labels'), 8)
+    e.inp({'click': 'left'}, {'wait': 8}, frames=10)
+    F.until(lambda: e.call(cmd='list', model=WINDOW)['entities'], 8)
+    wins = e.call(cmd='list', model=WINDOW)['entities']
+    if check(wins, 'the window is put in'):
+        W = wins[0]['id']
+        F.until(lambda: hole_of(e, W).get('owned'), 8)
+        rw = hole_of(e, W)
+        ow = rw.get('owned') or {}
+        xs, zs = [p[0] for p in rw['corners']], [p[2] for p in rw['corners']]
+        want_w = (math.floor(min(xs) - 1), math.floor(min(zs) - 1), math.ceil(max(xs) + 1), math.ceil(max(zs) + 1))
+        got_w = (ow.get('lo', [0, 0])[0], ow.get('lo', [0, 0])[1], ow.get('hi', [0, 0])[0], ow.get('hi', [0, 0])[1])
+        check(ow and all(abs(a - b) < 1.01 for a, b in zip(want_w, got_w)), f'the window\'s hole is its own box and 1 unit round it: {got_w} vs {want_w}')
+        tw = wall_texts(e, ow.get('wall') or [])
+        mid_y = (min(ys) + max(ys)) / 2
+        check(got_w[1] - bottom > 20 and abs((got_w[1] - bottom) - (min(zs) - 1 - bottom)) < 1.01, f'the sill is where the window\'s bottom is: {got_w[1] - bottom:.0f} above the floor')
+        check(any(G.inside(t, [(got_w[0] + got_w[2]) / 2, mid_y, (bottom + got_w[1]) / 2]) for t in tw), 'there is wall under the window')
+        check(any(G.inside(t, [(got_w[0] + got_w[2]) / 2, mid_y, got_w[3] + 4]) for t in tw), 'and wall over it')
+        print(e.shot('g0_window'))
+    e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- saved, opened again, built
     r = e.call(cmd='save')

@@ -15,6 +15,8 @@ use crate::editor::Editor;
 
 /// Room a door leaf needs at its sides and top so it swings without rubbing the frame, Source units.
 pub const DOOR_GAP: f64 = 2.0;
+/// Room round a window or any other model set into a wall, so its edges do not sit flush in the wall's faces.
+pub const FIT_GAP: f64 = 1.0;
 /// A model standing this close above the wall's bottom gets a hole right down to it (a doorway, no sill).
 pub const FLOOR_REACH: f64 = 4.0;
 /// Less than this into the wall is a model leaning on it, not pushed into it.
@@ -110,13 +112,16 @@ pub fn corners(tf: &Transform, min: Vec3, max: Vec3) -> [V3; 8] {
 }
 
 /// The hole (u, v box, whole units) the model's corners need in a wall with frame `f` whose bottom is at
-/// `bottom`: the model's outline across the wall, room round a door, down to the bottom when it stands there.
+/// `bottom`: the model's outline across the wall; a door gets room round it and goes down to the bottom when it
+/// stands near it, anything else keeps the wall under it.
 pub fn hole_for(f: &Frame, pts: &[V3; 8], door: bool, bottom: f64) -> (V2, V2) {
     let (u0, u1) = span(pts.iter().map(|p| f.uv(*p)[0]));
     let (v0, v1) = span(pts.iter().map(|p| p[2]));
-    let gap = if door { DOOR_GAP } else { 0.0 };
-    let mut a = [(u0 - gap).floor(), v0.floor().max(bottom)];
-    if a[1] - bottom <= FLOOR_REACH {
+    let gap = if door { DOOR_GAP } else { FIT_GAP };
+    // a door swings clear of the sill it stands on; anything else has room under it too
+    let under = if door { 0.0 } else { FIT_GAP };
+    let mut a = [(u0 - gap).floor(), (v0 - under).floor().max(bottom)];
+    if door && a[1] - bottom <= FLOOR_REACH {
         a[1] = bottom;
     }
     let c = [(u1 + gap).ceil(), (v1 + gap).ceil().max(a[1] + cutout::MIN_SIZE)];
@@ -654,7 +659,14 @@ mod tests {
     #[test]
     fn a_window_keeps_its_own_outline_and_its_sill() {
         let (a, c) = hole_for(&wall(), &boxed([-20.5, -4.0, 40.0], [20.5, 4.0, 88.2]), false, 0.0);
-        assert_eq!((a, c), ([-21.0, 40.0], [21.0, 89.0]));
+        assert_eq!((a, c), ([-22.0, 39.0], [22.0, 90.0]));
+    }
+
+    #[test]
+    fn only_a_door_goes_down_to_the_floor() {
+        let low = boxed([-20.0, -4.0, 3.0], [20.0, 4.0, 50.0]);
+        assert_eq!(hole_for(&wall(), &low, false, 0.0).0, [-21.0, 2.0]);
+        assert_eq!(hole_for(&wall(), &low, true, 0.0).0, [-22.0, 0.0]);
     }
 
     #[test]

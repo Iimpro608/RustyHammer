@@ -173,7 +173,7 @@ class Lesson:
 
     # what draws over the 3D view (names or name prefixes of marks): a point under one of these is the check's
     # miss, not the lesson's
-    COVERS = ('lesson:card', 'lesson:offer', 'keys:panel', 'keys:sheet', 'starter:panel', 'group:row:', 'daylight:', 'shape:card')
+    COVERS = ('lesson:card', 'lesson:offer', 'keys:panel', 'keys:sheet', 'starter:panel', 'group:row:', 'daylight:', 'shape:card', 'water:card')
 
     def blocked(self, p, pad=0, layout=None):
         """Why a window point is not in the open 3D view, or None when it is. `layout`: the view and the marks

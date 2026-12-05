@@ -2482,6 +2482,7 @@
 "только": null,
 "не ": null,
 "{} · шаг {} из {}": "{0} · step {1} of {2}",
+"{mouse:drag} по земле — прямоугольник воды": "{mouse:drag} on the ground — a rectangle of water",
 "Подробнее: {} · шаг {} из {}": "More: {0} · step {1} of {2}",
 "{mouse:left} по земле — точка · Enter — готово · Esc — отмена": "{mouse:left} on the ground — a point · Enter — done · Esc — cancel",
 "{} · часть {} из {}": "{0} · part {1} of {2}",

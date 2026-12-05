@@ -781,11 +781,18 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
         return;
     }
     let (pos, w) = theme::over_view(view, 420.0);
-    egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    // a short view (a large interface) keeps the ground to draw on: one line of how, the rest on hover
+    let roomy = view.is_none_or(|v| v.height() >= 620.0);
+    const HOW: &str = "Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.";
+    let card = egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(w);
             ui.label(egui::RichText::new("Создать воду").strong());
-            ui.label(theme::dim(crate::cmds::fill("Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.")));
+            if roomy {
+                ui.label(theme::dim(crate::cmds::fill(HOW)));
+            } else {
+                ui.add(egui::Label::new(theme::dim(crate::cmds::fill("{mouse:drag} по земле — прямоугольник воды"))).truncate()).on_hover_text(crate::cmds::fill(HOW));
+            }
             ui.horizontal(|ui| {
                 ui.label("Глубина");
                 let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));
@@ -809,6 +816,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
             }
         });
     });
+    theme::mark(ctx, "water:card", card.response.rect);
 }
 
 /// A level or size asked for given water (a number typed on its card, written late) is made only while that

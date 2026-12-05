@@ -125,6 +125,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
+        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
         ed.key('g', frames=6)
         fi = pick_face(ed, [120, 256, 128], [0, 0])
         check(fi.get('selected') == 1, f'the +x wall face is picked: {fi.get("material")}')
@@ -176,6 +177,7 @@ if __name__ == '__main__':
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
+            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
             ed.drop(blue_png)
             ed.wait_rect('card:create')
             card_click(ed, 'card:glow')
@@ -194,6 +196,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
+            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

@@ -1,8 +1,8 @@
 """Tool groups on the strip: «Вещи / Строить / Земля / Свет».
 
-A group's row opens to the right of the strip and stays while one of its tools is in hand; one click on a
-tool takes it; the group remembers its last tool; Esc goes back to «Двигать»; in «Простой» a row shows at
-most five tools and the rest behind «…»; keys 1–4 open the groups; the light bar sits in the «Свет» row
+A group's column of tools opens to the right of the strip and stays while one of its tools is in hand; one
+click on a tool takes it; the group remembers its last tool; Esc goes back to «Двигать»; in «Простой» a column
+shows at most five tools and the rest behind «Остальные»; keys 1–4 open the groups; the light bar sits in the «Свет» row
 and stays while game light, the player's eyes or listening is on. Also at 1366×768.
 
 usage: ux_groups.py   (env WF_PORT, WF_SHOTS, WF_TAG)
@@ -93,8 +93,8 @@ for simple in (False, True):
         # «Строить»: «Комната» first; a tool taken from «…» stays as a sixth tile until another hidden one
         e.inp({'key': '2'}, frames=4)
         e.settle(4)
-        tiles = sorted((r[0], k) for k, r in e.ui()['rects'].items() if k.startswith('tool:') and row('build') and inside(r, row('build')))
-        e.check(tiles and tiles[0][1] == 'tool:Комната', f'simple: «Комната» opens the «Строить» row ({[k for _, k in tiles]})')
+        tiles = sorted((r[0], r[1], k) for k, r in e.ui()['rects'].items() if k.startswith('tool:') and row('build') and inside(r, row('build')))
+        e.check(tiles and tiles[0][2] == 'tool:Комната', f'simple: «Комната» opens the «Строить» column ({[k for _, _, k in tiles]})')
         for name, gone in (('Ограда', None), ('Фундамент', 'Ограда')):
             m = e.mark('group:more:build')
             if not m:
@@ -214,8 +214,8 @@ for simple in (False, True):
 
 
 def tiles_apart(where):
-    """Every tile of the open row keeps its width: egui squeezes tiles that do not fit and their captions run
-    together («ВращатьПоставитьРассыпать» at 1.5), so tiles must not overlap nor shrink below a bare tile."""
+    """Every line of the open column keeps its size: lines that do not fit get squeezed and their names run
+    together, so no two may overlap nor shrink below a bare tile."""
     u = e.ui()
     rows = [r for k, r in u['rects'].items() if k.startswith('group:row:')]
     if not rows:
@@ -225,7 +225,7 @@ def tiles_apart(where):
     # «…» carries two marks (its tile and group:more), one rect
     ts = sorted({tuple(t) for k, t in u['rects'].items() if (k.startswith('tool:') or k.startswith('group:more:')) and inside(t, r)}, key=lambda t: t[0])
     narrow = [t for t in ts if t[2] - t[0] < 30]
-    clash = [(a, b) for a, b in zip(ts, ts[1:]) if abs(a[1] - b[1]) < 4 and b[0] < a[2] - 1]
+    clash = [(a, b) for i, a in enumerate(ts) for b in ts[i + 1:] if min(a[2], b[2]) - max(a[0], b[0]) > 1 and min(a[3], b[3]) - max(a[1], b[1]) > 1]
     e.check(len(ts) >= 2 and not narrow and not clash, f'{where}: {len(ts)} tiles, none squeezed {narrow} or overlapping {clash}')
 
 

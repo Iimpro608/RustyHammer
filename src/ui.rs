@@ -19,6 +19,7 @@ mod cubemaps;
 mod sendpack;
 mod card;
 mod extra;
+mod fade;
 pub(crate) mod foliage;
 pub(crate) mod cutout;
 pub(crate) mod shapecut;
@@ -1606,19 +1607,23 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
 }
 
 /// Panels at the bottom of the view a toast must not cover: the keys, the light switch with its offers, the
-/// lesson cards and the starter tiles.
-const TOAST_AVOIDS: [(&str, egui::Order); 6] = [
+/// lesson cards, the starter tiles and the open tool column with its step strip.
+const TOAST_AVOIDS: [(&str, egui::Order); 8] = [
+    ("tool_group_row", egui::Order::Middle),
+    ("step_strip", egui::Order::Middle),
+    ("lesson_card", egui::Order::Tooltip),
     ("keys_now", egui::Order::Middle),
     ("daylight", egui::Order::Middle),
     ("starter_tiles", egui::Order::Middle),
-    ("lesson_card", egui::Order::Foreground),
     ("lesson_offer", egui::Order::Foreground),
     ("lesson_end", egui::Order::Foreground),
 ];
 
-/// The bottom of the toast: near the bottom of the view, raised above every such panel it would lie over
-/// (sizes from the frame before).
-fn toast_bottom(ctx: &egui::Context, view: egui::Rect) -> f32 {
+/// Where the toast stands, as its bottom centre: near the bottom of the view, raised above every such panel
+/// it would lie over (sizes from the frame before). When the panels stand so tall that no gap is left under
+/// them in the middle (a large interface stacks the keys, the light switch and a lesson card), it moves
+/// sideways to the nearest place that is free from top to bottom.
+fn toast_at(ctx: &egui::Context, view: egui::Rect) -> egui::Pos2 {
     let size = ctx.memory(|m| m.area_rect(egui::Id::new("toast"))).map_or(egui::vec2(420.0, 34.0), |r| r.size());
     let panels: Vec<egui::Rect> = TOAST_AVOIDS
         .iter()
@@ -1627,14 +1632,42 @@ fn toast_bottom(ctx: &egui::Context, view: egui::Rect) -> f32 {
             ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id))).0.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
         })
         .collect();
-    let mut bottom = view.bottom() - 18.0;
-    // each raise can bring it over a taller panel beside the first; a few rounds settle it
-    for _ in 0..panels.len() + 1 {
-        let me = egui::Rect::from_center_size(egui::pos2(view.center().x, bottom - size.y / 2.0), size).expand(4.0);
-        let Some(top) = panels.iter().filter(|p| p.intersects(me)).map(|p| p.top()).reduce(f32::min) else { break };
-        bottom = top - 8.0;
-    }
-    bottom.max(view.top() + size.y + 8.0)
+    let lowest = view.bottom() - 18.0;
+    let highest = view.top() + size.y + 8.0;
+    // the bottom under which it lies clear at `x`, raised past each panel in its way; None when it runs out of view
+    let fit = |x: f32| {
+        if lowest < highest {
+            return None;
+        }
+        let mut bottom = lowest;
+        loop {
+            let me = egui::Rect::from_center_size(egui::pos2(x, bottom - size.y / 2.0), size).expand(4.0);
+            let Some(top) = panels.iter().filter(|p| p.intersects(me)).map(|p| p.top()).reduce(f32::min) else { return Some(bottom) };
+            bottom = top - 8.0;
+            if bottom < highest {
+                return None;
+            }
+        }
+    };
+    // the middle first, then places to either side in steps of a quarter of its width, nearest first
+    let (lo, hi) = (view.left() + size.x / 2.0 + 8.0, view.right() - size.x / 2.0 - 8.0);
+    let mid = view.center().x;
+    let step = (size.x / 4.0).max(16.0);
+    let steps = if hi > lo { ((hi - lo) / step).ceil() as i32 } else { 0 };
+    (0..=steps)
+        .flat_map(|k| [mid + k as f32 * step, mid - k as f32 * step])
+        .map(|x| x.clamp(lo.min(mid), hi.max(mid)))
+        .find_map(|x| fit(x).map(|b| egui::pos2(x, b)))
+        .unwrap_or_else(|| {
+            // a view this crowded (a large interface with a tool column open) has no free place: the toast goes to
+            // the foot of the side panel, which it covers for a few seconds and lets clicks through
+            let work = crate::ui::theme::work_rect();
+            if work.right() - view.right() >= size.x + 16.0 {
+                egui::pos2((view.right() + work.right()) / 2.0, work.bottom() - 10.0)
+            } else {
+                egui::pos2(mid, highest)
+            }
+        })
 }
 
 /// The panel's choices for a pipe or a dome, and what is wrong with the one being drawn.
@@ -3499,18 +3532,27 @@ fn ui_system(
 
     u.extra.marks.insert("tools", tools_r.response.rect);
     theme::mark(&ctx, "strip", tools_r.response.rect);
+    // panels over the map step back while the pointer is elsewhere; a lesson step keeps them up, since it may
+    // point into them
+    fade::set_driven(cli.control_port.is_some());
+    let fade_on = fade::on(settings.fade_panels);
+    let fade_hold = crate::lessons::pointing(&ctx);
     {
         let mut run = Vec::new();
         let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, build_ui.kind, u.shape.hole);
         let row = if view.mode == crate::modes::Mode::All {
-            // the row stays over the 3D view: over the right panel it covered the card under it
+            // the column stays over the 3D view: over the right panel it covered the card under it
             let right = u.view_rect.map(|r| r.max.x / u.zoom.max(0.1)).unwrap_or(theme::work_rect().right());
-            toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, &mut run)
+            let alpha = fade::opacity(&ctx, fade::TOOLS, fade_on, fade_hold);
+            let r = toolgroups::row(&ctx, &mut u.tg, &u.icons, &u.tool, mode, tools_r.response.rect, right, simple, ready, &settings, alpha, &mut run);
+            fade::drawn(&ctx, fade::TOOLS, r);
+            r
         } else {
             // no group rows in a mode; «Свет и мир» keeps the light bar beside the strip
             let world_mode = view.mode == crate::modes::Mode::World;
             u.tg.light_at = world_mode.then(|| egui::pos2(tools_r.response.rect.right() + 4.0, tools_r.response.rect.top() + 6.0));
             u.tg.light_row = None;
+            fade::drawn(&ctx, fade::TOOLS, None);
             None
         };
         u.extra.cmds.extend(run);
@@ -3523,9 +3565,16 @@ fn ui_system(
         if steps && ready {
             // in «Свет и мир» the light bar stands where the row would: the strip goes under it
             let light_bar = (view.mode == crate::modes::Mode::World).then(|| ctx.memory(|m| m.area_rect(egui::Id::new("light_bar")))).flatten();
-            let top = row.or(light_bar).map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+            // beside a tool column (under it would be far down the screen), unless the light bar has that place
+            let at = match row {
+                Some(r) if u.tg.light_at.is_none() => egui::pos2(r.right() + 4.0, r.top()),
+                _ => {
+                    let top = row.or(light_bar).map(|r| r.bottom() + 4.0).or_else(|| u.extra.marks.get("tile:select").map(|r| r.top())).unwrap_or(tools_r.response.rect.top() + 8.0);
+                    egui::pos2(tools_r.response.rect.right() + 4.0, top)
+                }
+            };
             let mut out = Vec::new();
-            toolgroups::step_strip(&ctx, egui::pos2(tools_r.response.rect.right() + 4.0, top), u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
+            toolgroups::step_strip(&ctx, at, u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
             for a in out {
                 actions.push(a);
             }
@@ -3533,7 +3582,9 @@ fn ui_system(
     }
 
     // right panel
-    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=(ctx.content_rect().width() - 400.0).clamp(300.0, 760.0)).resizable(true).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
+    let side_alpha = fade::opacity(&ctx, fade::SIDE, fade_on, fade_hold);
+    let side_r = egui::Panel::right("side").default_size(372.0).size_range(300.0..=(ctx.content_rect().width() - 400.0).clamp(300.0, 760.0)).resizable(true).frame(egui::Frame::new().fill(fade::fill(theme::PANEL, side_alpha)).inner_margin(egui::Margin::same(10))).show(&mut root, |ui| {
+        ui.set_opacity(side_alpha);
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
         if view.mode == crate::modes::Mode::Opt {
             let cur = if u.tab == Tab::Opt { 0 } else { 1 };
@@ -3630,6 +3681,7 @@ fn ui_system(
 
     u.extra.marks.insert("side", side_r.response.rect);
     theme::mark(&ctx, "side", side_r.response.rect);
+    fade::drawn(&ctx, fade::SIDE, Some(side_r.response.rect));
     let view_rect = root.available_rect_before_wrap();
     u.extra.marks.insert("view", view_rect);
     theme::set_view_rect(view_rect);
@@ -3657,8 +3709,8 @@ fn ui_system(
         } else {
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
-            let bottom = toast_bottom(&ctx, view_rect);
-            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(egui::pos2(view_rect.center().x, bottom)).show(&ctx, |ui| {
+            let at = toast_at(&ctx, view_rect);
+            egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(at).show(&ctx, |ui| {
                 egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                     let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
                     theme::mark(ui.ctx(), "toast", r.rect);
@@ -4237,6 +4289,8 @@ fn ui_system(
         actions.ui_report["thing"] = serde_json::json!({"kind": u.thing.kind, "class": u.thing.class(), "fgd": crate::fgd::current().map(|f| f.list().len()), "sound": u.thing.sound, "ghost": u.thing.ghost.map(|g| to_source(g.0)), "spawn": u.thing.spawn.map(|s| serde_json::json!({"id": s.0, "trouble": s.2.map(|t| t.text())})), "picking": u.thing.picking, "refuse": u.thing.refuse});
         actions.ui_report["prefab"] = prefabs::report(u);
         actions.ui_report["tool_row"] = serde_json::json!(toolgroups::holding(&u.tool, mode).map(|d| d.id));
+        actions.ui_report["fade"] = fade::json(&ctx);
+        actions.ui_report["group_tools"] = toolgroups::json();
         actions.ui_report["big_catalog"] = serde_json::json!(u.browser.big);
         actions.ui_report["big_back"] = serde_json::json!(u.browser.big_back);
         actions.ui_report["cordon"] = crate::cordon::json(&cordon_ui);

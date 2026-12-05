@@ -38,9 +38,22 @@ BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
 def cam(e, pos, ang):
+    """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
+    looks at is in the middle of the view the side panel leaves, not under the panel."""
     p, y = math.radians(ang[0]), math.radians(ang[1])
     fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
-    e.call(cmd='camera', pos=[pos[k] - fwd[k] * 800 * BACK for k in range(3)], ang=ang)
+    right = [math.sin(y), -math.cos(y), 0.0]
+    at = [pos[k] - fwd[k] * 800 * BACK for k in range(3)]
+    e.call(cmd='camera', pos=at, ang=ang)
+    view = e.rect('view')
+    if not view or BACK == 0.0:
+        return
+    look = [pos[k] + fwd[k] * 700 for k in range(3)]
+    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
+    if not a or not b or abs(b[0] - a[0]) < 1:
+        return
+    slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
+    e.call(cmd='camera', pos=[at[k] - right[k] * slide for k in range(3)], ang=ang)
 
 
 def px(e, *pts):
@@ -193,7 +206,16 @@ try:
     c, tx = hd.get('centre'), (hd.get('tips') or [None])[0]
     u1 = e.status()['undo']
     if check(c and tx, f'the move arrows are up: {hd}'):
-        p0 = [c[0] + (tx[0] - c[0]) * 0.85, c[1] + (tx[1] - c[1]) * 0.85]
+        # the arrows are reported in interface points; input goes in window pixels
+        pv = px(e, hd['pivot'])[0]
+        k = pv[0] / c[0] if c[0] else 1.0
+        if abs(k - 1.0) > 0.05:
+            c, tx = [v * k for v in c], [v * k for v in tx]
+        # press the arrow where the bar over the selection does not cover it
+        bar = e.rect('bar:area')
+        free = lambda p: not bar or not (bar[0] - 4 <= p[0] <= bar[2] + 4 and bar[1] - 4 <= p[1] <= bar[3] + 4)
+        at = next((a for a in (0.85, 0.7, 0.95, 0.6, 0.5) if free([c[0] + (tx[0] - c[0]) * a, c[1] + (tx[1] - c[1]) * a])), 0.85)
+        p0 = [c[0] + (tx[0] - c[0]) * at, c[1] + (tx[1] - c[1]) * at]
         n = math.hypot(tx[0] - c[0], tx[1] - c[1])
         p1 = [p0[0] + (tx[0] - c[0]) / n * 70, p0[1] + (tx[1] - c[1]) / n * 70]
         e.inp({'move': p0}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': p1, 'ms': 300}}, {'wait': 4}, {'release': 'left'}, frames=10)
@@ -216,12 +238,14 @@ try:
         check(e2 and s2 and closed, f'open where the door is now, wall again where it was: {e2} {s2} {closed}')
     check(e.status()['undo'] == u1 + 1, f'moving the door with its hole is one step: {u1} -> {e.status()["undo"]}')
     print(e.shot('b0_moved'))
-    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
-    e.settle(8)
-    back = hole_of(e, D).get('owned') or {}
-    check(back.get('lo') == own['lo'] and back.get('hi') == own['hi'], f'one Ctrl+Z puts door and hole back where they were: {back}')
-    e.inp({'key_down': 'Control'}, {'key': 'Y'}, {'key_up': 'Control'}, frames=10)
-    e.settle(8)
+    # undo only the move: with no move made it would take the door away
+    if e.status()['undo'] == u1 + 1:
+        e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+        e.settle(8)
+        back = hole_of(e, D).get('owned') or {}
+        check(back.get('lo') == own['lo'] and back.get('hi') == own['hi'], f'one Ctrl+Z puts door and hole back where they were: {back}')
+        e.inp({'key_down': 'Control'}, {'key': 'Y'}, {'key_up': 'Control'}, frames=10)
+        e.settle(8)
     e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- Shift: no hole; then «Под модель» on it

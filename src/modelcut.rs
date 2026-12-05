@@ -77,8 +77,14 @@ pub fn is_door(class: &str, model: &str) -> bool {
     class.eq_ignore_ascii_case("prop_door_rotating") || {
         let m = model.to_ascii_lowercase();
         let name = m.rsplit('/').next().unwrap_or(&m);
-        name.contains("door") && !name.contains("frame")
+        word(name, "door") && !name.contains("frame")
     }
+}
+
+/// Whether a part of the file name (between _, -, .) starts with w: door01_left is a door,
+/// outdoor_lamp is not.
+fn word(name: &str, w: &str) -> bool {
+    name.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| p.starts_with(w))
 }
 
 /// Whether a model placed into a wall gets its opening by itself: a door or a window, by its class or by the
@@ -87,7 +93,7 @@ pub fn is_door(class: &str, model: &str) -> bool {
 pub fn opens(class: &str, model: &str) -> bool {
     let m = model.to_ascii_lowercase();
     let name = m.rsplit('/').next().unwrap_or(&m);
-    is_door(class, model) || name.contains("window") || name.contains("door")
+    is_door(class, model) || word(name, "window") || word(name, "door")
 }
 
 /// Whether the model's box stands square to the wall: its sides along or across it. A box at a slant would
@@ -98,6 +104,8 @@ pub fn square(f: &Frame, pts: &[V3; 8]) -> bool {
     let (lo, hi) = (us[0], us[7]);
     us.iter().all(|u| (u - lo).abs() < 0.25 || (u - hi).abs() < 0.25)
 }
+
+const TOUCH: &str = "Модель только касается стены — вдвиньте её в стену, тогда под ней будет проём";
 
 const SLANT: &str = "Модель стоит к стене наискось — поверните её ровно вдоль или поперёк стены, тогда проём прорежется";
 
@@ -128,14 +136,16 @@ pub fn hole_for(f: &Frame, pts: &[V3; 8], door: bool, bottom: f64) -> (V2, V2) {
     (a, c)
 }
 
-/// The wall frame of a block the model goes through the short way: a square pillar has two, and a door
-/// pointed at its face is across the one whose faces it looks at, not the other.
+/// The wall frame of a block: its thinnest way through. A square pillar is as thin both ways; of those the one
+/// the model goes through the short way, so a door pointed at its face is across the faces it looks at.
 fn across(text: &str, pts: &[V3; 8]) -> Option<Frame> {
     let depth = |f: &Frame| {
         let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
         w1 - w0
     };
-    cutout::frames(text).into_iter().min_by(|a, b| depth(a).total_cmp(&depth(b)))
+    let fs = cutout::frames(text);
+    let thin = fs.first()?.thick();
+    fs.into_iter().take_while(|f| f.thick() < thin + 1.0).min_by(|a, b| depth(a).total_cmp(&depth(b)))
 }
 
 /// The hole a model with these corners needs, and in which wall. `Ok(None)`: the model is in no block at all.
@@ -166,7 +176,7 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
         let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
         let push = w1.min(f.front) - w0.max(f.back);
         if !pushed(w0, w1, f.front, f.back) {
-            why.get_or_insert_with(|| "Модель только касается стены — вдвиньте её в стену, тогда под ней будет проём".into());
+            why.get_or_insert_with(|| TOUCH.into());
             continue;
         }
         // the face the model stands out of is the front
@@ -183,6 +193,10 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
                 format!("{:.2}", (c[0] - a[0]) / UNITS_PER_M).replace('.', ","),
                 format!("{:.2}", (whi[0] - wlo[0]) / UNITS_PER_M).replace('.', ",")
             ));
+            continue;
+        }
+        if !door && a[1] < wlo[1] + cutout::MIN_SIZE - 0.5 {
+            why = Some("Модель стоит слишком низко — под ней не осталось бы стены. Поднимите её или поставьте дверь".into());
             continue;
         }
         if c[1] > whi[1] - cutout::MIN_SIZE + 0.5 {
@@ -226,7 +240,8 @@ fn into_wall(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Option<V3> 
         }
         let (w0, w1) = span(pts.iter().map(|p| dot(f.n, *p)));
         let gap = (w0 - f.front).max(f.back - w1);
-        if gap > NEAR || w1 - w0 >= f.front - f.back {
+        // leaning on the face or barely in it; one sunk deeper was refused for another reason that stands
+        if gap > NEAR || gap < -MIN_PUSH || w1 - w0 >= f.front - f.back {
             continue;
         }
         // the model's side across the wall must face it, not run past its end
@@ -311,7 +326,11 @@ pub fn seat(world: &mut World, hp: Vec3, n: Vec3, min: Vec3, max: Vec3, scale: f
     };
     let (a, b) = (src(hp + n), src(hp));
     let ns = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-    let (id, _) = world.resource::<Brushes>().pick_ray([b[0] + ns[0], b[1] + ns[1], b[2] + ns[2]], [-ns[0], -ns[1], -ns[2]])?;
+    let (id, t) = world.resource::<Brushes>().pick_ray([b[0] + ns[0], b[1] + ns[1], b[2] + ns[2]], [-ns[0], -ns[1], -ns[2]])?;
+    // the face under the pointer must be the block's own, not a model standing in front of a wall
+    if t > 1.5 {
+        return None;
+    }
     let thick = {
         let text = world.resource::<Editor>().doc.solid(id)?;
         let f = cutout::frames(text).into_iter().find(|f| dot(f.n, ns).abs() > 0.99)?;
@@ -381,8 +400,12 @@ pub fn ghost(world: &mut World, model: &str, tf: &Transform, min: Vec3, max: Vec
             let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
             let g = match find(b, ed, &pts, is_door("", model)) {
                 Ok(None) => None,
-                Ok(Some(c)) => Some(Ghost { outline: c.outline(), size: c.size(), off: false, why: None, labels: Vec::new() }),
-                Err(why) => Some(Ghost { outline: [[0.0; 3]; 4], size: [0.0, 0.0], off: false, why: Some(why), labels: Vec::new() }),
+                // green only for the cut the click would really make
+                Ok(Some(c)) => Some(match c.plan(b, ed) {
+                    Ok(_) => Ghost { outline: c.outline(), size: c.size(), off: false, why: None, labels: Vec::new() },
+                    Err(why) => Ghost { outline: [[0.0; 3]; 4], size: [0.0, 0.0], off: false, why: Some(why), labels: Vec::new() },
+                }),
+                Err(why) =>Some(Ghost { outline: [[0.0; 3]; 4], size: [0.0, 0.0], off: false, why: Some(why), labels: Vec::new() }),
             };
             if let Ok(mut m) = MEMO.lock() {
                 *m = Some((model.to_string(), key, rev, g.clone()));
@@ -478,6 +501,12 @@ fn hinge(e: &mut Ent) {
         return;
     }
     e.set("classname", "prop_door_rotating".to_string());
+    // a door reads its size from modelscale; a static prop's uniformscale would be lost
+    if let Some(s) = e.get("uniformscale").map(|s| s.to_string()) {
+        if e.get("modelscale").is_none() {
+            e.set("modelscale", s);
+        }
+    }
     for (k, v) in crate::build::leaf::DOOR_KEYS {
         if e.get(k).is_none() {
             e.set(k, v.to_string());
@@ -503,20 +532,25 @@ const OWN: [&str; 2] = ["Модель с проёмом", "Проём под м�
 /// After each new step: a model that owned a hole and moved within its wall takes the hole along in the
 /// same step; one taken out of the wall or deleted leaves it, with an offer to fill it in. Waits while a
 /// mouse button is held, so a drag is followed once, when it ends.
-pub fn follow(world: &mut World, mut seen: Local<Option<u64>>) {
+pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
     if world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.pressed(MouseButton::Left)) {
         return;
     }
-    let (branch, last) = {
+    let (branch, depth, last) = {
         let h = world.resource::<crate::editor::History>();
-        (h.branch, h.undo.last().map(|g| (g.label.clone(), g.changes.clone())))
+        (h.branch, h.undo.len(), h.undo.last().map(|g| (g.label.clone(), g.changes.clone())))
     };
-    if seen.replace(branch) == Some(branch) {
+    let before = seen.replace((branch, depth));
+    if before == Some((branch, depth)) {
         return;
     }
-    // a new step: whatever was offered before may point at a hole that is no longer where it was
+    // a step done, undone or redone: whatever was offered may point at a hole that is no longer there
     if let Ok(mut o) = offer_cell().lock() {
         *o = None;
+    }
+    // undo and redo bring back steps already followed when they were made
+    if before.is_none_or(|(b, _)| b == branch) {
+        return;
     }
     let Some((label, changes)) = last else { return };
     // working together, a step may be someone else's, already with its blocks: cutting here again would part
@@ -555,7 +589,8 @@ pub fn follow(world: &mut World, mut seen: Local<Option<u64>>) {
         match plan.and_then(|p| apply(world, p, Vec::new(), "Проём за моделью")) {
             Ok(_) => {
                 join_last_two(world);
-                *seen = Some(world.resource::<crate::editor::History>().branch);
+                let h = world.resource::<crate::editor::History>();
+                *seen = Some((h.branch, h.undo.len()));
             }
             Err(why) => crate::ui::toast(world, &format!("Проём остался на старом месте: {why}")),
         }
@@ -658,6 +693,7 @@ pub fn cut_existing(world: &mut World, id: u64) -> Result<serde_json::Value, Str
         }
         let (cut, shift) = match find(b, ed, &pts, door) {
             Ok(Some(c)) => (c, None),
+            Err(why) if why != TOUCH => return Err(why),
             first => {
                 // standing against the wall's face rather than in it: the model goes into the wall first
                 let Some(d) = into_wall(b, ed, &pts, door) else {
@@ -741,6 +777,16 @@ mod tests {
     fn a_window_keeps_its_own_outline_and_its_sill() {
         let (a, c) = hole_for(&wall(), &boxed([-20.5, -4.0, 40.0], [20.5, 4.0, 88.2]), false, 0.0);
         assert_eq!((a, c), ([-22.0, 39.0], [22.0, 90.0]));
+    }
+
+    #[test]
+    fn doors_and_windows_by_their_file_name() {
+        assert!(opens("prop_dynamic", "models/props_c17/door01_left.mdl"));
+        assert!(opens("prop_static", "models/props/de_dust/du_window_6x8_shutters.mdl"));
+        assert!(opens("prop_static", "models/props_c17/door_frame01.mdl"));
+        assert!(!is_door("prop_static", "models/props_c17/door_frame01.mdl"));
+        assert!(!opens("prop_static", "models/props/outdoor_lamp.mdl"));
+        assert!(!opens("prop_physics", "models/props_junk/wood_crate001a.mdl"));
     }
 
     #[test]

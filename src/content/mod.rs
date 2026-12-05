@@ -350,7 +350,8 @@ static DONE_TX: std::sync::LazyLock<Mutex<Option<mpsc::Sender<Done>>>> = std::sy
 static PICKED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 
 enum Done {
-    Material { card: Card, result: Result<Vec<String>, String>, noted: Result<(), String>, material: String, epoch: Option<u64> },
+    /// `replaces`: in «Онлайн» an own texture already sent is changed under a new name, and this old one gives way.
+    Material { card: Card, result: Result<Vec<String>, String>, noted: Result<(), String>, material: String, epoch: Option<u64>, replaces: Option<String> },
     CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool, frames: u32, fps: Option<f32> },
     FramesAlpha { id: u64, alpha: bool },
     Added { from: PathBuf, result: Result<library::Added, String>, last: bool },
@@ -1215,6 +1216,10 @@ pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option
     if !pack.m.on {
         return Err("набор «Мои текстуры» выключен — включите его в «Ресурсы»".into());
     }
+    // working together, a water already sent is made anew under a free name: the server keeps a path for good
+    let (editing, was) = if crate::collab::client::shared() { (None, editing) } else { (editing, None) };
+    // the old ripples as mounted: a water that came from the server has them in that pack, not in «Мои текстуры»
+    let old_normal = was.and_then(|w| vfs.read(&format!("materials/{}.vtf", ownwater::Names::of(w).normal)));
     // the name is chosen under the pack's hold: two windows never take the same new water
     let held = library::lock(&pack.dir)?;
     let top_name = match editing.filter(|m| pack.dir.join(format!("materials/{m}.vmt")).is_file()) {
@@ -1236,7 +1241,7 @@ pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option
     };
     let names = ownwater::Names::of(&top_name);
     let normal_rel = format!("materials/{}.vtf", names.normal);
-    if look.picture && picture.is_none() && !pack.dir.join(&normal_rel).is_file() {
+    if look.picture && picture.is_none() && !pack.dir.join(&normal_rel).is_file() && old_normal.is_none() {
         return Err("выберите картинку ряби".into());
     }
     let normal = match picture.filter(|_| look.picture) {
@@ -1255,6 +1260,8 @@ pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option
         if let Some((nbytes, src, src_rel)) = &normal {
             write(&normal_rel, nbytes)?;
             write(src_rel, src)?;
+        } else if let (true, Some(old)) = (look.picture, &old_normal) {
+            write(&normal_rel, old)?;
         } else if !look.picture {
             // back to the game's ripples: the own picture is no longer named by the water
             let _ = std::fs::remove_file(pack.dir.join(&normal_rel));
@@ -1309,6 +1316,10 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         }
     };
     let own = if card.usage == Use::Sticker { format!("overlays/{folder}") } else { folder };
+    // the server keeps a file under one path for good: an own texture changed while working together is made
+    // anew under a free name, and the map takes it in place of the old one
+    let mut card = card;
+    let replaces = if crate::collab::client::shared() { card.editing.take() } else { None };
     let material = match &card.editing {
         Some(m) => m.clone(),
         None if card.usage == Use::Sky => free_sky(&vfs, &pack.dir, &own, &card.title),
@@ -1325,6 +1336,17 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     if card.copy_of.is_some() && card.editing.is_some() {
         // a copy made before keeps its own material text: the game it came from may be switched off since
         job.copy = Some(import::CopyJob { vmt: None, tone: card.tone });
+    } else if let Some(was) = replaces.as_ref().filter(|_| card.copy_of.is_some()) {
+        // the same, under its new name: the copy's text with the new picture
+        let Some((shader, params)) = crate::material::as_written(&vfs, was) else {
+            MAKING.lock().unwrap().remove(&material);
+            let mut s = shared();
+            s.busy -= 1;
+            let e = format!("нет текстуры {was}");
+            s.cards.push_front(Card { error: Some(e.clone()), editing: replaces.clone(), ..card });
+            return Err(e);
+        };
+        job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
     } else if let Some(stock) = &card.copy_of {
         // the original as the game reads it now, every line but its picture kept
         let Some((shader, params)) = crate::material::as_written(&vfs, stock) else {
@@ -1355,7 +1377,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
             }
             Err(e) => (Err(e), Ok(())),
         };
-        send_done(Done::Material { card, result, noted, material: job.material, epoch });
+        send_done(Done::Material { card, result, noted, material: job.material, epoch, replaces });
     });
     Ok(json!({"material": material, "busy": true}))
 }
@@ -1373,7 +1395,7 @@ fn finished(world: &mut World) {
     let got: Vec<Done> = DONE.lock().unwrap().as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
     for d in got {
         match d {
-            Done::Material { card, result, noted, material, epoch } => {
+            Done::Material { card, result, noted, material, epoch, replaces } => {
                 shared().busy -= 1;
                 MAKING.lock().unwrap().remove(&material);
                 match result {
@@ -1386,6 +1408,19 @@ fn finished(world: &mut World) {
                         }
                         remount(world);
                         let files: Vec<String> = files.into_iter().filter(|f| f.starts_with("materials/")).collect();
+                        if let Some(old) = &replaces {
+                            let same_map = crate::collab::client::active(world) && world.get_resource::<Editor>().map(|e| e.doc.epoch) == epoch;
+                            let swapped = if same_map { swap_material(world, old, &m, card.usage == Use::Sky) } else { Ok(0) };
+                            let said = match swapped {
+                                Ok(_) if !same_map => "карта с тех пор сменилась, на ней ничего не тронуто".to_string(),
+                                Ok(0) => "на этой карте её нигде нет".to_string(),
+                                Ok(n) => format!("на карте заменена в {n} местах (отменить — {})", crate::cmds::fill("{key:edit.undo}")),
+                                Err(e) => format!("на карте не заменилась: {e}"),
+                            };
+                            shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
+                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена и, раз карта общая, сохранена под новым именем: {said}", card.title));
+                            continue;
+                        }
                         if card.editing.is_some() {
                             redraw_material(world, &m);
                             shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
@@ -1406,7 +1441,9 @@ fn finished(world: &mut World) {
                     Err(e) => {
                         crate::wlog!("ресурсы: материал из {} не сделан: {e}", card.image.display());
                         let mut s = shared();
-                        s.cards.push_front(Card { error: Some(e), ..card });
+                        // tried again, it is still an edit of the old one
+                        let editing = replaces.or(card.editing.clone());
+                        s.cards.push_front(Card { error: Some(e), editing, ..card });
                     }
                 }
             }
@@ -1757,6 +1794,88 @@ fn used_packs(packs: &[library::Pack], u: &Usage, named: &BTreeSet<String>, old:
     used
 }
 
+/// A material name as `refs` keys it: `materials/x.vmt`, `X` and `x` are one.
+fn material_key(v: &str) -> String {
+    normalize(v).trim_start_matches("materials/").trim_end_matches(".vmt").to_string()
+}
+
+/// `"key" "value"` of one VMF line, spacing and a trailing comment allowed.
+fn vmf_pair(l: &str) -> Option<(&str, &str)> {
+    let l = l.trim().strip_prefix('"')?;
+    let (k, rest) = l.split_once('"')?;
+    let rest = rest.trim_start().strip_prefix('"')?;
+    let (v, tail) = rest.split_once('"')?;
+    let tail = tail.trim();
+    (tail.is_empty() || tail.starts_with("//")).then_some((k, v))
+}
+
+/// A solid's text with every face painted `old` (a [`material_key`]) painted `new`; None when no face is. Only the
+/// value changes: indentation, what follows it and each line's own ending stay as written.
+fn swap_in_solid(text: &str, old: &str, new: &str) -> Option<String> {
+    let mut any = false;
+    let out = text
+        .split_inclusive('\n')
+        .map(|l| {
+            let Some((k, v)) = vmf_pair(l).filter(|(k, v)| k.eq_ignore_ascii_case("material") && material_key(v) == old) else { return l.to_string() };
+            // the value is the second quoted string, after the key
+            let key = l.find(&format!("\"{k}\"")).map(|i| i + k.len() + 2);
+            let Some(at) = key.and_then(|s| l[s..].find(&format!("\"{v}\"")).map(|i| s + i)) else { return l.to_string() };
+            any = true;
+            format!("{}\"{new}\"{}", &l[..at], &l[at + v.len() + 2..])
+        })
+        .collect();
+    any.then_some(out)
+}
+
+/// Every face, overlay, decal and model part of the open map painted with `old` takes `new`, as one step that
+/// undoes; for a sky, the map's sky name. Returns how many brushes, entities and skies changed.
+fn swap_material(world: &mut World, old: &str, new: &str, sky: bool) -> Result<usize, String> {
+    if sky {
+        let (old, new) = (old.trim_start_matches("skybox/"), new.trim_start_matches("skybox/"));
+        if !world.get_resource::<Editor>().and_then(|e| e.doc.world_key("skyname")).is_some_and(|s| s.trim().eq_ignore_ascii_case(old)) {
+            return Ok(0);
+        }
+        return crate::editor::apply_world_key(world, "Своё небо", "skyname", new.to_string()).map(|_| 1);
+    }
+    let Some(ed) = world.get_resource::<Editor>() else { return Ok(0) };
+    let old = material_key(old);
+    let mut solids = Vec::new();
+    for (id, owner) in ed.doc.solids() {
+        let Some(text) = ed.doc.solid(id) else { continue };
+        if let Some(swapped) = swap_in_solid(text, &old, new) {
+            solids.push((id, Some(swapped), owner.clone()));
+        }
+    }
+    let mut ents: Vec<(u64, Option<crate::doc::Ent>)> = Vec::new();
+    for (id, e) in ed.doc.points() {
+        let mut changed = e.clone();
+        let mut any = false;
+        for (k, v) in changed.kv.iter_mut() {
+            let lk = k.to_ascii_lowercase();
+            if ["texture", "material", "detailmaterial"].contains(&lk.as_str()) && material_key(v) == old {
+                *v = new.to_string();
+                any = true;
+            } else if lk.starts_with("rh_mat") {
+                // a model part's swap: "<the model's material>><the one put on it>"
+                if let Some((from, to)) = v.split_once('>') {
+                    if material_key(to.trim()) == old {
+                        *v = format!("{from}>{new}");
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            ents.push((id, Some(changed)));
+        }
+    }
+    let n = solids.len() + ents.len();
+    if n > 0 {
+        crate::editor::apply_mixed_stroke(world, "Своя текстура", ents, solids, None)?;
+    }
+    Ok(n)
+}
+
 /// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
 fn after_made(world: &mut World, card: &Card, material: &str) -> String {
     match card.usage {
@@ -1780,6 +1899,7 @@ fn after_made(world: &mut World, card: &Card, material: &str) -> String {
                 Err(e) => format!("небо карты не сменилось: {e}"),
             }
         }
+        Use::Sticker if crate::collab::client::shared() => "она в «Мои текстуры»; наклейки при совместной работе не кладутся — положите её, когда карта будет только у вас".into(),
         Use::Sticker => {
             if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
                 u.decal.material = material.to_string();
@@ -1856,7 +1976,10 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
             start_add(packs);
             shared().packs_open = true;
         }
-        if !rest.is_empty() {
+        // pictures become the map's own textures: not a viewer's to make
+        if !rest.is_empty() && crate::collab::client::viewer(world) {
+            crate::collab::client::viewer_refusal(world);
+        } else if !rest.is_empty() {
             if let Err(e) = import(world, rest) {
                 world.resource_mut::<Actions>().last_ui = Some(e);
             }
@@ -1907,7 +2030,10 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
         s.needs_for = map_key;
     }
     if let Some(p) = PICKED.lock().unwrap().take() {
-        if !p.is_empty() {
+        // the dialog may outlive the right to change the map: made a viewer meanwhile
+        if !p.is_empty() && crate::collab::client::viewer(world) {
+            crate::collab::client::viewer_refusal(world);
+        } else if !p.is_empty() {
             if let Err(e) = import(world, p) {
                 world.resource_mut::<Actions>().last_ui = Some(e);
             }
@@ -2538,6 +2664,23 @@ pub fn packs_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_line_is_read_whatever_its_spacing_and_case() {
+        assert_eq!(vmf_pair("\t\t\t\"material\" \"MyTex/Plain\""), Some(("material", "MyTex/Plain")));
+        assert_eq!(vmf_pair("\"Material\"\t\"a/b\"  // note"), Some(("Material", "a/b")));
+        assert_eq!(vmf_pair("\"material\" \"a/b\" extra"), None);
+        assert_eq!(vmf_pair("material a/b"), None);
+        assert_eq!(material_key("materials/MyTex/Plain.vmt"), material_key("mytex/plain"));
+    }
+
+    #[test]
+    fn a_swap_changes_only_the_faces_of_that_material_and_keeps_the_text_around() {
+        let solid = "solid\r\n{\r\n\tside\r\n\t{\r\n\t\t\"material\" \"MYTEX/PLAIN\"\r\n\t}\n\tside\n\t{\n\t\t\"Material\"  \"mytex/plain\" // top\n\t\t\"material2\" \"mytex/plain\"\n\t}\n\tside\n\t{\n\t\t\"material\" \"mytex/plain_2b\"\n\t}\n}\n";
+        let out = swap_in_solid(solid, &material_key("mytex/plain"), "mytex/plain_2").unwrap();
+        assert_eq!(out, solid.replacen("\"MYTEX/PLAIN\"", "\"mytex/plain_2\"", 1).replacen("\"Material\"  \"mytex/plain\" // top", "\"Material\"  \"mytex/plain_2\" // top", 1));
+        assert!(swap_in_solid(solid, &material_key("other/x"), "y").is_none());
+    }
 
     #[test]
     fn a_material_put_on_a_model_part_is_named_by_the_map() {

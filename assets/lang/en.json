@@ -8838,6 +8838,15 @@
 "зеленоватая": "greenish",
 "синяя": "blue",
 "бирюзовая": "turquoise",
-"почти чёрная": "almost black"
+"почти чёрная": "almost black",
+"на этой карте её нигде нет": "it is nowhere on this map",
+"на карте заменена в {} местах (отменить — {})": "replaced on the map in {} places (undo — {})",
+"на карте не заменилась: {}": "not replaced on the map: {}",
+"Текстура «{}» изменена и, раз карта общая, сохранена под новым именем: {}": "Texture “{}” changed and, as the map is shared, saved under a new name: {}",
+"карта с тех пор сменилась, на ней ничего не тронуто": "the map has changed since, nothing on it was touched",
+"она в «Мои текстуры»; наклейки при совместной работе не кладутся — положите её, когда карта будет только у вас": "it is in “My textures”; stickers can’t be placed while working together — place it when the map is yours alone",
+"нет текстуры {}": "no texture {}",
+"В этой воде предметы не будут плавать": "Things will not float in this water",
+"По последней сборке игра не считает её водой: она целиком ниже пола карты или за её стенами, там для движка камень. Поднимите воду выше пола карты и соберите снова.": "In the last build the game does not treat it as water: it lies wholly below the map’s floor or beyond its walls, which is solid rock to the engine. Raise the water above the map’s floor and build again."
 }
 }

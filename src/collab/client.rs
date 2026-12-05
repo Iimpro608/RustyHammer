@@ -571,9 +571,9 @@ pub fn shared() -> bool {
     SHARED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// What the server does not carry yet: new ground made at once (megabytes in one change), decals and own textures
-/// (files in this editor's library). Made here, they would leave the others with a different map, so they are
-/// refused. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
+/// What the server does not carry: new ground made at once (megabytes in one change) and decals. Either, made here,
+/// would leave the others with a different map, so both are refused. Own textures travel as the map's shared content,
+/// like models. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
 pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
     use crate::cmds::Cmd;
     if !shared() {
@@ -698,12 +698,13 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
 /// The same for actions that come from a card, a drop, the clipboard or the control port.
 pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
     use crate::actions::Action;
-    use crate::content::AssetsReq as A;
     if !shared() {
         return None;
     }
     match a {
         Action::Decal(r) if !matches!(r.op.as_str(), "info" | "materials") => Some("Наклейка"),
+        // taking a window puts it in the hand of «Наклейка»
+        Action::Assets(crate::content::AssetsReq::Windows { take: true }) => Some("Наклейка"),
         Action::Disp(r) if !matches!(r.op.as_str(), "" | "info" | "auto" | "shapes" | "path" | "seams") => Some("Рельеф"),
         Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
         Action::GroundSel(r) if r.op == "add" && !r.dry => Some("Добавить землю"),
@@ -711,9 +712,6 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),
-        // its look is an own texture made in this editor's library
-        Action::Water(r) if r.op == "own" => Some("Свой вид воды"),
-        Action::Assets(A::Import { .. } | A::Card { .. } | A::Create { .. } | A::EditOwn { .. } | A::CopyStock { .. } | A::PastePicture { .. } | A::PickPicture | A::Pick | A::PickResult { .. } | A::Windows { .. }) => Some("Своя текстура"),
         _ => None,
     }
 }

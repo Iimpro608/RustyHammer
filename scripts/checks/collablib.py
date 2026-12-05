@@ -153,7 +153,7 @@ class Ed:
         self.who = who
         e = env(who)
         e['WF_SCALE'] = str(scale)
-        json.dump({'ui_scale': scale, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
+        json.dump({'ui_scale': scale, 'tour_done': True, 'simple': os.environ.get('RH_LAYOUT', '').lower() != 'full'}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
         err = f'{W}/{who}_{int(time.time() * 1000)}.err'
 
         def spawn(port):

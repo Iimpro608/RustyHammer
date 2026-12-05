@@ -88,4 +88,8 @@ for simple in (True, False):
         e.shot(f'mid_{mode}_again')
     e.reset_input()
     e.key('Escape', frames=4)
+    # a column that made the keys panel keep to its title line gives it back once it is gone
+    e.inp({'move': mid}, {'wait': 4}, frames=4)
+    keys = until(lambda: (lambda r: r if r and not rects().get('group:row:build') and r[3] - r[1] > 50 else None)(rects().get('keys:panel')), 3)
+    e.check(bool(keys), f'{SIZE} {mode}: with the column gone the keys panel is open again ({rects().get("keys:panel")})')
 sys.exit(1 if e.done() else 0)

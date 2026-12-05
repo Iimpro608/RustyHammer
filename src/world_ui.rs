@@ -615,7 +615,7 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
 
         theme::rule(ui);
         heading(ui, "Небо", "видно в игре после сборки карты");
-        ui.horizontal(|ui| {
+        let sky_row = ui.horizontal(|ui| {
             match sky.as_ref().and_then(|s| w.thumbs.get(s).cloned().flatten()) {
                 Some(t) => {
                     let r = ui.add(egui::Image::new(&t).fit_to_exact_size(vec2(84.0, 84.0)).corner_radius(6));
@@ -646,6 +646,10 @@ pub fn panel(ui: &mut egui::Ui, w: &mut WorldUi, ed: Option<&Editor>, lib: Optio
                 }
             });
         });
+        if w.sky_scroll {
+            w.sky_scroll = false;
+            ui.scroll_to_rect(sky_row.response.rect, Some(egui::Align::TOP));
+        }
         if w.sky_pick {
             if skies.is_empty() {
                 ui.label(theme::dim("В подключённых играх и аддонах не нашлось ни одного неба"));

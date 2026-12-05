@@ -5,7 +5,8 @@
 //! (the map's own first) as one more addon folder; only a few small text files are copied.
 //! The compilers are 32-bit and stop at 260 characters of path: a file of an addon that the real game folder reaches
 //! is "not found" through a stand-in whose path is longer. So it goes into a folder of ours in the system's temporary
-//! folder, which is shorter than Steam's path to the game, and into the build's work folder only when that fails.
+//! folder, which is shorter than Steam's path to the game; with the game on another disk, next to its Steam library
+//! or at that disk's root (see `make`).
 //!
 //! The junctions point into the player's game. Every removal goes through `Owned` / `remove_owned`, which checks the
 //! folder itself and then leaves the walk to std's `remove_dir_all`: it works from open handles and unlinks a
@@ -35,6 +36,8 @@ pub struct Owned {
     parent: PathBuf,
     mark_name: &'static str,
     mark: Option<File>,
+    /// The parent is ours too and goes when left empty (the game's disk is not a place to leave folders on).
+    tidy_parent: bool,
 }
 
 impl Owned {
@@ -44,7 +47,7 @@ impl Owned {
         let dir = parent.join(name);
         std::fs::create_dir(&dir)?;
         // ours from here: whatever fails next, the drop removes it
-        let mut o = Owned { dir, parent: parent.to_path_buf(), mark_name, mark: None };
+        let mut o = Owned { dir, parent: parent.to_path_buf(), mark_name, mark: None, tidy_parent: false };
         o.mark = Some(hold(&o.dir.join(mark_name))?);
         Ok(o)
     }
@@ -69,8 +72,13 @@ impl std::ops::Deref for Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if let Err(e) = remove_owned(&self.dir, &self.parent, self.mark_name, self.mark.take()) {
-            crate::wlog!("папка не убрана: {e}");
+        match remove_owned(&self.dir, &self.parent, self.mark_name, self.mark.take()) {
+            Err(e) => crate::wlog!("папка не убрана: {e}"),
+            // only an empty one: another build's stand-in may be in it
+            Ok(()) if self.tidy_parent && plain_dir(&self.parent) => {
+                let _ = std::fs::remove_dir(&self.parent);
+            }
+            Ok(()) => {}
         }
     }
 }
@@ -111,24 +119,86 @@ pub fn remove_owned(dir: &Path, parent: &Path, mark_name: &str, held: Option<Fil
     std::fs::remove_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// Builds the stand-in for `real` (…/garrysmod) with `extra` folders as addons: in our temporary folder, else in
-/// `work`. The error of the last place tried when none takes it.
+/// How the stand-in gets the game's VPKs.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Vpks {
+    /// Hard links (or file links); `near` tells a place on the game's own disk, for `other_disk`.
+    Link { near: bool, other_disk: bool },
+    /// Copies: about 0.9 GB for Garry's Mod, a few seconds on an SSD.
+    Copy,
+}
+
+/// Builds the stand-in for `real` (…/garrysmod) with `extra` folders as addons. A VPK can only be hard-linked on its
+/// own disk, and the temporary folder and the build's folder are often on another one (Steam library on D:), so the
+/// places tried are: our temporary folder, a folder of ours in the Steam library that holds the game and at the root
+/// of the game's disk (both outside the game's own tree), the build's work folder; and when no place takes links,
+/// the temporary folder with the VPKs copied. The error of the last place tried when none takes it.
+///
+/// `WF_GAME_OTHER_DISK=1` makes links fail everywhere but on the game's disk, as they do when the game is on another
+/// disk; `WF_GAME_DISK_DIR` stands for the folders on the game's disk. Both are for the checks of a one-disk machine.
 pub fn make(real: &Path, extra: &[PathBuf], work: &Path) -> Result<StandIn, String> {
     sweep();
+    let other_disk = std::env::var_os("WF_GAME_OTHER_DISK").is_some_and(|v| v == "1");
+    let near = match std::env::var_os("WF_GAME_DISK_DIR") {
+        Some(d) if !d.is_empty() => vec![PathBuf::from(d)],
+        _ => game_disk_parents(real),
+    };
+    make_at(real, extra, work, temp_parent(), &near, other_disk)
+}
+
+fn make_at(real: &Path, extra: &[PathBuf], work: &Path, temp: Option<PathBuf>, near: &[PathBuf], other_disk: bool) -> Result<StandIn, String> {
     let pid = std::process::id();
-    let temp = temp_parent().map(|p| (p, (0..NAMES).map(move |n| format!("g{pid}-{n}")).collect::<Vec<_>>()));
-    let places = temp.into_iter().chain([(work.to_path_buf(), vec![DIR.to_string()])]);
+    let names: Vec<String> = (0..NAMES).map(|n| format!("g{pid}-{n}")).collect();
+    let link = |near| Vpks::Link { near, other_disk };
+    let mut places: Vec<(PathBuf, Vec<String>, Vpks)> = Vec::new();
+    places.extend(temp.iter().map(|t| (t.clone(), names.clone(), link(false))));
+    places.extend(near.iter().map(|p| (p.clone(), names.clone(), link(true))));
+    places.push((work.to_path_buf(), vec![DIR.to_string()], link(false)));
+    let copy_at = temp.map(|t| (t, names.clone())).unwrap_or_else(|| (work.to_path_buf(), vec![DIR.to_string()]));
+    places.push((copy_at.0, copy_at.1, Vpks::Copy));
     let mut why = String::from("нет места для папки");
-    for (parent, names) in places {
-        match make_in(real, extra, &parent, &names) {
-            Ok(s) => return Ok(s),
+    for (parent, names, vpks) in places {
+        if matches!(vpks, Vpks::Link { near: true, .. }) {
+            // made only when the places before it did not take the stand-in; left empty after
+            let _ = std::fs::create_dir(&parent);
+            if plain_dir(&parent) {
+                sweep_named(&parent, MARK, our_name);
+            }
+        }
+        let t0 = std::time::Instant::now();
+        match make_with(real, extra, &parent, &names, vpks) {
+            Ok(mut s) => {
+                s.tidy_parent = matches!(vpks, Vpks::Link { near: true, .. });
+                crate::wlog!("папка игры для сборки: {} ({vpks:?}, {} мс)", s.path().display(), t0.elapsed().as_millis());
+                return Ok(s);
+            }
             Err(e) => {
                 crate::wlog!("папка игры для сборки в {}: {e}", parent.display());
+                if matches!(vpks, Vpks::Link { near: true, .. }) && plain_dir(&parent) {
+                    let _ = std::fs::remove_dir(&parent);
+                }
                 why = e;
             }
         }
     }
     Err(why)
+}
+
+/// `rh_gameview` in the Steam library that holds `real` (beside its `steamapps`) and at the root of its disk.
+fn game_disk_parents(real: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(lib) = real.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("steamapps"))).and_then(Path::parent) {
+        out.push(lib.join(TEMP_PARENT));
+    }
+    if let Some(root) = real.ancestors().last() {
+        let p = root.join(TEMP_PARENT);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    // never inside the game's folder itself
+    out.retain(|p| !p.starts_with(real));
+    out
 }
 
 /// %TEMP%/rh_gameview, made when missing; refused when it is a link.
@@ -156,14 +226,19 @@ fn reparse(m: &std::fs::Metadata) -> bool {
     }
 }
 
+#[cfg(test)]
 fn make_in(real: &Path, extra: &[PathBuf], parent: &Path, names: &[String]) -> Result<StandIn, String> {
+    make_with(real, extra, parent, names, Vpks::Link { near: true, other_disk: false })
+}
+
+fn make_with(real: &Path, extra: &[PathBuf], parent: &Path, names: &[String], vpks: Vpks) -> Result<StandIn, String> {
     if !plain_dir(parent) {
         return Err(format!("{}: не папка", parent.display()));
     }
     for n in names {
         match Owned::create(parent, n, MARK) {
             Ok(s) => {
-                fill(real, extra, s.path())?;
+                fill(real, extra, s.path(), vpks)?;
                 return Ok(s);
             }
             // someone else's: never touched, the next name is tried
@@ -240,7 +315,7 @@ pub fn sweep() {
     sweep_named(&parent, MARK, our_name);
 }
 
-fn fill(real: &Path, extra: &[PathBuf], at: &Path) -> Result<(), String> {
+fn fill(real: &Path, extra: &[PathBuf], at: &Path, vpks: Vpks) -> Result<(), String> {
     let rd = std::fs::read_dir(real).map_err(|e| format!("{}: {e}", real.display()))?;
     for e in rd.flatten() {
         let (p, name) = (e.path(), e.file_name());
@@ -250,7 +325,7 @@ fn fill(real: &Path, extra: &[PathBuf], at: &Path) -> Result<(), String> {
                 junction(&at.join(&name), &p)?;
             }
         } else if lower.ends_with(".vpk") {
-            link_file(&p, &at.join(&name))?;
+            link_file(&p, &at.join(&name), vpks)?;
         } else if FILES.contains(&lower.as_str()) {
             std::fs::copy(&p, at.join(&name)).map_err(|e| format!("{}: {e}", p.display()))?;
         }
@@ -283,7 +358,14 @@ fn fill(real: &Path, extra: &[PathBuf], at: &Path) -> Result<(), String> {
 
 /// The compilers only read VPKs, so a hard link (same disk) shares the game's file; a file link needs Windows
 /// developer mode.
-fn link_file(from: &Path, to: &Path) -> Result<(), String> {
+fn link_file(from: &Path, to: &Path, vpks: Vpks) -> Result<(), String> {
+    let near = match vpks {
+        Vpks::Copy => return std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("{}: {e}", from.display())),
+        Vpks::Link { near, other_disk } => near || !other_disk,
+    };
+    if !near {
+        return Err(format!("{} не связать с папкой сборки: она на другом диске", from.display()));
+    }
     if std::fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
@@ -453,6 +535,38 @@ mod tests {
         drop(s);
         assert!(!at.exists());
         assert_eq!((files_of(&real), files_of(&own)), before, "every file of the game and the map is still there");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The game on another disk: links to the temporary folder fail, the stand-in goes to the game's disk and that
+    /// folder goes with it; with no place there, the VPKs are copied.
+    #[test]
+    fn a_game_on_another_disk_still_gets_its_stand_in() {
+        let root = tmp("disk");
+        let real = game(&root);
+        let before = files_of(&real);
+        let (temp, near, work) = (root.join("temp"), root.join("lib/rh_gameview"), root.join("work"));
+        for d in [&temp, &work, &root.join("lib")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let s = make_at(&real, &[], &work, Some(temp.clone()), std::slice::from_ref(&near), true).unwrap();
+        assert_eq!(s.path().parent(), Some(near.as_path()));
+        assert_eq!(std::fs::read_to_string(s.path().join("garrysmod_dir.vpk")).unwrap(), "vpk");
+        assert_eq!(std::fs::read_to_string(s.path().join("materials/stock/a.vmt")).unwrap(), "stock");
+        assert!(std::fs::read_dir(&temp).unwrap().next().is_none(), "the failed try left nothing in the temporary folder");
+        drop(s);
+        assert!(!near.exists(), "our folder on the game's disk goes with the stand-in");
+
+        let s = make_at(&real, &[], &work, Some(temp.clone()), &[], true).unwrap();
+        assert_eq!(s.path().parent(), Some(temp.as_path()));
+        assert_eq!(std::fs::read_to_string(s.path().join("garrysmod_dir.vpk")).unwrap(), "vpk");
+        let at = s.path().to_path_buf();
+        drop(s);
+        assert!(!at.exists());
+        assert_eq!(files_of(&real), before, "the game is as it was");
+        // the places on the game's disk are outside the game
+        let p = game_disk_parents(Path::new(r"D:\SteamLibrary\steamapps\common\GarrysMod\garrysmod"));
+        assert_eq!(p, vec![PathBuf::from(r"D:\SteamLibrary\rh_gameview"), PathBuf::from(r"D:\rh_gameview")]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

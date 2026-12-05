@@ -58,7 +58,7 @@ impl Group {
             Group::Ground => Icon::GroupGround,
             Group::Light => Icon::GroupLight,
             Group::Game => Icon::GroupObjects,
-            Group::Opt => Icon::Stats,
+            Group::Opt => Icon::Heavy,
         }
     }
 
@@ -140,7 +140,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "{mouse:drag} по кольцу вокруг вещи — повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа, потом {mouse:left} по земле — поставить", true, true),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl + {mouse:wheel} — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; {mouse:wheel} — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Foliage, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; {mouse:wheel} — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока ростом 1,4 м", false, false),
@@ -154,37 +154,37 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "{mouse:drag} по земле — жерди или частокол", false, "fence"),
     t("build.fence_points", Group::Build, Cmd::FencePoints, Icon::FencePoints, "Ограда по точкам", "{mouse:left} по земле — точки ограды; углы сойдутся сами", false, false),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Зажмите {mouse:left} и протяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
-    tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
-    tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Арка", "{mouse:drag} поперёк прохода — арка на двух опорах", false, "arch"),
-    tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос", false, "ramp"),
-    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "{mouse:left} по постройке — её маркеры и значения на карточке", false, "edit"),
+    tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildTower, "Башня", "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
+    tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildArch, "Арка", "{mouse:drag} поперёк прохода — арка на двух опорах", false, "arch"),
+    tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildRamp, "Клин", "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос", false, "ramp"),
+    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::BuildEdit, "Править", "{mouse:left} по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
-    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; {mouse:drag} — размер", true, false),
+    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolDecal, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; {mouse:drag} — размер", true, false),
     t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "{mouse:drag} по земле — блок выбранной формы по сетке", false, false),
     t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Зажмите {mouse:left} на углу или точке ребра выбранного блока и тяните; Alt — вверх и вниз", false, false),
     t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "{mouse:left} дважды по любой грани блока — линия разреза; мышь вверх-вниз — наклон. Оставьте обе части или нажмите {mouse:left} по ненужной", false, false),
     t("tool.bevel", Group::Build, Cmd::ToolBevel, Icon::ToolBevel, "Срезать угол", "Зажмите {mouse:left} на ребре блока и тяните поперёк грани: угол срежется ровно или скруглится", false, false),
     tm("tool.hole", Group::Build, Cmd::ToolHole, Icon::Hole, "Отверстие", "Круглая, квадратная или арочная дыра в блоке: {mouse:drag} от середины — размер; насквозь или на глубину", false, "hole"),
-    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::BuildStairs, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
+    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::Ladder, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, "shape"),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф»: {mouse:drag} по земле — поднять, опустить, сгладить, выровнять; {mouse:wheel} — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
-    t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
-    t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::ToolTerrain, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
+    t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::TerrainNew, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
+    t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::TerrainImage, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Зажмите {mouse:left} и протяните прямоугольник на земле — озеро или пруд", true, false),
     t("water.points", Group::Ground, Cmd::WaterPoints, Icon::WaterPoints, "Река по точкам", "{mouse:left} по земле — точки реки; замкните — озеро. Русло выкопается само", true, false),
     t("ground.flat_points", Group::Ground, Cmd::FlatPoints, Icon::FlatPoints, "Площадка", "{mouse:left} по углам на земле — земля внутри станет ровной", true, false),
     t("ground.road_points", Group::Ground, Cmd::RoadPoints, Icon::RoadPoints, "Дорога", "{mouse:left} по земле — точки дороги; земля под ней выровняется сама", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "{mouse:left} — поставить источник света", true, false),
-    t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
+    t("world.panel", Group::Light, Cmd::WorldPanel, Icon::World, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     t("tool.thing", Group::Game, Cmd::ToolThing, Icon::GroupObjects, "Объекты", "Каталог всего, что ставят для игры: игрок, свет, вещи, существа, оружие, звук, зоны, двери — выберите и {mouse:left} по месту", true, false),
-    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Heavy, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
     t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
     t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),
     t("opt.fade", Group::Opt, Cmd::OptFade, Icon::OptFade, "Дальность", "Мелким вещам без дальности поставить её: вдали они пропадают", true, false),
     t("opt.cordon", Group::Opt, Cmd::Cordon, Icon::OptCordon, "Области", "Области сборки: сборка возьмёт только то, что внутри них", true, false),
-    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
+    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Limits, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
@@ -599,6 +599,8 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     Some(r.response.rect)
 }
 
+pub const STICK_TIP: &str = "Подведённый близко блок, его сторона, угол или вещь встают вплотную к соседнему, на его уровень или на землю — без щели и без нахлёста. Голубая рамка показывает, к чему прилипло. Ctrl во время перетаскивания — без прилипания";
+
 /// The step strip shown while moving or turning things: how far one step goes, smaller and larger, and
 /// whether steps are on at all. Changes go out as view actions, the same the `[` `]` keys make.
 pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate::editor::ViewState, blocks: bool, st: &Settings, out: &mut Vec<crate::actions::Action>) {
@@ -613,14 +615,11 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                     format!("шаг {}° (блоки)", crate::names::num(st.block_turn as f64, 0))
                 } else if turn {
                     format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
-                } else if blocks && view.block_grid() != view.grid {
-                    // blocks keep a coarser step than things; say which one they are moved by
-                    format!("шаг {} (блоки)", crate::names::num(view.block_grid() as f64, 0))
                 } else {
-                    format!("шаг {}", crate::names::num(view.grid as f64, 0))
+                    format!("шаг {}", crate::editor::step_words(view.block_grid()))
                 };
                 let col = if view.snap { theme::TEXT } else { theme::TEXT_FAINT };
-                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается вещь за один шаг; для сравнения, игрок ростом 72" };
+                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается и меняет размер вещь или блок за один шаг; для сравнения, игрок ростом 72 ед." };
                 let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
                 theme::mark(ui.ctx(), "step:value", r.rect);
                 let keys = |c: Cmd| cmds::keys_text(c, st);
@@ -661,6 +660,16 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                 theme::mark(ui.ctx(), "step:snap", c.rect);
                 if c.changed() {
                     out.push(set(None, None, Some(on)));
+                }
+                if !turn {
+                    let mut stick = st.stick;
+                    let c = ui.checkbox(&mut stick, "К соседним").on_hover_text(STICK_TIP);
+                    theme::mark(ui.ctx(), "step:stick", c.rect);
+                    if c.changed() {
+                        let mut m = serde_json::Map::new();
+                        m.insert("stick".into(), serde_json::Value::Bool(stick));
+                        out.push(Action::Settings { set: Some(m) });
+                    }
                 }
             });
         });

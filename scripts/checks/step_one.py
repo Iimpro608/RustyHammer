@@ -101,6 +101,9 @@ def pick_select(e, sid):
     e.call(cmd='tool', name='select')
     e.call(cmd='brush', op='select', brush=sid)
     e.settle(10)
+    # the weather offer comes up over the middle of the small view at 1.5 and takes the grips' presses
+    if e.rect('daylight:offer_no'):
+        e.click('daylight:offer_no', frames=8)
 
 
 def arrow_drag(e, sid, units):

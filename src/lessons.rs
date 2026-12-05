@@ -2158,6 +2158,11 @@ pub fn bring_into_view(ctx: &egui::Context, name: &str, r: egui::Rect) {
     });
 }
 
+/// The marks the step up names (as of the last frame).
+pub fn pointed(ctx: &egui::Context) -> Vec<String> {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).unwrap_or_default()
+}
+
 /// Whether a lesson step is up (as of the last frame), pointing at something or not.
 pub fn pointing(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some()
@@ -2266,12 +2271,14 @@ pub fn system(
     if !u.simple && step.point.iter().any(|m| m.starts_with("kind:")) {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("wf_open_filters"), true));
     }
-    // the ring goes on the first pointer that is drawn, and only that control is scrolled to: two pointers at
-    // the two ends of one long list would pull it back and forth
+    // only the first pointer that is drawn is scrolled to: two pointers at the two ends of one long list would
+    // pull it back and forth
     let lead = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _, _)| names(m, k)).map(|(k, r, _)| (k.clone(), *r)));
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LEAD), lead.as_ref().map(|x| x.0.clone())));
-    if let Some((_, t)) = &lead {
-        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
+    let last = |name: &str| u.extra.rects.iter().rev().find(|(k, _, _)| k == name).map(|(_, r, _)| *r);
+    // a button scrolled out of its card is not ringed, a half-shown one only where it shows
+    let target = step.point.iter().filter(|m| last(&format!("hidden:{m}")).is_none()).find_map(|m| last(&format!("seen:{m}")).or_else(|| last(m)));
+    if let Some(t) = target {        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
         p.rect_stroke(t.expand(3.0 + 3.0 * k), 6.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
         ctx.request_repaint();

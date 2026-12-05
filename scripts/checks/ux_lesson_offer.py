@@ -65,7 +65,7 @@ e.check(until(lambda: offer() is None, 5), '«Больше не предлага
 e.check(until(lambda: settings().get('lesson_offers') is False, 5), f'and turns the offers off in the settings ({settings().get("lesson_offers")})')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
 L.click('group:build')
-if not L.rects().get('tool:Грани'):
+if not L.wait_mark('tool:Грани', tries=5) and L.rects().get('group:more:build'):
     L.click('group:more:build', frames=6)
 L.click('tool:Грани')
 e.settle(20)

@@ -16,11 +16,7 @@ def labels(e):
 
 
 def take_block(L):
-    if not L.rects().get('tool:Блок'):
-        if not L.rects().get('group:more:build'):
-            L.click('group:build', frames=6)
-        L.click('group:more:build', frames=6)
-    L.click('tool:Блок')
+    L.take('tool:Блок', 'build')
 
 
 L = Lesson('forms')
@@ -148,7 +144,7 @@ L.part(10, 3, 3, 'Материал на гранях')
 Z = L.ground(OX, 0)
 L.aim([OX, -520, Z + 140], [8, 90])
 L.click('group:build')
-if not L.rects().get('tool:Грани'):
+if not L.wait_mark('tool:Грани', tries=5) and L.rects().get('group:more:build'):
     L.click('group:more:build', frames=6)
 L.click('tool:Грани')
 L.done(10, '«Грани» in hand')

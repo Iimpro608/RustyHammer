@@ -31,11 +31,7 @@ def wait_step(L, k, secs=8):
 
 
 def take(L, name):
-    if not L.rects().get(name):
-        if not L.rects().get('group:more:build'):
-            L.click('group:build', frames=6)
-        L.click('group:more:build', frames=6)
-    L.click(name)
+    L.take(name, 'build')
 
 
 L = Lesson('blockwork')

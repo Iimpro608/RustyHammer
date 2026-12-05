@@ -70,7 +70,7 @@ if L.lesson().get('step') == 6:
     L.click('lesson:show', frames=20)
     L.notes.append('the stair by hand did not reach the door sill: «Показать» used')
 L.done(6, 'a stair to the door')
-if not L.rects().get('tool:Ограда'):
+if not L.wait_mark('tool:Ограда', tries=5) and L.rects().get('group:more:build'):
     L.click('group:more:build', frames=6)
 L.take('tool:Ограда')
 L.drag_w([-420, -420, Z], [320, -420, Z])
@@ -185,7 +185,7 @@ def classes():
 L.click('top:workmode', frames=8)
 L.click('workmode:blocks', frames=10)
 L.done(14, 'the work mode «Блоки»')
-if not L.rects().get('tool:Приставная'):
+if not L.wait_mark('tool:Приставная', tries=5) and L.rects().get('group:more:build'):
     L.click('group:more:build', frames=6)
 L.click('tool:Приставная')
 L.done(15, '«Приставная» in hand')
@@ -193,7 +193,7 @@ L.drag_w([PX, PY - 2, Z + 8], [PX, PY - 2, Z + 150], frames=24)
 L.done(16, 'a ladder up the platform')
 e.check(any('ladder' in c for c in classes()), 'a ladder is on the map')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)
-if not L.rects().get('tool:Наклейка'):
+if not L.wait_mark('tool:Наклейка', tries=5) and L.rects().get('group:more:build'):
     L.click('group:more:build', frames=6)
 L.click('tool:Наклейка')
 L.done(17, '«Наклейка» in hand')

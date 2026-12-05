@@ -1144,7 +1144,7 @@ fn open_screen(world: &mut World, pts: &[[f64; 3]]) -> Option<Vec<[f32; 2]>> {
             return Some(s);
         }
     }
-    crate::wlog!("урок: точку показа закрывают панели, щёлкаю как есть");
+    crate::wlog!("урок: точку показа закрывают панели, показ идёт как есть");
     Some(here)
 }
 

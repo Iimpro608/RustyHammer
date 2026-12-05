@@ -341,6 +341,8 @@ pub struct BrushView {
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
     pub water: Option<crate::water::WaterView>,
+    pub mirror: Option<crate::mirror::MirrorView>,
+    pub screen: Option<crate::screen::ScreenView>,
     /// The selection is a road made by points.
     pub road: Option<crate::shape::RoadCard>,
     pub owners: String,
@@ -1971,6 +1973,13 @@ fn update(world: &mut World) {
 #[derive(Resource, Default)]
 pub struct BrushViewRev(u64);
 
+/// The card is read again next frame: something it shows changed outside the brushes (a material's file).
+pub fn stale_view(world: &mut World) {
+    if let Some(mut r) = world.get_resource_mut::<BrushViewRev>() {
+        r.0 = u64::MAX;
+    }
+}
+
 fn refresh_view(world: &mut World) {
     // the card of water drawn by points offers the ground's paints for its bank
     let first = world.resource::<BrushSel>().ids.iter().next().copied();
@@ -2129,11 +2138,14 @@ fn refresh_view(world: &mut World) {
         // a block put on a wall holds on to it: how far it is off the ground says nothing wrong
         v.height = b.height(&s.ids).filter(|_| !v.outline.as_ref().is_some_and(|o| o.frame.is_some()));
         v.water = crate::water::view(b, &s.ids);
+        v.mirror = crate::mirror::view(world.resource::<Editor>(), b, &s.ids);
+        v.screen = crate::screen::view(world.resource::<Editor>(), b, &s.ids);
         // a thing drawn by points shows its card only when it is selected alone
         let alone = s.ids.iter().next().and_then(|id| crate::shape::body(world.resource::<Editor>(), *id)).is_some_and(|own| s.ids.iter().all(|i| own.contains(i)));
         if let Some(w) = v.water.as_mut() {
             w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
             w.material = crate::water::water_material(world);
+            w.look = crate::water::look_of(world, &w.material);
         }
         // a bank takes one of the ground's own paints
         if v.water.as_ref().is_some_and(|w| w.shape.is_some()) {
@@ -5586,6 +5598,8 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_rot_button" => ("рычаг", "игрок поворачивает его в игре"),
         "func_wall_toggle" => ("отдельный кусок", "можно включать и выключать в игре"),
         "func_rotating" => ("крутится", "вращается в игре"),
+        "func_reflective_glass" => ("зеркало", "отражает в игре"),
+        "func_monitor" => ("экран", "показывает камеру в игре"),
         "поворачивается" => ("поворачивается", "поворачивается на угол в игре"),
         _ => (class, ""),
     }
@@ -5604,7 +5618,7 @@ pub fn whole_title(whole: &[(&str, usize)], rest: usize) -> String {
 }
 
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
-    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) || crate::mirror::card(ui, set, actions, v.mirror.as_ref()) || crate::screen::card(ui, set, actions, v.screen.as_ref()) {
         return serde_json::Value::Null;
     }
     if let Some(r) = &v.road {

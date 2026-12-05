@@ -20,8 +20,11 @@ W = EXE = SHOTS = MAP = None
 FAILS = []
 
 
-def init(name, mapname='together'):
+def init(name, mapname='together', editors=2):
+    """editors: the most this check runs side by side; their GPU slots are taken together before the first."""
     global W, EXE, SHOTS, MAP
+    if editors:
+        ownport.reserve(editors, f'collab {name}')
     W = f'{SB}/{name}'
     EXE = W + '/bin/wfcollab.exe'
     SHOTS = W + '/shots'

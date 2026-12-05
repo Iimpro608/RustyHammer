@@ -11,7 +11,7 @@ import collablib as L  # noqa: E402
 from collablib import Server, check  # noqa: E402
 
 SRC = sys.argv[1] if len(sys.argv) > 1 else L.SB + '/sbter/pristine/rp_widowsfield_a1.vmf'
-L.init('sbcollab_bench', 'wf')
+L.init('sbcollab_bench', 'wf', editors=0)
 shutil.copy2(SRC, L.MAP)
 print(f'map {os.path.getsize(L.MAP) / 1e6:.1f} MB', flush=True)
 

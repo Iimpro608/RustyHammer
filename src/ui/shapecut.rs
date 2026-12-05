@@ -541,9 +541,11 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
                     hole_again(&mut u.shape);
                 }
             }
-            // a circle's rim gives its radius, on the grid
-            (_, false, _, Some(Made::Round { c, .. })) => {
-                let r = ((q[0] - c[0]).hypot(q[1] - c[1]) / step).round() * step;
+            // a circle's rim grows by how much farther from the middle the pointer went, on the grid: a corner
+            // of the many-sided outline stands farther out than the radius, and held still it changes nothing
+            (_, false, _, Some(Made::Round { c, r: r0 })) => {
+                let out = (q[0] - c[0]).hypot(q[1] - c[1]) - (g.from[0] - c[0]).hypot(g.from[1] - c[1]);
+                let r = if out.abs() < 1e-9 { r0 } else { ((r0 + out) / step).round() * step };
                 let m = Made::Round { c, r };
                 if let Some(o) = (2.0 * r >= sc::MIN_SIZE).then(|| m.outline(kind, sides)).flatten() {
                     u.shape.outline = Some(sc::drawn(&o).unwrap_or(o));
@@ -683,6 +685,15 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         }
     }
     let Some((screen, r)) = ray else {
+        // a handle let go outside the view: the sketch stays as the last drag frame left it
+        let let_go = {
+            let s = &world.resource::<UiState>().shape;
+            (s.grab.is_some() && !buttons.pressed(MouseButton::Left)).then(|| s.face.clone()).flatten()
+        };
+        if let Some(f) = let_go {
+            world.resource_mut::<UiState>().shape.grab = None;
+            refresh_preview(world, &f);
+        }
         place_bar(world);
         return;
     };
@@ -1086,6 +1097,8 @@ fn hole_label(k: Kind) -> &'static str {
 /// The outline put down, made again for a size, shape or smoothness changed on the card.
 fn hole_again(s: &mut ShapeUi) {
     let (Some(c), Some(_)) = (s.hole_at, s.outline.as_ref()) else { return };
+    // below the smallest a shape can be drawn at, the outline would stay the old, larger one
+    s.size = s.size.max(hole_min(s.kind));
     match sc::hole_outline(s.kind, c, s.size, s.hole_sides).map(|o| sc::drawn(&o)) {
         Some(Ok(o)) => {
             s.outline = Some(o);
@@ -1095,6 +1108,11 @@ fn hole_again(s: &mut ShapeUi) {
         None => s.why = Some(format!("Отверстие слишком мало: от {:.0} ед.", sc::MIN_SIZE)),
     }
     s.preview.clear();
+}
+
+/// The smallest plain hole of a kind: a circle and an arch need the room of a round outline.
+fn hole_min(k: Kind) -> f64 {
+    if k == Kind::Rect { sc::MIN_SIZE } else { crate::cutout::MIN_SIZE }
 }
 
 /// «Отверстие»: the shape, how deep, the size, the smoothness, and the cut.
@@ -1147,7 +1165,7 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         });
     }
     prop::row(ui, "Размер", "Поперёк: у круга — диаметр, у квадрата и арки — ширина", |ui| {
-        let r = prop::field(ui, "hole:size", &mut u.shape.size, sc::MIN_SIZE..=4096.0, 2.0, prop::Unit::Units, true);
+        let r = prop::field(ui, "hole:size", &mut u.shape.size, hole_min(u.shape.kind)..=4096.0, 2.0, prop::Unit::Units, true);
         if r.changed() {
             again = true;
         }

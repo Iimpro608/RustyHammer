@@ -1233,6 +1233,10 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::ShapeCut && u.shape.placed() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace, KeyCode::Delete]);
     }
+    // an opening waiting on the wall: Enter cuts it
+    if u.tool == Tool::Cutout && u.cut.busy() {
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter]);
+    }
     if u.tool == Tool::Block && u.outline.busy() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
@@ -1445,6 +1449,8 @@ struct HoverKey {
     view: [usize; 3],
     only_mine: bool,
     brush_tool: bool,
+    /// «Под модель» picks past the work mode, so its list is not another tool's.
+    any_mode: bool,
 }
 
 /// Source corners of a block whose base runs from `a` to `b` (Bevy points on the ground): each side on the
@@ -1835,6 +1841,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 view: [v.hidden.len(), v.layers_off.len(), v.culled.len()],
                 only_mine: v.only_mine,
                 brush_tool: tool.is_brush(),
+                any_mode: tool == Tool::ModelCut,
             })
         }
         _ => None,
@@ -1860,6 +1867,8 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         };
         // what is under the cursor, for the hover label
         let hover = match ray {
+            // «Под модель» is for doors and windows whatever the work mode lets the pointer pick
+            Some((p, r)) if want_hover && !over_ui && tool == Tool::ModelCut => overlay::candidates_any(world, p, Some(r)).0,
             Some((p, r)) if want_hover && !over_ui => overlay::candidates(world, p, Some(r)),
             _ => Vec::new(),
         };

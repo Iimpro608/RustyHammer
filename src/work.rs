@@ -636,7 +636,7 @@ pub fn scan(world: &mut World) -> ActionResult {
                 }
             }
             // a door or window leaf stands in its opening under the lintel: the ray from above lands on the wall
-            let leaf = e.get(crate::build::leaf::KEY).is_some();
+            let leaf = e.get(crate::build::leaf::KEY).is_some() || crate::modelcut::opens(e.class(), &m);
             if ents.pick.contains_key(&id) && e.class().to_ascii_lowercase().starts_with("prop_") && !may_float(&m) && !leaf {
                 on_ground.push((id, m));
             }

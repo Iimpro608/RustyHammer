@@ -34,11 +34,13 @@ def cam(e, pos, ang):
     if not view or BACK == 0.0:
         return
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
-    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
-    if not a or not b or abs(b[0] - a[0]) < 1:
+    a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
+    if not a or not b or not c or abs(b[0] - a[0]) < 1 or abs(c[1] - a[1]) < 1:
         return
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
-    e.call(cmd='camera', pos=[at[k] - right[k] * slide for k in range(3)], ang=ang)
+    # a little above the middle: the bars over the bottom of a short view stand high at these scales
+    lift = (view[1] + (view[3] - view[1]) * 0.4 - a[1]) / ((c[1] - a[1]) / 100)
+    e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
 def px(e, *pts):
@@ -52,19 +54,25 @@ def click3(e, p, frames=8):
 
 
 def press(e, name, frames=8):
-    """A button on the card, scrolled into sight with the wheel first, as a hand would: at the larger scales the
-    card runs below the window."""
-    view = e.rect('view')
-    for _ in range(12):
+    """A button of the tool's options or of the card, scrolled into sight with the wheel first, as a hand would:
+    at the larger scales they run below the window, and on a short window the options scroll by themselves
+    above the selection's card."""
+    strip = name.startswith(('tool:', 'group:'))
+    opts = name.startswith(('hole:', 'shape:', 'measure:'))
+    for _ in range(14):
         try:
             r = e.wait_rect(name, 4)
         except RuntimeError:
             r = None
-        if r and r[1] >= 70 and r[3] <= 735:
+        card = e.rect('card:view')
+        bottom = card[1] if opts and card and r and r[1] < card[1] + 400 else 735
+        if r and r[1] >= 70 and r[3] <= bottom:
             break
-        down = not r or r[3] > 735
-        x = (r[0] + r[2]) / 2 if r else (view[2] + 40 if view else 1100)
-        e.inp({'move': [x, 400]}, {'wait': 2}, {'wheel': -2 if down else 2}, {'wait': 4}, frames=4)
+        down = not r or r[3] > bottom
+        view = e.rect('view')
+        x = (r[0] + r[2]) / 2 if r else (60 if strip else view[2] + 40 if view else 1100)
+        y = bottom - 15 if opts and bottom < 735 else 400
+        e.inp({'move': [x, y]}, {'wait': 2}, {'wheel': -1 if down else 1}, {'wait': 4}, frames=4)
     e.click(name, frames=frames)
 
 def text(e, i):

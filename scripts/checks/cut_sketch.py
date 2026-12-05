@@ -204,7 +204,7 @@ try:
     s = sk(e)
     o0 = s.get('outline')
     check(s.get('placed') and s.get('size') == 64 and s.get('brush') == W1, f'a hole 64 across put down on the first wall: {s.get("placed")} {s.get("size")} {s.get("brush")}')
-    check(e.rect('shape:bar:go') is not None and e.rect('shape:bar:cancel') is not None, '«Вырезать» and «Отмена» stand beside it')
+    check(e.rect('shape:bar:go') is not None and e.rect('shape:bar:cancel') is not None, '«Вырезать» and «Заново» stand beside it')
     check(ui(e).get('tool_row') == 'tool.hole', f'the row in hand is still tool.hole: {ui(e).get("tool_row")}')
     print(e.shot('a0_placed'))
     u0, t1 = e.status()['undo'], text(e, W1)

@@ -81,14 +81,29 @@ def cam(e, pos, ang, back=None):
     col = [r for k, r in rs.items() if k.startswith('group:row:')]
     if not view or (BACK == 0.0 and not col):
         return
-    edge = max(r[2] for r in col) + 8 if col else view[0] + 180
-    view = [max(view[0], edge), view[1], view[2], view[3]]
+    # the part of the view the open column leaves: right of it, or below it when it runs down most of the view
+    # («Полный» at the larger scales), above the keys panel
+    below = None
+    if col:
+        c = [min(r[0] for r in col), min(r[1] for r in col), max(r[2] for r in col), max(r[3] for r in col)]
+        keys = rs.get('keys:panel')
+        right_of = [c[2] + 8, view[1], view[2], view[3]]
+        below = [view[0], c[3] + 8, view[2], (keys[1] - 4) if keys else view[3]]
+        area = lambda r: max(0, r[2] - r[0]) * max(0, r[3] - r[1])
+        free = right_of if area(right_of) >= area(below) else below
+        if free is right_of:
+            below = None
+    else:
+        free = [view[0] + 180, view[1], view[2], view[3]]
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
-    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
+    a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
     if not a or not b or abs(b[0] - a[0]) < 1:
         return
-    slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
-    e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2]], ang=ang)
+    slide = ((free[0] + free[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
+    lift = 0.0
+    if below and c and abs(c[1] - a[1]) >= 1:
+        lift = ((free[1] + free[3]) / 2 - a[1]) / ((c[1] - a[1]) / 100)
+    e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
 def px(e, *pts):
@@ -197,6 +212,10 @@ try:
     e.key('Escape')
     # a grid coarser than the 1 unit a new map starts with, so keeping to it shows
     e.call(cmd='view', snap=True, grid=GRID)
+    # in «Полный» at the larger scales the open column runs down most of the view: the keys panel is folded to
+    # its title, as a hand would, so what is left below the column can be worked in
+    if FULL and SCALE != '1.0' and e.rect('keys:toggle'):
+        e.click('keys:toggle', frames=6)
     whole_floor, whole_wall = G.volume(text(e, FLOOR)), G.volume(text(e, WALL))
     FCAM = dict(pos=[0, -560, 420], ang=[42, 90])
     cam(e, **FCAM)

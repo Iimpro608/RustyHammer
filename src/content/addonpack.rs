@@ -337,6 +337,22 @@ mod tests {
     }
 
     #[test]
+    fn the_walk_follows_an_own_material_as_packed_not_as_it_is_on_disk() {
+        let r = rig("snap");
+        bsp(&r.bsp, &["rh/own"], "");
+        // on disk the material was changed after the build began; the map carries the copy taken at its start
+        put(&r.root.join("addons/rh_addon"), "materials/rh/own.vmt", b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"rh/shadow\"\n}\n");
+        let packed = b"\"LightmappedGeneric\"\n{\n\"$basetexture\" \"rh/base_mask\"\n}\n".to_vec();
+        crate::content::pak::add(&r.bsp, &[("materials/rh/own.vmt".into(), packed)]).unwrap();
+        let skip: BTreeSet<String> = ["materials/rh/own.vmt".to_string()].into();
+        let vfs = Vfs::build(&[Source::Folder(r.root.join("addons/rh_addon"))]);
+        assert!(vfs.read("materials/rh/own.vmt").is_some_and(|b| String::from_utf8_lossy(&b).contains("rh/shadow")));
+        let g = gather(&vfs, &r.bsp, "m", &skip, &BTreeSet::new()).unwrap();
+        let n = names(&g);
+        assert!(n.contains("materials/rh/base_mask.vtf") && !n.contains("materials/rh/shadow.vtf"), "{n:?}");
+    }
+
+    #[test]
     fn a_patch_material_brings_what_it_includes_with_bump_detail_and_masks() {
         let r = rig("mat");
         bsp(&r.bsp, &["rh/wall", "rh/loop"], "{\n\"classname\" \"worldspawn\"\n}\n");

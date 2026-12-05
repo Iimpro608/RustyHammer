@@ -292,14 +292,23 @@ pub fn owned(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Option<(u64
         if !pushed(w0, w1, w.frame.front, w.frame.back) {
             continue;
         }
-        if let Some(k) = w.holes.iter().position(|h| {
-            let (lo, hi) = cutout::bbox2(h);
-            (lo[0] - a[0]).abs() < SAME && (hi[0] - c[0]).abs() < SAME && (lo[1] - a[1]).abs() < SAME && (hi[1] - c[1]).abs() < SAME
-        }) {
+        if let Some(k) = w.holes.iter().position(|h| is_rect(h, a, c)) {
             return Some((id, k));
         }
     }
     None
+}
+
+/// Whether hole `h` is the rectangle `a`–`c` the model would cut: each corner there and every point on its
+/// sides. An oval or an arch with the same box is someone's own shape, not the model's.
+fn is_rect(h: &[V2], a: V2, c: V2) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() < SAME;
+    let corners = [a, [c[0], a[1]], c, [a[0], c[1]]];
+    let on_side = |p: &V2| {
+        let inside = |k: usize| p[k] > a[k] - SAME && p[k] < c[k] + SAME;
+        ((near(p[0], a[0]) || near(p[0], c[0])) && inside(1)) || ((near(p[1], a[1]) || near(p[1], c[1])) && inside(0))
+    };
+    corners.iter().all(|q| h.iter().any(|p| near(p[0], q[0]) && near(p[1], q[1]))) && h.iter().all(on_side)
 }
 
 /// A model placed from the catalogue: its corners from its box and the entity's own place and turn.
@@ -560,37 +569,70 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
     if OWN.contains(&label.as_str()) || crate::collab::client::active(world) {
         return;
     }
-    for c in changes {
-        let Some(before) = c.before.as_ref() else { continue };
-        let Some((old, door)) = ent_corners(world, before) else { continue };
-        let Some((brush, k)) = owned(world.resource::<Brushes>(), world.resource::<Editor>(), &old, door) else { continue };
-        let name = if door { "двери" } else { "модели" };
-        let after = c.after.as_ref().and_then(|e| ent_corners(world, e));
-        let Some((new, _)) = after else {
-            set_offer(Offer { brush, hole: k, text: format!("Проём от удалённой {name} остался в стене. Заделать его?") });
-            continue;
-        };
-        if old.iter().zip(new.iter()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)) {
-            continue;
-        }
-        let plan = {
-            let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
-            let Some(w) = cutout::wall_of(b, ed, brush) else { continue };
-            let (w0, w1) = span(new.iter().map(|p| dot(w.frame.n, *p)));
-            if !pushed(w0, w1, w.frame.front, w.frame.back) {
+    // every hole is matched to its model before any block changes: a door may be moved into the place another
+    // one is leaving, so each wall is cut once with all its holes in their new places
+    let mut walls: Vec<WallMoves> = Vec::new();
+    {
+        let w: &World = world;
+        let (b, ed) = (w.resource::<Brushes>(), w.resource::<Editor>());
+        for c in changes {
+            let Some(before) = c.before.as_ref() else { continue };
+            let Some((old, door)) = ent_corners(w, before) else { continue };
+            let Some((brush, k)) = owned(b, ed, &old, door) else { continue };
+            let name = if door { "двери" } else { "модели" };
+            let after = c.after.as_ref().and_then(|e| ent_corners(w, e));
+            let Some((new, _)) = after else {
+                set_offer(Offer { brush, hole: k, text: format!("Проём от удалённой {name} остался в стене. Заделать его?") });
+                continue;
+            };
+            if old.iter().zip(new.iter()).all(|(a, b)| (0..3).all(|i| (a[i] - b[i]).abs() < 0.01)) {
+                continue;
+            }
+            let Some(wall) = cutout::wall_of(b, ed, brush) else { continue };
+            let (w0, w1) = span(new.iter().map(|p| dot(wall.frame.n, *p)));
+            if !pushed(w0, w1, wall.frame.front, wall.frame.back) {
                 set_offer(Offer { brush, hole: k, text: format!("{} вынесена из стены, проём остался. Заделать его?", if door { "Дверь" } else { "Модель" }) });
                 continue;
             }
-            if !square(&w.frame, &new) {
+            if !square(&wall.frame, &new) {
                 set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", SLANT.to_lowercase()) });
                 continue;
             }
-            let (a, z) = hole_for(&w.frame, &new, door, w.bottom);
-            if !door && a[1] < w.bottom + cutout::MIN_SIZE - 0.5 {
+            let to = hole_for(&wall.frame, &new, door, wall.bottom);
+            if !door && to.0[1] < wall.bottom + cutout::MIN_SIZE - 0.5 {
                 set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", LOW.to_lowercase()) });
                 continue;
             }
-            cutout::plan_replace(b, ed, brush, k, vec![a, [z[0], a[1]], z, [a[0], z[1]]], "Проём за моделью")
+            let from = hole_for(&wall.frame, &old, door, wall.bottom);
+            match walls.iter_mut().find(|m| m.ids.contains(&brush)) {
+                Some(m) => m.moves.push((from, to)),
+                None => walls.push(WallMoves { ids: wall.ids.clone(), brush, moves: vec![(from, to)] }),
+            }
+        }
+    }
+    for m in walls {
+        let plan = {
+            let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+            cutout::wall_of(b, ed, m.brush).ok_or_else(|| "стены больше нет".to_string()).and_then(|w| {
+                let mut moved: Vec<(usize, Vec<V2>)> = Vec::new();
+                for (from, (a, z)) in &m.moves {
+                    let Some(k) = w.holes.iter().position(|h| is_rect(h, from.0, from.1)) else { continue };
+                    // two models standing in one hole: neither can say where it goes
+                    if moved.iter().any(|(j, _)| *j == k) {
+                        return Err("в нём стояли две модели".to_string());
+                    }
+                    moved.push((k, vec![*a, [z[0], a[1]], *z, [a[0], z[1]]]));
+                }
+                if moved.is_empty() {
+                    return Ok(None);
+                }
+                cutout::plan_replace_all(b, ed, m.brush, moved, "Проём за моделью").map(Some)
+            })
+        };
+        let plan = match plan {
+            Ok(None) => continue,
+            Ok(Some(p)) => Ok(p),
+            Err(why) => Err(why),
         };
         match plan.and_then(|p| apply(world, p, Vec::new(), "Проём за моделью")) {
             Ok(_) => {
@@ -601,6 +643,13 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
             Err(why) => crate::ui::toast(world, &format!("Проём остался на старом месте: {why}")),
         }
     }
+}
+
+/// The holes of one wall that follow their models: where each was and where it goes, (lo, hi) on the wall.
+struct WallMoves {
+    ids: Vec<u64>,
+    brush: u64,
+    moves: Vec<((V2, V2), (V2, V2))>,
 }
 
 fn set_offer(o: Offer) {
@@ -800,6 +849,21 @@ mod tests {
         let low = boxed([-20.0, -4.0, 3.0], [20.0, 4.0, 50.0]);
         assert_eq!(hole_for(&wall(), &low, false, 0.0).0, [-21.0, 2.0]);
         assert_eq!(hole_for(&wall(), &low, true, 0.0).0, [-22.0, 0.0]);
+    }
+
+    #[test]
+    fn a_hole_of_another_shape_with_the_same_box_is_not_the_models() {
+        let (a, c) = ([-22.0, 0.0], [22.0, 110.0]);
+        assert!(is_rect(&[a, [c[0], a[1]], c, [a[0], c[1]]], a, c));
+        // read back with a point halfway up a side, and a unit off as rounding leaves it
+        assert!(is_rect(&[[-21.5, 0.0], [22.0, 0.0], [22.0, 55.0], [22.0, 110.0], [-22.0, 110.0], [-22.0, 0.5]], a, c));
+        let oval: Vec<V2> = (0..16).map(|i| {
+            let t = i as f64 / 16.0 * std::f64::consts::TAU;
+            [22.0 * t.cos(), 55.0 + 55.0 * t.sin()]
+        }).collect();
+        assert!(!is_rect(&oval, a, c));
+        let arch = [a, [c[0], a[1]], [c[0], 88.0], [11.0, 107.0], [0.0, 110.0], [-11.0, 107.0], [a[0], 88.0]];
+        assert!(!is_rect(&arch, a, c));
     }
 
     #[test]

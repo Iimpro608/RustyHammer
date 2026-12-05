@@ -1154,25 +1154,33 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
             "Размер проёма"
         }
     };
-    recut_with(&w, holes, (!matches!(edit, Edit::Fill)).then_some(k), label)
+    let changed: &[usize] = if matches!(edit, Edit::Fill) { &[] } else { &[k] };
+    recut_with(&w, holes, changed, label)
 }
 
-/// Hole `k` of the wall `id` belongs to becomes `hole` (u, v on the same wall), whatever its shape was.
-pub fn plan_replace(b: &Brushes, ed: &Editor, id: u64, k: usize, hole: Vec<V2>, label: &'static str) -> Result<Plan, String> {
+/// Holes of the wall `id` belongs to, each `(k, hole)` taking the new outline (u, v on the same wall) whatever
+/// its shape was. The wall is cut once for all of them, so a hole may take the place another is leaving.
+pub fn plan_replace_all(b: &Brushes, ed: &Editor, id: u64, moved: Vec<(usize, Vec<V2>)>, label: &'static str) -> Result<Plan, String> {
     let w = wall_of(b, ed, id).ok_or("У этого блока нет проёмов, которые можно править")?;
     if w.frame.shift() >= 0.5 {
         return Err(SKEW.into());
     }
     let mut holes = w.holes.clone();
-    *holes.get_mut(k).ok_or(format!("нет проёма {}", k + 1))? = hole;
-    recut_with(&w, holes, Some(k), label)
+    let mut changed = Vec::with_capacity(moved.len());
+    for (k, hole) in moved {
+        *holes.get_mut(k).ok_or(format!("нет проёма {}", k + 1))? = hole;
+        changed.push(k);
+    }
+    recut_with(&w, holes, &changed, label)
 }
 
-/// The wall cut again with `holes`; `changed` is the one just made or moved, checked to fit first.
-fn recut_with(w: &CutWall, mut holes: Vec<Vec<V2>>, changed: Option<usize>, label: &'static str) -> Result<Plan, String> {
-    if let Some(k) = changed {
+/// The wall cut again with `holes`; `changed` are the ones just made or moved, checked to fit first.
+fn recut_with(w: &CutWall, mut holes: Vec<Vec<V2>>, changed: &[usize], label: &'static str) -> Result<Plan, String> {
+    for &k in changed {
         holes[k] = w.frame.fit(&holes[k]).ok_or(ANGLED)?;
         fits(&w.outline, w.bottom, &holes[k])?;
+    }
+    for &k in changed {
         for (j, g) in holes.iter().enumerate() {
             if j != k && apart(&holes[k], g) < 2.0 {
                 return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного сплошного".into());

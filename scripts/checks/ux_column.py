@@ -110,6 +110,17 @@ def column(code, mode):
     e.check(inside(col, screen), f'{mode} «{code}»: the column {col} lies inside the window {win}')
     e.check(strip is not None and col[0] >= strip[2] - TOL, f'{mode} «{code}»: the column {col} is right of the strip {strip}')
     e.shot(f'col_{MAP}_{mode}_{code}')
+    # the middle of the view stays the world's: the column ends left of it, and the pointer there is over no panel
+    view = rects().get('view')
+    if view:
+        mid = [(view[0] + view[2]) / 2, (view[1] + view[3]) / 2]
+        e.check(col[2] < mid[0], f'{mode} «{code}»: the column {col} ends left of the middle of the view {mid}')
+        e.inp({'move': mid}, {'wait': 3}, frames=3)
+        if not e.check(not ui().get('over_ui'), f'{mode} «{code}»: the pointer in the middle of the view is over the world, not a panel'):
+            e.shot(f'col_{MAP}_{mode}_{code}_mid')
+        # a tool of the group in hand folds the column while the pointer is away: back on the tile it opens again
+        e.inp({'move': centre(tile)}, {'wait': 3}, frames=4)
+        col = e.mark(f'group:row:{code}') or col
     # a window of 1280×800 or more: the choice of a tool needs no scrolling, whatever stands in the corner
     first = rects()
     unseen = [n for _, n in tools if first.get(f'tool:{n}') is None or not inside(first[f'tool:{n}'], col)]
@@ -232,15 +243,22 @@ e.check(bool(f), f'the pointer over the view: the column and the side panel fade
 if f:
     e.check(min((f.get('away') or {}).get('tools') or 0, (f.get('away') or {}).get('side') or 0) >= (f.get('delay') or 1.0), f'faded only after the delay, by the editor clock ({f.get("away")})')
 e.shot('fade_away')
-# a click on a faded line still takes its tool
-r = rects().get('tool:Комната')
-if r:
+# away from the pointer, with a tool of the group in hand, the faded column is folded to that tool's line; the
+# pointer on it brings the column up whole, and a click on a line takes its tool
+folded = rects().get('group:row:build')
+e.check(bool(folded) and folded[3] - folded[1] < 60, f'faded and away, the column is folded to one line ({folded})')
+if folded:
+    e.inp({'move': centre(folded)}, {'wait': 3}, frames=4)
+r = until(lambda: rects().get('tool:Комната'), 3)
+if e.check(bool(r), 'the pointer on the folded line opens the column again'):
     e.click(centre(r), frames=4)
-    e.check(until(lambda: ui().get('tool_row') == 'build.room', 3), f'a click on a faded line takes its tool ({ui().get("tool_row")})')
+    e.check(until(lambda: ui().get('tool_row') == 'build.room', 3), f'a click on a line takes its tool ({ui().get("tool_row")})')
     f = fade()
     e.check(f.get('tools') == 1, f'and the column is up while the pointer is on it ({f})')
 e.inp({'move': away()}, frames=2)
 until(lambda: fade().get('tools') == low, FADED_AFTER + 2)
+# away from the pointer the column has folded to the line of the tool in hand
+col = rects().get('group:row:build') or col
 e.inp({'move': centre(col)}, frames=1)
 f = fade()
 e.check(f.get('tools') == 1, f'the pointer back on the column: opaque at once ({f})')

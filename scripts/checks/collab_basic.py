@@ -275,6 +275,8 @@ os.makedirs(W + '/bin')
 os.makedirs(SHOTS)
 shutil.copy2(BUILT, EXE)
 make_map()
+# both editors' GPU slots at once: taken one by one, two such checks each hold one and wait for the other
+ownport.reserve(2, 'collab_basic')
 print('cpu free:', subprocess.run(['powershell', '-NoProfile', '-File', 'C:/Users/user/Desktop/RustyHammer/qa_cmp/tools/cpu_free.ps1'], capture_output=True, text=True).stdout.strip())
 
 SERVER = Server()

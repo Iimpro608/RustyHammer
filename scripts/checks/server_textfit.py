@@ -42,7 +42,7 @@ def menu(ed, item):
     ed.click(item)
 
 
-L.init('srv_fit')
+L.init('srv_fit', editors=1)
 S.SB = L.W
 F = S.Folder('server', S.vmf([S.lamp(10, '0 0 64', 'fonar')]), map_name='dvor')
 F.start()

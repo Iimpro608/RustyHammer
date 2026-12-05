@@ -19,11 +19,8 @@ def undo_labels(e):
 
 
 def take(L, name):
-    if not L.rects().get(name):
-        if not L.rects().get('group:more:build'):
-            L.click('group:build', frames=6)
-        L.click('group:more:build', frames=6)
-    L.click(name)
+    # a pointed tool opens «Остальные» by itself; «Остальные» is clicked only when the tool is still not there
+    L.take(name, 'build')
 
 
 L = Lesson('blockwork')

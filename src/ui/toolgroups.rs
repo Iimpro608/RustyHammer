@@ -480,6 +480,10 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     } else {
         (all.clone(), Vec::new())
     };
+    // a lesson step pointing at a tool «Простой» keeps under «Остальные» opens them, as the work mode strip does
+    if !g.more && back.iter().any(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))) {
+        g.more = true;
+    }
     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
     let mut items: Vec<Item> = Vec::new();
     for (i, d) in shown.iter().enumerate() {

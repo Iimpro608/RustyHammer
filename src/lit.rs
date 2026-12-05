@@ -73,15 +73,24 @@ pub struct SkyGrid {
 }
 
 impl SkyGrid {
-    /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`.
-    pub fn open(&self, p: Vec3) -> f32 {
+    /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`. `up` is the surface normal's up part:
+    /// see `sky_slack`.
+    pub fn open(&self, p: Vec3, up: f32) -> f32 {
         let gx = ((p.x - self.x0) / SKY_CELL).floor();
         let gz = ((p.z - self.z0) / SKY_CELL).floor();
         if gx < 0.0 || gz < 0.0 || gx >= self.w as f32 || gz >= self.h as f32 {
             return 1.0;
         }
-        if p.y < self.top[gz as usize * self.w + gx as usize] - 24.0 { 0.0 } else { 1.0 }
+        if p.y < self.top[gz as usize * self.w + gx as usize] - sky_slack(up) { 0.0 } else { 1.0 }
     }
+}
+
+/// How far under a cell's highest surface a point must be to count as covered. Ground and floors need room for
+/// the bumps of the cell they lie in. A wall must not get that much: a built ceiling's top is one unit under the
+/// wall tops and its underside nine, and 24 would light a band of every inner wall right under the ceiling.
+/// Kept in step with wf.wgsl `sky_open`.
+pub fn sky_slack(up: f32) -> f32 {
+    4.0 + 20.0 * up.abs().min(1.0)
 }
 
 #[derive(Default, Clone)]

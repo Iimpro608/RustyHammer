@@ -69,7 +69,7 @@ impl Sampler {
     /// The fast view's light, with the moon and every light traced against world brushes instead of shadow maps.
     fn fast(&self, p: Vec3, n: Vec3) -> Vec3 {
         let ns = Vec3::new(n.x, -n.z, n.y);
-        let open = self.sky.as_ref().map(|s| s.open(p + n * 64.0)).unwrap_or(1.0);
+        let open = self.sky.as_ref().map(|s| s.open(p + n * 64.0, n.y)).unwrap_or(1.0);
         let o = p + n;
         let mut light = Vec3::ZERO;
         if let Some(s) = &self.sun {
@@ -114,7 +114,7 @@ impl Sampler {
         let c = feet + Vec3::Y * CHEST;
         let m = |d: f32| (d * 0.01905).round().max(1.0) as i64;
         let mut parts: Vec<String> = Vec::new();
-        let covered = self.sky.as_ref().is_some_and(|s| s.open(c) <= 0.0);
+        let covered = self.sky.as_ref().is_some_and(|s| s.open(c, 1.0) <= 0.0);
         if covered {
             parts.push("над головой крыша: луна и небо сюда не светят".into());
         } else if let Some(s) = &self.sun {

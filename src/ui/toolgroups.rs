@@ -254,6 +254,10 @@ pub struct Groups {
     pub mode_req: Option<&'static str>,
     /// In «Простой», the last tool taken from behind «…» stays as an extra tile after the first five.
     pub extra: HashMap<Group, &'static str>,
+    /// The group whose column folds to the tool in hand while the pointer is away (as of last frame).
+    folded: Option<Group>,
+    /// A press on the tile of a folded column opened it: it stays open until another tool is taken.
+    unfold: Option<Group>,
 }
 
 impl Groups {
@@ -269,6 +273,7 @@ impl Groups {
         if d.map(|d| d.id) != self.held_id {
             self.held_id = d.map(|d| d.id);
             self.more = false;
+            self.unfold = None;
         }
         if now != self.held {
             if now.is_some() {
@@ -281,8 +286,13 @@ impl Groups {
         }
     }
 
-    /// A press on a group's tile or key: opens it and takes its last tool, or closes it when open.
+    /// A press on a group's tile or key: opens it and takes its last tool, opens its column folded to the tool in
+    /// hand, or closes it when open.
     pub fn press(&mut self, g: Group, run: &mut Vec<Cmd>) {
+        if self.open == Some(g) && self.folded == Some(g) {
+            self.unfold = Some(g);
+            return;
+        }
         // the light bar kept on screen alone is not an open row: a press opens «Свет»
         if self.open == Some(g) {
             self.open = None;
@@ -453,6 +463,7 @@ fn line(ui: &mut egui::Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, ac
 pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, alpha: f32, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
+    g.folded = None;
     g.light_float = g.open.is_none() && g.light_pin;
     if g.light_float {
         return None;
@@ -484,19 +495,21 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     } else {
         (all.clone(), Vec::new())
     };
-    // a lesson step pointing at a tool «Простой» keeps under «Остальные» opens them, as the work mode strip does
-    if !g.more && back.iter().any(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))) {
-        g.more = true;
-    }
+    let held_here = holding(tool, mode).filter(|h| h.group == open);
+    // a lesson step that names a tool of the group points at its line, or at «Остальные» when it is behind it
+    // (opened for it, the long list would scroll the line out of sight under the keys at 1.25)
+    let named = all.iter().find(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))).copied();
     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
     // a tool of the group in hand: the column folds to that tool's line and opens again while the pointer is on
-    // it or on the tile, or a lesson step points at a tool of the group
-    let held_here = holding(tool, mode).filter(|h| h.group == open);
+    // it or on the tile, after a press on the tile, or while a lesson step names a tool of the group
     let near = |r: Option<egui::Rect>| r.zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.expand(6.0).contains(p));
     // a drag begun in the view does not open it on its way past; a press begun on it keeps it as it is
     let free = !ctx.input(|i| i.pointer.any_down()) || ctx.egui_is_using_pointer();
     let peek = free && (near(ctx.memory(|m| m.area_rect(egui::Id::new("tool_group_row")))) || near(Some(tile)));
-    let folded = held_here.filter(|_| !peek && !all.iter().any(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))));
+    let folds = held_here.filter(|_| named.is_none() && g.unfold != Some(open));
+    // the pointer on the tile opens it already: a press there has to know it folds when the pointer goes
+    g.folded = folds.map(|_| open);
+    let folded = folds.filter(|_| !peek);
     let shown: Vec<&ToolDef> = match folded {
         Some(h) => vec![h],
         None => shown,
@@ -582,6 +595,10 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
                                             let cap = line_cap(d);
                                             let resp = line(ui, set, d.icon, d.label, &tip, held == Some(d.id), ready || d.always, col_w, lh, cap.as_ref());
                                             theme::mark(ui.ctx(), format!("tool:{}", d.label), resp.rect);
+                                            // the line a lesson step points at is brought into sight in a scrolling column
+                                            if scroll && named.is_some_and(|n| n.id == d.id) {
+                                                resp.scroll_to_me(Some(egui::Align::Center));
+                                            }
                                             if resp.clicked() {
                                                 run.push(d.cmd);
                                                 g.mode_req = d.mode;

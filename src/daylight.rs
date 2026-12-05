@@ -32,6 +32,8 @@ pub fn toggle(world: &mut World) {
     let mut s = world.resource_mut::<Settings>();
     s.daylight = !even;
     s.daylight_hint_seen = true;
+    // a light chosen here answers the corner's offer too, also when the corner card is away for lack of room
+    s.game_view_hint_seen = true;
 }
 
 /// The map's own light leaves the scene dark: the sun or moon of light_environment is weak (night, dusk,
@@ -99,17 +101,25 @@ fn switch(
     let id = egui::Id::new("daylight");
     let mut bottom = view.bottom() - 10.0;
     let mine = ctx.memory(|m| m.area_rect(id));
+    // the first frame it shows it has no size yet: the width it takes with the offer under it
+    let me_w = mine.map_or(280.0, |r| r.width());
+    let mut others = Vec::new();
+    let mut tiles = false;
     for (other, order) in BELOW {
         let oid = egui::Id::new(other);
         let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(order, oid)), m.area_rect(oid)));
-        // the first frame it shows it has no size yet: the width it takes with the offer under it
-        let me_w = mine.map_or(280.0, |r| r.width());
         if let (true, Some(r)) = (shown, r) {
+            tiles |= other == "starter_tiles";
+            // the keys fold to their title line when this card needs the room: counted as folded, or the two would
+            // take turns, each judging by the other's last frame
+            others.push(if other == "keys_now" { egui::Rect::from_min_max(egui::pos2(r.left(), r.bottom() - 26.0), r.max) } else { r });
             if r.max.x > view.right() - 10.0 - me_w {
                 bottom = bottom.min(r.top() - 8.0);
             }
         }
     }
+    // «С чего начать» comes first for a newcomer: the offer and the hint wait until the tiles are put away
+    let (offer, hint) = (offer && !tiles, hint && !tiles);
     // stacked over a lesson card and the keys it climbs into the middle of a small view, onto the thing the
     // step is about: during a lesson it waits at the top right
     let (pivot, at) = if crate::lessons::pointing(&ctx) && bottom < view.bottom() - 10.0 {
@@ -117,6 +127,19 @@ fn switch(
     } else {
         (egui::Align2::RIGHT_BOTTOM, egui::pos2(view.right() - 10.0, bottom))
     };
+    // no room left above what stands at the bottom: the top right corner, and when that is taken too the corner
+    // switch stays away for now (the same switch is on the top bar), never over a panel where a click would miss
+    let (pivot, at) = match mine.map(|r| r.height()) {
+        Some(h) if pivot == egui::Align2::RIGHT_BOTTOM && bottom - h < view.top() + 10.0 => (egui::Align2::RIGHT_TOP, egui::pos2(view.right() - 10.0, view.top() + 10.0)),
+        _ => (pivot, at),
+    };
+    if pivot == egui::Align2::RIGHT_TOP {
+        let h = mine.map_or(40.0, |r| r.height());
+        let spot = egui::Rect::from_min_size(egui::pos2(view.right() - 10.0 - me_w, view.top() + 10.0), egui::vec2(me_w, h));
+        if others.iter().any(|r| r.intersects(spot)) {
+            return Ok(());
+        }
+    }
     let card = egui::Area::new(id)
         .order(egui::Order::Middle)
         .pivot(pivot)

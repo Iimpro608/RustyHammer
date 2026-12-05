@@ -153,6 +153,10 @@ pub struct ModelInfo {
     /// Share of the triangles in leaf-card sized loose pieces (model::card_share).
     pub card_share: f32,
     pub error: Option<String>,
+    /// The texture table: the name as the MDL stores it, and the material the game finds for it (empty: none).
+    pub textures: Vec<(String, String)>,
+    /// Per part (in the order of `ModelEntry::parts`), its texture index in each skin family.
+    pub part_tex: Vec<Vec<usize>>,
 }
 
 pub struct ModelEntry {
@@ -939,6 +943,8 @@ pub fn build_assets(
                 let mut tris = Vec::new();
                 // the lowest top of any face that looks up: a floor ornament or a rug has one at its very bottom
                 let mut up_face = f32::MAX;
+                let textures: Vec<(String, String)> = m.textures.iter().map(|(n, c)| (n.clone(), c.iter().find(|c| vfs.exists(&material::vmt_path(c))).map(|c| normalize(c)).unwrap_or_default())).collect();
+                let part_tex: Vec<Vec<usize>> = m.meshes.iter().map(|sm| sm.tex.clone()).collect();
                 for sm in m.meshes {
                     let mats: Vec<String> = sm.materials.iter().map(|c| choice.get(c).cloned().unwrap_or_default()).collect();
                     let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
@@ -963,7 +969,7 @@ pub fn build_assets(
                     hi = Vec3::ZERO;
                 }
                 let rest_lift = crate::ground::rest_lift(up_face - lo.y);
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None, textures, part_tex };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -985,6 +991,8 @@ pub fn build_assets(
                     card_share: 0.0,
                     rest_lift: 0.0,
                     error: Some(msg.clone()),
+                    textures: vec![],
+                    part_tex: vec![],
                 };
                 (path, ModelEntry { parts: vec![(cube, vec![MISSING_MODEL_MAT.to_string()])], info, bvh }, Some(msg))
             }

@@ -167,6 +167,7 @@ pub fn on_exit(world: &mut World) {
 /// The open map is about to be replaced or closed: a fall still running is dropped without writing anything.
 pub fn map_replaced(world: &mut World) {
     MAP.fetch_add(1, Ordering::Relaxed);
+    crate::groundsize::map_replaced(world);
     if let Some(mut d) = world.get_resource_mut::<Dropping>() {
         if d.run.take().is_some() {
             d.last = Some(json!({"cancelled": true, "map_closed": true}));

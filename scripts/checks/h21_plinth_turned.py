@@ -69,7 +69,7 @@ try:
     ed.click('group:build') if ed.rect('tool:Стена') is None else None
     ed.click('tool:Стена')
     ed.click('seg:Комната')
-    ed.house(op='settings', plinth=True)
+    ed.house(op='settings', plinth=True, plinth_out=True)
 
     # 1. a turned room
     A, B = (-512, -320), (-256, -128)

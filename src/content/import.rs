@@ -82,6 +82,8 @@ pub struct MdlHead {
     pub hi: [f32; 3],
     /// Candidate materials (paths under materials/, no extension), one list per texture.
     pub textures: Vec<Vec<String>>,
+    /// The texture names as stored (lower case, forward slashes), in table order.
+    pub names: Vec<String>,
 }
 
 fn cstr(b: &[u8], at: usize) -> String {
@@ -129,14 +131,16 @@ pub fn mdl_head(b: &[u8]) -> Result<MdlHead, String> {
         dirs.push(String::new());
     }
     let mut textures = Vec::new();
+    let mut names = Vec::new();
     for k in 0..nt.clamp(0, 256) as usize {
         let at = ti as usize + k * 64;
         let Some(o) = i32_at(b, at) else { break };
         let t = normalize(&cstr(b, at + o as usize));
+        names.push(t.clone());
         let t = t.trim_end_matches(".vmt").to_string();
         textures.push(dirs.iter().map(|d| if d.is_empty() || d.ends_with('/') { format!("{d}{t}") } else { format!("{d}/{t}") }).collect());
     }
-    Ok(MdlHead { path, static_prop: flags & 0x10 != 0, lo, hi, textures })
+    Ok(MdlHead { path, static_prop: flags & 0x10 != 0, lo, hi, textures, names })
 }
 
 // ------------------------------------------------------------------------------------------ .vmt textures

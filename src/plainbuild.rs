@@ -1981,7 +1981,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         .map_err(|e| e.to_string());
     spawned?;
     let mut b = world.resource_mut::<BuildUi>();
-    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state });
+    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state, nav: crate::buildnav::Step::asked(req.nav.unwrap_or(false), &mode) });
     b.dialog = false;
     b.show_job = true;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))

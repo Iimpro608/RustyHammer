@@ -8615,6 +8615,26 @@
 "Прозрачные панели": "See-through panels",
 "Делать панели полупрозрачными, когда курсор не на них: так они не заслоняют карту": "Make the panels see-through while the pointer is away from them, so they don’t hide the map",
 "прозрачность панели прозрачные мешают закрывают": "transparency panels see-through transparent in the way cover hide",
-"грубо": "rough"
+"грубо": "rough",
+"Сейчас собирается навигация — дождитесь её или остановите, потом соберите карту.": "Navigation is being built right now — wait for it or stop it, then build the map.",
+"Сборка отменена — навигация не собиралась.": "The build was cancelled — navigation was not built.",
+"Карта не собралась — навигация не собиралась.": "The map did not build — navigation was not built.",
+"чтобы ходили боты и NPC": "so bots and NPCs can walk",
+"После карты, обычно от 10 секунд до минуты. Файл .nav ляжет рядом с картой и в игру вместе с ней.": "After the map, usually 10 seconds to a minute. The .nav file goes next to the map, and into the game with it.",
+"Для «Области» навигация не собирается: ботам нужна вся карта, а область — только кусок для быстрого взгляда.": "Navigation is not built for “Area”: bots need the whole map, and an area is only a piece for a quick look.",
+"Чтобы боты и NPC ходили по карте. После карты программа NavGen соберёт файл навигации (.nav) — обычно от 10 секунд до минуты; он ляжет рядом с картой и в игру вместе с ней.": "So bots and NPCs can walk around the map. After the map, the NavGen program builds the navigation file (.nav) — usually 10 seconds to a minute; it goes next to the map, and into the game with it.",
+"ждёт карту": "waiting for the map",
+"идёт": "running",
+"не удалась": "failed",
+"не собиралась": "not built",
+"Навигация": "Navigation",
+"Карта собрана и в порядке, а навигацию собрать не вышло. {}": "The map is built and fine, but the navigation could not be built. {0}",
+"Навигация для ботов: областей — {}, переходов между ними — {}. Файл: {}.": "Navigation for bots: {0} areas, {1} links between them. File: {2}.",
+"Навигация положена и в игру, рядом с картой.": "The navigation was also put into the game, next to the map.",
+"В игре ({}) лежит другая сборка этой карты — навигация туда не положена.": "The game ({0}) holds another build of this map — the navigation was not put there.",
+"Что с этим сделать — «Оптимизация» → «Навигация для ботов»: там у строк есть кнопки.": "What to do about it — “Optimize” → “Navigation for bots”: the lines there have buttons.",
+"Нужна программа NavGen, а её на этом компьютере нет. Укажите, где лежит NavGen.exe: «Настройки» → «Игра и папки» → «Программа NavGen».": "This needs the NavGen program, and it is not on this computer. Give the path to NavGen.exe: “Settings” → “Game and folders” → “NavGen program”.",
+"Программы NavGen нет там, где указано: {}. Исправьте путь: «Настройки» → «Игра и папки» → «Программа NavGen».": "NavGen is not where it is set to be: {0}. Fix the path: “Settings” → “Game and folders” → “NavGen program”.",
+"Собрать навигацию: пути для ботов и NPC вместе с картой": "Build navigation: paths for bots and NPCs along with the map"
 }
 }

@@ -71,6 +71,9 @@ pub struct CompileReq {
     /// Idle priority on half the cores: slower, the computer stays usable.
     #[serde(default)]
     pub gentle: Option<bool>,
+    /// NavGen makes the map's .nav after a good build (not for «Область»).
+    #[serde(default)]
+    pub nav: Option<bool>,
 }
 
 #[derive(Default, Debug)]
@@ -148,6 +151,7 @@ pub struct Job {
     pub launch: bool,
     pub launched: Option<String>,
     pub state: Arc<Mutex<JobState>>,
+    pub nav: crate::buildnav::Step,
 }
 
 impl Job {
@@ -178,11 +182,14 @@ pub struct BuildUi {
     pub plain: bool,
     /// Why the last «Собрать» of the open dialog did not start.
     pub refused: Option<String>,
+    /// «Собрать навигацию», and why it cannot be ticked here (no NavGen).
+    pub nav: bool,
+    pub nav_off: Option<String>,
 }
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None }
     }
 }
 
@@ -232,7 +239,8 @@ fn open_requests(mut b: ResMut<BuildUi>, mut actions: ResMut<Actions>) {
 fn after_finish(mut b: ResMut<BuildUi>, paths: Res<crate::AppPaths>) {
     let mut gmod = paths.0.gmod.clone();
     let Some(job) = b.job.as_mut() else { return };
-    if !job.launch || job.launched.is_some() {
+    // the game reads the .nav when the map loads: it opens once the navigation is done
+    if !job.launch || job.launched.is_some() || job.nav.pending() {
         return;
     }
     let st = job.state.lock().unwrap();
@@ -471,6 +479,10 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
         return Err("a build is already running".into());
     }
+    // NavGen reads the built map: a new build would replace the file under it
+    if crate::opt::nav::with(|n| n.running.is_some()) {
+        return Err("Сейчас собирается навигация — дождитесь её или остановите, потом соберите карту.".into());
+    }
     let mut mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if !MODES.iter().any(|m| m.0 == mode) {
         return Err(format!("mode: draft, area, full (not {mode})"));
@@ -569,7 +581,7 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
         });
     }
     let mut b = world.resource_mut::<BuildUi>();
-    b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state });
+    b.job = Some(Job { mode: mode.clone(), pid, started: Instant::now(), launch, launched: None, state, nav: crate::buildnav::Step::asked(req.nav.unwrap_or(false), &mode) });
     b.dialog = false;
     b.show_job = true;
     Ok(json!({"started": true, "mode": mode, "install": install, "launch": launch, "gentle": gentle, "box": area.map(|a| a.0), "spawn": area.map(|a| a.1)}))
@@ -695,7 +707,7 @@ fn status_json(b: &BuildUi) -> Value {
             "why": s.why, "stages": s.stages, "current": s.current, "done": s.done,
             "step": s.step.iter().map(|(k, (st, p))| (k.clone(), json!({"step": st, "pct": p}))).collect::<serde_json::Map<_, _>>(),
             "estimate": s.estimate, "error": s.error, "finished": s.finished, "area": s.area, "pak": s.pak, "notes": s.notes, "lost": s.lost, "reused": s.reused,
-            "launched": j.launched, "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
+            "launched": j.launched, "nav": crate::buildnav::json(&j.nav), "last_lines": s.lines.iter().rev().take(8).rev().collect::<Vec<_>>(),
             "shown": {
                 "header_tail": header_tail(&s, j.started.elapsed().as_secs_f64(), s.exit.is_none()),
                 "running": s.current.as_ref().filter(|_| s.exit.is_none()).map(|c| running_words(&s, c).0),
@@ -704,7 +716,7 @@ fn status_json(b: &BuildUi) -> Value {
             },
         })
     });
-    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "plan": plan, "job": job})
+    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "nav": b.nav, "nav_off": b.nav_off, "plan": plan, "job": job})
 }
 
 /// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),
@@ -956,6 +968,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         let r = ui.checkbox(&mut b.gentle, "Щадящий режим");
         theme::mark(ui.ctx(), "build:gentle", r.rect);
         r.on_hover_text("Сборка идёт в фоне на половине ядер: компьютером можно пользоваться, но собирается в несколько раз дольше.");
+        crate::buildnav::row(ui, b, icons);
         over = crate::limits::over_now();
         if !over.is_empty() {
             ui.colored_label(theme::ERROR, format!("Уже переполнено: {}. Сборка, скорее всего, не пройдёт.", over.join(", ")));
@@ -994,7 +1007,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
         }
     });
     if go {
-        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch && b.install, "gentle": b.gentle});
+        let mut v = json!({"cmd": "compile", "op": "start", "mode": b.mode, "install": b.install, "launch": b.launch && b.install, "gentle": b.gentle, "nav": b.nav && b.nav_off.is_none()});
         if b.mode == "area" {
             v["around"] = json!(if b.around_selection { "selection" } else { "camera" });
             v["radius"] = json!(b.radius);
@@ -1178,6 +1191,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 ui.add(egui::ProgressBar::new(frac).desired_height(6.0).fill(theme::ACCENT));
             }
         }
+        crate::buildnav::step(ui, &job.nav, actions);
         if let Some(e) = &st.error {
             theme::rule(ui);
             let ru = e.get("ru").and_then(|x| x.as_str()).unwrap_or("Ошибка");
@@ -1289,7 +1303,7 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                     let r = ui.add(egui::Label::new(theme::dim(text)).wrap());
                     theme::mark(ui.ctx(), "job:stale", r.rect);
                 }
-                if let Some((text, warn)) = nav_words(f.get("nav")) {
+                if let Some((text, warn)) = nav_words(f.get("nav")).filter(|_| !job.nav.tells_game()) {
                     let r = ui.add(egui::Label::new(if warn { egui::RichText::new(text).color(theme::WARN).size(12.5) } else { theme::dim(text) }).wrap());
                     theme::mark(ui.ctx(), "job:nav", r.rect);
                 }

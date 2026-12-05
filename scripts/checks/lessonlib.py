@@ -412,8 +412,14 @@ class Lesson:
         e.settle(6)
         want = self.part_cam(k)
         if want:
-            p = (e.call(cmd='camera') or {}).get('pos') or [0, 0, 0]
-            e.check(math.hypot(p[0] - want[0], p[1] - want[1]) < 64, f'part {n}: the view has come to the part\'s place ({[round(x) for x in p[:2]]} vs {want[:2]})')
+            cam = e.call(cmd='camera') or {}
+            p, ang = cam.get('pos') or [0, 0, 0], cam.get('ang') or [0, 0]
+            near = math.hypot(p[0] - want[0], p[1] - want[1]) < 64
+            # a small view: the lesson stepped back or aside from the part's place, the same way facing, so the
+            # step's picture fits what is free of the card and the panels
+            want_ang = self.part_ang(k)
+            framed = bool(self.rects().get('lesson:ghost_at')) and want_ang is not None and abs(ang[0] - want_ang[0]) < 2 and abs((ang[1] - want_ang[1] + 180) % 360 - 180) < 2
+            e.check(near or framed, f'part {n}: the view has come to the part\'s place ({[round(x) for x in p[:2]]} vs {want[:2]}{", moved to fit its picture" if framed and not near else ""})')
         card = self.rects().get('lesson:card')
         cut = [c for c in ((e.ui() or {}).get('texts') or {}).get('cut') or []
                if card and card[0] - 2 <= c['box'][0] and c['box'][2] <= card[2] + 2 and card[1] - 2 <= c['box'][1] and c['box'][3] <= card[3] + 2]
@@ -433,6 +439,14 @@ class Lesson:
             return json.load(open(p, encoding='utf-8-sig'))['steps']
         except (OSError, ValueError, KeyError):
             return []
+
+    def part_ang(self, k):
+        """The angles of step k's own camera, as the lesson file has it."""
+        steps = self.steps()
+        for b in (steps[k].get('begin') or []) if k < len(steps) else []:
+            if b.get('cam'):
+                return b['cam'][1]
+        return None
 
     def pictured(self, k):
         """Step k should draw a picture on the map: its own `ghost`, or a «Показать» that places, draws or

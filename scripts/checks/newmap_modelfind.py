@@ -180,8 +180,14 @@ def props(e):
 
 
 def view_point(e, dx):
-    v = e.ui()['view_rect']
-    return [(v[0] + v[2]) / 2 + dx, (v[1] + v[3]) / 2 + 40]
+    u = e.ui()
+    v = u['view_rect']
+    p = [(v[0] + v[2]) / 2 + dx, (v[1] + v[3]) / 2 + 40]
+    # at 1.5 the light switch floats over the middle of the small view: the ground above it is clicked instead
+    s = (u.get('rects') or {}).get('daylight:switch')
+    if s and s[0] - 8 <= p[0] <= s[2] + 8 and s[1] - 8 <= p[1] <= s[3] + 8:
+        p[1] = s[1] - 40
+    return p
 
 
 def click_place(e, model, dx):

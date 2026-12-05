@@ -3062,6 +3062,9 @@ fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     if world.resource::<Actions>().build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) {
         return Err("a build is already running".into());
     }
+    if let Some(why) = crate::buildnav::busy(world) {
+        return Err(why.into());
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let (python, script) = (paths.python.clone(), paths.edits_py.clone());

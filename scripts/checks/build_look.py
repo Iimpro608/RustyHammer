@@ -2,6 +2,7 @@
 the right button held and W pressed, and the next click ends the wall where it was started; a room being pulled
 survives a look round and the wheel moves the view nearer while the left button is still down, and the release builds
 the room; a plain right click steps back (the chain or the drag goes, nothing is built), a second one leaves the tool.
+A block pulled with «Блок» survives a look round too, and the release builds it from the press to the release.
 The keys panel says so. With «Двигаться, пока ставишь» off a right press drops a drag at once, as it always did.
 
 usage: build_look.py   env BL_SB (sandbox), BL_EXE (editor), BL_SCALE (UI scale), BL_FULL=1 («Полный»),
@@ -171,6 +172,46 @@ try:
         e.call(cmd='settings', set={'move_while_placing': True})
     else:
         print('   settings move_while_placing not settable through the port:', why)
+
+    # ------------------------------------------------------------------ a block pulled, a look round, the release builds it
+    e.key('Escape')
+    e.key('Escape')
+    home()
+    if not e.rect('tool:Блок'):
+        e.click('group:build', frames=6)
+    if not e.rect('tool:Блок') and e.rect('group:more:build'):
+        e.click('group:more:build', frames=6)
+    e.click('tool:Блок', frames=6)
+    check(e.ui().get('tool') == 'Block', f'«Блок» is taken ({e.ui().get("tool")})')
+    # the first press may tip a flat view; the camera is set again after it
+    e.settle(6)
+    home()
+    BA, BB = (-256, -192), (-64, -64)
+    a, b = px((BA[0], BA[1], Z), (BB[0], BB[1], Z))
+    ids0 = set(e.call(cmd='brush', op='info').get('ids') or [])
+    e.call(cmd='brush', op='clear')
+    mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+    e.inp({'move': a}, {'wait': 2}, {'press': 'left'}, {'drag': {'to': mid, 'frames': 8}}, {'wait': 3}, frames=3)
+    c0 = cam()
+    look()
+    c1 = cam()
+    check(c0 != c1, f'a look round during the block drag moved the view: {c0} -> {c1}')
+    print(e.shot('block_during'))
+    b2 = px((BB[0], BB[1], Z))[0]
+    e.inp({'move': b2}, {'wait': 3}, {'release': 'left'}, {'wait': 6}, frames=8)
+    e.settle(6)
+    ids = e.call(cmd='brush', op='info').get('ids') or []
+    new = [i for i in ids if i not in ids0]
+    check(len(new) == 1, f'the release builds one block: {new}')
+    if new:
+        cs = e.call(cmd='brush', op='corners', brush=new[0])['corners']
+        lo = [min(c[k] for c in cs) for k in range(3)]
+        hi = [max(c[k] for c in cs) for k in range(3)]
+        print('   block', lo, hi)
+        ok = abs(lo[0] - BA[0]) < 33 and abs(lo[1] - BA[1]) < 33 and abs(hi[0] - BB[0]) < 33 and abs(hi[1] - BB[1]) < 33 and abs(lo[2] - Z) < 17
+        check(ok, f'from the press to the release, on the ground, though the view moved between: {lo} .. {hi}')
+    print(e.shot('block_built'))
+    check(e.ui().get('tool') == 'Block', f'the tool stays ({e.ui().get("tool")})')
 
     # ------------------------------------------------------------------ placing a thing: the view moves as with no tool
     e.key('Escape')

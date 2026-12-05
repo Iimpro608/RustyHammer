@@ -2546,10 +2546,10 @@ pub fn system(
             // the largest part left is where the picture goes
             // and the open tool column, which stays up while the step names one of its tools
             let over: Vec<egui::Rect> = std::iter::once(c)
-                .chain(u.extra.marks.iter().filter(|(k, _)| {
+                .chain(u.extra.rects.iter().filter(|(k, _, _)| {
                     let k: &str = k;
                     k == "shape:card" || k == "water:card" || k.starts_with("group:row:")
-                }).map(|(_, r)| *r))
+                }).map(|(_, r, _)| *r))
                 .collect();
             let free = free_part(view.shrink(12.0), &over);
             if free.contains_rect(g) {

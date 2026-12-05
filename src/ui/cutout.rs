@@ -22,6 +22,13 @@ pub struct CutUi {
     pub last: Option<String>,
 }
 
+impl CutUi {
+    /// The hole being dragged goes; its shape and sides stay.
+    pub fn drop_held(&mut self) {
+        self.drag = None;
+    }
+}
+
 #[derive(Clone)]
 pub struct Drag {
     brush: u64,

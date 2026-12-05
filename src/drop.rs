@@ -171,6 +171,13 @@ pub fn map_replaced(world: &mut World) {
     crate::build::map_replaced(world);
     crate::ui::map_replaced(world);
     crate::erosion::map_replaced(world);
+    crate::sculpt::map_replaced(world);
+    if let Some(mut a) = world.get_resource_mut::<crate::actions::Actions>() {
+        let n = a.drop_old_map();
+        if n > 0 {
+            crate::wlog!("смена карты: отброшено действий прежней карты: {n}");
+        }
+    }
     if let Some(mut d) = world.get_resource_mut::<Dropping>() {
         if d.run.take().is_some() {
             d.last = Some(json!({"cancelled": true, "map_closed": true}));

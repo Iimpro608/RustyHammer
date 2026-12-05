@@ -51,6 +51,19 @@ pub struct RopeUi {
 }
 
 impl RopeUi {
+    /// The rope being drawn and any point or sag being dragged go; the kind and own material stay.
+    pub fn drop_held(&mut self) {
+        self.pts.clear();
+        self.on.clear();
+        self.hover = None;
+        self.enter = false;
+        self.pop = false;
+        self.last_click = None;
+        self.drag = None;
+        self.slack_drag = None;
+        self.width_edit = None;
+    }
+
     pub fn kind(&self) -> &'static rope::Kind {
         self.kind.and_then(rope::kind).unwrap_or(&rope::KINDS[0])
     }

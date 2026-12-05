@@ -917,6 +917,8 @@ pub type ActionResult = Result<Value, String>;
 pub struct Pending {
     pub action: Action,
     pub reply: Option<mpsc::Sender<ActionResult>>,
+    /// Queued by the editor's own interface, for the map open at the time; the control port's commands are not.
+    pub from_view: bool,
 }
 
 impl Pending {
@@ -1036,13 +1038,22 @@ impl Actions {
     }
 
     pub fn push(&mut self, action: Action) {
-        self.queue.push_back(Pending { action, reply: None });
+        self.queue.push_back(Pending { action, reply: None, from_view: true });
     }
 
     /// Queued like `push`, but its outcome is not shown in the status line.
     pub fn push_quiet(&mut self, action: Action) {
         let (tx, _) = mpsc::channel();
-        self.queue.push_back(Pending { action, reply: Some(tx) });
+        self.queue.push_back(Pending { action, reply: Some(tx), from_view: true });
+    }
+
+    /// Another map takes the window: what the interface asked of the old map and is still waiting behind the
+    /// load (a confirm pressed while the next map was opening) is dropped, so it cannot act on the new one by the
+    /// same ids. Commands from the control port and requests that need no map (open, tabs, settings) stay.
+    pub fn drop_old_map(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.retain(|p| !p.from_view || !p.action.needs_scene());
+        n - self.queue.len()
     }
 
     /// A picture for the start screen, taken when the scene is ready; a newer request replaces an older one.
@@ -1553,7 +1564,7 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
 
 /// An action run at once, outside the queue: a typed number written before what comes next sees the map.
 pub fn run_now(world: &mut World, action: Action) {
-    if let Some(job) = execute(world, Pending { action, reply: None }) {
+    if let Some(job) = execute(world, Pending { action, reply: None, from_view: false }) {
         let mut a = world.resource_mut::<Actions>();
         if a.job.is_none() {
             a.job = Some(job);
@@ -1738,7 +1749,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
         },
         Action::Tabs(req) => match crate::tabs::execute(world, req) {
             crate::tabs::Out::Done(r) => r,
@@ -1749,7 +1760,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
         },
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
@@ -1788,7 +1799,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     crate::heightmap::open_after_load();
                 }
                 let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
-                return execute(world, Pending { action, reply: p.reply });
+                return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
             }
             Err(e) => {
                 world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
@@ -2521,7 +2532,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         })(),
         Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
         Action::Cut => match crate::mapclip::cut(world) {
-            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply }),
+            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply, from_view: p.from_view }),
             Err(e) => Err(e),
         },
         Action::Paste { pos } => (|| {
@@ -2790,7 +2801,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         Ok(json!({"done": n, "ui": true}))
                     } else {
                         match crate::cmds::to_action(world, d.cmd) {
-                            Some(a) => return execute(world, Pending { action: a, reply: p.reply }),
+                            Some(a) => return execute(world, Pending { action: a, reply: p.reply, from_view: p.from_view }),
                             None => Ok(json!({"done": n})),
                         }
                     }
@@ -3359,7 +3370,7 @@ pub fn run_actions(world: &mut World) {
     if ready && world.resource::<Actions>().pic.is_none() {
         if let Some(action) = world.resource_mut::<Actions>().pic_req.take() {
             let (tx, _) = mpsc::channel();
-            let job = execute(world, Pending { action, reply: Some(tx) });
+            let job = execute(world, Pending { action, reply: Some(tx), from_view: false });
             world.resource_mut::<Actions>().pic = job;
         }
     }
@@ -3414,5 +3425,24 @@ pub fn run_actions(world: &mut World) {
             world.resource_mut::<Actions>().job = Some(job);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod map_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_confirm_pressed_for_the_old_map_does_not_run_on_the_new_one() {
+        let mut a = Actions::new(Duration::ZERO);
+        // «Удалить» confirmed while the next map was opening: it waits behind the load
+        a.push(Action::Delete { ids: Some(vec![12, 13]) });
+        a.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
+        let (tx, _rx) = mpsc::channel();
+        a.queue.push_back(Pending { action: Action::Delete { ids: Some(vec![12]) }, reply: Some(tx), from_view: false });
+        assert_eq!(a.drop_old_map(), 1);
+        // the tabs request needs no map, the control port's command is the check's own
+        assert_eq!(a.queue.len(), 2);
+        assert!(a.queue.iter().all(|p| !(p.from_view && matches!(p.action, Action::Delete { .. }))));
     }
 }

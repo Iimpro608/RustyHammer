@@ -641,14 +641,13 @@ fn reselect(world: &mut World, tab: &Tab) {
     let doc = &world.resource::<Editor>().doc;
     let solids: Vec<u64> = tab.solids.iter().copied().filter(|id| doc.solid(*id).is_some()).collect();
     let points: std::collections::BTreeSet<u64> = tab.points.iter().copied().filter(|id| doc.get(*id).is_some()).collect();
-    // the pick is one kind at a time: blocks (with what stands on them) or things
+    // the editor keeps one kind picked at a time (a thing picked ends a block pick, brushes::system): blocks,
+    // with the block the pick grew from and how far it reached, or things
     if !solids.is_empty() {
         let seed = tab.seed.filter(|s| solids.contains(s)).or(solids.first().copied());
         crate::brushes::select(world, solids, false, seed, tab.reach.filter(|r| *r < crate::brushes::REACH.len()));
-    }
-    // blocks and things picked together come back together
-    if !points.is_empty() {
-        world.resource_mut::<Selection>().ids.extend(points);
+    } else if !points.is_empty() {
+        world.resource_mut::<Selection>().ids = points;
     }
 }
 

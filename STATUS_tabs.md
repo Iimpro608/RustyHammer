@@ -211,17 +211,32 @@ Open (known, not fixed here):
 
 Next, in order:
 1. When editors are allowed again: build c161240, then the runs above (`scratchpad final.ps1` order).
-2. Open from the second review of the fixes (read-only, no high; medium, not fixed yet):
-   - an action already queued from A's confirm buttons («Заменить рельеф», a finished shape cut) runs after B
-     loads (`disp_new.rs:585`, `ui/shapecut.rs:716`, `actions.rs:3370`) — drop the queue on a map change;
-   - on the very frame B is installed, before the tool goes back to «Выбор», Enter on a cutline, a cutout
-     release, or a held scatter / erase / foliage stroke can act on B (`ui.rs:553`, `main.rs:668`); a sculpt
-     stroke released then may index B's ground with A's patch numbers and panic (`sculpt.rs:487`, `:1169`);
-   - an unfinished by-points drawing (road) stays armed: Enter on B builds it from A's points
-     (`shape.rs:2039`);
-   low: `UiState.drag` stays set after a dropped handle drag (nudge keys off until the next drag);
-   `erode_cancel` stays set after a Stop pressed just before the switch.
-3. Open, low:
+2. The second review's points are fixed by one rule (code and unit tests; not yet proved with the editor):
+   when another map is put in place (`drop::map_replaced`, from the loader before the new document goes in, and
+   on close), everything the old map holds or has waiting ends without doing anything —
+   - the hand lets go: held mouse buttons and keys are released in the input state (Ctrl, Shift, Alt stay, so
+     Ctrl+Tab, Tab goes on), so no held stroke, release or Enter of the old map reaches the new one;
+   - map edits the interface queued for the old map and still waiting behind the load (a confirm pressed while
+     the next map opened) are dropped; the control port's commands and requests without a map stay
+     (`Actions::drop_old_map`, `Pending.from_view`);
+   - «Выбор» in hand, and every tool drops its unfinished gesture: cut line and bevel, hole, shape outline,
+     block outline, figure, text, rope, ladder, decal, wire pick, road / path by points (`ShapeDraw`), the
+     scatter / erase stroke and its tally, the sculpt stroke record, the area to populate, `UiState.drag`;
+   - the ground follow-up reads only patch numbers the ground has (`sculpt::follow_ground`);
+   - erosion's stop flag is cleared with the pass.
+   Tests: `a_confirm_pressed_for_the_old_map_does_not_run_on_the_new_one`, `the_hand_lets_go_of_the_old_map_but_ctrl_stays_down`,
+   `unfinished_lines_cuts_and_roads_of_the_old_map_are_dropped`, `a_stroke_held_over_a_map_change_is_forgotten`,
+   `the_old_grounds_patch_numbers_are_not_read_on_new_ground`, `a_stop_pressed_for_the_old_erosion_does_not_stop_the_next_maps_first`.
+   `cargo test --workspace` 799 ok / 0 failed.
+   To prove with the editor after the pause: `tabs_drag` again, plus a walk with a cut line, a road by points
+   and a held scatter stroke through Ctrl+Tab.
+- The lost video device in `tabs_state` 1.25 «Полный» (21:44): the editor started at 21:44:40 after waiting
+  2520 s for a slot, opened the small test map B at 21:44:42 and lost the device at 21:44:45, before the check's
+  first input («СБОЙ видеокарты: DeviceLost Device is lost», bevy «Caught DeviceLost error: Unknown»). The log
+  has no video memory figures (only the adapter: RTX 5070 Ti, driver 621.01, Vulkan). Editors on the machine
+  just before the slot was given: three (a `ux_column` 1.25 of this branch, a `lessons3` lesson check, a
+  `wfcollab` editor), one of them leaving to free the slot; other executors' runs were starting and stopping
+  around it. If it happens again after the pause, it is a finding of its own.3. Open, low:
    - the context menu over a card shows the card through it (from the panels merge, not tabs);
    - the model material card's picture and shader note are cached by material name across projects;
      `groundsel` keeps `lay` and `last_click` across maps; a viewer's dry ground preview may write a project

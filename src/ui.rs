@@ -171,22 +171,56 @@ enum Tab {
     Opt,
 }
 
-/// What is held or waits for an answer when another map takes the window (Ctrl+Tab, a tab click) belongs to the
-/// old map: the new one may have blocks and things with the same ids, so it all ends without doing anything —
-/// drags and presses, a ramp's first point, the question about deleting many things, a drawing of new water
-/// or ground waiting for its drag or its question.
+/// Everything the old map holds or has waiting ends without doing anything when another map takes the window
+/// (Ctrl+Tab, a tab click, a close), before the new one is in place: the new map may have blocks, things and
+/// ground patches with the same ids and numbers.
+/// - The hand lets go: every mouse button and key held is released in the input state, so no press, release,
+///   held stroke or Enter of the old map reaches the new one; the next press is a new one.
+/// - «Выбор» goes in hand, and each tool drops its unfinished gesture: drags and presses, a cut line, a hole, a
+///   shape outline, a block outline, a figure or text not made yet, a rope, ladder or decal under way, a road
+///   by points, a wire being picked, a ramp's first point, the scatter / erase stroke, an area to populate.
+/// - Questions about the old map go: deleting many things, new water or ground waiting for its drag or answer.
 pub fn map_replaced(world: &mut World) {
+    if let Some(mut m) = world.get_resource_mut::<ButtonInput<MouseButton>>() {
+        m.reset_all();
+    }
+    if let Some(mut k) = world.get_resource_mut::<ButtonInput<KeyCode>>() {
+        let held: Vec<KeyCode> = k.get_pressed().chain(k.get_just_pressed()).chain(k.get_just_released()).copied().collect();
+        for key in held {
+            // Ctrl stays down: Ctrl+Tab, Tab again goes one tab further
+            if !is_modifier(key) {
+                k.reset(key);
+            }
+        }
+    }
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        let u = &mut *u;
+        u.drop_tool();
         u.grips.drag = None;
         u.hd.drop_held();
-        u.rope.drag = None;
-        u.rope.slack_drag = None;
+        u.drag = None;
         u.press = None;
+        u.stroke = None;
         u.terrain.ramp_a = None;
         u.extra.confirm_delete = None;
+        u.rope.drop_held();
+        u.cutl.drop_held();
+        u.bevel.drop_held();
+        u.cut.drop_held();
+        u.shape.drop_held();
+        u.outline.drop_held();
+        u.fig.drop_held();
+        u.text.drop_held();
+        u.ladder.drop_held();
+        u.decal.drop_held();
+        u.mech.drop_held();
+        u.populate = None;
     }
     if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
-        s.edit.drag = None;
+        s.drop_held();
+    }
+    if let Some(mut t) = world.get_resource_mut::<crate::foliage::StrokeTally>() {
+        *t = Default::default();
     }
     if let Some(mut w) = world.get_resource_mut::<crate::water::WaterDraw>() {
         w.armed = false;
@@ -4889,6 +4923,13 @@ fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)
     world.resource_mut::<Actions>().push(a);
 }
 
+fn is_modifier(k: KeyCode) -> bool {
+    matches!(
+        k,
+        KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::AltLeft | KeyCode::AltRight | KeyCode::SuperLeft | KeyCode::SuperRight
+    )
+}
+
 #[cfg(test)]
 mod map_change_tests {
     use super::*;
@@ -4910,5 +4951,78 @@ mod map_change_tests {
         assert!(u.press.is_none() && u.extra.confirm_delete.is_none());
         let d = w.resource::<crate::water::WaterDraw>();
         assert!(!d.armed && d.start.is_none());
+    }
+
+    #[test]
+    fn the_hand_lets_go_of_the_old_map_but_ctrl_stays_down() {
+        let mut w = World::new();
+        w.insert_resource(UiState::new());
+        let mut m = ButtonInput::<MouseButton>::default();
+        m.press(MouseButton::Left);
+        w.insert_resource(m);
+        let mut k = ButtonInput::<KeyCode>::default();
+        k.press(KeyCode::ControlLeft);
+        k.press(KeyCode::Enter);
+        w.insert_resource(k);
+        map_replaced(&mut w);
+        let m = w.resource::<ButtonInput<MouseButton>>();
+        // a stroke held through the switch is neither held nor let go on the new map
+        assert!(!m.pressed(MouseButton::Left) && !m.just_released(MouseButton::Left));
+        let k = w.resource::<ButtonInput<KeyCode>>();
+        assert!(!k.pressed(KeyCode::Enter) && !k.just_pressed(KeyCode::Enter));
+        assert!(k.pressed(KeyCode::ControlLeft));
+        // the button let go later says nothing either
+        let mut m = w.resource_mut::<ButtonInput<MouseButton>>();
+        m.release(MouseButton::Left);
+        assert!(!m.just_released(MouseButton::Left));
+    }
+
+    #[test]
+    fn a_stop_pressed_for_the_old_erosion_does_not_stop_the_next_maps_first() {
+        let mut w = World::new();
+        w.init_resource::<crate::erosion::Erosion>();
+        let mut u = UiState::new();
+        u.terrain.erode_cancel = true;
+        u.terrain.erode_busy = Some(0.5);
+        w.insert_resource(u);
+        crate::erosion::map_replaced(&mut w);
+        let u = w.resource::<UiState>();
+        assert!(!u.terrain.erode_cancel && u.terrain.erode_busy.is_none());
+    }
+
+    #[test]
+    fn unfinished_lines_cuts_and_roads_of_the_old_map_are_dropped() {
+        let mut w = World::new();
+        let mut u = UiState::new();
+        u.tool = Tool::Terrain;
+        u.cutl.a = Some([0.0, 0.0]);
+        u.cutl.b = Some([64.0, 0.0]);
+        u.cutl.enter = true;
+        u.shape.points = vec![[0.0, 0.0], [32.0, 0.0], [32.0, 32.0]];
+        u.shape.outline = Some(u.shape.points.clone());
+        u.outline.pts = vec![[0.0; 3], [64.0, 0.0, 0.0]];
+        u.outline.armed = true;
+        u.rope.pts = vec![[0.0; 3]];
+        u.stroke = Some((7, Vec3::ZERO));
+        u.drag = Some(true);
+        let rope_kind = Some("cable");
+        u.rope.kind = rope_kind;
+        w.insert_resource(u);
+        let mut s = crate::shape::ShapeDraw::default();
+        s.armed = true;
+        s.pts.pts = vec![[0.0; 3], [128.0, 0.0, 0.0]];
+        w.insert_resource(s);
+        map_replaced(&mut w);
+        let u = w.resource::<UiState>();
+        assert_eq!(u.tool, Tool::Select);
+        assert!(u.cutl.a.is_none() && u.cutl.b.is_none() && !u.cutl.enter);
+        assert!(u.shape.points.is_empty() && u.shape.outline.is_none());
+        assert!(u.outline.pts.is_empty() && !u.outline.armed);
+        assert!(u.rope.pts.is_empty() && u.stroke.is_none() && u.drag.is_none());
+        // what the tool is set to stays
+        assert_eq!(u.rope.kind, rope_kind);
+        // Enter on the new map has no road of the old one to build
+        let s = w.resource::<crate::shape::ShapeDraw>();
+        assert!(!s.armed && s.pts.pts.is_empty());
     }
 }

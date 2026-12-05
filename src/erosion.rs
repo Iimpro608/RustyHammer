@@ -115,6 +115,8 @@ pub fn map_replaced(world: &mut World) {
     }
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
         u.terrain.erode_busy = None;
+        // a Stop pressed for the old pass must not stop the first one on the next map
+        u.terrain.erode_cancel = false;
     }
 }
 

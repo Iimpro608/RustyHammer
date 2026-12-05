@@ -49,6 +49,15 @@ pub struct MechUi {
     count_drag: Option<(u64, &'static str, f32)>,
 }
 
+impl MechUi {
+    /// A wire being picked or chosen and a number being dragged go: they name the old map's things.
+    pub fn drop_held(&mut self) {
+        self.pick = None;
+        self.hover = None;
+        self.chosen = None;
+        self.drag = None;
+    }
+}
 /// A press on the grip at the end of the selected mechanism's way drags that end: a slide along its line, a
 /// turn on its plane (grid 8 units / 5°, Ctrl free). The release writes it as one step; Esc drops it.
 /// Returns whether the view's input was taken.

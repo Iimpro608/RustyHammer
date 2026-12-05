@@ -3632,7 +3632,9 @@ fn ui_system(
         let room = ui.available_height();
         // the plants card scrolls by itself
         let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
-        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
+        // under «Свойства» only the selection's short card follows, and it keeps much less
+        let below = if u.tab == Tab::Browser { 400.0 } else { 160.0 };
+        let bottom = if short { ui.cursor().top() + (room - below).max(120.0) } else { f32::INFINITY };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();
@@ -3654,12 +3656,15 @@ fn ui_system(
             // room for the selection's card under it
             let card_below = has_sel || brush_view.is_some_and(|v| v.count > 0);
             let h = (ui.available_height() * if card_below { 0.62 } else { 1.0 }).max(220.0);
-            let out = egui::ScrollArea::vertical().id_salt("block_panel").max_height(h).show(ui, |ui| {
+            let key = egui::Id::new("block_panel");
+            let from = theme::marks_made(ui.ctx());
+            let out = theme::lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(h)).show(ui, |ui| {
                 prop::frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
                 })
             });
+            theme::lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
             theme::mark(ui.ctx(), "block:panel", out.inner_rect);
             ui.add_space(6.0);
         }

@@ -1359,7 +1359,24 @@ fn fresh_over_ui(world: &mut World) {
                 || ctx.layer_id_at(e).is_some_and(|l| l.order != egui::Order::Background)
         }
     };
+    let b = world.resource::<ButtonInput<MouseButton>>();
+    let (pressed, down) = (b.get_just_pressed().next().is_some(), b.get_pressed().next().is_some());
+    if pressed {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PRESS_IN_WORLD), !over));
+    } else if !down {
+        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PRESS_IN_WORLD)));
+    }
+    let world_drag = down && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false);
+    let over = over && (menu || egui::Popup::is_any_open(&ctx) || !world_drag);
     world.resource_mut::<UiState>().over_ui = over;
+}
+
+const PRESS_IN_WORLD: &str = "wf_press_in_world";
+
+/// A button held since a press over the world: the drag stays the world's when it passes over a panel, a faded
+/// one included, and the panel does not take its release.
+fn held_from_world(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_down()) && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false)
 }
 
 fn cursor_ray(world: &mut World) -> Option<(Vec2, Ray3d)> {
@@ -4308,12 +4325,13 @@ fn ui_system(
     let pos = ctx.input(|i| i.pointer.hover_pos());
     u.over_ui = u.browser.big
         || ctx.egui_is_using_pointer()
-        || pos
-            .map(|p| {
-                !view_rect.contains(p)
-                    || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
-            })
-            .unwrap_or(false);
+        || !held_from_world(&ctx)
+            && pos
+                .map(|p| {
+                    !view_rect.contains(p)
+                        || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
+                })
+                .unwrap_or(false);
     // A clicked button or list row keeps egui's keyboard focus: Tab, Space and Enter would then go to it
     // and every shortcut would stay off. Only a text field holds the keyboard.
     typing::end_pass(&ctx);

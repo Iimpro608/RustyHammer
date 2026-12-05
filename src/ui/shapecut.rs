@@ -59,6 +59,52 @@ pub struct ShapeUi {
     other: Option<Box<ShapeUi>>,
     /// A cut asked for before its preview was worked out: made as soon as it is.
     want: Option<Outcome>,
+    /// «Готово» pressed while that cut waited: the tool is left once it is made.
+    leave: bool,
+    /// What a drawn circle, rectangle or arch is, while it is still one: its handles size it as a whole.
+    pub made: Option<Made>,
+}
+
+/// A sketch that is still the shape it was drawn as.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Made {
+    Round { c: V2, r: f64 },
+    Box { lo: V2, hi: V2 },
+}
+
+impl Made {
+    fn of(kind: Kind, c: V2, p: V2) -> Option<Made> {
+        let d = [(p[0] - c[0]).abs(), (p[1] - c[1]).abs()];
+        match kind {
+            Kind::Circle => Some(Made::Round { c, r: d[0].hypot(d[1]).round() }),
+            Kind::Rect | Kind::Arch => Some(Made::Box { lo: [c[0] - d[0], c[1] - d[1]], hi: [c[0] + d[0], c[1] + d[1]] }),
+            _ => None,
+        }
+    }
+
+    fn outline(self, kind: Kind, sides: u32) -> Option<Vec<V2>> {
+        match (self, kind) {
+            (Made::Round { c, r }, _) => crate::cutout::outline(crate::cutout::Shape::Circle, [c[0] - r, c[1] - r], [c[0] + r, c[1] + r], sides.max(8)),
+            (Made::Box { lo, hi }, _) if hi[0] - lo[0] < sc::MIN_SIZE || hi[1] - lo[1] < sc::MIN_SIZE => None,
+            (Made::Box { lo, hi }, Kind::Arch) => crate::cutout::outline(crate::cutout::Shape::Arch, lo, hi, sides.max(8)),
+            (Made::Box { lo, hi }, _) => Some(vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]),
+        }
+    }
+
+    fn moved(self, d: V2) -> Made {
+        match self {
+            Made::Round { c, r } => Made::Round { c: [c[0] + d[0], c[1] + d[1]], r },
+            Made::Box { lo, hi } => Made::Box { lo: [lo[0] + d[0], lo[1] + d[1]], hi: [hi[0] + d[0], hi[1] + d[1]] },
+        }
+    }
+
+    /// The corners and sides the handles are on: the box, or the circle's own outline.
+    fn handles(self, outline: &[V2]) -> Vec<V2> {
+        match self {
+            Made::Round { .. } => outline.to_vec(),
+            Made::Box { lo, hi } => vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]],
+        }
+    }
 }
 
 /// A part of a sketch put down.
@@ -87,6 +133,7 @@ struct Grab {
     centre: Option<V2>,
     /// The hole's size when it was taken.
     size: f64,
+    made: Option<Made>,
 }
 
 /// Pointer reach of a sketch's point and line, interface points.
@@ -122,6 +169,8 @@ impl Default for ShapeUi {
             bar_at: None,
             other: None,
             want: None,
+            leave: false,
+            made: None,
         }
     }
 }
@@ -176,6 +225,8 @@ impl ShapeUi {
         self.face_text = None;
         self.bar_at = None;
         self.want = None;
+        self.leave = false;
+        self.made = None;
     }
 
     /// The sketch is put down and waits for «Вырезать» or «Отмена».
@@ -203,6 +254,7 @@ impl ShapeUi {
             prev.enter = false;
             prev.pop = false;
             prev.want = None;
+            prev.leave = false;
             self.other = Some(Box::new(prev));
         }
         if hole && !matches!(self.kind, Kind::Circle | Kind::Rect | Kind::Arch) {
@@ -384,12 +436,19 @@ fn cut_now(u: &mut ShapeUi, outcome: Outcome) -> Option<Action> {
 
 /// The sketch's part under the pointer at `screen` (window pixels), `here` on its plane.
 fn hot_at(world: &mut World, face: &Face, outline: &[V2], screen: Vec2, here: Option<V2>) -> Option<Hot> {
-    let zoom = world.resource::<UiState>().zoom.max(0.1);
-    let px: Vec<Option<Vec2>> = outline.iter().map(|q| screen_of(world, face.plane.at(*q, face.plane.w))).collect();
-    let near = px.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p.distance(screen) / zoom))).filter(|(_, d)| *d <= POINT_PX).min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((i, _)) = near {
-        return Some(Hot::Point(i));
+    let pts: Vec<[f64; 3]> = outline.iter().map(|q| face.plane.at(*q, face.plane.w)).collect();
+    if let Some(h) = hot_on(world, &pts, screen) {
+        return Some(h);
     }
+    let q = here?;
+    crate::points::inside(outline, q[0], q[1]).then_some(Hot::Inside)
+}
+
+/// The corner or the side of the closed outline `pts` (Source points) under the pointer at `screen`.
+pub(super) fn hot_on(world: &mut World, pts: &[[f64; 3]], screen: Vec2) -> Option<Hot> {
+    let zoom = world.resource::<UiState>().zoom.max(0.1);
+    let px: Vec<Option<Vec2>> = pts.iter().map(|p| screen_of(world, *p)).collect();
+    let near = px.iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p.distance(screen) / zoom))).filter(|(_, d)| *d <= POINT_PX).min_by(|a, b| a.1.total_cmp(&b.1));
     let n = px.len();
     let edge = (0..n)
         .filter_map(|i| {
@@ -400,23 +459,33 @@ fn hot_at(world: &mut World, face: &Face, outline: &[V2], screen: Vec2, here: Op
         })
         .filter(|(_, d)| *d <= EDGE_PX)
         .min_by(|a, b| a.1.total_cmp(&b.1));
-    if let Some((i, _)) = edge {
-        return Some(Hot::Edge(i));
+    // a side seen short (far off or at a slant) has its corners close by its middle: the corner is taken only
+    // right on it, or when the pointer is not plainly on the side
+    match (near, edge) {
+        (Some((i, dp)), Some((_, de))) if dp <= POINT_PX / 2.0 || dp <= de + 3.0 => Some(Hot::Point(i)),
+        (_, Some((i, _))) => Some(Hot::Edge(i)),
+        (Some((i, _)), None) => Some(Hot::Point(i)),
+        (None, None) => None,
     }
-    let q = here?;
-    crate::points::inside(outline, q[0], q[1]).then_some(Hot::Inside)
 }
 
 /// One frame of a sketch put down: what is under the pointer, a part taken and dragged, let go.
-fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &ButtonInput<MouseButton>, over_ui: bool) {
-    let (face, outline, hole) = {
+fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &ButtonInput<MouseButton>, over_ui: bool, step: f64) {
+    let (face, outline, hole, made) = {
         let u = world.resource::<UiState>();
         let (Some(f), Some(o)) = (u.shape.face.clone(), u.shape.outline.clone()) else { return };
-        (f, o, u.shape.hole)
+        (f, o, u.shape.hole, u.shape.made)
     };
     let grab = world.resource::<UiState>().shape.grab.clone();
     let Some(g) = grab else {
-        let hot = if over_ui { None } else { hot_at(world, &face, &outline, screen, here) };
+        let hot = if over_ui {
+            None
+        } else if let Some(m) = made {
+            let pts: Vec<[f64; 3]> = m.handles(&outline).iter().map(|q| face.plane.at(*q, face.plane.w)).collect();
+            hot_on(world, &pts, screen).or_else(|| here.filter(|q| crate::points::inside(&outline, q[0], q[1])).map(|_| Hot::Inside))
+        } else {
+            hot_at(world, &face, &outline, screen, here)
+        };
         let centre = world.resource::<UiState>().shape.hole_at;
         let mut u = world.resource_mut::<UiState>();
         u.shape.hot = hot;
@@ -425,8 +494,8 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
                 (Some(h), Some(q)) => {
                     let mut orig = outline.clone();
                     let hot = match h {
-                        // a press on a line of an own shape puts a new point there
-                        Hot::Edge(i) if !hole => {
+                        // a press on a line of a shape drawn by points puts a new point there
+                        Hot::Edge(i) if !hole && made.is_none() => {
                             orig.insert(i + 1, q);
                             u.shape.outline = Some(orig.clone());
                             Hot::Point(i + 1)
@@ -434,7 +503,7 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
                         h => h,
                     };
                     let size = u.shape.size;
-                    u.shape.grab = Some(Grab { hot, from: q, orig, centre, size });
+                    u.shape.grab = Some(Grab { hot, from: q, orig, centre, size, made });
                     u.shape.hot = Some(hot);
                     u.shape.last = None;
                 }
@@ -445,21 +514,26 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
     };
     // let go (also while another tool was in hand): the shape stays where the last drag frame left it
     let held = buttons.pressed(MouseButton::Left);
+    let mut moved = false;
     if let (Some(q), true) = (here, held) {
         let d = [q[0] - g.from[0], q[1] - g.from[1]];
         let mut u = world.resource_mut::<UiState>();
-        match (g.hot, hole, g.centre) {
-            (Hot::Inside, _, c) => {
+        let was = u.shape.outline.clone();
+        let (kind, sides) = (u.shape.kind, sides_for(&u.shape));
+        match (g.hot, hole, g.centre, g.made) {
+            (Hot::Inside, _, c, m) => {
                 u.shape.outline = Some(g.orig.iter().map(|p| [p[0] + d[0], p[1] + d[1]]).collect());
                 if let Some(c) = c {
                     u.shape.hole_at = Some([c[0] + d[0], c[1] + d[1]]);
                 }
+                u.shape.made = m.map(|m| m.moved(d));
             }
             // the edge of a ready hole scales it about its middle by how much farther the pointer went: a press
             // and release in place leaves it as it was, wherever on the edge it was taken
-            (_, true, Some(c)) => {
+            (_, true, Some(c), _) => {
                 let (r0, r1) = ((g.from[0] - c[0]).hypot(g.from[1] - c[1]), (q[0] - c[0]).hypot(q[1] - c[1]));
-                let size = if r0 < 1.0 { g.size } else { (g.size * r1 / r0 / 2.0).round() * 2.0 };
+                let unit = 2.0 * step;
+                let size = if r0 < 1.0 { g.size } else { (g.size * r1 / r0 / unit).round() * unit };
                 // only a size the outline can be drawn at: below it the hole stays as it was
                 let drawable = sc::hole_outline(u.shape.kind, c, size, u.shape.hole_sides).is_some();
                 if drawable && size >= sc::MIN_SIZE && size != u.shape.size {
@@ -467,7 +541,35 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
                     hole_again(&mut u.shape);
                 }
             }
-            (Hot::Point(i), false, _) => {
+            // a circle's rim gives its radius, on the grid
+            (_, false, _, Some(Made::Round { c, .. })) => {
+                let r = ((q[0] - c[0]).hypot(q[1] - c[1]) / step).round() * step;
+                let m = Made::Round { c, r };
+                if let Some(o) = (2.0 * r >= sc::MIN_SIZE).then(|| m.outline(kind, sides)).flatten() {
+                    u.shape.outline = Some(sc::drawn(&o).unwrap_or(o));
+                    u.shape.made = Some(m);
+                }
+            }
+            // a side of a rectangle or an arch moves that side, a corner both of its sides
+            (h, false, _, Some(Made::Box { lo, hi })) => {
+                let (mut a, mut b) = (lo, hi);
+                match h {
+                    Hot::Point(0) => a = q,
+                    Hot::Point(1) => (b[0], a[1]) = (q[0], q[1]),
+                    Hot::Point(2) => b = q,
+                    Hot::Point(_) => (a[0], b[1]) = (q[0], q[1]),
+                    Hot::Edge(0) => a[1] = q[1],
+                    Hot::Edge(1) => b[0] = q[0],
+                    Hot::Edge(2) => b[1] = q[1],
+                    _ => a[0] = q[0],
+                }
+                let m = Made::Box { lo: [a[0].min(b[0]), a[1].min(b[1])], hi: [a[0].max(b[0]), a[1].max(b[1])] };
+                if let Some(o) = m.outline(kind, sides) {
+                    u.shape.outline = Some(sc::drawn(&o).unwrap_or(o));
+                    u.shape.made = Some(m);
+                }
+            }
+            (Hot::Point(i), false, _, None) => {
                 let mut o = g.orig.clone();
                 if i < o.len() {
                     o[i] = q;
@@ -476,18 +578,18 @@ fn edit_placed(world: &mut World, screen: Vec2, here: Option<V2>, buttons: &Butt
             }
             _ => {}
         }
-        u.shape.preview.clear();
+        moved = u.shape.outline != was;
     }
-    if !held {
-        let mut u = world.resource_mut::<UiState>();
-        u.shape.grab = None;
-        u.shape.why = None;
-        drop(u);
+    // the pieces and the reason worked out as it goes, not only once it is let go
+    if moved || !held {
+        if !held {
+            world.resource_mut::<UiState>().shape.grab = None;
+        }
         refresh_preview(world, &face);
     }
 }
 
-const PLACED_ELSEWHERE: &str = "Набросок ждёт: «Вырезать» или Enter — вырезать, «Отмена» или Esc — убрать его. Двигать — {mouse:drag} внутри него";
+const PLACED_ELSEWHERE: &str = "Набросок ждёт: «Вырезать», Enter или «Готово» — вырезать; {mouse:right}, Esc или «Заново» — убрать. Двигать — {mouse:drag} внутри него";
 
 /// Where the sketch's bar goes on screen: right of its highest point.
 fn place_bar(world: &mut World) {
@@ -533,6 +635,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                 if let Some(o) = u.shape.outline.as_mut() {
                     o.remove(i);
                 }
+                // a point taken out of a circle or a box leaves a shape of points
+                u.shape.made = None;
                 u.shape.hot = None;
                 u.shape.why = None;
                 let f = u.shape.face.clone();
@@ -590,7 +694,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         };
         let here = world.resource::<UiState>().shape.face.as_ref().and_then(|f| on_plane(f, o, d)).map(|q| snap(q, step));
         world.resource_mut::<UiState>().shape.pointer = here;
-        edit_placed(world, screen, here, buttons, over_ui);
+        edit_placed(world, screen, here, buttons, over_ui, step);
         place_bar(world);
         return;
     }
@@ -675,6 +779,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     if u.shape.hole {
                         u.shape.size = (hole_size(kind, c, q) / 2.0).round() * 2.0;
                         u.shape.hole_at = Some(c);
+                    } else {
+                        u.shape.made = Made::of(kind, c, q);
                     }
                     drop(u);
                     finish(world, p)
@@ -740,14 +846,41 @@ pub fn draw(mut g: Gizmos, u: Res<UiState>) {
         }
         g.linestrip(strip, col);
         let placed = s.placed();
+        let made = s.made.filter(|_| placed);
         for (i, q) in o.iter().enumerate() {
-            let hot = placed && matches!(s.hot, Some(Hot::Point(k)) if k == i);
-            g.sphere(Isometry3d::from_translation(at(*q, lift)), if hot { 3.0 } else if placed { 2.0 } else { 1.0 }, if hot { Color::WHITE } else { col });
+            let hot = placed && made.is_none() && matches!(s.hot, Some(Hot::Point(k)) if k == i);
+            g.sphere(Isometry3d::from_translation(at(*q, lift)), if hot { 3.0 } else if placed && made.is_none() { 2.0 } else { 1.0 }, if hot { Color::WHITE } else { col });
         }
-        if let (true, Some(Hot::Edge(i))) = (placed, s.hot) {
-            let n = o.len();
-            if n > 1 {
-                g.line(at(o[i % n], lift + 0.3), at(o[(i + 1) % n], lift + 0.3), Color::WHITE);
+        match made {
+            None => {
+                if let (true, Some(Hot::Edge(i))) = (placed, s.hot) {
+                    let n = o.len();
+                    if n > 1 {
+                        g.line(at(o[i % n], lift + 0.3), at(o[(i + 1) % n], lift + 0.3), Color::WHITE);
+                    }
+                }
+            }
+            // the rim is one handle: lit whole, with a dot where it is easy to take
+            Some(Made::Round { c, r }) => {
+                let lit = matches!(s.hot, Some(Hot::Point(_) | Hot::Edge(_)));
+                if lit {
+                    let mut strip: Vec<Vec3> = o.iter().map(|q| at(*q, lift + 0.3)).collect();
+                    strip.push(strip[0]);
+                    g.linestrip(strip, Color::WHITE);
+                }
+                g.sphere(Isometry3d::from_translation(at([c[0] + r, c[1]], lift)), if lit { 3.0 } else { 2.0 }, if lit { Color::WHITE } else { col });
+            }
+            // the box's corners and sides, the one under the pointer lit
+            Some(Made::Box { lo, hi }) => {
+                let b = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+                for i in 0..4 {
+                    let (p, q) = (b[i], b[(i + 1) % 4]);
+                    let lit = s.hot == Some(Hot::Edge(i));
+                    g.line(at(p, lift + 0.3), at(q, lift + 0.3), if lit { Color::WHITE } else { col.with_alpha(0.45) });
+                    g.sphere(Isometry3d::from_translation(at([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0], lift)), if lit { 3.0 } else { 2.0 }, if lit { Color::WHITE } else { col });
+                    let lit = s.hot == Some(Hot::Point(i));
+                    g.sphere(Isometry3d::from_translation(at(p, lift)), if lit { 3.0 } else { 2.0 }, if lit { Color::WHITE } else { col });
+                }
             }
         }
         if closed {
@@ -797,6 +930,30 @@ pub fn draw(mut g: Gizmos, u: Res<UiState>) {
 
 fn metres(u: f64) -> String {
     format!("{:.2}", u / crate::tools::UNITS_PER_M as f64).replace('.', ",")
+}
+
+/// The size of the sketch put down while it is still a hole, a circle or a box, and the pieces it gives.
+fn placed_size(s: &ShapeUi) -> Option<String> {
+    if !s.placed() {
+        return None;
+    }
+    let size = if s.hole {
+        Some(format!("{} · поперёк {} м · {:.0} ед.", hole_label(s.kind), metres(s.size), s.size))
+    } else {
+        match s.made {
+            Some(Made::Round { r, .. }) => Some(format!("{} · поперёк {} м · {:.0} ед.", s.kind.label(), metres(2.0 * r), 2.0 * r)),
+            Some(Made::Box { lo, hi }) => {
+                let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+                Some(format!("{} · {} × {} м · {w:.0} × {h:.0} ед.", s.kind.label(), metres(w), metres(h)))
+            }
+            None => None,
+        }
+    };
+    let pieces = (!s.preview.is_empty()).then(|| format!("выйдет кусков: {}", s.preview.len()));
+    match (size, pieces) {
+        (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 fn size_text(s: &ShapeUi) -> Option<String> {
@@ -852,7 +1009,7 @@ pub fn overlay(mut contexts: EguiContexts, mut ur: ResMut<UiState>, mut actions:
                     if can && super::cutout::taken(&b) {
                         apply(&mut u.shape, &mut actions, Outcome::Hole);
                     }
-                    let b = ui.button("Отмена  Esc").on_hover_text("Убрать набросок, ничего не вырезая");
+                    let b = ui.button("Заново  Esc").on_hover_text("Убрать набросок, ничего не вырезая, и нарисовать другой");
                     theme::mark(ui.ctx(), "shape:bar:cancel", b.rect);
                     if super::cutout::taken(&b) {
                         u.shape.reset();
@@ -873,6 +1030,10 @@ pub fn overlay(mut contexts: EguiContexts, mut ur: ResMut<UiState>, mut actions:
             "hole": s.hole, "depth": s.depth, "size": s.size, "hole_sides": s.hole_sides,
             "placed": s.placed(), "hot": s.hot.map(|h| h.code()), "dragging": s.grab.is_some(),
             "outline_px": s.bar_at.map(|p| [p.x, p.y]),
+            "made": s.made.map(|m| match m {
+                Made::Round { c, r } => serde_json::json!({ "c": c, "r": r }),
+                Made::Box { lo, hi } => serde_json::json!({ "lo": lo, "hi": hi }),
+            }),
         });
     }
     if u.over_ui {
@@ -880,8 +1041,21 @@ pub fn overlay(mut contexts: EguiContexts, mut ur: ResMut<UiState>, mut actions:
     }
     let Some(c) = u.cursor else { return };
     let placed_words = |hole: bool| -> String {
-        let how = if hole { "{mouse:drag} внутри — двигать, за край — размер" } else { "{mouse:drag} внутри — двигать, за точку — тянуть её, по линии — новая точка; Delete — убрать точку под мышью" };
-        format!("Enter или «Вырезать» — вырезать · Esc — отмена\n{how}\n{{mouse:rdrag}} — осмотреться, набросок останется")
+        let how = match (hole, s.made, s.hot) {
+            (_, _, Some(Hot::Inside)) => "{mouse:drag} — двигать всю форму",
+            (true, _, Some(_)) => "{mouse:drag} — размер отверстия",
+            (true, _, None) => "{mouse:drag} внутри — двигать, за край — размер",
+            (false, Some(Made::Round { .. }), Some(_)) => "{mouse:drag} — размер круга",
+            (false, Some(Made::Round { .. }), None) => "{mouse:drag} внутри — двигать, за край — размер круга",
+            (false, Some(Made::Box { .. }), Some(Hot::Edge(_))) => "{mouse:drag} — двигать эту сторону",
+            (false, Some(Made::Box { .. }), Some(_)) => "{mouse:drag} — двигать этот угол",
+            (false, Some(Made::Box { .. }), None) => "{mouse:drag} внутри — двигать, за сторону или угол — размер",
+            (false, None, Some(Hot::Point(_))) => "{mouse:drag} — тянуть точку · Delete — убрать её",
+            (false, None, Some(_)) => "{mouse:drag} — новая точка на линии",
+            (false, None, None) => "{mouse:drag} внутри — двигать, за точку — тянуть её, по линии — новая точка; Delete — убрать точку под мышью",
+        };
+        let size = placed_size(s).map(|t| t + "\n").unwrap_or_default();
+        size + &format!("{how}\nEnter или «Вырезать» — вырезать · {{mouse:right}}, Esc или «Заново» — убрать\n{{mouse:rdrag}} — осмотреться, набросок останется")
     };
     let (text, warn) = match (size_text(s), &s.why) {
         (Some(t), Some(w)) => (format!("{t}\n{w}"), true),
@@ -932,8 +1106,8 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     let step = if placed { 1 } else { 0 };
     for (k, s) in [
         "1. Нажмите в середине будущего отверстия на грани блока и тяните — размер виден у курсора.",
-        "2. Поправьте: {mouse:drag} внутри — двигать, за край — размер; размер и глубина — ниже. {mouse:rdrag} — осмотреться: отверстие останется.",
-        "3. «Вырезать отверстие» или Enter. Передумали — «Отмена» или Esc.",
+        "2. Поправьте: {mouse:drag} внутри — двигать, за край — размер, по сетке (Ctrl — без сетки); размер и глубина — ниже. {mouse:rdrag} — осмотреться: отверстие останется.",
+        "3. «Вырезать отверстие», Enter или «Готово». Передумали — «Заново», {mouse:right} или Esc.",
     ]
     .iter()
     .enumerate()
@@ -1008,7 +1182,7 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
             if taken(&r) && u.shape.why.is_none() {
                 apply(&mut u.shape, actions, Outcome::Hole);
             }
-            let r = ui.button("Отмена").on_hover_text("Убрать отверстие, ничего не вырезая (Esc)");
+            let r = ui.button("Заново").on_hover_text("Убрать отверстие, ничего не вырезая (Esc)");
             theme::mark(ui.ctx(), "hole:again", r.rect);
             if taken(&r) {
                 u.shape.reset();
@@ -1022,11 +1196,7 @@ fn hole_options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         ui.add(egui::Label::new(egui::RichText::new(e).color(theme::WARN)).wrap());
     }
     prop::note(ui, "Отверстие должно целиком лежать на одной грани блока. Дыра другой формы — «Своя форма» вверху карточки.");
-    let b = ui.button("Готово");
-    theme::mark(ui.ctx(), "shape:done", b.rect);
-    if b.clicked() {
-        actions.tool_req = Some(ToolReq::Select);
-    }
+    done_button(ui, u, actions);
 }
 
 pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
@@ -1063,8 +1233,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
                 for n in SMOOTH {
                     let r = ui.selectable_label(u.shape.smooth == n, n.to_string());
                     theme::mark(ui.ctx(), format!("shape:smooth:{n}"), r.rect);
-                    if taken(&r) {
+                    if taken(&r) && u.shape.smooth != n {
                         u.shape.smooth = n;
+                        remake(&mut u.shape);
+                        u.shape_refresh = true;
                     }
                 }
             });
@@ -1090,8 +1262,8 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     };
     let steps = [
         first,
-        "2. Поправьте набросок: {mouse:drag} внутри — двигать, за точку — тянуть её, по линии — новая точка, Delete — убрать точку. {mouse:rdrag} — осмотреться: набросок останется.",
-        "3. «Вырезать» или Enter. Передумали — «Отмена» или Esc.",
+        "2. Поправьте набросок: {mouse:drag} внутри — двигать; за край — размер круга, за сторону или угол — размер прямоугольника и арки; у многоугольника и формы по точкам — за точку, по линии — новая точка, Delete — убрать точку. По сетке, Ctrl — без сетки. {mouse:rdrag} — осмотреться: набросок останется.",
+        "3. «Вырезать», Enter или «Готово». Передумали — «Заново», {mouse:right} или Esc.",
     ];
     let step = if u.shape.placed() { 1 } else { 0 };
     for (k, s) in steps.iter().enumerate() {
@@ -1131,7 +1303,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         if !u.shape.preview.is_empty() {
             ui.label(theme::faint(format!("Выйдет кусков: {}. Они останутся одним целым при выборе.", u.shape.preview.len())));
         }
-        let r = ui.button("Отмена").on_hover_text("Убрать набросок, ничего не вырезая (Esc)");
+        let r = ui.button("Заново").on_hover_text("Убрать набросок, ничего не вырезая (Esc)");
         theme::mark(ui.ctx(), "shape:again", r.rect);
         if taken(&r) {
             u.shape.reset();
@@ -1141,10 +1313,51 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         ui.label(egui::RichText::new(e).color(theme::WARN));
     }
     ui.label(theme::faint(LIMITS));
-    let b = ui.button("Готово");
+    done_button(ui, u, actions);
+}
+
+/// «Готово»: a sketch put down is cut first and the tool left once it is; one that cannot be cut stays,
+/// with the reason.
+fn done_button(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
+    let placed = u.shape.placed();
+    let b = ui.button("Готово").on_hover_text(if placed { "Вырезать набросок и закончить" } else { "Закончить" });
     theme::mark(ui.ctx(), "shape:done", b.rect);
-    if b.clicked() {
+    if !b.clicked() {
+        return;
+    }
+    if !placed {
         actions.tool_req = Some(ToolReq::Select);
+        return;
+    }
+    if let Some(why) = u.shape.why.clone() {
+        u.shape.last = Some(format!("Не вырезано: {why}"));
+        return;
+    }
+    // the hole always: keeping only the shape has its own button
+    u.shape.preview_for.get_or_insert(Outcome::Hole);
+    if u.shape.preview_for != Some(Outcome::Hole) {
+        u.shape.preview_for = Some(Outcome::Hole);
+        u.shape.preview.clear();
+    }
+    match cut_now(&mut u.shape, Outcome::Hole) {
+        Some(a) => {
+            actions.push(a);
+            actions.tool_req = Some(ToolReq::Select);
+        }
+        None => {
+            u.shape.want = Some(Outcome::Hole);
+            u.shape.leave = true;
+            u.shape_refresh = true;
+        }
+    }
+}
+
+/// The circle, box or arch put down, drawn again with the smoothness changed on the card.
+fn remake(s: &mut ShapeUi) {
+    let (Some(m), true) = (s.made, s.placed()) else { return };
+    if let Some(o) = m.outline(s.kind, sides_for(s)) {
+        s.outline = Some(sc::drawn(&o).unwrap_or(o));
+        s.preview.clear();
     }
 }
 
@@ -1195,10 +1408,15 @@ pub fn refresh(world: &mut World) {
     // the cut clicked before this preview: made now, or refused in words
     let mut u = world.resource_mut::<UiState>();
     let Some(o) = u.shape.want.take() else { return };
+    let leave = std::mem::take(&mut u.shape.leave);
     match cut_now(&mut u.shape, o) {
         Some(a) => {
             drop(u);
-            world.resource_mut::<Actions>().push(a);
+            let mut actions = world.resource_mut::<Actions>();
+            actions.push(a);
+            if leave {
+                actions.tool_req = Some(ToolReq::Select);
+            }
         }
         None => {
             let why = u.shape.why.clone().unwrap_or_default();

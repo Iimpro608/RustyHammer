@@ -32,6 +32,11 @@ BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
 def press(e, name, frames=8):
+    reveal(e, name)
+    e.click(name, frames=frames)
+
+
+def reveal(e, name):
     """A button of the tool's options or of the card, scrolled into sight with the wheel first, as a hand would:
     at the larger scales they run below the window, and on a short window the options scroll by themselves
     above the selection's card. Rects and input are in interface points."""
@@ -59,7 +64,6 @@ def press(e, name, frames=8):
         x = (r[0] + r[2]) / 2 if r else (view[0] / 2 if strip else view[2] + 40)
         y = bottom - 30 if opts else (view[1] + view[3]) / 2
         e.inp({'move': [x, y]}, {'wait': 2}, {'wheel': -1 if down else 1}, {'wait': 4}, frames=4)
-    e.click(name, frames=frames)
 
 def cam(e, pos, ang, frac=0.4):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
@@ -422,6 +426,10 @@ try:
     s = sk(e)
     check(s.get('placed') and s.get('why') is None and s.get('brush') == W3, f'a fresh outline on the third wall: {s.get("placed")} {s.get("why")}')
     whole3, u3 = G.volume(text(e, W3)), e.status()['undo']
+    # in sight first, then straight from the view onto it
+    reveal(e, 'shape:do:keep')
+    q = px(e, K[0])[0]
+    e.inp({'move': q}, {'wait': 4}, frames=4)
     kr = e.wait_rect('shape:do:keep')
     e.inp({'move': [(kr[0] + kr[2]) / 2, (kr[1] + kr[3]) / 2]}, {'click': 'left'}, frames=10)
     F.until(lambda: e.status()['undo'] == u3 + 1, 5)

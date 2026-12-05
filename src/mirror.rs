@@ -73,7 +73,15 @@ fn right(n: V3) -> V3 {
 
 /// The brush of a mirror: its back on the wall at `at` (the middle of the mirror), the face that reflects out
 /// along `n`, the other five not drawn. `ids` gives the solid's id first, then one per side.
-pub fn solid_text(at: V3, n: V3, w: f64, h: f64, mut ids: impl FnMut() -> u64) -> String {
+pub fn solid_text(at: V3, n: V3, w: f64, h: f64, ids: impl FnMut() -> u64) -> String {
+    panel_text(at, n, w, h, GLASS, None, ids)
+}
+
+/// A thin panel on a wall like [solid_text], its front face of `front`. With `fit` (a square picture's size in
+/// texels) the picture is laid across the face's width once, upright and not mirrored for one looking at it, its
+/// texels square and its middle on the face's middle: a face lower than wide shows a band of it; without, the
+/// texture tiles at the usual scale.
+pub fn panel_text(at: V3, n: V3, w: f64, h: f64, front: &str, fit: Option<f64>, mut ids: impl FnMut() -> u64) -> String {
     let up = [0.0, 0.0, 1.0];
     let r = right(n);
     let c = add(at, n, THICK / 2.0);
@@ -87,14 +95,31 @@ pub fn solid_text(at: V3, n: V3, w: f64, h: f64, mut ids: impl FnMut() -> u64) -
         let a = add(c, o, half(o));
         // (c − a) × (b − a) is the side's outward normal in the file's way of writing a plane
         let plane = format!("{} {} {}", p(a), p(add(a, e2, 64.0)), p(add(a, e1, 64.0)));
-        let material = if k == 0 { GLASS } else { NODRAW };
+        let material = if k == 0 { front } else { NODRAW };
         let (u, v) = if o[2].abs() > 0.5 { (r, neg(n)) } else if o == n || o == neg(n) { (r, neg(up)) } else { (n, neg(up)) };
-        let axis = |a: V3| format!("[{} {} {} 0] 0.25", f(a[0]), f(a[1]), f(a[2]));
+        let axis = |a: V3, shift: f64, scale: f64, nd: usize| {
+            let g = |v: f64| crate::brushedit::fmt(v, nd);
+            format!("[{} {} {} {}] {}", g(a[0]), g(a[1]), g(a[2]), g(shift), g(scale))
+        };
+        let (ua, va) = match fit.filter(|_| k == 0) {
+            Some(size) => {
+                // a picture is laid to the texel: the axes as written (six places) give the shifts, so a slanted
+                // wall far from the map's middle does not slide it
+                let six = |a: V3| a.map(|x| (x * 1e6).round() / 1e6);
+                let (u6, v6) = (six(u), six(v));
+                let face = add(c, n, THICK / 2.0);
+                let corners = [add(add(face, r, -w / 2.0), up, h / 2.0), add(add(face, r, w / 2.0), up, h / 2.0), add(add(face, r, -w / 2.0), up, -h / 2.0), add(add(face, r, w / 2.0), up, -h / 2.0)];
+                let lo = |a: V3| corners.iter().map(|q| dot(*q, a)).fold(f64::MAX, f64::min);
+                let mid = |a: V3| corners.iter().map(|q| dot(*q, a)).sum::<f64>() / 4.0;
+                // texel = p·axis / scale + shift: the left edge at 0, the middle of the height at size / 2
+                let s = w / size;
+                (axis(u6, -lo(u6) / s, s, 6), axis(v6, size / 2.0 - mid(v6) / s, s, 6))
+            }
+            None => (axis(u, 0.0, 0.25, 3), axis(v, 0.0, 0.25, 3)),
+        };
         t += &format!(
-            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{plane}\"\n\t\t\t\"material\" \"{material}\"\n\t\t\t\"uaxis\" \"{}\"\n\t\t\t\"vaxis\" \"{}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}\n",
+            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"{plane}\"\n\t\t\t\"material\" \"{material}\"\n\t\t\t\"uaxis\" \"{ua}\"\n\t\t\t\"vaxis\" \"{va}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\t\"lightmapscale\" \"16\"\n\t\t\t\"smoothing_groups\" \"0\"\n\t\t}}\n",
             ids(),
-            axis(u),
-            axis(v)
         );
     }
     t += "\t\teditor\n\t\t{\n\t\t\t\"color\" \"0 180 0\"\n\t\t\t\"visgroupshown\" \"1\"\n\t\t\t\"visgroupautoshown\" \"1\"\n\t\t}\n\t}\n";
@@ -115,7 +140,7 @@ pub struct Mirror {
 
 impl Mirror {
     /// The middle of its back, on the wall.
-    fn at(&self) -> V3 {
+    pub fn at(&self) -> V3 {
         add(self.centre, self.n, -THICK)
     }
 }
@@ -132,9 +157,27 @@ fn is_own(doc: &Doc, owner: &SolidOwner) -> bool {
     doc.owner_kv(owner).is_some_and(|kv| kv.iter().any(|(k, _)| k.eq_ignore_ascii_case(OWN)))
 }
 
-/// A mirror brush: its reflecting face is the largest side of a reflective glass, else the largest side not of a
-/// tool texture (a mirror made elsewhere with a glass of its own).
+/// [read_exact] to a thousandth, as the cards and the checks show it.
 pub fn read(ent: u64, solid: u64, text: &str) -> Option<Mirror> {
+    let m = read_exact(ent, solid, text)?;
+    Some(rounded(m))
+}
+
+/// To a thousandth of a unit, as the card shows and the checks compare.
+pub fn rounded(m: Mirror) -> Mirror {
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    Mirror { centre: m.centre.map(r3), n: m.n.map(r3), w: r3(m.w), h: r3(m.h), ..m }
+}
+
+/// A mirror brush: its reflecting face is the largest side of a reflective glass, else the largest side not of a
+/// tool texture (a mirror made elsewhere with a glass of its own). Unrounded, for rebuilding it in its place.
+pub fn read_exact(ent: u64, solid: u64, text: &str) -> Option<Mirror> {
+    read_face(ent, solid, text, None)
+}
+
+/// As [read_exact], the front being side `front` when it is known (a panel made by [panel_text]: side 0),
+/// whatever the materials of the others.
+pub fn read_face(ent: u64, solid: u64, text: &str, front: Option<usize>) -> Option<Mirror> {
     let s = crate::brushedit::parse(text)?;
     let (faces, _) = crate::brush::solid_faces(&s);
     let area = |f: &crate::brush::Face| {
@@ -148,7 +191,10 @@ pub fn read(ent: u64, solid: u64, text: &str) -> Option<Mirror> {
     };
     let mat = |f: &&crate::brush::Face| s.sides[f.side_index].material.to_ascii_uppercase();
     let largest = |keep: &dyn Fn(&str) -> bool| faces.iter().filter(|f| keep(&mat(f))).max_by(|a, b| area(a).total_cmp(&area(b)));
-    let front = largest(&|m| m.contains("REFLECTIVE")).or_else(|| largest(&|m| !m.starts_with("TOOLS/")))?;
+    let front = match front {
+        Some(k) => faces.iter().find(|f| f.side_index == k)?,
+        None => largest(&|m| m.contains("REFLECTIVE")).or_else(|| largest(&|m| !m.starts_with("TOOLS/")))?,
+    };
     let n = front.normal;
     let centre = front.verts.iter().fold([0.0; 3], |a, v| add(a, *v, 1.0 / front.verts.len() as f64));
     let (r, up) = (right(n), [0.0, 0.0, 1.0]);
@@ -156,8 +202,7 @@ pub fn read(ent: u64, solid: u64, text: &str) -> Option<Mirror> {
         let (lo, hi) = front.verts.iter().map(|v| dot(*v, a)).fold((f64::MAX, f64::MIN), |(l, h), x| (l.min(x), h.max(x)));
         hi - lo
     };
-    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
-    Some(Mirror { ent, solid, centre: centre.map(r3), n: n.map(r3), w: r3(span(r)), h: r3(span(up)) })
+    Some(Mirror { ent, solid, centre, n, w: span(r), h: span(up) })
 }
 
 pub fn mirrors(doc: &Doc) -> Vec<Mirror> {
@@ -299,10 +344,10 @@ pub fn resize(world: &mut World, brush: u64, w: f64, h: f64) -> ActionResult {
             return Err("это зеркало сделано не в редакторе: его размер меняют, как у блока".into());
         }
         let old = ed.doc.solid(brush).ok_or("нет такого блока")?;
-        let m = read(owner.entity().unwrap_or(0), brush, old).ok_or("зеркало не читается")?;
+        let m = read_exact(owner.entity().unwrap_or(0), brush, old).ok_or("зеркало не читается")?;
         let mut keep = crate::doc::text_ids(old).into_iter();
         let mut ed_ids = Vec::new();
-        let text = solid_text(m.at(), m.n, w.clamp(MIN, MAX).round(), h.clamp(MIN, MAX).round(), || {
+        let text = solid_text(m.at(), level(m.n).unwrap_or(m.n), w.clamp(MIN, MAX).round(), h.clamp(MIN, MAX).round(), || {
             let id = keep.next().unwrap_or(0);
             ed_ids.push(id);
             id

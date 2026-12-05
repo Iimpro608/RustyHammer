@@ -639,6 +639,10 @@ pub fn ent_matches(id: u64, e: &Ent, q: &str) -> bool {
 // ------------------------------------------------------------------------------------------ input
 
 fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
+    // Esc or another tool: the screen stays without a camera, and the next screen starts afresh
+    if ui.tool != Tool::Thing && ui.thing.camera_for.is_some() {
+        ui.thing.camera_for = None;
+    }
     if std::mem::take(&mut actions.replace_done) {
         ui.browser.replace_for = false;
     }
@@ -2609,6 +2613,16 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             let mount = ui.thing.mount();
             let other = ui.thing.kind == crate::things::OTHER;
             match k.key {
+                _ if ui.thing.camera_step().is_some() => {
+                    // where the camera will stand; on a floor or a ceiling it looks the way the view does
+                    let (p, ang) = crate::screen::camera_spot(to_source(o).map(f64::from), to_source(n).map(f64::from), 0.0);
+                    let p = Vec3::from_array(scene::to_bevy32(p.map(|v| v as f32)));
+                    gizmos.sphere(Isometry3d::from_translation(p), 8.0, c);
+                    gizmos.line(o, p, c.with_alpha(0.6));
+                    if n.y.abs() < 0.7 {
+                        gizmos.arrow(p, p + scene::view_dir(ang[0] as f32, ang[1] as f32) * 32.0, c);
+                    }
+                }
                 _ if matches!(mount, crate::things::Mount::Wall(_)) => {
                     let crate::things::Mount::Wall(s) = mount else { unreachable!() };
                     // the panel flat on the wall, a hair out so it is not lost in it
@@ -4188,6 +4202,7 @@ fn ui_system(
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
+        actions.ui_report["simple"] = serde_json::json!(u.simple);
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));

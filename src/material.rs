@@ -332,6 +332,18 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.tint = [(fog[0] * 4.0).min(1.0), (fog[1] * 4.0).min(1.0), (fog[2] * 4.0).min(1.0)];
         return d;
     }
+    // a camera's picture exists only in the game: the stand-in the game's own tools show for it
+    let live = |p: &String| {
+        let p = p.to_ascii_lowercase().replace('\\', "/");
+        p == "materials/_rt_camera.vtf" || p == "materials/engine/camerarendertarget.vtf"
+    };
+    if d.base.as_ref().is_some_and(live) {
+        d.base = get("%tooltexture").filter(|s| !s.is_empty()).map(vtf_path);
+        d.base2 = None;
+        d.multiply2 = false;
+        d.xf2 = None;
+        return d;
+    }
     if d.shader == "lightmappedreflective" && d.base.is_none() {
         // a mirror draws what is in front of it, which the view cannot: a silvery sheen stands for it
         d.tint = [0.78, 0.84, 0.9];

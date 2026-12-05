@@ -56,9 +56,7 @@ def from_above(ed, name, at=(120, 120), z=180):
 
 def simple_mode(ed, where):
     """Checks run in «Простой», the layout a fresh install starts in."""
-    p = f'{W}/lad/RustyHammer/settings.json'
-    s = json.load(open(p, encoding='utf-8')) if os.path.isfile(p) else {}
-    check(s.get('simple', True) is True, f'{where}: the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is True, f'{where}: the editor is in «Простой»')
 
 
 def pick_water(ed, at=(120, 120), z=180):

@@ -455,6 +455,18 @@ pub static KINDS: &[Kind] = &[
         group: "glass",
         variants: &[],
     },
+    // a brush and a camera of their own, see `screen`
+    Kind {
+        key: "camera_screen",
+        class: crate::screen::CLASS,
+        label: "Экран с камеры",
+        what: "Экран на стене показывает, что видит камера в другом месте карты. Видно в игре, после сборки.",
+        icon: Icon::EntCameraScreen,
+        mount: Mount::Wall(crate::screen::SIZE),
+        keys: &[],
+        group: "glass",
+        variants: &[],
+    },
     // put down by clicks of its own, see `ui::rope`
     Kind {
         key: "rope",

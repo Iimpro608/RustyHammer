@@ -143,6 +143,15 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             super::rope::card(ui, u, actions, &r);
             return;
         }
+        if let Some(v) = crate::screen::camera_view(ed, &sel.ids) {
+            crate::screen::camera_card(ui, &u.icons, actions, &v);
+            // «Полный»: the camera's keys of the game too (name, fog…)
+            if let (false, Some(e)) = (u.simple, ed.doc.get(v.camera.id)) {
+                theme::rule(ui);
+                single(ui, u, actions, ed, v.camera.id, e, c);
+            }
+            return;
+        }
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;

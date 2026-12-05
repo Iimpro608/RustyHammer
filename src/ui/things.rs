@@ -54,6 +54,8 @@ pub struct ThingUi {
     pub text: String,
     /// The game folder the descriptions were asked for, once per content.
     fgd_asked: bool,
+    /// A screen just hung waits for its camera: the next click puts it (brush id).
+    pub camera_for: Option<u64>,
 }
 
 impl Default for ThingUi {
@@ -78,6 +80,7 @@ impl Default for ThingUi {
             other: None,
             text: String::new(),
             fgd_asked: false,
+            camera_for: None,
         }
     }
 }
@@ -85,10 +88,17 @@ impl Default for ThingUi {
 /// A point of «Другие объекты» stands this high over the floor clicked; a zone of them is this big.
 const OTHER_POINT: Mount = Mount::Above(8.0);
 const OTHER_ZONE: Mount = Mount::Zone([128.0, 128.0, 128.0]);
+/// The camera of a screen goes on any surface; how far out of it is the screen's own rule.
+const CAMERA_STEP: Mount = Mount::Surface(0.0);
 
 impl ThingUi {
     pub fn kind(&self) -> &'static Kind {
         things::kind(self.kind).unwrap_or(&things::KINDS[0])
+    }
+
+    /// The screen whose camera the next click puts.
+    pub fn camera_step(&self) -> Option<u64> {
+        self.camera_for.filter(|_| self.kind == "camera_screen")
     }
 
     /// The class the next click puts down.
@@ -102,6 +112,9 @@ impl ThingUi {
 
     /// Where the next click puts it.
     pub fn mount(&self) -> Mount {
+        if self.camera_step().is_some() {
+            return CAMERA_STEP;
+        }
         match (&self.other, self.kind == things::OTHER) {
             (Some((_, true)), true) => OTHER_ZONE,
             (_, true) => OTHER_POINT,
@@ -128,6 +141,7 @@ impl ThingUi {
 pub fn take(u: &mut UiState, kind: &str, sound: Option<String>) {
     if let Some(k) = things::kind(kind) {
         u.thing.kind = k.key;
+        u.thing.camera_for = None;
     }
     if let Some(s) = sound {
         u.thing.sound = crate::sound::wave_path(&s).trim_start_matches("sound/").to_string();
@@ -264,6 +278,7 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
                 i += 1;
                 if tile(ui, set, tile_w, k.icon, k.label, t.kind == k.key, format!("thing:kind:{}", k.key), k.what) {
                     t.kind = k.key;
+                    t.camera_for = None;
                 }
             }
         });
@@ -370,6 +385,15 @@ pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs
             let r = ui.add(egui::Label::new(theme::faint("Игра рисует одно отражение за раз: из двух зеркал в разных стенах, когда их видно вместе, верно отражает одно, а рядом с водой зеркало может ничего не отразить. Несколько зеркал в одной стене работают вместе.")).wrap());
             theme::mark(ui.ctx(), "thing:mirror:limit", r.rect);
         }
+        "camera_screen" if t.camera_step().is_some() => {
+            let r = ui.add(egui::Label::new(egui::RichText::new(crate::cmds::fill("Теперь {mouse:left} там, где будет камера: по стене, полу или потолку. Со стены она смотрит в комнату чуть вниз; на полу стоит на подставке и смотрит прямо, с потолка — вниз; в обоих случаях в ту сторону, куда смотрите вы. Esc — хватит: камера останется прежней, а у нового экрана её не будет.")).color(ACCENT)).wrap());
+            theme::mark(ui.ctx(), "thing:screen:camera_step", r.rect);
+        }
+        "camera_screen" => {
+            super::prop::note(ui, "{mouse:left} по стене — повесить экран, затем {mouse:left} там, где будет камера. Куда она смотрит и размер — потом в карточке экрана.");
+            let r = ui.add(egui::Label::new(theme::faint("У экранов игры одна общая картинка: если на карте экраны с разными камерами и игра рисует их сразу, все экраны покажут кадр одной из них. Экраны с одной камеры работают вместе.")).wrap());
+            theme::mark(ui.ctx(), "thing:screen:limit", r.rect);
+        }
         _ if mech => {
             super::prop::note(ui, "{mouse:left} по земле или полу — встанет блок, который это делает. Z / X — повернуть. Размер меняют, потянув за края; любой свой блок делают таким же в его карточке, раздел «Механизм».");
         }
@@ -416,6 +440,17 @@ fn other_list(ui: &mut egui::Ui, t: &mut ThingUi, words: &[String]) {
 
 /// A word by the cursor when the thing cannot go where it points.
 pub fn cursor_hint(ctx: &egui::Context, u: &UiState) {
+    // the screen is hung and the next click is the camera's: said where the eye is, not in the panel
+    if let (Tool::Thing, Some(_), None, Some(p)) = (&u.tool, u.thing.camera_step(), u.thing.refuse, ctx.pointer_hover_pos()) {
+        if theme::view_rect().contains(p) {
+            let r = egui::Area::new(egui::Id::new("thing_camera_step")).fixed_pos(p + vec2(16.0, 14.0)).constrain_to(theme::view_rect()).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
+                ui.set_max_width(theme::hint_wrap());
+                egui::Frame::popup(ui.style()).show(ui, |ui| ui.label(egui::RichText::new(crate::cmds::fill("Теперь камера: {mouse:left} там, откуда она будет смотреть")).color(ACCENT)))
+            });
+            theme::mark(ctx, "thing:camera_hint", r.response.rect);
+        }
+        return;
+    }
     let (Tool::Thing, Some(text), Some(p)) = (&u.tool, u.thing.refuse, ctx.pointer_hover_pos()) else { return };
     let r = egui::Area::new(egui::Id::new("thing_refuse")).fixed_pos(p + vec2(16.0, 14.0)).constrain_to(theme::view_rect()).order(egui::Order::Tooltip).interactable(false).show(ctx, |ui| {
         ui.set_max_width(theme::hint_wrap());
@@ -530,9 +565,18 @@ pub fn zone_box(bottom: [f32; 3], size: [f32; 3]) -> ([f64; 3], [f64; 3]) {
 
 /// The tool in the 3D view: keeps where the next click goes and places on a click.
 pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw: f32) {
-    let (k, other, class, mount, text) = {
+    // the screen waited for may be gone (undone, deleted) or no longer a screen: the wait ends, and this click
+    // does not hang a new screen the person did not ask for
+    let waiting = world.resource::<UiState>().thing.camera_for;
+    if waiting.is_some_and(|b| !crate::screen::is_screen_brush(&world.resource::<editor::Editor>().doc, b)) {
+        let mut u = world.resource_mut::<UiState>();
+        u.thing.camera_for = None;
+        u.thing.ghost = None;
+        return;
+    }
+    let (k, other, class, mount, text, camera) = {
         let t = &world.resource::<UiState>().thing;
-        (t.kind(), t.kind == things::OTHER, t.class(), t.mount(), t.text.clone())
+        (t.kind(), t.kind == things::OTHER, t.class(), t.mount(), t.text.clone(), t.camera_step())
     };
     let none = other && class.is_empty();
     let g = hit.filter(|_| !none).and_then(|h| spot(world, mount, h, yaw));
@@ -542,6 +586,7 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
         (Some(_), None) if matches!(mount, Mount::Zone(_)) && !other && things::mech_of(k).is_some() => Some("Ставится на землю или пол"),
         (Some(_), None) if matches!(mount, Mount::Zone(_)) => Some("Зону ставят на землю или пол"),
         (Some(_), None) if k.key == "fire" && !other => Some("Огонь горит только на земле или полу"),
+        (Some(_), None) if matches!(mount, Mount::Wall(_)) && k.key == "camera_screen" => Some("Экран вешают на стену"),
         (Some(_), None) if matches!(mount, Mount::Wall(_)) => Some("Зеркало вешают на стену"),
         (Some(_), None) => Some("Сюда не встанет: только на землю или пол"),
         _ => None,
@@ -555,6 +600,16 @@ pub fn viewport(world: &mut World, hit: Option<(Vec3, Vec3)>, clicked: bool, yaw
     let Some((o, angles, n)) = g.filter(|_| clicked) else {
         return;
     };
+    if let Some(brush) = camera {
+        let (at, normal) = (crate::scene::to_source(o), crate::scene::to_source(n));
+        world.resource_mut::<Actions>().push(Action::Game(crate::gameobj::GameReq::ScreenCamera { brush, at: at.map(|v| v as f64), normal: normal.map(|v| v as f64) }));
+        return;
+    }
+    if let (Mount::Wall(s), "camera_screen") = (mount, k.key) {
+        let (at, normal) = (crate::scene::to_source(o), crate::scene::to_source(n));
+        world.resource_mut::<Actions>().push(Action::Game(crate::gameobj::GameReq::Screen { at: at.map(|v| v as f64), normal: normal.map(|v| v as f64), w: Some(s[0] as f64) }));
+        return;
+    }
     if let Mount::Wall(s) = mount {
         let (at, normal) = (crate::scene::to_source(o), crate::scene::to_source(n));
         world.resource_mut::<Actions>().push(Action::Game(crate::gameobj::GameReq::Mirror {
@@ -1088,8 +1143,8 @@ pub fn zone_more(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: 
 pub fn brush_other(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, v: &crate::brushes::BrushView) -> bool {
     let Some((id, h)) = super::mech::brush_owner(ed, v) else { return false };
     let lc = h.class().to_ascii_lowercase();
-    // the mirror's own card speaks for it
-    if lc == "func_detail" || lc == crate::mirror::CLASS || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
+    // the mirror's and the screen's own cards speak for them; «Полный» keeps the game's keys under them
+    if lc == "func_detail" || (u.simple && (lc == crate::mirror::CLASS || lc == crate::screen::CLASS)) || crate::fgd::current().and_then(|f| f.class(&lc).map(|_| ())).is_none() {
         return false;
     }
     theme::section(ui, &crate::names::class_ru(&lc));

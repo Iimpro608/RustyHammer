@@ -34,7 +34,9 @@ def take(L, name):
     if not L.rects().get(name):
         if not L.rects().get('group:more:build'):
             L.click('group:build', frames=6)
-        L.click('group:more:build', frames=6)
+        # «Полный» shows the whole group: the «…» row is there only in «Простой»
+        if not L.wait_mark(name, tries=10):
+            L.click('group:more:build', frames=6)
     L.click(name)
 
 

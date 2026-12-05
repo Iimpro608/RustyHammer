@@ -780,7 +780,23 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
     if !d.armed {
         return;
     }
-    let (pos, w) = theme::over_view(view, 420.0);
+    let (mut pos, mut w) = theme::over_view(view, 420.0);
+    // the open tool column stays usable: the card stands beside it, or below it when the view has no room beside
+    let col_id = egui::Id::new("tool_group_row");
+    let col = ctx.memory(|m| m.area_rect(col_id).filter(|_| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, col_id))));
+    if let (Some(c), Some(v)) = (col, view) {
+        let h = ctx.memory(|m| m.area_rect(egui::Id::new("water_draw"))).map_or(160.0, |r| r.height());
+        let card = egui::Rect::from_min_size(pos, egui::vec2(w + 20.0, h));
+        if card.intersects(c) {
+            let beside = v.right() - 6.0 - (c.right() + 8.0) - 20.0;
+            if beside >= 200.0 {
+                pos.x = c.right() + 8.0;
+                w = w.min(beside);
+            } else {
+                pos.y = c.bottom() + 8.0;
+            }
+        }
+    }
     // a short view (a large interface) keeps the ground to draw on: one line of how, the rest on hover
     let roomy = view.is_none_or(|v| v.height() >= 620.0);
     const HOW: &str = "Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.";

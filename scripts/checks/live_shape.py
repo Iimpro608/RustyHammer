@@ -50,7 +50,10 @@ def reveal(e, name):
         b = e.rect('card:view') if opts else None
         if b:
             bottom = min(bottom, b[1])
-        if r and r[1] >= view[1] and r[3] <= bottom:
+        # the options scroll under the tabs above them: a chip reported up there is hidden, a click lands on a tab
+        tabs = e.rect('tab:world') if opts else None
+        top = max(view[1], tabs[3] + 4) if tabs else view[1]
+        if r and r[1] >= top and r[3] <= bottom:
             break
         down = not r or r[3] > bottom
         x = (r[0] + r[2]) / 2 if r else view[2] + 40
@@ -64,13 +67,14 @@ def press(e, name, frames=8):
     e.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
 
 
-def cam(e, pos, ang):
+def cam(e, pos, ang, back=None):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid right of the open tool
     column, so what it looks at is in the middle of the view left free."""
     p, y = math.radians(ang[0]), math.radians(ang[1])
     fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
     right = [math.sin(y), -math.cos(y), 0.0]
-    at = [pos[k] - fwd[k] * 800 * BACK for k in range(3)]
+    back = BACK if back is None else back
+    at = [pos[k] - fwd[k] * 800 * back for k in range(3)]
     e.call(cmd='camera', pos=at, ang=ang)
     view = e.rect('view')
     rs = (e.call(cmd='ui') or {}).get('rects') or {}
@@ -171,6 +175,15 @@ def free_spot(e, spots, reach=(0, 0)):
     return spots[0]
 
 
+def pick_floor(e):
+    """A click on the floor where it shows clear of the panels: the first spot that picks a part of it."""
+    for s in [free_spot(e, PICKS)] + PICKS:
+        click3(e, s)
+        if picked(e):
+            return s
+        print('  nothing picked at', s, px(e, s))
+
+
 def uv_of(made):
     return made.get('c') if made else None
 
@@ -192,7 +205,8 @@ try:
     # ---------------------------------------------------------------- a circle on the floor
     e.call(cmd='tool', name='select')
     e.settle(4)
-    click3(e, free_spot(e, PICKS))
+    pick_floor(e)
+    print(e.shot('a_pick'))
     check(picked(e) == [FLOOR], f'a click picks the floor: {picked(e)}')
     press(e, 'brush:shapecut', frames=8)
     cam(e, **FCAM)
@@ -264,11 +278,14 @@ try:
     print(e.shot('a5_cut'))
 
     # ---------------------------------------------------------------- a rectangle: a side, then taken away
-    click3(e, free_spot(e, PICKS))
+    pick_floor(e)
     press(e, 'brush:shapecut', frames=8)
     cam(e, **FCAM)
     press(e, 'shape:kind:rect', frames=6)
     R = free_spot(e, RECTS, reach=(64, 32))
+    # close over it: far off, a rectangle this small has its corners a few pixels from its sides' middles
+    cam(e, pos=[R[0], R[1] - 200, 190], ang=[42, 90], back=0.0)
+    e.settle(6)
     drag3(e, R, (R[0] + 32, R[1] - 16, 16))
     m = sk(e).get('made') or {}
     lo, hi = m.get('lo'), m.get('hi')
@@ -297,6 +314,8 @@ try:
     WCAM = dict(pos=[544, -720, 120], ang=[4, 90])
     press(e, 'cutkind:tool.cutout', frames=8)
     F.until(lambda: ui(e).get('tool') == 'Cutout', 4)
+    print(e.shot('c_card'))
+    check(ui(e).get('tool') == 'Cutout', f'«Рамкой» on the card takes the opening: {ui(e).get("tool")}')
     cam(e, **WCAM)
     e.settle(6)
     press(e, 'cut:shape:rect', frames=6)

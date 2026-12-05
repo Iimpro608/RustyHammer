@@ -1,12 +1,12 @@
 """«Размер интерфейса» inside the editor, by real input: the slider of the settings window dragged 1.0 → 1.25 →
-1.5 → 1.0 lays the editor out as the same Windows scaling does (WF_SCALE), with no frame where a press lands
+1.0 lays the editor out as the same Windows scaling does (WF_SCALE), with no frame where a press lands
 elsewhere, and the size chosen is there again after a restart.
 
-    scale_zoom.py ref       under WF_SCALE=1.25 or 1.5: writes what the main screen and the settings window look
+    scale_zoom.py ref       under WF_SCALE=1.25: writes what the main screen and the settings window look
                             like (marks in screen pixels, a window shot) beside the results
-    scale_zoom.py zoom      under WF_SCALE=1.0: drags the slider through the sizes, compares each with its ref,
-                            ends at 150 % and leaves the editor to save it
-    scale_zoom.py restart   the same settings file: the editor opens at 150 % and looks as the ref; back to 100 %
+    scale_zoom.py zoom      under WF_SCALE=1.0: drags the slider through the sizes, compares each with its ref;
+                            past its right end it stops at 125 %, and the editor is left to save that
+    scale_zoom.py restart   the same settings file: the editor opens at 125 % and looks as the ref; back to 100 %
 
 env WF_PORT, WF_SHOTS, WF_TAG, WF_SCALE, WF_WINDOW, ZOOM_REF (folder of the refs)
 """
@@ -16,6 +16,8 @@ from uxlib import Ed, centre, until
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else 'zoom'
 SIZE = os.environ.get('WF_WINDOW', '1280x800')
+# the slider's range: «Размер интерфейса» goes no further than 125 %
+MIN, MAX = 0.75, 1.25
 OS_SCALE = float(os.environ.get('WF_SCALE') or 1.0)
 REF = os.environ.get('ZOOM_REF') or os.path.join(os.path.dirname(os.path.abspath(os.environ.get('WF_SHOTS', '.'))), 'zoomref')
 os.makedirs(REF, exist_ok=True)
@@ -104,7 +106,7 @@ def rail():
 def x_of(rl, v):
     # egui: the handle's centre runs over the rail less a handle radius (rail height / 2.5) at each end
     hr = (rl[3] - rl[1]) / 2.5
-    return rl[0] + hr + (v - 0.75) / (2.0 - 0.75) * (rl[2] - rl[0] - 2 * hr)
+    return rl[0] + hr + (v - MIN) / (MAX - MIN) * (rl[2] - rl[0] - 2 * hr)
 
 
 def drag_to(v):
@@ -123,38 +125,7 @@ def drag_to(v):
     return True
 
 
-def without_warning(a, b):
-    """The settings window warns about the size only when the setting is not 100 %, which under Windows scaling it
-    is: the rows below the warning stand lower by its height. Those rows are taken back up by the one shift they all
-    share, and the frames are compared above the warning."""
-    w = 'settings:scale_warn'
-    if (w in a['rects']) == (w in b['rects']):
-        return a, b, None
-    has, other = (a, b) if w in a['rects'] else (b, a)
-    # the setting's own row holds the warning: it is taller, and what stands in it is centred anew
-    wr = has['rects'][w]
-    rr = has['rects'].get('settings:row:ui_scale', wr)
-    span = (min(rr[1], wr[1]), max(rr[3], wr[3]))
-    inrow = {n for n, r in has['rects'].items() if r[1] >= span[0] - 1 and r[3] <= span[1] + 1 and n in other['rects']}
-    top = span[0]
-    below = [n for n in set(has['rects']) & set(other['rects']) if has['rects'][n][1] > span[1] and n not in inrow]
-    # the page list beside the rows stays where it is: the shift is the one the moved marks share
-    dys = sorted(d for d in (has['rects'][n][1] - other['rects'][n][1] for n in below) if abs(d) > 1.0)
-    dy = dys[len(dys) // 2] if dys else 0.0
-    moved = {n: r for n, r in has['rects'].items() if n not in inrow}
-    del moved[w]
-    other = dict(other, rects={n: r for n, r in other['rects'].items() if n not in inrow})
-    for n in below:
-        r = moved[n]
-        if abs(r[1] - other['rects'][n][1] - dy) <= 1.5:
-            moved[n] = [r[0], r[1] - dy, r[2], r[3] - dy]
-    has = dict(has, rects=moved)
-    print(f'   the size warning shown on one side only: rows below it {dy:.1f} px lower, frames compared above y {top:.0f}', flush=True)
-    return (has, other, top) if w in a['rects'] else (other, has, top)
-
-
 def compare(a, b, what, tol=1.01):
-    a, b, cut = without_warning(a, b)
     names = sorted(set(a['rects']) & set(b['rects']))
     only = sorted(set(a['rects']) ^ set(b['rects']))
     worst = sorted(((max(abs(x - y) for x, y in zip(a['rects'][n], b['rects'][n])), n) for n in names), reverse=True)
@@ -163,10 +134,10 @@ def compare(a, b, what, tol=1.01):
     e.check(len(names) > 20 and not bad and len(only) <= max(2, len(names) // 20), f'{what}: {len(names)} marks within {tol} px of the Windows-scaled layout, off: {bad[:8]}, only on one side: {only[:8]}')
     dv = max(abs(x - y) for x, y in zip(a['view'], b['view']))
     e.check(dv <= tol, f'{what}: the 3D view is where the Windows-scaled one is (off by {dv:.2f} px)')
-    return pixel_diff(a['shot'], b['shot'], b['view'], what, cut)
+    return pixel_diff(a['shot'], b['shot'], b['view'], what)
 
 
-def pixel_diff(pa, pb, view, what, cut=None):
+def pixel_diff(pa, pb, view, what):
     """Share of screen pixels outside the 3D view that differ: the interface itself, drawn twice."""
     try:
         from PIL import Image, ImageChops
@@ -182,8 +153,6 @@ def pixel_diff(pa, pb, view, what, cut=None):
     d.paste(0, (max(0, x0 + 2), max(0, y0 + 2), max(0, x1 - 2), max(0, y1 - 2)))
     # the status line holds live values: the busy spinner, the speed
     d.paste(0, (0, max(0, y1 + 2), a.size[0], a.size[1]))
-    if cut is not None:
-        d.paste(0, (0, int(cut), a.size[0], a.size[1]))
     n = sum(1 for v in d.getdata() if v)
     share = n / (a.size[0] * a.size[1] - max(0, x1 - x0) * max(0, y1 - y0))
     print(f'   {what}: {n} interface pixels differ ({share * 100:.3f} %)', flush=True)
@@ -219,7 +188,7 @@ if MODE == 'zoom':
     base = snap('z100_main')
     open_settings()
     base_set = snap('z100_settings')
-    for v in (1.25, 1.5, 1.0):
+    for v in (1.25, 1.0):
         if not drag_to(v):
             break
         press_lands(f'at {v:.2f}')
@@ -242,24 +211,29 @@ if MODE == 'zoom':
         e.check(len(set(rects()) - before) > 2, f'{v:.2f}: a click on «Вид» opens its menu')
         esc(2)
         open_settings()
-    drag_to(1.5)
+    # pulled well past the rail's right end, where 150 % used to be: it stops at 125 %
+    rl = rail()
+    if rl:
+        y = (rl[1] + rl[3]) / 2
+        e.inp({'move': [x_of(rl, 1.0), y]}, {'wait': 3}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [rl[2] + 200, y], 'frames': 10}}, {'wait': 3}, {'release': 'left'}, frames=6)
+        until(lambda: abs((ui().get('zoom') or 0) - MAX) < 1e-3, 5)
     close_settings()
     u = ui()
-    e.check(abs((u.get('ui_scale') or 0) - 1.5) < 1e-3, f'left at 150 % for the restart ({u.get("ui_scale")})')
+    e.check(abs((u.get('ui_scale') or 0) - MAX) < 1e-3 and abs((u.get('zoom') or 0) - MAX) < 1e-3, f'past the end the size stops at 125 %, left so for the restart: setting {u.get("ui_scale")}, zoom {u.get("zoom")}')
     e.call(cmd='input', steps=[{'wait': 30}])
     time.sleep(2)
     sys.exit(1 if e.done() else 0)
 
 if MODE == 'restart':
     u = ui()
-    e.check(abs((u.get('ui_scale') or 0) - 1.5) < 1e-3 and abs((u.get('zoom') or 0) - 1.5) < 1e-3, f'after a restart the editor opens at 150 %: setting {u.get("ui_scale")}, zoom {u.get("zoom")}')
-    got = snap('restart150_main')
+    e.check(abs((u.get('ui_scale') or 0) - MAX) < 1e-3 and abs((u.get('zoom') or 0) - MAX) < 1e-3, f'after a restart the editor opens at 125 %: setting {u.get("ui_scale")}, zoom {u.get("zoom")}')
+    got = snap('restart125_main')
     open_settings()
-    got_set = snap('restart150_settings')
-    if e.check(os.path.exists(ref_path(1.5)), 'the ref for 1.5 was written'):
-        ref = json.load(open(ref_path(1.5), encoding='utf-8'))
-        compare(got, ref['main'], 'restart 1.50 main screen')
-        compare(got_set, ref['settings'], 'restart 1.50 settings window')
+    got_set = snap('restart125_settings')
+    if e.check(os.path.exists(ref_path(1.25)), 'the ref for 1.25 was written'):
+        ref = json.load(open(ref_path(1.25), encoding='utf-8'))
+        compare(got, ref['main'], 'restart 1.25 main screen')
+        compare(got_set, ref['settings'], 'restart 1.25 settings window')
     drag_to(1.0)
     close_settings()
     sys.exit(1 if e.done() else 0)

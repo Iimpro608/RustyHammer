@@ -133,14 +133,10 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
     let mark = format!("set:{field}");
     match field {
         "ui_scale" => {
-            let r = ui.add(egui::Slider::new(zoom, 0.75..=2.0).step_by(0.05).custom_formatter(pct));
+            let r = ui.add(egui::Slider::new(zoom, crate::settings::UI_SCALE_MIN..=crate::settings::UI_SCALE_MAX).step_by(0.05).custom_formatter(pct));
             theme::mark(ui.ctx(), mark, r.rect);
             if r.drag_stopped() || (r.changed() && !r.dragged()) {
                 s.ui_scale = *zoom;
-            }
-            if (*zoom - 1.0).abs() > 1e-3 {
-                let r = ui.add(egui::Label::new(RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0)).wrap());
-                theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
             }
         }
         "lang" => {

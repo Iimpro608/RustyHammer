@@ -246,7 +246,7 @@ pub fn list() -> Vec<Tab> {
 /// The map the person was on when a lesson started (kept as it was when that is itself a lesson's map).
 pub fn set_back_to(map: Option<&Path>) {
     with(|st| {
-        if map.is_some_and(|m| find(st, m).is_some_and(|i| st.saved.tabs[i].lesson)) {
+        if map.is_some_and(|m| st.practice.as_ref().is_some_and(|p| same_path(p, m)) || find(st, m).is_some_and(|i| st.saved.tabs[i].lesson)) {
             return;
         }
         st.saved.back_to = map.map(norm);
@@ -824,7 +824,8 @@ pub fn execute(world: &mut World, req: TabsReq) -> Out {
                 st.neighbour = true;
             });
             Out::Then(crate::actions::Action::App(crate::app::AppReq::Close { force: false }))
-        }        TabsReq::Close { index, path, choice } => {
+        }
+        TabsReq::Close { index, path, choice } => {
             if !world.resource::<crate::Loaded>().done {
                 return Out::Done(Err("a map is loading".into()));
             }

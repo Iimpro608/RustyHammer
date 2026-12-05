@@ -1817,7 +1817,8 @@ pub fn write_atomic_keep(path: &Path, text: &str, backup_dir: Option<&Path>, kee
         prune_backups(dir, &stem, keep.max(1));
         backup = Some(b);
     }
-    let tmp = path.with_extension("vmf.wfedit-tmp");
+    // per process: two windows saving the same map must not write into one temporary file
+    let tmp = path.with_extension(format!("vmf.{}.wfedit-tmp", std::process::id()));
     std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);

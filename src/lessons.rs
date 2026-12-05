@@ -1612,7 +1612,9 @@ pub fn check(world: &mut World) {
         let fresh = left.is_none_or(|old| old.is_none() || world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone()) != old);
         // the setup builds on the ground: a house placed before the ground probe is ready finds no ground
         let ground = world.get_resource::<crate::brushes::Brushes>().is_none_or(|b| b.ground_ready());
-        if open && loaded && fresh && ground && world.get_resource::<crate::editor::Editor>().is_some() {
+        // while the open map's unsaved work is being asked about, the lesson's own map is not there yet
+        let asking = world.resource::<Session>().confirm.is_some();
+        if open && loaded && fresh && ground && !asking && world.get_resource::<crate::editor::Editor>().is_some() {
             let mut l = world.resource_mut::<Lessons>();
             l.pending = None;
             l.ended = None;
@@ -1862,6 +1864,16 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
         }
     }
     actions.push(Action::NewMap(new_map_req(x, false)));
+}
+
+/// The person kept the open map instead of the one a starting lesson asked for: the lesson does not start.
+pub fn map_refused(world: &mut World) {
+    let mut l = world.resource_mut::<Lessons>();
+    if l.pending.is_some() && l.mark.is_some() {
+        l.pending = None;
+        l.mark = None;
+        l.rebuild = None;
+    }
 }
 
 /// A fresh map for a lesson, in a folder of its own. `force` leaves the map open now without asking to save

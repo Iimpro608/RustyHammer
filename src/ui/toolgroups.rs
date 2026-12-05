@@ -528,7 +528,9 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let room_w = work.right().min(right) - left - 4.0 - 2.0 * PAD;
     let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
     // past three columns it reads as a sheet rather than a list: it scrolls instead
-    let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
+    // during a lesson the column stays one wide, as in «Простой»: the open row stays up while its tool is in
+    // hand, and three columns of «Строить» in a small view cover the wall the step asks to click
+    let fit = if crate::lessons::pointing(ctx) { 1 } else { ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize };
     let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
     // more columns first, then lower lines; it scrolls only when neither is enough
     let (cols, lh) = LINE_HS

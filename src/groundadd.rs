@@ -76,6 +76,8 @@ pub struct AddPlan {
     pub z: [f64; 2],
     pub tiles: usize,
     pub tier: bool,
+    /// Laid away from every other ground at its own height, in a sky box of its own.
+    pub island: bool,
     /// The sky box the ground ends up in, as it will be (inside).
     pub sky: Option<([f64; 3], [f64; 3])>,
     pub solids: Vec<(u64, Option<String>, SolidOwner)>,
@@ -116,13 +118,19 @@ pub(crate) fn outer(lo: [f64; 3], hi: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (lo.map(|v| v - WALL), hi.map(|v| v + WALL))
 }
 
+/// Outside of a sky box that is there, with its own walls, however thick.
+fn shell_outer(s: &bounds::Shell) -> ([f64; 3], [f64; 3]) {
+    let w = s.wall.max(WALL);
+    (s.lo.map(|v| v - w), s.hi.map(|v| v + w))
+}
+
 /// The new ground's place, its sky box and the brushes for it, or why it cannot go there.
 pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn FnMut() -> u64) -> Result<AddPlan, String> {
     let all = pieces(f);
     let (nx, ny) = (w.n[0].max(1) as f64, w.n[1].max(1) as f64);
     let (sx, sy) = (nx * TILE, ny * TILE);
     let mid = |p: &Piece, a: usize| snap((p.lo[a] + p.hi[a]) / 2.0 - [sx, sy][a] / 2.0);
-    let need_base = || base.ok_or_else(|| "Сначала выберите землю, к которой добавить".to_string());
+    let need_base = || base.ok_or_else(|| "На карте нет земли, к которой пристроить: положите новую ярусом".to_string());
     let (lo, z1) = match w.place {
         Place::East => {
             let b = need_base()?;
@@ -207,7 +215,12 @@ pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn
         }
         // the sky box it lies in grows round it; a box cut to its ground follows the ground
         let holder = match w.place {
-            Place::At => f.shells.iter().position(|s| z1 >= s.lo[2] - 0.5 && z1 <= s.hi[2] + 0.5 && s.lo[0] - TILE * 4.0 < mine.1[0] && s.hi[0] + TILE * 4.0 > mine.0[0] && s.lo[1] - TILE * 4.0 < mine.1[1] && s.hi[1] + TILE * 4.0 > mine.0[1]),
+            Place::At => {
+                let level = |s: &bounds::Shell| z1 >= s.lo[2] - 0.5 && z1 <= s.hi[2] + 0.5;
+                let near = |s: &bounds::Shell, pad: f64| s.lo[0] - pad < mine.1[0] && s.hi[0] + pad > mine.0[0] && s.lo[1] - pad < mine.1[1] && s.hi[1] + pad > mine.0[1];
+                // the box the outline lies in before one it only comes near
+                f.shells.iter().position(|s| level(s) && near(s, 0.0)).or_else(|| f.shells.iter().position(|s| level(s) && near(s, TILE * 4.0)))
+            }
             _ => base.and_then(|b| b.shell),
         };
         if let Some(k) = holder {
@@ -216,7 +229,7 @@ pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn
             let grown_lo = [s.lo[0].min(lo[0]), s.lo[1].min(lo[1]), if z1 - DEPTH < s.lo[2] { (z1 - DEPTH).floor() } else { s.lo[2] }];
             let grown_hi = [s.hi[0].max(hi[0]), s.hi[1].max(hi[1]), if z1 + HEADROOM > s.hi[2] { ((z1 + HEADROOM) / 256.0).ceil() * 256.0 } else { s.hi[2] }];
             for (j, o) in f.shells.iter().enumerate() {
-                if j != k && boxes_touch(outer(grown_lo, grown_hi), outer(o.lo, o.hi), GAP) {
+                if j != k && boxes_touch(outer(grown_lo, grown_hi), shell_outer(o), GAP) {
                     return Err("Так земля упрётся в соседний ярус. Положите её с другой стороны или ярусом.".into());
                 }
             }
@@ -233,9 +246,36 @@ pub fn plan(doc: &Doc, f: &Found, base: Option<&Piece>, w: &Want, next: &mut dyn
                     out.solids.push((sid, Some(crate::water::box_text(sid, &sides, a, z, mat, nl).replace("TOOLS/TOOLSNODRAW", mat)), SolidOwner::World));
                 }
             }
+        } else if w.place == Place::At && !f.shells.is_empty() {
+            // away from every sky: ground of its own, in a sealed box of its own like a tier
+            let top = z1 + crate::app::newmap::sky_for(sx, sy).max(HEADROOM * 4.0);
+            let (blo, bhi) = ([lo[0], lo[1], z1 - DEPTH], [hi[0], hi[1], top]);
+            if top + WALL > bounds::LIMIT {
+                return Err("Так высоко небо над этой землёй выйдет за ±16 384. Положите её ниже.".into());
+            }
+            if f.shells.iter().any(|o| boxes_touch(outer(blo, bhi), shell_outer(o), GAP)) {
+                return Err(format!("Слишком близко к небу соседней земли: отодвиньте дальше (нужно {} между ними) или поднесите вплотную к её краю — тогда прилипнет.", crate::app::newmap::metres(GAP)));
+            }
+            out.sky = Some((blo, bhi));
+            out.island = true;
+            for (a, z, mat) in crate::app::newmap::shell_boxes(blo, bhi) {
+                let sid = next();
+                let sides: Vec<u64> = (0..6).map(|_| next()).collect();
+                out.solids.push((sid, Some(crate::water::box_text(sid, &sides, a, z, mat, nl).replace("TOOLS/TOOLSNODRAW", mat)), SolidOwner::World));
+            }
+            // vbsp keeps only the space an entity stands in
+            let id = next();
+            let kv = vec![
+                ("id".to_string(), id.to_string()),
+                ("classname".to_string(), "info_teleport_destination".to_string()),
+                ("targetname".to_string(), format!("tier{}", f.shells.len() + 1)),
+                ("angles".to_string(), "0 0 0".to_string()),
+                ("origin".to_string(), format!("{} {} {}", (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, z1 + 16.0)),
+            ];
+            out.ents.push((id, Some(Ent { kv, subs: String::new() })));
         } else {
             // a map with no sky box the editor reads: its walls are unknown, ground could go right through them
-            return Err("Здесь нет неба карты: земля легла бы в пустоту, и карта не соберётся. Положите её рядом с другой землёй или ярусом.".into());
+            return Err("Здесь нет неба карты, какое редактор умеет растить: земля легла бы в пустоту, и карта не соберётся. Положите её ярусом ниже или выше.".into());
         }
     }
     // beside a ground its light is as fine as that ground's, so the seam does not show
@@ -467,6 +507,11 @@ fn found(world: &mut World) -> Found {
     f
 }
 
+/// The piece with the most squares: what «рядом» joins when no ground is selected.
+fn biggest(f: &Found) -> Option<Piece> {
+    pieces(f).into_iter().max_by_key(|p| p.ids.len())
+}
+
 fn squares_of(m: f64) -> usize {
     ((m * crate::tools::UNITS_PER_M as f64 / TILE).round() as usize).max(1)
 }
@@ -485,7 +530,8 @@ pub fn op(world: &mut World, r: &crate::groundsel::GroundReq) -> Result<Value, S
     let n = [((size[0] / TILE).round() as usize).max(1), ((size[1] / TILE).round() as usize).max(1)];
     let f = found(world);
     let ids = world.resource::<crate::groundsel::GroundSel>().ids.clone();
-    let base = if ids.is_empty() { None } else { crate::groundsize::piece_of(&f, &ids) };
+    // nothing selected: beside the biggest ground, which on most maps is the only one
+    let base = if ids.is_empty() { biggest(&f) } else { crate::groundsize::piece_of(&f, &ids) };
     let (material, alpha) = if r.ground.is_none() && r.material.is_none() {
         // the ground it joins, by default
         let m = base.as_ref().and_then(|b| b.tiles.first()).and_then(|t| world.resource::<Editor>().doc.solid(t.id).and_then(|s| bounds::parse(s)).and_then(|i| i.mats.into_iter().find(|m| !m.starts_with("TOOLS/")))).unwrap_or_else(|| f.material.clone());
@@ -528,6 +574,8 @@ pub fn op(world: &mut World, r: &crate::groundsel::GroundReq) -> Result<Value, S
     let size_words = format!("{} × {}", crate::app::newmap::metres(plan.hi[0] - plan.lo[0]), crate::app::newmap::metres(plan.hi[1] - plan.lo[1]));
     let note = if plan.tier {
         format!("Новый ярус {size_words}: своё небо, {} ниже-выше остальных — игра не рисует один ярус из другого", crate::app::newmap::metres(GAP))
+    } else if plan.island {
+        format!("Отдельная земля {size_words}: своё небо вокруг неё. Попасть туда — переходом с карточки земли")
     } else {
         format!("Добавлена земля {size_words}")
     };
@@ -685,9 +733,6 @@ fn window(mut contexts: EguiContexts, mut u: ResMut<AddUi>, mut actions: ResMut<
             let upm = crate::tools::UNITS_PER_M as f64;
             u.size_m = [((hi[0] - lo[0]) / upm).round(), ((hi[1] - lo[1]) / upm).round()];
         }
-        if !has_sel && !u.place.tier() {
-            u.place = Place::Below;
-        }
     }
     let mut open = true;
     let mut close = false;
@@ -700,8 +745,7 @@ fn window(mut contexts: EguiContexts, mut u: ResMut<AddUi>, mut actions: ResMut<
             ui.label("Где:");
             ui.horizontal_wrapped(|ui| {
                 for p in Place::ALL {
-                    let can = p.tier() || has_sel;
-                    let b = ui.add_enabled(can, egui::Button::new(p.words()).selected(u.place == p)).on_disabled_hover_text("Сначала выберите землю, к которой добавить");
+                    let b = ui.add(egui::Button::new(p.words()).selected(u.place == p));
                     theme::mark(ui.ctx(), format!("ground:add:place:{}", p.code()), b.rect);
                     if b.clicked() {
                         u.place = p;
@@ -710,7 +754,8 @@ fn window(mut contexts: EguiContexts, mut u: ResMut<AddUi>, mut actions: ResMut<
             });
             let about = match u.place {
                 Place::Below | Place::Above => "Отдельный ярус: своя коробка неба над и под ним, от других ярусов зазор — игра не рисует один ярус из другого. Попасть туда — переходом между ярусами.",
-                _ => "Вплотную к выбранной земле, край к краю, на её высоте; небо вокруг вырастет.",
+                _ if has_sel => "Вплотную к выбранной земле, край к краю, на её высоте; небо вокруг вырастет.",
+                _ => "Вплотную к самой большой земле карты, край к краю, на её высоте; небо вокруг вырастет. К другой земле — выберите её. Где угодно, в стороне или отдельно, — «Указать мышью».",
             };
             ui.label(theme::faint(about));
             ui.add_space(4.0);
@@ -834,6 +879,41 @@ mod tests {
         let mut w = want(Place::At, [1, 1]);
         w.at = Some([2048.0, 0.0]);
         assert!(plan_ids(&mut d, &f, Some(&base), &w).is_err());
+    }
+
+    #[test]
+    fn ground_far_away_gets_a_sky_of_its_own() {
+        let mut d = small();
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let mut w = want(Place::At, [2, 2]);
+        w.at = Some([9216.0, 0.0]);
+        w.rise = 300.0;
+        let p = plan_ids(&mut d, &f, None, &w).unwrap();
+        assert!(p.island && !p.tier);
+        assert_eq!((p.lo, p.z), ([9216.0, 0.0], [236.0, 300.0]));
+        apply(&mut d, &p);
+        let f = bounds::find(&d, &mut InfoCache::new());
+        assert_eq!(f.shells.len(), 2);
+        let (a, b) = (&f.shells[0], &f.shells[1]);
+        assert!(!boxes_touch(outer(a.lo, a.hi), outer(b.lo, b.hi), GAP - 1.0));
+        assert_eq!(pieces(&f).len(), 2);
+        assert!(d.points().any(|(_, e)| e.class() == "info_teleport_destination"));
+        // just over that sky there is no room for another one
+        let top = f.shells.iter().find(|s| s.lo[0] > 4096.0).unwrap().hi[2];
+        let mut w = want(Place::At, [1, 1]);
+        w.at = Some([9216.0, 0.0]);
+        w.rise = top + 100.0;
+        let e = plan_ids(&mut d, &f, None, &w).unwrap_err();
+        assert!(e.contains("Слишком близко"), "{e}");
+    }
+
+    #[test]
+    fn beside_without_a_selection_joins_the_biggest_ground() {
+        let mut d = small();
+        let f = bounds::find(&d, &mut InfoCache::new());
+        let p = plan_ids(&mut d, &f, biggest(&f).as_ref(), &want(Place::West, [1, 1])).unwrap();
+        assert_eq!((p.lo[0], p.hi[0]), (-2560.0, -2048.0));
+        assert!(p.lo[1] >= -2048.0 && p.hi[1] <= 2048.0, "{:?}", p.lo);
     }
 
     #[test]

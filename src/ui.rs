@@ -171,12 +171,34 @@ enum Tab {
     Opt,
 }
 
-/// A drag held while another map takes the window (Ctrl+Tab, a tab click) belongs to the old map: a block of
-/// the new one may have the same id, so the drag ends without doing anything.
+/// What is held or waits for an answer when another map takes the window (Ctrl+Tab, a tab click) belongs to the
+/// old map: the new one may have blocks and things with the same ids, so it all ends without doing anything —
+/// drags and presses, a ramp's first point, the question about deleting many things, a drawing of new water
+/// or ground waiting for its drag or its question.
 pub fn map_replaced(world: &mut World) {
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
         u.grips.drag = None;
-        u.hd.drag = None;
+        u.hd.drop_held();
+        u.rope.drag = None;
+        u.rope.slack_drag = None;
+        u.press = None;
+        u.terrain.ramp_a = None;
+        u.extra.confirm_delete = None;
+    }
+    if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
+        s.edit.drag = None;
+    }
+    if let Some(mut w) = world.get_resource_mut::<crate::water::WaterDraw>() {
+        w.armed = false;
+        w.start = None;
+        w.cur = None;
+    }
+    if let Some(mut t) = world.get_resource_mut::<crate::disp_new::TerrainDraw>() {
+        t.armed = false;
+        t.start = None;
+        t.cur = None;
+        t.rect = None;
+        t.ask = None;
     }
 }
 
@@ -4280,6 +4302,7 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
+        actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.is_some());
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
@@ -4865,4 +4888,28 @@ fn foliage_input(world: &mut World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)
         Action::Foliage { op: "paint".into(), center, models: b.models, radius: b.radius, density: Some(b.density), spacing: Some(b.spacing), scale: Some(b.scale), lean: b.lean, erase_any: false, seed: None, stroke: Some(sid) }
     };
     world.resource_mut::<Actions>().push(a);
+}
+
+#[cfg(test)]
+mod map_change_tests {
+    use super::*;
+
+    #[test]
+    fn what_was_held_on_the_old_map_is_let_go() {
+        let mut w = World::new();
+        let mut u = UiState::new();
+        u.press = Some(Vec2::ZERO);
+        u.extra.confirm_delete = Some(vec![1, 2, 3]);
+        w.insert_resource(u);
+        let mut d = crate::water::WaterDraw::default();
+        d.armed = true;
+        d.start = Some([0.0; 3]);
+        w.insert_resource(d);
+        map_replaced(&mut w);
+        let u = w.resource::<UiState>();
+        // the question about deleting many things named the old map's ids
+        assert!(u.press.is_none() && u.extra.confirm_delete.is_none());
+        let d = w.resource::<crate::water::WaterDraw>();
+        assert!(!d.armed && d.start.is_none());
+    }
 }

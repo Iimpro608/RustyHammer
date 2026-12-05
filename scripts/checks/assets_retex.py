@@ -71,6 +71,7 @@ def open_edit(ed):
 ed = Ed(tag, args=[vmf])
 try:
     ed.wait_loaded()
+    check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
     ed.key('g', frames=6)
     pick_face(ed, [120, 256, 128], [0, 0])
     ed.drop(stone_png)
@@ -123,6 +124,7 @@ finally:
 ed = Ed(tag + 'r', args=[vmf])
 try:
     ed.wait_loaded()
+    check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
     card = open_edit(ed)
     check(card['glow'] and not card['relief'] and card.get('editing') == m, f'after a restart the card remembers: {card}')
     src = card['image'].replace('\\', '/')
@@ -157,6 +159,7 @@ for scale in (1.25, 1.5):
     ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
     try:
         ed.wait_loaded()
+        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
         card = open_edit(ed)
         check(card.get('editing') == m, f'scale {scale}: the card of the made texture')
         t = ed.call(cmd='ui').get('texts') or {}

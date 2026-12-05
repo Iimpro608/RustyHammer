@@ -117,6 +117,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
+        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
         stock = sky_name(ed)
         ed.drop(pano)
         ed.wait_rect('card:create')
@@ -177,6 +178,7 @@ if __name__ == '__main__':
     ed = Ed(tag + 'r', args=[vmf])
     try:
         ed.wait_loaded()
+        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
         check(sky_name(ed) == name, f'after a restart the map keeps its own sky: {sky_name(ed)}')
         # a map without light of its own opens in even light with the sky off
         ed.call(cmd='env', sky=True)
@@ -188,6 +190,7 @@ if __name__ == '__main__':
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
+            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
             ed.drop(square)
             ed.wait_rect('card:create')
             ed.click('card:use:sky', frames=6)
@@ -205,6 +208,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
+            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

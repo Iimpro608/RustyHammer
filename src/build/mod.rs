@@ -982,6 +982,89 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new(), from })
 }
 
+/// How far over the ceiling a light cover reaches in from a wall's inner face.
+const COVER_IN: f64 = 4.0;
+
+/// Light covers for the build: a ceiling between walls that rise just past it gets, along each such wall, a strip
+/// of TOOLS/TOOLSBLOCKLIGHT on the wall top, from its outer face to a little over the ceiling. vrad's fast
+/// pass lights the walls' inner faces a luxel past their top edge, in the open sliver over the ceiling, and that
+/// row blends into the wall under it: a bright band, and its bounce lights the whole room. Covered from above it
+/// stays dark. Blocklight is not drawn and not solid, so nothing changes in the game but the light. Added only
+/// to the text the compilers get, so it follows every wall and ceiling as they are at build time, old maps too.
+pub fn light_covers(built: &[Built]) -> Vec<Vec<SideSpec>> {
+    let walls: Vec<&Wall> = built.iter().filter_map(|b| if let Part::Wall(w) = &b.part { Some(w) } else { None }).collect();
+    let roofs: Vec<&roof::Roof> = built.iter().filter_map(|b| if let Part::Roof(r) = &b.part { Some(r) } else { None }).collect();
+    let mut out = Vec::new();
+    for b in built {
+        let Part::Slab(s) = &b.part else { continue };
+        if s.kind != "ceiling" {
+            continue;
+        }
+        let top = s.z1 + 2.0 * geom::RECESS;
+        let n = s.poly.len();
+        if n < 3 {
+            continue;
+        }
+        let mid = mul2(s.poly.iter().fold([0.0, 0.0], |a, p| add2(a, *p)), 1.0 / n as f64);
+        // a roof on these walls keeps the sky off already, and its attic may have lamps the strip would shade
+        if roofs.iter().any(|r| (r.zb - top).abs() < 1.0 && room::inside(&r.rect, mid)) {
+            continue;
+        }
+        for w in walls.iter().filter(|w| (w.top - top).abs() < 0.6 && w.len() >= 1.0) {
+            let (d, nrm, l, t) = (w.dir(), w.normal(), w.len(), w.t);
+            // the stretch of the wall a ceiling edge runs along, on either face of it
+            let mut span: Option<(f64, f64, f64)> = None;
+            for i in 0..n {
+                let (p, q) = (s.poly[i], s.poly[(i + 1) % n]);
+                let e = sub2(q, p);
+                if len2(e) < 2.0 * geom::RECESS || geom::cross2(unit2(e), d).abs() > 0.01 {
+                    continue;
+                }
+                let (op, oq) = (dot2(sub2(p, w.a), nrm), dot2(sub2(q, w.a), nrm));
+                if (op.abs() - t / 2.0).abs() > 1.0 || (oq - op).abs() > 0.5 {
+                    continue;
+                }
+                let (a0, a1) = {
+                    let (x, y) = (dot2(sub2(p, w.a), d), dot2(sub2(q, w.a), d));
+                    (x.min(y).max(0.0) - t, x.max(y).min(l) + t)
+                };
+                if a1 - a0 > 2.0 * t + 1.0 {
+                    let side = op.signum();
+                    span = Some(span.map_or((a0, a1, side), |(b0, b1, sd)| (b0.min(a0), b1.max(a1), sd)));
+                }
+            }
+            let Some((a0, a1, side)) = span else { continue };
+            let at = |a: f64, c: f64| add2(add2(w.a, mul2(d, a)), mul2(nrm, side * c));
+            let (c0, c1) = (-t / 2.0, t / 2.0 + COVER_IN);
+            let mut strip = vec![at(a0, c0), at(a1, c0), at(a1, c1), at(a0, c1)];
+            if !geom::is_convex_ccw(&strip) {
+                strip.reverse();
+            }
+            // a stairwell by the wall stays open to the storey above: no strip there rather than slivers round it
+            if s.holes.iter().any(|h| geom::overlap_area(&strip, h) > 0.0) {
+                continue;
+            }
+            out.push(geom::slab_sides(&strip, top, top + 1.0, geom::BLOCKLIGHT, geom::BLOCKLIGHT, geom::BLOCKLIGHT));
+        }
+    }
+    out
+}
+
+/// The map text with `light_covers` added to the world, for the compilers.
+pub fn with_light_covers(path: &std::path::Path, text: String) -> Result<String, String> {
+    if !text.contains("slab1 k=ceiling") {
+        return Ok(text);
+    }
+    let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
+    let built: Vec<Built> = d.heads().into_iter().filter_map(|(_, h)| h.get(parts::KEY).and_then(parts::parse)).collect();
+    let nl = d.line_break();
+    for sides in light_covers(&built) {
+        let (sid, t) = geom::solid_text(&sides, nl, &mut || d.alloc_id());
+        d.add_solid(sid, t, SolidOwner::World)?;
+    }
+    Ok(d.render())
+}
+
 /// For each part a plan adds, the entity of a part it removes that it takes over, if any.
 fn reused_entities(world: &World, p: &Plan) -> Vec<Option<u64>> {
     let cache = world.resource::<BuiltCache>();
@@ -4959,6 +5042,62 @@ mod tests {
         // a part of a kind nothing removed gets an entity of its own
         let ceiling = parts::parse("slab1 k=ceiling p=0,0;8,0;8,8 z=160,164 mt=A mb=B mr=C g=r1").unwrap();
         assert_eq!(pair_entities(&[(75, &n)], &[&ceiling]), vec![None]);
+    }
+
+    #[test]
+    fn a_ceiling_on_its_walls_is_covered_from_the_sky() {
+        let ws = [("-320,-160", "64,-160"), ("64,-160", "64,160"), ("64,160", "-320,160"), ("-320,160", "-320,-160")].map(|(a, b)| wall(a, b));
+        let rect = vec![[-320.0, -160.0], [64.0, -160.0], [64.0, 160.0], [-320.0, 160.0]];
+        let poly = geom::clear_corners(&geom::inset(&rect, 6.0).unwrap());
+        let slab = |kind: &str, z0: f64, z1: f64| Built {
+            part: Part::Slab(parts::Slab { kind: kind.into(), poly: poly.clone(), z0, z1, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![], ladders: vec![] }),
+            group: Some("r1".into()),
+        };
+        let covers = |b: Built| light_covers(&ws.iter().cloned().chain([b]).collect::<Vec<_>>());
+        let c = covers(slab("ceiling", 151.0, 159.0));
+        assert_eq!(c.len(), 4, "a strip along each wall");
+        assert!(c.iter().flatten().all(|x| x.mat == geom::BLOCKLIGHT));
+        let pts: Vec<[f64; 3]> = c.iter().flatten().flat_map(|s| s.pts).collect();
+        let span = |k: usize| (pts.iter().map(|p| p[k].round()).fold(f64::MAX, f64::min), pts.iter().map(|p| p[k].round()).fold(f64::MIN, f64::max));
+        // on the wall tops out to their outer faces
+        assert_eq!((span(0), span(1), span(2)), ((-326.0, 70.0), (-166.0, 166.0), (160.0, 161.0)));
+        // the middle of the ceiling stays open
+        let east: Vec<f64> = c.iter().filter(|b| b.iter().flat_map(|s| s.pts).all(|p| p[0] > 0.0)).flat_map(|b| b.iter().flat_map(|s| s.pts).map(|p| p[0].round())).collect();
+        assert_eq!(east.iter().cloned().fold(f64::MAX, f64::min), 58.0 - COVER_IN);
+        // a floor, and a ceiling that does not reach the wall tops, get none
+        assert!(covers(slab("floor", 16.0, 20.0)).is_empty());
+        assert!(covers(slab("ceiling", 100.0, 108.0)).is_empty());
+        // a stairwell by a wall is left open
+        let mut s = slab("ceiling", 151.0, 159.0);
+        if let Part::Slab(x) = &mut s.part {
+            x.holes = vec![vec![[0.0, 100.0], [58.0, 100.0], [58.0, 154.0], [0.0, 154.0]]];
+        }
+        assert_eq!(covers(s).len(), 2, "the walls by the stairwell get no strip");
+        // under a roof on the same walls the sky is off already
+        let roof = parts::parse("roof1 k=gable p=-320,-160;64,-160;64,160;-320,160 s=0 z=160 a=30 ov=16 th=8 wt=12 f=1 mr=A mu=B me=C mo=D mi=E g=r1").unwrap();
+        assert!(light_covers(&ws.iter().cloned().chain([slab("ceiling", 151.0, 159.0), roof]).collect::<Vec<_>>()).is_empty());
+        // a ceiling drawn the other way round is covered the same
+        let mut cw = slab("ceiling", 151.0, 159.0);
+        if let Part::Slab(x) = &mut cw.part {
+            x.poly.reverse();
+        }
+        let flipped: Vec<[f64; 3]> = covers(cw).iter().flatten().flat_map(|s| s.pts).collect();
+        assert_eq!(flipped.iter().map(|p| p[0].round()).fold(f64::MAX, f64::min), -326.0);
+        assert_eq!(flipped.iter().map(|p| p[1].round()).fold(f64::MIN, f64::max), 166.0);
+    }
+
+    #[test]
+    fn light_covers_go_into_the_build_text_only() {
+        let room = ["wall1 a=-320,-160 b=64,-160 z=16,16,160 t=12 mo=A mi=B me=C g=r1", "slab1 k=ceiling p=-314,-154;58,-154;58,154;-314,154 z=151,159 mt=A mb=B mr=C g=r1"];
+        let mut text = String::from("versioninfo\n{\n\"editorversion\" \"400\"\n}\nworld\n{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\n}\n");
+        for (i, r) in room.iter().enumerate() {
+            text.push_str(&format!("entity\n{{\n\"id\" \"{}\"\n\"classname\" \"func_detail\"\n\"rh_part\" \"{r}\"\n}}\n", 10 + i));
+        }
+        let out = with_light_covers(std::path::Path::new("m.vmf"), text.clone()).unwrap();
+        assert_eq!(out.matches("TOOLS/TOOLSBLOCKLIGHT").count(), 6, "one strip, six sides");
+        // a map with no ceiling goes through as it is
+        let bare = text.replace("slab1 k=ceiling", "slab1 k=floor");
+        assert_eq!(with_light_covers(std::path::Path::new("m.vmf"), bare.clone()).unwrap(), bare);
     }
 
     fn wall_in(a: &str, b: &str, g: &str) -> Built {

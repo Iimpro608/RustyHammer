@@ -260,6 +260,19 @@ pub fn scan(world: &mut World) -> Vec<Row> {
             go: select_focus(&world.resource::<Editor>().doc, &ids),
         });
     }
+    let gaps = crate::gaps::current(world);
+    let mut plates: Vec<u64> = gaps.iter().map(|g| g.plate).collect();
+    plates.dedup();
+    if let Some(g) = plates.first().and_then(|p| crate::gaps::widest(&gaps, *p)) {
+        rows.push(Row {
+            key: "gap".into(),
+            stop: false,
+            text: if plates.len() == 1 { crate::brushes::gap_text(g) } else { format!("Щель: свет пройдёт — щелей у пола и потолка: {}", plates.len()) },
+            why: "В игре по шву пройдёт полоса света, даже в закрытую комнату. Нажмите — редактор покажет плиту, а «Прижать» на её карточке закроет щель.".into(),
+            button: "Показать".into(),
+            go: vec![json!({"cmd": "brush", "op": "select", "ids": [g.plate]}), json!({"cmd": "focus", "ids": [g.plate]})],
+        });
+    }
     let reach = crate::bounds::find(&world.resource::<Editor>().doc, &mut Default::default()).reach;
     if reach > crate::bounds::LIMIT {
         rows.push(Row {

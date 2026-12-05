@@ -74,7 +74,8 @@ Owner's choice: tabs «как в Chrome», one map loaded at a time.
   the neighbour tab takes the window. × on a tab not on screen with parked work asks: «Открыть вкладку» /
   «Закрыть без сохранения» / «Отмена».
 - **«Онлайн»**: while editing together the tab cannot be left — a click or Ctrl+Tab says «Сейчас вы правите
-  карту вместе с другими. Чтобы перейти на другую вкладку, сначала выйдите из совместной правки». Leaving
+  карту вместе с другими. Чтобы перейти на другую вкладку, сначала выйдите из совместной правки: «Онлайн» →
+  «Отключиться…» (в своей комнате — «Закрыть комнату…»)». Leaving
   the room silently would surprise a beginner; parking a shared map is meaningless (the server keeps it).
 - Lessons, the build and the clipboard: unchanged. A lesson or a build belongs to the map on screen; the
   clipboard outlives a switch, so Ctrl+C in one tab and Ctrl+V in another needs nothing extra.
@@ -91,17 +92,57 @@ Owner's choice: tabs «как в Chrome», one map loaded at a time.
   ends on came back too; laid-back work (states, blocks, brush-entity keys, world keys, build areas) is one
   undo step.
 
+- **Two windows**: one window keeps the tab list and the parked copies. It holds `<data>/tabs/tabs.lock`
+  open for as long as it runs (the file holds its process id, for the log); no other window can open it for
+  writing meanwhile, and the system lets go of it however the window ends, so a crashed window's lock is
+  taken by the next one. Shots, benches and headless runs never claim it. A second window says on its strip
+  (and on the start screen) «Вкладки открыты в другом окне редактора — здесь только эта карта», shows only
+  its own map, never reads or writes the list or a parked copy, and opening another map there asks the usual
+  question about saving.
+- **Lessons**: a lesson's practice map (file `urok_…`, made for it) is marked in the list and shown on the
+  strip only while open or holding unsaved work. «Закончить» and «Закрыть» on the end card save it, close it
+  and bring back the map the person was on before the lesson (in a second window too). Begun from the start
+  screen there is nothing to go back to and it stays the one map open; left behind with nothing unsaved it
+  drops out of the list at the next switch. A save that fails leaves it open. A lesson on the person's own
+  empty map («С чего начать») does not mark it.
+- **Start screen**: «Открытые вкладки:» above the recent maps, an orange dot on those with unsaved work; a
+  click opens the tab and its parked work comes back; middle click or the right-click «Закрыть вкладку»
+  closes it (a parked one asks first).
+- **Crash copy over laid-back work**: when a map comes back from its tab with work laid over it, a crash copy
+  another window left for the same file is not laid over that work (it was made without it); it is offered
+  as a map of its own (`<map>_copy.vmf`), as an old copy is.
+- **Closing after the picture**: a close waits a few frames for the recent-list picture; an edit made in
+  them is no longer dropped — the close asks about it.
+- **Lesson asked for its map while the open map's question is up**: it waits; «Отмена» drops the lesson
+  instead of starting it on the person's map. «Дальше» in a second window keeps the way back to the map
+  before the first lesson.
+- Saving writes through a temporary file per process (`<map>.vmf.<pid>.wfedit-tmp`).
+- **Pick**: the editor keeps one kind picked at a time (a thing picked ends a block pick, `brushes::system`),
+  so a mixed pick cannot exist; a switch brings back the blocks with the block the pick grew from and its
+  reach («больше / меньше» go on from there), else the things.
+- **Undo after a save** (the rare refusal): the block's owner was checked by its class against the shell the
+  step kept; when the same step had changed the class (func_detail → func_brush) the check saw another entity
+  and refused. Now the entity counts as the same when its keys and outputs equal one side of the step's own
+  change; a different entity with the same id and class still does not take the block. Two tests.
+- **Switch time** (item for the log): each switch logs «… прочитана и собрана через N с после нажатия». For
+  Widows Field (29 MB, 24 unsaved changes) → the small map at 88 % CPU: the small map is read and built in
+  0.14–0.18 s in the background; parking the Widows Field being left takes 61–2027 ms on the main thread
+  (the whole map with its work written to the parked copy); laying the small map's work back ~0.1 s. The
+  earlier 3.5–10 s readings were the same parking plus the loader and frames starved under full load (the
+  editor runs below normal priority), with the crash-copy writer of the big map competing on its own
+  thread. The window shows the spinner meanwhile; only the parking holds it.
+
 Open (known, not fixed here):
 - A failed parking cannot refuse the switch any more (the new map is already loaded): the crash copy has the
   work instead and the user is told.
-- Two editor windows share one tab list (re-read when the file changes); they can still park the same map.
 - The disk check runs on the bytes the loader read; a save by another program in between is not seen.
-- A mixed pick (blocks and things) comes back as the blocks only; a brush pick's seed and reach are not kept.
-- The start screen does not list the tabs; plain «Открыть» from a lesson leaves the lesson running.
-- Lesson maps open as tabs like any map and stay until closed.
-- After a restart, the merged undo step of a brush entity whose class changed and one of whose blocks was
-  deleted may refuse to undo after a save (old shell check).
-
+- Parking a big map holds the window up to ~2 s under load (whole-map write on the main thread).
+- Outside Windows there is no exclusive file lock: two windows would both keep the list.
+- Two windows saving the same file at the same moment: each checks the disk, then writes; the check and the
+  write are not one step (older than tabs; the second save then wins).
+- Undo puts a block back under its entity when the entity has the same class even if its name or outputs
+  changed since (a renamed entity is still the same one; only a class change is taken as another entity).
+- A room's map shows its cache file name on the tab («shared-…»).
 ## State
 
 - [x] part 1: clipboard between maps, Ctrl+X, icon `act_clip_cut` (1d8312d … 4be279b)
@@ -121,6 +162,14 @@ Open (known, not fixed here):
       editor's own number then reads 3.5–10 s because frames wait); the 24 unsaved changes came back every
       time. Over a second the strip says «Открываю …» with a spinner and the status bar shows the load stage
       (frame `tabspeed_switching_to_wf`)
+- [x] merged `batch-next2` 8fb574c (f7a9cf8); two windows, lessons, start screen, undo, pick: 0563f64 … af5337b
+- [x] on af5337b: `cargo test --workspace` 742 ok / 0 failed; i18n missing 0; `tabs_switch` 1.0 ALL OK (pick
+      with its reach back, menu 5 rows inside); `tabs_two` ALL OK (19 checks, start-screen frame with the dot
+      looked at); `ux_lesson_offer` 18 ok, `ux_lesson_back` 37 ok, `ux_lesson_mech` 13 ok
+- [x] on e9479de: `tabs_switch` 1.25 / 1.5 ALL OK (whole walk, menu inside the window, frames looked at),
+      1.0 «Простой» ALL OK; `ux_lesson_look` 25 ok; `tabs_room` all ok (refusal in words, frame looked at;
+      after «Отключиться» the click opens the map); `tabs_speed` ALL OK at 88 % CPU (stages above)
+- Not run: text_fit for the start screen with the tab list; tabs_room / tabs_speed on af5337b.
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
   with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
   behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.

@@ -40,6 +40,7 @@ mod pivot;
 mod brushes;
 mod build;
 mod buildjob;
+mod buildnav;
 mod lessons;
 mod catalog;
 mod content;
@@ -680,6 +681,7 @@ fn main() {
         cordon::add(&mut app);
         rope::add(&mut app);
         buildjob::add(&mut app);
+        buildnav::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
     repeat::add(&mut app);

@@ -114,14 +114,16 @@ pub fn with<R>(f: impl FnOnce(&mut Nav) -> R) -> R {
     f(&mut cell().lock().unwrap())
 }
 
-/// The usual place, only where NavGen really is: elsewhere it is a path of another machine.
-pub fn default_exe() -> Option<&'static str> {
-    Path::new(DEFAULT_EXE).is_file().then_some(DEFAULT_EXE)
+/// Where NavGen is when no place is set: a NavGen folder beside the editor, else the usual place — only where it
+/// really is, elsewhere that is a path of another machine.
+pub fn default_exe() -> Option<PathBuf> {
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("NavGen").join("NavGen.exe")));
+    beside.into_iter().chain([PathBuf::from(DEFAULT_EXE)]).find(|p| p.is_file())
 }
 
-/// The NavGen to run; empty when none is set and the usual place has none.
+/// The NavGen to run; empty when none is set and the usual places have none.
 pub fn exe_of(st: &crate::settings::Settings) -> PathBuf {
-    if st.navgen_exe.trim().is_empty() { default_exe().map(PathBuf::from).unwrap_or_default() } else { PathBuf::from(st.navgen_exe.trim()) }
+    if st.navgen_exe.trim().is_empty() { default_exe().unwrap_or_default() } else { PathBuf::from(st.navgen_exe.trim()) }
 }
 
 /// «Node areas: 12; links: 30; ladders: 0» from NavGen's output.
@@ -252,7 +254,7 @@ fn quiet(c: &mut Command) {
 #[cfg(not(windows))]
 fn quiet(_: &mut Command) {}
 
-fn start(world: &mut World) -> Result<(), String> {
+pub(crate) fn start(world: &mut World) -> Result<(), String> {
     if with(|n| n.running.is_some()) {
         return Err("навигация уже собирается".into());
     }
@@ -726,7 +728,7 @@ pub fn op(world: &mut World, op: &str, path: Option<String>, index: Option<usize
         "nav_path" => {
             let p = path.unwrap_or_default();
             let mut st = world.resource_mut::<crate::settings::Settings>();
-            st.navgen_exe = if default_exe() == Some(p.trim()) { String::new() } else { p.trim().to_string() };
+            st.navgen_exe = if default_exe().is_some_and(|d| d == Path::new(p.trim())) { String::new() } else { p.trim().to_string() };
             st.save().map_err(|e| format!("настройки не записаны: {e}"))?;
             with(|n| {
                 n.path_edit = None;

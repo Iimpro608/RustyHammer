@@ -154,7 +154,7 @@ impl Tool {
             Tool::Vertex => ("Вершины", "выберите блок, зажмите {mouse:left} на углу или точке ребра и тяните; Alt — вверх и вниз"),
             Tool::Clip => ("Резать", "{mouse:left} дважды по грани блока — линия разреза; мышь вверх-вниз — наклон; Enter — оставить обе части, {mouse:left} по части — убрать её"),
             Tool::Bevel => ("Срезать угол", "{mouse:drag} от ребра блока поперёк грани — на сколько срезать; {mouse:right} — отмена, Esc — хватит"),
-            Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера; Ctrl — без сетки, {mouse:right} — отмена, Esc — хватит"),
+            Tool::Cutout => ("Проём", "{mouse:drag} по стене — где и какого размера, потом двигать и тянуть за края; Enter — вырезать, {mouse:right} — убрать, Esc — хватит"),
             Tool::ModelCut => ("Под модель", "{mouse:left} по двери, окну или другой модели, вдвинутой в стену — проём под неё; Esc — хватит"),
             Tool::ShapeCut => ("Вырезать форму", "{mouse:drag} от середины формы на грани блока или {mouse:left} по её углам; Enter — вырезать, Esc — отмена"),
             Tool::Ladder => ("Лестница", "{mouse:drag} по стене снизу вверх; {mouse:left} по модели лестницы — путь под неё; Esc — хватит"),
@@ -1110,6 +1110,8 @@ fn hotkeys(
             }
         } else if ui.tool == Tool::ShapeCut && ui.shape.busy() {
             ui.shape.reset();
+        } else if ui.tool == Tool::Cutout && ui.cut.busy() {
+            ui.cut.drop_hole();
         } else if ui.tool == Tool::Block && ui.block_shape == "outline" && blockpts::escape(&mut ui) {
         } else if ui.tool == Tool::Block && ui.block_shape == "figure" && figdraw::escape(&mut ui) {
         } else if ui.tool == Tool::Clip && ui.cutl.busy() {
@@ -1274,6 +1276,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Enter | KeyCode::NumpadEnter if trail => u.terrain.path_apply = true,
         KeyCode::Backspace if trail => u.terrain.path_pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
+        KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Cutout => u.cut.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
         KeyCode::Delete if u.tool == Tool::ShapeCut && u.shape.placed() => u.shape.pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if rope::placing(u) => u.rope.enter = true,

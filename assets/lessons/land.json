@@ -502,7 +502,8 @@
       "point": [
         "tool:Дорога",
         "group:more:ground",
-        "group:ground"
+        "group:ground",
+        "shape:edge:2"
       ],
       "done": {
         "mark": "shape:edge:2"

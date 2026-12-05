@@ -322,7 +322,8 @@ try:
     e.key('Escape')
     e.call(cmd='tool', name='shapecut')
     e.settle(6)
-    cam(e, pos=[-200, -700, 150], ang=[5, 90])
+    # the third wall in the middle of the view: the column of «Полный» stands over its left part
+    cam(e, pos=[-384, -700, 150], ang=[5, 90])
     e.settle(6)
     press(e, 'shape:kind:points', frames=6)
     for p in [(-480, -32, 40), (-300, -32, 150), (-300, -32, 40), (-480, -32, 150)]:
@@ -406,6 +407,8 @@ try:
     click3(e, (-400, -32, 170))
     e.call(cmd='tool', name='clip')
     e.settle(6)
+    cam(e, pos=[-384, -700, 150], ang=[5, 90])
+    e.settle(6)
     click3(e, (-480, -32, 96))
     q = px(e, (-304, -32, 96))[0]
     e.inp({'move': [q[0] + 4, q[1] + 3]}, {'wait': 3}, {'move': q}, {'wait': 6}, frames=6)
@@ -420,6 +423,8 @@ try:
     cam(e, pos=[0, -900, 500], ang=[30, 90], frac=0.68)
     e.settle(8)
     e.call(cmd='tool', name='block')
+    e.settle(6)
+    cam(e, pos=[0, -900, 500], ang=[30, 90], frac=0.68)
     e.settle(6)
     press(e, 'block:shape:outline', frames=6)
     # clear of the offer in the lower right corner too
@@ -441,6 +446,8 @@ try:
     cam(e, pos=[-200, -700, 150], ang=[5, 90])
     e.settle(8)
     e.call(cmd='tool', name='shapecut')
+    e.settle(6)
+    cam(e, pos=[-384, -700, 150], ang=[5, 90])
     e.settle(6)
     press(e, 'shape:kind:points', frames=6)
     K = [(-464, -32, 40), (-304, -32, 40), (-304, -32, 152), (-464, -32, 152)]

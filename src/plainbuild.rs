@@ -2296,6 +2296,9 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели с заменёнными материалами не упаковались в карту: {e}"), "line": e}));
         return 1;
     }
+    if st.lock().unwrap().cancelled {
+        return -1;
+    }
     if !own.is_empty() || vfs.is_some() {
         {
             let mut s = st.lock().unwrap();
@@ -2327,6 +2330,9 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             }
             None => Default::default(),
         };
+        if st.lock().unwrap().cancelled {
+            return -1;
+        }
         let own_bytes = own_bytes_in + extra.own.1;
         let r = crate::content::pak::add(&bsp, &extra.files);
         let mut s = st.lock().unwrap();

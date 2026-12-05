@@ -23,7 +23,8 @@ import freegeo as G
 from fixlib import check
 
 SCALE = os.environ.get('WF_CUT_SCALE', '1.0')
-TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', ''))
+FULL = os.environ.get('WF_CUT_MODE') == 'full'
+TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', '')) + ('_full' if FULL else '')
 
 
 # the view left of the card is narrower at the larger scales: the camera stands back so the same things fit
@@ -106,7 +107,8 @@ def unchanged(e, o0, what):
     check(s.get('placed') and same(s.get('outline'), o0), f'{what}: the sketch is still there with the same points ({s.get("placed")}, {s.get("outline") == o0})')
 
 
-exe = F.setup({'ui_scale': float(SCALE)})
+# «Простой» as a fresh install has it is the main pass; WF_CUT_MODE=full runs the same in «Полный»
+exe = F.setup({'ui_scale': float(SCALE), 'simple': not FULL})
 e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
 try:
     e.new_map('cut', size='small')

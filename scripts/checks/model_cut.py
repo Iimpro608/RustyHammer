@@ -168,8 +168,8 @@ try:
     check(solid, 'and the wall round it is whole')
     cy = sum(p[1] for p in r['corners']) / 8
     check(min(ys) - 0.5 < cy < max(ys) + 0.5, f'the door stands in the wall\'s thickness: {cy:.1f} in {min(ys):.1f}..{max(ys):.1f}')
-    ent = e.ent(D)
-    check(ent.get('classname') == 'prop_door_rotating', f'the door put into its doorway opens in the game: {ent.get("classname")}')
+    ent = next(x for x in e.call(cmd='list', model=DOOR)['entities'] if x['id'] == D)
+    check((ent.get('classname') or ent.get('class')) == 'prop_door_rotating', f'the door put into its doorway opens in the game: {ent}')
     blocked = swing_blocked(walls, r['corners'], ent['origin'])
     check(not blocked, f'its leaf swings 90° either way without touching the wall: {blocked[:4]}')
     e.key('Escape', frames=6)

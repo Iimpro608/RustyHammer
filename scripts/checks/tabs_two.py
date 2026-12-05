@@ -95,6 +95,8 @@ try:
     two.shot('second_window')
     st2 = two.call(cmd='tabs', op='state')
     check([t['title'] for t in st2['tabs']] == [f'{tag}_a'], f'the second window shows only its own map ({[t["title"] for t in st2["tabs"]]})')
+    s2 = two.call(cmd='status')
+    check(not s2.get('unsaved') and s2.get('changed_brushes') == 0, f'the second window opened A as its file, without the first one\'s parked work (unsaved {s2.get("unsaved")}, changed blocks {s2.get("changed_brushes")})')
     two.house(op='house', a=[-1000, 700], size='s', rooms=1, turn=0, leaf=False)
     two.settle(6)
     two.call(cmd='app', op='dialog_result', kind='open', path=M['d'])

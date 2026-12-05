@@ -138,6 +138,8 @@ pub struct Session {
     pub launched_empty: bool,
     /// The picture for the recent list is on its way; the close comes after it.
     closing_shot: bool,
+    /// The map's revision when that picture was asked for: an edit made while it was taken is not dropped.
+    closing_rev: Option<u64>,
     /// The «Новая карта» card is up.
     pub new_map: bool,
     pub new_map_error: Option<String>,
@@ -364,6 +366,8 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
         }
         "cancel" => {
             crate::tabs::take_neighbour();
+            // a lesson waiting for its own map does not start on this one
+            crate::lessons::map_refused(world);
             AppOut::Done(Ok(json!({"cancelled": true})))
         }
         other => {
@@ -518,6 +522,11 @@ fn close_after_shot(world: &mut World) -> AppOut {
     // the close queued behind the picture is for the map the picture was of: a tab switch in between put
     // another one on screen, and that one stays
     if shot_done {
+        let rev = world.resource_mut::<Session>().closing_rev.take();
+        if rev.is_some() && rev != world.get_resource::<Editor>().map(|e| e.revision) && dirty(world) {
+            crate::tabs::take_closing();
+            return ask(world, After::Close);
+        }
         if let Some(was) = crate::tabs::take_closing() {
             if !path.as_ref().is_some_and(|p| recent::same_path(p, &was)) {
                 crate::wlog!("закрытие {} отменено: на экране уже другая карта", was.display());
@@ -530,7 +539,10 @@ fn close_after_shot(world: &mut World) -> AppOut {
     let warm = world.resource::<crate::Loaded>().at.is_some_and(|a| a.elapsed() >= world.resource::<Actions>().warmup);
     let shot = path.clone().filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
     if let Some(shot) = shot {
-        world.resource_mut::<Session>().closing_shot = true;
+        let rev = world.get_resource::<Editor>().map(|e| e.revision);
+        let mut s = world.resource_mut::<Session>();
+        s.closing_shot = true;
+        s.closing_rev = rev;
         crate::tabs::set_closing(path.clone());
         world.resource_mut::<Actions>().push_quiet(shot);
         world.resource_mut::<Actions>().push(Action::App(AppReq::Close { force: true }));

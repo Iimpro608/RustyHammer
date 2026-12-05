@@ -1255,6 +1255,14 @@ pub fn check_autosave(world: &mut World) {
         let age_min = f.modified.elapsed().map(|e| e.as_secs() / 60).unwrap_or(0);
         let ed = world.resource::<editor::Editor>();
         let (auto, id) = match crashcopy::load(&f.file, &ed.doc) {
+            // the map already holds work laid back from its tab: a copy left by another window was made
+            // without it, and laying it over would undo that work, so it opens as a map of its own
+            crashcopy::Kept::Same(_, id) if ed.doc.is_dirty() => {
+                if other.is_none() {
+                    other = Some(Restore { file: f.file, age_min, same: false, states: Vec::new(), solids: Vec::new(), world: Vec::new(), heads: Vec::new(), said: id.changes });
+                }
+                continue;
+            }
             crashcopy::Kept::Same(auto, id) => (auto, id),
             crashcopy::Kept::Other { said, marked } => {
                 // an unmarked copy older than the map is what the map was before it was saved

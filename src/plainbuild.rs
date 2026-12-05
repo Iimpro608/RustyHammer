@@ -2315,10 +2315,10 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             return 1;
         }
         // what the map uses from addons, mounted folders and other games, read from the built map itself; when the
-        // walk fails the build goes on as before with its own files, and says so
+        // walk fails the map still ships with its own files, and the build says so
         // a damaged lump can panic the BSP reader; the build thread must still report its end
         let walk = |v: &crate::vfs::Vfs| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::content::addonpack::gather(v, &bsp, &setup.name, &skip, held))).unwrap_or_else(|_| Err("файл карты не прочитался".into()));
-        let mut extra = match vfs.map(walk) {
+        let extra = match vfs.map(walk) {
             Some(Ok(g)) => g,
             Some(Err(e)) => {
                 crate::wlog!("что положить из дополнений, не узнать: {e}");
@@ -2377,6 +2377,11 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     let _ = std::fs::copy(work.join("vbsp.log"), setup.out.join(vbsp_log_name(&setup.name)));
     let lost = crate::opt::lost_of(&published);
     st.lock().unwrap().lost = lost;
+    // an area build is cut out and sealed anew: its water says nothing of the whole map's
+    let whole = st.lock().unwrap().area.is_none();
+    if whole {
+        crate::ready::set_dry(source, crate::opt::dry_water_of(&published));
+    }
     let mb = std::fs::metadata(&published).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
     let mut installed = None;
     let mut nav_said = Value::Null;

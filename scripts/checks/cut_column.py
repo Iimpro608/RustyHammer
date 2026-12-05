@@ -44,8 +44,8 @@ def overlap(a, b):
 
 for _ in range(3):
     e.key('Escape', frames=2)
-if u().get('rects', {}).get('daylight:offer_no'):
-    e.click(centre(e.mark('daylight:offer_no')), frames=6)
+# the weather offer is left alone: on an empty map at the larger scales the «С чего начать» tiles lie over
+# its buttons, and a click on «Не надо» lands on a tile
 e.call(cmd='tool', name='select')
 e.settle(4)
 

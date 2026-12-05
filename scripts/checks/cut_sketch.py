@@ -31,9 +31,23 @@ TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', '')) + 
 BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
+def still(e, name):
+    """The rect of 
+ame once it stops moving: a panel scrolled by the wheel glides on for a few frames, and a
+    click at a rect read while it glides lands on the button that slid under it."""
+    r = e.rect(name)
+    for _ in range(20):
+        e.settle(2)
+        r2 = e.rect(name)
+        if r2 == r:
+            return r2
+        r = r2
+    return r
+
 def press(e, name, frames=8):
     reveal(e, name)
-    e.click(name, frames=frames)
+    r = still(e, name) or e.wait_rect(name)
+    e.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
 
 
 def reveal(e, name):
@@ -76,6 +90,11 @@ def cam(e, pos, ang, frac=0.4):
     view = e.rect('view')
     if not view or BACK == 0.0:
         return
+    # the open tool column stands over the left of the view while a tool is in hand: aim right of it
+    rs = (e.call(cmd='ui') or {}).get('rects') or {}
+    col = [r for k, r in rs.items() if k.startswith('group:row:')]
+    edge = max(r[2] for r in col) + 8 if col else view[0] + 180
+    view = [max(view[0], edge), view[1], view[2], view[3]]
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
     a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
     if not a or not b or not c or abs(b[0] - a[0]) < 1 or abs(c[1] - a[1]) < 1:

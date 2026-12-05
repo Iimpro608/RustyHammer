@@ -37,9 +37,13 @@ GAP = 2
 BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
+LAST = {}
+
+
 def cam(e, pos, ang, frac=0.4):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
-    looks at is in the middle of the view the side panel leaves, not under the panel."""
+    looks at is in the middle of the view the side panel and the open tool column leave, not under them."""
+    LAST.update(pos=pos, ang=ang, frac=frac)
     p, y = math.radians(ang[0]), math.radians(ang[1])
     fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
     right = [math.sin(y), -math.cos(y), 0.0]
@@ -48,6 +52,11 @@ def cam(e, pos, ang, frac=0.4):
     view = e.rect('view')
     if not view or BACK == 0.0:
         return
+    # the open tool column stands over the left of the view while a tool is in hand: aim right of it
+    rs = (e.call(cmd='ui') or {}).get('rects') or {}
+    col = [r for k, r in rs.items() if k.startswith('group:row:')]
+    edge = max(r[2] for r in col) + 8 if col else view[0] + 180
+    view = [max(view[0], edge), view[1], view[2], view[3]]
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
     a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
     if not a or not b or not c or abs(b[0] - a[0]) < 1 or abs(c[1] - a[1]) < 1:
@@ -56,6 +65,13 @@ def cam(e, pos, ang, frac=0.4):
     # a little above the middle: the bars over the bottom of a short view stand high at these scales
     lift = (view[1] + (view[3] - view[1]) * frac - a[1]) / ((c[1] - a[1]) / 100)
     e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
+
+
+def recam(e):
+    """The last camera again, once a tool is in hand and its column stands over the left of the view."""
+    e.settle(6)
+    cam(e, **LAST)
+    e.settle(4)
 
 
 def px(e, *pts):
@@ -152,7 +168,7 @@ try:
 
     # ---------------------------------------------------------------- the door pointed at the south wall
     e.call(cmd='tool', name='place', model=DOOR)
-    e.settle(10)
+    recam(e)
     # the wall's outside face is the first thing the ray meets at y < -256
     aim = px(e, (-40, -300, 60))[0]
     e.inp({'move': [aim[0] + 8, aim[1] + 4]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
@@ -208,7 +224,8 @@ try:
     cam(e, **CAM, frac=0.62 if SCALE == '1.5' else 0.4)
     e.call(cmd='select', ids=[D])
     e.call(cmd='tool', name='move')
-    e.settle(14)
+    recam(e)
+    e.settle(8)
     hd = ui(e).get('handles') or {}
     c, tx = hd.get('centre'), (hd.get('tips') or [None])[0]
     u1 = e.status()['undo']
@@ -256,7 +273,7 @@ try:
     # ---------------------------------------------------------------- Shift: no hole; then «Под модель» on it
     cam(e, **CAM)
     e.call(cmd='tool', name='place', model=DOOR)
-    e.settle(10)
+    recam(e)
     aim = px(e, (150, -300, 60))[0]
     n0 = len(solids(e))
     e.inp({'move': aim}, {'wait': 4}, {'key_down': 'Shift'}, {'wait': 8}, frames=6)
@@ -268,7 +285,7 @@ try:
     check(len(D2) == 1 and not hole_of(e, D2[0]).get('owned') and len(solids(e)) == n0, 'Shift + click: the door goes in, the wall is not cut')
     e.key('Escape', frames=4)
     e.call(cmd='tool', name='cutout')
-    e.settle(6)
+    recam(e)
     e.click('cutkind:tool.modelcut', frames=8)
     print(e.shot('c0_card'))
     if D2:
@@ -306,7 +323,7 @@ try:
     # ---------------------------------------------------------------- a pillar narrower than the door
     cam(e, pos=[416, -900, 140], ang=[4, 90])
     e.call(cmd='tool', name='place', model=DOOR)
-    e.settle(10)
+    recam(e)
     aim = px(e, (416, -280, 60))[0]
     e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
     F.until(lambda: (ui(e).get('model_cut') or {}).get('why'), 6)
@@ -325,8 +342,10 @@ try:
     e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- a crate against a wall cuts nothing
+    # each thing aimed at gets the camera on itself: at 1.5 the open column leaves little of the view
+    cam(e, pos=[-160, -900, 140], ang=[4, 90])
     e.call(cmd='tool', name='place', model=CRATE)
-    e.settle(10)
+    recam(e)
     aim = px(e, (-160, -300, 40))[0]
     n1 = solids(e)
     e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
@@ -369,9 +388,9 @@ try:
     check(hole_of(e, D).get('owned'), 'the other door keeps its hole')
 
     # ---------------------------------------------------------------- a window at chest height keeps its sill
-    cam(e, **CAM)
+    cam(e, pos=[190, -900, 140], ang=[4, 90])
     e.call(cmd='tool', name='place', model=WINDOW)
-    e.settle(10)
+    recam(e)
     # on the wall's face, clear of the doors: a point in front of it would hit the wall elsewhere from a
     # camera off to one side
     aim = px(e, (190, -262, 48))[0]

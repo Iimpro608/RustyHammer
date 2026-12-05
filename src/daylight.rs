@@ -56,7 +56,7 @@ fn dark(ed: &Editor) -> bool {
 /// Areas over the bottom of the view the switch steps above when they reach under it: the «С чего начать»
 /// tiles of an empty map, the lesson cards, and the keys panel of the other corner once a narrow view (a large
 /// interface) brings the two together.
-const BELOW: [(&str, bevy_egui::egui::Order); 5] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Foreground), ("lesson_end", bevy_egui::egui::Order::Foreground), ("lesson_offer", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle)];
+const BELOW: [(&str, bevy_egui::egui::Order); 5] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Tooltip), ("lesson_end", bevy_egui::egui::Order::Foreground), ("lesson_offer", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle)];
 
 fn switch(
     mut contexts: bevy_egui::EguiContexts,
@@ -115,7 +115,7 @@ fn switch(
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                 let items = [
-                    (Icon::GroupLight, "Править при свете", "Карта освещена ровно, всё видно. Только в вашем редакторе: на саму карту и игру не влияет"),
+                    (Icon::Daylight, "Править при свете", "Карта освещена ровно, всё видно. Только в вашем редакторе: на саму карту и игру не влияет"),
                     (Icon::Night, "Как в игре", "Свет самой карты — луна, фонари, туман и небо: так её увидит игрок"),
                 ];
                 let r = ui.scope(|ui| theme::segmented(ui, set, &items, if even { 0 } else { 1 }));

@@ -48,6 +48,9 @@ struct Press {
     at: Vec2,
     tilt: f64,
     stage: u8,
+    /// The view at the press: flown or turned meanwhile, the pointer has moved over the face though it
+    /// stands still in the window.
+    view: Option<Transform>,
 }
 
 /// One block the plane crosses: its two halves and their edges.
@@ -84,6 +87,11 @@ pub struct CutUi {
 }
 
 impl CutUi {
+    /// The left button is down on the line.
+    pub fn held(&self) -> bool {
+        self.press.is_some() && self.a.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.a.is_some()
     }
@@ -196,7 +204,7 @@ fn pick_face(world: &mut World, o: V3, d: V3) -> Option<Result<(Face, V3), &'sta
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().cutl.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().cutl.busy() {
         world.resource_mut::<UiState>().cutl.reset();
         return;
     }
@@ -224,6 +232,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             _ => None,
         },
     };
+    // looked away from the face with the button held: the line keeps the last point on it
+    let here = here.or_else(|| world.resource::<UiState>().cutl.held().then(|| world.resource::<UiState>().cutl.pointer).flatten());
     world.resource_mut::<UiState>().cutl.pointer = here;
     // which half the pointer is over
     if stage == 2 {
@@ -245,14 +255,15 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
     }
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         let tilt = world.resource::<UiState>().cutl.tilt;
-        world.resource_mut::<UiState>().cutl.press = Some(Press { at: screen, tilt, stage });
+        let view = super::flyhold::view(world);
+        world.resource_mut::<UiState>().cutl.press = Some(Press { at: screen, tilt, stage, view });
         match stage {
             0 => match pick_face(world, o, d) {
                 Some(Ok((f, p))) => {
                     let q = snap(f.plane.uv(p), step);
                     let mut u = world.resource_mut::<UiState>();
                     u.cutl.reset();
-                    u.cutl.press = Some(Press { at: screen, tilt: 0.0, stage: 0 });
+                    u.cutl.press = Some(Press { at: screen, tilt: 0.0, stage: 0, view });
                     u.cutl.face = Some(f);
                     u.cutl.a = Some(q);
                     u.cutl.pointer = Some(q);
@@ -276,7 +287,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
     let press = world.resource::<UiState>().cutl.press;
     // the pointer runs in window pixels, the distances above are interface points
     let zoom = world.resource::<UiState>().zoom.max(0.1);
-    let moved = press.is_some_and(|p| p.at.distance(screen) / zoom > DRAG_PX);
+    let flown = press.is_some_and(|p| p.stage == 0 && super::flyhold::moved(world, p.view));
+    let moved = press.is_some_and(|p| p.at.distance(screen) / zoom > DRAG_PX) || flown;
     if buttons.pressed(MouseButton::Left) && moved {
         if let Some(p) = press.filter(|p| p.stage == 2) {
             let raw = p.tilt + ((p.at.y - screen.y) / zoom) as f64 * TILT_PER_PX;
@@ -303,7 +315,8 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     }
                 }
             }
-            Some(2) if !tilting && !over_ui => {
+            // a press that only looked round (the view turned, flew or came nearer) throws nothing away
+            Some(2) if !tilting && !over_ui && !p.is_some_and(|p| super::flyhold::moved(world, p.view)) => {
                 let over = world.resource::<UiState>().cutl.over;
                 match over {
                     Some(left) => apply(world, if left { "right" } else { "left" }),
@@ -639,7 +652,7 @@ fn bevel_apply(world: &mut World) {
 }
 
 pub fn bevel_viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().bevel.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().bevel.busy() {
         let mut u = world.resource_mut::<UiState>();
         u.bevel.drag = None;
         u.bevel.preview = None;

@@ -243,7 +243,7 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
     let Some((lo, hi)) = b.bounds(&set) else { return Err("Растянуть: выберите блоки".into()) };
     let plane = if up { hi[k] } else { lo[k] };
     let step = if up { dist } else { -dist };
-    let through = "Так не растянуть: сторона прошла бы через противоположную";
+    let through = crate::refusal::STRETCH_THROUGH;
     if hi[k] - lo[k] + dist < 1.0 {
         return Err(through.into());
     }
@@ -258,7 +258,8 @@ pub fn stretch_plan(world: &World, ids: &[u64], side: usize, dist: f64) -> Resul
         }
         let to: Vec<[f64; 3]> = from.iter().map(|c| {
             let mut c = *c;
-            c[k] = (c[k] + step).round();
+            // the side goes by the drag's whole units from where it stood: a side on a half unit keeps it
+            c[k] = ((c[k] + step) * 1000.0).round() / 1000.0;
             c
         }).collect();
         // the hull of the moved and the staying corners is a box again even when the moved side went past the
@@ -1247,6 +1248,25 @@ impl Brushes {
             grid.insert((i64::MIN, i64::MIN), huge);
             grid
         })
+    }
+
+    /// Brushes whose columns meet the ground rectangle of `lo`..`hi` (Source), each once; map-sized ones left out.
+    pub fn in_columns(&self, lo: [f64; 3], hi: [f64; 3]) -> Vec<u64> {
+        let cols = self.columns();
+        let (a, b) = (Self::col(lo[0], lo[1]), Self::col(hi[0], hi[1]));
+        let huge: HashSet<u64> = cols.get(&(i64::MIN, i64::MIN)).map(|v| v.iter().copied().collect()).unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for x in a.0..=b.0 {
+            for y in a.1..=b.1 {
+                for id in cols.get(&(x, y)).into_iter().flatten() {
+                    if !huge.contains(id) && seen.insert(*id) {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn adjacency(&mut self) -> &HashMap<u64, Vec<u64>> {
@@ -4310,7 +4330,7 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 let mut ed = world.resource_mut::<Editor>();
                 crate::reshape::move_corners(&text, &from, &to, || ed.doc.alloc_id())
             };
-            let out = out.map_err(|e| format!("Вершину так не сдвинуть: {}", e.text()))?;
+            let out = out.map_err(|e| crate::refusal::corner(&e))?;
             let (ids, parts) = apply_hand_edit(world, "Вершины блока", vec![(id, Some(out), owner)], &[id])?;
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
@@ -4355,12 +4375,18 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
                 v["part"] = json!(new);
                 return Ok(v);
             }
-            let Some(out) = brushedit::move_face(&text, side, dist) else {
-                return Err("Грань так не встанет: блок вывернется или потеряет другую грань".into());
-            };
+            if let Some(why) = crate::refusal::face(&text, side, dist) {
+                return Err(why.into());
+            }
+            let Some(out) = brushedit::move_face(&text, side, dist) else { return Err(crate::refusal::LOST_SIDE.into()) };
+            let thin = crate::refusal::thin_after(&text, side, dist);
             let (ids, parts) = apply_hand_edit(world, "Грань блока", vec![(id, Some(out), owner)], &[id])?;
             select(world, ids.clone(), false, Some(ids[0]), None);
-            Ok(with_release(info(world)?, parts))
+            let mut v = with_release(info(world)?, parts);
+            if let Some(w) = thin.filter(|_| v.get("notice").is_none() && crate::refusal::first_thin_warning()) {
+                v["notice"] = json!(w);
+            }
+            Ok(v)
         }
         "duplicate" => {
             let whole = with_pairs(world, world.resource::<BrushSel>().ids.iter().copied());
@@ -4982,6 +5008,7 @@ pub fn drag_apply(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3) {
 
 /// Puts the preview back; with `commit` the move becomes one edit.
 pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool) {
+    let exact = crate::stick::take_move();
     let Some((_, ents)) = world.resource_mut::<BrushSel>().drag.take() else { return };
     let roots: Vec<Entity> = world.resource::<Brushes>().live.values().copied().collect();
     for e in roots {
@@ -5016,8 +5043,11 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
         let st = if snap { grid } else { 1.0 };
         [(p[0] as f64 / st).round() * st, (p[1] as f64 / st).round() * st, (p[2] as f64).round()]
     });
+    // the drag already went by its step; whole units keep corners that were on them where they were, and
+    // corners off them keep their own offset, as the move is relative
     let mv = to_source(t);
-    let mv = [mv[0] as f64, mv[1] as f64, mv[2] as f64].map(|c| if snap { (c / grid).round() * grid } else { (c * 1000.0).round() / 1000.0 });
+    // a move laid on a neighbour's face is taken as it is: the face may be off whole units
+    let mv = exact.unwrap_or([mv[0] as f64, mv[1] as f64, mv[2] as f64].map(f64::round));
     let rp = [
         r[0][0] * pivot[0] + r[0][1] * pivot[1] + r[0][2] * pivot[2],
         r[1][0] * pivot[0] + r[1][1] * pivot[1] + r[1][2] * pivot[2],
@@ -5763,7 +5793,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         if crate::ui::cutout::taken(&b) {
             actions.tool_req = Some(crate::actions::ToolReq::Bevel);
         }
-        let b = theme::chip(ui, set, Some(Icon::BuildOpening), "Проём…", None, false)
+        let b = theme::chip(ui, set, Some(Icon::Cutout), "Проём…", None, false)
             .on_hover_text(crate::cmds::fill("Дыра насквозь через стену или любой блок: прямоугольник, арка, круг или овал. Выберите форму, зажмите {mouse:left} на грани и тяните — так задаются место и размер.
 Своей формой: поставьте блок там, где нужна дыра, выберите его вместе с тем, что резать, и нажмите «Вычесть»."));
         theme::mark(ui.ctx(), "brush:cut", b.rect);

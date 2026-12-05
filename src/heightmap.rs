@@ -176,8 +176,13 @@ pub fn area(doc: &crate::doc::Doc, f: &Found) -> Result<Area, String> {
         max_height: 0.0,
         others: 0,
     };
+    // ground on two heights (a tier over another) would fill the count with squares of another tier
+    if f.tiles.iter().any(|t| (t.hi[2] - a.z0).abs() > 0.5 || (t.lo[2] - a.z_lo).abs() > 0.5) {
+        return Err("Земля лежит на разной высоте или ярусами: картинка ложится только на одну ровную землю на одной высоте.".into());
+    }
+    let cells: std::collections::HashSet<(i64, i64)> = f.tiles.iter().map(|t| ((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64)).collect();
     let (nx, ny) = a.across();
-    if nx * ny != f.tiles.len() {
+    if nx * ny != f.tiles.len() || cells.len() != f.tiles.len() {
         return Err("Квадраты земли не складываются в прямоугольник: картинка ложится только на сплошную землю.".into());
     }
     let top = f.shell.as_ref().map(|s| s.hi[2]).unwrap_or(a.z0 + 4096.0 + HEADROOM);

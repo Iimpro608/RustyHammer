@@ -505,6 +505,10 @@ fn place_bar(world: &mut World) {
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().shape.busy() {
+        world.resource_mut::<UiState>().shape.reset();
+        return;
+    }
     // Delete takes the point under the pointer now, not the one it was over a frame ago
     let fresh = {
         let s = &world.resource::<UiState>().shape;
@@ -606,9 +610,11 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
             _ => None,
         },
     };
-    // a size drag let go while another tool was in hand ends where the pointer last was while held
+    // a size drag let go while another tool was in hand ends where the pointer last was while held; turned
+    // away from the face while drawing, the outline keeps the last point on it
     let ended = world.resource::<UiState>().shape.centre.is_some() && !buttons.pressed(MouseButton::Left);
-    let here = if ended { world.resource::<UiState>().shape.pointer.or(here) } else { here };
+    let last = world.resource::<UiState>().shape.pointer;
+    let here = if ended { last.or(here) } else { here.or_else(|| world.resource::<UiState>().shape.centre.and(last)) };
     world.resource_mut::<UiState>().shape.pointer = here;
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         let drawing_points = kind == Kind::Points && face.is_some() && !world.resource::<UiState>().shape.points.is_empty();
@@ -650,6 +656,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
                     u.shape.last_click = Some((std::time::Instant::now(), q));
                 } else {
                     u.shape.centre = Some(q);
+                    u.shape.pointer = Some(q);
                 }
             }
             Some(Err(e)) => world.resource_mut::<UiState>().shape.last = Some(e.into()),

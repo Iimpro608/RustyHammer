@@ -254,7 +254,7 @@ pub fn system(
                 }
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     *height_drag = None;
-                    actions.push(Action::Heightmap(HeightmapReq { op: "set".into(), height: Some((v / 16.0).round() * 16.0), ..Default::default() }));
+                    actions.push(Action::Heightmap(HeightmapReq { op: "set".into(), height: Some(v.round()), ..Default::default() }));
                 }
             });
 

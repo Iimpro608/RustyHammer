@@ -107,7 +107,7 @@ fn rect_of(d: &Drag, b: [f64; 2], step: f64, shape: Shape) -> ([f64; 2], [f64; 2
 }
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().cut.drag.is_some() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().cut.drag.is_some() {
         world.resource_mut::<UiState>().cut.drag = None;
         return;
     }

@@ -64,6 +64,8 @@ icon_table! {
     GroundAll "act_ground_all" 18 "Выбрать всю землю";
     GroundMaterial "act_ground_material" 18 "Материал всей земли";
     GroundLay "act_ground_lay" 18 "Положить землю туда, где её нет";
+    GroundAdd "act_ground_add" 18 "Добавить землю: рядом или ярусом";
+    SkyPick "act_sky_pick" 18 "Выбрать небо карты";
     Group "act_group" 18 "Сгруппировать";
     Ungroup "act_ungroup" 18 "Разгруппировать";
     RandomYaw "act_random_yaw" 18 "Случайный поворот";
@@ -346,6 +348,34 @@ icon_table! {
     MechCount "mech_count" 14 "По счёту: срабатывает после нескольких нажатий";
     MechSpin "mech_spin" 14 "Крутится всё время или по сигналу";
     MechTurn "mech_turn" 14 "Поворачивается на угол и останавливается";
+    // each function its own picture (see `one_icon_one_function`)
+    Foliage "tool_foliage" 22 "Растения: кисть рисует деревья, кусты и траву";
+    Ladder "tool_ladder" 22 "Приставная лестница: лезть вверх по стене";
+    BuildRamp "build_ramp" 18 "Клин: пандус, откос";
+    BuildTower "build_tower" 18 "Башня";
+    BuildArch "build_arch" 18 "Арка на двух опорах";
+    Cutout "tool_cutout" 22 "Проём в стене своей формы: прямоугольник, арка, круг, овал";
+    BuildEdit "build_edit" 18 "Править постройку: маркеры и значения";
+    Props "act_props" 18 "Свойства выбранного";
+    ToolDecal "tool_decal" 22 "Наклейка: картинка на стену, пол или землю";
+    TerrainNew "terrain_new" 22 "Новый рельеф: прямоугольник земли";
+    TerrainImage "terrain_image" 22 "Рельеф из картинки высот";
+    Hollow "act_hollow" 18 "Сделать блок полым";
+    Merge "act_merge" 18 "Слить блоки в один";
+    Subtract "act_subtract" 18 "Вычесть блок из остальных";
+    Tie "act_tie" 18 "Блоки в сущность (func_detail)";
+    Heavy "view_heavy" 18 "Что тяжёлое: что нагружает карту";
+    Limits "view_limits" 18 "Лимиты карты";
+    Daylight "view_daylight" 18 "Править при ровном свете";
+    World "view_world" 18 "Мир: луна, туман и небо";
+    GroundDelete "act_ground_delete" 18 "Удалить всю землю";
+    WarnNoModel "warn_no_model" 16 "Нет файла модели";
+    WarnNoSpawn "warn_no_spawn" 16 "На карте нет точки появления";
+    WarnSpawnStuck "warn_spawn_stuck" 16 "Точка появления в земле или в блоке";
+    WarnBrokenLink "warn_broken_link" 16 "Действие ни к чему не ведёт";
+    WarnTiltedHinge "warn_tilted_hinge" 16 "Петли двери стоят наискось";
+    WarnPortal "warn_portal" 16 "Портал в двери не работает";
+    WarnLostDecal "warn_lost_decal" 16 "Наклейке не на чем держаться";
 }
 
 impl Icon {
@@ -1288,6 +1318,93 @@ mod tests {
         assert!(extra.is_empty(), "drawings without an id: {extra:?}");
         // ids added after the set was ordered draw with the placeholder until their art arrives
         eprintln!("icons without a drawing yet: {missing:?}");
+    }
+
+    /// Icons that stand for one function shown in several rows; everything else has its own.
+    const SAME_FUNCTION: &[(super::Icon, &[&str], &str)] = &[
+        (super::Icon::LineUp, &["sel.align_x_min", "sel.align_x_mid", "sel.align_x_max", "sel.align_y_min", "sel.align_y_mid", "sel.align_y_max", "sel.align_z_min"], "«Выровнять»: какой край и по какой оси — выбор внутри одного действия"),
+        (super::Icon::Mirror, &["sel.mirror_x", "sel.mirror_y"], "«Зеркально» по одной из двух осей"),
+        (super::Icon::Spread, &["sel.spread_x", "sel.spread_y"], "«Расставить поровну» по одной из двух осей"),
+        (super::Icon::GroupObjects, &["group.game", "tool.thing"], "в группе «Объекты игры» один инструмент, её кнопка и строка — каталог объектов"),
+        (super::Icon::Heavy, &["group.opt", "view.heavy"], "«Оптимизация» открывается «Что тяжёлым»: её команда — Cmd::Heavy"),
+    ];
+
+    /// Every function of the command table, the tool rows, the tool groups and «Проблемы» has an icon of its own.
+    /// A function is a command (a tool row that only takes its command is that command), a row that takes a tool
+    /// in one of its modes, or a kind of problem.
+    #[test]
+    fn one_icon_one_function() {
+        use crate::ui::toolgroups::{Group, TOOLS};
+        use std::collections::{BTreeMap, BTreeSet};
+        let id_of = |c: crate::cmds::Cmd| crate::cmds::DEFS.iter().find(|d| d.cmd == c).map(|d| d.id.to_string()).unwrap_or_else(|| format!("{c:?}"));
+        let mut by: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+        for d in crate::cmds::DEFS {
+            by.entry(d.icon.id()).or_default().insert(d.id.into());
+        }
+        for t in TOOLS {
+            if t.mode.is_some() {
+                // a row may share an id only with its own command, and then draws the same
+                assert!(crate::cmds::DEFS.iter().all(|d| d.id != t.id || (d.cmd == t.cmd && d.icon == t.icon)), "tool row {} has another command's id", t.id);
+                by.entry(t.icon.id()).or_default().insert(t.id.into());
+            } else {
+                let own = crate::cmds::DEFS.iter().find(|d| d.cmd == t.cmd).map(|d| d.icon);
+                assert!(own.is_none_or(|i| i == t.icon), "tool row {} draws {} but its command {}", t.id, t.icon.id(), own.unwrap().id());
+                by.entry(t.icon.id()).or_default().insert(id_of(t.cmd));
+            }
+        }
+        for g in Group::ALL.into_iter().chain([Group::Opt]) {
+            let own = crate::cmds::DEFS.iter().find(|d| d.cmd == g.cmd()).map(|d| d.icon);
+            let key = format!("group.{}", g.code());
+            if own != Some(g.icon()) || id_of(g.cmd()) != key {
+                by.entry(g.icon().id()).or_default().insert(key);
+            }
+        }
+        for t in crate::work::Trouble::ALL {
+            by.entry(t.icon().id()).or_default().insert(format!("trouble.{}", t.code()));
+        }
+        let mut repeats = Vec::new();
+        for (icon, fns) in &by {
+            if fns.len() < 2 {
+                continue;
+            }
+            let allowed = SAME_FUNCTION.iter().find(|(i, _, _)| i.id() == *icon);
+            if !allowed.is_some_and(|(_, list, _)| fns.iter().all(|f| list.contains(&f.as_str()))) {
+                repeats.push(format!("{icon}: {fns:?}"));
+            }
+        }
+        assert!(repeats.is_empty(), "one icon for several functions: {repeats:#?}");
+        // an allowance for a pair that no longer shares its icon is stale
+        for (i, list, _) in SAME_FUNCTION {
+            assert!(by.get(i.id()).is_some_and(|f| f.len() > 1 && list.iter().all(|x| f.contains(*x))), "stale allowance: {}", i.id());
+        }
+    }
+
+    /// No two icon files are the same picture: byte for byte, or the same drawing in another wrapping.
+    #[test]
+    fn no_two_files_draw_the_same() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        let mut bytes: std::collections::HashMap<Vec<u8>, String> = Default::default();
+        let mut drawn: std::collections::HashMap<String, String> = Default::default();
+        let mut same = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('_') || !(name.ends_with(".svg") || name.ends_with(".png")) {
+                continue;
+            }
+            let b = std::fs::read(e.path()).unwrap();
+            if let Some(o) = bytes.insert(b.clone(), name.clone()) {
+                same.push(format!("{o} = {name}"));
+            }
+            if name.ends_with(".svg") {
+                // what is drawn: the elements after the <svg> tag, spacing aside
+                let t = String::from_utf8_lossy(&b);
+                let body: String = t[t.find('>').map_or(0, |k| k + 1)..].split_whitespace().collect::<Vec<_>>().join(" ");
+                if let Some(o) = drawn.insert(body, name.clone()) {
+                    same.push(format!("{o} draws as {name}"));
+                }
+            }
+        }
+        assert!(same.is_empty(), "icon files that are the same picture: {same:?}");
     }
 
     #[test]

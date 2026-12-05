@@ -105,9 +105,9 @@ struct TileDef {
 const TILES: [TileDef; 5] = [
     TileDef { key: "terrain", icon: Icon::ToolTerrain, title: "Слепить рельеф", sub: "холмы, ямы, дороги" },
     TileDef { key: "water", icon: Icon::KindWater, title: "Налить воду", sub: "пруд или озеро" },
-    TileDef { key: "forest", icon: Icon::Scatter, title: "Посадить лес", sub: "кисть «Растения»" },
+    TileDef { key: "forest", icon: Icon::Foliage, title: "Посадить лес", sub: "кисть «Растения»" },
     TileDef { key: "house", icon: Icon::BuildRoom, title: "Построить дом", sub: "стены и комната" },
-    TileDef { key: "sky", icon: Icon::Sky, title: "Настроить небо и туман", sub: "окно «Мир»" },
+    TileDef { key: "sky", icon: Icon::World, title: "Настроить небо и туман", sub: "окно «Мир»" },
 ];
 
 /// Lines centred on the tile.

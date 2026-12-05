@@ -124,6 +124,10 @@ pub struct Settings {
     /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
     /// except when the editor is driven through the control port, so checks of other things see them opaque.
     pub fade_panels: Option<bool>,
+    /// A dragged or drawn block, side, corner or thing lands flush on a neighbour's face, on its level or on the ground when it comes near; Ctrl ignores it.
+    pub stick: bool,
+    /// While a drag or a placement is held the camera still flies, turns and zooms.
+    pub move_while_placing: bool,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -192,6 +196,8 @@ impl Default for Settings {
             keys_panel: true,
             big_stay_closed: false,
             fade_panels: None,
+            stick: true,
+            move_while_placing: true,
             lang: None,
         }
     }

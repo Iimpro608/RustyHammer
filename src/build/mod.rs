@@ -302,7 +302,7 @@ pub struct BuildUi {
     /// «Полный» mode: the card shows exact numbers.
     pub expert: bool,
     sel_press: Option<Vec2>,
-    rmb_press: Option<Vec2>,
+    rmb_spent: bool,
     ghost_key: String,
     last_release: Option<(std::time::Instant, Vec2)>,
     /// Each kind with walls keeps its own numbers: a thick tower does not make the next wall thick.
@@ -459,7 +459,7 @@ impl Default for BuildUi {
             ends: None,
             expert: false,
             sel_press: None,
-            rmb_press: None,
+            rmb_spent: false,
             ghost_key: String::new(),
             last_release: None,
             shapes: HashMap::new(),
@@ -469,6 +469,11 @@ impl Default for BuildUi {
 }
 
 impl BuildUi {
+    /// A drag under the left button: a wall or an area being pulled, a wall top or a part being moved.
+    pub fn held(&self) -> bool {
+        self.draw.as_ref().is_some_and(|d| d.press.is_some()) || self.grab.is_some() || self.egrab.is_some() || self.slide.is_some() || self.roof_slide.is_some() || self.hatch_slide.is_some() || self.plain.slide.is_some()
+    }
+
     /// Esc: drops the chain being drawn. False when there was nothing to drop.
     pub fn back(&mut self) -> bool {
         if let Some(h) = self.alt_hold.take() {
@@ -975,6 +980,89 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
     }
     let neighbours = out.len() - n_new;
     Ok(Plan { remove, add: out, neighbours, drop_solids: Vec::new(), from })
+}
+
+/// How far over the ceiling a light cover reaches in from a wall's inner face.
+const COVER_IN: f64 = 4.0;
+
+/// Light covers for the build: a ceiling between walls that rise just past it gets, along each such wall, a strip
+/// of TOOLS/TOOLSBLOCKLIGHT on the wall top, from its outer face to a little over the ceiling. vrad's fast
+/// pass lights the walls' inner faces a luxel past their top edge, in the open sliver over the ceiling, and that
+/// row blends into the wall under it: a bright band, and its bounce lights the whole room. Covered from above it
+/// stays dark. Blocklight is not drawn and not solid, so nothing changes in the game but the light. Added only
+/// to the text the compilers get, so it follows every wall and ceiling as they are at build time, old maps too.
+pub fn light_covers(built: &[Built]) -> Vec<Vec<SideSpec>> {
+    let walls: Vec<&Wall> = built.iter().filter_map(|b| if let Part::Wall(w) = &b.part { Some(w) } else { None }).collect();
+    let roofs: Vec<&roof::Roof> = built.iter().filter_map(|b| if let Part::Roof(r) = &b.part { Some(r) } else { None }).collect();
+    let mut out = Vec::new();
+    for b in built {
+        let Part::Slab(s) = &b.part else { continue };
+        if s.kind != "ceiling" {
+            continue;
+        }
+        let top = s.z1 + 2.0 * geom::RECESS;
+        let n = s.poly.len();
+        if n < 3 {
+            continue;
+        }
+        let mid = mul2(s.poly.iter().fold([0.0, 0.0], |a, p| add2(a, *p)), 1.0 / n as f64);
+        // a roof on these walls keeps the sky off already, and its attic may have lamps the strip would shade
+        if roofs.iter().any(|r| (r.zb - top).abs() < 1.0 && room::inside(&r.rect, mid)) {
+            continue;
+        }
+        for w in walls.iter().filter(|w| (w.top - top).abs() < 0.6 && w.len() >= 1.0) {
+            let (d, nrm, l, t) = (w.dir(), w.normal(), w.len(), w.t);
+            // the stretch of the wall a ceiling edge runs along, on either face of it
+            let mut span: Option<(f64, f64, f64)> = None;
+            for i in 0..n {
+                let (p, q) = (s.poly[i], s.poly[(i + 1) % n]);
+                let e = sub2(q, p);
+                if len2(e) < 2.0 * geom::RECESS || geom::cross2(unit2(e), d).abs() > 0.01 {
+                    continue;
+                }
+                let (op, oq) = (dot2(sub2(p, w.a), nrm), dot2(sub2(q, w.a), nrm));
+                if (op.abs() - t / 2.0).abs() > 1.0 || (oq - op).abs() > 0.5 {
+                    continue;
+                }
+                let (a0, a1) = {
+                    let (x, y) = (dot2(sub2(p, w.a), d), dot2(sub2(q, w.a), d));
+                    (x.min(y).max(0.0) - t, x.max(y).min(l) + t)
+                };
+                if a1 - a0 > 2.0 * t + 1.0 {
+                    let side = op.signum();
+                    span = Some(span.map_or((a0, a1, side), |(b0, b1, sd)| (b0.min(a0), b1.max(a1), sd)));
+                }
+            }
+            let Some((a0, a1, side)) = span else { continue };
+            let at = |a: f64, c: f64| add2(add2(w.a, mul2(d, a)), mul2(nrm, side * c));
+            let (c0, c1) = (-t / 2.0, t / 2.0 + COVER_IN);
+            let mut strip = vec![at(a0, c0), at(a1, c0), at(a1, c1), at(a0, c1)];
+            if !geom::is_convex_ccw(&strip) {
+                strip.reverse();
+            }
+            // a stairwell by the wall stays open to the storey above: no strip there rather than slivers round it
+            if s.holes.iter().any(|h| geom::overlap_area(&strip, h) > 0.0) {
+                continue;
+            }
+            out.push(geom::slab_sides(&strip, top, top + 1.0, geom::BLOCKLIGHT, geom::BLOCKLIGHT, geom::BLOCKLIGHT));
+        }
+    }
+    out
+}
+
+/// The map text with `light_covers` added to the world, for the compilers.
+pub fn with_light_covers(path: &std::path::Path, text: String) -> Result<String, String> {
+    if !text.contains("slab1 k=ceiling") {
+        return Ok(text);
+    }
+    let mut d = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
+    let built: Vec<Built> = d.heads().into_iter().filter_map(|(_, h)| h.get(parts::KEY).and_then(parts::parse)).collect();
+    let nl = d.line_break();
+    for sides in light_covers(&built) {
+        let (sid, t) = geom::solid_text(&sides, nl, &mut || d.alloc_id());
+        d.add_solid(sid, t, SolidOwner::World)?;
+    }
+    Ok(d.render())
 }
 
 /// For each part a plan adds, the entity of a part it removes that it takes over, if any.
@@ -3063,28 +3151,31 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         u.roof_slide = None;
         u.hatch_slide = None;
     }
-    // right button: a click drops the chain, a press during a drag drops the drag
+    // Right button held and moved turns the view and leaves the chain and the drag as they are. A plain click
+    // steps back like Esc; with nothing to step back from it leaves the tool. With «Двигаться, пока ставишь»
+    // off a press drops a drag at once, as it used to.
+    // Slides have their own right-button cancel; a click that dropped a drag is spent and steps back no further.
     if buttons.just_pressed(MouseButton::Right) {
-        let held = world.resource::<BuildUi>().draw.as_ref().is_some_and(|d| d.press.is_some()) || world.resource::<BuildUi>().grab.is_some() || world.resource::<BuildUi>().egrab.is_some();
-        let mut u = world.resource_mut::<BuildUi>();
-        if held {
-            u.draw = None;
-            u.grab = None;
-            if u.egrab.take().is_some() {
-                u.ghost_key.clear();
-                u.error = None;
-            }
-            u.rmb_press = None;
-        } else {
-            u.rmb_press = ray.map(|r| r.0);
-        }
+        world.resource_mut::<BuildUi>().rmb_spent = false;
     }
-    if buttons.just_released(MouseButton::Right) {
-        let p0 = world.resource_mut::<BuildUi>().rmb_press.take();
-        if let (Some(p0), Some((p1, _))) = (p0, ray) {
-            if p0.distance(p1) < 5.0 {
-                world.resource_mut::<BuildUi>().draw = None;
-            }
+    let drop_held = world.resource::<BuildUi>().held() && !crate::ui::flyhold::on(world) && buttons.just_pressed(MouseButton::Right);
+    let click = !drop_held && !typing && crate::ui::flyhold::clicked() && !over_ui && !std::mem::take(&mut world.resource_mut::<BuildUi>().rmb_spent);
+    if drop_held || (click && world.resource::<BuildUi>().held()) {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.draw = None;
+        u.grab = None;
+        if u.egrab.take().is_some() {
+            u.ghost_key.clear();
+            u.error = None;
+        }
+        u.rmb_spent = drop_held;
+    } else if click {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.error = None;
+        if !u.back() {
+            world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Select;
+            clear_ghost(world);
+            return;
         }
     }
     ensure_mats(world);
@@ -4591,7 +4682,7 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         u.hint = match &draw {
             None => format!("{{mouse:drag}} по земле — стена · {{mouse:left}} — начать цепочку · зажмите Alt и ведите мышь вверх-вниз — высота стены ({tall}) · Esc — выйти"),
             Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки · зажмите Alt и ведите мышь — высота".into(),
-            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · зажмите Alt и ведите мышь — высота · Esc — отмена".into(),
+            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · {mouse:rdrag} — оглядеться, цепочка останется · зажмите Alt и ведите мышь — высота · Esc — отмена".into(),
         };
         alt_words(&mut u);
     }
@@ -4832,7 +4923,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         } else if hot.is_some() {
             "{mouse:drag} по стрелке — сдвинуть стену вместе с комнатой".into()
         } else if let Some(d) = &draw {
-            if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · Esc — отмена".into() }
+            if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · {mouse:rdrag} — оглядеться, угол останется · Esc — отмена".into() }
         } else if kind == Kind::Room {
             format!("{{mouse:drag}} по земле — комната · стрелки на стенах — сдвинуть стену · зажмите Alt и ведите мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
         } else if kind == Kind::Found {
@@ -4951,6 +5042,62 @@ mod tests {
         // a part of a kind nothing removed gets an entity of its own
         let ceiling = parts::parse("slab1 k=ceiling p=0,0;8,0;8,8 z=160,164 mt=A mb=B mr=C g=r1").unwrap();
         assert_eq!(pair_entities(&[(75, &n)], &[&ceiling]), vec![None]);
+    }
+
+    #[test]
+    fn a_ceiling_on_its_walls_is_covered_from_the_sky() {
+        let ws = [("-320,-160", "64,-160"), ("64,-160", "64,160"), ("64,160", "-320,160"), ("-320,160", "-320,-160")].map(|(a, b)| wall(a, b));
+        let rect = vec![[-320.0, -160.0], [64.0, -160.0], [64.0, 160.0], [-320.0, 160.0]];
+        let poly = geom::clear_corners(&geom::inset(&rect, 6.0).unwrap());
+        let slab = |kind: &str, z0: f64, z1: f64| Built {
+            part: Part::Slab(parts::Slab { kind: kind.into(), poly: poly.clone(), z0, z1, top: "A".into(), bottom: "B".into(), rim: "C".into(), holes: vec![], ladders: vec![] }),
+            group: Some("r1".into()),
+        };
+        let covers = |b: Built| light_covers(&ws.iter().cloned().chain([b]).collect::<Vec<_>>());
+        let c = covers(slab("ceiling", 151.0, 159.0));
+        assert_eq!(c.len(), 4, "a strip along each wall");
+        assert!(c.iter().flatten().all(|x| x.mat == geom::BLOCKLIGHT));
+        let pts: Vec<[f64; 3]> = c.iter().flatten().flat_map(|s| s.pts).collect();
+        let span = |k: usize| (pts.iter().map(|p| p[k].round()).fold(f64::MAX, f64::min), pts.iter().map(|p| p[k].round()).fold(f64::MIN, f64::max));
+        // on the wall tops out to their outer faces
+        assert_eq!((span(0), span(1), span(2)), ((-326.0, 70.0), (-166.0, 166.0), (160.0, 161.0)));
+        // the middle of the ceiling stays open
+        let east: Vec<f64> = c.iter().filter(|b| b.iter().flat_map(|s| s.pts).all(|p| p[0] > 0.0)).flat_map(|b| b.iter().flat_map(|s| s.pts).map(|p| p[0].round())).collect();
+        assert_eq!(east.iter().cloned().fold(f64::MAX, f64::min), 58.0 - COVER_IN);
+        // a floor, and a ceiling that does not reach the wall tops, get none
+        assert!(covers(slab("floor", 16.0, 20.0)).is_empty());
+        assert!(covers(slab("ceiling", 100.0, 108.0)).is_empty());
+        // a stairwell by a wall is left open
+        let mut s = slab("ceiling", 151.0, 159.0);
+        if let Part::Slab(x) = &mut s.part {
+            x.holes = vec![vec![[0.0, 100.0], [58.0, 100.0], [58.0, 154.0], [0.0, 154.0]]];
+        }
+        assert_eq!(covers(s).len(), 2, "the walls by the stairwell get no strip");
+        // under a roof on the same walls the sky is off already
+        let roof = parts::parse("roof1 k=gable p=-320,-160;64,-160;64,160;-320,160 s=0 z=160 a=30 ov=16 th=8 wt=12 f=1 mr=A mu=B me=C mo=D mi=E g=r1").unwrap();
+        assert!(light_covers(&ws.iter().cloned().chain([slab("ceiling", 151.0, 159.0), roof]).collect::<Vec<_>>()).is_empty());
+        // a ceiling drawn the other way round is covered the same
+        let mut cw = slab("ceiling", 151.0, 159.0);
+        if let Part::Slab(x) = &mut cw.part {
+            x.poly.reverse();
+        }
+        let flipped: Vec<[f64; 3]> = covers(cw).iter().flatten().flat_map(|s| s.pts).collect();
+        assert_eq!(flipped.iter().map(|p| p[0].round()).fold(f64::MAX, f64::min), -326.0);
+        assert_eq!(flipped.iter().map(|p| p[1].round()).fold(f64::MIN, f64::max), 166.0);
+    }
+
+    #[test]
+    fn light_covers_go_into_the_build_text_only() {
+        let room = ["wall1 a=-320,-160 b=64,-160 z=16,16,160 t=12 mo=A mi=B me=C g=r1", "slab1 k=ceiling p=-314,-154;58,-154;58,154;-314,154 z=151,159 mt=A mb=B mr=C g=r1"];
+        let mut text = String::from("versioninfo\n{\n\"editorversion\" \"400\"\n}\nworld\n{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\n}\n");
+        for (i, r) in room.iter().enumerate() {
+            text.push_str(&format!("entity\n{{\n\"id\" \"{}\"\n\"classname\" \"func_detail\"\n\"rh_part\" \"{r}\"\n}}\n", 10 + i));
+        }
+        let out = with_light_covers(std::path::Path::new("m.vmf"), text.clone()).unwrap();
+        assert_eq!(out.matches("TOOLS/TOOLSBLOCKLIGHT").count(), 6, "one strip, six sides");
+        // a map with no ceiling goes through as it is
+        let bare = text.replace("slab1 k=ceiling", "slab1 k=floor");
+        assert_eq!(with_light_covers(std::path::Path::new("m.vmf"), bare.clone()).unwrap(), bare);
     }
 
     fn wall_in(a: &str, b: &str, g: &str) -> Built {

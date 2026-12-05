@@ -320,6 +320,7 @@ class Lesson:
         lesson card, the keys, the tool column and the cards over the view. Asked on every step that draws one,
         with the view the step was reached with; the card and the keys step aside within a frame or two, the view comes to the picture within a second."""
         end = time.time() + secs
+        moved = False
         while True:
             rs = self.rects()
             g = rs.get('lesson:ghost_at')
@@ -330,6 +331,11 @@ class Lesson:
             under = sorted(n for n, r in rs.items() if n.startswith(self.COVERS) and r[0] < g[2] and g[0] < r[2] and r[1] < g[3] and g[1] < r[3])
             if not out and not under or time.time() > end:
                 break
+            if any(n.startswith('group:row:') for n in under) and not moved:
+                # the pointer still rests on the column after a tool was taken there: a person goes on to the
+                # map, and the column folds to the tool in hand
+                self.e.inp({'move': [(g[0] + g[2]) / 2, (g[1] + g[3]) / 2]}, frames=4)
+                moved = True
             time.sleep(0.15)
         step = (self.lesson().get('step') or 0) + 1
         ok = not out and not under

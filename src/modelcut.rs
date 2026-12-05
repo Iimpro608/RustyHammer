@@ -263,6 +263,8 @@ pub fn seat(world: &mut World, hp: Vec3, n: Vec3, min: Vec3, max: Vec3, scale: f
         let f = cutout::frames(text).into_iter().find(|f| dot(f.n, ns).abs() > 0.99)?;
         f.thick() as f32
     };
+    // a wall standing on a floor slab starts above the ground in front of it: the door stands on the slab
+    let foot = crate::scene::to_bevy([0.0, 0.0, world.resource::<Brushes>().info.get(&id)?.geo.lo[2]])[1];
     // the model's thin side, in its own space
     let ext = max - min;
     let thin = if ext.x <= ext.z { Vec3::X } else { Vec3::Z };
@@ -279,7 +281,7 @@ pub fn seat(world: &mut World, hp: Vec3, n: Vec3, min: Vec3, max: Vec3, scale: f
         // the floor just in front of the wall
         let from = hp + n * (ext.max_element() * scale + 4.0) + Vec3::Y * 2.0;
         let floor = crate::editor::cast(world, from, -Vec3::Y, &Default::default(), false).map(|h| from.y - h.t)?;
-        floor - min.y * scale
+        floor.max(foot) - min.y * scale
     } else {
         hp.y - min.y * scale
     };

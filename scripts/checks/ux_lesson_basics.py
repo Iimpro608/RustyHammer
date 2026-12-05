@@ -14,7 +14,7 @@ usage: ux_lesson_basics.py   (editor started with --start; env WF_PORT, WF_SHOTS
 import math, sys, time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from lessonlib import Lesson
-from uxlib import lerp, dist
+from uxlib import lerp, dist, until
 
 L = Lesson('basics')
 e = L.e
@@ -87,6 +87,13 @@ found = False
 for word in ('бочка', 'oildrum'):
     e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': word}, frames=20)
     e.settle(20)
+    # a first start builds the catalogue: the panel says so in words, and the word typed finds its models
+    # once it is done, without typing it again
+    if word == 'бочка' and L.rects().get('browser:collecting'):
+        e.shot('basics_collecting')
+        e.check(not L.rects().get('model:0'), 'while the catalogue is collected the panel says so instead of a list')
+        e.check(until(lambda: not L.rects().get('browser:collecting'), 300), 'the catalogue is collected')
+        e.settle(10)
     if L.wait_mark('model:0', tries=6):
         if word != 'бочка':
             L.notes.append('the catalogue finds no barrel by «бочка»; «oildrum» was typed')

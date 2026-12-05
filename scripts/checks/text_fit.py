@@ -8,11 +8,15 @@ Everything is opened by real input — clicks on the top bar menus and the mode 
 their strip and panel, the command search (Ctrl+K) for the windows, a click on a thing and on a block for their
 cards.
 
-usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW; it saves the open map once: run it on a sandbox's)
+With WF_LANG=en (the editor started in English) every painted text of every place is read too: a line with
+Russian letters is a string the dictionary misses. They go to WF_SHOTS/cyrillic.json (for `i18n.py painted`)
+and fail the run; what the user typed and the language's own name are allowed.
+
+usage: text_fit.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW, WF_LANG; it saves the open map once: run it on a sandbox's)
 """
-import os, sys, time
+import json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from uxlib import Ed, centre, new_map, until
+from uxlib import Ed, SHOTS, centre, new_map, until
 
 e = Ed()
 e.wait_loaded()
@@ -22,6 +26,15 @@ e.call(cmd='camera', pos=[-8176, 12108, 1500], ang=[70, 90])
 e.settle(10)
 SIZE = os.environ.get('WF_WINDOW', '1600x900')
 bad = []
+EN = os.environ.get('WF_LANG', '').lower() == 'en'
+CYR = re.compile('[\u0400-\u04FF]')
+# the language's own name on its button, the sandbox project's own name, and whatever a check types into a field
+ALLOW = {'Русский', 'Language / Язык', 'Вдовье поле'}
+typed = set()
+EN_TEXT = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lang', 'en.json'), encoding='utf-8'))['text'] if EN else {}
+russian = {}
+if EN:
+    e.call(cmd='ui', lines=True)
 
 
 seen = []
@@ -44,6 +57,13 @@ def look(where, shot=False):
     if (cut or over or shot):
         e.shot(f'fit_{where}')
     seen.append((where, t.get('texts', 0)))
+    if EN:
+        if 'lines' not in t:
+            russian[where] = ['(the editor sent no painted lines)']
+            return t.get('texts', 0)
+        left = [s for s in t['lines'] if CYR.search(s) and s.strip() not in ALLOW | typed]
+        if left:
+            russian[where] = sorted(set(left))
     return t.get('texts', 0)
 
 
@@ -147,6 +167,23 @@ e.check(bool(toast) and 'keys:panel' in panels and not hit, f'{SIZE}: a toast li
 e.check(not pairs, f'{SIZE}: with the toast up no two panels at the bottom cover each other: {pairs}')
 esc(2)
 e.call(cmd='tool', name='select')
+# the same with the tools of «Строить» open: the toast keeps clear of their column too
+until(lambda: not rects().get('toast'), 6)
+if e.check(bool(click_mark('group:build')), f'{SIZE}: the «Строить» tile is on the strip'):
+    e.settle(6)
+    # the same save twice says the same and shows no toast the second time: a refusal shows every time
+    e.inp({'key': 'Delete'}, frames=4)
+    toast = until(lambda: rects().get('toast'), 10)
+    e.settle(3)
+    rs = rects()
+    toast = rs.get('toast') or toast
+    panels, _ = panels_apart(rs)
+    col = rs.get('group:row:build')
+    hit = [k for k, v in list(panels.items()) + [('group:row:build', col)] if k != 'toast' and v and toast and crossed(toast, v)]
+    e.shot('fit_toast_column')
+    e.check(bool(toast) and bool(col) and not hit, f'{SIZE}: with a tool column open the toast lies clear of it and of the panels: toast {toast}, column {col}, over {hit}')
+    esc(2)
+    e.call(cmd='tool', name='select')
 
 
 # ---------------------------------------------------------------- top bar menus
@@ -188,8 +225,12 @@ WINDOWS = ['Настройки', 'Шпаргалка клавиш', 'Стати�
 for w in WINDOWS:
     e.inp({'key_down': 'Control'}, {'key': 'K'}, {'key_up': 'Control'}, frames=6)
     e.settle(4)
-    e.inp({'text': w}, {'wait': 4}, frames=4)
+    # in English the search is typed in English; what is typed is allowed only while the field shows it
+    q = (EN_TEXT.get(w) or w) if EN else w
+    e.inp({'text': q}, {'wait': 4}, frames=4)
+    typed.add(q)
     look(f'palette_{w[:8]}')
+    typed.discard(q)
     e.inp({'key': 'Enter'}, frames=8)
     e.settle(12)
     look(f'win_{w[:12]}')
@@ -205,4 +246,10 @@ e.check(not [b for b in bad if b[1] == 'overlap'], f'{SIZE}: no lines over each 
 e.check(not [b for b in bad if b[1] == 'cut'], f'{SIZE}: no text cut at the side of its box ({len([b for b in bad if b[1] == "cut"])})')
 e.call(cmd='settings', set={'legend': legend0})
 e.check(legend_on() == legend0, f'«Значки на карте» is left as it was before the run ({legend0})')
+if EN:
+    json.dump(russian, open(os.path.join(SHOTS, 'cyrillic.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
+    lines = sorted({s for v in russian.values() for s in v})
+    for s in lines[:60]:
+        print('   ru:', s[:120])
+    e.check(not lines, f'{SIZE}: in English no painted text has Russian letters on the {len(seen)} places walked ({len(lines)} lines)')
 sys.exit(1 if e.done() else 0)

@@ -1,4 +1,4 @@
-"""«Править вместе», срез 1: a headless server and two editors on one map, real input in editor A.
+"""«Онлайн», срез 1: a headless server and two editors on one map, real input in editor A.
 
 Asserts in B's document and in the server's file, not in A's word: a lamp placed, moved, taken back and deleted
 in A shows in B; what A holds B cannot take; A's undo is refused once B changed the thing after A; a save
@@ -17,7 +17,7 @@ from assetslib import box, WALL
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-SB = 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
+SB = os.environ.get('WF_SANDBOX') or 'C:/Users/user/AppData/Local/Temp/claude/0a1e1aa33e4f77c7/ad01c0e5-85f9-4064-9bd8-a3cf152e68fa/scratchpad'
 W = SB + '/sbcollab'
 BUILT = os.environ.get('WF_COLLAB_EXE') or SB + '/collabtarget/debug/rusty-hammer.exe'
 EXE = W + '/bin/wfcollab.exe'
@@ -343,12 +343,15 @@ try:
     check(until('undo reaches B', lambda: B.origin(lamp) == o0, 10) is not None, f'B sees A\'s undo: {B.origin(lamp)}')
 
     # ---------------------------------------------------------------- A's undo over B's later change is refused
+    # closer to 101: from the first spot its handle sits under the light bar at the view's top in 1280x800
+    A.call(cmd='camera', pos=[128, 200, 220], ang=[40, 90])
     A.call(cmd='select', ids=[101])
-    A.settle(3)
+    A.settle(6)
     o101 = A.origin(101)
     drag_handle(A, 0, -80)
     a101 = until('101 moved in A', lambda: A.origin(101) != o101 and A.origin(101), 5)
     check(bool(a101), f'A moved lamp 101: {o101} -> {a101}')
+    A.call(cmd='camera', pos=[256, 40, 200], ang=[40, 90])
     until('B sees 101 moved', lambda: B.origin(101) == a101, 10)
     A.call(cmd='select', clear=True)
     A.settle(3)

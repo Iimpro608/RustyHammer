@@ -34,26 +34,34 @@ BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 def press(e, name, frames=8):
     """A button of the tool's options or of the card, scrolled into sight with the wheel first, as a hand would:
     at the larger scales they run below the window, and on a short window the options scroll by themselves
-    above the selection's card."""
+    above the selection's card. Rects and input are in interface points."""
     strip = name.startswith(('tool:', 'group:'))
-    opts = name.startswith(('hole:', 'shape:', 'measure:'))
+    opts = name.startswith(('hole:', 'shape:', 'measure:', 'block:'))
     for _ in range(14):
         try:
             r = e.wait_rect(name, 4)
         except RuntimeError:
             r = None
-        card = e.rect('card:view')
-        bottom = card[1] if opts and card and r and r[1] < card[1] + 400 else 735
-        if r and r[1] >= 70 and r[3] <= bottom:
+        view = e.rect('view') or [0, 40, 1000, 600]
+        bottom = view[3] - 4
+        for box in ('card:view', 'block:panel') if opts else ():
+            b = e.rect(box)
+            if not b:
+                continue
+            # the options stand above the selection's card: what reaches under its top is hidden
+            if box == 'card:view':
+                bottom = min(bottom, b[1])
+            if box == 'block:panel' and name.startswith('block:'):
+                bottom = min(bottom, b[3])
+        if r and r[1] >= view[1] and r[3] <= bottom:
             break
         down = not r or r[3] > bottom
-        view = e.rect('view')
-        x = (r[0] + r[2]) / 2 if r else (60 if strip else view[2] + 40 if view else 1100)
-        y = bottom - 15 if opts and bottom < 735 else 400
+        x = (r[0] + r[2]) / 2 if r else (view[0] / 2 if strip else view[2] + 40)
+        y = bottom - 30 if opts else (view[1] + view[3]) / 2
         e.inp({'move': [x, y]}, {'wait': 2}, {'wheel': -1 if down else 1}, {'wait': 4}, frames=4)
     e.click(name, frames=frames)
 
-def cam(e, pos, ang):
+def cam(e, pos, ang, frac=0.4):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
     looks at is in the middle of the view the side panel leaves, not under the panel."""
     p, y = math.radians(ang[0]), math.radians(ang[1])
@@ -70,7 +78,7 @@ def cam(e, pos, ang):
         return
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
     # a little above the middle: the bars over the bottom of a short view stand high at these scales
-    lift = (view[1] + (view[3] - view[1]) * 0.4 - a[1]) / ((c[1] - a[1]) / 100)
+    lift = (view[1] + (view[3] - view[1]) * frac - a[1]) / ((c[1] - a[1]) / 100)
     e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
@@ -178,7 +186,9 @@ try:
     click3(e, (384, -32, 96))
     unchanged(e, o0, 'a click on another block')
     check('Набросок ждёт' in (sk(e).get('last') or ''), f'and the pointer says what to do: {sk(e).get("last")}')
-    q = px(e, (0, -32, 150))[0]
+    # a free corner of the view: on a small one the sketch's own bar and the hints lie over the wall
+    v = e.rect('view')
+    q = [v[0] + 16, v[1] + 16] if v and SCALE != '1.0' else px(e, (0, -32, 150))[0]
     cam0 = json.dumps(e.status().get('camera'))
     e.inp({'move': q}, {'wait': 2}, {'press': 'right'}, {'drag': {'to': [q[0] + 120, q[1] + 30], 'frames': 12}}, {'wait': 2}, {'release': 'right'}, frames=6)
     check(json.dumps(e.status().get('camera')) != cam0, 'the right button did turn the camera')
@@ -302,7 +312,7 @@ try:
     # ---------------------------------------------------------------- C, D: the ruler
     e.key('Escape')
     e.key('Escape')
-    cam(e, pos=[0, -900, 500], ang=[30, 90])
+    cam(e, pos=[0, -900, 500], ang=[30, 90], frac=0.68)
     e.settle(8)
     Z = 0
     r = e.call(cmd='save')
@@ -343,7 +353,8 @@ try:
     e.call(cmd='shape', op='arm', what='fence')
     e.settle(6)
     # clear of the key panel in the lower left corner
-    for p in [(-120, -420, Z), (136, -420, Z), (136, -164, Z)]:
+    # on the 32 grid: a coarser snap from a camera further back keeps the corner square
+    for p in [(-128, -416, Z), (128, -416, Z), (128, -160, Z)]:
         click3(e, p, frames=6)
     i = e.call(cmd='shape', op='info')
     tilts, pts = i.get('tilts') or [], i.get('pts') or []
@@ -378,15 +389,15 @@ try:
     e.key('Escape')
 
     # «Блок» by points: the side being drawn
-    cam(e, pos=[0, -900, 500], ang=[30, 90])
+    cam(e, pos=[0, -900, 500], ang=[30, 90], frac=0.68)
     e.settle(8)
     e.call(cmd='tool', name='block')
     e.settle(6)
     press(e, 'block:shape:outline', frames=6)
     # clear of the offer in the lower right corner too
-    click3(e, (-250, -350, Z))
-    click3(e, (6, -350, Z))
-    q = px(e, (6, -94, Z))[0]
+    click3(e, (-256, -352, Z))
+    click3(e, (0, -352, Z))
+    q = px(e, (0, -96, Z))[0]
     e.inp({'move': [q[0] + 4, q[1] + 3]}, {'wait': 3}, {'move': q}, {'wait': 6}, frames=6)
     ol = ui(e).get('outline') or {}
     side = ol.get('side') or ''
@@ -429,7 +440,7 @@ try:
     saved = G.solids_of(open(path, encoding='utf-8', errors='replace').read())
     check(all(i in saved for i in parts + parts2), f'the saved map has every piece: {len(parts) + len(parts2)} in {len(saved)}')
     # one measurement left on the map when it is opened again
-    cam(e, pos=[0, -900, 500], ang=[30, 90])
+    cam(e, pos=[0, -900, 500], ang=[30, 90], frac=0.68)
     e.settle(8)
     e.key('R', frames=6)
     click3(e, (-200, -300, Z))

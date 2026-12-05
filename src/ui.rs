@@ -3589,7 +3589,10 @@ fn ui_system(
         // for its header and a row of models; above 640 points the cards are laid out as they always were
         let room = ui.available_height();
         // the plants card scrolls by itself
-        let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
+        // room is kept for the selection's card only when there is one: with nothing picked the options (the
+        // ruler's measurements, a cut's buttons) get the whole panel
+        let card_under = has_sel || brush_view.is_some_and(|v| v.count > 0);
+        let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage && card_under;
         let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {

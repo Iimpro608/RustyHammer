@@ -56,22 +56,30 @@ def click3(e, p, frames=8):
 def press(e, name, frames=8):
     """A button of the tool's options or of the card, scrolled into sight with the wheel first, as a hand would:
     at the larger scales they run below the window, and on a short window the options scroll by themselves
-    above the selection's card."""
+    above the selection's card. Rects and input are in interface points."""
     strip = name.startswith(('tool:', 'group:'))
-    opts = name.startswith(('hole:', 'shape:', 'measure:'))
+    opts = name.startswith(('hole:', 'shape:', 'measure:', 'block:'))
     for _ in range(14):
         try:
             r = e.wait_rect(name, 4)
         except RuntimeError:
             r = None
-        card = e.rect('card:view')
-        bottom = card[1] if opts and card and r and r[1] < card[1] + 400 else 735
-        if r and r[1] >= 70 and r[3] <= bottom:
+        view = e.rect('view') or [0, 40, 1000, 600]
+        bottom = view[3] - 4
+        for box in ('card:view', 'block:panel') if opts else ():
+            b = e.rect(box)
+            if not b:
+                continue
+            # the options stand above the selection's card: what reaches under its top is hidden
+            if box == 'card:view':
+                bottom = min(bottom, b[1])
+            if box == 'block:panel' and name.startswith('block:'):
+                bottom = min(bottom, b[3])
+        if r and r[1] >= view[1] and r[3] <= bottom:
             break
         down = not r or r[3] > bottom
-        view = e.rect('view')
-        x = (r[0] + r[2]) / 2 if r else (60 if strip else view[2] + 40 if view else 1100)
-        y = bottom - 15 if opts and bottom < 735 else 400
+        x = (r[0] + r[2]) / 2 if r else (view[0] / 2 if strip else view[2] + 40)
+        y = bottom - 30 if opts else (view[1] + view[3]) / 2
         e.inp({'move': [x, y]}, {'wait': 2}, {'wheel': -1 if down else 1}, {'wait': 4}, frames=4)
     e.click(name, frames=frames)
 

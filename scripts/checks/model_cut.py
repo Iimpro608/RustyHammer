@@ -283,6 +283,26 @@ try:
         check(min(ys) - 0.5 < cy3 < max(ys) + 0.5, f'the door that stood against the wall went into it: {cy3:.1f} in {min(ys):.1f}..{max(ys):.1f}')
         print(e.shot('c1_tool_cut'))
 
+    # ---------------------------------------------------------------- two doors moved together
+    # the second door goes into the place the first is leaving: both holes follow, in the one step
+    if D2 and hole_of(e, D2[0]).get('owned'):
+        e.call(cmd='tool', name='select')
+        e.call(cmd='select', ids=[D, D2[0]])
+        e.settle(4)
+        u4 = e.status()['undo']
+        e.call(cmd='move', ids=[D, D2[0]], delta=[-128, 0, 0])
+        F.until(lambda: e.status()['undo'] > u4 and all((hole_of(e, d).get('owned') or {}) for d in (D, D2[0])), 8)
+        e.settle(6)
+        for d in (D, D2[0]):
+            rd = hole_of(e, d)
+            od = rd.get('owned') or {}
+            wd = expected(rd['corners'], bottom)
+            gd = (od.get('lo', [0, 0])[0], od.get('lo', [0, 0])[1], od.get('hi', [0, 0])[0], od.get('hi', [0, 0])[1])
+            check(od and all(abs(a - b) < 1.01 for a, b in zip(wd, gd)), f'moved together, door {d} took its hole along: {gd} vs {wd}')
+        check(e.status()['undo'] == u4 + 1, f'two doors and their holes moved in one step: {u4} -> {e.status()["undo"]}')
+        print(e.shot('c2_two_moved'))
+        e.key('Escape', frames=4)
+
     # ---------------------------------------------------------------- a pillar narrower than the door
     cam(e, pos=[416, -900, 140], ang=[4, 90])
     e.call(cmd='tool', name='place', model=DOOR)

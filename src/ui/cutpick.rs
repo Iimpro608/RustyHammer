@@ -19,7 +19,7 @@ pub struct Kind {
 
 pub static KINDS: &[Kind] = &[
     Kind { id: "build.opening", label: "Дверь или окно", icon: Icon::BuildOpening, tip: "Готовый проём нужного размера: дверь, окно, арка, ворота, люк. В стене «Строить» его потом можно сдвинуть или заделать; в любом другом блоке он режется насквозь", cmd: Cmd::ToolBuild, mode: Some("opening") },
-    Kind { id: "tool.cutout", label: "Рамкой", icon: Icon::CutFrame, tip: "Растяните рамку на стене от угла до угла: прямоугольник, арка, круг или овал насквозь. Здесь же «Вычесть» — дыра по блоку своей формы", cmd: Cmd::ToolCutout, mode: None },
+    Kind { id: "tool.cutout", label: "Рамкой", icon: Icon::Cutout, tip: "Растяните рамку на стене от угла до угла: прямоугольник, арка, круг или овал насквозь. Здесь же «Вычесть» — дыра по блоку своей формы", cmd: Cmd::ToolCutout, mode: None },
     Kind { id: "tool.hole", label: "Отверстие", icon: Icon::Hole, tip: "Круглое, квадратное или арка от середины, насквозь или на глубину; на любой грани блока", cmd: Cmd::ToolHole, mode: Some("hole") },
     Kind { id: "tool.shapecut", label: "Своя форма", icon: Icon::ShapeCut, tip: "Нарисуйте форму на грани блока — по углам или готовую — и вырежьте дыру или оставьте от блока только её", cmd: Cmd::ToolShapeCut, mode: Some("shape") },
     Kind { id: "tool.modelcut", label: "Под модель", icon: Icon::ModelCut, tip: "Дверь, окно или другая модель, вдвинутая в стену, получает проём точно под себя. Модель из каталога, поставленная в стену, получает его сразу", cmd: Cmd::ToolModelCut, mode: None },

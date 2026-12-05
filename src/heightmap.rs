@@ -376,9 +376,9 @@ pub fn pick(what: &str, start: Option<PathBuf>) {
             d = d.set_directory(s);
         }
         let r = if w == "export" {
-            d.set_title("Сохранить высоты в картинку").add_filter("Картинка PNG, 16 бит", &["png"]).set_file_name("heights.png").save_file()
+            d.set_title(crate::lang::tr("Сохранить высоты в картинку")).add_filter(crate::lang::tr("Картинка PNG, 16 бит"), &["png"]).set_file_name("heights.png").save_file()
         } else {
-            d.set_title("Картинка высот").add_filter("Картинка высот (PNG, RAW 16 бит)", &["png", "r16", "raw"]).pick_file()
+            d.set_title(crate::lang::tr("Картинка высот")).add_filter(crate::lang::tr("Картинка высот (PNG, RAW 16 бит)"), &["png", "r16", "raw"]).pick_file()
         };
         *PICKED.lock().unwrap() = Some((w, r));
     });

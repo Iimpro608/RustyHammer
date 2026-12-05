@@ -46,12 +46,14 @@ const fn it(sec: &'static str, field: &'static str, label: &'static str, note: &
 /// Every setting the window shows, in the order of the pages. The internal state in `Settings` (the
 /// first-start pick, lesson progress, what was offered or read, pinned tools, «не проблема») is not here.
 const ITEMS: &[Item] = &[
+    it("general", "lang", "Язык / Language", "", "язык language english русский английский"),
     it("general", "ui_scale", "Размер интерфейса", "", "масштаб крупнее мельче шрифт буквы кнопки"),
     it("general", "simple", "Набор инструментов", "«Простой» — ходовые инструменты; остальные под «Ещё инструменты» и {key:view.palette}", "простой полный режим"),
     it("general", "autosave_min", "Автокопия каждые", "Карта сама пишется в запасную копию, даже если её не сохранять", "сохранение копия резерв autosave"),
+    it("general", "fade_panels", "Прозрачные панели", "Делать панели полупрозрачными, когда курсор не на них: так они не заслоняют карту", "прозрачность панели прозрачные мешают закрывают"),
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
-    it("general", "collab_name", "Имя в общей правке", "Так вас видят остальные в «Править вместе»", "вместе общая правка имя сеть"),
-    it("general", "collab_addr", "Адрес общей правки", "Куда «Править вместе» подключалось в прошлый раз", "вместе общая правка адрес сервер сеть"),
+    it("general", "collab_name", "Онлайн · имя в комнате", "Это имя видят участники комнаты", "онлайн править вместе общая правка имя сеть"),
+    it("general", "collab_addr", "Онлайн · адрес комнаты", "Этот адрес подставляется при входе в комнату друга", "онлайн править вместе общая правка адрес сервер сеть"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -101,7 +103,11 @@ fn find_words(find: &str) -> Vec<String> {
 }
 
 fn found(item: &Item, words: &[String]) -> bool {
-    !words.is_empty() && super::extra::words_match(&format!("{} {} {}", item.label, crate::mouse::words(item.note), item.words), words)
+    let mut text = format!("{} {} {}", item.label, crate::mouse::words(item.note), item.words);
+    if crate::lang::en() {
+        text = format!("{text} {} {} {}", crate::lang::tr(item.label), crate::mouse::words(&crate::lang::tr(item.note)), crate::lang::tr(item.words));
+    }
+    !words.is_empty() && super::extra::words_match(&text, words)
 }
 
 /// Every field of a section back to its first-start value.
@@ -133,6 +139,13 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             if (*zoom - 1.0).abs() > 1e-3 {
                 let r = ui.add(egui::Label::new(RichText::new("Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.").color(theme::WARN).size(12.0)).wrap());
                 theme::mark(ui.ctx(), "settings:scale_warn", r.rect);
+            }
+        }
+        "lang" => {
+            // each name in its own language, so either one finds it
+            let cells = [Cell::new("Русский", "settings:lang:0"), Cell::new("English", "settings:lang:1")];
+            if let Some(k) = prop::choice(ui, "settings_lang", &cells, Some(if crate::lang::en() { 1 } else { 0 })) {
+                s.lang = Some(if k == 0 { "ru" } else { "en" }.into());
             }
         }
         "simple" => {
@@ -297,6 +310,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         }
         "keys_panel" => {
             prop::switch(ui, &mark, &mut s.keys_panel, "");
+        }
+        "fade_panels" => {
+            let mut on = super::fade::on(s.fade_panels);
+            if prop::switch(ui, &mark, &mut on, "").changed() {
+                s.fade_panels = Some(on);
+            }
         }
         "keys" => {
             super::keybind::own_row(ui, s, bind);
@@ -547,9 +566,9 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                     let b = ui.add(egui::Button::new(RichText::new("Сбросить").color(theme::ACCENT)));
                     theme::mark(ui.ctx(), "settings:reset_yes", b.rect);
                     if b.clicked() {
-                        let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone());
+                        let keep = (s.tour_done, s.problems_ignored_kinds.clone(), s.problems_ignored.clone(), s.lang.clone());
                         *s = Settings::default();
-                        (s.tour_done, s.problems_ignored_kinds, s.problems_ignored) = keep;
+                        (s.tour_done, s.problems_ignored_kinds, s.problems_ignored, s.lang) = keep;
                         zoom = 1.0;
                         crate::wlog!("настройки сброшены");
                         ui.data_mut(|d| d.insert_temp(ask, false));

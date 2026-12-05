@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 use crate::editor::ViewState;
 use crate::{Autosave, CamCtl, MainCam};
 
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedServer {
+    pub addr: String,
+    pub user: String,
+    pub server_name: String,
+    pub fingerprint: String,
+    pub last: u64,
+}
+
 #[derive(Resource, Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -90,6 +100,9 @@ pub struct Settings {
     /// Last address joined for shared editing, and the name given there.
     pub collab_addr: String,
     pub collab_name: String,
+    pub server_addr: String,
+    pub server_user: String,
+    pub servers: Vec<SavedServer>,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
@@ -108,6 +121,17 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
+    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
+    /// except when the editor is driven through the control port, so checks of other things see them opaque.
+    pub fade_panels: Option<bool>,
+    /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
+    pub lang: Option<String>,
+}
+
+/// A hand-edited `lang` that is not a string is dropped alone instead of failing the whole file.
+fn lang_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_str().map(str::to_string))
 }
 
 impl Default for Settings {
@@ -155,6 +179,9 @@ impl Default for Settings {
             layers_pinned: false,
             collab_addr: String::new(),
             collab_name: String::new(),
+            server_addr: String::new(),
+            server_user: String::new(),
+            servers: Vec::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
             daylight: false,
@@ -164,6 +191,8 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
+            fade_panels: None,
+            lang: None,
         }
     }
 }
@@ -201,9 +230,29 @@ pub fn file() -> PathBuf {
 }
 
 impl Settings {
+    pub fn remember_server(&mut self, server: SavedServer) {
+        self.servers.retain(|s| s.addr != server.addr);
+        self.servers.insert(0, server);
+        self.trim_servers();
+    }
+
+    fn trim_servers(&mut self) {
+        self.servers.sort_by_key(|s| std::cmp::Reverse(s.last));
+        let mut seen = std::collections::HashSet::new();
+        self.servers.retain(|s| seen.insert(s.addr.clone()));
+        self.servers.truncate(12);
+    }
+
     pub fn load() -> Settings {
-        let s = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped();
+        let text = std::fs::read_to_string(file()).ok();
+        let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
+        // a file that is there but unreadable is still an existing user's: no first-start language pick
+        let (lang, picked) = crate::lang::initial(s.lang.as_deref(), std::fs::metadata(file()).is_ok());
+        crate::lang::set(lang);
+        if picked {
+            s.lang = Some(lang.code().into());
+        }
         s
     }
 
@@ -212,6 +261,7 @@ impl Settings {
     }
 
     pub fn clamped(mut self) -> Settings {
+        self.trim_servers();
         self.draw_distance = self.draw_distance.clamp(2000.0, 200000.0);
         self.foliage_distance = self.foliage_distance.clamp(0.0, 30000.0);
         self.mouse_sens = self.mouse_sens.clamp(0.1, 5.0);
@@ -229,6 +279,7 @@ impl Settings {
         if self.hotkeys != "hammer" {
             self.hotkeys = "default".into();
         }
+        self.lang = self.lang.as_deref().and_then(crate::lang::Lang::parse).map(|l| l.code().into());
         self
     }
 
@@ -242,8 +293,11 @@ impl Settings {
         let mut v = self.json();
         let obj = v.as_object_mut().unwrap();
         for (k, x) in patch {
-            if !obj.contains_key(k) {
+            if !obj.contains_key(k) && k != "lang" {
                 return Err(format!("нет настройки {k}"));
+            }
+            if k == "lang" && !x.is_null() && x.as_str().and_then(crate::lang::Lang::parse).is_none() {
+                return Err(format!("язык {x}: ru или en"));
             }
             obj.insert(k.clone(), x.clone());
         }
@@ -294,6 +348,11 @@ pub fn apply(
         }
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first && prev.lang != set.lang {
+        // cleared: the language the next start would pick for an existing settings file
+        let l = set.lang.as_deref().and_then(crate::lang::Lang::parse).unwrap_or_else(|| crate::lang::initial(None, true).0);
+        crate::lang::set(l);
+    }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
             b.take_along = set.take_along;

@@ -4,14 +4,7 @@ use crate::doc::Ent;
 
 /// The Russian form of a noun after a number: 1 модель, 2 модели, 5 моделей, 21 модель, 11 моделей.
 pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let (d, h) = (n % 10, n % 100);
-    if d == 1 && h != 11 {
-        one
-    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
-        few
-    } else {
-        many
-    }
+    crate::lang::plural(n, one, few, many)
 }
 
 /// A number for reading: at most `places` decimals, no trailing zeros, a decimal comma (12,5 · 3 · 0,25).
@@ -19,7 +12,7 @@ pub fn num(v: f64, places: usize) -> String {
     let s = format!("{v:.places$}");
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
     let s = if s == "-0" { "0".to_string() } else { s };
-    s.replace('.', ",")
+    if crate::lang::en() { s } else { s.replace('.', ",") }
 }
 
 /// A whole number with a no-break space between thousands: «16 384».

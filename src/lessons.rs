@@ -2044,6 +2044,11 @@ pub fn bring_into_view(ctx: &egui::Context, name: &str, r: egui::Rect) {
     });
 }
 
+/// Whether a lesson step is up (as of the last frame), pointing at something or not.
+pub fn pointing(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some()
+}
+
 const LINKS: &str = "wf_lesson_links";
 const ASK: &str = "wf_start_lesson";
 
@@ -2580,7 +2585,7 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
     theme::mark(ctx, "lesson:end", r.response.rect);
     if let Some(q) = guide {
         ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new("wf_guide_query"), q);
+            d.insert_temp(egui::Id::new("wf_guide_query"), crate::lang::tr(&q).into_owned());
             d.insert_temp(egui::Id::new("wf_open_guide"), true);
         });
     }

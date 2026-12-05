@@ -287,6 +287,8 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
 
 /// One line of text cut with «…» to fit `w` points, by measured width.
 fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync::Arc<egui::Galley> {
+    // cut the words that will be shown: a cut Russian name no longer matches its English entry
+    let s = &*crate::lang::tr(s);
     let font = egui::FontId::proportional(size);
     let g = ui.painter().layout_no_wrap(s.to_string(), font.clone(), col);
     if g.size().x <= w {
@@ -416,10 +418,11 @@ pub fn panel(
     let mut retry = false;
     match &cat.state {
         LoadState::Exporting(_, t) => {
-            ui.horizontal(|ui| {
+            let r = ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::dim(format!("Собираю каталог моделей… {:.0} с", t.elapsed().as_secs_f32())));
             });
+            theme::mark(ui.ctx(), "browser:collecting", r.response.rect);
             if cat.first_build {
                 ui.label(theme::faint("Первый запуск: программа просматривает модели игры и пакетов. Обычно это меньше минуты, потом каталог открывается сразу."));
             }

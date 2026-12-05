@@ -406,15 +406,20 @@ pub fn panel(
         }
     });
 
-    // a short panel (a large interface) gives the first row of models its room before the lines about where
-    // models come from and which set: those fold while the grid would show less than one row, and come back
-    // when the room they take is there again
+    // a short panel (a large interface) gives the first row of models its room before the lines around it
+    // (objects and own sets, favourites, where models come from, which set): those fold while the grid would
+    // show less than one row, and come back when the room they take is there again. A lesson step pointing
+    // into the catalogue keeps them all.
     let room = ui.ctx().data(|d| d.get_temp::<Room>(egui::Id::new(ROOM))).unwrap_or_default();
-    let fold = room.row_h > 0.0 && if room.folded { room.grid_h - room.extra_h < room.row_h } else { room.grid_h < room.row_h };
+    let fold = room.row_h > 0.0
+        && !crate::lessons::points_into(ui.ctx(), "cat:")
+        && !crate::lessons::points_into(ui.ctx(), "quick:")
+        && if room.folded { room.grid_h - room.extra_h < room.row_h } else { room.grid_h < room.row_h };
     let mut extra_h = 0.0;
 
     // what is not a model is there before the models are read
-    if u.browser.source == Source::Catalog {
+    if u.browser.source == Source::Catalog && !fold {
+        let top = ui.cursor().top();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             let r = theme::chip(ui, set, Some(Icon::GroupObjects), "Объекты игры", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, существа, двери и кнопки, зоны, надписи — и любой объект игры");
@@ -429,6 +434,7 @@ pub fn panel(
                 u.tool = Tool::Prefab(String::new());
             }
         });
+        extra_h += ui.cursor().top() - top;
     }
     let Some(cat) = cat else {
         ui.label(theme::dim("Каталог появится после загрузки карты."));
@@ -490,8 +496,15 @@ pub fn panel(
     }
 
     if u.simple && u.browser.source == Source::Catalog {
-        if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
-            u.browser.quick = q;
+        // «Избранное» or «Недавние» picked keeps its row, as a picked set does
+        if !fold || !u.browser.quick.is_empty() {
+            let top = ui.cursor().top();
+            if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
+                u.browser.quick = q;
+            }
+            if !fold {
+                extra_h += ui.cursor().top() - top;
+            }
         }
         if let Some(p) = kinds(ui, set, &u.browser) {
             // a kind replaces the kind only; material and size picked in the full layout stay

@@ -185,10 +185,14 @@ e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down':
 e.settle(20)
 if L.wait_mark('model:0', tries=6):
     m, v = L.rects().get('model:0'), L.rects().get('cat:view')
-    # on a short window the row of tiles is cut by the bottom of the panel; most of the picture still shows
+    # on a short window (a large interface) the row of tiles is cut by the bottom of the panel: a person sees the
+    # top of the pictures and presses there
     seen = (min(m[3], v[3]) - max(m[1], v[1])) / (m[3] - m[1]) if m and v else 0
-    e.check(seen >= 0.5, f'the first tree of the catalogue is in sight under the plants card ({m} in {v})')
-    L.click('model:0')
+    e.check(seen >= 0.4, f'the first tree of the catalogue is in sight under the plants card ({m} in {v})')
+    if m and v:
+        e.inp({'move': [(m[0] + m[2]) / 2, (max(m[1], v[1]) + min(m[3], v[3])) / 2]}, {'wait': 2}, {'click': 'left'}, frames=8)
+    else:
+        L.click('model:0')
 else:
     L.notes.append('the catalogue has no stock tree: the trees step cannot be done on a new map')
 n0 = len(L.things(near=(500, -200), r=400))

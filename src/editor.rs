@@ -136,7 +136,13 @@ impl SolidChange {
         let crate::doc::SolidOwner::Entity(e) = &self.owner else { return Some(self.owner.clone()) };
         let shell = shells.iter().find(|s| s.0 == *e).map(|s| &s.1);
         let class = |h: &crate::doc::Head| h.get("classname").map(str::to_ascii_lowercase);
-        let own = |now: &crate::doc::Head| heads.iter().any(|(id, b, a)| id == e && [b, a].iter().any(|h| class(h) == class(now)));
+        // the same keys and outputs as one side of the step's own change, not merely the same class
+        let keys = |h: &crate::doc::Head| {
+            let mut kv: Vec<(String, String)> = h.kv.iter().filter(|(k, _)| k != "id").map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+            kv.sort();
+            (kv, h.conn.clone())
+        };
+        let own = |now: &crate::doc::Head| heads.iter().any(|(id, b, a)| id == e && [b, a].iter().any(|h| keys(h) == keys(now)));
         if doc.has_slot(*e) || doc.head(*e).is_some() {
             let now = doc.head(*e)?;
             return match shell {
@@ -1396,6 +1402,34 @@ mod tests {
         let ed = w.resource::<Editor>();
         assert_eq!(ed.doc.solid_owner(12).and_then(|o| o.entity()), Some(9));
         assert_eq!(ed.doc.head(9).and_then(|h| h.get("classname").map(str::to_string)).as_deref(), Some("func_detail"));
+    }
+
+    #[test]
+    fn a_class_change_does_not_let_a_brush_go_under_an_entity_changed_since() {
+        // as above, but entity 9 was given other keys after the step: it is not the one the step left
+        let map = MAP.replace("\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t{\n\t\t\"id\" \"10\"\n\t}\n\tsolid\n\t{\n\t\t\"id\" \"12\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), map).unwrap();
+        let (h, rest) = d.shell(9).unwrap();
+        let before = d.head(9).unwrap();
+        let mut after = before.clone();
+        for kv in after.kv.iter_mut().filter(|(k, _)| k == "classname") {
+            kv.1 = "func_brush".into();
+        }
+        let gone = SolidChange { id: 12, before: d.solid(12).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
+        d.put_solid(12, None).unwrap();
+        d.set_head(9, &named(&after, "someone_else")).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        let mut g = step(vec![gone], vec![(9, h, rest)]);
+        g.heads = vec![(9, before, after)];
+        let mut w = world_with(d, g);
+        w.insert_resource(Ents::default());
+        w.insert_resource(Selection::default());
+        w.insert_resource(crate::brushes::BrushSel::default());
+        undo(&mut w, false);
+        let ed = w.resource::<Editor>();
+        assert_ne!(ed.doc.solid_owner(12).and_then(|o| o.entity()), Some(9));
+        assert_eq!(ed.doc.head(9).and_then(|h| h.get("targetname").map(str::to_string)).as_deref(), Some("someone_else"));
     }
 
     fn live(d: Doc) -> World {

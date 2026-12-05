@@ -1649,7 +1649,16 @@ fn toast_at(ctx: &egui::Context, view: egui::Rect) -> egui::Pos2 {
         .flat_map(|k| [mid + k as f32 * step, mid - k as f32 * step])
         .map(|x| x.clamp(lo.min(mid), hi.max(mid)))
         .find_map(|x| fit(x).map(|b| egui::pos2(x, b)))
-        .unwrap_or(egui::pos2(mid, highest))
+        .unwrap_or_else(|| {
+            // a view this crowded (a large interface with a tool column open) has no free place: the toast goes to
+            // the foot of the side panel, which it covers for a few seconds and lets clicks through
+            let work = crate::ui::theme::work_rect();
+            if work.right() - view.right() >= size.x + 16.0 {
+                egui::pos2((view.right() + work.right()) / 2.0, work.bottom() - 10.0)
+            } else {
+                egui::pos2(mid, highest)
+            }
+        })
 }
 
 /// The panel's choices for a pipe or a dome, and what is wrong with the one being drawn.

@@ -17,10 +17,19 @@ type Then = Box<dyn FnOnce(String) -> Action + Send>;
 /// The row (by mark) waiting for the material window, what its choice becomes, and whether the window is yet
 /// to be opened.
 static ASK: Mutex<Option<(String, Then, bool)>> = Mutex::new(None);
+/// The window was asked for a model's material: it offers materials made for models too.
+static FOR_MODEL: Mutex<bool> = Mutex::new(false);
 
 /// Opens the material window for `mark`; the picked material becomes `then(name)`.
 pub fn ask(mark: &str, then: impl FnOnce(String) -> Action + Send + 'static) {
+    *FOR_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = false;
     *ASK.lock().unwrap_or_else(|e| e.into_inner()) = Some((mark.to_string(), Box::new(then), true));
+}
+
+/// [`ask`] for a material that goes on a model.
+pub fn ask_model(mark: &str, then: impl FnOnce(String) -> Action + Send + 'static) {
+    ask(mark, then);
+    *FOR_MODEL.lock().unwrap_or_else(|e| e.into_inner()) = true;
 }
 
 /// After the material window is drawn: opens it for a row that asked, and hands a pick to that row's request.
@@ -34,6 +43,7 @@ pub fn take(f: &mut FaceUi, actions: &mut Actions) {
         f.replace_pick = false;
         f.target = true;
         f.browser = true;
+        f.for_model = *FOR_MODEL.lock().unwrap_or_else(|e| e.into_inner());
         return;
     }
     if let Some(n) = f.picked.take() {

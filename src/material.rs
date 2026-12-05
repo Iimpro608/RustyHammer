@@ -274,6 +274,12 @@ pub fn param(vfs: &Vfs, name: &str, key: &str) -> Option<String> {
     params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(key)).and_then(|n| n.str()).map(|s| s.to_string())
 }
 
+/// The shader (lower case) and the plain parameters of a material, patches followed; blocks (proxies) left out.
+pub fn shader_params(vfs: &Vfs, name: &str) -> Option<(String, Vec<(String, String)>)> {
+    let (shader, params) = load_vmt(vfs, &vmt_path(name), 0)?;
+    Some((shader, params.iter().filter_map(|n| n.str().map(|v| (n.key.to_ascii_lowercase(), v.to_string()))).collect()))
+}
+
 pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     let path = vmt_path(name);
     let mut d = MatDesc { tint: [1.0; 3], alpha: 1.0, ..Default::default() };

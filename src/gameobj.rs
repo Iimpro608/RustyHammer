@@ -65,7 +65,8 @@ pub enum GameReq {
     ScreenOneCamera { brush: u64 },
     ScreenSelect { brush: u64 },
     /// Every screen and camera, and what the screen cards warn of.
-    Screens,    /// The game's descriptions of a class (keys, choices, flags) or, with `query`, the classes found.
+    Screens,
+    /// The game's descriptions of a class (keys, choices, flags) or, with `query`, the classes found.
     Fgd {
         #[serde(default)]
         class: Option<String>,
@@ -90,7 +91,8 @@ pub fn action(world: &mut World, r: GameReq) -> ActionResult {
         GameReq::ScreenMaterial { brush, material } => crate::screen::set_look(world, brush, &material),
         GameReq::ScreenOneCamera { brush } => crate::screen::one_camera(world, brush),
         GameReq::ScreenSelect { brush } => crate::screen::select_screen(world, brush),
-        GameReq::Screens => Ok(crate::screen::info(world)),        GameReq::Fgd { class, query } => {
+        GameReq::Screens => Ok(crate::screen::info(world)),
+        GameReq::Fgd { class, query } => {
             let f = crate::fgd::current().ok_or("описания игровых объектов не прочитаны: нет папки игры")?;
             if let Some(c) = class {
                 let c = f.class(&c).ok_or_else(|| format!("нет класса {c}"))?;

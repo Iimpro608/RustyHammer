@@ -706,6 +706,8 @@ pub struct WorldUi {
     pub stroke: Option<(String, u64, std::time::Instant)>,
     pub next_stroke: u64,
     pub sky_pick: bool,
+    /// Bring the sky choice into view once: it opens from outside the tab, far below its top.
+    pub sky_scroll: bool,
     pub lut_pick: bool,
     /// «Звуки места»: zones drawn and picked by click.
     pub zones_on: bool,

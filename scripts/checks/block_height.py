@@ -92,7 +92,8 @@ if e.check(bx is not None and b1 is not None, f'the block is drawn while held ({
     e.check(abs((bx[1][2] - bx[0][2]) - hh) < 0.6, f'and its top is at that height ({bx[1][2] - bx[0][2]:.0f})')
 line = lf.get('line')
 e.check(line is not None and abs(line[0][2] - z_lo) < 1.0 and abs(line[1][2] - line[0][2] - hh) < 1.0, f'the height line goes from the base to the top ({line})')
-grid = 16
+# the map's own step: 1 on a map that has none stored, the chosen one otherwise
+grid = max(1, round((e.call(cmd='ui').get('viewbar') or {}).get('step') or 1))
 e.check(hh is not None and abs(hh / grid - round(hh / grid)) < 1e-3, f'the height goes by grid steps ({hh})')
 if e.check(b2 is not None, f'the block is made ({b2})'):
     e.check(abs(b2[0][2] - z_lo) < 0.6, f'made: its bottom on the ground where the first one is ({b2[0][2]:.1f} vs {z_lo:.1f})')

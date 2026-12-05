@@ -225,6 +225,12 @@ pub struct Drag {
     copy: bool,
     /// Alt still held from that press: it lifts only once let go and pressed again.
     alt_from_press: bool,
+    /// The move as the pointer has it, before the step: neighbours are looked for from here, so one is
+    /// caught whatever the step.
+    free: Vec3,
+    /// The move of the blocks as last shown, Source: an axis laid on a neighbour off whole units keeps its
+    /// fraction when the drag goes on along another one (Alt lifts, say).
+    exact: Option<[f64; 3]>,
 }
 
 enum Target {
@@ -579,7 +585,7 @@ pub fn update(world: &mut World) {
     world.resource_mut::<UiState>().hd.above = above;
 
     if world.resource::<UiState>().hd.drag.is_some() {
-        if keys.just_pressed(KeyCode::Escape) || buttons.just_pressed(MouseButton::Right) {
+        if keys.just_pressed(KeyCode::Escape) || super::flyhold::cancels(world) {
             end(world, false);
         } else if !buttons.pressed(MouseButton::Left) {
             // a move or a modifier change in the release frame is part of the drag: take it before committing
@@ -776,6 +782,8 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         against: false,
         copy: false,
         alt_from_press: false,
+        free: Vec3::ZERO,
+        exact: None,
     };
     if matches!(part, Part::Centre | Part::Body) && matches!(d.target, Target::Ents(_)) {
         d.copy = alt_at_press;
@@ -856,6 +864,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         Part::Z if d.by_px.is_some() => {
             let (p0, unit, dir) = d.by_px.unwrap();
             let mut v = (p - p0).dot(dir) * unit;
+            d.free = Vec3::Y * v;
             if snap_on {
                 v = on_grid(abs, d.pivot.y, v, grid);
             }
@@ -865,6 +874,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             let i = AXES.iter().position(|a| *a == d.part).unwrap();
             if let Some(s) = axis_param(ray, d.pivot, axis(i)) {
                 let mut v = s - d.s0;
+                d.free = axis(i) * v;
                 if snap_on {
                     v = on_grid(abs, d.pivot.dot(axis(i)), v, grid);
                 }
@@ -874,6 +884,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         Part::XY | Part::XZ | Part::YZ => {
             if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
                 let mut t = h - d.anchor;
+                d.free = t;
                 if snap_on {
                     t = Vec3::new(on_grid(abs, d.pivot.x, t.x, grid), on_grid(abs, d.pivot.y, t.y, grid), on_grid(abs, d.pivot.z, t.z, grid));
                 }
@@ -895,12 +906,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                 }
                 if let Some((p0, unit, dir)) = d.by_px {
                     let mut v = (p - p0).dot(dir) * unit;
+                    d.free = d.base + Vec3::Y * v;
                     if snap_on {
                         v = snap(v, grid);
                     }
                     d.t = d.base + Vec3::Y * v;
                 } else if let Some(s) = axis_param(ray, d.pivot + d.base, Vec3::Y) {
                     let mut v = s - d.s0;
+                    d.free = d.base + Vec3::Y * v;
                     if snap_on {
                         v = snap(v, grid);
                     }
@@ -926,6 +939,7 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
                         }
                     }
                     let mut t = d.base + m;
+                    d.free = t;
                     if snap_on {
                         t.x = on_grid(abs, d.pivot.x, t.x, grid);
                         t.z = on_grid(abs, d.pivot.z, t.z, grid);
@@ -948,6 +962,11 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
             d.yaw += dp;
         }
     }
+    // blocks stay on whole units without snapping too: the drop rounds there, the preview shows it already
+    if !snap_on && matches!(d.target, Target::Brushes) && ring_of(d.part).is_none() {
+        d.t = d.t.round();
+    }
+    stick_carried(world, &mut d, ctrl, shift);
     let carried = matches!(d.part, Part::Centre | Part::Body) && !d.lifting;
     // R turns a carried thing a quarter, Shift+R an eighth
     if carried && keys.just_pressed(KeyCode::KeyR) {
@@ -974,9 +993,14 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         format!("{} {deg}°{}", ["крен", "наклон", "поворот"][i], if off { " · не прямой угол: углы не на сетке" } else { "" })
     } else {
         // rounded before printing, so a hair below zero does not show as "-0"
-        let s = to_source(d.t).map(|v| v.round() + 0.0);
+        // a block laid on a neighbour off whole units moves by a fraction: shown as it is, not rounded away
+        let n = |v: f32| {
+            let r = (v * 100.0).round() / 100.0 + 0.0;
+            if r.fract() == 0.0 { format!("{r:+.0}") } else { format!("{r:+}").replace('.', ",") }
+        };
+        let s = to_source(d.t);
         let len = d.t.length();
-        format!("{}сдвиг  X {:+.0}  Y {:+.0}  Z {:+.0}   ·   {:.0} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, s[0], s[1], s[2], len, len / crate::tools::UNITS_PER_M)
+        format!("{}сдвиг  X {}  Y {}  Z {}   ·   {} ед. ({:.1} м)", if d.copy { "копия · " } else { "" }, n(s[0]), n(s[1]), n(s[2]), n(len).trim_start_matches('+'), len / crate::tools::UNITS_PER_M)
     };
     let mut u = world.resource_mut::<UiState>();
     u.hd.readout = Some((p, readout));
@@ -989,17 +1013,20 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
 fn steps(world: &World, d: &Drag, ctrl: bool) -> (f32, bool, f32, String) {
     let v = world.resource::<ViewState>();
     let blocks = matches!(d.target, Target::Brushes);
-    let grid = if blocks { v.block_grid() } else { v.grid.max(1.0) };
+    let grid = v.block_grid();
     let snap = v.snap && !ctrl;
     // blocks keep a step of their own: a 5° step suits a crate, not a wall
     let step = if blocks { world.get_resource::<crate::settings::Settings>().map_or(15.0, |s| s.block_turn) } else { v.angle_snap };
     let angle = if snap { step } else { 0.0 };
     let turn = ring_of(d.part).is_some();
-    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { names::num(grid as f64, 0) };
+    let what = if turn { format!("{}°", names::num(step as f64, 0)) } else { editor::step_words(grid) };
+    // blocks never go off whole units: «free» for them is the finest step there is
+    let free = if turn { "плавно" } else if blocks { "по 1 ед." } else { "плавно" };
     let hint = match (v.snap, ctrl) {
-        (true, false) => format!("шаг {what} · Ctrl — без привязки"),
-        (true, true) => format!("Ctrl — без привязки; отпустите — снова шаг {what}"),
-        (false, _) => "привязка к сетке выключена — двигается плавно".into(),
+        (true, false) if !turn && grid <= 1.0 => format!("шаг {what} — самый мелкий; крупнее — «+» в полоске шага"),
+        (true, false) => format!("шаг {what} · Ctrl — без привязки, {free}"),
+        (true, true) => format!("Ctrl — без привязки, {free}; отпустите — снова шаг {what}"),
+        (false, _) => format!("привязка выключена — {free}"),
     };
     (grid, snap, angle, hint)
 }
@@ -1025,6 +1052,89 @@ fn kit_snap(world: &World, d: &Drag, yaw: f32) -> Option<crate::kit::Hit> {
     let skip = items.iter().map(|x| x.0).collect();
     let around = crate::kit::around(world, lo, hi, &skip);
     Some(crate::kit::snap(lo, hi, g, &around))
+}
+
+/// Lays the moving sides of what is carried on a neighbour's face, its level or the ground when they come
+/// within a few pixels of it. Blocks keep the exact move for the drop, so a neighbour off whole units is
+/// met with no gap.
+fn stick_carried(world: &mut World, d: &mut Drag, ctrl: bool, shift: bool) {
+    crate::stick::set_move(None);
+    // Shift keeps a carry on one ground axis: only that one may be pulled to a neighbour
+    let one = if d.free.x.abs() >= d.free.z.abs() { &[0][..] } else { &[1][..] };
+    let axes: &[usize] = match d.part {
+        Part::X => &[0],
+        Part::Y => &[1],
+        Part::Z => &[2],
+        Part::XY => &[0, 1],
+        Part::XZ => &[0, 2],
+        Part::YZ => &[1, 2],
+        Part::Centre | Part::Body if d.lifting => &[2],
+        Part::Centre | Part::Body if shift => one,
+        Part::Centre | Part::Body => &[0, 1],
+        _ => &[],
+    };
+    // the boxes below are the unturned ones; a carry turned with R is left to the step
+    let turned = (d.yaw / TAU - (d.yaw / TAU).round()).abs() > 1e-4;
+    if axes.is_empty() || turned || !crate::stick::on(world, ctrl) {
+        crate::stick::clear();
+        return;
+    }
+    let blocks = matches!(d.target, Target::Brushes);
+    let (lo0, hi0, skip) = if blocks {
+        let s = world.resource::<crate::brushes::BrushSel>();
+        let ids: std::collections::BTreeSet<u64> = s.ids.iter().chain(&s.carried_solids).copied().collect();
+        let Some((lo, hi)) = world.resource::<crate::brushes::Brushes>().bounds(&ids) else { return };
+        (lo, hi, ids.into_iter().collect::<std::collections::HashSet<u64>>())
+    } else {
+        let boxes = start_boxes(world, d);
+        if boxes.is_empty() {
+            return;
+        }
+        let (a, b) = boxes.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), (l, h)| (a.min(*l), b.max(*h)));
+        let (sa, sb) = (to_source(a), to_source(b));
+        let lo = [0, 1, 2].map(|k| sa[k].min(sb[k]) as f64);
+        let hi = [0, 1, 2].map(|k| sa[k].max(sb[k]) as f64);
+        (lo, hi, Default::default())
+    };
+    let t = to_source(d.t).map(|v| v as f64);
+    let t = if blocks { t.map(f64::round) } else { t };
+    let t = [0, 1, 2].map(|k| if axes.contains(&k) { t[k] } else { d.exact.map_or(t[k], |e| e[k]) });
+    // a press that has not moved yet must not pull anything onto a wall
+    if t.iter().all(|v| v.abs() < 1e-6) && to_source(d.free).iter().all(|v| v.abs() < 0.5) {
+        crate::stick::clear();
+        return;
+    }
+    // looked for from where the pointer is; an axis that catches nothing keeps its step
+    let free = to_source(d.free).map(|v| v as f64);
+    let free = if blocks { free.map(f64::round) } else { free };
+    let free = [0, 1, 2].map(|k| if axes.contains(&k) { free[k] } else { t[k] });
+    let (lo, hi) = ([0, 1, 2].map(|k| lo0[k] + free[k]), [0, 1, 2].map(|k| hi0[k] + free[k]));
+    let mid = Vec3::from_array(crate::scene::to_bevy32([((lo[0] + hi[0]) / 2.0) as f32, ((lo[1] + hi[1]) / 2.0) as f32, ((lo[2] + hi[2]) / 2.0) as f32]));
+    let Some(reach) = crate::stick::reach_in(world, mid) else { return };
+    let mut sides = [[false; 2]; 3];
+    for k in axes {
+        sides[*k] = [true, true];
+    }
+    let b = world.resource::<crate::brushes::Brushes>();
+    let planes = crate::stick::around(b, lo, hi, &skip);
+    let ground = sides[2][0].then(|| b.ground_z((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2] + reach.max(8.0), reach.max(64.0), &skip)).flatten();
+    let (by, caught) = crate::stick::snap(&planes, lo, hi, sides, reach, ground);
+    let mv = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { free[k] + by[k] } else { t[k] });
+    let (lo1, hi1) = ([0, 1, 2].map(|k| lo0[k] + mv[k]), [0, 1, 2].map(|k| hi0[k] + mv[k]));
+    crate::stick::show(caught.clone(), lo1, hi1);
+    if blocks {
+        d.exact = Some(mv);
+    }
+    if caught.is_empty() {
+        if blocks && mv.iter().any(|v| v.fract() != 0.0) {
+            crate::stick::set_move(Some(mv));
+        }
+        return;
+    }
+    d.t = Vec3::from_array(crate::scene::to_bevy32(mv.map(|v| v as f32)));
+    if blocks {
+        crate::stick::set_move(Some(mv));
+    }
 }
 
 /// World boxes of the dragged things where the drag began; a thing without a model gets a small cube.
@@ -1096,6 +1206,7 @@ fn restore_preview(world: &mut World, items: &[(u64, Entity, Transform)]) {
 
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
+    crate::stick::clear();
     {
         let mut u = world.resource_mut::<UiState>();
         u.drag = None;

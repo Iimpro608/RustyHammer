@@ -761,7 +761,10 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     // the latest map is the big card; the more space the others leave, the taller it is
     let rest_rows = if n > 1 { 1.0 } else { 0.0 };
     let big_h = (body.height() - rest_rows * (ch + gap)).min(body.width() * 9.0 / 16.0).max(240.0).min(body.height());
-    st.sel = st.sel.min(n - 1);
+    // on a short window the big card takes the whole side; the others wait for a taller one
+    let show_grid = n > 1 && body.bottom() - (body.top() + big_h) - gap >= 60.0;
+    let last = if show_grid { n - 1 } else { 0 };
+    st.sel = st.sel.min(last);
 
     // keys: arrows walk the cards, Enter opens the chosen one
     if !busy {
@@ -769,14 +772,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
             (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter))
         });
         let sel = st.sel;
-        if r && sel + 1 < n {
+        if r && sel < last {
             st.sel = sel + 1;
         }
         if l && sel > 0 {
             st.sel = sel - 1;
         }
         if dn {
-            st.sel = if sel == 0 { 1.min(n - 1) } else { (sel + cols).min(n - 1) };
+            st.sel = if sel == 0 { 1.min(last) } else { (sel + cols).min(last) };
         }
         if up {
             st.sel = if sel <= cols { 0 } else { sel - cols };
@@ -790,7 +793,7 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     let mut outs: Vec<(usize, CardOut)> = Vec::new();
     let big = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), big_h));
     outs.push((0, recent_card(ui, st, set, &list[0], big, 0, true, st.sel == 0)));
-    if n > 1 {
+    if show_grid {
         let grid_top = big.bottom() + gap;
         let grid = egui::Rect::from_min_max(egui::pos2(body.left(), grid_top), egui::pos2(body.right() + 8.0, body.bottom()));
         let rows = (n - 1).div_ceil(cols);

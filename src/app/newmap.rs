@@ -14,7 +14,7 @@ const POWER: u32 = 3;
 /// Ground brushes run this far below the surface.
 const GROUND_DEPTH: f64 = 64.0;
 /// Thickness of the sky walls.
-const WALL: f64 = 16.0;
+pub const WALL: f64 = 16.0;
 pub const ENGINE_LIMIT: f64 = 16384.0;
 
 pub struct SizePreset {
@@ -41,6 +41,23 @@ pub const MIN_SIDE: f64 = 2.0 * TILE;
 pub const MAX_SIDE: f64 = 2.0 * (((ENGINE_LIMIT - WALL) / TILE) as u64 as f64) * TILE;
 /// More ground squares than «Большая» has: slower to open, build and light, so the card warns first.
 pub const HEAVY_TILES: usize = 1024;
+
+/// Lightmap density of the ground: one light point per this many units. A square of 512 at 16 has extents of 33 and
+/// is lit with 34 × 34 samples of 4 bytes plus an average, 4 628 bytes; past «Большая» the ground alone would
+/// outgrow the engine's 16 MB of lightmaps (62 × 62 squares need 106 %), so bigger grounds are lit at 32: 1 300 bytes.
+pub fn light_scale(tiles: usize) -> u32 {
+    if tiles > HEAVY_TILES { 32 } else { 16 }
+}
+
+/// A ground brush text with its lightmap density set to `scale`.
+pub fn with_light_scale(text: &str, scale: u32) -> String {
+    if scale == 16 { text.to_string() } else { text.replace("\"lightmapscale\" \"16\"", &format!("\"lightmapscale\" \"{scale}\"")) }
+}
+
+/// The lightmap density a ground brush is written with.
+pub fn light_scale_of(text: &str) -> u32 {
+    text.lines().find_map(|l| l.trim_start().strip_prefix("\"lightmapscale\" \"").and_then(|r| r.trim_end().strip_suffix('"')).and_then(|v| v.parse().ok())).unwrap_or(16)
+}
 
 /// A side as the ground grid takes it: whole squares, within the limits.
 pub fn snap_side(units: f64) -> f64 {
@@ -401,11 +418,13 @@ pub fn vmf_text(spec: &Spec) -> Result<String, String> {
     let cut_x = |i: usize| lo2[0] + (hi2[0] - lo2[0]) * i as f64 / nx as f64;
     let cut_y = |j: usize| lo2[1] + (hi2[1] - lo2[1]) * j as f64 / ny as f64;
     let alpha = spec.alpha();
+    let scale = light_scale(nx * ny);
     for i in 0..nx {
         for j in 0..ny {
             let sid = ids.next();
             let sides = ids.six();
             let t = crate::water::box_text(sid, &sides, [cut_x(i), cut_y(j), -GROUND_DEPTH], [cut_x(i + 1), cut_y(j + 1), 0.0], &spec.material, nl);
+            let t = with_light_scale(&t, scale);
             let d = crate::disp_make::with_disp_rows(&t, 0, POWER, None)?;
             world.push_str(&if alpha != 0.0 { crate::disp_make::set_alphas(&d, alpha) } else { d });
         }

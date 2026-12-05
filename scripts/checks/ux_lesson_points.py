@@ -33,7 +33,9 @@ L.aim([0, -900, Z + 700], [40, 90])
 if not L.rects().get('tool:Блок'):
     if not L.rects().get('group:more:build'):
         L.click('group:build', frames=6)
-    L.click('group:more:build', frames=6)
+    # «Полный» shows the whole group: the «…» row is there only in «Простой»
+    if not L.wait_mark('tool:Блок', tries=10):
+        L.click('group:more:build', frames=6)
 L.click('tool:Блок')
 L.done(0, '«Блок» in hand')
 L.click('block:shape:outline', frames=6)
@@ -54,7 +56,8 @@ e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=6)
 if not L.rects().get('tool:Отверстие'):
     if not L.rects().get('group:more:build'):
         L.click('group:build', frames=6)
-    if not L.rects().get('tool:Отверстие'):
+    # «Полный» shows the whole group: the «…» row is there only in «Простой»
+    if not L.wait_mark('tool:Отверстие', tries=10):
         L.click('group:more:build', frames=6)
 L.click('tool:Отверстие')
 L.done(2, '«Отверстие» in hand')

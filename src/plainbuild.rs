@@ -1861,6 +1861,8 @@ pub fn start(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [
 
 fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32; 3])>) -> Result<Value, String> {
     let mode = req.mode.clone().unwrap_or_else(|| "draft".into());
+    // switched-on build areas cut even a «Полная» to a piece of the map, and a piece gets no navigation
+    let nav = crate::buildnav::Step::asked(req.nav.unwrap_or(false), if area.is_some() { "area" } else { &mode });
     // the game holds the built map while it takes reflections; a new build would race it for the same file
     if crate::cubemaps::busy() {
         return Err("Игра сейчас снимает отражения в этой карте. Дождитесь, пока она закроется, и соберите снова.".into());
@@ -1943,6 +1945,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     }
     let st = state.clone();
     let m = mode.clone();
+    let nav_follows = nav.pending();
     let spawned = std::thread::Builder::new()
         .name("plain-build".into())
         .spawn(move || {
@@ -1981,7 +1984,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     }
                     // removed when dropped, also if the build panics
                     let view = stand_in(&st, &mut setup, &work);
-                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &slot_files, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref());
+                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &slot_files, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows);
                     drop(view);
                     code
                 }
@@ -1999,7 +2002,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         .map_err(|e| e.to_string());
     spawned?;
     let mut b = world.resource_mut::<BuildUi>();
-    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state });
+    b.job = Some(Job { mode: mode.clone(), pid: 0, started: Instant::now(), launch, launched: None, state, nav });
     b.dialog = false;
     b.show_job = true;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
@@ -2205,7 +2208,7 @@ fn snapshot_files(own: &Snapshot) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>, nav_follows: bool) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
@@ -2409,7 +2412,13 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             return 1;
         }
         drop(s);
-        let nav = nav_to_game(&published, t);
+        // a .nav of an earlier build can match this one's size by chance; the navigation to come brings its own
+        let nav = if nav_follows {
+            let to = t.with_extension("nav");
+            if to.is_file() && !crate::opt::nav::nav_fits(&to, t) { json!({"stale": true}) } else { Value::Null }
+        } else {
+            nav_to_game(&published, t)
+        };
         let mut s = st.lock().unwrap();
         s.done.insert("install".into(), (t1.elapsed().as_secs_f64() * 10.0).round() / 10.0);
         installed = Some(t.display().to_string());

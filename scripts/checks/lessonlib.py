@@ -315,10 +315,10 @@ class Lesson:
         self.click('lesson:skip', frames=10)
         return False
 
-    def picture_clear(self, secs=2.0):
+    def picture_clear(self, secs=3.0):
         """The step's picture (the frame to draw, the ring or arrow to follow) lies whole in the view, clear of the
         lesson card, the keys, the tool column and the cards over the view. Asked on every step that draws one,
-        with the view the step was reached with; the card and the keys step aside within a frame or two."""
+        with the view the step was reached with; the card and the keys step aside within a frame or two, the view comes to the picture within a second."""
         end = time.time() + secs
         while True:
             rs = self.rects()

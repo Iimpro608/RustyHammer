@@ -563,6 +563,8 @@ pub struct Lessons {
     fit_req: Option<(egui::Rect, egui::Rect, egui::Rect)>,
     /// The step whose picture was fitted or found in view already.
     fitted: Option<(usize, usize)>,
+    /// The step on the card and since when: its own camera (a part's `begin`) comes in first.
+    shown_since: Option<((usize, usize), std::time::Instant)>,
     /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
     /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
     depth: Vec<Option<usize>>,
@@ -1710,19 +1712,21 @@ fn fit_picture(world: &mut World) {
     let (right, up) = (map(tf.right().as_vec3()), map(tf.up().as_vec3()));
     let n = pts.len() as f32;
     let mid = pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)) / n;
-    let d = (mid - pos).dot(fwd);
-    if d <= 1.0 {
-        return;
-    }
-    // points per map unit at the picture's depth: the camera draws over the whole window
+    let rel = mid - pos;
+    let d = rel.dot(fwd);
+    // points per map unit at depth 1: the camera draws over the whole window
     let f = screen.height() / 2.0 / (pp.fov / 2.0).tan();
-    let s = (g.width() / free.width()).max(g.height() / free.height()).max(1.0);
-    let s = if s > 1.0 { s * 1.15 } else { 1.0 };
-    let depth = d * s;
+    // a picture beside or behind the camera (the view flown past it) is put at a plain working distance
+    let depth = if d > 50.0 {
+        let s = (g.width() / free.width()).max(g.height() / free.height());
+        if s > 1.0 { d * s * 1.15 } else { d }
+    } else {
+        600.0
+    };
+    // its middle onto the middle of the free part, the angles kept
     let c = screen.center();
-    let gc = c + (g.center() - c) / s;
-    let shift = free.center() - gc;
-    let to = pos - fwd * (depth - d) - right * (shift.x * depth / f) + up * (shift.y * depth / f);
+    let (want_x, want_y) = ((free.center().x - c.x) * depth / f, (c.y - free.center().y) * depth / f);
+    let to = pos - fwd * (depth - d) + right * (rel.dot(right) - want_x) + up * (rel.dot(up) - want_y);
     crate::wlog!("урок: картинка шага не в свободной части вида, вид отодвинут на {:.0}", to.distance(pos));
     world.resource_mut::<Actions>().push(Action::Camera { pos: Some(to.to_array()), ang: Some(ang) });
 }
@@ -2530,7 +2534,12 @@ pub fn system(
     theme::set_keep_clear(Some(r.response.rect));
     // the picture of a new step: in the free part of the view (above the card, inside the side panels) or the
     // camera is moved once to bring it there, whatever the window's size
-    if l.fitted != Some((li, si)) {
+    if l.shown_since.is_none_or(|(at, _)| at != (li, si)) {
+        l.shown_since = Some(((li, si), std::time::Instant::now()));
+    }
+    // the step's own camera, a stroke or a hand being played moves the view first
+    let settled = l.shown_since.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.8) && l.hand.is_none() && l.stroke.is_none();
+    if l.fitted != Some((li, si)) && settled {
         if let Some(g) = ghost_at(&ctx) {
             let c = r.response.rect;
             let mut free = view.shrink(12.0);

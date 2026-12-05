@@ -75,7 +75,7 @@ fn span(xs: impl Iterator<Item = f64>) -> (f64, f64) {
 /// Whether a model is hung in a doorway: it gets room round it to swing.
 pub fn is_door(class: &str, model: &str) -> bool {
     class.eq_ignore_ascii_case("prop_door_rotating") || {
-        let m = model.to_ascii_lowercase();
+        let m = model.to_ascii_lowercase().replace('\\', "/");
         let name = m.rsplit('/').next().unwrap_or(&m);
         word(name, "door") && !name.contains("frame")
     }
@@ -91,7 +91,7 @@ fn word(name: &str, w: &str) -> bool {
 /// name of its file. Anything else (a crate, a lamp, a shelf against a wall) leaves the wall alone; it can still
 /// be given one on purpose with «Под модель».
 pub fn opens(class: &str, model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase().replace('\\', "/");
     let name = m.rsplit('/').next().unwrap_or(&m);
     is_door(class, model) || word(name, "window") || word(name, "door")
 }
@@ -106,6 +106,8 @@ pub fn square(f: &Frame, pts: &[V3; 8]) -> bool {
 }
 
 const TOUCH: &str = "Модель только касается стены — вдвиньте её в стену, тогда под ней будет проём";
+
+const LOW: &str = "Модель стоит слишком низко — под ней не осталось бы стены. Поднимите её или поставьте дверь";
 
 const SLANT: &str = "Модель стоит к стене наискось — поверните её ровно вдоль или поперёк стены, тогда проём прорежется";
 
@@ -196,7 +198,7 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
             continue;
         }
         if !door && a[1] < wlo[1] + cutout::MIN_SIZE - 0.5 {
-            why = Some("Модель стоит слишком низко — под ней не осталось бы стены. Поднимите её или поставьте дверь".into());
+            why = Some(LOW.into());
             continue;
         }
         if c[1] > whi[1] - cutout::MIN_SIZE + 0.5 {
@@ -218,7 +220,8 @@ pub fn find(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Result<Optio
 /// wall's thickness, a door also down to the bottom of the wall. None when it stands against no wall, is turned
 /// to it at a slant, or is thicker than it.
 fn into_wall(b: &Brushes, ed: &Editor, pts: &[V3; 8], door: bool) -> Option<V3> {
-    const NEAR: f64 = 4.0;
+    // standing on the face, give or take the rounding of a placed model's position
+    const NEAR: f64 = 1.0;
     let lo: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).0);
     let hi: V3 = std::array::from_fn(|k| span(pts.iter().map(|p| p[k])).1);
     let mut ids: Vec<u64> = b.info.iter().filter(|(_, i)| (0..3).all(|k| i.geo.lo[k] < hi[k] + NEAR && i.geo.hi[k] > lo[k] - NEAR)).map(|(id, _)| *id).collect();
@@ -500,12 +503,11 @@ fn hinge(e: &mut Ent) {
     if e.class().eq_ignore_ascii_case("prop_door_rotating") {
         return;
     }
+    // a door reads its size from modelscale: a static prop's own size is in uniformscale
+    let was_static = e.class().eq_ignore_ascii_case("prop_static");
     e.set("classname", "prop_door_rotating".to_string());
-    // a door reads its size from modelscale; a static prop's uniformscale would be lost
-    if let Some(s) = e.get("uniformscale").map(|s| s.to_string()) {
-        if e.get("modelscale").is_none() {
-            e.set("modelscale", s);
-        }
+    if let Some(s) = e.get("uniformscale").map(|s| s.to_string()).filter(|_| was_static) {
+        e.set("modelscale", s);
     }
     for (k, v) in crate::build::leaf::DOOR_KEYS {
         if e.get(k).is_none() {
@@ -584,6 +586,10 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
                 continue;
             }
             let (a, z) = hole_for(&w.frame, &new, door, w.bottom);
+            if !door && a[1] < w.bottom + cutout::MIN_SIZE - 0.5 {
+                set_offer(Offer { brush, hole: k, text: format!("Проём остался на месте: {}. Или заделать его?", LOW.to_lowercase()) });
+                continue;
+            }
             cutout::plan_replace(b, ed, brush, k, vec![a, [z[0], a[1]], z, [a[0], z[1]]], "Проём за моделью")
         };
         match plan.and_then(|p| apply(world, p, Vec::new(), "Проём за моделью")) {

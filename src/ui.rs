@@ -1887,7 +1887,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let mut yaw = (world.resource::<UiState>().place_yaw + jy).rem_euclid(360.0);
             let mut ghost_origin = None;
             // a click kept while the model loaded goes in the way it was made, Shift or not
-            let held = shift || PLACE_WAIT.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|w| w.2));
+            let held = shift || PLACE_WAIT.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|(m, at, s)| *s && Some(m) == place_model.as_ref() && at.elapsed().as_secs_f32() < 2.0));
             let want_cut = world.resource::<Settings>().cut_for_models && !held;
             // only doors and windows cut their wall by themselves: a crate against a wall leaves it alone
             let opener = place_model.as_deref().is_some_and(|m| crate::modelcut::opens("", m));
@@ -3593,7 +3593,8 @@ fn ui_system(
         // ruler's measurements, a cut's buttons) get the whole panel
         let card_under = has_sel || brush_view.is_some_and(|v| v.count > 0);
         let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage && card_under;
-        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
+        // with nothing under them the options still scroll once they are taller than the panel
+        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else if card_under { f32::INFINITY } else { ui.max_rect().bottom() };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();

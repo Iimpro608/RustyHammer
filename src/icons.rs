@@ -330,6 +330,7 @@ icon_table! {
     OptAreaShow "opt_area_show" 16 "Показать область сборки в 3D-виде";
     OptAreaRemove "opt_area_remove" 16 "Убрать область сборки (карта остаётся)";
     OptAreaAll "opt_area_all" 16 "Собирать всю карту, а не только области";
+    BuildNav "act_build_nav" 16 "Собрать навигацию: пути для ботов и NPC вместе с картой";
     KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";

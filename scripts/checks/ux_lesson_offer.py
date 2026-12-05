@@ -54,8 +54,15 @@ st = e.call(cmd='status')
 e.check(L.lesson().get('id') == 'place' and L.lesson().get('step') == 0, f'«Показать» starts the lesson ({L.lesson()})')
 e.check(st.get('file') != work, f'on its own map, not the work map ({st.get("file")})')
 e.shot('offer_lesson')
+practice = st.get('file')
 L.click('lesson:stop', frames=10)
+# «Закончить»: the practice map closes and the work map takes the window again, by the editor's state
+same = lambda a, b: os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+e.check(until(lambda: (lambda s: s.get('loaded') and same(s.get('file'), work))(e.call(cmd='status')), 60), f'«Закончить» brings the work map back ({e.call(cmd="status").get("file")})')
 e.settle(20)
+tabs = [t['path'] for t in (e.call(cmd='tabs', op='state') or {}).get('tabs', [])]
+e.check(not any(same(p, practice) for p in tabs) and any(same(p, work) for p in tabs), f'the practice map is not left as a tab ({tabs})')
+e.shot('offer_back_to_work')
 
 L.click('group:ground')
 L.click('tool:Лепить')

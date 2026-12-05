@@ -833,6 +833,9 @@ pub struct UiReq {
     pub menu_at: Option<[f32; 2]>,
     #[serde(default)]
     pub close_menu: bool,
+    /// Shows this text in the toast, as a command's word would come: for checks of its layout.
+    #[serde(default)]
+    pub toast: Option<String>,
     #[serde(default)]
     pub keys: Option<bool>,
     #[serde(default)]
@@ -2868,6 +2871,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             if let Some(on) = req.lines.filter(|_| UiReq { lines: None, ..req.clone() } == UiReq::default()) {
                 crate::ui::textaudit::want_lines(on);
                 Ok(json!({"lines": on}))
+            } else if let Some(t) = req.toast.as_deref().filter(|_| UiReq { toast: None, ..req.clone() } == UiReq::default()) {
+                crate::ui::toast(world, t);
+                Ok(json!({"toast": t}))
             } else if req == UiReq::default() {
                 let mut r = world.resource::<Actions>().ui_report.clone();
                 // chips read as «[ЛКМ]», and where they were painted; a text kept with its tokens (a status

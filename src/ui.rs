@@ -3517,12 +3517,12 @@ fn ui_system(
         }
         world_ui.open = u.tab == Tab::World;
         ui.add_space(6.0);
-        // a tall tool card on a short window (a large interface) scrolls, so the catalogue under it keeps room
-        // for its header and a row of models; above 640 points the cards are laid out as they always were
+        // on a short window (a large interface) the tool card in hand takes the room it needs first and scrolls only
+        // past it; the catalogue under it gives way down to its search line. Above 640 points nothing changes.
         let room = ui.available_height();
         // the plants card scrolls by itself
         let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
-        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
+        let bottom = if short { ui.cursor().top() + (room - 150.0).max(160.0) } else { f32::INFINITY };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();
@@ -4481,9 +4481,10 @@ fn tool_options(ui: &mut egui::Ui, u: &mut UiState, figs: &Figures, actions: &mu
         Tool::Foliage => {
             // the card says «нажмите на модель в каталоге ниже»: it scrolls on its own so the catalogue keeps room
             let need = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new("foliage_card_need"))).unwrap_or(0.0);
-            // below it the catalogue needs about 330 points for its search, filters and one row of tiles
-            let room = (ui.available_height() - 330.0).max(150.0);
-            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(150.0).max(need).min(room) };
+            // below it the catalogue needs about 470 points for its search, filters and a whole row of trees to pick;
+            // on a short window the card scrolls instead, and a step pointing into it scrolls it there
+            let room = (ui.available_height() - 470.0).max(120.0);
+            let h = if u.populate.is_some() { ui.available_height() } else { (ui.available_height() * 0.34).max(120.0).max(need).min(room) };
             let out = egui::ScrollArea::vertical().id_salt("foliage_card").max_height(h).show(ui, |ui| {
                 frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());

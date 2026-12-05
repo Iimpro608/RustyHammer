@@ -2323,97 +2323,116 @@ pub fn overlay(ctx: &egui::Context, d: &mut ShapeDraw, actions: &mut crate::acti
         return;
     }
     let (pos, w) = theme::over_view(view, 460.0);
+    // opened in full on a short view the card covers most of it, and the points go on the ground below it
+    let open_id = egui::Id::new("shape_draw_open");
+    let roomy = view.is_none_or(|v| v.height() >= 620.0);
+    let mut open = ctx.data(|m| m.get_temp::<bool>(open_id)).unwrap_or(roomy) || crate::lessons::points_into(ctx, "shape:");
     let card = egui::Area::new(egui::Id::new("shape_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(w);
             let water = d.what == What::Water;
             let fence = d.what == What::Fence;
             let road = d.what == What::Road;
-            ui.label(egui::RichText::new(match d.what {
-                What::Water => "Вода по точкам",
-                What::Flat => "Ровная площадка по точкам",
-                What::Fence => "Ограда по точкам",
-                What::Plants => "Растения внутри контура",
-                What::Road => "Дорога по точкам",
-            }).strong());
-            ui.label(theme::dim(crate::cmds::fill(match d.what {
-                What::Water => "Ставьте точки вдоль будущей реки: {mouse:left} по земле. Enter или {mouse:double} — река; {mouse:left} по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
-                What::Flat => "Ставьте углы площадки: {mouse:left} по земле. {mouse:left} по первой точке или Enter — земля внутри станет ровной.",
-                What::Fence => "Ставьте точки, где пойдёт ограда: {mouse:left} по земле; углы сойдутся сами. Enter или {mouse:double} — построить, {mouse:left} по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
-                What::Plants => "Ставьте углы места, где расти растениям: {mouse:left} по земле. {mouse:left} по первой точке или Enter — контур уйдёт в «Заселить», там видно точки до «Применить».",
-                What::Road => "Ставьте точки, где пойдёт дорога: {mouse:left} по земле; повороты скруглятся сами. Enter или {mouse:double} — проложить. Земля под дорогой выровняется поперёк, края плавно сойдут к склону.",
-            })));
-            ui.label(theme::faint(crate::cmds::fill("{mouse:drag} за точку — сдвинуть · {mouse:left} по линии — новая точка · Backspace — убрать последнюю · Esc — отмена")));
-            if road {
-                ui.horizontal(|ui| {
-                    ui.label("Ширина");
-                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.road_width).range(crate::road::WIDTH).speed(4.0)));
-                    theme::mark(ui.ctx(), "shape:width", r.rect);
-                    if r.changed() {
-                        let w = d.road_width;
-                        d.pts.widths.iter_mut().for_each(|x| *x = w);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(match d.what {
+                    What::Water => "Вода по точкам",
+                    What::Flat => "Ровная площадка по точкам",
+                    What::Fence => "Ограда по точкам",
+                    What::Plants => "Растения внутри контура",
+                    What::Road => "Дорога по точкам",
+                }).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let f = ui.small_button(if open { "Свернуть" } else { "Настройки" });
+                    theme::mark(ui.ctx(), "shape:fold", f.rect);
+                    if f.clicked() {
+                        open = !open;
+                        ui.ctx().data_mut(|m| m.insert_temp(open_id, open));
                     }
                 });
-                let mut q = None;
-                road_mat_rows(ui, d.mat, d.edge, &d.mats, "shape", |m| q = Some(m), |part, name| {
-                    Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some(part.into()), material: Some(name), ..Default::default() })
-                });
-                if let Some(m) = q {
-                    actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), ..m }));
-                }
-                edge_row(ui, d.edge, "shape:edge", |k| d.edge = k);
+            });
+            if !open {
+                ui.label(theme::dim(crate::cmds::fill("{mouse:left} по земле — точка · Enter — готово · Esc — отмена")));
             }
-            if water {
-                ui.horizontal(|ui| {
-                    ui.label("Ширина");
-                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.width).range(WIDTH).speed(4.0)));
-                    theme::mark(ui.ctx(), "shape:width", r.rect);
-                    if r.changed() {
-                        let w = d.width;
-                        d.pts.widths.iter_mut().for_each(|x| *x = w);
-                    }
-                    ui.label("Глубина");
-                    let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.depth).range(DEPTH).speed(2.0)));
-                    theme::mark(ui.ctx(), "shape:depth", r.rect);
-                });
-                if let Some(i) = d.pts.active.filter(|&i| i < d.pts.widths.len()) {
+            if open {
+                ui.label(theme::dim(crate::cmds::fill(match d.what {
+                    What::Water => "Ставьте точки вдоль будущей реки: {mouse:left} по земле. Enter или {mouse:double} — река; {mouse:left} по первой точке — замкнуть и сделать озеро. Русло выкопается само.",
+                    What::Flat => "Ставьте углы площадки: {mouse:left} по земле. {mouse:left} по первой точке или Enter — земля внутри станет ровной.",
+                    What::Fence => "Ставьте точки, где пойдёт ограда: {mouse:left} по земле; углы сойдутся сами. Enter или {mouse:double} — построить, {mouse:left} по первой точке — замкнуть. Вид и высота — как в «Строить → Ограда».",
+                    What::Plants => "Ставьте углы места, где расти растениям: {mouse:left} по земле. {mouse:left} по первой точке или Enter — контур уйдёт в «Заселить», там видно точки до «Применить».",
+                    What::Road => "Ставьте точки, где пойдёт дорога: {mouse:left} по земле; повороты скруглятся сами. Enter или {mouse:double} — проложить. Земля под дорогой выровняется поперёк, края плавно сойдут к склону.",
+                })));
+                ui.label(theme::faint(crate::cmds::fill("{mouse:drag} за точку — сдвинуть · {mouse:left} по линии — новая точка · Backspace — убрать последнюю · Esc — отмена")));
+                if road {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Ширина у точки {}", i + 1));
-                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.pts.widths[i]).range(WIDTH).speed(4.0)));
-                        theme::mark(ui.ctx(), "shape:point_width", r.rect);
+                        ui.label("Ширина");
+                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.road_width).range(crate::road::WIDTH).speed(4.0)));
+                        theme::mark(ui.ctx(), "shape:width", r.rect);
+                        if r.changed() {
+                            let w = d.road_width;
+                            d.pts.widths.iter_mut().for_each(|x| *x = w);
+                        }
                     });
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Берег");
-                    for (k, (name, _)) in BANKS.iter().enumerate() {
-                        let b = ui.selectable_label(d.bank == k, *name);
-                        theme::mark(ui.ctx(), format!("shape:bank:{k}"), b.rect);
-                        if b.clicked() {
-                            d.bank = k;
-                        }
+                    let mut q = None;
+                    road_mat_rows(ui, d.mat, d.edge, &d.mats, "shape", |m| q = Some(m), |part, name| {
+                        Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some(part.into()), material: Some(name), ..Default::default() })
+                    });
+                    if let Some(m) = q {
+                        actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), ..m }));
                     }
-                    if !look.paints.is_empty() {
-                        if let Some(m) = crate::water::bank_combo(ui, &look.paints, d.mats.get("bank").map(String::as_str)) {
-                            actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some("bank".into()), material: Some(m), ..Default::default() }));
-                        }
-                    }
-                });
-                if !look.water.is_empty() {
-                    crate::water::look_row(ui, actions, &look.water);
+                    edge_row(ui, d.edge, "shape:edge", |k| d.edge = k);
                 }
+                if water {
+                    ui.horizontal(|ui| {
+                        ui.label("Ширина");
+                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.width).range(WIDTH).speed(4.0)));
+                        theme::mark(ui.ctx(), "shape:width", r.rect);
+                        if r.changed() {
+                            let w = d.width;
+                            d.pts.widths.iter_mut().for_each(|x| *x = w);
+                        }
+                        ui.label("Глубина");
+                        let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.depth).range(DEPTH).speed(2.0)));
+                        theme::mark(ui.ctx(), "shape:depth", r.rect);
+                    });
+                    if let Some(i) = d.pts.active.filter(|&i| i < d.pts.widths.len()) {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Ширина у точки {}", i + 1));
+                            let r = ui.add(crate::water::in_metres(egui::DragValue::new(&mut d.pts.widths[i]).range(WIDTH).speed(4.0)));
+                            theme::mark(ui.ctx(), "shape:point_width", r.rect);
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Берег");
+                        for (k, (name, _)) in BANKS.iter().enumerate() {
+                            let b = ui.selectable_label(d.bank == k, *name);
+                            theme::mark(ui.ctx(), format!("shape:bank:{k}"), b.rect);
+                            if b.clicked() {
+                                d.bank = k;
+                            }
+                        }
+                        if !look.paints.is_empty() {
+                            if let Some(m) = crate::water::bank_combo(ui, &look.paints, d.mats.get("bank").map(String::as_str)) {
+                                actions.push(Action::Shape(ShapeReq { op: "draw_mat".into(), part: Some("bank".into()), material: Some(m), ..Default::default() }));
+                            }
+                        }
+                    });
+                    if !look.water.is_empty() {
+                        crate::water::look_row(ui, actions, &look.water);
+                    }
+                }
+                if !fence && !road { ui.horizontal(|ui| {
+                    ui.label("Уровень");
+                    let mut auto = d.level.is_none();
+                    let c = ui.checkbox(&mut auto, if water { "по самой низкой точке" } else { "средний по земле" });
+                    theme::mark(ui.ctx(), "shape:level_auto", c.rect);
+                    if c.changed() {
+                        d.level = if auto { None } else { Some(d.pts.pts.iter().map(|p| p[2]).fold(f64::MAX, f64::min).min(1e6).round()) };
+                    }
+                    if let Some(l) = d.level.as_mut() {
+                        ui.add(crate::water::in_metres(egui::DragValue::new(l).speed(2.0)));
+                    }
+                }); }
             }
-            if !fence && !road { ui.horizontal(|ui| {
-                ui.label("Уровень");
-                let mut auto = d.level.is_none();
-                let c = ui.checkbox(&mut auto, if water { "по самой низкой точке" } else { "средний по земле" });
-                theme::mark(ui.ctx(), "shape:level_auto", c.rect);
-                if c.changed() {
-                    d.level = if auto { None } else { Some(d.pts.pts.iter().map(|p| p[2]).fold(f64::MAX, f64::min).min(1e6).round()) };
-                }
-                if let Some(l) = d.level.as_mut() {
-                    ui.add(crate::water::in_metres(egui::DragValue::new(l).speed(2.0)));
-                }
-            }); }
             if let Some(e) = &d.last {
                 ui.label(egui::RichText::new(e).color(theme::WARN));
             }

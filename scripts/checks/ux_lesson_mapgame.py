@@ -32,9 +32,19 @@ def one(m):
 def drag_thing(m, dx, dy):
     o = one(m)
     p0, p1 = [o[0], o[1], o[2] + 16], [o[0] + dx, o[1] + dy, o[2] + 16]
-    L.fit([p0, p1])
-    a = L.px(p0)
-    L.tap(a)
+    # a camera moved clear of the panels may see the thing behind a block of a later part: look from higher up
+    for _ in range(3):
+        L.fit([p0, p1])
+        a = L.px(p0)
+        L.tap(a)
+        t = (e.call(cmd='list', model=m) or {}).get('entities') or []
+        if t and t[0].get('selected'):
+            break
+        c = e.call(cmd='camera')
+        L.aimed = ([c['pos'][0], c['pos'][1], c['pos'][2] + 500], c['ang'])
+        e.call(cmd='camera', pos=L.aimed[0], ang=c['ang'])
+        e.settle(6)
+        L.cam = e.call(cmd='camera')
     L.drag(a, L.px(p1), frames=30)
 
 

@@ -1098,11 +1098,54 @@ fn drive_stroke(world: &mut World) {
     }
 }
 
-/// Where a map point is in the window (logical pixels), through the view camera.
-fn screen_of(world: &mut World, p: [f64; 3]) -> Option<[f32; 2]> {
+/// Where map points are in the window for «Показать» to click them. A click that lands on a card or panel does
+/// nothing on the map, and on a large interface the light switch, the keys panel or a tool card can sit right
+/// over the point: then the view camera first steps back, aside or up (same angles) until every point is open.
+fn open_screen(world: &mut World, pts: &[[f64; 3]]) -> Option<Vec<[f32; 2]>> {
+    let (zoom, view) = {
+        let u = world.resource::<UiState>();
+        (u.zoom.max(0.1), u.view_rect)
+    };
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<crate::MainCam>>();
-    let (cam, gt) = q.single(world).ok()?;
-    cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(p))).ok().map(|s| [s.x, s.y])
+    let (cam, gt) = q.single(world).ok().map(|(c, g)| (c.clone(), *g))?;
+    let mut cq = world.query_filtered::<&mut bevy_egui::EguiContext, With<bevy_egui::PrimaryEguiContext>>();
+    let ctx = cq.iter_mut(world).next().map(|mut c| c.get_mut().clone());
+    let at = |g: &GlobalTransform| -> Option<Vec<[f32; 2]>> {
+        pts.iter().map(|p| cam.world_to_viewport(g, Vec3::from_array(crate::scene::to_bevy(*p))).ok().map(|s| [s.x, s.y])).collect()
+    };
+    let open = |s: &[f32; 2]| {
+        // the click jiggles a point aside, and a ring is wider than its centre
+        [[0.0, 0.0], [14.0, 0.0], [-14.0, 0.0], [0.0, 14.0], [0.0, -14.0]].iter().all(|d: &[f32; 2]| {
+            let p = egui::pos2(s[0] + d[0], s[1] + d[1]);
+            view.is_none_or(|v| v.shrink(4.0).contains(p))
+                && !ctx.as_ref().is_some_and(|c| c.layer_id_at(egui::pos2(p.x / zoom, p.y / zoom)).is_some_and(|l| l.order != egui::Order::Background))
+        })
+    };
+    let here = at(&gt)?;
+    if here.iter().all(open) {
+        return Some(here);
+    }
+    let t = gt.compute_transform();
+    let (fwd, side) = (t.forward().as_vec3(), t.right().as_vec3());
+    let mut tries: Vec<Vec3> = Vec::new();
+    for up in [0.0, 200.0, 450.0] {
+        for back in [0.0, 200.0, 450.0, 800.0] {
+            for aside in [0.0, 150.0, -150.0, 300.0, -300.0, 500.0, -500.0] {
+                tries.push(-fwd * back + side * aside + Vec3::Y * up);
+            }
+        }
+    }
+    tries.sort_by(|a, b| a.length().total_cmp(&b.length()));
+    for d in tries {
+        let g = GlobalTransform::from(t.with_translation(t.translation + d));
+        if let Some(s) = at(&g).filter(|s| s.iter().all(open)) {
+            let pos = crate::scene::to_source(t.translation + d);
+            world.resource_mut::<Actions>().push(Action::Camera { pos: Some(pos), ang: None });
+            return Some(s);
+        }
+    }
+    crate::wlog!("урок: точку показа закрывают панели, щёлкаю как есть");
+    Some(here)
 }
 
 /// The top of whatever stands at a map point (a roof, a block), from straight above.
@@ -1232,13 +1275,13 @@ fn drive_hand(world: &mut World) {
             }
         }
     } else if let Some(p) = m.get("tap").or_else(|| m.get("rtap")).and_then(|p| v3(Some(p))) {
-        if let Some(s) = screen_of(world, p) {
+        if let Some(s) = open_screen(world, &[p]).and_then(|s| s.first().copied()) {
             steps = click(s, if m.get("rtap").is_some() { "right" } else { "left" });
         }
         next = 0.8;
     } else if let Some(d) = m.get("drag").and_then(|d| d.as_array()).filter(|d| d.len() == 2) {
         if let (Some(a), Some(b)) = (v3(Some(&d[0])), v3(Some(&d[1]))) {
-            if let (Some(a), Some(b)) = (screen_of(world, a), screen_of(world, b)) {
+            if let Some(&[a, b]) = open_screen(world, &[a, b]).as_deref() {
                 steps = vec![Step::Move(a), Step::Sleep(250), Step::Move([a[0] + 1.0, a[1]]), Step::Sleep(100), Step::Press("left".into()), Step::Sleep(100), Step::Drag { to: b, frames: 0, ms: 600 }, Step::Sleep(250), Step::Release("left".into())];
             }
         }
@@ -1961,6 +2004,11 @@ pub fn points_at(ctx: &egui::Context, name: &str) -> bool {
     ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| names(m, name)))
 }
 
+/// Whether the step points at any widget whose name starts so: a folded card opens for its step.
+pub fn points_into(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data(|d| d.get_temp::<Vec<String>>(egui::Id::new(POINTED))).is_some_and(|p| p.iter().any(|m| m.starts_with(prefix)))
+}
+
 const LEAD: &str = "wf_lesson_lead";
 
 /// The control the step's highlight is on (as of the last frame).
@@ -2101,7 +2149,7 @@ pub fn system(
     // the two ends of one long list would pull it back and forth
     let lead = step.point.iter().find_map(|m| u.extra.rects.iter().rev().find(|(k, _, _)| names(m, k)).map(|(k, r, _)| (k.clone(), *r)));
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(LEAD), lead.as_ref().map(|x| x.0.clone())));
-    if let Some((_, t)) = lead {
+    if let Some((_, t)) = &lead {
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "lesson_ring".into()));
         let k = (ctx.input(|i| i.time) * 3.0).sin() as f32 * 0.5 + 0.5;
         p.rect_stroke(t.expand(3.0 + 3.0 * k), 6.0, egui::Stroke::new(2.5, theme::ACCENT), egui::StrokeKind::Outside);
@@ -2148,35 +2196,116 @@ pub fn system(
         })
     }).map(|r| r.expand(12.0));
     let was = ctx.memory(|m| m.area_rect(egui::Id::new("lesson_card")));
+    // a window that is not modal steps the card aside too when the control the step points at is in it and the
+    // card would cover that control («Собрать» low in the build window on a large interface)
+    let home_of = |c: egui::Rect| egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), egui::vec2(w + 36.0, c.height()));
+    let pointed_win = was.and_then(|c| {
+        let home = home_of(c);
+        let hit: Vec<egui::Rect> = u.extra.rects.iter().filter(|(k, r, _)| r.intersects(home) && step.point.iter().any(|m| names(m, k))).map(|(_, r, _)| *r).collect();
+        // the view and the side panels lie under everything: only a window or card over them moves the card
+        ctx.viewport(|v| {
+            v.prev_pass.widgets.layers().find_map(|(l, ws)| {
+                (l.order != egui::Order::Background && l.id != egui::Id::new("lesson_card") && ws.iter().any(|x| hit.contains(&x.rect))).then_some(*l)
+            })
+        })
+    }).and_then(|l| ctx.memory(|m| m.area_rect(l.id))).map(|r| r.expand(12.0));
+    let modal = modal.or(pointed_win);
+    // a small interface (1.5 on a 1280×800 window leaves about 850×530): the card keeps one line of the step and
+    // its buttons, and opens in full on request; the first step of a part is always in full, it says where one is
+    let small = screen.height() < 600.0;
+    let open_id = egui::Id::new("wf_lesson_card_open");
+    // opened for this step only: the next step is short again
+    let opened = ctx.data(|d| d.get_temp::<(usize, usize)>(open_id)) == Some((li, si));
+    let mut compact = small && !opened && !(chapter.is_some() && at == 1 && modal.is_none());
     let mut room = view;
+    let mut behind = false;
     if let (Some(m), Some(c)) = (modal, was) {
         // where the card stands when nothing is in the way, not where it stood last frame: else it would flicker
-        let home = egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), egui::vec2(w + 36.0, c.height()));
-        if m.intersects(home) {
+        if m.intersects(home_of(c)) {
+            compact |= small;
             // the side panels are blocked by the dialog anyway: at a large interface scale the view alone leaves
             // no room beside it
             room = screen;
             let (left, right) = (m.left() - room.left() - 12.0 - 36.0 - 8.0, room.right() - m.right() - 12.0 - 36.0 - 8.0);
+            let (below, above) = (screen.bottom() - m.bottom() - 8.0, m.top() - screen.top() - 8.0);
             if right > left && right >= 160.0 {
                 w = w.min(right);
                 corner = (egui::Align2::RIGHT_BOTTOM, egui::pos2(room.right() - 12.0, view.bottom() - 12.0));
             } else if left >= 160.0 {
                 w = w.min(left);
                 corner = (egui::Align2::LEFT_BOTTOM, egui::pos2(room.left() + 12.0, view.bottom() - 12.0));
+            } else if below >= c.height() {
+                corner = (egui::Align2::CENTER_BOTTOM, egui::pos2(m.center().x, screen.bottom() - 4.0));
+            } else if above >= c.height() {
+                corner = (egui::Align2::CENTER_BOTTOM, egui::pos2(m.center().x, m.top() - 4.0));
             } else {
+                // no free spot at all: the dialog wins, the card waits behind it until it closes
                 room = view;
+                behind = true;
             }
         }
     }
     // over a modal window too: a step can ask to close one, and «Показать» must still be pressable
     let r = egui::Area::new(egui::Id::new("lesson_card"))
-        .order(egui::Order::Tooltip)
+        .order(if behind { egui::Order::Middle } else { egui::Order::Tooltip })
         .pivot(corner.0)
         .fixed_pos(corner.1)
         .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).corner_radius(8).inner_margin(12).stroke(egui::Stroke::new(1.0, theme::ACCENT)).show(ui, |ui| {
                 ui.set_max_width(w);
+                if compact {
+                    let say = crate::cmds::fill(&step.say);
+                    let main = say.split_once('\n').map_or(say.as_str(), |(m, _)| m);
+                    if let Some(n) = note {
+                        let b = ui.add(egui::Label::new(egui::RichText::new(n).color(theme::ACCENT)).truncate());
+                        theme::mark(ui.ctx(), "lesson:note", b.rect);
+                    }
+                    // the whole instruction shows on hover and under «…»
+                    ui.add(egui::Label::new(egui::RichText::new(main).size(15.5)).truncate());
+                    let why = if let Some(name) = empty_kit.as_ref() {
+                        Some(format!("В наборе «{name}» пусто: найдите дерево в каталоге справа и нажмите на него."))
+                    } else if let Some(w) = wrong {
+                        Some(crate::cmds::fill(w))
+                    } else if let Some(m) = refusal.as_ref() {
+                        Some(format!("Не вышло: {m}."))
+                    } else {
+                        stray.as_ref().map(|m| crate::cmds::fill(&format!("Сделано «{m}» — шаг просит другое. Вернуть: {{key:edit.undo}}.")))
+                    };
+                    if let Some(t) = why {
+                        let b = ui.add(egui::Label::new(egui::RichText::new(t).color(theme::WARN)).truncate());
+                        theme::mark(ui.ctx(), "lesson:why", b.rect);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if step.done.ack {
+                            let b = ui.add(egui::Button::new(egui::RichText::new("Понятно").color(theme::TEXT)).fill(theme::ACCENT_BG).stroke(egui::Stroke::new(1.0, theme::ACCENT)));
+                            theme::mark(ui.ctx(), "lesson:ack", b.rect);
+                            ack = b.clicked();
+                        }
+                        if !step.show.is_empty() {
+                            let b = ui.button("Показать").on_hover_text(crate::cmds::fill("Сделать этот шаг за вас; {key:edit.undo} отменит"));
+                            theme::mark(ui.ctx(), "lesson:show", b.rect);
+                            show = b.clicked();
+                        }
+                        let b = ui.button("Пропустить");
+                        theme::mark(ui.ctx(), "lesson:skip", b.rect);
+                        skip = b.clicked();
+                        if si > 0 {
+                            let b = ui.button("Назад");
+                            theme::mark(ui.ctx(), "lesson:back", b.rect);
+                            back = b.clicked();
+                        }
+                        let b = ui.button("Закончить");
+                        theme::mark(ui.ctx(), "lesson:stop", b.rect);
+                        stop = b.clicked();
+                        let b = ui.button("…").on_hover_text(format!("Подробнее: {} · шаг {at} из {of}", lesson.title));
+                        theme::mark(ui.ctx(), "lesson:more", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(open_id, (li, si)));
+                        }
+                    });
+                    return;
+                }
                 match chapter {
                     Some((k, n, name, _)) => {
                         let h = ui.label(theme::faint(format!("{} · часть {k} из {n}", lesson.title)));
@@ -2239,9 +2368,18 @@ pub fn system(
                     theme::mark(ui.ctx(), "lesson:stop", b.rect);
                     stop = b.clicked();
                 });
-                let b = ui.link(theme::faint("Начать шаг заново")).on_hover_text("Отменить всё, что сделано на этом шаге, и сделать его снова");
-                theme::mark(ui.ctx(), "lesson:again", b.rect);
-                again = b.clicked();
+                ui.horizontal(|ui| {
+                    let b = ui.link(theme::faint("Начать шаг заново")).on_hover_text("Отменить всё, что сделано на этом шаге, и сделать его снова");
+                    theme::mark(ui.ctx(), "lesson:again", b.rect);
+                    again = b.clicked();
+                    if small {
+                        let b = ui.link(theme::faint("Свернуть"));
+                        theme::mark(ui.ctx(), "lesson:less", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.remove_temp::<(usize, usize)>(open_id));
+                        }
+                    }
+                });
             });
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);

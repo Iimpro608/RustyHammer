@@ -184,6 +184,10 @@ L.click('tool:Растения')
 e.inp({'key_down': 'Control'}, {'key': 'f'}, {'key_up': 'Control'}, {'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': 'tree'}, frames=20)
 e.settle(20)
 if L.wait_mark('model:0', tries=6):
+    m, v = L.rects().get('model:0'), L.rects().get('cat:view')
+    # on a short window the row of tiles is cut by the bottom of the panel; most of the picture still shows
+    seen = (min(m[3], v[3]) - max(m[1], v[1])) / (m[3] - m[1]) if m and v else 0
+    e.check(seen >= 0.5, f'the first tree of the catalogue is in sight under the plants card ({m} in {v})')
     L.click('model:0')
 else:
     L.notes.append('the catalogue has no stock tree: the trees step cannot be done on a new map')

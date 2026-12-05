@@ -86,8 +86,10 @@ fn switch(
     let even = even_now(&env, &lit);
     let game = lit.mode != Mode::Flat || lit.want.is_some_and(|m| m != Mode::Flat);
     // the flat view's night preview, the way a map with weather opens: the game light is offered once
-    let offer = !settings.game_view_hint_seen && !even && !game;
-    let hint = !settings.daylight_hint_seen && game && dark(&ed);
+    // a small view (a large interface) keeps only the switch: the offer and the hint wait for a bigger window
+    let roomy = view.width() >= 480.0 && view.height() >= 500.0;
+    let offer = !settings.game_view_hint_seen && !even && !game && roomy;
+    let hint = !settings.daylight_hint_seen && game && dark(&ed) && roomy;
     let mut pick = None;
     let mut read = false;
     let mut show_game = false;
@@ -107,7 +109,7 @@ fn switch(
             }
         }
     }
-    egui::Area::new(id)
+    let card = egui::Area::new(id)
         .order(egui::Order::Middle)
         .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(egui::pos2(view.right() - 10.0, bottom))
@@ -144,6 +146,7 @@ fn switch(
                 }
             });
         });
+    theme::mark(&ctx, "daylight:card", card.response.rect);
     if let Some(k) = pick {
         let want_even = k == 0;
         if want_even && !even {

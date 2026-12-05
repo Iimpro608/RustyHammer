@@ -71,6 +71,9 @@ class Lesson:
         return self.e.reach(name, area=area)
 
     def click(self, name, frames=8):
+        # on a small interface the card shows one line; what else it has is under «Подробнее», as for a person
+        if name.startswith('lesson:') and not self.rects().get(name) and self.rects().get('lesson:more'):
+            self.click('lesson:more', frames=6)
         r = self.wait_mark(name, tries=20, frames=4)
         # drawn now, so a control the step points at is in the report
         if r and name in (self.lesson().get('point') or {}):

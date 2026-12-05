@@ -259,7 +259,9 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // to stand, and which one showed would depend on how the editor got there
     let w = seen.map_or(316.0, |s| s.x);
     let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
-    let open = s.keys_panel && !crowded;
+    // a small view (1.5 on a 1280×800 window leaves about 400×470) would be half covered by the open panel
+    let small = view.width() < 480.0 || view.height() < 500.0;
+    let open = s.keys_panel && !crowded && !small;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

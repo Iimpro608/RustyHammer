@@ -1371,6 +1371,9 @@ impl Doc {
             }
         }
         self.solids_rev = next_heads();
+        if let Some(t) = &text {
+            self.next_id = self.next_id.max(max_id_in(t) + 1);
+        }
         s.cur = text;
         s.ver += 1;
         if s.orig != s.cur {
@@ -1396,7 +1399,9 @@ impl Doc {
             self.links_rev = next_heads();
         }
         self.solids_rev = next_heads();
-        self.next_id = self.next_id.max(id + 1);
+        // its sides carry ids of their own: a brush laid back from elsewhere (a parked tab, a crash copy) may hold
+        // higher ones than the map had, and the next new brush must not take them again
+        self.next_id = self.next_id.max(id + 1).max(max_id_in(&text) + 1);
         self.lease_take(id);
         self.solids.insert(id, SolidSlot { owner, range: None, orig: None, cur: Some(text), ver: 0 });
         self.ch_solids.insert(id);
@@ -1805,6 +1810,11 @@ pub fn write_atomic(path: &Path, text: &str, backup_dir: Option<&Path>) -> Resul
     write_atomic_keep(path, text, backup_dir, 30)
 }
 
+/// The highest `"id" "N"` in a piece of VMF text (a brush and its sides), 0 when there is none.
+fn max_id_in(text: &str) -> u64 {
+    text.match_indices("\"id\" \"").filter_map(|(i, m)| text[i + m.len()..].split('"').next()?.parse::<u64>().ok()).max().unwrap_or(0)
+}
+
 /// Like `write_atomic`, keeping `keep` backups of the file.
 pub fn write_atomic_keep(path: &Path, text: &str, backup_dir: Option<&Path>, keep: usize) -> Result<Option<PathBuf>, String> {
     let mut backup = None;
@@ -1946,6 +1956,18 @@ mod tests {
         e.set("targetname", "a\nb".to_string());
         assert!(d.put(5, Some(e)).is_err());
         assert_eq!(d.render(), SAMPLE);
+    }
+
+    #[test]
+    fn a_brush_laid_back_with_higher_side_ids_keeps_them_its_own() {
+        let mut d = Doc::from_text("x.vmf".into(), SAMPLE.into()).unwrap();
+        let id = d.alloc_id();
+        let side = id + 500;
+        d.add_solid(id, format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{side}\"\n\t\t}}\n\t}}\n"), SolidOwner::World).unwrap();
+        assert!(d.alloc_id() > side);
+        let t = d.solid(2).unwrap().replace("\"id\" \"2\"", &format!("\"id\" \"2\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t}}", side + 100));
+        d.put_solid(2, Some(t)).unwrap();
+        assert!(d.alloc_id() > side + 100);
     }
 
     #[test]

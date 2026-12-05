@@ -270,6 +270,7 @@ icon_table! {
     ToolBuild "tool_build" 22 "Строить: стены и комнаты";
     BuildWall "build_wall" 18 "Стена";
     BuildRoom "build_room" 18 "Комната";
+    BuildHouse "build_house" 18 "Готовый дом: размер и комнаты на выбор";
     BuildFloor "build_floor" 18 "Пол";
     BuildCeiling "build_ceiling" 18 "Потолок";
     BuildOpening "build_opening" 18 "Проём, дверь, окно";
@@ -342,6 +343,7 @@ icon_table! {
     KindBlock "kind_block" 14 "Часть постройки или стены";
     ViewTerrain "view_terrain" 18 "Показать рельеф и его участки";
     ToolTerrain "tool_terrain" 22 "Рельеф: кисть для земли";
+    TerrainPaint "terrain_paint" 22 "Красить землю: второй слой текстуры кистью";
     // mechanisms
     MechLever "mech_lever" 14 "Рычаг: включили — выключили";
     MechSwap "mech_swap" 14 "Сменяемое: видно или спрятано по кнопке";
@@ -397,12 +399,33 @@ pub struct IconSet {
     pub errors: Vec<String>,
     /// Screen pixels per point the drawings were rasterized for.
     pub ppp: f32,
+    svg: HashMap<&'static str, std::sync::Arc<resvg::usvg::Tree>>,
+    /// The drawings rasterized at the exact pixel size they are shown at, by (id, side).
+    sized: std::sync::Mutex<HashMap<(&'static str, u32), egui::TextureHandle>>,
 }
+
+/// Up to this side (screen pixels) a drawing gets its own raster; larger ones use the 64-px one.
+/// The GPU samples textures without mip levels: a 64-px raster shrunk to 16–24 px drops whole texels and the
+/// lines come out ragged.
+const SIZED_MAX: u32 = 56;
 
 impl IconSet {
     /// Rasterized for another scale than the interface is drawn at now: load them again, or they blur.
     pub fn stale(&self, ctx: &egui::Context) -> bool {
         (self.ppp - ctx.pixels_per_point()).abs() > 0.01
+    }
+
+    fn sized(&self, ctx: &egui::Context, id: &'static str, side: u32) -> Option<egui::TextureId> {
+        let tree = self.svg.get(id)?;
+        let mut cache = self.sized.lock().ok()?;
+        if let Some(t) = cache.get(&(id, side)) {
+            return Some(t.id());
+        }
+        let img = render_svg(tree, side).ok()?;
+        let t = ctx.load_texture(format!("icon_{id}_{side}"), img, egui::TextureOptions::LINEAR);
+        let tid = t.id();
+        cache.insert((id, side), t);
+        Some(tid)
     }
 }
 
@@ -432,12 +455,19 @@ fn raster_for(ppp: f32) -> u32 {
     ((RASTER as f32 * ppp.max(1.0)).round() as u32).min(RASTER * 4)
 }
 
+fn parse_svg(bytes: &[u8]) -> Result<resvg::usvg::Tree, String> {
+    resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).map_err(|e| e.to_string())
+}
+
 fn load_svg(bytes: &[u8], side: u32) -> Result<egui::ColorImage, String> {
-    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).map_err(|e| e.to_string())?;
+    render_svg(&parse_svg(bytes)?, side)
+}
+
+fn render_svg(tree: &resvg::usvg::Tree, side: u32) -> Result<egui::ColorImage, String> {
     let size = tree.size();
     let mut pm = resvg::tiny_skia::Pixmap::new(side, side).ok_or("pixmap")?;
     let s = (side as f32 / size.width()).min(side as f32 / size.height());
-    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
+    resvg::render(tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
     Ok(egui::ColorImage::from_rgba_premultiplied([side as usize, side as usize], pm.data()))
 }
 
@@ -460,7 +490,15 @@ pub fn load(ctx: &egui::Context) -> IconSet {
         let svg = dir.join(format!("{id}.svg"));
         let png = dir.join(format!("{id}.png"));
         let r = if svg.is_file() {
-            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| load_svg(&b, side)).map_err(|e| format!("{}: {e}", svg.display()))
+            std::fs::read(&svg)
+                .map_err(|e| e.to_string())
+                .and_then(|b| parse_svg(&b))
+                .and_then(|t| {
+                    let img = render_svg(&t, side)?;
+                    set.svg.insert(id, std::sync::Arc::new(t));
+                    Ok(img)
+                })
+                .map_err(|e| format!("{}: {e}", svg.display()))
         } else if png.is_file() {
             std::fs::read(&png).map_err(|e| e.to_string()).and_then(|b| load_png(&b)).map_err(|e| format!("{}: {e}", png.display()))
         } else {
@@ -485,13 +523,19 @@ pub fn load(ctx: &egui::Context) -> IconSet {
 
 /// Draws the icon; false when there is neither a file nor a line drawing for it.
 pub fn paint(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color32, set: &IconSet) -> bool {
-    // problem marks are 14-16 px: the drawn set puts them in a diamond that leaves the sign a few pixels,
-    // the line drawings use the whole square
-    if icon.id().starts_with("warn_") && paint_vector(p, r, icon, c) {
-        return true;
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    let k = p.ctx().pixels_per_point();
+    let side = (r.width().min(r.height()) * k).round() as u32;
+    if (8..=SIZED_MAX).contains(&side) {
+        if let Some(t) = set.sized(p.ctx(), icon.id(), side) {
+            // whole screen pixels: a raster of the exact size drawn half a pixel off blurs like a shrunk one
+            let min = (r.center().to_vec2() * k - egui::vec2(side as f32, side as f32) / 2.0).round() / k;
+            p.image(t, egui::Rect::from_min_size(min.to_pos2(), egui::vec2(side as f32, side as f32) / k), uv, c);
+            return true;
+        }
     }
     if let Some(t) = set.tex.get(icon.id()) {
-        p.image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), c);
+        p.image(t.id(), r, uv, c);
         return true;
     }
     paint_vector(p, r, icon, c)

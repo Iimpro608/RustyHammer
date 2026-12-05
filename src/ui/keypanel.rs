@@ -278,7 +278,11 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if bottom - 26.0 < view.top() + 4.0 {
         return;
     }
-    let open = s.keys_panel && !crowded;
+    // open over the picture of a lesson step it would hide what the step asks to draw or press: it keeps to its
+    // title line meanwhile
+    let full = egui::Rect::from_min_size(egui::pos2(view.left() + 10.0, bottom - full_h), egui::vec2(w, full_h));
+    let over_picture = crate::lessons::ghost_at(ctx).is_some_and(|g| g.intersects(full));
+    let open = s.keys_panel && !crowded && !over_picture;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

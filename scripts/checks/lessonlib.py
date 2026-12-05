@@ -306,12 +306,37 @@ class Lesson:
                     while not self.lesson().get('ghost') and time.time() < end:
                         time.sleep(0.1)
                     e.check(bool(self.lesson().get('ghost')), f'step {ls["step"] + 1} draws its picture ({self.lesson().get("ghost")} shapes)')
+                if ls:
+                    self.picture_clear()
                 return True
             e.settle(10)
         e.check(False, f'step {k + 1} counts itself: {what} (still on {self.lesson().get("step")})')
         e.shot(f'lesson_stuck_{k + 1}')
         self.click('lesson:skip', frames=10)
         return False
+
+    def picture_clear(self, secs=2.0):
+        """The step's picture (the frame to draw, the ring or arrow to follow) lies whole in the view, clear of the
+        lesson card, the keys, the tool column and the cards over the view. Asked on every step that draws one,
+        with the view the step was reached with; the card and the keys step aside within a frame or two."""
+        end = time.time() + secs
+        while True:
+            rs = self.rects()
+            g = rs.get('lesson:ghost_at')
+            if not g:
+                return True
+            v = self.view()
+            out = not (v[0] - 4 <= g[0] and g[2] <= v[2] + 4 and v[1] - 4 <= g[1] and g[3] <= v[3] + 4)
+            under = sorted(n for n, r in rs.items() if n.startswith(self.COVERS) and r[0] < g[2] and g[0] < r[2] and r[1] < g[3] and g[1] < r[3])
+            if not out and not under or time.time() > end:
+                break
+            time.sleep(0.15)
+        step = (self.lesson().get('step') or 0) + 1
+        ok = not out and not under
+        self.e.check(ok, f'step {step}: its picture shows whole and clear ({[round(c) for c in g]}{" past the view" if out else ""}{" under " + ",".join(under) if under else ""})')
+        if not ok:
+            self.e.shot(f'picture_{step}')
+        return ok
 
     def save_and_build(self, k_save):
         e = self.e
@@ -397,6 +422,8 @@ class Lesson:
             e.check(card is not None, f'part {n}: the short card is on screen, «…» opens it ({len(cut)} lines cut)')
         else:
             e.check(card is not None and not cut, f'part {n}: no text of the card is cut ({[c.get("text") for c in cut][:3]})')
+        # from the part's own view, the way a person comes to it
+        self.picture_clear()
         e.shot(f'part_{n}')
 
     def steps(self):

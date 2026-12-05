@@ -555,6 +555,9 @@ pub struct Lessons {
     offer: Option<(usize, String)>,
     /// The map open now: a lesson picked up again on it goes on without opening it anew.
     open_map: Option<PathBuf>,
+    /// The map that was open when a lesson asked for its own: the lesson waits until it is gone, so it never
+    /// starts on that map while the question about saving it is still up. The flag: that question was seen.
+    leave: Option<(Option<PathBuf>, bool)>,
     /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
     /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
     depth: Vec<Option<usize>>,
@@ -1714,6 +1717,27 @@ pub fn check(world: &mut World) {
     }
     let open = crate::app::has_map(world) && !world.resource::<Session>().start;
     let pending = world.resource::<Lessons>().pending.clone();
+    // the map open when the lesson was asked for must go first: while the question about saving it is up the
+    // lesson waits, and «Отмена» there leaves that map and drops the lesson
+    if let (Some(_), Some((old, asked))) = (pending.as_ref(), world.resource::<Lessons>().leave.clone()) {
+        let path = world.get_resource::<crate::editor::Editor>().map(|e| e.doc.path.clone());
+        let s = world.resource::<Session>();
+        let (asking, busy) = (s.confirm.is_some(), s.opening.is_some() || s.new_map);
+        if path != old {
+            world.resource_mut::<Lessons>().leave = None;
+        } else if asking {
+            world.resource_mut::<Lessons>().leave = Some((old, true));
+            return;
+        } else if asked && !busy {
+            let mut l = world.resource_mut::<Lessons>();
+            l.leave = None;
+            l.pending = None;
+            return;
+        } else {
+            return;
+        }
+    }
+    let pending = world.resource::<Lessons>().pending.clone();
     if let Some(id) = pending {
         let loaded = world.get_resource::<crate::Loaded>().is_some_and(|x| x.done);
         let left = world.resource::<Lessons>().rebuild.as_ref().map(|r| r.1.clone());
@@ -1973,12 +1997,18 @@ pub fn start(l: &mut Lessons, i: usize, settings: &crate::settings::Settings, ac
         if p.map.is_some() && p.map == l.open_map {
             return;
         }
-        if let Some(m) = p.map.as_ref().filter(|m| m.exists()) {
-            actions.push(Action::Open { path: Some(m.clone()), fresh: false, force: false });
-            return;
-        }
     }
-    actions.push(Action::NewMap(new_map_req(x, false)));
+    // a lesson's own map is saved as it is, without a question: going from lesson to lesson is not leaving work
+    let lesson_map = l.open_map.is_some() && settings.lessons.values().any(|p| p.map == l.open_map);
+    if lesson_map {
+        actions.push(Action::Save { path: None });
+    }
+    l.leave = Some((l.open_map.clone(), false));
+    if let Some(m) = settings.lessons.get(&x.id).filter(|p| !p.finished && p.step > 0).and_then(|p| p.map.clone()).filter(|m| m.exists()) {
+        actions.push(Action::Open { path: Some(m), fresh: false, force: lesson_map });
+        return;
+    }
+    actions.push(Action::NewMap(new_map_req(x, lesson_map)));
 }
 
 /// A fresh map for a lesson, in a folder of its own. `force` leaves the map open now without asking to save
@@ -2171,6 +2201,8 @@ pub fn system(
         actions.ui_report["lesson_offer"] = l.offer.as_ref().and_then(|(i, _)| l.list.get(*i)).map_or(Value::Null, |x| Value::from(x.id.clone()));
     }
     ctx.data_mut(|d| d.remove_temp::<Vec<String>>(egui::Id::new(POINTED)));
+    theme::set_keep_clear(None);
+    ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(GHOST_AT)));
     let Some(u) = u else { return Ok(()) };
     if let Some(li) = l.ended {
         end_card(&ctx, &mut l, li, &u, &settings, &mut actions);
@@ -2257,6 +2289,15 @@ pub fn system(
         })
     }).and_then(|l| ctx.memory(|m| m.area_rect(l.id))).map(|r| r.expand(12.0));
     let modal = modal.or(pointed_win);
+    // the step's picture (the frame to draw, the ring to press) under the card in its corner: the card takes the
+    // other bottom corner of the view when the picture is clear of it there
+    if let (Some(g), Some(c)) = (ghost_at(&ctx), was) {
+        let home = home_of(c);
+        let other = egui::Rect::from_min_size(egui::pos2(view.right() - 12.0 - home.width(), home.top()), home.size());
+        if g.intersects(home) && !g.intersects(other) {
+            corner = (egui::Align2::RIGHT_BOTTOM, egui::pos2(view.right() - 12.0, view.bottom() - 12.0));
+        }
+    }
     // a small interface (1.5 on a 1280×800 window leaves about 850×530): the card keeps one line of the step and
     // its buttons, and opens in full on request; the first step of a part adds one line of which part it is
     let small = screen.height() < 600.0;
@@ -2434,6 +2475,7 @@ pub fn system(
             });
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);
+    theme::set_keep_clear(Some(r.response.rect));
     if show {
         l.show_req = Some(step.show.clone());
     }
@@ -2476,8 +2518,10 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     let col = theme::ACCENT;
     let soft = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 64);
     let mut shown = 0;
+    let mut at = egui::Rect::NOTHING;
     for gh in ghost {
         if gh.kind == GhostKind::Swipe {
+            at = at.union(egui::Rect::from_center_size(view.center() - egui::vec2(0.0, view.height() * 0.12), egui::vec2(240.0, 240.0)));
             let Some(d) = gh.pts.first().map(|d| egui::vec2(d[0] as f32, d[1] as f32).normalized()).filter(|d| d.is_finite()) else { continue };
             let c = view.center() - egui::vec2(0.0, view.height() * 0.12);
             // the arrow slides along its way, so it reads as a motion of the hand
@@ -2492,6 +2536,8 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
         }
         let Some(pts): Option<Vec<egui::Pos2>> = gh.pts.iter().map(|q| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*q))).ok().map(|s| egui::pos2(s.x / zoom, s.y / zoom))).collect() else { continue };
         shown += 1;
+        // the ring's circle and an arrow's head reach past their points
+        at = at.union(egui::Rect::from_points(&pts).expand(if gh.kind == GhostKind::Ring { 20.0 } else { 8.0 }));
         match gh.kind {
             GhostKind::Fill => {
                 let hull = hull(&pts);
@@ -2528,8 +2574,20 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     }
     if shown > 0 {
         theme::mark(ctx, "lesson:ghost", view);
+        // where the picture lies on screen: the card and the keys stand clear of it, and checks ask for it
+        theme::mark(ctx, "lesson:ghost_at", at);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(GHOST_AT), at));
         ctx.request_repaint();
+    } else {
+        ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(GHOST_AT)));
     }
+}
+
+const GHOST_AT: &str = "wf_lesson_ghost_at";
+
+/// Where the step's picture lay on screen last frame, while a lesson draws one.
+pub fn ghost_at(ctx: &egui::Context) -> Option<egui::Rect> {
+    ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(GHOST_AT)))
 }
 
 /// Convex hull of screen points, counter-clockwise.
@@ -2840,6 +2898,31 @@ pub type ProgressMap = BTreeMap<String, Progress>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_next_lesson_saves_a_lesson_map_without_asking_and_waits_for_its_own() {
+        let mut l = load();
+        let settings = |map: &str| {
+            let mut s = crate::settings::Settings::default();
+            s.lessons.insert("basics".into(), Progress { step: 20, map: Some(PathBuf::from(map)), finished: true, ready: true });
+            s
+        };
+        let next = l.list.iter().position(|x| x.id == "home").expect("home lesson");
+        // from the map of the lesson just finished: saved first, then the new map without the question
+        l.open_map = Some(PathBuf::from("lesson_basics.vmf"));
+        let mut a = Actions::new(std::time::Duration::ZERO);
+        start(&mut l, next, &settings("lesson_basics.vmf"), &mut a);
+        let q = a.queued();
+        assert!(matches!(q.as_slice(), [Action::Save { path: None }, Action::NewMap(r)] if r.force), "{q:?}");
+        assert_eq!(l.leave, Some((Some(PathBuf::from("lesson_basics.vmf")), false)));
+        assert_eq!(l.pending.as_deref(), Some("home"));
+        // from a map of one's own: nothing is saved behind the user's back, the usual question may come
+        l.open_map = Some(PathBuf::from("my_map.vmf"));
+        let mut a = Actions::new(std::time::Duration::ZERO);
+        start(&mut l, next, &settings("lesson_basics.vmf"), &mut a);
+        let q = a.queued();
+        assert!(matches!(q.as_slice(), [Action::NewMap(r)] if !r.force), "{q:?}");
+    }
 
     #[test]
     fn built_in_lessons_hold_together() {

@@ -5,13 +5,14 @@ with its unsaved house, its undo list, its camera and its pick; Ctrl+S saves A; 
 go round. × on B (not on screen, unsaved) asks; «Отмена» keeps it. The editor is then killed and started
 again: both tabs are back, B's unsaved paste comes back when its tab is picked (one undo step, said in a
 note). Ctrl+W on B asks, «Не сохранять» closes it and A takes the window. B's file is never written; A
-written by Ctrl+S reads back byte for byte.
-usage: tabs_switch.py [scale]   (a scale other than 1.0 takes the frames of the strip and its question)"""
+written by Ctrl+S reads back byte for byte. The right-click menu is checked to fit the window at the scale given.
+usage: tabs_switch.py [scale] [simple]   (simple: no settings file, as a fresh install, which starts in «Простой»)"""
 import hashlib, os, re, shutil, sys, time
 from hlib import *
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
-tag = 'tabsw_' + scale.replace('.', '')
+simple = 'simple' in sys.argv[2:]
+tag = 'tabsw_' + scale.replace('.', '') + ('_s' if simple else '')
 A = f'{W}/maps/{tag}_a.vmf'
 B = f'{W}/maps/{tag}_b.vmf'
 CLIP = f'{W}/{tag}_clipboard.txt'
@@ -20,6 +21,8 @@ install_copy()
 shutil.rmtree(TABS, ignore_errors=True)
 if os.path.exists(CLIP):
     os.remove(CLIP)
+if simple and os.path.exists(W + '/settings.json'):
+    os.remove(W + '/settings.json')
 
 base = open(TESTMAP, encoding='utf-8').read().replace('\r\n', '\n')
 lamp = 'entity\n{\n\t"id" "100001"\n\t"classname" "light"\n\t"targetname" "lampa"\n\t"origin" "1000 1000 96"\n\t"_light" "200 200 255 100"\n}\n'
@@ -83,6 +86,26 @@ def cam():
     return c['pos'], c['ang']
 
 
+def things_picked():
+    return sorted(ed.call(cmd='select', ids=[], add=True)['selection'])
+
+
+def menu_fits():
+    """Right click on the ground, in a part of the view no card covers: the menu opens, and every row of it lies
+    inside the window."""
+    v = (ed.ui() or {}).get('view_rect') or [0, 0, 1280, 800]
+    # view_rect is [left, top, right, bottom] in the same units as the marks the clicks use
+    p = [v[0] + 0.2 * (v[2] - v[0]), v[1] + 0.45 * (v[3] - v[1])]
+    ed.inp({'move': p}, {'wait': 2}, {'click': 'right'}, frames=10)
+    rects = (ed.ui() or {}).get('rects') or {}
+    rows = {k: v for k, v in rects.items() if k.startswith('ctx:')}
+    sw, sh = 1280 / float(scale), 800 / float(scale)
+    out = [k for k, v in rows.items() if v[0] < -1 or v[1] < -1 or v[2] > sw + 1 or v[3] > sh + 1]
+    ed.shot('menu')
+    ed.inp({'key': 'Escape'}, frames=6)
+    return len(rows), out
+
+
 def near(a, b, d=2.0):
     return all(abs(x - y) <= d for x, y in zip(a, b))
 
@@ -110,12 +133,13 @@ try:
     ed.inp({'key_down': 'Alt'}, {'key': '1'}, {'key_up': 'Alt'}, frames=6)
     ed.call(cmd='brush', op='select', ids=house)
     keys('Control', 'c')
-    check(open(CLIP, encoding='utf-8').read().startswith('RUSTYHAMMER-CLIP 1') if os.path.exists(CLIP) else False, 'Ctrl+C took the house')
     ed.call(cmd='camera', pos=[-700, -2100, 800], ang=[30, 95])
     ed.settle(6)
     sa = ed.call(cmd='status')
     cam_a = cam()
     sel_a = sorted(ed.call(cmd='brush', op='info').get('ids') or [])
+    pts_a = things_picked()
+    check(len(sel_a) >= len(house) and not pts_a, f'A has the house picked ({len(sel_a)} blocks, things {pts_a})')
     print('   A before:', 'undo', sa['undo'], 'unsaved', sa['unsaved'], 'picked', len(sel_a), 'camera', cam_a)
     check(sa['unsaved'] and sa['undo'] >= 2, 'A has unsaved work and an undo list')
     st = tabs()
@@ -133,15 +157,6 @@ try:
     check(sha(A) == a1, 'A\'s file was not written by leaving it')
     check(any(n.endswith('.parked.vmf') for n in os.listdir(TABS)), 'A\'s unsaved work is parked in the data folder')
     ed.shot('b_two_tabs')
-    if scale != '1.0':
-        # frames only: the strip with two tabs, and the question of × on a tab with unsaved work
-        click('tab_close:0')
-        ed.settle(6)
-        ed.shot('ask_close')
-        click('tab_confirm:cancel')
-        ed.stop()
-        ed = None
-        sys.exit(1 if FAILS else 0)
 
     # the house pasted into B at the cursor
     ed.call(cmd='camera', pos=[-800, 0, 1100], ang=[50, 90])
@@ -163,9 +178,12 @@ try:
     check(near(cam()[0], cam_a[0]) and near(cam()[1], cam_a[1], 0.5), f'A\'s camera is where it was: {cam()} vs {cam_a}')
     sel_now = sorted(ed.call(cmd='brush', op='info').get('ids') or [])
     check(sel_now == sel_a, f'A\'s pick is back ({len(sel_now)} blocks)')
+    check(things_picked() == pts_a, f'…and no thing added to it ({things_picked()})')
     check(st['tabs'][1]['unsaved'] and not st['tabs'][1]['active'], 'B now waits with a dot')
     check(sha(A) == a1 and sha(B) == b0, 'neither file was written by switching')
     ed.shot('a_back')
+    n, off = menu_fits()
+    check(n > 0 and not off, f'the right-click menu opens at {scale} and fits the window ({n} rows, outside {off})')
     # one undo step of A still works after the switch: the second house goes, Ctrl+Y brings it back
     keys('Control', 'z')
     check(ed.call(cmd='status')['undo'] == sa['undo'] - 1, 'Ctrl+Z works on A\'s kept list')

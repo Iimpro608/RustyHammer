@@ -160,7 +160,13 @@ e.inp({'move': p}, {'wait': 2}, {'press': 'right'}, {'wait': 2}, {'release': 'ri
 L.click('ctx:Материал: стена снаружи…', frames=10)
 L.done(12, 'the material window for the outer side')
 e.settle(10)
-tiles = [k for k in L.rects() if k.startswith('mat:') and k not in ('mat:search', 'mat:only_map') and not k.startswith(('mat:pack', 'mat:own', 'mat:paste'))]
+rs = L.rects()
+sr = rs.get('mat:search') or [0, 0, 0, 0]
+# a tile of the window's grid (below its search, not a thumbnail of the card behind it), the top row: the
+# list draws the row cut by its bottom edge too, and that tile's middle may lie below it
+tiles = sorted((k for k in rs if k.startswith('mat:') and k not in ('mat:search', 'mat:only_map') and not k.startswith(('mat:pack', 'mat:own', 'mat:paste'))
+                and rs[k][1] > sr[3] and rs[k][0] >= sr[0] - 12), key=lambda k: (rs[k][1], rs[k][0]))
+print(f'material tiles: {tiles[:3]} {[rs[k] for k in tiles[:1]]}', flush=True)
 if tiles:
     L.click(tiles[0], frames=10)
 L.done(13, 'one side repainted')

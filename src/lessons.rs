@@ -2210,7 +2210,11 @@ pub fn system(
                 let m = m.to_lowercase();
                 ["сначала", "нельзя", "не вышл", "нет ", " не ", "не найден", "ошибка", "только"].iter().any(|w| m.contains(w)) || m.starts_with("не ")
             };
-            let refusal = now.filter(|m| Some(m) != base.as_ref() && refuses(m)).map(|m| m.trim_end_matches('.').to_string());
+            let refusal = now.filter(|m| Some(m) != base.as_ref() && refuses(m)).map(|m| {
+                // the card says «Не вышло:» itself; a message that already starts so is not said twice
+                let m = m.trim_end_matches('.');
+                m.strip_prefix("Не вышло:").map_or(m, str::trim_start).to_string()
+            });
             (r.wrong, refusal)
         }
         None => (None, None),

@@ -188,23 +188,42 @@ Open (known, not fixed here):
       `tabs_room` all ok; `tabs_speed` ALL OK (to Widows Field 1.7–2.4 s, to the small map 0.24–0.36 s);
       in «Простой»: `ux_lesson_offer` 18 ok, `ux_lesson_back` 37, `ux_lesson_look` 25, `ux_lesson_mech` 13
 - [x] with the side-id fix on top: `cargo test --workspace` 786 ok / 0 failed; `tabs_state` 1.0 ALL OK
-- Not run: the tool column of `panels` (05042fb) with the tab strip at 1.0 / 1.25 / 1.5 — `panels` is not in
-  batch-next2 yet. In this branch the work area handed to the column starts below the tab strip
-  (`theme::set_work_rect` from the strip's bottom), and the column is kept inside it.
-  Not run on the merged build: `tabs_switch` 1.25 / 1.5 and «Полный», the full `text_fit` walk.
+- [x] merged `batch-next2` aeff8c3 with the tool column and panels (7a06eba, clean). Fixed (ac794ae, 83b7b3c):
+      when another map takes the window, nothing of the old one acts on it — a held side / corner / handle
+      drag or press, rope and shape point drags, the selection press, a ramp's first point, the «удалить много»
+      question, an armed «Создать воду» / «Новый рельеф» drawing and its question, a running erosion pass (its
+      result went to the new map's ground); the «Строить» found-parts cache and «Добавить землю»'s own material
+      are dropped. Section titles are translated before capitals (35a5e87: «МАТЕРИАЛЫ МОДЕЛИ · 1» in English).
+      Merged `batch-next2` ffbc1c7 (c161240, clean: scale limit, ownport slots together).
+- [x] new checks: `tabs_drag` (the held drag through Ctrl+Tab; fails on the build before the fix, passes after),
+      `tabs_column` (each group's column below the tab strip and inside the window, tabs unmoved and working);
+      `tabs_state` also checks «Добавить землю» closed on B and where the ground lies, not only the count.
+- [x] round 4, 1280×800, on 83b7b3c / 35a5e87 (1.5 dropped: the scale stops at 125 %):
+      «Простой»: `tabs_switch` 1.0 / 1.25 ALL OK (32), `tabs_state` 1.0 / 1.25 ALL OK (20), `tabs_drag` 1.0 / 1.25
+      ALL OK (9), `tabs_column` 1.0 / 1.25 ALL OK (9), `tabs_clip` 1.0 ALL OK (21), 1.25 menu frame looked at.
+      «Полный»: `tabs_switch` 1.0 / 1.25 ALL OK, `tabs_state` 1.0 ALL OK, `tabs_drag` 1.0 / 1.25 ALL OK,
+      `tabs_column` 1.0 / 1.25 ALL OK (frame looked at), `tabs_clip` 1.0 ALL OK.
+      `ux_column` 1.0 / 1.25 in «Простой» and «Полный»: 272 ok each. `text_fit` Russian 1.0 / 1.25: ALL OK;
+      English 1.0 after the heading fix ALL OK (11). `cargo test --workspace` 792 ok / 0 failed (35a5e87).
+- Not run in round 4 (paused for the publication): English `text_fit` 1.25 after the fix, `tabs_state` 1.25
+  «Полный» (the run before died on a lost video device, «СБОЙ видеокарты: DeviceLost»), `tabs_start_fit`
+  Russian / English 1.0 / 1.25, `tabs_room`, `tabs_two`, `tabs_clip` 1.25 «Полный»; nothing on c161240 yet.
 
 Next, in order:
-1. When `panels` reaches batch-next2: merge it, run `ux_column` and `tabs_switch` at 1.0 / 1.25 / 1.5 and look at
-   the column under the tab strip.
-2. `tabs_switch` 1.25 / 1.5 and the full `text_fit` (Russian, English) on the merged build.
-3. Open from the review of the merge (read-only; the high one is fixed: a brush laid back from a parked tab may
-   carry side ids above the map's, and `Doc::add_solid` / `put_solid` now move the id counter past them, test
-   `a_brush_laid_back_with_higher_side_ids_keeps_them_its_own`):
-   - medium: a side or corner drag held through Ctrl+Tab may finish on the next map's brush with the same id
-     (`ui/grips.rs` drag not dropped on a switch);
-   - medium: `build::BuiltCache` is keyed by `Editor.revision` only, which starts at 0 on every map;
-   - medium: «Добавить землю» keeps `AddUi.own` (a material of the other map) after a switch;
-   - low: the model material card's picture and shader note are cached by material name across projects;
+1. When editors are allowed again: build c161240, then the runs above (`scratchpad final.ps1` order).
+2. Open from the second review of the fixes (read-only, no high; medium, not fixed yet):
+   - an action already queued from A's confirm buttons («Заменить рельеф», a finished shape cut) runs after B
+     loads (`disp_new.rs:585`, `ui/shapecut.rs:716`, `actions.rs:3370`) — drop the queue on a map change;
+   - on the very frame B is installed, before the tool goes back to «Выбор», Enter on a cutline, a cutout
+     release, or a held scatter / erase / foliage stroke can act on B (`ui.rs:553`, `main.rs:668`); a sculpt
+     stroke released then may index B's ground with A's patch numbers and panic (`sculpt.rs:487`, `:1169`);
+   - an unfinished by-points drawing (road) stays armed: Enter on B builds it from A's points
+     (`shape.rs:2039`);
+   low: `UiState.drag` stays set after a dropped handle drag (nudge keys off until the next drag);
+   `erode_cancel` stays set after a Stop pressed just before the switch.
+3. Open, low:
+   - the context menu over a card shows the card through it (from the panels merge, not tabs);
+   - the model material card's picture and shader note are cached by material name across projects;
      `groundsel` keeps `lay` and `last_click` across maps; a viewer's dry ground preview may write a project
      material file (not the shared map).
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out

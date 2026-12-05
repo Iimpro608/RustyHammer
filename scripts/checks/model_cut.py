@@ -249,9 +249,13 @@ try:
         e.inp({'move': [q[0] + 6, q[1] + 4]}, {'wait': 4}, {'move': q}, {'wait': 8}, {'click': 'left'}, frames=10)
         F.until(lambda: hole_of(e, D2[0]).get('owned'), 8)
         check(hole_of(e, D2[0]).get('owned') and e.status()['undo'] == u2 + 1, f'«Под модель», a click on that door: its hole is cut, one step ({u2} -> {e.status()["undo"]})')
+        r3 = hole_of(e, D2[0])
+        cy3 = sum(p[1] for p in r3['corners']) / 8
+        check(min(ys) - 0.5 < cy3 < max(ys) + 0.5, f'the door that stood against the wall went into it: {cy3:.1f} in {min(ys):.1f}..{max(ys):.1f}')
         print(e.shot('c1_tool_cut'))
 
     # ---------------------------------------------------------------- a pillar narrower than the door
+    cam(e, pos=[416, -900, 140], ang=[4, 90])
     e.call(cmd='tool', name='place', model=DOOR)
     e.settle(10)
     aim = px(e, (416, -280, 60))[0]
@@ -261,10 +265,14 @@ try:
     check(g.get('why') and 'шире' in g['why'], f'pointed at a pillar narrower than itself the reason is said before the click: {g.get("why")}')
     print(e.shot('d0_refused'))
     pt = text(e, pillar)
+    nd = len(doors(e))
     e.inp({'click': 'left'}, {'wait': 6}, frames=8)
     e.settle(6)
     check(text(e, pillar) == pt, 'and the click cuts nothing')
-    e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    # the door the click put against the pillar goes again; nothing else is taken back
+    if len(doors(e)) > nd:
+        e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+    cam(e, **CAM)
     e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- a crate against a wall cuts nothing
@@ -302,9 +310,10 @@ try:
     off = ui(e).get('model_cut_offer') or {}
     check(off.get('text') and 'Заделать' in off['text'], f'deleting the door offers to fill its hole: {off}')
     print(e.shot('e0_offer'))
-    e.click('modelcut:fill', frames=10)
-    e.settle(8)
-    if hole2:
+    if off:
+        e.click('modelcut:fill', frames=10)
+        e.settle(8)
+    if hole2 and off:
         t3 = [t for t in solids(e).values() if t]
         u_mid = (hole2['lo'][0] + hole2['hi'][0]) / 2
         check(any(G.inside(t, [u_mid, (min(ys) + max(ys)) / 2, 50]) for t in t3), '«Заделать»: the wall is whole where that door was')

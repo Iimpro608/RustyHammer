@@ -205,7 +205,7 @@ try:
 
     # ---------------------------------------------------------------- the door moved along the wall by its arrow
     # the arrows clear of the rows of tools over the top of a small view
-    cam(e, **CAM, frac=0.62)
+    cam(e, **CAM, frac=0.62 if SCALE == '1.5' else 0.4)
     e.call(cmd='select', ids=[D])
     e.call(cmd='tool', name='move')
     e.settle(14)

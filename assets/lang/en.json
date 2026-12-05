@@ -8674,7 +8674,7 @@
 "Нажмите {key:view.palette}, напишите «положить землю» и нажмите Enter.\nОткроется окно «Положить землю».": "Press {key:view.palette}, type “lay ground” and press Enter.\nThe “Lay ground” window opens.",
 "Выберите «Земля» и нажмите «Положить».\nПо всей карте снова ляжет ровная земля.": "Choose “Ground” and press “Lay”.\nFlat ground covers the whole map again.",
 "Нажмите {mouse:left} по земле и выберите справа «Трава».\nВся земля разом станет травой.": "Press {mouse:left} on the ground and choose “Grass” on the right.\nThe whole ground turns to grass at once.",
-"«Новый рельеф» в столбце «Земля» рисует землю прямоугольником там, где её нет.\n«Из картинки» поднимет холмы по серой картинке высот.": "“New terrain” in the “Ground” column draws ground as a rectangle where there is none.\n“From picture” raises hills from a grey height picture.",
+"Ещё земля: «Добавить землю…» на карточке справа кладёт её рядом или ярусом ниже и выше, «Новый рельеф» слева — прямоугольником, где её нет.\n«Небо…» на той же карточке меняет небо карты.": "More ground: “Add ground…” on the card on the right lays it alongside or as a tier below or above; “New terrain” on the left draws it as a rectangle where there is none.\n“Sky…” on the same card changes the map's sky.",
 "Холм, яма и склон": "Hill, pit and slope",
 "Кистью «Поднять» водите {mouse:drag} туда-сюда по кружку на земле.\nЗемля там поднимется, и вырастет холм.": "With the “Raise” brush move {mouse:drag} back and forth over the circle on the ground.\nThe ground rises there and a hill grows.",
 "Вода, река и растения": "Water, river and plants",

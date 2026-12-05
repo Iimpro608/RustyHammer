@@ -78,7 +78,10 @@ L.done(5, 'grass on the whole ground')
 g = gsel(op='info')
 e.check('blenddirtgrass' in str(g.get('base')).lower() and g.get('all'), f'the whole ground is grass now ({laid} -> {g.get("base")}, all {g.get("all")})')
 e.shot('land_grass')
-e.check(L.wait_mark('lesson:ack', tries=20) is not None, 'the step about «Новый рельеф» has «Понятно»')
+e.check(L.wait_mark('lesson:ack', tries=20) is not None, 'the step about more ground has «Понятно»')
+for m in ('ground:addland', 'ground:sky'):
+    e.check(L.wait_mark(m, tries=10) is not None, f'«{m}» the step points at is on screen')
+e.shot('land_more_ground')
 L.click('lesson:ack', frames=10)
 L.done(6, '«Понятно»')
 

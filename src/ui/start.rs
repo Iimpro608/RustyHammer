@@ -759,12 +759,14 @@ fn open_tabs(ui: &mut egui::Ui, actions: &mut Actions, area: egui::Rect, busy: b
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("Открытые вкладки:").color(TEXT_FAINT).size(13.0));
                 for (i, t) in tabs.iter().enumerate() {
-                    let mut text = egui::RichText::new(t.title()).size(13.0).color(TEXT);
-                    if t.parked {
-                        text = egui::RichText::new(format!("● {}", t.title())).size(13.0).color(TEXT);
-                    }
+                    // room on the left for the unsaved dot, painted as on the strip (the fonts have no dot glyph)
+                    let title = if t.parked { format!("    {}", t.title()) } else { t.title() };
                     let tip = if t.parked { "Здесь несохранённые правки: откройте вкладку, они вернутся" } else { "Открыть эту вкладку" };
-                    let b = ui.add_enabled(!busy, egui::Button::new(text)).on_hover_text(format!("{tip}\n{}", t.path.display()));
+                    let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(title).size(13.0).color(TEXT))).on_hover_text(format!("{tip}\n{}", t.path.display()));
+                    if t.parked {
+                        let c = egui::pos2(b.rect.left() + 12.0, b.rect.center().y);
+                        ui.painter().circle_filled(c, 3.5, theme::ACCENT);
+                    }
                     theme::mark(ui.ctx(), format!("start:tab:{i}"), b.rect);
                     if b.clicked() {
                         actions.push(Action::Tabs(crate::tabs::TabsReq::Switch { index: None, path: Some(t.path.clone()) }));

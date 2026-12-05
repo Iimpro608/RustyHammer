@@ -2544,7 +2544,13 @@ pub fn system(
             let c = r.response.rect;
             // the card and the tool cards over the view («Дорога по точкам», «Создать воду») are taken out of it;
             // the largest part left is where the picture goes
-            let over: Vec<egui::Rect> = std::iter::once(c).chain(["shape:card", "water:card"].iter().filter_map(|k| u.extra.marks.get(*k).copied())).collect();
+            // and the open tool column, which stays up while the step names one of its tools
+            let over: Vec<egui::Rect> = std::iter::once(c)
+                .chain(u.extra.marks.iter().filter(|(k, _)| {
+                    let k: &str = k;
+                    k == "shape:card" || k == "water:card" || k.starts_with("group:row:")
+                }).map(|(_, r)| *r))
+                .collect();
             let free = free_part(view.shrink(12.0), &over);
             if free.contains_rect(g) {
                 l.fitted = Some((li, si));

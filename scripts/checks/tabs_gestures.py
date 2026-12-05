@@ -59,6 +59,24 @@ def ground_z(x, y):
     return (h.get('point') or [x, y, 0])[2], h
 
 
+def open_points(n, z, gap=60):
+    """Ground points around the block whose spot in the window no panel or card covers (a larger scale crowds the
+    view with the drawing panel, the column and the keys)."""
+    rs = ed.ui().get('rects') or {}
+    covers = [r for k, r in rs.items() if k != 'view' and not k.startswith('grip:')]
+    view = rs.get('view') or [0, 0, 1e9, 1e9]
+    cands = [(gx + dx, gy + dy, z) for dy in (-150, -250, -350, 150, 250) for dx in (-300, -150, 0, 150, 300)]
+    out = []
+    for p, q in zip(cands, px(*cands)):
+        inside = view[0] + 8 < q[0] < view[2] - 8 and view[1] + 8 < q[1] < view[3] - 8
+        free = not any(r[0] <= q[0] <= r[2] and r[1] <= q[1] <= r[3] for r in covers)
+        if inside and free and all(abs(q[0] - o[1][0]) + abs(q[1] - o[1][1]) >= gap for o in out):
+            out.append((p, q))
+        if len(out) == n:
+            break
+    return [p for p, _ in out]
+
+
 def b_untouched(what, b0):
     s = on_screen(B)
     tool = ed.ui().get('tool')
@@ -75,6 +93,10 @@ try:
     on_screen(A)
     if not simple:
         ed.call(cmd='settings', set={'simple': False})
+    no = ed.rect('daylight:offer_no')
+    if no:
+        # the weather offer stands over the middle of the view
+        ed.click('daylight:offer_no', frames=6)
     # open ground away from the house: the block, the road and the plants go there
     gx, gy = 1400.0, -1400.0
     gz, hit = ground_z(gx, gy)
@@ -126,8 +148,9 @@ try:
     check(bool(ed.rect('tool:Дорога')), 'road: «Дорога» is in the ground column')
     ed.click('tool:Дорога', frames=8)
     check(ed.call(cmd='shape', op='info').get('armed'), 'road: «Дорога» armed on A')
-    # below the block, clear of the drawing panel over the top of the view
-    for p in [(gx - 250, gy - 150, gz), (gx + 250, gy - 150, gz)]:
+    pts = open_points(2, gz)
+    check(len(pts) == 2, f'road: two open spots of ground in the view ({pts})')
+    for p in pts:
         ed.inp({'move': px(p)[0]}, {'sleep': 120}, {'press': 'left'}, {'sleep': 80}, {'release': 'left'}, {'sleep': 500}, frames=3)
     n = len(ed.call(cmd='shape', op='info').get('pts') or [])
     check(n >= 2, f'road: two points clicked out on A ({n})')
@@ -151,11 +174,13 @@ try:
     ed.click('tool:Растения', frames=6)
     if ed.rect('foliage:preset:forest'):
         ed.click('foliage:preset:forest', frames=4)
-    a, b = px((gx - 300, gy + 300, gz), (gx + 300, gy + 300, gz))
+    ends = open_points(2, gz, gap=120)
+    check(len(ends) == 2, f'plants: two open spots of ground for the stroke ({ends})')
+    a, b = px(*ends)
     u0 = ed.call(cmd='status')['undo']
     ed.inp({'move': a}, {'wait': 2}, {'press': 'left'}, {'wait': 2}, {'drag': {'to': [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 'frames': 20}}, {'wait': 3}, frames=6)
     held = ed.call(cmd='status')
-    print('   during the stroke on A:', {k: held.get(k) for k in ('unsaved', 'undo')}, 'was', u0)
+    check(held['undo'] > u0, f'plants: the stroke plants on A while held ({u0} → {held["undo"]} steps)')
     ed.shot('plants_held_on_a')
     ctrl_tab()
     on_screen(B)

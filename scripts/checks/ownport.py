@@ -23,6 +23,10 @@ An editor seen by both nets counts once. The count and the new lock are made und
 starting at the same moment cannot both take the last slot. A build the editor starts (vbsp/vvis/vrad++) runs
 in the editor's slot. Libraries take one through launch() or start(); a shell launcher uses
 `python ownport.py start --err E --out O -- exe args...`, which prints the editor's pid.
+
+A check that runs several editors side by side calls reserve(n) before the first: n slots in one go or none.
+Taken one by one, two such checks each held one and waited for the other's. A check that holds a slot and has
+waited BACKOFF_S for one more gives way: its editors end, its slots are freed and it runs again from the start.
 """
 import ctypes
 import json
@@ -92,13 +96,24 @@ def _holder_alive(path):
         pid, created = _owner(txt)
     except ValueError:
         return time.time() - st.st_mtime < FRESH_S
-    return _owner_alive(pid, created)
+    if _owner_alive(pid, created):
+        return True
+    # a reserved slot stays taken while the check that reserved it lives, between its editors too
+    r = json.loads(txt).get('reserve') if not txt.strip().isdigit() else None
+    return isinstance(r, dict) and isinstance(r.get('pid'), int) and _owner_alive(r['pid'], r.get('created'))
 
 
-def _write(path, pid, tag):
+def _me():
+    return {'pid': os.getpid(), 'created': _created(os.getpid())}
+
+
+def _write(path, pid, tag, reserve=None):
     tmp = f'{path}.{os.getpid()}.tmp'
+    h = {'pid': pid, 'created': _created(pid), 'tag': tag, 'since': time.strftime('%H:%M:%S'), 'by': _me()}
+    if reserve:
+        h['reserve'] = reserve
     with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump({'pid': pid, 'created': _created(pid), 'tag': tag, 'since': time.strftime('%H:%M:%S')}, f)
+        json.dump(h, f)
     # a reader holding the file for a moment makes the replace fail on Windows
     for i in range(50):
         try:
@@ -111,13 +126,17 @@ def _write(path, pid, tag):
 
 
 class Slot:
-    def __init__(self, path, tag):
-        self.path, self.tag = path, tag
+    def __init__(self, path, tag, reserve=None):
+        self.path, self.tag, self.reserve = path, tag, reserve
 
     def bind(self, proc):
-        _write(self.path, proc.pid, self.tag)
+        _write(self.path, proc.pid, self.tag, self.reserve)
 
     def release(self):
+        if self.reserve:
+            # back to the check that reserved it, still its own
+            _write(self.path, os.getpid(), self.tag, self.reserve)
+            return
         try:
             os.remove(self.path)
         except OSError:
@@ -316,12 +335,105 @@ class _Mutex:
 
 
 _seq = 0
+# slots this process reserved at once for all the editors it runs side by side (reserve())
+_pool = []
+# a check holding a slot of its own waits no longer than this for one more: two such checks would wait forever
+BACKOFF_S = int(os.environ.get('WF_GPU_BACKOFF_S') or 300)
+RESTARTS = 3
+
+
+def reserve(n, tag='', timeout=3 * 3600):
+    """Takes n slots in one go under the mutex, or none: a check that runs n editors side by side calls it before
+    its first editor. Its editors then start in these slots without waiting; the slots stay this process's
+    between them and are free again when it ends."""
+    global _seq
+    if n > MAX:
+        raise RuntimeError(f'{n} editors at once, but WF_GPU_MAX is {MAX}')
+    os.makedirs(LOCKS, exist_ok=True)
+    me = _me()
+    t0 = last = time.time()
+    said = False
+    while True:
+        with _Mutex():
+            now = holders()
+            if len(now) + n <= MAX:
+                for _ in range(n):
+                    _seq += 1
+                    p = os.path.join(LOCKS, f'ed-{os.getpid()}-{_seq}.lock')
+                    _write(p, os.getpid(), tag, me)
+                    _pool.append(p)
+                print(f'  reserved {n} GPU slots' + (f' after {int(time.time() - t0)} s' if said else ''), flush=True)
+                return list(_pool)
+        if not said or time.time() - last > 60:
+            print(f'  waiting for {n} GPU slots at once: {len(now)} of {MAX} taken (WF_GPU_MAX), '
+                  f'editors on this machine: {now}', flush=True)
+            said, last = True, time.time()
+        if time.time() - t0 > timeout:
+            raise RuntimeError(f'no {n} GPU slots in {timeout} s')
+        time.sleep(2.0)
+
+
+def _reserved_free():
+    """A reserved slot whose editor is gone or never was, or None."""
+    for p in _pool:
+        try:
+            with open(p, encoding='utf-8') as f:
+                pid, created = _owner(f.read())
+        except (OSError, ValueError):
+            continue
+        if pid == os.getpid() or not _owner_alive(pid, created):
+            return p
+    return None
+
+
+def _own_slots():
+    """Slots taken by this process for editors still running (outside a reservation)."""
+    out = []
+    for p, h in _locks(LOCKS):
+        by = h.get('by') or {}
+        if by.get('pid') == os.getpid() and p not in _pool and h.get('pid') != os.getpid():
+            out.append((p, h.get('pid')))
+    return out
+
+
+def _give_way(own, waited):
+    """Ends this check's editors and everything else it started, frees its slots and runs the check over."""
+    n = int(os.environ.get('WF_GPU_RESTART') or 0)
+    if n >= RESTARTS:
+        raise RuntimeError(f'gave way {n} times waiting for a GPU slot; not starting over again')
+    print(f'GIVING WAY: this check holds {len(own)} GPU slot(s) (editors {[p for _, p in own]}) and waited '
+          f'{waited} s for one more while others wait for its: ending its editors and starting the check over '
+          f'({n + 1} of {RESTARTS})', flush=True)
+    kids = subprocess.run(['powershell', '-NoProfile', '-Command',
+                           f'Get-CimInstance Win32_Process -Filter "ParentProcessId={os.getpid()}" | % ProcessId'],
+                          capture_output=True, text=True, timeout=60).stdout.split()
+    for pid in {*(k for k in kids if k.isdigit()), *(str(p) for _, p in own if p)}:
+        subprocess.run(['taskkill', '/T', '/F', '/PID', pid], capture_output=True)
+    # this process lives on while the new run goes: its reserved slots would stay taken
+    for p in [x for x, _ in own] + _pool:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    _pool.clear()
+    # not in step with whoever gave way at the same moment
+    import random
+    time.sleep(random.uniform(10, 60))
+    sys.stdout.flush()
+    sys.exit(subprocess.call([sys.executable, *sys.argv], env=dict(os.environ, WF_GPU_RESTART=str(n + 1))))
 
 
 def take(tag='', timeout=3 * 3600):
-    """Waits by wall clock until fewer than MAX editors run machine-wide, then holds a slot for this process."""
+    """Waits by wall clock until fewer than MAX editors run machine-wide, then holds a slot for this process.
+    Inside a reservation a free reserved slot is taken at once."""
     global _seq
     os.makedirs(LOCKS, exist_ok=True)
+    if _pool:
+        with _Mutex():
+            p = _reserved_free()
+            if p:
+                return Slot(p, tag, _me())
+        print(f'  more editors at once than the {len(_pool)} reserved: waiting for one more slot', flush=True)
     t0 = last = time.time()
     said = False
     while True:
@@ -338,6 +450,11 @@ def take(tag='', timeout=3 * 3600):
             print(f'  waiting for a GPU slot: {len(now)} of {MAX} taken (WF_GPU_MAX), '
                   f'editors on this machine: {now}', flush=True)
             said, last = True, time.time()
+        waited = int(time.time() - t0)
+        if waited > BACKOFF_S:
+            own = _own_slots()
+            if own or _pool:
+                _give_way(own, waited)
         if time.time() - t0 > timeout:
             raise RuntimeError(f'no GPU slot in {timeout} s')
         time.sleep(2.0)

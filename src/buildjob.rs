@@ -479,9 +479,8 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
     if world.resource::<Actions>().build.as_ref().is_some_and(|b| !b.proc.done()) {
         return Err("a build is already running".into());
     }
-    // NavGen reads the built map: a new build would replace the file under it
-    if crate::opt::nav::with(|n| n.running.is_some()) {
-        return Err("Сейчас собирается навигация — дождитесь её или остановите, потом соберите карту.".into());
+    if let Some(why) = crate::buildnav::busy(world) {
+        return Err(why.into());
     }
     let mut mode = req.mode.clone().unwrap_or_else(|| "draft".into());
     if !MODES.iter().any(|m| m.0 == mode) {
@@ -1401,7 +1400,8 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     }
     if close || !open {
         b.show_job = false;
-        if close {
+        // the navigation still to come keeps the job: its end puts the .nav into the game and opens the game
+        if close && !b.job.as_ref().is_some_and(|j| j.nav.pending()) {
             b.job = None;
         }
     }

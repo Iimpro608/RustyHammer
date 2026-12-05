@@ -98,6 +98,10 @@ pub struct Nav {
     pub path_edit: Option<String>,
     /// The running build is of a map no longer open: its end is not shown.
     orphan: bool,
+    /// Runs started so far, and how the last one ended: kept even where `result` is cleared, for the build window
+    /// that waits on its own run.
+    pub runs: u64,
+    pub ended: Option<(u64, Result<Done, String>)>,
 }
 
 fn cell() -> &'static Mutex<Nav> {
@@ -185,6 +189,24 @@ pub fn nav_bsp_size(nav: &Path) -> Option<u32> {
     }
 }
 
+/// Names `bsp`'s size in the .nav's header. NavGen reads the unpacked build, and packing adds only files to the
+/// map, not its floor: the game compares this word with the size of the map it loads, the packed one.
+fn sign_for(nav: &Path, bsp: &Path) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let size = u32::try_from(std::fs::metadata(bsp)?.len()).map_err(std::io::Error::other)?;
+    let mut b = [0u8; 8];
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(nav)?;
+    std::io::Read::read_exact(&mut f, &mut b)?;
+    let ver = u32::from_le_bytes(b[4..8].try_into().unwrap());
+    let at = match ver {
+        10.. => 12,
+        4.. => 8,
+        _ => return Ok(()),
+    };
+    f.seek(SeekFrom::Start(at))?;
+    f.write_all(&size.to_le_bytes())
+}
+
 /// The .nav was built for exactly this map file.
 pub fn nav_fits(nav: &Path, bsp: &Path) -> bool {
     let size = std::fs::metadata(bsp).map(|m| m.len()).ok();
@@ -254,7 +276,15 @@ fn quiet(c: &mut Command) {
 #[cfg(not(windows))]
 fn quiet(_: &mut Command) {}
 
-pub(crate) fn start(world: &mut World) -> Result<(), String> {
+fn start(world: &mut World) -> Result<u64, String> {
+    let bsp = built(world).ok_or("Сначала соберите карту кнопкой «Собрать»: навигация строится по собранной карте.")?;
+    let target = installed(world);
+    start_for(world, bsp, target)
+}
+
+/// Navigation of the build at `bsp`, put beside `target` (the map in the game) when that is the same build; the
+/// run's number, which `Nav::ended` names when it is over.
+pub(crate) fn start_for(world: &mut World, bsp: PathBuf, target: Option<PathBuf>) -> Result<u64, String> {
     if with(|n| n.running.is_some()) {
         return Err("навигация уже собирается".into());
     }
@@ -265,11 +295,11 @@ pub(crate) fn start(world: &mut World) -> Result<(), String> {
     if !exe.is_file() {
         return Err(format!("Не нашёл сборщик навигации NavGen: {}. Укажите, где лежит NavGen.exe, в поле ниже.", exe.display()));
     }
-    let bsp = built(world).ok_or("Сначала соберите карту кнопкой «Собрать»: навигация строится по собранной карте.")?;
     let nav = bsp.with_extension("nav");
-    let was = std::fs::metadata(&nav).and_then(|m| m.modified()).ok();
+    // NavGen writes beside it and the file takes its place only whole: a stopped run leaves no half of one
+    let part = bsp.with_extension("nav.rh_part");
+    let _ = std::fs::remove_file(&part);
     let src = readable(&bsp)?;
-    let stamp = stamp_of(&src);
     let name = bsp.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     // reports stay in the editor's own folder, not beside the map the game reads
     let reports = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("RustyHammer").join("navgen").join(format!("{name}.{}", std::process::id()));
@@ -282,11 +312,10 @@ pub(crate) fn start(world: &mut World) -> Result<(), String> {
         }
     }
     let (game, roots) = content(world);
-    let target = installed(world);
     let plain = crate::app::is_plain(world);
     let mut c = Command::new(&exe);
     // spawns are read from the map itself: the built file, not the document, which may have moved on since
-    c.arg("build").arg("--bsp").arg(&src).arg("--out").arg(&nav).arg("--reports").arg(&reports).arg("--workers").arg(WORKERS.to_string());
+    c.arg("build").arg("--bsp").arg(&src).arg("--out").arg(&part).arg("--reports").arg(&reports).arg("--workers").arg(WORKERS.to_string());
     if let Some(g) = &game {
         c.arg("--game").arg(g);
     }
@@ -299,10 +328,12 @@ pub(crate) fn start(world: &mut World) -> Result<(), String> {
     let pid = child.id();
     let run = Arc::new(Mutex::new(Run { line: "запускаю…".into(), pid: Some(child.id()), stopped: false, result: None }));
     *job().lock().unwrap() = Some(run.clone());
-    with(|n| {
+    let id = with(|n| {
         n.running = Some((Instant::now(), bsp.clone()));
         n.result = None;
         n.line = "запускаю…".into();
+        n.runs += 1;
+        n.runs
     });
     crate::wlog!("навигация: {} build --bsp {} --game {}", exe.display(), bsp.display(), game.as_ref().map(|g| g.display().to_string()).unwrap_or_else(|| "(не найдена)".into()));
     let out = child.stdout.take();
@@ -331,20 +362,30 @@ pub(crate) fn start(world: &mut World) -> Result<(), String> {
             let status = child.wait();
             let errs = errs.join().unwrap_or_default();
             let stopped = run.lock().unwrap().stopped;
-            let r = match (status, counts) {
+            // None: NavGen wrote no whole file
+            let placed = match (&status, counts) {
+                (Ok(s), Some(_)) if !stopped && s.success() && fresh(&part) => {
+                    let signed = if src == bsp { Ok(()) } else { sign_for(&part, &bsp) };
+                    Some(signed.and_then(|_| std::fs::rename(&part, &nav)).map_err(|e| format!("Файл навигации не встал на место {}: {e}", nav.display())))
+                }
+                _ => None,
+            };
+            let _ = std::fs::remove_file(&part);
+            let r = match (status, counts, placed) {
                 _ if stopped => Err("Остановлено — навигация не записана.".into()),
-                (Ok(s), Some((areas, links, ladders))) if s.success() && fresh(&nav, was) => {
+                (_, _, Some(Err(e))) => Err(e),
+                (Ok(_), Some((areas, links, ladders)), Some(Ok(()))) => {
                     let facts = Facts::read(&reports, &lines, &errs);
                     let mut d = facts.done(areas, links, ladders, nav.clone(), t.elapsed().as_secs_f64(), reports.clone(), plain);
                     d.in_game = target.as_deref().and_then(|tg| to_game(&bsp, &nav, tg));
-                    d.outdated = !nav_fits(&nav, &src);
-                    d.bsp = src;
-                    d.stamp = stamp;
+                    d.outdated = !nav_fits(&nav, &bsp);
+                    d.stamp = stamp_of(&bsp);
+                    d.bsp = bsp;
                     Ok(d)
                 }
-                (Ok(s), _) if s.success() => Err("NavGen закончил, но файл навигации не записал.".into()),
-                (Ok(s), _) => Err(failure(s.code().unwrap_or(-1), &errs, lines.last().map(String::as_str).unwrap_or(""))),
-                (Err(e), _) => Err(format!("NavGen: {e}")),
+                (Ok(s), _, _) if s.success() => Err("NavGen закончил, но файл навигации не записал.".into()),
+                (Ok(s), _, _) => Err(failure(s.code().unwrap_or(-1), &errs, lines.last().map(String::as_str).unwrap_or(""))),
+                (Err(e), _, _) => Err(format!("NavGen: {e}")),
             };
             let mut j = run.lock().unwrap();
             j.pid = None;
@@ -356,7 +397,7 @@ pub(crate) fn start(world: &mut World) -> Result<(), String> {
             with(|n| n.running = None);
             e.to_string()
         })?;
-    Ok(())
+    Ok(id)
 }
 
 /// The .nav goes next to the map in the game when the game holds this very build.
@@ -384,6 +425,10 @@ fn failure(code: i32, errs: &[String], last: &str) -> String {
     let said = said.split_once(": ").filter(|(ty, _)| ty.contains("Exception")).map(|(_, m)| m).unwrap_or(said);
     if said.contains("Не создано ни одной области") {
         return "NavGen не нашёл на карте пола, по которому можно ходить. Проверьте, что у карты есть пол, а точка появления игрока стоит на нём.".into();
+    }
+    // its own faults (a report it cannot write, a shape it cannot read) are not the map's to fix
+    if ["JsonSerializer", "One or more errors occurred", "Displacement:"].iter().any(|w| said.contains(w)) {
+        return format!("Это сбой самой программы NavGen на этой карте, исправлять в карте нечего (код {code}): {said}");
     }
     format!("NavGen закончил с ошибкой (код {code}): {said}")
 }
@@ -594,19 +639,13 @@ fn readable(bsp: &Path) -> Result<PathBuf, String> {
     Ok(bsp.to_path_buf())
 }
 
-/// The .nav was written by this run: a nav file, newer than whatever lay there before.
-fn fresh(nav: &Path, was: Option<std::time::SystemTime>) -> bool {
-    let Ok(m) = std::fs::metadata(nav) else { return false };
-    let newer = match (was, m.modified().ok()) {
-        (Some(a), Some(b)) => b > a,
-        (None, _) => true,
-        _ => false,
-    };
+/// The file this run wrote is a nav file (the part file is removed before each run).
+fn fresh(nav: &Path) -> bool {
     let magic = std::fs::File::open(nav).ok().and_then(|mut f| {
         let mut b = [0u8; 4];
         std::io::Read::read_exact(&mut f, &mut b).ok().map(|_| u32::from_le_bytes(b))
     });
-    newer && magic == Some(0xFEED_FACE)
+    magic == Some(0xFEED_FACE)
 }
 
 fn kill(pid: u32) {
@@ -649,6 +688,7 @@ fn drive() {
                 Err(e) => crate::wlog!("навигация: {e}"),
             }
             n.running = None;
+            n.ended = Some((n.runs, r.clone()));
             if !std::mem::take(&mut n.orphan) {
                 n.result = Some(r);
             }
@@ -718,7 +758,7 @@ pub fn op(world: &mut World, op: &str, path: Option<String>, index: Option<usize
     match op {
         "nav" => {}
         "nav_build" => {
-            if let Err(e) = start(world) {
+            if let Err(e) = start(world).map(|_| ()) {
                 with(|n| n.result = Some(Err(e.clone())));
                 return Err(e);
             }
@@ -954,6 +994,7 @@ mod tests {
         ];
         assert!(failure(1, &errs, "").starts_with("NavGen не нашёл на карте пола"));
         assert_eq!(failure(1, &["System.Exception: плохо".into(), "   at X".into()], ""), "NavGen закончил с ошибкой (код 1): плохо");
+        assert!(failure(1, &["System.ArgumentException: .NET number values such as positive and negative infinity cannot be written as valid JSON. … 'JsonSerializer' …".into()], "").starts_with("Это сбой самой программы NavGen"));
     }
 
     #[test]
@@ -969,6 +1010,12 @@ mod tests {
         assert!(nav_fits(&d.join("m.nav"), &d.join("m.bsp")));
         std::fs::write(d.join("m.bsp"), vec![0u8; 71505]).unwrap();
         assert!(!nav_fits(&d.join("m.nav"), &d.join("m.bsp")));
+        // the packed map is the one the game loads
+        b.extend_from_slice(b"areas");
+        std::fs::write(d.join("m.nav"), &b).unwrap();
+        sign_for(&d.join("m.nav"), &d.join("m.bsp")).unwrap();
+        assert!(nav_fits(&d.join("m.nav"), &d.join("m.bsp")));
+        assert_eq!(&std::fs::read(d.join("m.nav")).unwrap()[16..], b"areas");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

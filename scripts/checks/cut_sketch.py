@@ -88,11 +88,12 @@ def cam(e, pos, ang, frac=0.4):
     at = [pos[k] - fwd[k] * 800 * BACK for k in range(3)]
     e.call(cmd='camera', pos=at, ang=ang)
     view = e.rect('view')
-    if not view or BACK == 0.0:
-        return
-    # the open tool column stands over the left of the view while a tool is in hand: aim right of it
+    # the open tool column stands over the left of the view while a tool is in hand: aim right of it; in
+    # «Полный» it runs down most of the view's height even at 1.0
     rs = (e.call(cmd='ui') or {}).get('rects') or {}
     col = [r for k, r in rs.items() if k.startswith('group:row:')]
+    if not view or (BACK == 0.0 and not col):
+        return
     edge = max(r[2] for r in col) + 8 if col else view[0] + 180
     view = [max(view[0], edge), view[1], view[2], view[3]]
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
@@ -102,6 +103,8 @@ def cam(e, pos, ang, frac=0.4):
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
     # a little above the middle: the bars over the bottom of a short view stand high at these scales
     lift = (view[1] + (view[3] - view[1]) * frac - a[1]) / ((c[1] - a[1]) / 100)
+    if BACK == 0.0:
+        lift = 0.0
     e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
@@ -318,6 +321,8 @@ try:
     W3 = e.call(cmd='brush', op='box', lo=[-512, -32, 0], hi=[-256, 32, 192])['created']
     e.key('Escape')
     e.call(cmd='tool', name='shapecut')
+    e.settle(6)
+    cam(e, pos=[-200, -700, 150], ang=[5, 90])
     e.settle(6)
     press(e, 'shape:kind:points', frames=6)
     for p in [(-480, -32, 40), (-300, -32, 150), (-300, -32, 40), (-480, -32, 150)]:

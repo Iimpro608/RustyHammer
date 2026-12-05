@@ -188,8 +188,10 @@ pub fn fit_scroll<R>(ui: &mut Ui, id: &str, bottom: f32, add: impl FnOnce(&mut U
     // differ by the gap after the last row, and a body on the edge would flip between them every frame
     let scroll = last.is_some_and(|(h, was)| if was { h > room - 8.0 } else { h > room + 0.5 });
     if scroll {
+        let from = marks_made(ui.ctx());
         // a menu popup offers less height than `room`: without the minimum the list shows shorter than it may
-        let out = egui::ScrollArea::vertical().id_salt(key).max_height(room).min_scrolled_height(room).show(ui, add);
+        let out = lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(room).min_scrolled_height(room)).show(ui, add);
+        lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
         let h = out.content_size.y;
         ui.data_mut(|d| d.insert_temp(key, (h, true)));
         out.inner
@@ -296,6 +298,54 @@ pub type Mark = (String, Rect, f32);
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
     let px = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0);
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name.into(), r, px)));
+}
+
+/// How many marks this pass has made so far: the start of those a scrolled body is about to make.
+pub fn marks_made(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects")).map_or(0, |v| v.len()))
+}
+
+/// The offset [`lesson_sight`] asked for on the last frame, applied once.
+pub fn lesson_offset(ctx: &egui::Context, key: egui::Id, area: egui::ScrollArea) -> egui::ScrollArea {
+    match ctx.data_mut(|d| d.remove_temp::<f32>(key.with("lesson_to"))) {
+        Some(y) => area.vertical_scroll_offset(y),
+        None => area,
+    }
+}
+
+/// A scrolled body (marks from `from` on, `shown` the part on screen at `offset`, `content` tall) holding the
+/// button a lesson step names: scrolled to it on the next frame. Until then `seen:<name>` holds the part on
+/// screen and `hidden:<name>` says none of it is, so the step does not ring an empty spot.
+pub fn lesson_sight(ctx: &egui::Context, key: egui::Id, from: usize, shown: Rect, offset: f32, content: f32) {
+    if !crate::lessons::pointing(ctx) {
+        return;
+    }
+    let made: Vec<Mark> = ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects"))).and_then(|v| v.get(from..).map(|s| s.to_vec())).unwrap_or_default();
+    let mut to = None;
+    for (n, r, _) in made {
+        if shown.contains_rect(r) || !crate::lessons::points_at(ctx, &n) {
+            continue;
+        }
+        to.get_or_insert(offset + r.center().y - shown.center().y);
+        // the marks themselves stay whole: checks scroll by them
+        let seen = r.intersect(shown);
+        if seen.is_positive() {
+            mark(ctx, format!("seen:{n}"), seen);
+        } else {
+            mark(ctx, format!("hidden:{n}"), shown);
+        }
+    }
+    // once per step: after that the body is the user's to scroll, and a step naming two buttons far apart
+    // would otherwise pull it back to the first one every frame
+    let names = crate::lessons::pointed(ctx);
+    let done = ctx.data(|d| d.get_temp::<Vec<String>>(key.with("lesson_seen"))).is_some_and(|n| n == names);
+    if let Some(y) = to.filter(|_| !done).map(|y: f32| y.min(content - shown.height()).max(0.0)) {
+        ctx.data_mut(|d| {
+            d.insert_temp(key.with("lesson_to"), y);
+            d.insert_temp(key.with("lesson_seen"), names);
+        });
+        ctx.request_repaint();
+    }
 }
 
 pub fn take_marks(ctx: &egui::Context) -> Vec<Mark> {

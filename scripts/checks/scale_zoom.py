@@ -125,10 +125,21 @@ def drag_to(v):
     return True
 
 
+# The slider's rect ends with its own value: «100 %» under Windows scaling, «125 %» here, a few px apart
+# by design. Its other three sides still have to match.
+OWN_VALUE = {'set:ui_scale'}
+
+
 def compare(a, b, what, tol=1.01):
     names = sorted(set(a['rects']) & set(b['rects']))
     only = sorted(set(a['rects']) ^ set(b['rects']))
-    worst = sorted(((max(abs(x - y) for x, y in zip(a['rects'][n], b['rects'][n])), n) for n in names), reverse=True)
+
+    def off(n):
+        pairs = list(zip(a['rects'][n], b['rects'][n]))
+        if n in OWN_VALUE:
+            pairs = pairs[:2] + pairs[3:]
+        return max(abs(x - y) for x, y in pairs)
+    worst = sorted(((off(n), n) for n in names), reverse=True)
     bad = [(round(d, 2), n) for d, n in worst if d > tol]
     print(f'   {what}: {len(names)} marks in common, worst {worst[:3]}, only on one side {only[:10]}', flush=True)
     e.check(len(names) > 20 and not bad and len(only) <= max(2, len(names) // 20), f'{what}: {len(names)} marks within {tol} px of the Windows-scaled layout, off: {bad[:8]}, only on one side: {only[:8]}')

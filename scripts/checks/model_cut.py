@@ -37,7 +37,7 @@ GAP = 2
 BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
-def cam(e, pos, ang):
+def cam(e, pos, ang, frac=0.4):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
     looks at is in the middle of the view the side panel leaves, not under the panel."""
     p, y = math.radians(ang[0]), math.radians(ang[1])
@@ -54,7 +54,7 @@ def cam(e, pos, ang):
         return
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
     # a little above the middle: the bars over the bottom of a short view stand high at these scales
-    lift = (view[1] + (view[3] - view[1]) * 0.4 - a[1]) / ((c[1] - a[1]) / 100)
+    lift = (view[1] + (view[3] - view[1]) * frac - a[1]) / ((c[1] - a[1]) / 100)
     e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
@@ -204,6 +204,8 @@ try:
     check(doors(e) == [D] and hole_of(e, D).get('owned'), 'Ctrl+Y puts both back')
 
     # ---------------------------------------------------------------- the door moved along the wall by its arrow
+    # the arrows clear of the rows of tools over the top of a small view
+    cam(e, **CAM, frac=0.62)
     e.call(cmd='select', ids=[D])
     e.call(cmd='tool', name='move')
     e.settle(14)
@@ -211,17 +213,12 @@ try:
     c, tx = hd.get('centre'), (hd.get('tips') or [None])[0]
     u1 = e.status()['undo']
     if check(c and tx, f'the move arrows are up: {hd}'):
-        # the arrows are reported in interface points; input goes in window pixels
-        pv = px(e, hd['pivot'])[0]
-        k = pv[0] / c[0] if c[0] else 1.0
-        if abs(k - 1.0) > 0.05:
-            c, tx = [v * k for v in c], [v * k for v in tx]
         # press the arrow where nothing lies over it: the first place along it that the pointer lights it up
         def lit(a):
             p = [c[0] + (tx[0] - c[0]) * a, c[1] + (tx[1] - c[1]) * a]
             e.inp({'move': [p[0] + 3, p[1] + 3]}, {'wait': 2}, {'move': p}, {'wait': 4}, frames=4)
             return (ui(e).get('handles') or {}).get('hover') is not None
-        at = next((a for a in (0.85, 0.7, 0.95, 0.6, 0.5, 0.4) if lit(a)), 0.85)
+        at = next((a for a in (0.85, 0.7, 0.95, 0.6, 0.5, 0.4, 0.3) if lit(a)), 0.85)
         p0 = [c[0] + (tx[0] - c[0]) * at, c[1] + (tx[1] - c[1]) * at]
         # 64 units along the wall, whatever the view's size on screen
         a, b = px(e, hd['pivot'], [hd['pivot'][0] + 64, hd['pivot'][1], hd['pivot'][2]])

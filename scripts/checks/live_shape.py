@@ -153,6 +153,24 @@ def solid_at(texts, p):
     return any(G.inside(t, p) for t in texts if t)
 
 
+PICKS = [(-160, 160, 16), (40, 200, 16), (-60, 200, 16), (160, 200, 16), (-100, -100, 16)]
+RECTS = [(-160, 160, 16), (-96, 176, 16), (160, 176, 16), (-112, -128, 16), (176, -120, 16)]
+
+
+def free_spot(e, spots, reach=(0, 0)):
+    """The first of spots that shows in the 3D view clear of every panel over it, with room each (units)
+    around it: the panels standing over the view differ with the scale and the mode."""
+    rs = (ui(e).get('rects') or {})
+    view = rs.get('view')
+    over = [r for k, r in rs.items() if k.split(':')[0] in ('keys', 'starter', 'daylight', 'card', 'group', 'shape', 'cut', 'hint', 'strip') or k.startswith(('tool:', 'window:'))]
+    for s in spots:
+        pts = [s, (s[0] - reach[0], s[1] - reach[1], s[2]), (s[0] + reach[0] + 32, s[1] + reach[1], s[2])]
+        q = px(e, *pts)
+        if all(p and view and view[0] + 8 < p[0] < view[2] - 8 and view[1] + 8 < p[1] < view[3] - 8 and not any(r[0] - 6 <= p[0] <= r[2] + 6 and r[1] - 6 <= p[1] <= r[3] + 6 for r in over) for p in q):
+            return s
+    return spots[0]
+
+
 def uv_of(made):
     return made.get('c') if made else None
 
@@ -174,7 +192,7 @@ try:
     # ---------------------------------------------------------------- a circle on the floor
     e.call(cmd='tool', name='select')
     e.settle(4)
-    click3(e, (-160, 160, 16))
+    click3(e, free_spot(e, PICKS))
     check(picked(e) == [FLOOR], f'a click picks the floor: {picked(e)}')
     press(e, 'brush:shapecut', frames=8)
     cam(e, **FCAM)
@@ -246,16 +264,17 @@ try:
     print(e.shot('a5_cut'))
 
     # ---------------------------------------------------------------- a rectangle: a side, then taken away
-    click3(e, (-160, 160, 16))
+    click3(e, free_spot(e, PICKS))
     press(e, 'brush:shapecut', frames=8)
     cam(e, **FCAM)
     press(e, 'shape:kind:rect', frames=6)
-    drag3(e, (-160, 160, 16), (-128, 144, 16))
+    R = free_spot(e, RECTS, reach=(64, 32))
+    drag3(e, R, (R[0] + 32, R[1] - 16, 16))
     m = sk(e).get('made') or {}
     lo, hi = m.get('lo'), m.get('hi')
     check(lo and hi and sorted([hi[0] - lo[0], hi[1] - lo[1]]) == [32, 64], f'a rectangle 64 by 32: {m}')
-    # its side at x -128 (whichever of u, v that is) pulled out to -96
-    drag3(e, (-128, 160, 16), (-96, 160, 16))
+    # its side 32 right of the middle, taken in its middle, pulled out to 64
+    drag3(e, (R[0] + 32, R[1], 16), (R[0] + 64, R[1], 16))
     m2 = sk(e).get('made') or {}
     lo2, hi2 = m2.get('lo'), m2.get('hi')
     check(lo2 and hi2 and sorted([hi2[0] - lo2[0], hi2[1] - lo2[1]]) == [32, 96], f'its side dragged: 96 by 32, the other sides stay: {m} -> {m2}')
@@ -265,11 +284,11 @@ try:
     e.inp({'move': q}, {'wait': 3}, {'click': 'right'}, frames=8)
     e.settle(4)
     check(not sk(e).get('placed'), 'a click of the right button takes the sketch away')
-    drag3(e, (-160, 160, 16), (-128, 144, 16))
+    drag3(e, R, (R[0] + 32, R[1] - 16, 16))
     check(sk(e).get('placed'), 'drawn again')
     e.key('Escape', frames=6)
     check(not sk(e).get('placed') and ui(e).get('tool') == 'ShapeCut', 'Esc takes it away, the tool stays in hand')
-    drag3(e, (-160, 160, 16), (-128, 144, 16))
+    drag3(e, R, (R[0] + 32, R[1] - 16, 16))
     press(e, 'shape:again', frames=6)
     check(not sk(e).get('placed'), '«Заново» takes it away')
     check(e.status()['undo'] == u0 + 1, 'nothing more was cut')

@@ -213,6 +213,9 @@ class Lesson:
                        key=lambda m: abs(m[0]) + abs(m[1]) + abs(m[2]))
         for along, side, up in moves:
             at = [pos[0] + fx * along + sx * side, pos[1] + fy * along + sy * side, pos[2] + up]
+            # a slide back or forward can put the camera inside a block or behind the wall it aims at
+            if not self.sees(at, pts):
+                continue
             self.e.call(cmd='camera', pos=at, ang=ang)
             self.e.settle(6)
             self.cam = self.e.call(cmd='camera')
@@ -223,6 +226,23 @@ class Lesson:
         print(f'fit: no open spot for {[[round(c) for c in p] for p in pts]} from {[round(c) for c in pos]}, layout {self.view()} {sorted(n for n in self.rects() if n.startswith(self.COVERS))}', flush=True)
         self.aim(pos, ang)
         return False
+
+    def sees(self, at, pts):
+        """Nothing of the map stands between a camera at `at` and the world points. Rays both ways: one cast from
+        inside a block passes its faces from behind, so the ray back from the point catches a camera in a block."""
+        for p in pts:
+            d = [p[i] - at[i] for i in range(3)]
+            n = math.sqrt(sum(c * c for c in d)) or 1.0
+            u = [c / n for c in d]
+            fwd = self.e.call(cmd='raycast', **{'from': at, 'dir': u}) or {}
+            back = self.e.call(cmd='raycast', **{'from': [p[i] - u[i] * 6 for i in range(3)], 'dir': [-c for c in u]}) or {}
+            # a thing the point stands on or in (a barrel's body around its foot) is not in the way
+            tol = min(40.0, n / 4)
+            if fwd.get('hit') and math.dist(at, fwd['point']) < n - tol:
+                return False
+            if back.get('hit') and math.dist(p, back['point']) < n - tol:
+                return False
+        return True
 
     def open_spot(self, dx=0, dy=0, pad=16):
         """A window point in the open view, nearest its middle, from which a move by (dx, dy) stays open too:

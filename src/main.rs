@@ -107,6 +107,8 @@ mod mechset;
 mod mechspin;
 mod mechzone;
 mod ladder;
+mod mirror;
+mod screen;
 mod rope;
 mod sculpt;
 mod water;
@@ -926,6 +928,10 @@ fn poll_loader(world: &mut World) {
         }
     });
     drop::map_replaced(world);
+    // a screen of the last map waiting for its camera: the id may name another brush in this one
+    if let Some(mut u) = world.get_resource_mut::<ui::UiState>() {
+        u.thing.camera_for = None;
+    }
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());

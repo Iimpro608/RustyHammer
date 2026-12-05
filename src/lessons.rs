@@ -2607,7 +2607,8 @@ fn end_card(ctx: &egui::Context, l: &mut Lessons, li: usize, u: &UiState, settin
             });
         }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        // a long next title fills a narrow card: «Закрыть» goes to the next line, not past the card's edge
+        ui.horizontal_wrapped(|ui| {
             if let Some(n) = next.and_then(|n| l.list.get(n)) {
                 let b = strong_button(ui, &format!("Дальше: «{}»", n.title)).on_hover_text(format!("{} — около {} мин", n.about, n.minutes.max(1)));
                 theme::mark(ui.ctx(), "lesson:next", b.rect);

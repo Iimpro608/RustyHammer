@@ -1425,7 +1425,24 @@ fn fresh_over_ui(world: &mut World) {
                 || ctx.layer_id_at(e).is_some_and(|l| l.order != egui::Order::Background)
         }
     };
+    let b = world.resource::<ButtonInput<MouseButton>>();
+    let (pressed, down) = (b.get_just_pressed().next().is_some(), b.get_pressed().next().is_some());
+    if pressed {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PRESS_IN_WORLD), !over));
+    } else if !down {
+        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PRESS_IN_WORLD)));
+    }
+    let world_drag = down && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false);
+    let over = over && (menu || egui::Popup::is_any_open(&ctx) || !world_drag);
     world.resource_mut::<UiState>().over_ui = over;
+}
+
+const PRESS_IN_WORLD: &str = "wf_press_in_world";
+
+/// A button held since a press over the world: the drag stays the world's when it passes over a panel, a faded
+/// one included, and the panel does not take its release.
+fn held_from_world(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_down()) && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false)
 }
 
 fn cursor_ray(world: &mut World) -> Option<(Vec2, Ray3d)> {
@@ -3690,7 +3707,9 @@ fn ui_system(
         let room = ui.available_height();
         // the plants card scrolls by itself
         let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
-        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else { f32::INFINITY };
+        // under «Свойства» only the selection's short card follows, and it keeps much less
+        let below = if u.tab == Tab::Browser { 400.0 } else { 160.0 };
+        let bottom = if short { ui.cursor().top() + (room - below).max(120.0) } else { f32::INFINITY };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();
@@ -3712,12 +3731,15 @@ fn ui_system(
             // room for the selection's card under it
             let card_below = has_sel || brush_view.is_some_and(|v| v.count > 0);
             let h = (ui.available_height() * if card_below { 0.62 } else { 1.0 }).max(220.0);
-            let out = egui::ScrollArea::vertical().id_salt("block_panel").max_height(h).show(ui, |ui| {
+            let key = egui::Id::new("block_panel");
+            let from = theme::marks_made(ui.ctx());
+            let out = theme::lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(h)).show(ui, |ui| {
                 prop::frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
                 })
             });
+            theme::lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
             theme::mark(ui.ctx(), "block:panel", out.inner_rect);
             ui.add_space(6.0);
         }
@@ -4384,12 +4406,13 @@ fn ui_system(
     let pos = ctx.input(|i| i.pointer.hover_pos());
     u.over_ui = u.browser.big
         || ctx.egui_is_using_pointer()
-        || pos
-            .map(|p| {
-                !view_rect.contains(p)
-                    || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
-            })
-            .unwrap_or(false);
+        || !held_from_world(&ctx)
+            && pos
+                .map(|p| {
+                    !view_rect.contains(p)
+                        || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
+                })
+                .unwrap_or(false);
     // A clicked button or list row keeps egui's keyboard focus: Tab, Space and Enter would then go to it
     // and every shortcut would stay off. Only a text field holds the keyboard.
     typing::end_pass(&ctx);

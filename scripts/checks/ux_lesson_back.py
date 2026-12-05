@@ -66,7 +66,8 @@ L.done(2, 'the block again')
 e.check(L.wait_mark('lesson:note', tries=3) is None, 'the line goes once the step is done again')
 
 # (d) a stray block where the step asks for «Резать»: the card names it and the way back
-L.drag(L.px([-256, -400, Z]), L.px([-128, -300, Z]))
+# right of the lesson card: on the left the near ground is under it at 1.25
+L.drag(L.px([96, -300, Z]), L.px([224, -200, Z]))
 e.check(L.wait_mark('lesson:why', tries=30) is not None, 'a block drawn on the «Резать» step: the card says what was done')
 e.shot('back_stray')
 # (c) «Начать шаг заново» takes the stray block away and stays on the step

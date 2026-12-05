@@ -56,8 +56,12 @@ class Lesson:
     def take(self, name, group='build'):
         """A tool of a group's row; a narrow view (a large interface) puts the last ones behind «…»."""
         if not self.rects().get(name):
-            if not self.rects().get(f'group:more:{group}') and not self.rects().get(f'group:row:{group}'):
+            row = self.rects().get(f'group:row:{group}')
+            if not self.rects().get(f'group:more:{group}') and not row:
                 self.click(f'group:{group}', frames=6)
+            elif row and not self.rects().get(f'group:more:{group}'):
+                # folded to the tool in hand: it opens while the pointer is on it
+                self.e.inp({'move': [(row[0] + row[2]) / 2, (row[1] + row[3]) / 2]}, frames=6)
             if not self.wait_mark(name, tries=5) and self.rects().get(f'group:more:{group}'):
                 self.click(f'group:more:{group}', frames=6)
         return self.click(name)

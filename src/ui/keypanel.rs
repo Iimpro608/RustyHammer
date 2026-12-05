@@ -259,19 +259,6 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // a lesson card takes the same corner: the panel stands on top of it (its rect is a frame old)
     let card = u.extra.rects.iter().rev().find(|(n, _, _)| n == "lesson:card" || n == "lesson:end").map(|(_, r, _)| *r).filter(|r| r.intersects(view));
     let mut bottom = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
-    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
-    let starter = egui::Id::new("starter_tiles");
-    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
-    if let (true, Some(tiles)) = (shown, tiles) {
-        let w = mine.map_or(316.0, |r| r.width());
-        if tiles.left() < view.left() + 10.0 + w {
-            bottom = bottom.min(tiles.top() - 8.0);
-        }
-    }
-    // a narrow view (a large interface) has no room for the light switch beside the panel: it stands above
-    // it, and when it cannot fit there either the panel keeps to its title line for now
-    let day = egui::Id::new("daylight");
-    let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
     // the height it had open in a view this wide: its rows grow with the interface and wrap in a narrow view, and a
     // switch pushed above a panel taller than guessed is held down by the view's top, onto the panel
     let open_h = egui::Id::new("keys_now_open_h");
@@ -282,7 +269,24 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // judged by its open width whether it is folded now or not: by the folded one the two would have two ways
     // to stand, and which one showed would depend on how the editor got there
     let w = seen.map_or(316.0, |s| s.x);
-    let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
+    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
+    let starter = egui::Id::new("starter_tiles");
+    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
+    if let (true, Some(tiles)) = (shown, tiles) {
+        if tiles.left() < view.left() + 10.0 + w {
+            bottom = bottom.min(tiles.top() - 8.0);
+        }
+    }
+    // a narrow view (a large interface) has no room for the light switch beside the panel: it stands above
+    // it, and when it cannot fit there either the panel keeps to its title line for now
+    let day = egui::Id::new("daylight");
+    let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
+    // and above tall «С чего начать» tiles the open panel itself may not fit: the view's top would hold it over them
+    let crowded = bottom - full_h < view.top() + 4.0 || day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
+    // not even the title line fits above them: the tiles come first, the keys come back once they are put away
+    if bottom - 26.0 < view.top() + 4.0 {
+        return;
+    }
     let open = s.keys_panel && !crowded;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {

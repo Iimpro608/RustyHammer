@@ -250,6 +250,8 @@ icon_table! {
     Forget "act_forget" 14 "Забыть правку";
     WarnStale "warn_stale" 16 "Правка блока не нашла свой блок";
     WarnHeight "warn_height" 16 "Постройка висит или утоплена";
+    WarnGap "warn_gap" 16 "Щель у пола или потолка: свет пройдёт";
+    CloseGap "act_close_gap" 14 "Прижать плиту к стене: щель закроется";
     // a thing's own history (the card)
     ObjHist "act_objhist" 14 "История вещи: что с ней делали";
     HistShow "act_hist_show" 14 "Показать, какой вещь была после записи";
@@ -1192,6 +1194,18 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
             p.line_segment([pt(-0.95, 0.15), pt(0.3, 0.15)], egui::Stroke::new(w * 1.4, c));
             arrow(pt(0.65, 0.0), pt(0.65, -0.85));
             arrow(pt(0.65, 0.0), pt(0.65, 0.85));
+        }
+        Icon::WarnGap => {
+            // a slab over a wall with light through the joint
+            rect((-0.85, -0.75), (0.85, -0.4));
+            rect((-0.85, -0.15), (-0.45, 0.85));
+            p.line_segment([pt(-0.2, -0.27), pt(0.6, 0.5)], s);
+        }
+        Icon::CloseGap => {
+            rect((-0.85, -0.85), (0.85, -0.5));
+            rect((-0.85, 0.05), (-0.45, 0.85));
+            arrow(pt(0.35, -0.1), pt(0.35, -0.45));
+            arrow(pt(0.35, 0.75), pt(0.35, 0.1));
         }
         Icon::ToolBuild | Icon::BuildRoom => {
             // a wall corner seen from above-front: two courses of blocks

@@ -110,10 +110,17 @@ fn switch(
             }
         }
     }
+    // stacked over a lesson card and the keys it climbs into the middle of a small view, onto the thing the
+    // step is about: during a lesson it waits at the top right
+    let (pivot, at) = if crate::lessons::pointing(&ctx) && bottom < view.bottom() - 10.0 {
+        (egui::Align2::RIGHT_TOP, egui::pos2(view.right() - 10.0, view.top() + 10.0))
+    } else {
+        (egui::Align2::RIGHT_BOTTOM, egui::pos2(view.right() - 10.0, bottom))
+    };
     let card = egui::Area::new(id)
         .order(egui::Order::Middle)
-        .pivot(egui::Align2::RIGHT_BOTTOM)
-        .fixed_pos(egui::pos2(view.right() - 10.0, bottom))
+        .pivot(pivot)
+        .fixed_pos(at)
         .constrain_to(view)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(4)).show(ui, |ui| {

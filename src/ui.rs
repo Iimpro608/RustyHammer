@@ -48,6 +48,7 @@ pub(crate) mod kitbar;
 mod hidden_ui;
 pub(crate) mod keycap;
 pub(crate) mod prop;
+pub(crate) mod form;
 pub(crate) mod explain;
 mod files_win;
 mod start;

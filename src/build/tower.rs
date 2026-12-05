@@ -128,7 +128,10 @@ pub fn reshape(parts: &[Found], group: &str, r: f64, n: usize) -> Result<(Vec<u6
     for f in parts.iter().filter(|f| f.built.group.as_deref() == Some(group)) {
         match &f.built.part {
             Part::Slab(s) if s.kind == "found" => {
-                let e = r + super::plinth::LEDGE;
+                // flush or standing out, as it was: its half-width against the old ring's
+                let half = s.poly.iter().map(|p| p[0]).fold(f64::MIN, f64::max) - s.poly.iter().map(|p| p[0]).fold(f64::MAX, f64::min);
+                let ledge = if (half / 2.0 - rg.r).abs() < 0.5 { 0.0 } else { super::plinth::LEDGE };
+                let e = r + ledge;
                 let mut s = s.clone();
                 s.poly = room::rect(sub2(rg.c, [e, e]), add2(rg.c, [e, e]));
                 remove.push(f.ent);

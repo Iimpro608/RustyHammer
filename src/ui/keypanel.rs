@@ -29,8 +29,10 @@ pub struct Table {
 
 /// What modifiers and keys do inside each tool state, as the tools read them.
 const FRAME: &[(&str, &str)] = &[("Shift", "добавить к выбранному"), ("Ctrl", "убрать из выбранного"), ("{mouse:drag} вправо / влево", "только целиком внутри / всё, что задето")];
-const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или {mouse:right}", "вернуть как было")];
-const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке"), ("Esc или {mouse:right}", "вернуть как было")];
+const CARRY: &[(&str, &str)] = &[("Alt", "выше или ниже"), ("Shift", "только вдоль одной оси"), ("Ctrl", "без привязки к сетке и к соседним"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("Esc или {mouse:right}", "вернуть как было")];
+const ARROW: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке и к соседним"), ("Esc или {mouse:right}", "вернуть как было")];
+const FLY: &[(&str, &str)] = &[("{mouse:rdrag} + W A S D", "оглядеться и лететь, не отпуская"), ("{mouse:wheel}", "ближе или дальше")];
+const GRIP: &[(&str, &str)] = &[("Ctrl", "без привязки к сетке и к соседним"), ("Esc или {mouse:right}", "вернуть как было")];
 const TURN: &[(&str, &str)] = &[("Ctrl", "без шага поворота"), ("Esc или {mouse:right}", "вернуть как было")];
 const BLOCK: &[(&str, &str)] = &[("{mouse:drag} по земле", "основание блока"), ("Alt + мышь вверх-вниз", "высота блока"), ("Esc", "хватит")];
 const BLOCK_DRAG: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: основание стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить кнопку", "поставить блок")];
@@ -57,7 +59,8 @@ const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
 const SELECT: &[(&str, &str)] = &[("{mouse:left}", "выбрать"), ("{mouse:drag} по пустому", "рамка: выбрать много"), ("Shift + {mouse:left}", "добавить или убрать"), ("{mouse:rdrag} + W A S D", "лететь")];
 const SELECTED: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить или убрать"), ("Alt + {mouse:left}", "копия сюда")];
-const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок"), ("[ / ]", "меньше или больше постройки")];
+// the grid keys' row is added below, with the keys as bound and only when they act on a building
+const SELECTED_BLOCKS: &[(&str, &str)] = &[("Shift + {mouse:left}", "добавить блок")];
 
 /// What keys and the mouse do inside tools. The tools read these keys themselves, so the key list in
 /// «Настройки» shows them as they are and does not change them.
@@ -132,13 +135,23 @@ pub fn table(world: &World) -> Table {
     if u.frame.over.is_some() {
         return t("frame", "Рамка", rows(FRAME));
     }
+    // while something is held the view still moves: said in every table of a drag
+    let fly = |mut r: Vec<Row>| {
+        if super::flyhold::on(world) {
+            r.extend(rows(FLY));
+        }
+        r
+    };
     if let Some(d) = u.hd.drag.as_ref() {
         use super::handles::Part;
         return match d.part {
-            Part::Centre | Part::Body => t("carry", "Переносите", rows(CARRY)),
-            Part::Ring | Part::Pitch | Part::Roll => t("turn", "Поворачиваете", rows(TURN)),
-            _ => t("arrow", "Тянете стрелку", rows(ARROW)),
+            Part::Centre | Part::Body => t("carry", "Переносите", fly(rows(CARRY))),
+            Part::Ring | Part::Pitch | Part::Roll => t("turn", "Поворачиваете", fly(rows(TURN))),
+            _ => t("arrow", "Тянете стрелку", fly(rows(ARROW))),
         };
+    }
+    if u.grips.busy() {
+        return t("grip", "Тянете сторону или угол", fly(rows(GRIP)));
     }
     if let Some(chosen) = &u.area_tool {
         let mut r = rows(AREA);
@@ -154,7 +167,7 @@ pub fn table(world: &World) -> Table {
     match &u.tool {
         Tool::Block if u.outline.edit.is_some() => t("outline_edit", "Правка углов", rows(OUTLINE_EDIT)),
         Tool::Block if u.block_shape == "outline" => t("block_points", "Блок по точкам", rows(BLOCK_POINTS)),
-        Tool::Block if u.block.is_some() => t("block_drag", "Рисуете блок", rows(BLOCK_DRAG)),
+        Tool::Block if u.block.is_some() => t("block_drag", "Рисуете блок", fly(rows(BLOCK_DRAG))),
         Tool::Block => t("block", "Блок", rows(BLOCK)),
         Tool::Place(_) => t("place", "Ставите вещь", rows(PLACE)),
         Tool::Light => t("light", "Ставите свет", rows(LIGHT)),

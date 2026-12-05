@@ -2198,13 +2198,12 @@ impl End {
                 if (e + b * s) / cc <= 0.0 {
                     return None;
                 }
-                let step = if free { 1.0 } else { 8.0 };
-                let s = (s / step).round() * step;
+                let s = s.round();
                 if lift {
                     return Some(s.max(8.0));
                 }
                 // a way back against movedir is a way too; none at all is not
-                Some(if s.abs() < step { step.copysign(s) } else { s })
+                Some(if s.abs() < 1.0 { 1.0f64.copysign(s) } else { s })
             }
             EndKind::Turn { o, axis, .. } => {
                 let ax = match axis {
@@ -2695,15 +2694,15 @@ mod tests {
         let h = head("func_door", &kv.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
         let span = slide_span(lo, hi, [0.0, 0.0, 1.0]);
         let e = End { id: 1, c: hi, kind: EndKind::Slide { dir: [0.0, 0.0, 1.0], now: lift_travel(&h, lo, hi), door: Some(span), lift: true } };
-        // a ray across the line at 200 units up
+        // a ray across the line 203 units up: the way goes by whole units
         let v = e.value_at([hi[0] - 500.0, hi[1], hi[2] + 203.0], [1.0, 0.0, 0.0], false).unwrap();
-        assert_eq!(v, 200.0);
+        assert_eq!(v, 203.0);
         for (k, val) in e.keys(&h, v) {
             kv.retain(|x| x.0 != k);
             kv.push((k.into(), val));
         }
         let h2 = head("func_door", &kv.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>());
-        assert_eq!(lift_travel(&h2, lo, hi), 200.0);
+        assert_eq!(lift_travel(&h2, lo, hi), 203.0);
         // a turn dragged past its hinge the other way flips the turn, the angle stays positive
         let (blo, bhi) = (lo, [192.0, 64.0, 16.0]);
         let (o, f) = bridge_hinge(blo, bhi, 0);

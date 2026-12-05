@@ -581,6 +581,7 @@ pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
     }
     match c {
         Cmd::TerrainNew | Cmd::TerrainImage => Some("Рельеф"),
+        Cmd::GroundAdd => Some("Добавить землю"),
         Cmd::ToolDecal => Some("Наклейка"),
         _ => None,
     }
@@ -593,12 +594,12 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
         ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | ToolTerrain |
         ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolLadder | ToolDecal |
         Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
-        GroundMaterial | GroundDelete | GroundLay |
+        GroundMaterial | GroundDelete | GroundLay | GroundAdd |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
         Paste | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
         FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
         ToolSelect | ToolMeasure | ToolFigure | GroundSelect | Build | Focus | Hide | ShowAll | Isolate | Copy | SameModel | InRadius |
-        Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | WorldPanel | LitGame |
+        Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | SkyPick | WorldPanel | LitGame |
         GroupThings | GroupBuild | GroupGround | GroupLight | GroupGame | Legend | Settings | Help | Keys | Palette | Stats |
         Heavy | Limits | OptHidden | OptDetail | OptPortal | OptFade | Problems | History | Checkpoint | Bookmark | Search |
         Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | Markers | Daylight |
@@ -616,7 +617,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
     match a {
         Undo | Redo => !crate::hidden::hide_step(world, matches!(a, Redo)),
         Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
-        Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
+        Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Slot { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
         CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
         Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) | Cut => true,
         Save { path } => path.is_none(),
@@ -629,8 +630,13 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         Tool { name, .. } => !matches!(name.as_str(), "select" | "measure" | "figure"),
         Brush(r) => !matches!(r.op.as_str(), "info" | "text" | "corners" | "select" | "clear" | "grow" | "shrink" | "take_along" |
             "select_named" | "split_mode" | "split" | "cutter_swap" | "join_swap" | "strip_mat" | "ask_cancel" | "hide" | "show" | "show_all"),
-        // choosing ground and the windows' own switches stay here; a new material, removing or laying ground changes the map
-        GroundSel(r) => matches!(r.op.as_str(), "material" | "delete" | "lay") || (matches!(r.op.as_str(), "ask_delete" | "lay_open") && r.on != Some(false)),
+        // choosing ground and the windows' own switches stay here; a new material, removing, laying, sizing or adding
+        // ground and the crossing between tiers change the map
+        GroundSel(r) => {
+            matches!(r.op.as_str(), "material" | "delete" | "lay" | "size" | "link" | "add_own")
+                || (r.op == "add" && !r.dry)
+                || (matches!(r.op.as_str(), "ask_delete" | "lay_open" | "add_open" | "add_mouse") && r.on != Some(false))
+        }
         Water(r) => !matches!(r.op.as_str(), "info" | "select") && !(r.op == "draw" && r.on == Some(false)),
         Shape(r) => !matches!(r.op.as_str(), "info" | "look" | "probe" | "cancel" | "draw_mat" | "pop"),
         Objhist(r) => r.op == "restore",
@@ -680,6 +686,8 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         Action::Decal(r) if !matches!(r.op.as_str(), "info" | "materials") => Some("Наклейка"),
         Action::Disp(r) if !matches!(r.op.as_str(), "" | "info" | "auto" | "shapes" | "path" | "seams") => Some("Рельеф"),
         Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
+        Action::GroundSel(r) if r.op == "add" && !r.dry => Some("Добавить землю"),
+        Action::GroundSel(r) if r.op == "size" => Some("Размер земли"),
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),

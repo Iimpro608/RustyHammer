@@ -11,10 +11,14 @@ pub struct SubMesh {
     pub idx: Vec<u32>,
     /// Material path candidates (relative to materials/, no extension) per skin family.
     pub materials: Vec<Vec<String>>,
+    /// Index into the model's texture table per skin family (what `materials` was found from).
+    pub tex: Vec<usize>,
 }
 
 pub struct ModelData {
     pub meshes: Vec<SubMesh>,
+    /// The texture table: name as stored in the MDL, and material path candidates.
+    pub textures: Vec<(String, Vec<String>)>,
     pub static_prop: bool,
     pub physics_only: bool,
     pub skins: usize,
@@ -110,14 +114,15 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
     let opts = GeometryOptions::default();
     let geo = sm.geometry(&opts).map_err(|e| ModelError::Parse(e.to_string()))?.into_ccw();
     let skins = sm.mdl().skins.len().max(1);
-    let mut per_skin: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut per_skin: Vec<Vec<(usize, Vec<String>)>> = Vec::new();
     for s in 0..skins {
         let o = GeometryOptions { skin: s, ..Default::default() };
         match sm.material_references(&o) {
-            Ok(r) => per_skin.push(r.into_iter().map(|m| m.path_candidates).collect()),
+            Ok(r) => per_skin.push(r.into_iter().map(|m| (m.index, m.path_candidates)).collect()),
             Err(_) => break,
         }
     }
+    let textures = (0..sm.mdl().materials.len()).map(|i| (sm.mdl().materials[i].name.clone(), sm.mdl().material_path_candidates(i).unwrap_or_default())).collect();
 
     let mut meshes = Vec::new();
     let mut tris = 0;
@@ -126,7 +131,7 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
             continue;
         }
         let mut remap = std::collections::HashMap::<u32, u32>::new();
-        let mut m = SubMesh { pos: vec![], nrm: vec![], uv: vec![], idx: vec![], materials: vec![] };
+        let mut m = SubMesh { pos: vec![], nrm: vec![], uv: vec![], idx: vec![], materials: vec![], tex: vec![] };
         for &i in &gm.indices {
             let ni = *remap.entry(i).or_insert_with(|| {
                 let v = &geo.vertices[i as usize];
@@ -139,16 +144,20 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
         }
         tris += m.idx.len() / 3;
         for s in &per_skin {
-            m.materials.push(s.get(mi).cloned().unwrap_or_else(|| gm.material.path_candidates.clone()));
+            let (i, c) = s.get(mi).cloned().unwrap_or_else(|| (gm.material.index, gm.material.path_candidates.clone()));
+            m.materials.push(c);
+            m.tex.push(i);
         }
         if m.materials.is_empty() {
             m.materials.push(gm.material.path_candidates.clone());
+            m.tex.push(gm.material.index);
         }
         meshes.push(m);
     }
     Ok(ModelData {
         card_share: card_share(&meshes),
         meshes,
+        textures,
         static_prop: sm.mdl().header.flags.contains(source_mdl::mdl::ModelFlags::STATIC_PROP),
         physics_only: physics_only(&mdl),
         skins,
@@ -163,7 +172,7 @@ mod tests {
 
     fn mesh(pos: Vec<[f32; 3]>, idx: Vec<u32>) -> SubMesh {
         let n = pos.len();
-        SubMesh { pos, nrm: vec![[0.0, 0.0, 1.0]; n], uv: vec![[0.0, 0.0]; n], idx, materials: vec![] }
+        SubMesh { pos, nrm: vec![[0.0, 0.0, 1.0]; n], uv: vec![[0.0, 0.0]; n], idx, materials: vec![], tex: vec![] }
     }
 
     /// `n` loose quads, each two triangles on four vertices of its own.

@@ -123,10 +123,11 @@ def fresh():
 
 
 def plain_solids(text):
-    """Ids of world solids of 4–12 sides, no displacement and no tool material."""
-    world = text[:text.find('\nentity')] if '\nentity' in text else text
+    """Ids of func_detail solids of 4–12 sides, no displacement and no tool material. Detail never seals the map, so
+    moving one cannot open it to the void; any world block may (a wall piece or the outer shell)."""
+    detail = ''.join(m.group(0) for m in re.finditer(r'\nentity\r?\n\{\r?\n\t"id" "\d+"\r?\n\t"classname" "func_detail".*?\n\}', text, re.S))
     out = []
-    for m in re.finditer(r'\n\tsolid\r?\n\t\{\r?\n\t\t"id" "(\d+)"(.*?)\n\t\}', world, re.S):
+    for m in re.finditer(r'\n\tsolid\r?\n\t\{\r?\n\t\t"id" "(\d+)"(.*?)\n\t\}', detail, re.S):
         body = m.group(2)
         mats = re.findall(r'"material" "([^"]+)"', body)
         # decompiled brushes carry nodraw on their hidden sides; skip only all-tool brushes (clips, triggers, sky)
@@ -148,7 +149,7 @@ def small_blocks(e, ids, want=10):
             continue
         lo, hi = bi['bounds']
         size = [hi[k] - lo[k] for k in range(3)]
-        # a small piece: moving a whole wall would open the map to the void and fail the build for our own doing
+        # a small piece, one a newcomer would pick up and carry
         if all(16 <= s <= 256 for s in size):
             mid = [(lo[k] + hi[k]) / 2 for k in range(3)]
             if any(math.dist(mid, o[1]) < 512 for o in out):
@@ -296,12 +297,15 @@ def walk(src):
         # one block: fly to a plain world brush, click it, carry it by its handle
         text = orig.decode('utf-8', 'replace')
         plain = plain_solids(text)
+        plain_set = set(plain)
         cand = small_blocks(e, plain)
         R['plain_solids'] = [len(plain), len(cand)]
         block = None
         def small(bi):
             b = bi.get('bounds')
-            return bool(bi.get('selected')) and b and b[0] and all(b[1][k] - b[0][k] <= 256 for k in range(3))
+            # and detail, though the click takes what is in front
+            detail = bool(bi.get('ids')) and all(str(i) in plain_set for i in bi['ids'])
+            return bool(bi.get('selected')) and detail and b and b[0] and all(b[1][k] - b[0][k] <= 256 for k in range(3))
 
         for sid, mid, size in cand:
             # from above first; a block under a roof is reached level from one of its sides

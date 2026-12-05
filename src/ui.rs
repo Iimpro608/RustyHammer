@@ -30,7 +30,9 @@ pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
+mod flyhold;
 mod grips;
+mod nudge;
 pub mod guide;
 pub(crate) mod handles;
 pub(crate) mod lift;
@@ -516,7 +518,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, explain::hover.after(actions::run_actions))
         .init_resource::<crate::objhist::GhostModel>()
         .add_systems(Update, (crate::objhist::to_card.after(crate::collab::client::observe_history), crate::objhist::ghost_model.after(crate::objhist::to_card), crate::objhist::draw_ghost))
-        .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, cam_control, hotkeys, handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
+        .add_systems(Update, (fresh_over_ui, typed_before_press, apply_tool_req, ui_requests, flyhold::track, cam_control, hotkeys, nudge::apply.run_if(map_open), handles::update.run_if(map_open), viewport_input.run_if(map_open), extra::run_cmds, modebar::apply).chain().before(actions::run_actions))
         .add_systems(Update, (icon_occlusion, (crate::drop::on_close, close_requests).chain(), sound_tidy).after(actions::run_actions))
         .add_systems(EguiPrimaryContextPass, ui_system.run_if(|s: Res<crate::app::Session>| !s.start))
         .add_systems(EguiPrimaryContextPass, build::overlay.after(ui_system).run_if(|s: Res<crate::app::Session>| !s.start))
@@ -847,7 +849,9 @@ pub(crate) fn cam_control(
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && ui.drag.is_none() && ui.hd.drag.is_none() && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Clip | Tool::Bevel | Tool::Ladder | Tool::Decal) {
+    let holding = ui.drag.is_some() || ui.hd.drag.is_some() || ui.grips.busy() || ui.block.is_some() || ui.cutl.held() || ui.shape.centre.is_some();
+    let held_right = holding && set.move_while_placing;
+    if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && !held_right && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Clip | Tool::Bevel | Tool::Ladder | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
     } else if let Some(r) = ui.extra.rpress.as_mut() {
         r.frames += 1;
@@ -930,6 +934,14 @@ pub(crate) fn cam_control(
                 ui.scatter.radius = (ui.scatter.radius * k).clamp(16.0, 4096.0);
             } else {
                 ui.erase_radius = (ui.erase_radius * k).clamp(16.0, 4096.0);
+            }
+        } else if holding && set.move_while_placing && buttons.pressed(MouseButton::Left) {
+            // during a drag the wheel brings the view nearer or further, toward what is under the pointer
+            let fwd = tf.forward().as_vec3();
+            let to = ui.hit.map(|h| h.0 - tf.translation).filter(|d| d.length() > 1.0);
+            let step = to.map_or(fwd * 64.0, |d| d * 0.15);
+            if notches < 0.0 || to.is_none_or(|d| d.length() > 32.0) {
+                tf.translation += step * notches;
             }
         } else {
             ctl.speed = (ctl.speed * 1.25f32.powf(notches)).clamp(25.0, 20000.0);
@@ -1445,43 +1457,38 @@ fn block_box(world: &World, a: Vec3, b: Vec3, grid: f32, height: f32) -> Option<
     let (sa, sb) = (to_source(a), to_source(b));
     let raw_lo = [sa[0].min(sb[0]) as f64, sa[1].min(sb[1]) as f64];
     let raw_hi = [sa[0].max(sb[0]) as f64, sa[1].max(sb[1]) as f64];
-    let reach = stick_reach(grid);
     let Some(brushes) = world.get_resource::<crate::brushes::Brushes>() else { return Some(((lo, hi), [false; 4])) };
-    // best[k][0]: a plane for the low side of axis k, best[k][1]: for the high side, with its distance
-    let mut best = [[None::<(f64, f64)>; 2]; 2];
-    for (id, i) in &brushes.info {
-        let g = &i.geo;
-        if g.disp || g.tools || i.huge() || !brushes.pickable(*id) {
-            continue;
-        }
-        if g.hi[2] < lo[2] - reach || g.lo[2] > hi[2] + reach {
-            continue;
-        }
+    let ctrl = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight));
+    let mut stuck = [false; 4];
+    if crate::stick::on(world, ctrl) {
+        let reach = crate::stick::reach_in(world, b).unwrap_or_else(|| stick_reach(grid));
+        let planes = crate::stick::around(brushes, lo, hi, &Default::default());
+        let mut caught = Vec::new();
+        // each side on its own, measured from where the pointer put it rather than from the grid line
         for k in 0..2 {
-            let o = 1 - k;
-            if g.hi[o] < raw_lo[o] - reach || g.lo[o] > raw_hi[o] + reach {
-                continue;
-            }
-            for (side, at) in [(0, raw_lo[k]), (1, raw_hi[k])] {
-                for plane in [g.lo[k], g.hi[k]] {
-                    let d = (plane - at).abs();
-                    if d <= reach && best[k][side].is_none_or(|(_, bd)| d < bd) {
-                        best[k][side] = Some((plane, d));
+            for side in 0..2 {
+                let (mut l, mut h) = (lo, hi);
+                if side == 0 {
+                    l[k] = raw_lo[k];
+                } else {
+                    h[k] = raw_hi[k];
+                }
+                let mut sides = [[false; 2]; 3];
+                sides[k][side] = true;
+                if let Some(c) = crate::stick::snap(&planes, l, h, sides, reach, None).1.first() {
+                    if side == 0 {
+                        lo[k] = c.at;
+                    } else {
+                        hi[k] = c.at;
                     }
+                    stuck[k * 2 + side] = true;
+                    caught.push(*c);
                 }
             }
         }
+        crate::stick::show(caught, lo, hi);
     }
-    let mut stuck = [false; 4];
     for k in 0..2 {
-        if let Some((p, _)) = best[k][0] {
-            lo[k] = p.round();
-            stuck[k * 2] = true;
-        }
-        if let Some((p, _)) = best[k][1] {
-            hi[k] = p.round();
-            stuck[k * 2 + 1] = true;
-        }
         if hi[k] - lo[k] < 1.0 {
             return None;
         }
@@ -1805,6 +1812,12 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         (hit, hover)
     };
     world.resource_mut::<UiState>().hit = hit;
+    let esc = keys.just_pressed(KeyCode::Escape);
+    // placing ground by mouse was asked for last: it takes the click before any tool left armed
+    if crate::groundadd::input(world, ray.map(|r| r.1), buttons.just_pressed(MouseButton::Left) && !over_ui, esc, over_ui) {
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
+        return;
+    }
     if crate::water::viewport(world, ray.map(|r| r.1), over_ui, buttons.pressed(MouseButton::Left), buttons.just_pressed(MouseButton::Left)) {
         return;
     }
@@ -1815,7 +1828,6 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
         return;
     }
     let handle = gizmo_busy || world.resource::<UiState>().hd.hover.is_some();
-    let esc = keys.just_pressed(KeyCode::Escape);
     if crate::ui::mech::viewport(world, ray, over_ui, buttons.just_pressed(MouseButton::Left), esc) {
         return;
     }
@@ -1832,6 +1844,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
     let left = (buttons.just_pressed(MouseButton::Left) && !over_ui, buttons.pressed(MouseButton::Left), buttons.just_released(MouseButton::Left));
     if crate::cordon::input(world, pointer, hit.map(|h| h.0), left.0, left.1, left.2, esc) {
         // the label of what is under the cursor would cover the handles; theirs is drawn with them
+        world.resource_mut::<UiState>().overlay.hover = Vec::new();
+        return;
+    }
+    if crate::groundsize::input(world, pointer, ray.map(|r| r.0), left.0, left.1, left.2, esc) {
         world.resource_mut::<UiState>().overlay.hover = Vec::new();
         return;
     }
@@ -1873,8 +1889,15 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     let kit = (!ctrl && kitbar::building()).then(|| crate::kit::step_of(lo, hi)).flatten().map(|g| crate::kit::snap(lo, hi, g, &crate::kit::around(world, lo, hi, &Default::default())));
                     if let Some(h) = &kit {
                         o += h.by;
-                    } else if info.rest_lift > 0.0 {
-                        o.y += crate::ground::flat_rest(world, lo, hi, p.y, &HashSet::new()) - p.y;
+                        crate::stick::clear();
+                    } else {
+                        let free = hit.map_or(Vec3::ZERO, |h| Vec3::new(h.0.x - p.x, 0.0, h.0.z - p.z));
+                        let side = crate::stick::ground_axes(world, ctrl, lo + free, hi + free, free, o);
+                        o += side;
+                        // it rests on whatever is under the place it was pulled to
+                        if info.rest_lift > 0.0 {
+                            o.y += crate::ground::flat_rest(world, lo + side, hi + side, p.y, &HashSet::new()) - p.y;
+                        }
                     }
                     crate::kit::set_last(kit);
                     ghost_origin = Some(o);
@@ -1883,6 +1906,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     }
                 }
             } else if let (Some(p), Some((hp, n))) = (origin, hit) {
+                crate::stick::clear();
                 // grid snap on a wall could move the lamp into it: a wall click keeps the surface point
                 let at = if n.y.abs() < 0.7 { hp } else { p };
                 let up = editor::cast(world, at + n * 1.0, Vec3::Y, &HashSet::new(), false).map(|h| h.t);
@@ -2061,7 +2085,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                 // a new attempt: the reason the last one was refused is no longer news
                 u.round.refused = None;
             }
-            let grid = world.resource::<ViewState>().block_grid();
+            let grid = world.resource::<ViewState>().move_step(ctrl);
             let (start, height, on_brush) = {
                 let u = world.resource::<UiState>();
                 (u.block, u.block_height, u.block_level)
@@ -2128,7 +2152,7 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
                     (u.block_shape_now, u.block_sides, m)
                 };
                 let Some(((lo, hi), _)) = shaped else {
-                    world.resource_mut::<Actions>().last_ui = Some(format!("Блок: основание меньше клетки сетки ({grid} ед.) — протяните его шире"));
+                    world.resource_mut::<Actions>().last_ui = Some(cmds::fill(&format!("Блок не поставлен: основание вышло меньше шага ({} ед.) — зажмите {{mouse:left}} и протяните дальше", crate::names::num(grid as f64, 0))));
                     return;
                 };
                 if world.resource::<UiState>().mech.zone {
@@ -2677,6 +2701,7 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             }
         }
     }
+    crate::stick::draw(&mut gizmos);
     if matches!(ui.tool, Tool::Select | Tool::Move | Tool::Vertex) {
         grips::draw(&mut gizmos, &ui.grips);
     }
@@ -2995,6 +3020,12 @@ fn ui_system(
                         u.toast = Some(("Небо карты включается — несколько секунд вид может идти рывками".into(), std::time::Instant::now()));
                     }
                 }
+                let r = ui.button("Выбрать небо…").on_hover_text("Какое небо у карты: закат, облака, ночь");
+                theme::mark(ui.ctx(), "view:sky_pick", r.rect);
+                if r.clicked() {
+                    u.extra.cmds.push(Cmd::SkyPick);
+                    ui.close();
+                }
                 theme::section(ui, "На виде");
                 // the same states as the switches on the top bar; marks carry the state for the checks
                 let menu_flag = |ui: &mut egui::Ui, on: bool, text: &str, code: &str, cmd: Cmd, cmds_out: &mut Vec<Cmd>| {
@@ -3073,7 +3104,7 @@ fn ui_system(
             let note = if unrecorded { "правки не записаны".to_string() } else { start::saved_note(dirty, ready, &session) };
             let note_w = ui.painter().layout_no_wrap(note.clone(), egui::FontId::proportional(12.0), theme::TEXT_FAINT).size().x;
             let seg_w = theme::segmented_width(ui, &modes) + 6.0;
-            let step_text = crate::names::num(view.grid as f64, if view.grid < 1.0 { 2 } else { 0 });
+            let step_text = format!("шаг {}", crate::names::num(view.block_grid() as f64, 0));
             let step_w = ui.painter().layout_no_wrap(step_text.clone(), egui::FontId::proportional(12.0), theme::TEXT).size().x + 10.0;
             const B: f32 = 28.0;
             let gap = 2.0;
@@ -3217,16 +3248,15 @@ fn ui_system(
                 let even = crate::daylight::even_now(&env, &lit);
                 let top2d = u.extra.ortho.get(ortho::Axis::Top).on;
                 let snap_tip = format!(
-                    "Привязка к сетке: {} — шаг {} ед. ({}). [ и ] — мельче и крупнее; Ctrl при перетаскивании — без привязки",
+                    "Привязка к сетке: {} — {}. Всё двигается и меняет размер на столько за шаг. [ и ] — мельче и крупнее; Ctrl при перетаскивании — по 1 ед.; стрелки и Page Up / Page Down сдвигают выбранное на шаг",
                     if view.snap { "включена" } else { "выключена" },
-                    step_text,
-                    crate::names::num(view.grid as f64 / tools::UNITS_PER_M as f64, 2) + " м"
+                    view.step_words(),
                 );
                 let flags: [(&str, Icon, bool, String, Cmd); 6] = [
                     ("top", Icon::View2dTop, top2d, cmds::tip(Cmd::ViewTop, s), Cmd::ViewTop),
                     ("markers", Icon::ViewMarkers, s.markers, "Значки сущностей над видом: свет, звук, точки появления".into(), Cmd::Markers),
                     ("terrain", Icon::ViewTerrain, terrain_on, "Участки рельефа: границы кусков земли".into(), Cmd::TerrainView),
-                    ("even", Icon::GroupLight, even, if even { "Править при свете: карта освещена ровно, всё видно. Нажмите — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Нажмите — править при ровном свете, всё видно".into() }, Cmd::Daylight),
+                    ("even", Icon::Daylight, even, if even { "Править при свете: карта освещена ровно, всё видно. Нажмите — как в игре: свет, ночь и небо самой карты".into() } else { "Сейчас — как в игре. Нажмите — править при ровном свете, всё видно".into() }, Cmd::Daylight),
                     ("snap", Icon::Snap, view.snap, snap_tip, Cmd::Snap),
                     ("grid", Icon::ViewGrid, s.ground_grid, "Сетка на земле: линии через равные метры и край карты с её размером".into(), Cmd::GroundGrid),
                 ];
@@ -3518,7 +3548,7 @@ fn ui_system(
         let props = if has_sel { format!("Свойства · {}", sel.ids.len()) } else { "Свойства".into() };
         if view.mode == crate::modes::Mode::Opt {
             let cur = if u.tab == Tab::Opt { 0 } else { 1 };
-            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Stats, "Оптимизация", "Что нагружает карту и лимиты"), (Icon::Select, &props, "Карточка выбранного")], cur) {
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Heavy, "Оптимизация", "Что нагружает карту и лимиты"), (Icon::Props, &props, "Карточка выбранного")], cur) {
                 u.tab = [Tab::Opt, Tab::Props][k];
             }
         } else {
@@ -3530,7 +3560,7 @@ fn ui_system(
                 Tab::Props | Tab::Opt => 1,
                 Tab::World => 2,
             };
-            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Select, &props, "Карточка выбранного"), (Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
+            if let Some(k) = theme::segmented(ui, &u.icons, &[(Icon::Place, "Вещи", "Каталог и то, что стоит на карте"), (Icon::Props, &props, "Карточка выбранного"), (Icon::World, "Мир", "Ночь, луна, туман и небо всей карты")], cur) {
                 u.tab = [Tab::Browser, Tab::Props, Tab::World][k];
             }
         }
@@ -3756,6 +3786,7 @@ fn ui_system(
             brush: brush_view,
         };
         handles::paint(&ctx, &mut u.hd, zoom, view_rect);
+        crate::stick::paint(&ctx);
         if matches!(u.tool, Tool::Select | Tool::Move | Tool::Vertex) && !u.hd.dragging() {
             grips::paint(&ctx, &u.grips, zoom, view_rect);
         }
@@ -4209,6 +4240,7 @@ fn ui_system(
         actions.ui_report["block"] = serde_json::json!({"box": u.block_box, "stuck": u.block_stuck, "material": u.block_material, "height": u.block_height, "shape": u.block_shape,
             "round": {"why": u.round.why, "refused": u.round.refused.as_ref().filter(|r| r.1.elapsed().as_secs_f32() < crate::ui::lift::REFUSED_SECS).map(|r| r.0.clone()), "sides": u.round.sides, "arc": u.round.arc, "rings": u.round.rings, "pipe_wall": u.round.pipe_wall, "dome_wall": u.round.dome_wall, "dome_tall": u.round.dome_tall}});
         actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.as_ref().map(|d| serde_json::json!({"dist": d.dist, "off": [d.off.x, d.off.y, d.off.z], "refused": d.refused.clone()})));
+        actions.ui_report["stick"] = crate::stick::report();
         actions.ui_report["copy_stays"] = crate::kit::stay_json();
         actions.ui_report["lift"] = u.lift.json(&u.tool, u.block_height);
         actions.ui_report["ghost"] = serde_json::json!(u.ghost_origin.map(to_source));

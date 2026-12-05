@@ -351,6 +351,10 @@ impl Item {
 /// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
 /// scrolling while any of them fits.
 const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
+/// How far left of the middle of the view the open column ends at most, and the share of the view's width it
+/// takes at most: past that it sets its lines lower, then scrolls.
+const MID_CLEAR: f32 = 24.0;
+const WIDE: f32 = 0.36;
 
 /// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
 /// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
@@ -481,6 +485,18 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         (all.clone(), Vec::new())
     };
     let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
+    // a tool of the group in hand: the column folds to that tool's line and opens again while the pointer is on
+    // it or on the tile, or a lesson step points at a tool of the group
+    let held_here = holding(tool, mode).filter(|h| h.group == open);
+    let near = |r: Option<egui::Rect>| r.zip(ctx.pointer_hover_pos()).is_some_and(|(r, p)| r.expand(6.0).contains(p));
+    // a drag begun in the view does not open it on its way past; a press begun on it keeps it as it is
+    let free = !ctx.input(|i| i.pointer.any_down()) || ctx.egui_is_using_pointer();
+    let peek = free && (near(ctx.memory(|m| m.area_rect(egui::Id::new("tool_group_row")))) || near(Some(tile)));
+    let folded = held_here.filter(|_| !peek && !all.iter().any(|d| crate::lessons::points_at(ctx, &format!("tool:{}", d.label))));
+    let shown: Vec<&ToolDef> = match folded {
+        Some(h) => vec![h],
+        None => shown,
+    };
     let mut items: Vec<Item> = Vec::new();
     for (i, d) in shown.iter().enumerate() {
         if shown.len() >= SPLIT_MIN && i > 0 && SPLITS.contains(&d.id) {
@@ -489,7 +505,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
         items.push(Item::Tool(*d));
     }
     const MORE: &str = "Остальные";
-    if !back.is_empty() && !g.more {
+    if !back.is_empty() && !g.more && folded.is_none() {
         items.push(Item::More);
     }
     // one width for every line: the longest name, its icon and the room of its key
@@ -520,8 +536,11 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
             r.filter(|r| shown && r.left() < left + col_w && r.top() > work.top() + LINE_H * 4.0)
         })
         .fold(work.bottom(), |b, r| b.min(r.top() - 4.0));
-    // the room over the 3D view, and from the top bar down to the status line or the cards
-    let room_w = work.right().min(right) - left - 4.0 - 2.0 * PAD;
+    // the room over the 3D view, and from the top bar down to the status line or the cards; the middle of the
+    // view stays clear, where the work is aimed and clicked
+    let view = theme::view_rect();
+    let mid = view.center().x - MID_CLEAR;
+    let room_w = (work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD).min(view.width() * WIDE);
     let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
     // past three columns it reads as a sheet rather than a list: it scrolls instead
     let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;

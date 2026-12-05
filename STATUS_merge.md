@@ -1,4 +1,4 @@
-# 2026-12-05 утро: шесть веток (seams, modelfind, step, slots, plinth, tiers) — ворота, ПУБЛИКАЦИЯ: см. конец раздела
+# 2026-12-05 утро: шесть веток (seams, modelfind, step, slots, plinth, tiers) опубликованы — `20261205-064008-1e1e185`
 
 Голова `batch-next2` = `batch-next3` = 7866df6. Код = cf5eac3 (после него только две правки проверок).
 `integration` не двигал (8fb574c). Сводящий теперь один — этот; `wfedit-next3` — та же голова.
@@ -43,12 +43,14 @@ newmap_modelfind (см. ниже).
 - серверная полоса 1280×800 (после остальных, одной полосой): server_basic 80, editors 18, textfit 27,
   ui 44/44/43, content 31, content_eds 36; collab_basic 51, collab_all 41, collab_blocks 38, collab_ui 34,
   room_content 7, content_textfit 20; newmap_startlayout 1.0 82 / 1.5 73.
+Опубликовано: 20261205-064008-1e1e185 (prev.txt = 20261205-033132-c44493f), publish_dev из wfedit-next2,
+TargetDir target-next3. integration не двигал. Установлена по-прежнему 0.9.1.
 Итог: всё зелёное (с повторами выше: prefab — стенд, smoke_open — стенд, modelfind 1.5 и step_one 1.5 —
 проверки). Красного от продукта нет.
 Не покрыто: отказ зрителю при нажатии на ручку размера земли — настоящим вводом не проверялся (классификация
 команд — юнит-тест; серверные проверки землю «Новой карты» не трогают).
 
-Дальше: (если не опубликовано) дожать серверную полосу и startlayout → publish_dev → слить `panels` 05042fb
+Дальше: слить `panels` 05042fb
 (в ней уже 8fb574c и 44a57ea; перевести её 4 строки) → cargo test, ux_column и text_fit ×3, все уроки в
 «Простом», потом в «Полном» → publish_dev → релиз 0.9.2 (порядок релиза — в разделе ниже).
 

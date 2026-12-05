@@ -31,7 +31,7 @@ pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
-mod flyhold;
+pub(crate) mod flyhold;
 mod grips;
 mod nudge;
 pub mod guide;
@@ -843,13 +843,14 @@ pub(crate) fn cam_control(
     pointer: Res<crate::input::Pointer>,
     mut cam: Query<&mut Transform, With<MainCam>>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    build: Option<Res<crate::build::BuildUi>>,
 ) {
     let Ok(mut tf) = cam.single_mut() else { return };
     let looking = buttons.pressed(MouseButton::Right);
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    let holding = ui.drag.is_some() || ui.hd.drag.is_some() || ui.grips.busy() || ui.block.is_some() || ui.cutl.held() || ui.shape.centre.is_some();
+    let holding = ui.drag.is_some() || ui.hd.drag.is_some() || ui.grips.busy() || ui.block.is_some() || ui.cutl.held() || ui.shape.centre.is_some() || (ui.tool == Tool::Build && build.is_some_and(|b| b.held())) || ui.decal.held();
     let held_right = holding && set.move_while_placing;
     if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && !held_right && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Clip | Tool::Bevel | Tool::Ladder | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });

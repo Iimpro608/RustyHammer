@@ -302,7 +302,7 @@ pub struct BuildUi {
     /// «Полный» mode: the card shows exact numbers.
     pub expert: bool,
     sel_press: Option<Vec2>,
-    rmb_press: Option<Vec2>,
+    rmb_spent: bool,
     ghost_key: String,
     last_release: Option<(std::time::Instant, Vec2)>,
     /// Each kind with walls keeps its own numbers: a thick tower does not make the next wall thick.
@@ -459,7 +459,7 @@ impl Default for BuildUi {
             ends: None,
             expert: false,
             sel_press: None,
-            rmb_press: None,
+            rmb_spent: false,
             ghost_key: String::new(),
             last_release: None,
             shapes: HashMap::new(),
@@ -469,6 +469,11 @@ impl Default for BuildUi {
 }
 
 impl BuildUi {
+    /// A drag under the left button: a wall or an area being pulled, a wall top or a part being moved.
+    pub fn held(&self) -> bool {
+        self.draw.as_ref().is_some_and(|d| d.press.is_some()) || self.grab.is_some() || self.egrab.is_some() || self.slide.is_some() || self.roof_slide.is_some() || self.hatch_slide.is_some() || self.plain.slide.is_some()
+    }
+
     /// Esc: drops the chain being drawn. False when there was nothing to drop.
     pub fn back(&mut self) -> bool {
         if let Some(h) = self.alt_hold.take() {
@@ -3063,28 +3068,31 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, ty
         u.roof_slide = None;
         u.hatch_slide = None;
     }
-    // right button: a click drops the chain, a press during a drag drops the drag
+    // Right button held and moved turns the view and leaves the chain and the drag as they are. A plain click
+    // steps back like Esc; with nothing to step back from it leaves the tool. With «Двигаться, пока ставишь»
+    // off a press drops a drag at once, as it used to.
+    // Slides have their own right-button cancel; a click that dropped a drag is spent and steps back no further.
     if buttons.just_pressed(MouseButton::Right) {
-        let held = world.resource::<BuildUi>().draw.as_ref().is_some_and(|d| d.press.is_some()) || world.resource::<BuildUi>().grab.is_some() || world.resource::<BuildUi>().egrab.is_some();
-        let mut u = world.resource_mut::<BuildUi>();
-        if held {
-            u.draw = None;
-            u.grab = None;
-            if u.egrab.take().is_some() {
-                u.ghost_key.clear();
-                u.error = None;
-            }
-            u.rmb_press = None;
-        } else {
-            u.rmb_press = ray.map(|r| r.0);
-        }
+        world.resource_mut::<BuildUi>().rmb_spent = false;
     }
-    if buttons.just_released(MouseButton::Right) {
-        let p0 = world.resource_mut::<BuildUi>().rmb_press.take();
-        if let (Some(p0), Some((p1, _))) = (p0, ray) {
-            if p0.distance(p1) < 5.0 {
-                world.resource_mut::<BuildUi>().draw = None;
-            }
+    let drop_held = world.resource::<BuildUi>().held() && !crate::ui::flyhold::on(world) && buttons.just_pressed(MouseButton::Right);
+    let click = !drop_held && !typing && crate::ui::flyhold::clicked() && !over_ui && !std::mem::take(&mut world.resource_mut::<BuildUi>().rmb_spent);
+    if drop_held || (click && world.resource::<BuildUi>().held()) {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.draw = None;
+        u.grab = None;
+        if u.egrab.take().is_some() {
+            u.ghost_key.clear();
+            u.error = None;
+        }
+        u.rmb_spent = drop_held;
+    } else if click {
+        let mut u = world.resource_mut::<BuildUi>();
+        u.error = None;
+        if !u.back() {
+            world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Select;
+            clear_ghost(world);
+            return;
         }
     }
     ensure_mats(world);
@@ -4591,7 +4599,7 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
         u.hint = match &draw {
             None => format!("{{mouse:drag}} по земле — стена · {{mouse:left}} — начать цепочку · зажмите Alt и ведите мышь вверх-вниз — высота стены ({tall}) · Esc — выйти"),
             Some(d) if d.press.is_some() => "отпустите — поставить · {mouse:right} — отмена · Ctrl — без привязки · зажмите Alt и ведите мышь — высота".into(),
-            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · зажмите Alt и ведите мышь — высота · Esc — отмена".into(),
+            Some(_) => "{mouse:left} — следующий угол · {mouse:double} или Enter — хватит · {mouse:rdrag} — оглядеться, цепочка останется · зажмите Alt и ведите мышь — высота · Esc — отмена".into(),
         };
         alt_words(&mut u);
     }
@@ -4832,7 +4840,7 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         } else if hot.is_some() {
             "{mouse:drag} по стрелке — сдвинуть стену вместе с комнатой".into()
         } else if let Some(d) = &draw {
-            if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · Esc — отмена".into() }
+            if d.press.is_some() { "отпустите — поставить · {mouse:right} — отмена".into() } else { "{mouse:left} — второй угол · {mouse:rdrag} — оглядеться, угол останется · Esc — отмена".into() }
         } else if kind == Kind::Room {
             format!("{{mouse:drag}} по земле — комната · стрелки на стенах — сдвинуть стену · зажмите Alt и ведите мышь вверх-вниз — высота стен ({}) · Esc — выйти", crate::ui::lift::words(u.height as f32))
         } else if kind == Kind::Found {

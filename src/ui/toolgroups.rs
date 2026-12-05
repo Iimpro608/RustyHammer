@@ -365,10 +365,11 @@ impl Item {
 /// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
 /// scrolling while any of them fits.
 const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
-/// How far left of the middle of the view the open column ends at most, and the share of the view's width it
-/// takes at most: past that it sets its lines lower, then scrolls.
+/// How far left of the middle of the view the open column ends at most: past that it sets its lines lower, then
+/// scrolls.
 const MID_CLEAR: f32 = 24.0;
-const WIDE: f32 = 0.36;
+/// The share of the view's height a long group keeps to by spreading into more columns, while they fit.
+const TALL: f32 = 0.6;
 
 /// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
 /// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
@@ -574,7 +575,7 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // view stays clear, where the work is aimed and clicked
     let view = theme::view_rect();
     let mid = view.center().x - MID_CLEAR;
-    let room_w = (work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD).min(view.width() * WIDE);
+    let room_w = work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD;
     // past three columns it reads as a sheet rather than a list: it scrolls instead
     let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
     let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
@@ -586,11 +587,15 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_GIVE_WAY), give_way));
     let low = low_with(give_way);
     let room_h = room_at(low);
-    // more columns first, then lower lines; it scrolls only when neither is enough
-    let (cols, lh) = LINE_HS
-        .iter()
-        .flat_map(|&lh| (1..=fit).map(move |n| (n, lh)))
-        .map(|(n, lh)| (columns(&items, n, lh), lh))
+    // a long group in one column runs down the whole left of the view, over the work: while more columns fit left of
+    // the middle it spreads into them and keeps to the upper part of the view
+    let short_h = room_h.min(view.height() * TALL);
+    let long = tallest(&columns(&items, 1, LINE_H), LINE_H) > short_h;
+    let spread = (2..=fit).filter(|_| long).map(|n| (columns(&items, n, LINE_H), LINE_H)).find(|(c, lh)| tallest(c, *lh) <= short_h);
+    // otherwise more columns first, then lower lines; it scrolls only when neither is enough
+    let (cols, lh) = spread
+        .into_iter()
+        .chain(LINE_HS.iter().flat_map(|&lh| (1..=fit).map(move |n| (n, lh))).map(|(n, lh)| (columns(&items, n, lh), lh)))
         .find(|(c, lh)| tallest(c, *lh) <= room_h)
         .unwrap_or_else(|| (columns(&items, fit, LINE_HS[LINE_HS.len() - 1]), LINE_HS[LINE_HS.len() - 1]));
     let body_h = tallest(&cols, lh);

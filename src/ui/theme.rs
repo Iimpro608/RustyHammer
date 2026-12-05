@@ -314,34 +314,36 @@ pub fn lesson_offset(ctx: &egui::Context, key: egui::Id, area: egui::ScrollArea)
 }
 
 /// A scrolled body (marks from `from` on, `shown` the part on screen at `offset`, `content` tall) holding the
-/// button a lesson step names: scrolled to it on the next frame. Until then its mark is cut to what is on screen, or dropped when
-/// none of it is: the step must not ring an empty spot, and a check must not press one.
+/// button a lesson step names: scrolled to it on the next frame. Until then `seen:<name>` holds the part on
+/// screen and `hidden:<name>` says none of it is, so the step does not ring an empty spot.
 pub fn lesson_sight(ctx: &egui::Context, key: egui::Id, from: usize, shown: Rect, offset: f32, content: f32) {
     if !crate::lessons::pointing(ctx) {
         return;
     }
     let made: Vec<Mark> = ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects"))).and_then(|v| v.get(from..).map(|s| s.to_vec())).unwrap_or_default();
     let mut to = None;
-    let mut kept = Vec::with_capacity(made.len());
-    for (n, r, z) in made {
+    for (n, r, _) in made {
         if shown.contains_rect(r) || !crate::lessons::points_at(ctx, &n) {
-            kept.push((n, r, z));
             continue;
         }
         to.get_or_insert(offset + r.center().y - shown.center().y);
+        // the marks themselves stay whole: checks scroll by them
         let seen = r.intersect(shown);
         if seen.is_positive() {
-            kept.push((n, seen, z));
+            mark(ctx, format!("seen:{n}"), seen);
+        } else {
+            mark(ctx, format!("hidden:{n}"), shown);
         }
     }
-    ctx.data_mut(|d| {
-        let all = d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects"));
-        all.truncate(from);
-        all.extend(kept);
-    });
-    // a button the body cannot bring wholly into sight (scrolled to its end already) is not asked for again
-    if let Some(y) = to.map(|y: f32| y.min(content - shown.height()).max(0.0)).filter(|y| (y - offset).abs() > 1.0) {
-        ctx.data_mut(|d| d.insert_temp(key.with("lesson_to"), y));
+    // once per step: after that the body is the user's to scroll, and a step naming two buttons far apart
+    // would otherwise pull it back to the first one every frame
+    let names = crate::lessons::pointed(ctx);
+    let done = ctx.data(|d| d.get_temp::<Vec<String>>(key.with("lesson_seen"))).is_some_and(|n| n == names);
+    if let Some(y) = to.filter(|_| !done).map(|y: f32| y.min(content - shown.height()).max(0.0)) {
+        ctx.data_mut(|d| {
+            d.insert_temp(key.with("lesson_to"), y);
+            d.insert_temp(key.with("lesson_seen"), names);
+        });
         ctx.request_repaint();
     }
 }

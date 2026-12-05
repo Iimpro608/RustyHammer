@@ -332,6 +332,10 @@ icon_table! {
     OptAreaRemove "opt_area_remove" 16 "Убрать область сборки (карта остаётся)";
     OptAreaAll "opt_area_all" 16 "Собирать всю карту, а не только области";
     BuildNav "act_build_nav" 16 "Собрать навигацию: пути для ботов и NPC вместе с картой";
+    BuildDraft "build_draft" 16 "Черновик: быстрая сборка, только посмотреть";
+    BuildArea "build_area" 16 "Область: собрать часть карты вокруг камеры или выбранного";
+    BuildFull "build_full" 16 "Полная сборка: настоящий свет и тени, можно отдавать";
+    BuildAfter "build_after" 16 "После сборки: карта в игру";
     KeysNow "ui_keys_now" 14 "Клавиши сейчас: что работает у этого инструмента";
     // terrain and water
     KindTerrain "kind_terrain" 14 "Рельеф: земля карты";

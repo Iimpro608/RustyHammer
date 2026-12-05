@@ -2542,10 +2542,10 @@ pub fn system(
     if l.fitted != Some((li, si)) && settled {
         if let Some(g) = ghost_at(&ctx) {
             let c = r.response.rect;
-            let mut free = view.shrink(12.0);
-            if c.intersects(free) && c.top() - 8.0 - free.top() > free.height() * 0.4 {
-                free.max.y = c.top() - 8.0;
-            }
+            // the card and the tool cards over the view («Дорога по точкам», «Создать воду») are taken out of it;
+            // the largest part left is where the picture goes
+            let over: Vec<egui::Rect> = std::iter::once(c).chain(["shape:card", "water:card"].iter().filter_map(|k| u.extra.marks.get(*k).copied())).collect();
+            let free = free_part(view.shrink(12.0), &over);
             if free.contains_rect(g) {
                 l.fitted = Some((li, si));
             } else {
@@ -2661,6 +2661,29 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
 }
 
 const GHOST_AT: &str = "wf_lesson_ghost_at";
+
+/// The largest rectangle of `view` clear of every rect of `over`: each one cuts the free parts it lies on into
+/// the strips above, below, left and right of it.
+fn free_part(view: egui::Rect, over: &[egui::Rect]) -> egui::Rect {
+    let mut parts = vec![view];
+    for o in over.iter().map(|o| o.expand(8.0)) {
+        let mut next = Vec::new();
+        for p in parts {
+            if !p.intersects(o) {
+                next.push(p);
+                continue;
+            }
+            next.extend([
+                egui::Rect::from_min_max(p.min, egui::pos2(p.max.x, o.min.y)),
+                egui::Rect::from_min_max(egui::pos2(p.min.x, o.max.y), p.max),
+                egui::Rect::from_min_max(p.min, egui::pos2(o.min.x, p.max.y)),
+                egui::Rect::from_min_max(egui::pos2(o.max.x, p.min.y), p.max),
+            ].into_iter().filter(|r| r.width() >= 60.0 && r.height() >= 60.0));
+        }
+        parts = next;
+    }
+    parts.into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).unwrap_or(view)
+}
 
 /// Where the step's picture lay on screen last frame, while a lesson draws one.
 pub fn ghost_at(ctx: &egui::Context) -> Option<egui::Rect> {
@@ -2975,6 +2998,16 @@ pub type ProgressMap = BTreeMap<String, Progress>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_goes_to_the_largest_part_left_by_the_cards() {
+        let r = |a: f32, b: f32, c: f32, d: f32| egui::Rect::from_min_max(egui::pos2(a, b), egui::pos2(c, d));
+        let view = r(0.0, 0.0, 600.0, 600.0);
+        // a tool card along the top and the lesson card in the bottom left: the strip right of the lesson card
+        let free = free_part(view, &[r(40.0, 20.0, 560.0, 300.0), r(10.0, 400.0, 380.0, 590.0)]);
+        assert_eq!(free, r(388.0, 308.0, 600.0, 600.0));
+        assert_eq!(free_part(view, &[]), view);
+    }
 
     #[test]
     fn the_next_lesson_saves_a_lesson_map_without_asking_and_waits_for_its_own() {

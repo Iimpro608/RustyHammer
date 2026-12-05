@@ -831,6 +831,10 @@ fn refresh(world: &mut World) {
     library::reload();
     let Some(vfs) = world.get_resource::<Lib>().map(|l| l.vfs.clone()) else { return };
     vfs.set_library(library::mounted());
+    // a sky drawn before its faces came stays blank until built again
+    if arrived.iter().any(|f| f.starts_with("materials/skybox/")) {
+        crate::env::reload_sky(world);
+    }
     let Some(r) = world.get_resource::<Editor>().map(|e| crate::content::refs(&e.doc)) else { return };
     let pending = pending_paths(world.resource::<Xfer>());
     let touches = |files: &[String]| files.iter().any(|f| arrived.contains(f));
@@ -855,6 +859,14 @@ fn refresh(world: &mut World) {
             if !solids.is_empty() {
                 crate::brushes::changed(world, &solids);
             }
+        }
+        // a model part painted with it, a decal or an overlay: drawn again with the file that came
+        let points: Vec<u64> = {
+            let ed = world.resource::<Editor>();
+            ids.iter().copied().filter(|id| ed.doc.is_point(*id)).collect()
+        };
+        if !points.is_empty() {
+            respawn(world, &points);
         }
     }
     for (m, ids) in &r.models {

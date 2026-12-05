@@ -4302,7 +4302,6 @@ fn ui_system(
             "variants": u.extra.variants.iter().map(|v| v.name.clone()).collect::<Vec<_>>(),
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
-        actions.ui_report["grip_drag"] = serde_json::json!(u.grips.drag.is_some());
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();

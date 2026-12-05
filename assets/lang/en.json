@@ -8738,6 +8738,7 @@
 "размер круга, сторону, точку": "circle size, a side, a point",
 "убрать набросок": "remove the sketch",
 "убрать проём": "remove the opening",
+"поправить проём": "adjust the opening",
 "убрать отверстие": "remove the hole",
 "Убрать набросок, ничего не вырезая, и нарисовать другой": "Remove the sketch without cutting and draw another",
 "{mouse:drag} — двигать всю форму": "{mouse:drag} — move the whole shape",

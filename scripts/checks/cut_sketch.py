@@ -31,6 +31,28 @@ TAG = 'cut_sketch' + ('' if SCALE == '1.0' else '_' + SCALE.replace('.', '')) + 
 BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
+def press(e, name, frames=8):
+    """A button of the tool's options or of the card, scrolled into sight with the wheel first, as a hand would:
+    at the larger scales they run below the window, and on a short window the options scroll by themselves
+    above the selection's card."""
+    strip = name.startswith(('tool:', 'group:'))
+    opts = name.startswith(('hole:', 'shape:', 'measure:'))
+    for _ in range(14):
+        try:
+            r = e.wait_rect(name, 4)
+        except RuntimeError:
+            r = None
+        card = e.rect('card:view')
+        bottom = card[1] if opts and card and r and r[1] < card[1] + 400 else 735
+        if r and r[1] >= 70 and r[3] <= bottom:
+            break
+        down = not r or r[3] > bottom
+        view = e.rect('view')
+        x = (r[0] + r[2]) / 2 if r else (60 if strip else view[2] + 40 if view else 1100)
+        y = bottom - 15 if opts and bottom < 735 else 400
+        e.inp({'move': [x, y]}, {'wait': 2}, {'wheel': -1 if down else 1}, {'wait': 4}, frames=4)
+    e.click(name, frames=frames)
+
 def cam(e, pos, ang):
     """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
     looks at is in the middle of the view the side panel leaves, not under the panel."""
@@ -43,11 +65,13 @@ def cam(e, pos, ang):
     if not view or BACK == 0.0:
         return
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
-    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
-    if not a or not b or abs(b[0] - a[0]) < 1:
+    a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
+    if not a or not b or not c or abs(b[0] - a[0]) < 1 or abs(c[1] - a[1]) < 1:
         return
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
-    e.call(cmd='camera', pos=[at[k] - right[k] * slide for k in range(3)], ang=ang)
+    # a little above the middle: the bars over the bottom of a short view stand high at these scales
+    lift = (view[1] + (view[3] - view[1]) * 0.4 - a[1]) / ((c[1] - a[1]) / 100)
+    e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
 def px(e, *pts):
@@ -141,7 +165,7 @@ try:
     e.settle(4)
     click3(e, (72, -32, 136))
     check(picked(e) == [W1], f'a click picks the first wall: {picked(e)}')
-    e.click('brush:hole', frames=8)
+    press(e, 'brush:hole', frames=8)
     drag3(e, (0, -32, 96), (32, -32, 96))
     s = sk(e)
     o0 = s.get('outline')
@@ -173,12 +197,12 @@ try:
     e.key('R', frames=8)
     check(ui(e).get('tool_row') == 'tool.measure', f'R takes the ruler: {ui(e).get("tool_row")}')
     if not e.rect('tool:Проём / вырез'):
-        e.click('group:build', frames=6)
+        press(e, 'group:build', frames=6)
     # another tool of «Строить» first, so the tile itself has to bring the hole back
-    e.click('tool:Стена', frames=8)
+    press(e, 'tool:Стена', frames=8)
     check(ui(e).get('tool_row') == 'build.wall', f'«Стена» in hand: {ui(e).get("tool_row")}')
     check(e.rect('tool:Отверстие') == e.rect('tool:Проём / вырез'), 'the old tile name «Отверстие» marks the merged tile')
-    e.click('tool:Проём / вырез', frames=8)
+    press(e, 'tool:Проём / вырез', frames=8)
     check(ui(e).get('tool_row') == 'tool.hole', f'«Проём / вырез» brings back the way used last: {ui(e).get("tool_row")}')
     unchanged(e, o0, 'the ruler taken and the tool taken back')
     check(e.status()['undo'] == u0 and text(e, W1) == t1, 'nothing was cut by any of it')
@@ -212,8 +236,8 @@ try:
     e.settle(4)
     click3(e, (460, -32, 170))
     check(picked(e) == [W2], f'a click picks the second wall: {picked(e)}')
-    e.click('brush:shapecut', frames=8)
-    e.click('shape:kind:points', frames=6)
+    press(e, 'brush:shapecut', frames=8)
+    press(e, 'shape:kind:points', frames=6)
     P = [(330, -32, 40), (440, -32, 40), (440, -32, 150), (330, -32, 150)]
     for p in P:
         click3(e, p, frames=6)
@@ -229,8 +253,11 @@ try:
     check(len(o) == 5, f'a press on a line puts a fifth point there and drags it: {len(o)}')
     q = px(e, (385, -32, 24))[0]
     e.inp({'move': [q[0] + 3, q[1]]}, {'wait': 3}, {'move': q}, {'wait': 4}, frames=4)
-    check((sk(e).get('hot') or '').startswith('point:'), f'the point is under the mouse: {sk(e).get("hot")}')
-    e.key('Delete', frames=6)
+    on_point = (sk(e).get('hot') or '').startswith('point:')
+    check(on_point, f'the point is under the mouse: {sk(e).get("hot")}')
+    # with no point under the mouse Delete would take the block itself, and the rest would test nothing
+    if on_point:
+        e.key('Delete', frames=6)
     o5 = sk(e).get('outline') or []
     check(same(o5, o4) and sk(e).get('brush') == W2 and text(e, W2) is not None, f'Delete takes that very point away, not the block: {o5} vs {o4}')
     e.inp({'move': q}, {'press': 'right'}, {'drag': {'to': [q[0] - 100, q[1] + 20], 'frames': 10}}, {'release': 'right'}, frames=6)
@@ -259,7 +286,7 @@ try:
     e.key('Escape')
     e.call(cmd='tool', name='shapecut')
     e.settle(6)
-    e.click('shape:kind:points', frames=6)
+    press(e, 'shape:kind:points', frames=6)
     for p in [(-480, -32, 40), (-300, -32, 150), (-300, -32, 40), (-480, -32, 150)]:
         click3(e, p, frames=6)
     e.key('Enter', frames=8)
@@ -305,9 +332,9 @@ try:
     strip = lambda t: re.sub(r'"(mapversion|timestamp)" "[^"]*"', '', t)
     check(strip(after) == strip(before), f'saved with two measurements the map is the same as before them ({len(before)} / {len(after)} bytes)')
     e.key('R', frames=6)
-    e.click('measure:del:0', frames=6)
+    press(e, 'measure:del:0', frames=6)
     check(len(ui(e).get('measures') or []) == 1, '«Убрать» takes one measurement')
-    e.click('measure:clear', frames=6)
+    press(e, 'measure:clear', frames=6)
     check(len(ui(e).get('measures') or []) == 0, '«Убрать замеры» takes the rest')
 
     # ---------------------------------------------------------------- D: a right-angle turn
@@ -355,7 +382,7 @@ try:
     e.settle(8)
     e.call(cmd='tool', name='block')
     e.settle(6)
-    e.click('block:shape:outline', frames=6)
+    press(e, 'block:shape:outline', frames=6)
     # clear of the offer in the lower right corner too
     click3(e, (-250, -350, Z))
     click3(e, (6, -350, Z))
@@ -376,7 +403,7 @@ try:
     e.settle(8)
     e.call(cmd='tool', name='shapecut')
     e.settle(6)
-    e.click('shape:kind:points', frames=6)
+    press(e, 'shape:kind:points', frames=6)
     K = [(-464, -32, 40), (-304, -32, 40), (-304, -32, 152), (-464, -32, 152)]
     for p in K:
         click3(e, p, frames=6)

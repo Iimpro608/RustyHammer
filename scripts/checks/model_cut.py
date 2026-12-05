@@ -49,11 +49,13 @@ def cam(e, pos, ang):
     if not view or BACK == 0.0:
         return
     look = [pos[k] + fwd[k] * 700 for k in range(3)]
-    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
-    if not a or not b or abs(b[0] - a[0]) < 1:
+    a, b, c = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)], [look[0], look[1], look[2] + 100]])['px']
+    if not a or not b or not c or abs(b[0] - a[0]) < 1 or abs(c[1] - a[1]) < 1:
         return
     slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
-    e.call(cmd='camera', pos=[at[k] - right[k] * slide for k in range(3)], ang=ang)
+    # a little above the middle: the bars over the bottom of a short view stand high at these scales
+    lift = (view[1] + (view[3] - view[1]) * 0.4 - a[1]) / ((c[1] - a[1]) / 100)
+    e.call(cmd='camera', pos=[at[0] - right[0] * slide, at[1] - right[1] * slide, at[2] - lift], ang=ang)
 
 
 def px(e, *pts):
@@ -185,6 +187,9 @@ try:
     check((ent.get('classname') or ent.get('class')) == 'prop_door_rotating', f'the door put into its doorway opens in the game: {ent}')
     blocked = swing_blocked(walls, r['corners'], ent['origin'])
     check(not blocked, f'its leaf swings 90° either way without touching the wall: {blocked[:4]}')
+    e.settle(10)
+    flags = [p.get('kind') for p in (e.call(cmd='problems').get('items') or []) if p.get('id') == D]
+    check(not flags, f'the door in its doorway is not taken for a thing sunk in the ground: {flags}')
     e.key('Escape', frames=6)
     print(e.shot('a1_cut'))
 
@@ -211,13 +216,16 @@ try:
         k = pv[0] / c[0] if c[0] else 1.0
         if abs(k - 1.0) > 0.05:
             c, tx = [v * k for v in c], [v * k for v in tx]
-        # press the arrow where the bar over the selection does not cover it
-        bar = e.rect('bar:area')
-        free = lambda p: not bar or not (bar[0] - 4 <= p[0] <= bar[2] + 4 and bar[1] - 4 <= p[1] <= bar[3] + 4)
-        at = next((a for a in (0.85, 0.7, 0.95, 0.6, 0.5) if free([c[0] + (tx[0] - c[0]) * a, c[1] + (tx[1] - c[1]) * a])), 0.85)
+        # press the arrow where nothing lies over it: the first place along it that the pointer lights it up
+        def lit(a):
+            p = [c[0] + (tx[0] - c[0]) * a, c[1] + (tx[1] - c[1]) * a]
+            e.inp({'move': [p[0] + 3, p[1] + 3]}, {'wait': 2}, {'move': p}, {'wait': 4}, frames=4)
+            return (ui(e).get('handles') or {}).get('hover') is not None
+        at = next((a for a in (0.85, 0.7, 0.95, 0.6, 0.5, 0.4) if lit(a)), 0.85)
         p0 = [c[0] + (tx[0] - c[0]) * at, c[1] + (tx[1] - c[1]) * at]
-        n = math.hypot(tx[0] - c[0], tx[1] - c[1])
-        p1 = [p0[0] + (tx[0] - c[0]) / n * 70, p0[1] + (tx[1] - c[1]) / n * 70]
+        # 64 units along the wall, whatever the view's size on screen
+        a, b = px(e, hd['pivot'], [hd['pivot'][0] + 64, hd['pivot'][1], hd['pivot'][2]])
+        p1 = [p0[0] + b[0] - a[0], p0[1] + b[1] - a[1]]
         e.inp({'move': p0}, {'wait': 4}, {'press': 'left'}, {'drag': {'to': p1, 'ms': 300}}, {'wait': 4}, {'release': 'left'}, frames=10)
         F.until(lambda: e.status()['undo'] > u1 and (hole_of(e, D).get('owned') or {}).get('lo') != own['lo'], 8)
         e.settle(6)
@@ -347,7 +355,9 @@ try:
     cam(e, **CAM)
     e.call(cmd='tool', name='place', model=WINDOW)
     e.settle(10)
-    aim = px(e, (150, -300, 48))[0]
+    # on the wall's face, clear of the doors: a point in front of it would hit the wall elsewhere from a
+    # camera off to one side
+    aim = px(e, (190, -262, 48))[0]
     e.inp({'move': [aim[0] + 6, aim[1]]}, {'wait': 4}, {'move': aim}, {'wait': 8}, frames=6)
     F.until(lambda: (ui(e).get('model_cut') or {}).get('labels'), 8)
     e.inp({'click': 'left'}, {'wait': 8}, frames=10)

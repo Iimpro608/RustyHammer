@@ -334,6 +334,10 @@ const LINE_PX: f32 = 13.0;
 /// Inner margin of the column's frame and the gap between two columns.
 const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
+/// The keys panel folded to its title line, in points.
+const KEYS_TITLE_H: f32 = 36.0;
+/// Set while an open column asks the keys panel to keep to its title line (`keypanel::paint` reads it).
+pub const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
 /// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
 /// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
 const CORNER: [(&str, egui::Order); 5] = [
@@ -544,24 +548,44 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let col_w = col_w.max(110.0);
     let work = theme::work_rect();
     let left = strip.right() + 4.0;
-    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them
-    let low = CORNER
-        .iter()
-        .filter_map(|(id, order)| {
-            let id = egui::Id::new(*id);
-            let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
-            r.filter(|r| shown && r.left() < left + col_w && r.top() > work.top() + LINE_H * 4.0)
-        })
-        .fold(work.bottom(), |b, r| b.min(r.top() - 4.0));
+    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them.
+    // The keys panel is counted by its open height, or by its title line when the column has asked it to fold
+    let open_keys = ctx.data(|d| d.get_temp::<((&'static str, usize, i32), egui::Vec2)>(egui::Id::new("keys_now_open_h"))).map(|(_, s)| s.y);
+    let low_with = |keys_folded: bool| {
+        CORNER
+            .iter()
+            .filter_map(|(id, order)| {
+                let name = *id;
+                let id = egui::Id::new(name);
+                let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
+                let r = r.filter(|r| shown && r.left() < left + col_w)?;
+                let h = match name {
+                    // its title line as last drawn, or as it will be once it folds
+                    "keys_now" if keys_folded => if r.height() < 60.0 { r.height() } else { KEYS_TITLE_H },
+                    // not yet seen open: about the height of a tool's keys, so the choice does not flip once it is
+                    "keys_now" => open_keys.unwrap_or(150.0).max(r.height()),
+                    _ => r.height(),
+                };
+                Some(r.bottom() - h).filter(|top| *top > work.top() + LINE_H * 4.0)
+            })
+            .fold(work.bottom(), |b, top| b.min(top - 4.0))
+    };
     // the room over the 3D view, and from the top bar down to the status line or the cards; the middle of the
     // view stays clear, where the work is aimed and clicked
     let view = theme::view_rect();
     let mid = view.center().x - MID_CLEAR;
     let room_w = (work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD).min(view.width() * WIDE);
-    let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
     // past three columns it reads as a sheet rather than a list: it scrolls instead
     let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
     let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+    let room_at = |low: f32| (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    let lowest = LINE_HS[LINE_HS.len() - 1];
+    // a large interface keeps the column left of the middle, in one column: when the whole group does not fit
+    // above the open keys, the keys keep to their title line while the column is open, rather than it scrolling
+    let give_way = folded.is_none() && tallest(&columns(&items, fit, lowest), lowest) > room_at(low_with(false));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_GIVE_WAY), give_way));
+    let low = low_with(give_way);
+    let room_h = room_at(low);
     // more columns first, then lower lines; it scrolls only when neither is enough
     let (cols, lh) = LINE_HS
         .iter()

@@ -2303,8 +2303,14 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             s.stage_started = Some(Instant::now());
         }
         let t = Instant::now();
-        let files = snapshot_files(own);
         let skip: BTreeSet<String> = own.iter().map(|(rel, _)| crate::vfs::normalize(rel)).collect();
+        // the own files go in before the walk: it reads materials from the map first, so what it follows is the
+        // snapshot that ships, not a file changed on disk since the build began
+        let own_bytes_in: u64 = own.iter().filter_map(|(_, b)| b.as_ref().ok()).map(|b| b.len() as u64).sum();
+        if let Err(e) = snapshot_files(own).and_then(|f| crate::content::pak::add(&bsp, &f)) {
+            st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели и материалы не упаковались в карту: {e}"), "line": e}));
+            return 1;
+        }
         // what the map uses from addons, mounted folders and other games, read from the built map itself; when the
         // walk fails the build goes on as before with its own files, and says so
         // a damaged lump can panic the BSP reader; the build thread must still report its end
@@ -2321,12 +2327,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             }
             None => Default::default(),
         };
-        let mut own_bytes = 0;
-        let r = files.and_then(|mut f| {
-            own_bytes = f.iter().map(|(_, b)| b.len() as u64).sum::<u64>() + extra.own.1;
-            f.append(&mut extra.files);
-            crate::content::pak::add(&bsp, &f)
-        });
+        let own_bytes = own_bytes_in + extra.own.1;
+        let r = crate::content::pak::add(&bsp, &extra.files);
         let mut s = st.lock().unwrap();
         match r {
             Ok(_) => {

@@ -122,7 +122,7 @@ pub fn paint(ctx: &egui::Context, layer: &str, at: egui::Pos2, text: String, col
     }
     // kept over the view: at a large interface scale the view is narrow and a label by its edge would lie over
     // the panels
-    let view = theme::work_rect();
+    let view = theme::view_rect();
     if view.width() > r.width() {
         r = r.translate(egui::vec2((view.left() - r.left()).max(0.0) + (view.right() - r.right()).min(0.0), 0.0));
     }

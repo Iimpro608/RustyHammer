@@ -75,8 +75,13 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
 /// behind «…».
 #[allow(clippy::too_many_arguments)]
 pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &mut bool, row: Option<&str>, h: f32, ready: bool, run: &mut Vec<Cmd>, mode_req: &mut Option<&'static str>) {
-    let shown = modes::tools(mode, simple && !*more);
     let all = modes::tools(mode, false);
+    // a lesson step pointing at a tool «Простой» keeps behind «…» opens it: the pointer has nothing to show else
+    if simple && !*more {
+        let front = modes::tools(mode, true);
+        *more = all.iter().any(|d| !front.iter().any(|f| f.id == d.id) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)));
+    }
+    let shown = modes::tools(mode, simple && !*more);
     if all.is_empty() {
         ui.add_space(4.0);
         ui.add(egui::Label::new(theme::faint(crate::cmds::fill("Нажатием {mouse:left} выбираются только вещи этого режима"))).wrap());

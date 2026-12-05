@@ -123,6 +123,13 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
+    /// A dragged or drawn block, side, corner or thing lands flush on a neighbour's face, on its level or on the ground when it comes near; Ctrl ignores it.
+    pub stick: bool,
+    /// While a drag or a placement is held the camera still flies, turns and zooms.
+    pub move_while_placing: bool,
+    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
+    /// except when the editor is driven through the control port, so checks of other things see them opaque.
+    pub fade_panels: Option<bool>,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -191,6 +198,9 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
+            stick: true,
+            move_while_placing: true,
+            fade_panels: None,
             lang: None,
         }
     }

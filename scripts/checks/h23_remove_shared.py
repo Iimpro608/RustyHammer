@@ -83,8 +83,8 @@ try:
     time.sleep(2)
     ed.click('group:build') if ed.rect('tool:Стена') is None else None
     ed.click('tool:Стена')
-    ed.house(op='settings', plinth=True)
     ed.click('seg:Комната')
+    ed.house(op='settings', plinth=True, plinth_out=True)
     cam([0, -600, 1000], [60, 90])
     drag_room(WA, WB)
     gw = next((w['group'] for w in parts('wall') if w['group']), None)
@@ -168,6 +168,8 @@ try:
 
     def room(a, b, **kw):
         n0 = {p['group'] for p in parts() if p['group']}
+        # the cut-backs below are measured with a ledge of 4
+        kw.setdefault('plinth_out', True)
         ed.house(op='room', a=list(a), b=list(b), **kw)
         return next(iter({p['group'] for p in parts() if p['group']} - n0), None)
 

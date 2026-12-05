@@ -118,6 +118,31 @@ pub struct GroundReq {
     pub painted: Option<bool>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// size: the piece's new low and high corners across, in units (whole squares are kept).
+    #[serde(default)]
+    pub lo: Option<[f64; 2]>,
+    #[serde(default)]
+    pub hi: Option<[f64; 2]>,
+    /// size: the piece's new length east-west and north-south in units, about its middle; add: the new ground's.
+    #[serde(default)]
+    pub size: Option<[f64; 2]>,
+    /// size: take away what stands on the ground that goes, instead of asking.
+    #[serde(default)]
+    pub drop: bool,
+    /// add: east, west, north, south (beside the selected ground), below, above (a tier), at (corner `at`).
+    #[serde(default)]
+    pub place: Option<String>,
+    /// add: beside, how much higher than the ground it joins; at, the height of its top (units).
+    #[serde(default)]
+    pub rise: Option<f64>,
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
+    /// add: only where it would go and whether it fits.
+    #[serde(default)]
+    pub dry: bool,
+    /// link: the sky box of the tier to cross to.
+    #[serde(default)]
+    pub tier: Option<usize>,
 }
 
 /// What the card shows about the selected ground.
@@ -141,6 +166,12 @@ pub struct GroundView {
     pub sealed: bool,
     /// Squares «Положить землю» would lay now.
     pub can_lay: usize,
+    /// The selected piece of grid squares, whose size the card sets: its corners across.
+    pub piece: Option<([f64; 2], [f64; 2])>,
+    /// How many more grounds of its size the map takes, in words.
+    pub room: Option<String>,
+    /// Sky boxes on the map: more than one, and a crossing can be made.
+    pub tiers: usize,
 }
 
 #[derive(Resource, Default)]
@@ -327,8 +358,8 @@ pub fn selected(world: &World) -> bool {
     world.get_resource::<GroundSel>().is_some_and(|g| !g.ids.is_empty())
 }
 
-/// What a click on square `id` takes: the whole ground of a one-sheet map, else that square; a second click on the
-/// same square within half a second, the whole ground.
+/// What a click on square `id` takes: the whole ground of a one-sheet map, else the flat piece of it, else that
+/// square; a second click on the same square within half a second, the whole ground.
 fn select_at(world: &mut World, id: u64, add: bool) {
     let now = Instant::now();
     let double = world.resource::<GroundSel>().last_click.is_some_and(|(at, last)| last == id && now.duration_since(at).as_secs_f32() < 0.5);
@@ -344,7 +375,8 @@ fn select_at(world: &mut World, id: u64, add: bool) {
     } else if sheet || double {
         all_ground(world)
     } else {
-        BTreeSet::from([id])
+        // several flat pieces (ground beside ground, tiers): the piece clicked
+        crate::groundsize::piece_ids(world, id).filter(|p| p.len() > 1 && is_sheet(world, p)).unwrap_or_else(|| BTreeSet::from([id]))
     };
     if ids.is_empty() {
         clear(world);
@@ -405,6 +437,7 @@ pub fn command(world: &mut World, c: Cmd) -> bool {
             push(world, "ask_delete");
         }
         Cmd::GroundLay => push(world, "lay_open"),
+        Cmd::GroundAdd => push(world, "add_open"),
         Cmd::Delete if only_ground => push(world, "ask_delete"),
         Cmd::Deselect if only_ground => clear(world),
         _ => return false,
@@ -459,10 +492,76 @@ pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
             let r = if r.ground.is_none() && r.material.is_none() { GroundReq { ground: Some(GROUNDS[0].key.into()), ..r } } else { r };
             lay(world, &r)?;
         }
+        "size" => {
+            let out = crate::groundsize::resize(world, r.lo, r.hi, r.size, r.drop)?;
+            refresh_view(world, true);
+            let mut v = info(world);
+            v["size"] = out;
+            return Ok(v);
+        }
+        "size_cancel" => crate::groundsize::cancel_ask(world),
+        "add_open" => crate::groundadd::open(world, r.on.unwrap_or(true)),
+        "add_own" => {
+            let m = r.material.clone().unwrap_or_default();
+            if let Some(why) = crate::app::newmap::ground_refusal(&m) {
+                return Err(why.into());
+            }
+            let mut u = world.resource_mut::<crate::groundadd::AddUi>();
+            u.own = Some(m);
+            u.open = true;
+        }
+        "link" => {
+            let out = crate::groundadd::link(world, r.tier)?;
+            refresh_view(world, true);
+            let mut v = info(world);
+            v["link"] = out;
+            return Ok(v);
+        }
+        "add_mouse" => {
+            let mut u = world.resource_mut::<crate::groundadd::AddUi>();
+            u.placing = r.on.unwrap_or(true);
+            u.ghost = None;
+        }
+        "add" => {
+            let out = match crate::groundadd::op(world, &r) {
+                Ok(v) => v,
+                Err(e) => {
+                    world.resource_mut::<crate::groundadd::AddUi>().note = Some(e.clone());
+                    return Err(e);
+                }
+            };
+            refresh_view(world, true);
+            let mut v = info(world);
+            v["add"] = out;
+            return Ok(v);
+        }
         o => return Err(format!("unknown ground op {o}")),
     }
     refresh_view(world, true);
     Ok(info(world))
+}
+
+/// The material a request names (a ready ground by key, or any material that can be ground).
+pub fn wanted_material(world: &mut World, r: &GroundReq) -> Result<String, String> {
+    wanted(world, r)
+}
+
+/// The card's line under the ground, until the brushes change again.
+pub fn say_note(world: &mut World, text: String) {
+    say(world, text);
+}
+
+/// The selection after the squares under it changed: `ids` that are still ground.
+pub fn reselect(world: &mut World, ids: BTreeSet<u64>) {
+    world.resource_mut::<GroundSel>().sheet_cache = None;
+    let all = all_ground(world);
+    let ids: BTreeSet<u64> = ids.into_iter().filter(|i| all.contains(i)).collect();
+    if ids.is_empty() {
+        clear(world);
+    } else {
+        let seed = world.resource::<GroundSel>().seed.filter(|s| ids.contains(s));
+        take(world, ids, seed);
+    }
 }
 
 fn say(world: &mut World, text: String) {
@@ -479,6 +578,8 @@ fn info(world: &World) -> Value {
         "ids": g.ids.iter().collect::<Vec<_>>(), "count": g.ids.len(), "seed": g.seed, "whole": v.whole, "sheet": v.sheet, "all": v.all,
         "base": v.base, "other": v.other, "dabs": v.dabs, "sealed": v.sealed, "can_lay": v.can_lay,
         "lo": v.lo, "hi": v.hi, "ask": g.ask, "lay": g.lay, "painted_too": g.painted_too, "note": g.note,
+        "piece": v.piece.map(|(l, h)| json!({"lo": l, "hi": h})), "sizing": crate::groundsize::state(world), "room": v.room, "tiers": v.tiers,
+        "adding": crate::groundadd::state(world),
         "outline": g.outline.iter().map(|l| l.len()).sum::<usize>(), "tint": !g.tint.is_empty(),
     })
 }
@@ -600,18 +701,45 @@ fn shell(world: &World) -> Option<([f64; 4], f64)> {
     (r[2] - r[0] >= 256.0 && r[3] - r[1] >= 256.0).then_some((r, floor + DEPTH))
 }
 
-/// The squares «Положить землю» lays inside the sky box: cut as «Новая карта» cuts them, the ones where no ground
-/// square lies already.
-fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
-    let (r, top) = shell(world)?;
+/// The squares «Положить землю» lays: in every sky box «Новая карта» or a new tier made, cut as «Новая карта» cuts
+/// them, where no ground lies already; each with its ground's top. A map whose boxes are not recognised falls back
+/// to the walls round the whole map.
+fn lay_plan(world: &mut World) -> Option<Vec<([f64; 4], f64)>> {
+    let f = crate::groundsize::found(world);
+    let boxes: Vec<([f64; 4], f64, [f64; 2])> = if f.shells.is_empty() {
+        let (r, top) = shell(world)?;
+        vec![(r, top, [f64::MIN, f64::MAX])]
+    } else {
+        f.shells.iter().map(|s| ([s.lo[0], s.lo[1], s.hi[0], s.hi[1]], ground_top(&f, s), [s.lo[2], s.hi[2]])).collect()
+    };
     let t = world.get_resource::<Terrain>()?;
+    let all = all_ground(world);
+    // what is drawn and what is in the map: a hidden square is not drawn but still lies there
+    let mut have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    have.extend(f.tiles.iter().map(|t| (t.lo, t.hi)));
+    have.extend(f.items.iter().filter(|i| i.ground).map(|i| (i.lo, i.hi)));
+    Some(boxes.iter().flat_map(|(r, top, z)| lay_cells(*r, *z, &have).into_iter().map(move |c| (c, *top))).collect())
+}
+
+/// The height most of the ground squares in sky box `s` have their top at; on an empty box the one «Новая карта»
+/// gives, the box's floor plus the ground's depth. A box grown down for a lower piece keeps its ground's height.
+fn ground_top(f: &crate::bounds::Found, s: &crate::bounds::Shell) -> f64 {
+    let mut n: HashMap<i64, usize> = HashMap::new();
+    for t in crate::bounds::tiles_of(f, s) {
+        *n.entry(t.hi[2].round() as i64).or_default() += 1;
+    }
+    n.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))).map_or(s.lo[2] + DEPTH, |(z, _)| z as f64)
+}
+
+/// The squares of `r` cut as «Новая карта» cuts them that no ground of `have` between heights `z` covers.
+fn lay_cells(r: [f64; 4], z: [f64; 2], have: &[(V3, V3)]) -> Vec<[f64; 4]> {
     let cut = |a: f64, b: f64| -> Vec<f64> {
         let n = ((b - a) / crate::disp_make::TILE).ceil().max(1.0) as usize;
         (0..=n).map(|i| a + (b - a) * i as f64 / n as f64).collect()
     };
     let (xs, ys) = (cut(r[0], r[2]), cut(r[1], r[3]));
-    let all = all_ground(world);
-    let have: Vec<(V3, V3)> = all.iter().flat_map(|id| t.by_solid.get(id).into_iter().flatten()).map(|&i| (t.patches[i].lo, t.patches[i].hi)).collect();
+    // ground of another tier lies right under or over this box and must not count
+    let have: Vec<(V3, V3)> = have.iter().filter(|(a, c)| c[2] > z[0] - 1.0 && a[2] < z[1] + 1.0).copied().collect();
     let cell = |v: f64| (v / crate::disp_make::TILE).floor() as i64;
     let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
     for (k, (a, c)) in have.iter().enumerate() {
@@ -634,12 +762,12 @@ fn lay_plan(world: &World) -> Option<(Vec<[f64; 4]>, f64)> {
             }
         }
     }
-    Some((out, top))
+    out
 }
 
 /// Flat ground of the asked material where the plan finds none, one undo step; the new ground is selected.
 fn lay(world: &mut World, r: &GroundReq) -> Result<(), String> {
-    let Some((tiles, top)) = lay_plan(world) else {
+    let Some(tiles) = lay_plan(world) else {
         return Err("Не нашёл, где у этой карты края: землю целиком кладут на карте из «Новой карты». Здесь нарисуйте её — «Новый рельеф».".into());
     };
     if tiles.is_empty() {
@@ -649,14 +777,16 @@ fn lay(world: &mut World, r: &GroundReq) -> Result<(), String> {
     let material = wanted(world, r)?;
     let material = material.as_str();
     let alpha = ready_alpha(material).unwrap_or(0.0);
+    let scale = crate::app::newmap::light_scale(all_ground(world).len() + tiles.len());
     let mut solids = Vec::new();
-    for r in &tiles {
+    for (r, top) in &tiles {
+        let top = *top;
         let (sid, text) = {
             let mut ed = world.resource_mut::<Editor>();
             let sid = ed.doc.alloc_id();
             let sides: Vec<u64> = (0..6).map(|_| ed.doc.alloc_id()).collect();
             let nl = ed.doc.line_break();
-            (sid, crate::water::box_text(sid, &sides, [r[0], r[1], top - DEPTH], [r[2], r[3], top], material, nl))
+            (sid, crate::app::newmap::with_light_scale(&crate::water::box_text(sid, &sides, [r[0], r[1], top - DEPTH], [r[2], r[3], top], material, nl), scale))
         };
         let d = crate::disp_make::with_disp_rows(&text, 0, POWER, None)?;
         let d = if alpha != 0.0 { crate::disp_make::set_alphas(&d, alpha) } else { d };
@@ -762,7 +892,14 @@ fn refresh_view(world: &mut World, force: bool) {
     }
     let plan = lay_plan(world);
     v.sealed = plan.is_some();
-    v.can_lay = plan.map_or(0, |p| p.0.len());
+    v.can_lay = plan.map_or(0, |p| p.len());
+    if !ids.is_empty() {
+        if let Some(p) = crate::groundsize::selected_piece(world) {
+            v.piece = Some((p.lo, p.hi));
+            v.room = crate::groundsize::room_words(world, &p);
+            v.tiers = crate::groundadd::tiers(world);
+        }
+    }
     let mut g = world.resource_mut::<GroundSel>();
     g.view = v;
     g.seen = Some(key);
@@ -987,7 +1124,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
             let why = if v.sheet {
                 "Выбрана не вся земля."
             } else {
-                "Земля этой карты — не одно поле (скалы, пещеры, отдельные куски), поэтому {mouse:left} берёт один кусок, а {mouse:double} — всю землю."
+                "Земля этой карты — не одно поле (ярусы, скалы, пещеры, отдельные участки), поэтому {mouse:left} берёт ровный участок, на который нажали, или один кусок, а {mouse:double} — всю землю."
             };
             ui.label(theme::faint(crate::cmds::fill(why)));
             let b = theme::chip(ui, set, Some(Icon::GroundAll), &format!("Вся земля карты ({})", crate::names::count(v.all, "кусок", "куска", "кусков")), None, false);
@@ -996,6 +1133,37 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
                 push(actions, GroundReq { op: "select".into(), all: true, ..Default::default() });
             }
         }
+        if let Some((lo, hi)) = v.piece {
+            ui.add_space(8.0);
+            theme::section(ui, "Размер");
+            size_rows(ui, actions, lo, hi);
+            if let Some(r) = &v.room {
+                let r = ui.label(theme::dim(r.as_str()));
+                theme::mark(ui.ctx(), "ground:room", r.rect);
+            }
+        }
+        // more ground, tiers and the sky: near the size, where one thinks of the map's extent
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+            let b = theme::chip(ui, set, Some(Icon::GroundAdd), "Добавить землю…", None, false).on_hover_text("Ещё земля рядом с этой или отдельным ярусом ниже или выше");
+            theme::mark(ui.ctx(), "ground:addland", b.rect);
+            if b.clicked() {
+                push(actions, GroundReq { op: "add_open".into(), ..Default::default() });
+            }
+            if v.tiers > 1 {
+                let b = theme::chip(ui, set, Some(Icon::EntTeleport), "Переход в другой ярус", None, false).on_hover_text("Зона здесь переносит в другой ярус, а такая же там — обратно");
+                theme::mark(ui.ctx(), "ground:link", b.rect);
+                if b.clicked() {
+                    push(actions, GroundReq { op: "link".into(), ..Default::default() });
+                }
+            }
+            let b = theme::chip(ui, set, Some(Icon::SkyPick), "Небо…", None, false).on_hover_text("Выбрать небо карты: одно на всю карту, видно из каждого яруса");
+            theme::mark(ui.ctx(), "ground:sky", b.rect);
+            if b.clicked() {
+                cmds.push(Cmd::SkyPick);
+            }
+        });
         ui.add_space(8.0);
         theme::section(ui, if v.whole { "Материал всей земли" } else { "Материал этой земли" });
         let painted = s.painted_too;
@@ -1064,6 +1232,63 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
     });
     true
 }
+
+/// Length and width of the selected piece: a number in metres and a square less or more. The number is sent when
+/// it is let go (typed and Enter, or dragged and released), so one change is one undo step.
+fn size_rows(ui: &mut egui::Ui, actions: &mut Actions, lo: [f64; 2], hi: [f64; 2]) {
+    let step = crate::disp_make::TILE;
+    let upm = crate::tools::UNITS_PER_M as f64;
+    let cur = [hi[0] - lo[0], hi[1] - lo[1]];
+    let send = |actions: &mut Actions, size: [f64; 2]| actions.push(Action::GroundSel(GroundReq { op: "size".into(), size: Some(size), ..Default::default() }));
+    for (a, label) in [(0usize, "Длина ↔"), (1, "Ширина ↕")] {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+            let r = ui.add_sized([74.0, 24.0], egui::Label::new(label));
+            theme::mark(ui.ctx(), format!("ground:size:label:{a}"), r.rect);
+            let id = egui::Id::new(("ground_size_edit", a));
+            let mut m = ui.ctx().data(|d| d.get_temp::<f64>(id)).unwrap_or(cur[a] / upm);
+            let shown = cur[a] / upm;
+            let sized = move |v: f64| {
+                let mut s = cur;
+                s[a] = v.clamp(MIN_M, MAX_M) * upm;
+                ((s[a] - cur[a]).abs() >= 1.0).then(|| Action::GroundSel(GroundReq { op: "size".into(), size: Some(s), ..Default::default() }))
+            };
+            let dv = egui::DragValue::new(&mut m).speed(0.25).range(MIN_M..=MAX_M).max_decimals(1).suffix(" м");
+            // typed text goes through the shared buffer, so a click elsewhere still writes it
+            let t = crate::ui::typing::num(ui, crate::ui::typing::Owner::Map, id.with("typed"), dv, move || crate::ui::typing::comma(shown, 1, " м"), crate::ui::typing::parse_comma(" м"), sized);
+            theme::mark(ui.ctx(), format!("ground:size:value:{a}"), t.resp.rect);
+            if !t.typing {
+                if t.resp.changed() {
+                    ui.ctx().data_mut(|d| d.insert_temp(id, m));
+                }
+                if t.resp.drag_stopped() {
+                    ui.ctx().data_mut(|d| d.remove::<f64>(id));
+                    if let Some(act) = sized(m) {
+                        actions.push(act);
+                    }
+                } else if !t.resp.dragged() {
+                    ui.ctx().data_mut(|d| d.remove::<f64>(id));
+                }
+            }
+            for (sign, text, tip) in [(-1.0, "−", "Короче на один кусок"), (1.0, "+", "Длиннее на один кусок")] {
+                let b = ui.add_sized([26.0, 24.0], egui::Button::new(text)).on_hover_text(format!("{tip} ({})", crate::app::newmap::metres(step)));
+                theme::mark(ui.ctx(), format!("ground:size:{}:{a}", if sign < 0.0 { "less" } else { "more" }), b.rect);
+                if b.clicked() {
+                    let mut s = cur;
+                    s[a] = (cur[a] + sign * step).max(step);
+                    send(actions, s);
+                }
+            }
+        });
+    }
+    ui.label(theme::faint(crate::cmds::fill(&format!(
+        "Земля растёт и сжимается целыми кусками по {}, чтобы края сходились без щелей. Холмы и краска остаются. Любой край можно тянуть мышью — {{mouse:drag}} за жёлтый квадрат на краю.",
+        crate::app::newmap::metres(step)
+    ))));
+}
+
+const MIN_M: f64 = 9.0;
+const MAX_M: f64 = 605.0;
 
 // ------------------------------------------------------------------------------------------ questions
 
@@ -1193,6 +1418,19 @@ mod tests {
 
     /// The card and «Положить землю» offer the grounds of «Новая карта», in its order, and a ground set from a
     /// tile lights that same tile again, whatever map name its own blend carries.
+    #[test]
+    fn laying_counts_only_this_tiers_ground() {
+        let r = [0.0, 0.0, 1024.0, 1024.0];
+        let sq = |x: f64, y: f64, z: f64| ([x, y, z - 64.0], [x + 512.0, y + 512.0, z]);
+        // this tier's ground at 0 covers one square; a tier below covers the whole of it from above
+        let have = vec![sq(0.0, 0.0, 0.0), sq(0.0, 0.0, -2000.0), sq(512.0, 0.0, -2000.0), sq(0.0, 512.0, -2000.0), sq(512.0, 512.0, -2000.0)];
+        let cells = lay_cells(r, [-64.0, 3000.0], &have);
+        assert_eq!(cells.len(), 3, "{cells:?}");
+        assert!(!cells.contains(&[0.0, 0.0, 512.0, 512.0]));
+        // and the tier below sees only its own
+        assert!(lay_cells(r, [-2064.0, -1000.0], &have).is_empty());
+    }
+
     #[test]
     fn ground_choices_are_the_new_maps() {
         let keys: Vec<&str> = GROUNDS.iter().map(|g| g.key).collect();

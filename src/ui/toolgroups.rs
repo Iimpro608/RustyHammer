@@ -1,5 +1,5 @@
-//! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's row of tools opens to the
-//! right of the strip and stays while one of its tools is in hand; keys 1–4 open them, Esc goes back to
+//! Tool groups on the left strip: «Вещи», «Строить», «Земля», «Свет». A group's tools open as a column to
+//! the right of the strip (still called its row in marks and reports) and stay while one of them is in hand; keys 1–4 open them, Esc goes back to
 //! «Двигать». A new tool is one row in [`TOOLS`]; the work modes (`crate::modes`) take their tools from
 //! the same rows.
 
@@ -58,7 +58,7 @@ impl Group {
             Group::Ground => Icon::GroupGround,
             Group::Light => Icon::GroupLight,
             Group::Game => Icon::GroupObjects,
-            Group::Opt => Icon::Stats,
+            Group::Opt => Icon::Heavy,
         }
     }
 
@@ -140,7 +140,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.rotate", Group::Things, Cmd::ToolRotate, Icon::Rotate, "Вращать", "{mouse:drag} по кольцу вокруг вещи — повернуть, наклонить, завалить на бок; Ctrl — без шага", true, true),
     t("tool.place", Group::Things, Cmd::ToolPlace, Icon::Place, "Поставить", "Выберите вещь в каталоге справа, потом {mouse:left} по земле — поставить", true, true),
     t("tool.scatter", Group::Things, Cmd::ToolScatter, Icon::Scatter, "Рассыпать", "Кисть кладёт модели по земле; Ctrl + {mouse:wheel} — размер", true, false),
-    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Scatter, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; {mouse:wheel} — размер", true, false),
+    t("tool.foliage", Group::Things, Cmd::ToolFoliage, Icon::Foliage, "Растения", "Кисть растительности: рисует деревья, кусты и траву по земле; {mouse:wheel} — размер", true, false),
     t("tool.erase", Group::Things, Cmd::ToolErase, Icon::Erase, "Стереть", "Кисть убирает вещи выбранных видов", true, false),
     t("tool.measure", Group::Things, Cmd::ToolMeasure, Icon::Measure, "Линейка", "Расстояние и высота между двумя точками", true, false),
     t("tool.figure", Group::Things, Cmd::ToolFigure, Icon::Figure, "Фигура", "Фигура игрока ростом 1,4 м", false, false),
@@ -155,51 +155,48 @@ pub static TOOLS: &[ToolDef] = &[
     tm("build.fence", Group::Build, Cmd::ToolBuild, Icon::BuildFence, "Ограда", "{mouse:drag} по земле — жерди или частокол", false, "fence"),
     t("build.fence_points", Group::Build, Cmd::FencePoints, Icon::FencePoints, "Ограда по точкам", "{mouse:left} по земле — точки ограды; углы сойдутся сами", false, false),
     tm("build.found", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Фундамент", "Зажмите {mouse:left} и протяните прямоугольник — каменное основание, стены встанут на него", false, "found"),
-    tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildFound, "Башня", "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
-    tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildOpening, "Арка", "{mouse:drag} поперёк прохода — арка на двух опорах", false, "arch"),
-    tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildStairs, "Клин", "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос", false, "ramp"),
-    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::Select, "Править", "{mouse:left} по постройке — её маркеры и значения на карточке", false, "edit"),
+    tm("build.tower", Group::Build, Cmd::ToolBuild, Icon::BuildTower, "Башня", "Зажмите {mouse:left} в середине и тяните к краю — круглая или квадратная башня", false, "tower"),
+    tm("build.arch", Group::Build, Cmd::ToolBuild, Icon::BuildArch, "Арка", "{mouse:drag} поперёк прохода — арка на двух опорах", false, "arch"),
+    tm("build.ramp", Group::Build, Cmd::ToolBuild, Icon::BuildRamp, "Клин", "Зажмите {mouse:left} внизу и тяните вверх — наклонный клин: пандус, откос", false, "ramp"),
+    tm("build.edit", Group::Build, Cmd::ToolBuild, Icon::BuildEdit, "Править", "{mouse:left} по постройке — её маркеры и значения на карточке", false, "edit"),
     t("tool.faces", Group::Build, Cmd::ToolFaces, Icon::ToolFaces, "Грани", "Материал и текстура граней; Alt — пипетка", false, false),
-    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolFaces, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; {mouse:drag} — размер", true, false),
+    t("tool.decal", Group::Build, Cmd::ToolDecal, Icon::ToolDecal, "Наклейка", "Картинка на стену, пол или землю: знак, надпись, пятно; {mouse:drag} — размер", true, false),
     t("tool.block", Group::Build, Cmd::ToolBlock, Icon::KindBlock, "Блок", "{mouse:drag} по земле — блок выбранной формы по сетке", false, false),
     t("tool.vertex", Group::Build, Cmd::ToolVertex, Icon::ToolVertex, "Вершины", "Зажмите {mouse:left} на углу или точке ребра выбранного блока и тяните; Alt — вверх и вниз", false, false),
     t("tool.clip", Group::Build, Cmd::ToolClip, Icon::ToolClip, "Резать", "{mouse:left} дважды по любой грани блока — линия разреза; мышь вверх-вниз — наклон. Оставьте обе части или нажмите {mouse:left} по ненужной", false, false),
     t("tool.bevel", Group::Build, Cmd::ToolBevel, Icon::ToolBevel, "Срезать угол", "Зажмите {mouse:left} на ребре блока и тяните поперёк грани: угол срежется ровно или скруглится", false, false),
     tm("tool.hole", Group::Build, Cmd::ToolHole, Icon::Hole, "Отверстие", "Круглая, квадратная или арочная дыра в блоке: {mouse:drag} от середины — размер; насквозь или на глубину", false, "hole"),
-    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::BuildStairs, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
+    t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::Ladder, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, "shape"),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф»: {mouse:drag} по земле — поднять, опустить, сгладить, выровнять; {mouse:wheel} — размер", true, "sculpt"),
     tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
-    t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::ToolTerrain, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
-    t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::ToolTerrain, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
+    t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::TerrainNew, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
+    t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::TerrainImage, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Зажмите {mouse:left} и протяните прямоугольник на земле — озеро или пруд", true, false),
     t("water.points", Group::Ground, Cmd::WaterPoints, Icon::WaterPoints, "Река по точкам", "{mouse:left} по земле — точки реки; замкните — озеро. Русло выкопается само", true, false),
     t("ground.flat_points", Group::Ground, Cmd::FlatPoints, Icon::FlatPoints, "Площадка", "{mouse:left} по углам на земле — земля внутри станет ровной", true, false),
     t("ground.road_points", Group::Ground, Cmd::RoadPoints, Icon::RoadPoints, "Дорога", "{mouse:left} по земле — точки дороги; земля под ней выровняется сама", true, false),
     t("tool.light", Group::Light, Cmd::ToolLight, Icon::Light, "Поставить", "{mouse:left} — поставить источник света", true, false),
-    t("world.panel", Group::Light, Cmd::WorldPanel, Icon::Sky, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
+    t("world.panel", Group::Light, Cmd::WorldPanel, Icon::World, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     t("tool.thing", Group::Game, Cmd::ToolThing, Icon::GroupObjects, "Объекты", "Каталог всего, что ставят для игры: игрок, свет, вещи, существа, оружие, звук, зоны, двери — выберите и {mouse:left} по месту", true, false),
-    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Stats, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Heavy, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
     t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
     t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),
     t("opt.fade", Group::Opt, Cmd::OptFade, Icon::OptFade, "Дальность", "Мелким вещам без дальности поставить её: вдали они пропадают", true, false),
     t("opt.cordon", Group::Opt, Cmd::Cordon, Icon::OptCordon, "Области", "Области сборки: сборка возьмёт только то, что внутри них", true, false),
-    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Problems, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
+    t("opt.limits", Group::Opt, Cmd::Limits, Icon::Limits, "Лимиты", "Сколько карта взяла от пределов движка: грани, свет, сущности", true, false),
     t("opt.stats", Group::Opt, Cmd::Stats, Icon::Stats, "Счёт", "Сколько чего на карте: модели, блоки, свет", true, false),
 ];
 
-/// The cap of a tool row: its command's key, unless rows share the command (the kinds of «Строить» all take
-/// the build tool; its key brings back the last kind, not this row's).
-fn row_key(d: &ToolDef) -> Option<String> {
-    if TOOLS.iter().filter(|t| t.cmd == d.cmd).count() > 1 {
-        return None;
-    }
-    keycap::cmd(d.cmd)
-}
-
 /// At most this many tools of a group in «Простой»; the rest behind «…».
 pub const SIMPLE_ROW: usize = 5;
+
+/// Each group's tools as `[id, name]`, for the `ui` report: a check finds every line of a column by its name.
+pub fn json() -> serde_json::Value {
+    let m: serde_json::Map<String, serde_json::Value> = Group::ALL.iter().map(|g| (g.code().to_string(), of(*g).map(|d| serde_json::json!([d.id, d.label])).collect::<Vec<_>>().into())).collect();
+    m.into()
+}
 
 pub fn def(id: &str) -> Option<&'static ToolDef> {
     TOOLS.iter().find(|d| d.id == id)
@@ -353,10 +350,141 @@ impl Groups {
     }
 }
 
-/// The open group's row of tools, to the right of the strip next to its tile.
+/// Rows a thin line goes above once a column is long: they start another kind of work. An id that is no
+/// longer in [`TOOLS`] only loses its line.
+const SPLITS: &[&str] = &["tool.place", "tool.measure", "tool.faces", "water.create", "ground.flat_points"];
+/// A column of fewer rows goes without lines.
+const SPLIT_MIN: usize = 7;
+const LINE_H: f32 = 28.0;
+const SPLIT_H: f32 = 7.0;
+const LINE_ICON: f32 = 18.0;
+const LINE_PX: f32 = 13.0;
+/// Inner margin of the column's frame and the gap between two columns.
+const PAD: f32 = 3.0;
+const COL_GAP: f32 = 4.0;
+/// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
+/// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
+const CORNER: [(&str, egui::Order); 5] = [
+    ("keys_now", egui::Order::Middle),
+    ("lesson_card", egui::Order::Tooltip),
+    ("lesson_end", egui::Order::Foreground),
+    ("lesson_offer", egui::Order::Foreground),
+    ("hidden_chip", egui::Order::Middle),
+];
+
+#[derive(Clone, Copy)]
+enum Item {
+    Tool(&'static ToolDef),
+    Split,
+    More,
+}
+
+impl Item {
+    /// The height with lines of `lh`.
+    fn at(&self, lh: f32) -> f32 {
+        if matches!(self, Item::Split) { SPLIT_H } else { lh }
+    }
+}
+
+/// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
+/// scrolling while any of them fits.
+const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
+
+/// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
+/// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
+fn line_cap(d: &ToolDef) -> Option<keycap::Cap> {
+    if TOOLS.iter().filter(|t| t.cmd == d.cmd).count() > 1 {
+        return None;
+    }
+    keycap::cap(d.cmd)
+}
+
+/// The items cut into at most `n` columns, top to bottom then left to right, the tallest as low as it can be
+/// with lines `lh` high. No column starts or ends on a line.
+fn columns(items: &[Item], n: usize, lh: f32) -> Vec<Vec<Item>> {
+    // each column filled up to `cap`, the last one taking the rest
+    let fill = |cap: f32| {
+        let mut cols: Vec<Vec<Item>> = vec![Vec::new()];
+        let mut acc = 0.0;
+        for it in items {
+            let cur = cols.last_mut().unwrap();
+            if !cur.is_empty() && acc + it.at(lh) > cap + 0.5 && cols.len() < n {
+                while matches!(cols.last().and_then(|c| c.last()), Some(Item::Split)) {
+                    cols.last_mut().unwrap().pop();
+                }
+                cols.push(Vec::new());
+                acc = 0.0;
+            }
+            let cur = cols.last_mut().unwrap();
+            if cur.is_empty() && matches!(it, Item::Split) {
+                continue;
+            }
+            acc += it.at(lh);
+            cur.push(*it);
+        }
+        cols
+    };
+    let tallest = |cols: &[Vec<Item>]| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+    // the least cap whose last column does not stand taller than the cap itself
+    let (mut lo, mut hi) = (0.0_f32, items.iter().map(|it| it.at(lh)).sum::<f32>());
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if tallest(&fill(mid)) <= mid + 0.5 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    fill(hi)
+}
+
+/// One tool of the column: icon, name, and its key at the right end. True when pressed.
 #[allow(clippy::too_many_arguments)]
-/// The open group's row beside the strip; returns where it was drawn.
-pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
+fn line(ui: &mut egui::Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, w: f32, lh: f32, cap: Option<&keycap::Cap>) -> egui::Response {
+    use theme::{ACCENT, ACCENT_BG, RADIUS, SURFACE_HI, TEXT_FAINT};
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, lh), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let p = ui.painter();
+    let bg = if active {
+        ACCENT_BG
+    } else if resp.hovered() && enabled {
+        SURFACE_HI
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        TEXT_FAINT.gamma_multiply(0.7)
+    } else if active {
+        ACCENT
+    } else {
+        egui::Color32::from_gray(205)
+    };
+    p.rect_filled(rect.shrink2(egui::vec2(1.0, 1.0)), RADIUS, bg);
+    if active {
+        p.rect_filled(egui::Rect::from_min_size(rect.left_top() + egui::vec2(1.0, 7.0), egui::vec2(2.5, rect.height() - 14.0)), 1, ACCENT);
+    }
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 8.0 + LINE_ICON / 2.0, rect.center().y), egui::vec2(LINE_ICON, LINE_ICON));
+    crate::icons::paint(p, ir, icon, fg, set);
+    let mut room = rect.right() - 6.0 - (ir.right() + 7.0);
+    if let Some(c) = cap {
+        let s = keycap::size(p, &c.slot);
+        room -= s.x + 6.0;
+        if let Some(k) = c.text.as_deref().filter(|_| enabled) {
+            let ks = keycap::size(p, k);
+            keycap::paint_at(p, egui::pos2(rect.right() - 6.0 - ks.x, rect.center().y - ks.y / 2.0), k, active);
+            keycap::note(ui.ctx(), format!("tool:{label}"), k);
+        }
+    }
+    let tw = p.layout_no_wrap(label.to_string(), egui::FontId::proportional(LINE_PX), fg).size().x;
+    let px = if tw > room { (LINE_PX * room / tw).max(9.0) } else { LINE_PX };
+    p.text(egui::pos2(ir.right() + 7.0, rect.center().y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(px), fg);
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+}
+
+/// The open group's tools as a column beside the strip, level with the group's tile and moved up as far as
+/// it needs to stay on screen. A group too long for one column gets more, side by side, while they fit over
+/// the 3D view; past that the column scrolls. `alpha` is its opacity (see `fade`). Returns where it was drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode: Option<&str>, strip: egui::Rect, right: f32, simple: bool, ready: bool, st: &Settings, alpha: f32, run: &mut Vec<Cmd>) -> Option<egui::Rect> {
     g.light_at = None;
     g.light_row = None;
     g.light_float = g.open.is_none() && g.light_pin;
@@ -390,67 +518,128 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     } else {
         (all.clone(), Vec::new())
     };
-    let h = tile.height().clamp(30.0, 50.0);
-    let w: f32 = if h < 44.0 { 40.0 } else { 70.0 };
-    let px = if h < 44.0 { 10.5 } else { 11.5 };
-    // a long caption («Новый рельеф») widens its tile instead of running into the next one
-    let tile_w = |label: &str| if h < 38.0 { w } else { w.max(ctx.fonts_mut(|f| f.layout_no_wrap(label.to_string(), egui::FontId::proportional(px), egui::Color32::WHITE).size().x) + 14.0) };
-    // egui squeezes tiles to the room left on screen and their captions then run together: what does not
-    // fit goes behind «…» instead (a large interface on a small window)
-    let room = theme::work_rect().right().min(right) - strip.right() - 16.0;
-    let (mut front, mut back) = (front, back);
-    let held_id = holding(tool, mode).map(|h| merged(h.id));
-    loop {
-        let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
-        let more = if !back.is_empty() && !g.more { w + 2.0 } else { 0.0 };
-        let total: f32 = shown.iter().map(|d| tile_w(d.label) + 2.0).sum::<f32>() + more + 8.0;
-        // with «…» open everything is shown, on two lines if need be
-        if g.more || total <= room || front.len() <= 1 {
-            break;
+    let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
+    let mut items: Vec<Item> = Vec::new();
+    for (i, d) in shown.iter().enumerate() {
+        if shown.len() >= SPLIT_MIN && i > 0 && SPLITS.contains(&d.id) {
+            items.push(Item::Split);
         }
-        let Some(i) = front.iter().rposition(|d| Some(d.id) != held_id) else { break };
-        back.insert(0, front.remove(i));
+        items.push(Item::Tool(*d));
     }
+    const MORE: &str = "Остальные";
+    if !back.is_empty() && !g.more {
+        items.push(Item::More);
+    }
+    // one width for every line: the longest name, its icon and the room of its key
+    let text_w = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(LINE_PX), egui::Color32::WHITE).size().x);
+    let cap_w = |c: &keycap::Cap| ctx.fonts_mut(|f| f.layout_no_wrap(c.slot.clone(), egui::FontId::proportional(9.5), egui::Color32::WHITE).size().x) + 6.0 + 6.0;
+    let col_w = items
+        .iter()
+        .map(|it| match it {
+            Item::Tool(d) => text_w(d.label) + line_cap(d).as_ref().map_or(0.0, cap_w),
+            Item::More => text_w(MORE),
+            Item::Split => 0.0,
+        })
+        .fold(0.0, f32::max)
+        .ceil()
+        + 8.0
+        + LINE_ICON
+        + 7.0
+        + 8.0;
+    let col_w = col_w.max(110.0);
+    let work = theme::work_rect();
+    let left = strip.right() + 4.0;
+    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them
+    let low = CORNER
+        .iter()
+        .filter_map(|(id, order)| {
+            let id = egui::Id::new(*id);
+            let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
+            r.filter(|r| shown && r.left() < left + col_w && r.top() > work.top() + LINE_H * 4.0)
+        })
+        .fold(work.bottom(), |b, r| b.min(r.top() - 4.0));
+    // the room over the 3D view, and from the top bar down to the status line or the cards
+    let room_w = work.right().min(right) - left - 4.0 - 2.0 * PAD;
+    let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    // past three columns it reads as a sheet rather than a list: it scrolls instead
+    let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
+    let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+    // more columns first, then lower lines; it scrolls only when neither is enough
+    let (cols, lh) = LINE_HS
+        .iter()
+        .flat_map(|&lh| (1..=fit).map(move |n| (n, lh)))
+        .map(|(n, lh)| (columns(&items, n, lh), lh))
+        .find(|(c, lh)| tallest(c, *lh) <= room_h)
+        .unwrap_or_else(|| (columns(&items, fit, LINE_HS[LINE_HS.len() - 1]), LINE_HS[LINE_HS.len() - 1]));
+    let body_h = tallest(&cols, lh);
+    let scroll = body_h > room_h;
+    let outer_h = body_h.min(room_h) + 2.0 * PAD;
+    let top = tile.top().min(low - 4.0 - outer_h).max(work.top() + 4.0);
+    let code = open.code();
     let r = egui::Area::new(egui::Id::new("tool_group_row"))
         .order(egui::Order::Middle)
-        .fixed_pos(egui::pos2(strip.right() + 4.0, tile.top()))
-        .constrain_to(theme::work_rect())
+        .fixed_pos(egui::pos2(left, top))
+        .constrain_to(work)
         .show(ctx, |ui| {
-            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                ui.set_max_width(room);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let shown: Vec<&ToolDef> = if g.more { front.iter().chain(back.iter()).copied().collect() } else { front.clone() };
-                    for d in shown {
-                        let on = lit(d, tool, mode);
-                        let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
-                        let r = ui.allocate_ui(egui::vec2(tile_w(d.label), h), |ui| theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, row_key(d).as_deref()));
-                        for m in alias_marks(d.id) {
-                            theme::mark(ui.ctx(), m, r.response.rect);
+            ui.set_opacity(alpha);
+            egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(PAD as i8)).show(ui, |ui| {
+                let mut body = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(COL_GAP, 0.0);
+                    ui.horizontal_top(|ui| {
+                        for col in &cols {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for it in col {
+                                    match it {
+                                        Item::Tool(d) => {
+                                            let tip = cmds::fill(&format!("{}\n{}", cmds::tip(d.cmd, st), d.hint));
+                                            let cap = line_cap(d);
+                                            let resp = line(ui, set, d.icon, d.label, &tip, lit(d, tool, mode), ready || d.always, col_w, lh, cap.as_ref());
+                                            theme::mark(ui.ctx(), format!("tool:{}", d.label), resp.rect);
+                                            for m in alias_marks(d.id) {
+                                                theme::mark(ui.ctx(), m, resp.rect);
+                                            }
+                                            if resp.clicked() {
+                                                run.push(d.cmd);
+                                                g.mode_req = d.mode;
+                                            }
+                                        }
+                                        Item::Split => {
+                                            let (r, _) = ui.allocate_exact_size(egui::vec2(col_w, SPLIT_H), egui::Sense::hover());
+                                            ui.painter().hline(r.x_range().shrink(6.0), r.center().y, egui::Stroke::new(1.0, theme::LINE));
+                                        }
+                                        Item::More => {
+                                            let tip = format!("Показать остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", "));
+                                            let resp = line(ui, set, Icon::More, MORE, &tip, false, true, col_w, lh, None);
+                                            theme::mark(ui.ctx(), format!("group:more:{code}"), resp.rect);
+                                            if resp.clicked() {
+                                                g.more = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
                         }
-                        let clicked = r.inner;
-                        if clicked {
-                            run.push(d.cmd);
-                            g.mode_req = d.mode;
-                        }
-                    }
-                    if !back.is_empty() && !g.more {
-                        let r = ui.allocate_ui(egui::vec2(w, h), |ui| theme::tool_tile_sized(ui, set, Icon::More, "…", &format!("Остальные: {}", back.iter().map(|d| d.label).collect::<Vec<_>>().join(", ")), false, true, h));
-                        theme::mark(ui.ctx(), format!("group:more:{}", open.code()), r.response.rect);
-                        if r.inner {
-                            g.more = true;
-                        }
-                    }
-                });
+                    });
+                };
+                if scroll {
+                    // the area remembers the height of the last group shown in it: without the minimum a short
+                    // group before would leave a tall one a scroll window of two lines
+                    egui::ScrollArea::vertical().id_salt(("tool_group_scroll", code)).max_height(room_h).min_scrolled_height(room_h).show(ui, body);
+                } else {
+                    body(ui);
+                }
             });
         });
-    theme::mark(ctx, format!("group:row:{}", open.code()), r.response.rect);
+    theme::mark(ctx, format!("group:row:{code}"), r.response.rect);
     if open == Group::Light {
         g.light_at = Some(r.response.rect.right_top() + egui::vec2(4.0, 0.0));
         g.light_row = Some(r.response.rect);
     }
     Some(r.response.rect)
 }
+
+pub const STICK_TIP: &str = "Подведённый близко блок, его сторона, угол или вещь встают вплотную к соседнему, на его уровень или на землю — без щели и без нахлёста. Голубая рамка показывает, к чему прилипло. Ctrl во время перетаскивания — без прилипания";
 
 /// The step strip shown while moving or turning things: how far one step goes, smaller and larger, and
 /// whether steps are on at all. Changes go out as view actions, the same the `[` `]` keys make.
@@ -466,14 +655,11 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                     format!("шаг {}° (блоки)", crate::names::num(st.block_turn as f64, 0))
                 } else if turn {
                     format!("шаг {}°", crate::names::num(view.angle_snap as f64, 0))
-                } else if blocks && view.block_grid() != view.grid {
-                    // blocks keep a coarser step than things; say which one they are moved by
-                    format!("шаг {} (блоки)", crate::names::num(view.block_grid() as f64, 0))
                 } else {
-                    format!("шаг {}", crate::names::num(view.grid as f64, 0))
+                    format!("шаг {}", crate::editor::step_words(view.block_grid()))
                 };
                 let col = if view.snap { theme::TEXT } else { theme::TEXT_FAINT };
-                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается вещь за один шаг; для сравнения, игрок ростом 72" };
+                let what = if turn { "Угол, на который поворот идёт шагами" } else { "На сколько сдвигается и меняет размер вещь или блок за один шаг; для сравнения, игрок ростом 72 ед." };
                 let r = ui.label(egui::RichText::new(value).color(col).size(13.0)).on_hover_text(what);
                 theme::mark(ui.ctx(), "step:value", r.rect);
                 let keys = |c: Cmd| cmds::keys_text(c, st);
@@ -515,6 +701,16 @@ pub fn step_strip(ctx: &egui::Context, at: egui::Pos2, turn: bool, view: &crate:
                 if c.changed() {
                     out.push(set(None, None, Some(on)));
                 }
+                if !turn {
+                    let mut stick = st.stick;
+                    let c = ui.checkbox(&mut stick, "К соседним").on_hover_text(STICK_TIP);
+                    theme::mark(ui.ctx(), "step:stick", c.rect);
+                    if c.changed() {
+                        let mut m = serde_json::Map::new();
+                        m.insert("stick".into(), serde_json::Value::Bool(stick));
+                        out.push(Action::Settings { set: Some(m) });
+                    }
+                }
             });
         });
     });
@@ -549,4 +745,67 @@ pub fn tile(ui: &mut egui::Ui, g: &mut Groups, set: &IconSet, group: Group, st: 
     theme::mark(ui.ctx(), format!("group:{}", group.code()), r);
     g.tiles.insert(group, r);
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_items() -> Vec<Item> {
+        let shown: Vec<&'static ToolDef> = of(Group::Build).collect();
+        let mut items = Vec::new();
+        for (i, d) in shown.iter().enumerate() {
+            if i > 0 && SPLITS.contains(&d.id) {
+                items.push(Item::Split);
+            }
+            items.push(Item::Tool(*d));
+        }
+        items
+    }
+
+    fn tools(cols: &[Vec<Item>]) -> Vec<&'static str> {
+        cols.iter().flatten().filter_map(|it| if let Item::Tool(d) = it { Some(d.id) } else { None }).collect()
+    }
+
+    #[test]
+    fn columns_keep_every_tool_in_order() {
+        let items = build_items();
+        let all = tools(&[items.clone()]);
+        for n in 1..=4 {
+            let cols = columns(&items, n, LINE_H);
+            assert!(cols.len() <= n && !cols.is_empty(), "{n}: {} columns", cols.len());
+            assert_eq!(tools(&cols), all, "{n} columns lose or reorder tools");
+            for c in &cols {
+                assert!(!c.is_empty());
+                assert!(!matches!(c.first(), Some(Item::Split)) && !matches!(c.last(), Some(Item::Split)), "{n}: a column starts or ends on a line");
+            }
+        }
+    }
+
+    #[test]
+    fn columns_share_the_height() {
+        let items = build_items();
+        for (n, lh) in [(2, LINE_H), (3, LINE_H), (3, 21.0)] {
+            let total: f32 = items.iter().map(|it| it.at(lh)).sum();
+            let cols = columns(&items, n, lh);
+            assert_eq!(cols.len(), n);
+            let tallest = cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+            // within one line and one thin line of an even share
+            assert!(tallest <= total / n as f32 + lh + SPLIT_H + 0.5, "{n} × {lh}: tallest {tallest} of {total}");
+        }
+    }
+
+    #[test]
+    fn columns_are_no_taller_than_any_other_cut() {
+        // every cut of the lines into three columns, the best of them against the one `columns` makes
+        let items: Vec<Item> = build_items().into_iter().filter(|it| matches!(it, Item::Tool(_))).collect();
+        let n = items.len();
+        let best = (1..n - 1)
+            .flat_map(|a| (a + 1..n).map(move |b| [a, b - a, n - b].into_iter().max().unwrap()))
+            .min()
+            .unwrap() as f32
+            * 21.0;
+        let tallest = columns(&items, 3, 21.0).iter().map(|c| c.len()).max().unwrap() as f32 * 21.0;
+        assert_eq!(tallest, best);
+    }
 }

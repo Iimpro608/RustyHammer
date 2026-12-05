@@ -123,7 +123,7 @@ def received(ed, files, names):
     return pack
 
 
-L.init('srv_content')
+L.init('srv_content', editors=3)
 t = 16
 # a closed room, so that a draft build has no leak
 solids = [box(-t, -t, -t, 512 + t, 512 + t, 0, WALL, 2), box(-t, -t, 256, 512 + t, 512 + t, 256 + t, ADDON_MAT.upper(), 3),

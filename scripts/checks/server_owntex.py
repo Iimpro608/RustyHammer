@@ -9,7 +9,7 @@ carries every file that came and makes the water water (a fluid in the physics l
 
     python -I scripts/checks/server_owntex.py   (WF_COLLAB_EXE, RH_SERVER_EXE, WF_SCALE, RH_LAYOUT=full, WF_TOOLSPP=none)
 """
-import glob, hashlib, json, os, subprocess, sys, time
+import glob, hashlib, json, os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import collablib as L  # noqa: E402
@@ -147,7 +147,8 @@ text = ('versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"map
         'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "256 256 8"\n}\n'
         'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 240 220 400"\n\t"origin" "256 256 200"\n}\n')
 S.SB = L.W
-F = S.Folder('server', text, map_name='svoi', autosave=600, content={'file': 1})
+# the server writes its map on this clock (it has no «save» command)
+F = S.Folder('server', text, map_name='svoi', autosave=10, content={'file': 1})
 F.start()
 owner_code = F.owner_code()
 b_code = code_of(cli(F, 'invite', 'editor'))
@@ -218,6 +219,9 @@ try:
     lst = {e['path']: e for e in shared(B)['list']}
     have = shared(B).get('pack') or ''
     check(bool(pack), f'every own file is in B\'s server pack, byte for byte ({len(files)} files; not there: {[r for r in files if not os.path.isfile(f"{have}/{r}")][:5]})')
+    # the sky's matching sides are one file under four names: it goes once, and nothing is dropped on the way
+    notes_a = ' '.join(A.st().get('notes') or [])
+    check('не ждёт' not in notes_a and 'Не передано' not in notes_a, f'A is told of nothing lost on the way ({notes_a[-160:]})')
     check(all(lst.get(r, {}).get('user') == 'Хозяйка' and lst[r].get('hash') == sha(d) for r, d in files.items()), 'the server lists each by its hash and who made it')
     st_b = B.call(cmd='assets', op='state')
     used = set(st_b.get('pack') or [])
@@ -292,10 +296,7 @@ try:
     C = None
 
     # --- the server keeps the map
-    saved = until('the server saved it', lambda: (lambda t: all(m.upper() in t.upper() for m in names.values()) and t)(F.saved_text() if hasattr(F, 'saved_text') else ''), 30)
-    if not saved:
-        F.console('save')
-        saved = until('saved on asking', lambda: (lambda t: all(m.upper() in t.upper() for m in names.values()) and t)(F.saved_text()), 30)
+    saved = until('the server saved it', lambda: (lambda t: all(m.upper() in t.upper() for m in names.values()) and t)(F.saved_text()), 60)
     check(bool(saved) and sky_name.lower() in saved.lower() and water_m.upper() in saved.upper(), 'the server\'s saved map names every own texture, the sky and the water')
 
     # --- B builds with the game's own compilers
@@ -325,7 +326,9 @@ try:
         check(all(m.lower() in tex for m in names.values()), f'the blocks\' faces use the own textures ({sorted(tex)[:12]})')
         ents = bsp_lump(open(bsp, 'rb').read(), 0).decode('latin1').lower()
         check(f'"skyname" "{sky_name.lower()}"' in ents, 'the map\'s sky is A\'s')
-        check('func_reflective_glass' in ents and 'point_camera' in ents, 'the mirror and the screen\'s camera are in it')
+        classes = sorted(set(re.findall(r'"classname" "([^"]+)"', ents)))
+        # the screen is hung without a camera here: its camera is put by clicks (assets_screen)
+        check('func_reflective_glass' in classes and 'func_monitor' in classes, f'the mirror and the screen are in it ({classes})')
         w = json.loads(subprocess.run([sys.executable, '-I', '-X', 'utf8', HERE + '/bsp_water.py', bsp], capture_output=True, text=True, encoding='utf-8').stdout)
         check(any(f.get('surfaceprop') == 'water' for f in w['fluids']) and any(int(k, 16) & 0x20 for k in w['leaves']), f'the own water is water: {w["fluids"][:1]} {w["leaves"]}')
     else:

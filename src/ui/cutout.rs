@@ -26,6 +26,7 @@ pub struct CutUi {
     pub hot: Option<Hot>,
     grab: Option<Grab>,
     pub enter: bool,
+    leave: bool,
     /// Screen point (window pixels) beside the waiting hole where its «Вырезать» / «Заново» bar goes.
     pub bar_at: Option<Vec2>,
     pub last: Option<String>,
@@ -42,10 +43,18 @@ impl CutUi {
         self.hot = None;
         self.grab = None;
         self.bar_at = None;
+        self.enter = false;
+        self.leave = false;
     }
 
-    /// The cut of the waiting hole, which is then dropped; the reason while it cannot be cut.
-    pub fn cut(&mut self) -> Result<Option<Action>, String> {
+    /// Asks for the waiting hole to be cut on the next frame; `leave` also ends the tool once it is cut.
+    pub fn ask(&mut self, leave: bool) {
+        self.enter = true;
+        self.leave = leave;
+    }
+
+    /// The cut of the waiting hole; the reason while it cannot be cut.
+    fn request(&self) -> Result<Option<BrushReq>, String> {
         let Some(d) = &self.placed else { return Ok(None) };
         if self.grab.is_some() {
             return Err("сначала закончите перетаскивание".into());
@@ -64,8 +73,38 @@ impl CutUi {
             sides: Some(self.sides),
             ..Default::default()
         };
-        self.drop_hole();
-        Ok(Some(Action::Brush(req)))
+        Ok(Some(req))
+    }
+}
+
+/// The waiting hole cut when asked: tried on the wall first, so a cut the wall refuses (another opening in the
+/// way, too close to its edge) keeps the hole where it is, with the reason.
+fn cut_asked(world: &mut World) {
+    let (req, leave) = {
+        let mut u = world.resource_mut::<UiState>();
+        if !std::mem::take(&mut u.cut.enter) {
+            return;
+        }
+        (u.cut.request(), std::mem::take(&mut u.cut.leave))
+    };
+    let tried = req.and_then(|r| {
+        let Some(r) = r else { return Ok(None) };
+        let (Some(id), Some(n), Some(lo), Some(hi)) = (r.brush, r.normal, r.lo, r.hi) else { return Ok(None) };
+        let shape = world.resource::<UiState>().cut.shape;
+        let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());
+        cut::plan_add(b, ed, id, n, lo, hi, shape, r.sides.unwrap_or(0)).map(|_| Some(r))
+    });
+    match tried {
+        Ok(r) => {
+            if let Some(r) = r {
+                world.resource_mut::<Actions>().push(Action::Brush(r));
+            }
+            world.resource_mut::<UiState>().cut.drop_hole();
+            if leave {
+                world.resource_mut::<Actions>().tool_req = Some(ToolReq::Select);
+            }
+        }
+        Err(why) => world.resource_mut::<UiState>().cut.last = Some(format!("Проём не вырезан: {why}")),
     }
 }
 
@@ -201,15 +240,16 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, bu
         world.resource_mut::<UiState>().cut.drop_hole();
         return;
     }
-    if std::mem::take(&mut world.resource_mut::<UiState>().cut.enter) {
-        let res = world.resource_mut::<UiState>().cut.cut();
-        match res {
-            Ok(Some(a)) => world.resource_mut::<Actions>().push(a),
-            Ok(None) => {}
-            Err(why) => world.resource_mut::<UiState>().cut.last = Some(format!("Проём не вырезан: {why}")),
-        }
-    }
+    cut_asked(world);
     let Some((screen, r)) = ray else {
+        // a button let go outside the view still ends the drag, at the last place it had
+        if !buttons.pressed(MouseButton::Left) {
+            let mut u = world.resource_mut::<UiState>();
+            u.cut.grab = None;
+            if let Some(d) = u.cut.drag.take().filter(|d| d.rect.is_some()) {
+                u.cut.placed = Some(d);
+            }
+        }
         place_bar(world);
         return;
     };
@@ -406,11 +446,7 @@ pub fn overlay(mut contexts: EguiContexts, mut ur: ResMut<UiState>, mut actions:
                     let b = ui.add_enabled(can, egui::Button::new(egui::RichText::new("Вырезать  Enter").strong())).on_hover_text(crate::cmds::fill("Прорезать проём насквозь. {key:edit.undo} вернёт как было")).on_disabled_hover_text(why.unwrap_or_default());
                     theme::mark(ui.ctx(), "cut:bar:go", b.rect);
                     if can && taken(&b) {
-                        match u.cut.cut() {
-                            Ok(Some(a)) => actions.push(a),
-                            Ok(None) => {}
-                            Err(e) => u.cut.last = Some(format!("Проём не вырезан: {e}")),
-                        }
+                        u.cut.ask(false);
                     }
                     let b = ui.button("Заново  Esc").on_hover_text("Убрать проём, ничего не вырезая, и нарисовать другой");
                     theme::mark(ui.ctx(), "cut:bar:again", b.rect);
@@ -519,14 +555,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
         let b = ui.button("Готово").on_hover_text(if waiting { "Прорезать ждущий проём и закончить" } else { "Закончить" });
         theme::mark(ui.ctx(), "cut:done", b.rect);
         if b.clicked() {
-            match u.cut.cut() {
-                Ok(a) => {
-                    if let Some(a) = a {
-                        actions.push(a);
-                    }
-                    actions.tool_req = Some(ToolReq::Select);
-                }
-                Err(e) => u.cut.last = Some(format!("Проём не вырезан: {e}")),
+            if waiting {
+                u.cut.ask(true);
+            } else {
+                actions.tool_req = Some(ToolReq::Select);
             }
         }
         if waiting {

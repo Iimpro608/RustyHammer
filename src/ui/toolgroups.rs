@@ -168,7 +168,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("tool.ladder", Group::Build, Cmd::ToolLadder, Icon::Ladder, "Приставная", "{mouse:drag} по стене снизу вверх — лестница, по которой игрок залезает", false, false),
     tm("tool.shapecut", Group::Build, Cmd::ToolShapeCut, Icon::ShapeCut, "Вырезать форму", "Круглая или своя дыра насквозь через блок, или от блока остаётся только форма", false, "shape"),
     tm("tool.terrain", Group::Ground, Cmd::ToolTerrain, Icon::ToolTerrain, "Лепить", "Кисть «Рельеф»: {mouse:drag} по земле — поднять, опустить, сгладить, выровнять; {mouse:wheel} — размер", true, "sculpt"),
-    tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::Eyedrop, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
+    tm("terrain.paint", Group::Ground, Cmd::ToolTerrain, Icon::TerrainPaint, "Красить", "{mouse:drag} по земле — второй слой текстуры (трава, грязь, камень); {mouse:wheel} — размер", true, "paint"),
     t("terrain.new", Group::Ground, Cmd::TerrainNew, Icon::TerrainNew, "Новый рельеф", "Зажмите {mouse:left} и протяните прямоугольник на земле — появится новая земля, которую можно лепить", true, false),
     t("terrain.image", Group::Ground, Cmd::TerrainImage, Icon::TerrainImage, "Из картинки", "Рельеф всей земли по серой картинке высот; и обратно — высоты в картинку", true, false),
     t("water.create", Group::Ground, Cmd::WaterCreate, Icon::KindWater, "Вода", "Зажмите {mouse:left} и протяните прямоугольник на земле — озеро или пруд", true, false),
@@ -334,6 +334,10 @@ const LINE_PX: f32 = 13.0;
 /// Inner margin of the column's frame and the gap between two columns.
 const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
+/// The keys panel folded to its title line, in points.
+const KEYS_TITLE_H: f32 = 36.0;
+/// Set while an open column asks the keys panel to keep to its title line (`keypanel::paint` reads it).
+pub const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
 /// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
 /// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
 const CORNER: [(&str, egui::Order); 5] = [
@@ -361,10 +365,11 @@ impl Item {
 /// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
 /// scrolling while any of them fits.
 const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
-/// How far left of the middle of the view the open column ends at most, and the share of the view's width it
-/// takes at most: past that it sets its lines lower, then scrolls.
+/// How far left of the middle of the view the open column ends at most: past that it sets its lines lower, then
+/// scrolls.
 const MID_CLEAR: f32 = 24.0;
-const WIDE: f32 = 0.36;
+/// The share of the view's height a long group keeps to by spreading into more columns, while they fit.
+const TALL: f32 = 0.6;
 
 /// The cap of a tool line, with the room it keeps while its key is dead. None where rows share the command:
 /// the kinds of «Строить» all take the build tool, and its key brings back the last kind, not this row's.
@@ -544,29 +549,53 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let col_w = col_w.max(110.0);
     let work = theme::work_rect();
     let left = strip.right() + 4.0;
-    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them
-    let low = CORNER
-        .iter()
-        .filter_map(|(id, order)| {
-            let id = egui::Id::new(*id);
-            let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
-            r.filter(|r| shown && r.left() < left + col_w && r.top() > work.top() + LINE_H * 4.0)
-        })
-        .fold(work.bottom(), |b, r| b.min(r.top() - 4.0));
+    // the cards in the bottom left corner stand over the column and would take its clicks: it ends above them.
+    // The keys panel is counted by its open height, or by its title line when the column has asked it to fold
+    let open_keys = ctx.data(|d| d.get_temp::<((&'static str, usize, i32), egui::Vec2)>(egui::Id::new("keys_now_open_h"))).map(|(_, s)| s.y);
+    let low_with = |keys_folded: bool| {
+        CORNER
+            .iter()
+            .filter_map(|(id, order)| {
+                let name = *id;
+                let id = egui::Id::new(name);
+                let (shown, r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id)));
+                let r = r.filter(|r| shown && r.left() < left + col_w)?;
+                let h = match name {
+                    // its title line as last drawn, or as it will be once it folds
+                    "keys_now" if keys_folded => if r.height() < 60.0 { r.height() } else { KEYS_TITLE_H },
+                    // not yet seen open: about the height of a tool's keys, so the choice does not flip once it is
+                    "keys_now" => open_keys.unwrap_or(150.0).max(r.height()),
+                    _ => r.height(),
+                };
+                Some(r.bottom() - h).filter(|top| *top > work.top() + LINE_H * 4.0)
+            })
+            .fold(work.bottom(), |b, top| b.min(top - 4.0))
+    };
     // the room over the 3D view, and from the top bar down to the status line or the cards; the middle of the
     // view stays clear, where the work is aimed and clicked
     let view = theme::view_rect();
     let mid = view.center().x - MID_CLEAR;
-    let room_w = (work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD).min(view.width() * WIDE);
-    let room_h = (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    let room_w = work.right().min(right).min(mid) - left - 4.0 - 2.0 * PAD;
     // past three columns it reads as a sheet rather than a list: it scrolls instead
     let fit = ((room_w + COL_GAP) / (col_w + COL_GAP)).floor().clamp(1.0, 3.0) as usize;
     let tallest = |cols: &[Vec<Item>], lh: f32| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
-    // more columns first, then lower lines; it scrolls only when neither is enough
-    let (cols, lh) = LINE_HS
-        .iter()
-        .flat_map(|&lh| (1..=fit).map(move |n| (n, lh)))
-        .map(|(n, lh)| (columns(&items, n, lh), lh))
+    let room_at = |low: f32| (low - work.top() - 8.0 - 2.0 * PAD).max(LINE_H * 3.0);
+    let lowest = LINE_HS[LINE_HS.len() - 1];
+    // a large interface keeps the column left of the middle, in one column: when the whole group does not fit
+    // above the open keys, the keys keep to their title line while the column is open, rather than it scrolling
+    let give_way = folded.is_none() && tallest(&columns(&items, fit, lowest), lowest) > room_at(low_with(false));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_GIVE_WAY), give_way));
+    let low = low_with(give_way);
+    let room_h = room_at(low);
+    // a long group in one column runs down the whole left of the view, over the work: while more columns fit left of
+    // the middle it spreads into them and keeps to the upper part of the view
+    let short_h = room_h.min(view.height() * TALL);
+    let long = tallest(&columns(&items, 1, LINE_H), LINE_H) > short_h;
+    let spread = (2..=fit).filter(|_| long).map(|n| (columns(&items, n, LINE_H), LINE_H)).find(|(c, lh)| tallest(c, *lh) <= short_h);
+    // otherwise more columns first, then lower lines; it scrolls only when neither is enough
+    let (cols, lh) = spread
+        .into_iter()
+        .chain(LINE_HS.iter().flat_map(|&lh| (1..=fit).map(move |n| (n, lh))).map(|(n, lh)| (columns(&items, n, lh), lh)))
         .find(|(c, lh)| tallest(c, *lh) <= room_h)
         .unwrap_or_else(|| (columns(&items, fit, LINE_HS[LINE_HS.len() - 1]), LINE_HS[LINE_HS.len() - 1]));
     let body_h = tallest(&cols, lh);

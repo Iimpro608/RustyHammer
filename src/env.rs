@@ -48,6 +48,8 @@ pub struct EnvState {
     sky_error: Option<String>,
     /// The skyname the sky image was built for: another one rebuilds it.
     sky_name: Option<String>,
+    /// The sky's files changed under the same name: build it again at the next sync.
+    sky_stale: bool,
     applied: Option<View>,
     pub info: Value,
 }
@@ -64,6 +66,7 @@ impl Default for EnvState {
             sky_image: None,
             sky_error: None,
             sky_name: None,
+            sky_stale: false,
             applied: None,
             info: json!({"night": false, "sky": false}),
         }
@@ -162,6 +165,15 @@ pub fn set_choice(world: &mut World, night: Option<bool>, sky: Option<bool>) -> 
     Ok(world.resource::<EnvState>().info.clone())
 }
 
+/// The sky's faces came or changed on disk (a teammate's own sky): it is built again, the failed try forgotten.
+pub fn reload_sky(world: &mut World) {
+    if let Some(mut st) = world.get_resource_mut::<EnvState>() {
+        st.sky_image = None;
+        st.sky_error = None;
+        st.sky_stale = true;
+    }
+}
+
 /// The map's weather in view: the fast game light from the flat view; the game-light views show it anyway.
 pub fn show_weather(world: &mut World) {
     if !world.resource::<EnvState>().game {
@@ -206,9 +218,10 @@ fn want(world: &mut World) -> View {
 /// have not changed since the last call.
 pub fn sync(world: &mut World) {
     let mut v = want(world);
-    if world.resource::<EnvState>().applied == Some(v) {
+    if world.resource::<EnvState>().applied == Some(v) && !world.resource::<EnvState>().sky_stale {
         return;
     }
+    world.resource_mut::<EnvState>().sky_stale = false;
     let map_changed = world.resource::<EnvState>().applied.is_none_or(|a| a.map != v.map);
     if map_changed {
         // a freshly opened map shows its own weather at once, unless this person edits in even light: in the

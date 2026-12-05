@@ -127,10 +127,12 @@ fn switch(
     } else {
         (egui::Align2::RIGHT_BOTTOM, egui::pos2(view.right() - 10.0, bottom))
     };
-    // no room left above what stands at the bottom: the top right corner, and when that is taken too the corner
-    // switch stays away for now (the same switch is on the top bar), never over a panel where a click would miss
+    // no room left above what stands at the bottom, or stacked so high it would cover the middle of the view, where
+    // the work is aimed and clicked: the top right corner, and when that is taken too the corner switch stays away
+    // for now (the same switch is on the top bar), never over a panel where a click would miss
+    let over_middle = |h: f32| egui::Rect::from_min_max(egui::pos2(view.right() - 10.0 - me_w, bottom - h), egui::pos2(view.right() - 10.0, bottom)).contains(view.center());
     let (pivot, at) = match mine.map(|r| r.height()) {
-        Some(h) if pivot == egui::Align2::RIGHT_BOTTOM && bottom - h < view.top() + 10.0 => (egui::Align2::RIGHT_TOP, egui::pos2(view.right() - 10.0, view.top() + 10.0)),
+        Some(h) if pivot == egui::Align2::RIGHT_BOTTOM && (bottom - h < view.top() + 10.0 || over_middle(h)) => (egui::Align2::RIGHT_TOP, egui::pos2(view.right() - 10.0, view.top() + 10.0)),
         _ => (pivot, at),
     };
     if pivot == egui::Align2::RIGHT_TOP {

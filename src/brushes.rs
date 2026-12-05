@@ -341,12 +341,16 @@ pub struct BrushView {
     pub hi: [f64; 3],
     pub mats: Vec<(String, usize)>,
     pub water: Option<crate::water::WaterView>,
+    pub mirror: Option<crate::mirror::MirrorView>,
+    pub screen: Option<crate::screen::ScreenView>,
     /// The selection is a road made by points.
     pub road: Option<crate::shape::RoadCard>,
     pub owners: String,
     pub height: Option<Height>,
     pub names: Vec<(String, usize, usize)>,
     pub problems: Vec<BProblem>,
+    /// Slits light gets through, of the selected plates.
+    pub gaps: Vec<crate::gaps::Gap>,
     pub ghosts: Vec<([f64; 3], [f64; 3])>,
     pub boxes: Vec<([f64; 3], [f64; 3])>,
     /// The brush of each of oxes.
@@ -642,6 +646,8 @@ impl Height {
 pub enum BKind {
     Stale,
     Height,
+    /// A floor, ceiling or slab short of the wall: `key` is the plate brush.
+    Gap,
 }
 
 #[derive(Clone, Debug)]
@@ -1971,6 +1977,13 @@ fn update(world: &mut World) {
 #[derive(Resource, Default)]
 pub struct BrushViewRev(u64);
 
+/// The card is read again next frame: something it shows changed outside the brushes (a material's file).
+pub fn stale_view(world: &mut World) {
+    if let Some(mut r) = world.get_resource_mut::<BrushViewRev>() {
+        r.0 = u64::MAX;
+    }
+}
+
 fn refresh_view(world: &mut World) {
     // the card of water drawn by points offers the ground's paints for its bank
     let first = world.resource::<BrushSel>().ids.iter().next().copied();
@@ -2129,11 +2142,14 @@ fn refresh_view(world: &mut World) {
         // a block put on a wall holds on to it: how far it is off the ground says nothing wrong
         v.height = b.height(&s.ids).filter(|_| !v.outline.as_ref().is_some_and(|o| o.frame.is_some()));
         v.water = crate::water::view(b, &s.ids);
+        v.mirror = crate::mirror::view(world.resource::<Editor>(), b, &s.ids);
+        v.screen = crate::screen::view(world.resource::<Editor>(), b, &s.ids);
         // a thing drawn by points shows its card only when it is selected alone
         let alone = s.ids.iter().next().and_then(|id| crate::shape::body(world.resource::<Editor>(), *id)).is_some_and(|own| s.ids.iter().all(|i| own.contains(i)));
         if let Some(w) = v.water.as_mut() {
             w.shape = s.ids.iter().next().filter(|_| alone).and_then(|id| crate::shape::card_info(world.resource::<Editor>(), *id));
             w.material = crate::water::water_material(world);
+            w.look = crate::water::look_of(world, &w.material);
         }
         // a bank takes one of the ground's own paints
         if v.water.as_ref().is_some_and(|w| w.shape.is_some()) {
@@ -2240,7 +2256,29 @@ fn refresh_view(world: &mut World) {
             }
         }
     }
+    let gaps = crate::gaps::current(world);
+    let mut plates: Vec<u64> = gaps.iter().map(|g| g.plate).collect();
+    plates.dedup();
+    for plate in plates.into_iter().take(GAP_ROWS) {
+        let Some(g) = crate::gaps::widest(&gaps, plate) else { continue };
+        v.problems.push(BProblem { kind: BKind::Gap, key: plate.to_string(), text: gap_text(g), ids: vec![plate], at: g.at, can_apply: true, confirm: false });
+    }
+    v.gaps = gaps.into_iter().filter(|g| s.ids.contains(&g.plate)).collect();
     world.insert_resource(v);
+}
+
+/// Slit rows in the problems window; the rest show as the earlier ones are closed.
+const GAP_ROWS: usize = 20;
+
+/// «Щель: свет пройдёт» and where, in centimetres.
+pub fn gap_text(g: &crate::gaps::Gap) -> String {
+    let cm = g.width * 100.0 / crate::tools::UNITS_PER_M as f64;
+    let cm = if cm < 10.0 { format!("{:.1}", cm).replace('.', ",") } else { format!("{cm:.0}") };
+    match g.side {
+        4 => format!("Щель: свет пройдёт — потолок не лежит на стене, зазор {cm} см"),
+        5 => format!("Щель: свет пройдёт — над плитой зазор {cm} см до блока"),
+        _ => format!("Щель: свет пройдёт — край пола или потолка не доходит до стены на {cm} см"),
+    }
 }
 
 fn draw(mut g: Gizmos, mut over: Gizmos<ThroughWalls>, v: Option<Res<BrushView>>, flash: Option<Res<HollowFlash>>, sel: Option<Res<BrushSel>>, ents: Option<Res<Ents>>, tfs: Query<&Transform>) {
@@ -4338,6 +4376,12 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, ids.clone(), false, Some(ids[0]), None);
             Ok(with_release(info(world)?, parts))
         }
+        "close_gap" => {
+            let Some(id) = r.brush else { return Err("close_gap: give brush".into()) };
+            let gaps = crate::gaps::current(world);
+            let Some(g) = crate::gaps::widest(&gaps, id).cloned() else { return Err("У этой плиты щели нет: она уже стоит вплотную".into()) };
+            op(world, BrushReq { op: "face_move".into(), brush: Some(id), normal: Some(g.normal()), dist: Some(g.width), ..Default::default() })
+        }
         "face_move" | "face_toward" => {
             let (Some(id), Some(dist)) = (r.brush, r.dist) else { return Err(format!("{}: give brush and dist", r.op)) };
             let side = match (r.side, r.normal) {
@@ -4861,6 +4905,7 @@ pub fn info(world: &mut World) -> ActionResult {
         "materials": v.mats.iter().take(6).map(|(m, n)| json!([m, n])).collect::<Vec<_>>(),
         "owners": v.owners,
         "height": v.height.map(|h| json!({"min": h.min, "max": h.max, "text": h.text()})),
+        "gaps": v.gaps.iter().map(|g| json!({"plate": g.plate, "other": g.other, "side": g.side, "width": g.width, "at": g.at, "text": gap_text(g)})).collect::<Vec<_>>(),
         "names": v.names.iter().map(|(n, f, t)| json!({"name": n, "found": f, "total": t})).collect::<Vec<_>>(),
         "problems": v.problems.iter().map(|p| json!({"kind": format!("{:?}", p.kind), "key": p.key, "text": p.text, "at": p.at, "can_apply": p.can_apply, "ids": p.ids.len()})).collect::<Vec<_>>(),
         "hidden": v.hidden,
@@ -5599,6 +5644,8 @@ fn plain_kind(class: &str) -> (&str, &'static str) {
         "func_rot_button" => ("рычаг", "игрок поворачивает его в игре"),
         "func_wall_toggle" => ("отдельный кусок", "можно включать и выключать в игре"),
         "func_rotating" => ("крутится", "вращается в игре"),
+        "func_reflective_glass" => ("зеркало", "отражает в игре"),
+        "func_monitor" => ("экран", "показывает камеру в игре"),
         "поворачивается" => ("поворачивается", "поворачивается на угол в игре"),
         _ => (class, ""),
     }
@@ -5617,7 +5664,7 @@ pub fn whole_title(whole: &[(&str, usize)], rest: usize) -> String {
 }
 
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView, simple: bool) -> serde_json::Value {
-    if crate::water::card(ui, set, actions, v.water.as_ref()) {
+    if crate::water::card(ui, set, actions, v.water.as_ref()) || crate::mirror::card(ui, set, actions, v.mirror.as_ref()) || crate::screen::card(ui, set, actions, v.screen.as_ref()) {
         return serde_json::Value::Null;
     }
     if let Some(r) = &v.road {
@@ -5985,6 +6032,16 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
     if let Some(h) = v.height {
         ui.label(if h.bad() { egui::RichText::new(h.text()).color(theme::WARN) } else { theme::dim(h.text()) });
     }
+    let mut plates: Vec<u64> = v.gaps.iter().map(|g| g.plate).collect();
+    plates.dedup();
+    for plate in plates {
+        let Some(g) = crate::gaps::widest(&v.gaps, plate) else { continue };
+        let r = ui.add(egui::Label::new(egui::RichText::new(gap_text(g)).color(theme::WARN)).wrap());
+        theme::mark(ui.ctx(), format!("gap:text:{plate}"), r.rect);
+        if close_gap_button(ui, set, format!("gap:close:{plate}")) {
+            actions.push(Action::Brush(BrushReq { op: "close_gap".into(), brush: Some(plate), ..Default::default() }));
+        }
+    }
     crate::repeat::card_ui(ui, set, actions);
     ui.add_space(6.0);
     theme::section(ui, "Размер и место");
@@ -6170,6 +6227,13 @@ fn names_list(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, v: &Brus
     }
 }
 
+/// «Прижать»: the plate's side moves out onto the block it falls short of. True when clicked.
+fn close_gap_button(ui: &mut egui::Ui, set: &IconSet, mark: String) -> bool {
+    let r = theme::chip(ui, set, Some(Icon::CloseGap), "Прижать", None, false).on_hover_text("Край плиты дойдёт до стены или ляжет на неё — щель закроется, и свет по шву не пройдёт");
+    theme::mark(ui.ctx(), mark, r.rect);
+    r.clicked()
+}
+
 /// Brush rows of the problems window.
 pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Actions, v: &BrushView) {
     if v.problems.is_empty() && v.forget == 0 {
@@ -6182,6 +6246,7 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
             let icon = match p.kind {
                 BKind::Stale => Icon::WarnStale,
                 BKind::Height => Icon::WarnHeight,
+                BKind::Gap => Icon::WarnGap,
             };
             let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
             if !icons::paint(ui.painter(), r, icon, theme::WARN, set) {
@@ -6215,6 +6280,11 @@ pub fn problems_section(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::a
                 BKind::Height => {
                     if ui.button("поставить на землю по нижней грани").clicked() {
                         actions.push(Action::Brush(BrushReq { op: "ground".into(), ids: Some(p.ids.clone()), ..Default::default() }));
+                    }
+                }
+                BKind::Gap => {
+                    if close_gap_button(ui, set, format!("problems:gap:{}", p.key)) {
+                        actions.push(Action::Brush(BrushReq { op: "close_gap".into(), brush: p.key.parse().ok(), ..Default::default() }));
                     }
                 }
             }

@@ -8882,6 +8882,8 @@
 "Что с этим сделать — «Оптимизация» → «Навигация для ботов»: там у строк есть кнопки.": "What to do about it — “Optimize” → “Navigation for bots”: the lines there have buttons.",
 "Нужна программа NavGen, а её на этом компьютере нет. Укажите, где лежит NavGen.exe: «Настройки» → «Игра и папки» → «Программа NavGen».": "This needs the NavGen program, and it is not on this computer. Give the path to NavGen.exe: “Settings” → “Game and folders” → “NavGen program”.",
 "Программы NavGen нет там, где указано: {}. Исправьте путь: «Настройки» → «Игра и папки» → «Программа NavGen».": "NavGen is not where it is set to be: {0}. Fix the path: “Settings” → “Game and folders” → “NavGen program”.",
-"Собрать навигацию: пути для ботов и NPC вместе с картой": "Build navigation: paths for bots and NPCs along with the map"
+"Собрать навигацию: пути для ботов и NPC вместе с картой": "Build navigation: paths for bots and NPCs along with the map",
+"Красить землю: второй слой текстуры кистью": "Paint the ground: a second texture layer with a brush",
+"Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms"
 }
 }

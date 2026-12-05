@@ -124,7 +124,8 @@ pub fn faint(text: impl Into<String>) -> egui::RichText {
 /// Small capitals over a block of controls.
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(GAP * 0.5);
-    ui.label(egui::RichText::new(title.to_uppercase()).size(11.0).color(TEXT_FAINT).extra_letter_spacing(0.8));
+    // translated before the capitals: the dictionary holds titles as they are written
+    ui.label(egui::RichText::new(crate::lang::tr(title).to_uppercase()).size(11.0).color(TEXT_FAINT).extra_letter_spacing(0.8));
 }
 
 /// Thin line between blocks, with breathing room.

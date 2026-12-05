@@ -342,10 +342,6 @@ enum Item {
 }
 
 impl Item {
-    fn h(&self) -> f32 {
-        self.at(LINE_H)
-    }
-
     /// The height with lines of `lh`.
     fn at(&self, lh: f32) -> f32 {
         if matches!(self, Item::Split) { SPLIT_H } else { lh }
@@ -365,30 +361,43 @@ fn line_cap(d: &ToolDef) -> Option<keycap::Cap> {
     keycap::cap(d.cmd)
 }
 
-/// The items cut into `n` columns of about the same height, top to bottom then left to right. No column
-/// starts or ends on a line.
-fn columns(items: &[Item], n: usize) -> Vec<Vec<Item>> {
-    let total: f32 = items.iter().map(Item::h).sum();
-    let target = total / n as f32;
-    let mut cols: Vec<Vec<Item>> = vec![Vec::new()];
-    let mut acc = 0.0;
-    for it in items {
-        let cur = cols.last_mut().unwrap();
-        if !cur.is_empty() && acc + it.h() > target + 0.5 && cols.len() < n {
-            while matches!(cols.last().and_then(|c| c.last()), Some(Item::Split)) {
-                cols.last_mut().unwrap().pop();
+/// The items cut into at most `n` columns, top to bottom then left to right, the tallest as low as it can be
+/// with lines `lh` high. No column starts or ends on a line.
+fn columns(items: &[Item], n: usize, lh: f32) -> Vec<Vec<Item>> {
+    // each column filled up to `cap`, the last one taking the rest
+    let fill = |cap: f32| {
+        let mut cols: Vec<Vec<Item>> = vec![Vec::new()];
+        let mut acc = 0.0;
+        for it in items {
+            let cur = cols.last_mut().unwrap();
+            if !cur.is_empty() && acc + it.at(lh) > cap + 0.5 && cols.len() < n {
+                while matches!(cols.last().and_then(|c| c.last()), Some(Item::Split)) {
+                    cols.last_mut().unwrap().pop();
+                }
+                cols.push(Vec::new());
+                acc = 0.0;
             }
-            cols.push(Vec::new());
-            acc = 0.0;
+            let cur = cols.last_mut().unwrap();
+            if cur.is_empty() && matches!(it, Item::Split) {
+                continue;
+            }
+            acc += it.at(lh);
+            cur.push(*it);
         }
-        let cur = cols.last_mut().unwrap();
-        if cur.is_empty() && matches!(it, Item::Split) {
-            continue;
+        cols
+    };
+    let tallest = |cols: &[Vec<Item>]| cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+    // the least cap whose last column does not stand taller than the cap itself
+    let (mut lo, mut hi) = (0.0_f32, items.iter().map(|it| it.at(lh)).sum::<f32>());
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if tallest(&fill(mid)) <= mid + 0.5 {
+            hi = mid;
+        } else {
+            lo = mid;
         }
-        acc += it.h();
-        cur.push(*it);
     }
-    cols
+    fill(hi)
 }
 
 /// One tool of the column: icon, name, and its key at the right end. True when pressed.
@@ -521,9 +530,9 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     let (cols, lh) = LINE_HS
         .iter()
         .flat_map(|&lh| (1..=fit).map(move |n| (n, lh)))
-        .map(|(n, lh)| (columns(&items, n), lh))
+        .map(|(n, lh)| (columns(&items, n, lh), lh))
         .find(|(c, lh)| tallest(c, *lh) <= room_h)
-        .unwrap_or_else(|| (columns(&items, fit), LINE_HS[LINE_HS.len() - 1]));
+        .unwrap_or_else(|| (columns(&items, fit, LINE_HS[LINE_HS.len() - 1]), LINE_HS[LINE_HS.len() - 1]));
     let body_h = tallest(&cols, lh);
     let scroll = body_h > room_h;
     let outer_h = body_h.min(room_h) + 2.0 * PAD;
@@ -714,7 +723,7 @@ mod tests {
         let items = build_items();
         let all = tools(&[items.clone()]);
         for n in 1..=4 {
-            let cols = columns(&items, n);
+            let cols = columns(&items, n, LINE_H);
             assert!(cols.len() <= n && !cols.is_empty(), "{n}: {} columns", cols.len());
             assert_eq!(tools(&cols), all, "{n} columns lose or reorder tools");
             for c in &cols {
@@ -727,10 +736,27 @@ mod tests {
     #[test]
     fn columns_share_the_height() {
         let items = build_items();
-        let total: f32 = items.iter().map(Item::h).sum();
-        let cols = columns(&items, 2);
-        assert_eq!(cols.len(), 2);
-        let tallest = cols.iter().map(|c| c.iter().map(Item::h).sum::<f32>()).fold(0.0, f32::max);
-        assert!(tallest <= total / 2.0 + LINE_H + 0.5, "tallest {tallest} of {total}");
+        for (n, lh) in [(2, LINE_H), (3, LINE_H), (3, 21.0)] {
+            let total: f32 = items.iter().map(|it| it.at(lh)).sum();
+            let cols = columns(&items, n, lh);
+            assert_eq!(cols.len(), n);
+            let tallest = cols.iter().map(|c| c.iter().map(|it| it.at(lh)).sum::<f32>()).fold(0.0, f32::max);
+            // within one line and one thin line of an even share
+            assert!(tallest <= total / n as f32 + lh + SPLIT_H + 0.5, "{n} × {lh}: tallest {tallest} of {total}");
+        }
+    }
+
+    #[test]
+    fn columns_are_no_taller_than_any_other_cut() {
+        // every cut of the lines into three columns, the best of them against the one `columns` makes
+        let items: Vec<Item> = build_items().into_iter().filter(|it| matches!(it, Item::Tool(_))).collect();
+        let n = items.len();
+        let best = (1..n - 1)
+            .flat_map(|a| (a + 1..n).map(move |b| [a, b - a, n - b].into_iter().max().unwrap()))
+            .min()
+            .unwrap() as f32
+            * 21.0;
+        let tallest = columns(&items, 3, 21.0).iter().map(|c| c.len()).max().unwrap() as f32 * 21.0;
+        assert_eq!(tallest, best);
     }
 }

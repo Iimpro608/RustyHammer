@@ -1601,14 +1601,13 @@ fn block_start(world: &World, ray: Option<Ray3d>, hit: Option<(Vec3, Vec3)>) -> 
 
 /// Panels at the bottom of the view a toast must not cover: the keys, the light switch with its offers, the
 /// lesson cards, the starter tiles and the open tool column with its step strip.
-const TOAST_AVOIDS: [(&str, egui::Order); 9] = [
+const TOAST_AVOIDS: [(&str, egui::Order); 8] = [
     ("tool_group_row", egui::Order::Middle),
     ("step_strip", egui::Order::Middle),
     ("lesson_card", egui::Order::Tooltip),
     ("keys_now", egui::Order::Middle),
     ("daylight", egui::Order::Middle),
     ("starter_tiles", egui::Order::Middle),
-    ("lesson_card", egui::Order::Foreground),
     ("lesson_offer", egui::Order::Foreground),
     ("lesson_end", egui::Order::Foreground),
 ];
@@ -1630,6 +1629,9 @@ fn toast_at(ctx: &egui::Context, view: egui::Rect) -> egui::Pos2 {
     let highest = view.top() + size.y + 8.0;
     // the bottom under which it lies clear at `x`, raised past each panel in its way; None when it runs out of view
     let fit = |x: f32| {
+        if lowest < highest {
+            return None;
+        }
         let mut bottom = lowest;
         loop {
             let me = egui::Rect::from_center_size(egui::pos2(x, bottom - size.y / 2.0), size).expand(4.0);

@@ -89,10 +89,10 @@ def cam(e, pos, ang, back=None):
         keys = rs.get('keys:panel')
         right_of = [c[2] + 8, view[1], view[2], view[3]]
         below = [view[0], c[3] + 8, view[2], (keys[1] - 4) if keys else view[3]]
+        above = [view[0], view[1], view[2], c[1] - 8]
         area = lambda r: max(0, r[2] - r[0]) * max(0, r[3] - r[1])
-        free = right_of if area(right_of) >= area(below) else below
-        if free is right_of:
-            below = None
+        free = max((right_of, below, above), key=area)
+        below = None if free is right_of else free
     else:
         free = [view[0] + 180, view[1], view[2], view[3]]
     look = [pos[k] + fwd[k] * 700 for k in range(3)]

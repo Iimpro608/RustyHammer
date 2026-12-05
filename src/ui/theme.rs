@@ -170,6 +170,20 @@ pub fn set_view_rect(r: Rect) {
     }
 }
 
+static CLEAR: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// A card over the view that boxes at the cursor step away from (the lesson card, drawn above them), as the
+/// last frame laid it out; None when there is none.
+pub fn set_keep_clear(r: Option<Rect>) {
+    if let Ok(mut w) = CLEAR.lock() {
+        *w = r;
+    }
+}
+
+fn keep_clear() -> Option<Rect> {
+    CLEAR.lock().ok().and_then(|w| *w)
+}
+
 pub fn set_work_rect(r: Rect) {
     if let Ok(mut w) = WORK.lock() {
         *w = Some(r);
@@ -252,6 +266,7 @@ pub fn bottom_room(ctx: &egui::Context) -> f32 {
 /// near an edge of the 3D view, and kept inside the view whenever it fits there.
 pub fn beside_cursor(cp: Pos2, size: Vec2, gap: Vec2) -> Pos2 {
     let v = view_rect();
+    let inside = |x: f32, y: f32| pos2(x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0));
     let mut x = cp.x + gap.x;
     if x + size.x > v.right() - 4.0 {
         x = cp.x - gap.x - size.x;
@@ -260,7 +275,15 @@ pub fn beside_cursor(cp: Pos2, size: Vec2, gap: Vec2) -> Pos2 {
     if y + size.y > v.bottom() - 4.0 {
         y = cp.y - gap.y - size.y;
     }
-    pos2(x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0))
+    let at = inside(x, y);
+    // a card drawn above the box would cut it: the box goes to another side of the cursor, the first one clear
+    let Some(card) = keep_clear().filter(|c| c.intersects(Rect::from_min_size(at, size))) else { return at };
+    let (r, l, d, u) = (cp.x + gap.x, cp.x - gap.x - size.x, cp.y + gap.y, cp.y - gap.y - size.y);
+    [(x, u), (r, u), (l, u), (l, d), (r, d)]
+        .into_iter()
+        .map(|(x, y)| inside(x, y))
+        .find(|p| !card.intersects(Rect::from_min_size(*p, size)))
+        .unwrap_or(at)
 }
 
 /// Widest a line of a hint at the pointer runs before it wraps, so it fits a narrow view.
@@ -579,4 +602,26 @@ pub fn ent_badge(p: &egui::Painter, set: &IconSet, center: egui::Pos2, size: f32
     p.circle_filled(center, size * 0.5, Color32::from_black_alpha(150));
     p.circle_stroke(center, size * 0.5, Stroke::new(1.0, tint.gamma_multiply(0.5)));
     icons::paint(p, Rect::from_center_size(center, vec2(size * 0.62, size * 0.62)), icon, tint, set);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_box_at_the_cursor_steps_off_the_lesson_card() {
+        set_view_rect(Rect::from_min_max(pos2(100.0, 40.0), pos2(900.0, 700.0)));
+        let card = Rect::from_min_max(pos2(110.0, 450.0), pos2(500.0, 690.0));
+        let size = vec2(220.0, 40.0);
+        // right of the cursor and below it lands on the card
+        let cp = pos2(300.0, 420.0);
+        set_keep_clear(None);
+        assert!(card.intersects(Rect::from_min_size(beside_cursor(cp, size, vec2(13.0, 15.0)), size)));
+        set_keep_clear(Some(card));
+        let at = beside_cursor(cp, size, vec2(13.0, 15.0));
+        set_keep_clear(None);
+        let r = Rect::from_min_size(at, size);
+        assert!(!card.intersects(r), "{r:?}");
+        assert!(r.top() < cp.y && r.left() > 100.0, "above the cursor, inside the view: {r:?}");
+    }
 }

@@ -64,7 +64,8 @@ mod windows;
 pub use extra::ui_command;
 
 /// A «Поставить» click that came before the model's ghost could show: the model and when.
-static PLACE_WAIT: std::sync::Mutex<Option<(String, std::time::Instant)>> = std::sync::Mutex::new(None);
+/// A click made before the model's ghost showed: the model, when, and whether Shift was held then.
+static PLACE_WAIT: std::sync::Mutex<Option<(String, std::time::Instant, bool)>> = std::sync::Mutex::new(None);
 
 use std::collections::{HashMap, HashSet};
 
@@ -1885,7 +1886,9 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let (jy, js) = if vary { world.resource::<UiState>().extra.jitter } else { (0.0, 1.0) };
             let mut yaw = (world.resource::<UiState>().place_yaw + jy).rem_euclid(360.0);
             let mut ghost_origin = None;
-            let want_cut = world.resource::<Settings>().cut_for_models && !shift;
+            // a click kept while the model loaded goes in the way it was made, Shift or not
+            let held = shift || PLACE_WAIT.lock().ok().is_some_and(|w| w.as_ref().is_some_and(|w| w.2));
+            let want_cut = world.resource::<Settings>().cut_for_models && !held;
             // only doors and windows cut their wall by themselves: a crate against a wall leaves it alone
             let opener = place_model.as_deref().is_some_and(|m| crate::modelcut::opens("", m));
             if let (Some(p), Some(m)) = (origin, &place_model) {
@@ -1939,10 +1942,10 @@ fn viewport_input(world: &mut World, mut memo: Local<HoverMemo>) {
             let waited = {
                 let mut w = PLACE_WAIT.lock().unwrap();
                 if clicked && ghost_origin.is_none() && origin.is_some() {
-                    *w = place_model.clone().map(|m| (m, std::time::Instant::now()));
+                    *w = place_model.clone().map(|m| (m, std::time::Instant::now(), shift));
                 }
-                let due = !clicked && ghost_origin.is_some() && w.as_ref().is_some_and(|(m, at)| Some(m) == place_model.as_ref() && at.elapsed().as_secs_f32() < 2.0);
-                if ghost_origin.is_some() || w.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() >= 2.0) {
+                let due = !clicked && ghost_origin.is_some() && w.as_ref().is_some_and(|(m, at, _)| Some(m) == place_model.as_ref() && at.elapsed().as_secs_f32() < 2.0);
+                if ghost_origin.is_some() || w.as_ref().is_some_and(|(_, at, _)| at.elapsed().as_secs_f32() >= 2.0) {
                     *w = None;
                 }
                 due

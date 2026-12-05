@@ -32,9 +32,22 @@ BACK = {'1.0': 0.0, '1.25': 0.6, '1.5': 1.0}.get(SCALE, 0.0)
 
 
 def cam(e, pos, ang):
+    """The camera at `pos` looking along `ang`, stood back at the larger scales and slid sideways so what it
+    looks at is in the middle of the view the side panel leaves, not under the panel."""
     p, y = math.radians(ang[0]), math.radians(ang[1])
     fwd = [math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p)]
-    e.call(cmd='camera', pos=[pos[k] - fwd[k] * 800 * BACK for k in range(3)], ang=ang)
+    right = [math.sin(y), -math.cos(y), 0.0]
+    at = [pos[k] - fwd[k] * 800 * BACK for k in range(3)]
+    e.call(cmd='camera', pos=at, ang=ang)
+    view = e.rect('view')
+    if not view or BACK == 0.0:
+        return
+    look = [pos[k] + fwd[k] * 700 for k in range(3)]
+    a, b = e.call(cmd='house', op='screen', pts=[look, [look[k] + right[k] * 100 for k in range(3)]])['px']
+    if not a or not b or abs(b[0] - a[0]) < 1:
+        return
+    slide = ((view[0] + view[2]) / 2 - a[0]) / ((b[0] - a[0]) / 100)
+    e.call(cmd='camera', pos=[at[k] - right[k] * slide for k in range(3)], ang=ang)
 
 
 def px(e, *pts):

@@ -2482,6 +2482,7 @@
 "только": null,
 "не ": null,
 "{} · шаг {} из {}": "{0} · step {1} of {2}",
+"Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она опускает землю только чуть-чуть.": "The ground has barely changed. Brush back and forth over one spot with the button held: held in one spot, it lowers the ground only a tiny bit.",
 "{mouse:drag} по земле — прямоугольник воды": "{mouse:drag} on the ground — a rectangle of water",
 "Подробнее: {} · шаг {} из {}": "More: {0} · step {1} of {2}",
 "{mouse:left} по земле — точка · Enter — готово · Esc — отмена": "{mouse:left} on the ground — a point · Enter — done · Esc — cancel",

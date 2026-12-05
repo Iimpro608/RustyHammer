@@ -1881,7 +1881,11 @@ pub fn check(world: &mut World) {
     } else if step.done.painted && holds(world, &Done { painted: false, ..step.done.clone() }) {
         Some("Земля почти не перекрасилась. Водите кистью по одному месту ещё, пока цвет не сменится.")
     } else if (step.done.rise.is_some() || step.done.dig.is_some()) && holds(world, &Done { rise: None, dig: None, ..step.done.clone() }) {
-        Some("Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть.")
+        Some(if step.done.dig.is_some() {
+            "Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она опускает землю только чуть-чуть."
+        } else {
+            "Земля почти не изменилась. Водите кистью туда-сюда по одному месту с зажатой кнопкой: на месте она поднимает землю только чуть-чуть."
+        })
     } else if step.done.hole && holds(world, &Done { hole: false, ..step.done.clone() }) {
         Some("Дыра есть, но не там, где показано. {key:edit.undo} и нажмите в отмеченном месте.")
     } else if step.done.side_mat.is_some() && holds(world, &Done { side_mat: None, ..step.done.clone() }) {

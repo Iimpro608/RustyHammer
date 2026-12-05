@@ -121,13 +121,13 @@ pub struct Settings {
     pub keys_panel: bool,
     /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
     pub big_stay_closed: bool,
-    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
-    /// except when the editor is driven through the control port, so checks of other things see them opaque.
-    pub fade_panels: Option<bool>,
     /// A dragged or drawn block, side, corner or thing lands flush on a neighbour's face, on its level or on the ground when it comes near; Ctrl ignores it.
     pub stick: bool,
     /// While a drag or a placement is held the camera still flies, turns and zooms.
     pub move_while_placing: bool,
+    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
+    /// except when the editor is driven through the control port, so checks of other things see them opaque.
+    pub fade_panels: Option<bool>,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -195,9 +195,9 @@ impl Default for Settings {
             library_dir: String::new(),
             keys_panel: true,
             big_stay_closed: false,
-            fade_panels: None,
             stick: true,
             move_while_placing: true,
+            fade_panels: None,
             lang: None,
         }
     }
@@ -217,6 +217,11 @@ pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
 }
 
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
+
+/// «Размер интерфейса» range. Past 125 % the tool column and the side panel leave too little of the view at
+/// 1280×800; a larger size saved by an older build opens at 125 %.
+pub const UI_SCALE_MIN: f32 = 0.75;
+pub const UI_SCALE_MAX: f32 = 1.25;
 
 /// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
 /// «Как в игре (быстро)» (index into `lit::QUALITY`).
@@ -274,7 +279,7 @@ impl Settings {
         self.fly_speed = self.fly_speed.clamp(25.0, 20000.0);
         self.fly_accel = self.fly_accel.clamp(0.0, 2.0);
         self.fov = self.fov.clamp(30.0, 110.0);
-        self.ui_scale = self.ui_scale.clamp(0.75, 2.0);
+        self.ui_scale = self.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         self.autosave_min = self.autosave_min.clamp(1, 60);
         self.marker_size = self.marker_size.clamp(0.5, 2.5);
         self.handle_size = self.handle_size.clamp(0.75, 2.0);
@@ -492,5 +497,16 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
+    }
+
+    #[test]
+    fn interface_size_over_125_opens_at_125() {
+        for (saved, opens) in [(1.5, 1.25), (2.0, 1.25), (1.25, 1.25), (1.1, 1.1), (0.5, 0.75)] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"ui_scale": {saved}}}"#)).unwrap();
+            assert_eq!(s.clamped().ui_scale, opens, "saved {saved}");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("ui_scale".into(), 1.5.into());
+        assert_eq!(Settings::default().merged(&m).unwrap().ui_scale, UI_SCALE_MAX);
     }
 }

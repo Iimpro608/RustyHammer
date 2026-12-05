@@ -6983,7 +6983,6 @@
 "Рельеф и вода": "Terrain and water",
 "Источники света и как карта выглядит в игре": "Light sources and how the map looks in the game",
 "Двери, кнопки и связи": "Doors, buttons and links",
-"Размер не 100 % ещё не до конца проверен: некоторые кнопки могут стоять или работать не так.": "Sizes other than 100 % aren’t fully tested yet: some buttons may be misplaced or misbehave.",
 "Русский": null,
 "Дальность {}, деревья и кусты {}, тени в «Как в игре (быстро)»: {}": "Distance {0}, trees and bushes {1}, shadows in “As in game (fast)”: {2}",
 "до {}": "up to {0}",
@@ -8716,6 +8715,12 @@
 "«История» на карточке — вернуть только эту вещь; {key:edit.undo} отменит и это": "“History” on the card — return only this object; {key:edit.undo} undoes this too",
 "{key:view.keys} — шпаргалка; «Настройки» → «Клавиши» — свои сочетания, «Как было» вернёт": "{key:view.keys} — the cheat sheet; “Settings” → “Keys” — your own shortcuts, “As it was” brings them back",
 "«Оптимизация» → «Области» — сборка возьмёт только то, что внутри": "“Optimize” → “Areas” — the build takes only what is inside",
-"{key:file.save} — сохранить; «Собрать» → «Черновик»; «Положить в игру» и «Открыть в игре»": "{key:file.save} — save; “Build” → “Draft”; “Put into game” and “Open in game”"
+"{key:file.save} — сохранить; «Собрать» → «Черновик»; «Положить в игру» и «Открыть в игре»": "{key:file.save} — save; “Build” → “Draft”; “Put into game” and “Open in game”",
+"Остальные": "Other tools",
+"Показать остальные: {}": "Show the other tools: {0}",
+"Прозрачные панели": "See-through panels",
+"Делать панели полупрозрачными, когда курсор не на них: так они не заслоняют карту": "Make the panels see-through while the pointer is away from them, so they don’t hide the map",
+"прозрачность панели прозрачные мешают закрывают": "transparency panels see-through transparent in the way cover hide",
+"грубо": "rough"
 }
 }

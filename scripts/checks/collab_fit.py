@@ -14,7 +14,7 @@ from collablib import Ed, box, check, until  # noqa: E402
 os.environ['WF_WINDOW'] = '1280x800'
 L.CONTROL = range(42180, 42190)
 L.SERVE = range(42190, 42200)
-L.init('sbtogether/fit', 'room')
+L.init('sbtogether/fit', 'room', editors=1)
 L.write_map([box(-1024, -1024, -16, 1024, 1024, 0, 'CONCRETE/CONCRETEFLOOR001A', 2)],
             'entity\n{\n\t"id" "1100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "-600 -600 8"\n}\n')
 A = None

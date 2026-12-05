@@ -130,15 +130,17 @@ const CHANGED: &str = "Этот шаг уже не отменить: карта 
 
 impl SolidChange {
     /// The owner to put the brush back under: its entity while it is still the one the step knew (same
-    /// class), or the same entity written anew from `shells` once a save dropped it.
-    fn owner_now(&self, doc: &crate::doc::Doc, shells: &[Shell]) -> Option<crate::doc::SolidOwner> {
+    /// class), or the same entity written anew from `shells` once a save dropped it. `heads` are the step's own
+    /// key changes: a class the step itself changed is not someone else's entity.
+    fn owner_now(&self, doc: &crate::doc::Doc, shells: &[Shell], heads: &[(u64, crate::doc::Head, crate::doc::Head)]) -> Option<crate::doc::SolidOwner> {
         let crate::doc::SolidOwner::Entity(e) = &self.owner else { return Some(self.owner.clone()) };
         let shell = shells.iter().find(|s| s.0 == *e).map(|s| &s.1);
         let class = |h: &crate::doc::Head| h.get("classname").map(str::to_ascii_lowercase);
+        let own = |now: &crate::doc::Head| heads.iter().any(|(id, b, a)| id == e && [b, a].iter().any(|h| class(h) == class(now)));
         if doc.has_slot(*e) || doc.head(*e).is_some() {
             let now = doc.head(*e)?;
             return match shell {
-                Some(h) if class(h) != class(&now) => None,
+                Some(h) if class(h) != class(&now) && !own(&now) => None,
                 _ if doc.has_slot(*e) => Some(self.owner.clone()),
                 // brought back earlier in this same step
                 _ => Some(crate::doc::SolidOwner::New { id: *e, kv: now.kv.into_iter().filter(|(k, _)| k != "id").collect(), conn: now.conn }),
@@ -983,7 +985,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         let ed = world.resource::<Editor>();
         g.solids.iter().find_map(|c| {
             let state = if redo { &c.after } else { &c.before };
-            if state.is_none() || ed.doc.solid_owner(c.id).is_some() || c.owner_now(&ed.doc, &g.shells).is_some() {
+            if state.is_none() || ed.doc.solid_owner(c.id).is_some() || c.owner_now(&ed.doc, &g.shells, &g.heads).is_some() {
                 return None;
             }
             let there = c.owner.entity().is_some_and(|e| ed.doc.has_slot(e) || ed.doc.head(e).is_some());
@@ -1036,7 +1038,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                     }
                     ed.doc.put_solid(c.id, state)?;
                 } else if let Some(t) = state {
-                    let o = c.owner_now(&ed.doc, &g.shells).ok_or(GONE)?;
+                    let o = c.owner_now(&ed.doc, &g.shells, &g.heads).ok_or(GONE)?;
                     if let (crate::doc::SolidOwner::New { id, .. }, Some(sh)) = (&o, g.shells.iter().find(|s| Some(s.0) == c.owner.entity())) {
                         if !ed.doc.has_slot(*id) {
                             back.push(Back::Extra(*id, ed.doc.extra(*id).map(str::to_string)));
@@ -1287,12 +1289,12 @@ mod tests {
         let (h, rest) = d.shell(9).unwrap();
         let shells = vec![(9, h, rest)];
         let c = SolidChange { id: 10, before: d.solid(10).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
-        assert_eq!(c.owner_now(&d, &shells), Some(SolidOwner::Entity(9)));
+        assert_eq!(c.owner_now(&d, &shells, &[]), Some(SolidOwner::Entity(9)));
         // the save dropped it: written anew with its keys
         d.put_solid(10, None).unwrap();
         let saved = d.render();
         d.rebase(saved).unwrap();
-        match c.owner_now(&d, &shells) {
+        match c.owner_now(&d, &shells, &[]) {
             Some(SolidOwner::New { id: 9, kv, .. }) => assert!(kv.iter().any(|(k, v)| k == "targetname" && v == "mine")),
             o => panic!("{o:?}"),
         }
@@ -1300,7 +1302,7 @@ mod tests {
         let other = MAP.replace("\t\"classname\" \"func_detail\"\n\t\"targetname\" \"mine\"\n\tsolid\n\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t\"classname\" \"light\"\n\t\"origin\" \"0 0 0\"\n");
         let d = Doc::from_text("x.vmf".into(), other).unwrap();
         assert!(d.has_slot(9));
-        assert_eq!(c.owner_now(&d, &shells), None);
+        assert_eq!(c.owner_now(&d, &shells, &[]), None);
     }
 
     fn world_with(d: Doc, g: Group) -> World {
@@ -1364,6 +1366,36 @@ mod tests {
         assert!(ed.doc.solid(20).is_none(), "brush 20 taken back");
         assert_eq!(ed.doc.extra(9), None, "and the editor block it set for entity 9");
         assert!(!ed.doc.render().contains("\"targetname\" \"mine\""));
+    }
+
+    #[test]
+    fn one_step_that_changed_the_class_and_dropped_a_brush_undoes_after_a_save() {
+        // parked work laid back as one step: entity 9 became func_brush and lost brush 12; then the map was saved
+        let map = MAP.replace("\t{\n\t\t\"id\" \"10\"\n\t}\n", "\t{\n\t\t\"id\" \"10\"\n\t}\n\tsolid\n\t{\n\t\t\"id\" \"12\"\n\t}\n");
+        let mut d = Doc::from_text("x.vmf".into(), map).unwrap();
+        let (h, rest) = d.shell(9).unwrap();
+        let before = d.head(9).unwrap();
+        let mut after = before.clone();
+        for kv in after.kv.iter_mut().filter(|(k, _)| k == "classname") {
+            kv.1 = "func_brush".into();
+        }
+        let gone = SolidChange { id: 12, before: d.solid(12).map(str::to_string), after: None, owner: SolidOwner::Entity(9) };
+        d.put_solid(12, None).unwrap();
+        d.set_head(9, &after).unwrap();
+        let saved = d.render();
+        d.rebase(saved).unwrap();
+        assert!(d.solid(12).is_none());
+        let mut g = step(vec![gone], vec![(9, h, rest)]);
+        g.heads = vec![(9, before, after)];
+        let mut w = world_with(d, g);
+        w.insert_resource(Ents::default());
+        w.insert_resource(Selection::default());
+        w.insert_resource(crate::brushes::BrushSel::default());
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().failed, None);
+        let ed = w.resource::<Editor>();
+        assert_eq!(ed.doc.solid_owner(12).and_then(|o| o.entity()), Some(9));
+        assert_eq!(ed.doc.head(9).and_then(|h| h.get("classname").map(str::to_string)).as_deref(), Some("func_detail"));
     }
 
     fn live(d: Doc) -> World {

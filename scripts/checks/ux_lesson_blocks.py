@@ -77,7 +77,8 @@ e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=6)
 L.aim([0, -700, Z + 900], [55, 90])
 take(L, 'tool:Блок')
 L.click('block:shape:wedge', frames=6)
-L.drag(L.px([-128, -384, Z]), L.px([128, -128, Z]))
+# the near left corner of the box sits under the lesson card at 1.25: the other diagonal, both ends in sight
+L.drag(L.px([-128, -128, Z]), L.px([128, -384, Z]))
 # steps 9 and 10 wait for «Вырезать форму…» and the selection frame from other builds
 L.done(10, 'a wedge')
 e.check('Новый блок: клин' in undo_labels(e), 'a step «Новый блок: клин» in the history')

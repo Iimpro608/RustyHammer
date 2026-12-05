@@ -558,6 +558,11 @@ pub struct Lessons {
     /// The map that was open when a lesson asked for its own: the lesson waits until it is gone, so it never
     /// starts on that map while the question about saving it is still up. The flag: that question was seen.
     leave: Option<(Option<PathBuf>, bool)>,
+    /// The step's picture on screen, the free part of the view and the whole window, when the picture does not
+    /// fit the free part: the camera is moved once per step so it does (`fit_picture`).
+    fit_req: Option<(egui::Rect, egui::Rect, egui::Rect)>,
+    /// The step whose picture was fitted or found in view already.
+    fitted: Option<(usize, usize)>,
     /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
     /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
     depth: Vec<Option<usize>>,
@@ -1683,6 +1688,45 @@ fn run_requests(world: &mut World, reqs: Vec<Value>) {
     }
 }
 
+/// Moves the camera once per step so the step's picture lies in the free part of the view: back along the look
+/// until it is small enough, then sideways and up or down until its middle is the free part's middle. The
+/// angles stay. A step played by «Показать» or a stroke moves the camera itself and is let be.
+fn fit_picture(world: &mut World) {
+    let Some((g, free, screen)) = world.resource_mut::<Lessons>().fit_req.take() else { return };
+    let (at, pts) = {
+        let l = world.resource::<Lessons>();
+        let Some(at) = l.run.as_ref().map(|r| (r.lesson, r.step)) else { return };
+        (at, l.ghost.iter().filter(|g| g.kind != GhostKind::Swipe).flat_map(|g| g.pts.clone()).collect::<Vec<_>>())
+    };
+    world.resource_mut::<Lessons>().fitted = Some(at);
+    if pts.is_empty() || free.width() < 40.0 || free.height() < 40.0 {
+        return;
+    }
+    let mut q = world.query_filtered::<(&Transform, &Projection), (With<crate::MainCam>, Without<crate::actions::ShotCam>)>();
+    let Some((tf, proj)) = q.iter(world).next().map(|(t, p)| (*t, p.clone())) else { return };
+    let Projection::Perspective(pp) = proj else { return };
+    let Some((pos, ang, fwd)) = view_cam(world) else { return };
+    let map = |v: Vec3| Vec3::new(v.x, -v.z, v.y);
+    let (right, up) = (map(tf.right().as_vec3()), map(tf.up().as_vec3()));
+    let n = pts.len() as f32;
+    let mid = pts.iter().fold(Vec3::ZERO, |a, p| a + Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)) / n;
+    let d = (mid - pos).dot(fwd);
+    if d <= 1.0 {
+        return;
+    }
+    // points per map unit at the picture's depth: the camera draws over the whole window
+    let f = screen.height() / 2.0 / (pp.fov / 2.0).tan();
+    let s = (g.width() / free.width()).max(g.height() / free.height()).max(1.0);
+    let s = if s > 1.0 { s * 1.15 } else { 1.0 };
+    let depth = d * s;
+    let c = screen.center();
+    let gc = c + (g.center() - c) / s;
+    let shift = free.center() - gc;
+    let to = pos - fwd * (depth - d) - right * (shift.x * depth / f) + up * (shift.y * depth / f);
+    crate::wlog!("урок: картинка шага не в свободной части вида, вид отодвинут на {:.0}", to.distance(pos));
+    world.resource_mut::<Actions>().push(Action::Camera { pos: Some(to.to_array()), ang: Some(ang) });
+}
+
 /// The step's starting point for `turn`, `fly` and `moved`, taken when it begins; the most turned and flown since.
 fn track(world: &mut World, at: (usize, usize)) {
     let Some((pos, ang, _)) = view_cam(world) else { return };
@@ -1712,6 +1756,7 @@ pub fn check(world: &mut World) {
     }
     drive_stroke(world);
     drive_hand(world);
+    fit_picture(world);
     if let Some(reqs) = world.resource_mut::<Lessons>().show_req.take() {
         run_requests(world, reqs);
     }
@@ -2476,6 +2521,22 @@ pub fn system(
         });
     theme::mark(&ctx, "lesson:card", r.response.rect);
     theme::set_keep_clear(Some(r.response.rect));
+    // the picture of a new step: in the free part of the view (above the card, inside the side panels) or the
+    // camera is moved once to bring it there, whatever the window's size
+    if l.fitted != Some((li, si)) {
+        if let Some(g) = ghost_at(&ctx) {
+            let c = r.response.rect;
+            let mut free = view.shrink(12.0);
+            if c.intersects(free) && c.top() - 8.0 - free.top() > free.height() * 0.4 {
+                free.max.y = c.top() - 8.0;
+            }
+            if free.contains_rect(g) {
+                l.fitted = Some((li, si));
+            } else {
+                l.fit_req = Some((g, free, ctx.content_rect()));
+            }
+        }
+    }
     if show {
         l.show_req = Some(step.show.clone());
     }

@@ -108,6 +108,8 @@ e.check(len(b0) >= 1, f'a barrel stands where the step shows ({len(b0)})')
 o0 = b0[0]['origin'] if b0 else [-224, 160, g]
 e.check(abs(o0[2] - L.ground(o0[0], o0[1])) < 24, f'on the ground (z {o0[2]:.0f})')
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=6)
+# Escape changes what floats over the view (the keys panel follows the tool): both ends open again
+L.fit([[o0[0], o0[1], o0[2] + 20], [o0[0] + 260, o0[1], o0[2] + 20]])
 a = L.px([o0[0], o0[1], o0[2] + 20])
 L.tap(a)
 L.drag(a, L.px([o0[0] + 260, o0[1], o0[2] + 20]), frames=30)

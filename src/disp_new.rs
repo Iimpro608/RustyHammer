@@ -65,44 +65,60 @@ fn cuts(lo: f64, hi: f64) -> Vec<f64> {
     (0..=n).map(|i| if i == n { hi } else { (lo + (hi - lo) * i as f64 / n as f64).round() }).collect()
 }
 
-fn snapped(world: &World, r: [f64; 4]) -> [f64; 4] {
+fn snapped(world: &World, r: [f64; 4], reach: f64) -> [f64; 4] {
     let v = world.resource::<ViewState>();
     let st = if v.snap { v.block_grid() as f64 } else { 1.0 };
     let q = |x: f64| (x / st).round() * st;
     let g = [q(r[0].min(r[2])), q(r[1].min(r[3])), q(r[0].max(r[2])), q(r[1].max(r[3]))];
-    edge_snap(world, g)
+    edge_snap(world, g, reach)
 }
 
-/// A side of the rectangle this close to the edge of ground beside it goes onto that edge: the new border then lies on
-/// the neighbour's border and takes its heights, with no strip of nothing between them.
+/// How near a side drawn through the control port must come to the edge of ground beside it to go onto it.
 const EDGE_SNAP: f64 = 64.0;
 
-fn edge_snap(world: &World, r: [f64; 4]) -> [f64; 4] {
-    let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return r };
+/// How near a side drawn by hand must come to the edge of ground beside it: a few pixels where it is drawn,
+/// none with Ctrl or with «Прилипать к соседним» off.
+fn hand_reach(world: &World, at: [f64; 3]) -> f64 {
+    let ctrl = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight));
+    if !crate::stick::on(world, ctrl) {
+        return 0.0;
+    }
+    let p = Vec3::from_array(crate::scene::to_bevy32([at[0] as f32, at[1] as f32, at[2] as f32]));
+    crate::stick::reach_in(world, p).unwrap_or(0.0)
+}
+
+/// A side of the rectangle within `reach` of the edge of ground beside it goes onto that edge: the new border then
+/// lies on the neighbour's border and takes its heights, with no strip of nothing between them.
+fn edge_snap(world: &World, r: [f64; 4], reach: f64) -> [f64; 4] {
+    let Some(t) = world.get_resource::<crate::terrain::Terrain>().filter(|_| reach > 0.0) else { return r };
     let mut out = r;
+    let mut caught = Vec::new();
     // (side index, axis, the other axis' span)
     for (i, axis) in [(0usize, 0usize), (2, 0), (1, 1), (3, 1)] {
         let o = 1 - axis;
         let (lo, hi) = (r[o], r[o + 2]);
-        let mut best: Option<f64> = None;
+        let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
         for p in &t.patches {
             if p.normal[2] < 0.5 || p.hi[o] <= lo + 1.0 || p.lo[o] >= hi - 1.0 {
                 continue;
             }
             for e in [p.lo[axis], p.hi[axis]] {
                 let d = (e - r[i]).abs();
-                if d <= EDGE_SNAP && best.is_none_or(|b| d < (b - r[i]).abs()) {
-                    best = Some(e);
+                if d <= reach && best.is_none_or(|b| d < (b.0 - r[i]).abs()) {
+                    best = Some((e, p.lo, p.hi));
                 }
             }
         }
-        if let Some(e) = best {
+        if let Some((e, lo, hi)) = best {
             out[i] = e.round();
+            caught.push(crate::stick::Catch { axis, at: out[i], how: crate::stick::How::Flush, lo, hi });
         }
     }
     if out[2] - out[0] < MIN_SIDE || out[3] - out[1] < MIN_SIDE {
         return r;
     }
+    let z = caught.first().map_or(0.0, |c| c.hi[2]);
+    crate::stick::show(caught, [out[0], out[1], z], [out[2], out[3], z]);
     out
 }
 
@@ -305,8 +321,8 @@ fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
     Ok(json!({"replaced": moved, "patches": touched.len(), "rect": r}))
 }
 
-fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool) -> ActionResult {
-    let [x0, y0, x1, y1] = snapped(world, rect);
+fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool, reach: f64) -> ActionResult {
+    let [x0, y0, x1, y1] = snapped(world, rect, reach);
     if x1 - x0 < MIN_SIDE || y1 - y0 < MIN_SIDE {
         return Err(format!("слишком маленький прямоугольник: нужно хотя бы {MIN_SIDE}×{MIN_SIDE} ед."));
     }
@@ -397,7 +413,8 @@ pub fn op(world: &mut World, r: &DispReq) -> ActionResult {
         "new" | "replace" => {
             let rect = r.rect.ok_or("rect")?;
             let at = r.at.ok_or("at: the height the drag started on")?;
-            let res = create(world, rect, at, r.op == "replace");
+            // a replacement confirms the rectangle the question showed, already snapped
+            let res = create(world, rect, at, r.op == "replace", if r.op == "replace" { 0.0 } else { EDGE_SNAP });
             if r.op == "replace" {
                 let mut d = world.resource_mut::<TerrainDraw>();
                 d.ask = None;
@@ -452,7 +469,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
     if pressed {
         if let Some(p) = at {
             let s = world.resource::<TerrainDraw>().start.unwrap_or(p);
-            let r = snapped(world, [s[0], s[1], p[0], p[1]]);
+            let r = snapped(world, [s[0], s[1], p[0], p[1]], hand_reach(world, p));
             let changed = world.resource::<TerrainDraw>().rect != Some(r);
             let o = if changed { Some(overlap(world, r, s[2])) } else { None };
             let mut d = world.resource_mut::<TerrainDraw>();
@@ -471,11 +488,12 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         (d.start.take(), d.cur)
     };
     if let (Some(s), Some(c)) = (s, c) {
-        match create(world, [s[0], s[1], c[0], c[1]], s[2], false) {
+        let reach = hand_reach(world, c);
+        match create(world, [s[0], s[1], c[0], c[1]], s[2], false, reach) {
             Ok(_) => world.resource_mut::<TerrainDraw>().armed = false,
             Err(e) if e == OVERLAP => {
                 // the rectangle and its red part stay drawn while the question is up
-                let r = snapped(world, [s[0], s[1], c[0], c[1]]);
+                let r = snapped(world, [s[0], s[1], c[0], c[1]], reach);
                 let o = overlap(world, r, s[2]);
                 let empty = partly_empty(world, r, s[2]);
                 let mut d = world.resource_mut::<TerrainDraw>();

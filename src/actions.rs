@@ -182,6 +182,14 @@ pub enum Action {
         #[serde(default)]
         kv: Option<Map<String, Value>>,
     },
+    /// «Материалы модели»: `material` in place of texture `index` of the props, or their own back with none.
+    Slot {
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        index: usize,
+        #[serde(default)]
+        material: Option<String>,
+    },
     /// Exact placement of several entities as one step (what a gizmo drag produces).
     Transform {
         items: Vec<TfItem>,
@@ -1193,6 +1201,10 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
     if let Some(n) = e.get("targetname") {
         v["targetname"] = json!(n);
     }
+    let sw = crate::slots::swaps(e);
+    if !sw.is_empty() {
+        v["mats"] = json!(sw.iter().map(|s| json!({"index": s.index, "orig": s.orig, "material": s.mat})).collect::<Vec<_>>());
+    }
     let ents = world.resource::<Ents>();
     if let Some(l) = ents.layer.get(&id) {
         v["layer"] = json!(l.code());
@@ -2046,6 +2058,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         }
                     }
                 }
+                // swapped materials name the textures of the old model: another model starts with its own
+                if before.1.as_deref().map(crate::vfs::normalize) != e.get("model").map(crate::vfs::normalize) {
+                    for k in crate::slots::keys_of(&e) {
+                        e.remove(&k);
+                    }
+                }
                 if let Some(m) = scene::prop_model(&e) {
                     if before != (e.class().to_ascii_lowercase(), e.get("model").map(|m| m.to_ascii_lowercase())) {
                         let cls = e.class().to_string();
@@ -2072,6 +2090,49 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
             }
             Ok(r)
+        })(),
+        Action::Slot { ids, index, material } => (|| {
+            let ids = target_ids(world, &ids)?;
+            let mat = match &material {
+                Some(m) => Some(crate::slots::clean_material(m).ok_or_else(|| format!("«{m}» — не имя материала"))?),
+                None => None,
+            };
+            if let Some(m) = &mat {
+                let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+                let Some((shader, _)) = crate::material::shader_params(&vfs, m) else { return Err(format!("материал {m} не найден")) };
+                if let Some(why) = crate::slots::refused(m, &shader) {
+                    world.resource_mut::<Actions>().report = Some(Report { title: "Материал не подходит для модели".into(), lines: vec![], warnings: vec![format!("{m}: {why}.")], error: true });
+                    return Err(format!("{m}: {why}"));
+                }
+            }
+            let mut states = Vec::new();
+            for id in &ids {
+                let mut e = get_ent(world, *id);
+                let Some(model) = scene::prop_model(&e) else { continue };
+                let k = crate::slots::key(index);
+                // a key written another way for the same texture ("rh_mat03") goes too
+                for old in crate::slots::keys_of(&e).into_iter().filter(|o| crate::slots::index_of(o) == Some(index) && !o.eq_ignore_ascii_case(&k)) {
+                    e.remove(&old);
+                }
+                match &mat {
+                    Some(m) => {
+                        let info = editor::model_info(world, &model).ok_or_else(|| format!("{model} не загрузилась"))?;
+                        let Some((name, own)) = info.textures.get(index) else { return Err(format!("у {model} нет материала №{index}")) };
+                        // the model's own material picked again is no swap
+                        if m == own {
+                            e.remove(&k);
+                        } else {
+                            e.set(&k, crate::slots::value(name, m));
+                        }
+                    }
+                    None => e.remove(&k),
+                }
+                states.push((*id, Some(e)));
+            }
+            if states.is_empty() {
+                return Err("в выделении нет моделей".into());
+            }
+            edited(world, if mat.is_some() { "Материал модели" } else { "Свой материал модели" }, states)
         })(),
         Action::Transform { items, notice } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
@@ -2151,7 +2212,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                     if lo.x > hi.x {
                         // a fine nudging grid would leave the copy almost on top of the original
-                        let g = world.resource::<ViewState>().grid.max(editor::BLOCK_GRID);
+                        let g = world.resource::<ViewState>().grid.max(editor::COPY_GAP);
                         [g, g, 0.0]
                     } else {
                         beside_offset(world, lo, hi)

@@ -286,5 +286,6 @@ try:
     e.call(cmd='send_pack', op='close')
 finally:
     e.stop()
+nmlib.other_disk_checks()
 print('tools:', 'game' if game_tools else 'tools++', 'scale', scale)
 finish()

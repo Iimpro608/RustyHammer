@@ -235,11 +235,55 @@ pub struct Missing {
     pub ids: Vec<u64>,
 }
 
+/// A model whose .mdl is there but a file it cannot do without is not: the view draws a box for it and the build
+/// drops it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Broken {
+    pub name: String,
+    /// The missing file, inside the game.
+    pub part: String,
+    /// Where the .mdl is read from, in words: «из дополнения «…»».
+    pub from: String,
+    pub ids: Vec<u64>,
+}
+
+/// Where a file is read from, as words to put in a sentence.
+pub fn from_words(vfs: &Vfs, rel: &str) -> String {
+    match vfs.source_of(rel) {
+        Some(crate::vfs::Origin::Own { from, .. }) if from == "проект" => "из папки проекта".into(),
+        Some(crate::vfs::Origin::Own { from, .. }) if from.starts_with("набор ") => format!("из {}", from.replacen("набор", "набора", 1)),
+        Some(crate::vfs::Origin::Own { from, .. }) if !from.is_empty() => format!("из дополнения «{from}»"),
+        _ => "из игры".into(),
+    }
+}
+
+/// The file a present model lacks to be drawn and built: the same parts `model::load` reads.
+pub fn model_gap(vfs: &Vfs, m: &str) -> Option<String> {
+    if !vfs.exists(m) {
+        return None;
+    }
+    let base = m.trim_end_matches(".mdl");
+    if !vfs.exists(&format!("{base}.vvd")) {
+        return Some(format!("{base}.vvd"));
+    }
+    (!["dx90.vtx", "vtx", "dx80.vtx", "sw.vtx"].iter().any(|e| vfs.exists(&format!("{base}.{e}")))).then(|| format!("{base}.dx90.vtx"))
+}
+
+/// A model the editor cannot draw and the build cannot put in, in a line for «Проблемы»; `None` when it is whole.
+pub fn model_trouble(vfs: &Vfs, m: &str) -> Option<String> {
+    let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    if !vfs.exists(m) {
+        return Some(format!("нет файла {} ни в игре, ни в дополнениях", file(m)));
+    }
+    model_gap(vfs, m).map(|part| format!("нет файла {}, модель {}", file(&part), from_words(vfs, m)))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
     /// Entry rel → things on the map that use it.
     pub used: BTreeMap<String, Vec<u64>>,
     pub missing: Vec<Missing>,
+    pub broken: Vec<Broken>,
     /// Project files the build packs: path inside the game, file.
     pub pack: Vec<(String, PathBuf)>,
     pub pack_bytes: u64,
@@ -515,6 +559,13 @@ pub fn refs(doc: &crate::doc::Doc) -> Refs {
                 r.sounds.entry(s).or_default().push(id);
             }
         }
+        // a material put on a part of a model: its textures go with the map like any other's
+        for s in crate::slots::swaps(e) {
+            let v = r.materials.entry(s.mat).or_default();
+            if v.last() != Some(&id) {
+                v.push(id);
+            }
+        }
     }
     if let Some(d) = doc.world_key("detailmaterial").filter(|d| !d.trim().is_empty()) {
         r.materials.entry(normalize(&d)).or_default();
@@ -601,6 +652,9 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
     for (m, ids) in &r.models {
         if vfs.exists(m) {
             model_files(vfs, m, &mut pack);
+            if let Some(part) = model_gap(vfs, m) {
+                u.broken.push(Broken { name: m.clone(), part, from: from_words(vfs, m), ids: ids.clone() });
+            }
         } else {
             u.missing.push(Missing { kind: Kind::Model, name: m.clone(), ids: ids.clone() });
         }
@@ -2084,6 +2138,7 @@ pub fn state_json() -> Value {
         "cards": cards,
         "busy": s.busy,
         "missing": s.usage.missing,
+        "broken": s.usage.broken,
         "unused": s.entries.iter().filter(|e| !s.usage.used.contains_key(&e.rel)).map(|e| e.rel.clone()).collect::<Vec<_>>(),
         "pack": s.usage.pack.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
         "pack_bytes": s.usage.pack_bytes,
@@ -2483,6 +2538,16 @@ pub fn packs_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_material_put_on_a_model_part_is_named_by_the_map() {
+        let vmf = "versioninfo\n{\n}\nworld\n{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\n}\nentity\n{\n\"id\" \"7\"\n\"classname\" \"prop_static\"\n\"model\" \"models/props/crate.mdl\"\n\"rh_mat0\" \"models/props/crate_wood>mypack/planks\"\n\"rh_mat1\" \"models/props/crate_metal>mypack/planks\"\n}\n";
+        let doc = crate::doc::Doc::from_text(PathBuf::from("t.vmf"), vmf.into()).unwrap();
+        let r = refs(&doc);
+        let (id, _) = doc.points().next().unwrap();
+        assert_eq!(r.materials.get("mypack/planks"), Some(&vec![id]));
+        assert!(r.models.contains_key("models/props/crate.mdl"));
+    }
 
     fn pack(id: &str, uid: &str, on: bool) -> library::Pack {
         library::Pack { id: id.into(), dir: PathBuf::from(id), m: library::Manifest { name: id.into(), uid: uid.into(), on, ..Default::default() } }

@@ -207,7 +207,7 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, hit: Option<(Vec3
         return;
     }
     let screen = ray.map(|r| r.0);
-    if buttons.just_pressed(MouseButton::Right) && world.resource::<UiState>().outline.busy() {
+    if super::flyhold::cancels(world) && world.resource::<UiState>().outline.busy() {
         world.resource_mut::<UiState>().outline.reset();
         return;
     }

@@ -46,6 +46,9 @@ pub struct CardUi {
     nudge: [f32; 3],
     turn: f32,
     size: f32,
+    /// «Материалы модели»: a small picture of a material, and whether it was made for brushes.
+    mat_pics: HashMap<String, Option<egui::TextureHandle>>,
+    mat_brush: HashMap<String, bool>,
 }
 
 fn set_kv(actions: &mut Actions, pairs: &[(&str, String)]) {
@@ -526,6 +529,9 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         theme::rule(ui);
         prop_block(ui, u, actions, m, info, &mut c, skin);
     }
+    if let (Some(info), Some(lib)) = (&info, c.lib) {
+        slots_block(ui, u, actions, id, e, info, lib, skin);
+    }
     // a house's door keeps its paint when its wall is built again: the one look of it a beginner can change
     if let (Some(m), Some(info), true, true) = (&model, &info, u.simple, door && e.get(crate::build::leaf::KEY).is_some()) {
         theme::rule(ui);
@@ -656,6 +662,114 @@ fn skin_block(ui: &mut egui::Ui, actions: &mut Actions, m: &str, info: &crate::s
                 }
             }
         });
+    }
+}
+
+/// A material's picture for the card, read once (small) and kept.
+fn mat_pic(ctx: &egui::Context, cache: &mut HashMap<String, Option<egui::TextureHandle>>, lib: &Lib, name: &str) -> Option<TextureId> {
+    let got = cache.entry(name.to_string()).or_insert_with(|| {
+        let d = crate::material::resolve(&lib.vfs, name);
+        let (w, h, px, _) = d.base.as_ref().and_then(|p| lib.vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 64))?;
+        Some(ctx.load_texture(format!("slot:{name}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR))
+    });
+    got.as_ref().map(|t| t.id())
+}
+
+/// «Материалы модели»: one row per material the model shows in its skin, with its picture, «Заменить…» and, on a
+/// swapped one, «Вернуть».
+#[allow(clippy::too_many_arguments)]
+fn slots_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, info: &scene::ModelInfo, lib: &Lib, skin: usize) {
+    if info.textures.is_empty() {
+        return;
+    }
+    let swaps = crate::slots::swaps(e);
+    // the textures the model shows in this skin, in the order of its parts
+    let mut shown: Vec<usize> = Vec::new();
+    for t in &info.part_tex {
+        if let Some(k) = t.get(skin).or_else(|| t.first()) {
+            if !shown.contains(k) && *k < info.textures.len() {
+                shown.push(*k);
+            }
+        }
+    }
+    if shown.is_empty() {
+        return;
+    }
+    theme::rule(ui);
+    theme::section(ui, &format!("Материалы модели · {}", shown.len()));
+    let mut brush_on = false;
+    for k in &shown {
+        let (orig, own) = &info.textures[*k];
+        let sw = swaps.iter().find(|s| s.index == *k && crate::slots::fits(s, &info.textures));
+        let now = sw.map(|s| s.mat.clone()).unwrap_or_else(|| own.clone());
+        let brush = sw.is_some_and(|s| *u.card.mat_brush.entry(s.mat.clone()).or_insert_with(|| crate::material::shader_params(&lib.vfs, &s.mat).is_some_and(|(sh, _)| crate::slots::brush_shader(&sh))));
+        brush_on |= brush;
+        let pic = if now.is_empty() { None } else { mat_pic(ui.ctx(), &mut u.card.mat_pics, lib, &now) };
+        let row = ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            ui.painter().rect_filled(r, theme::RADIUS, SURFACE);
+            if let Some(t) = pic {
+                ui.painter().image(t, r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            if sw.is_some() {
+                ui.painter().rect_stroke(r, theme::RADIUS, egui::Stroke::new(2.0, if brush { WARN } else { ACCENT }), egui::StrokeKind::Inside);
+            }
+            ui.vertical(|ui| {
+                let title = if now.is_empty() { orig.rsplit('/').next().unwrap_or(orig).to_string() } else { super::matrow::short(&now) };
+                ui.add(egui::Label::new(egui::RichText::new(title).color(TEXT)).truncate()).on_hover_text(if now.is_empty() { orig.clone() } else { now.clone() });
+                let sub = match sw {
+                    Some(_) => format!("вместо «{}»", super::matrow::short(if own.is_empty() { orig } else { own })),
+                    None if own.is_empty() => "материал не найден".to_string(),
+                    None => "свой материал модели".to_string(),
+                };
+                ui.add(egui::Label::new(theme::faint(sub)).truncate());
+                ui.horizontal(|ui| {
+                    let b = ui.button("Заменить…").on_hover_text("Выбрать другой материал для этой части модели: в виде он появится сразу, в игре — после сборки");
+                    theme::mark(ui.ctx(), format!("card:slot:{k}:swap"), b.rect);
+                    if b.clicked() {
+                        let index = *k;
+                        super::matrow::ask_model(&format!("card:slot:{k}"), move |n| Action::Slot { ids: Some(vec![id]), index, material: Some(n) });
+                    }
+                    if sw.is_some() {
+                        let b = ui.button("Вернуть свой").on_hover_text("Вернуть этой части модели её собственный материал");
+                        theme::mark(ui.ctx(), format!("card:slot:{k}:back"), b.rect);
+                        if b.clicked() {
+                            actions.push(Action::Slot { ids: Some(vec![id]), index: *k, material: None });
+                        }
+                    }
+                });
+            });
+        });
+        theme::mark(ui.ctx(), format!("card:slot:{k}"), row.response.rect);
+    }
+    // swaps of textures this skin does not show, and of a model that has changed since
+    let mut hidden: Vec<&crate::slots::Swap> = swaps.iter().filter(|s| !shown.contains(&s.index) || !crate::slots::fits(s, &info.textures)).collect();
+    // with swaps that no longer fit, those are what the line is about and what the button takes away
+    let stale = hidden.iter().filter(|s| !crate::slots::fits(s, &info.textures)).count();
+    if stale > 0 {
+        hidden.retain(|s| !crate::slots::fits(s, &info.textures));
+    }
+    if !hidden.is_empty() {
+        let text = if stale > 0 {
+            format!("Замен, которые не подходят к этой модели: {stale}. Модель изменилась — эти замены не видны и в карту не попадут.")
+        } else {
+            format!("Ещё замен в других окрасках: {}", hidden.len())
+        };
+        ui.label(egui::RichText::new(text).size(12.0).color(if stale > 0 { WARN } else { TEXT_DIM }));
+        let b = ui.small_button("Убрать их");
+        theme::mark(ui.ctx(), "card:slot:hidden_back", b.rect);
+        if b.clicked() {
+            for s in &hidden {
+                actions.push(Action::Slot { ids: Some(vec![id]), index: s.index, material: None });
+            }
+        }
+    }
+    if brush_on {
+        let r = ui.label(egui::RichText::new("Материал в жёлтой рамке сделан для стен и пола. Для модели при сборке будет сделан его вариант: рисунок и рельеф останутся, блеск может пропасть.").size(12.0).color(WARN));
+        theme::mark(ui.ctx(), "card:slot:brush_warn", r.rect);
+    }
+    if info.skins > 1 && !swaps.is_empty() {
+        ui.label(theme::faint("Замена привязана к материалу, а не к месту на модели. В другой окраске на этом месте может оказаться другой материал — тогда замена там не видна."));
     }
 }
 

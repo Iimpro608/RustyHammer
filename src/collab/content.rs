@@ -956,6 +956,8 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
         lods: 1,
         card_share: 0.0,
         error: Some("загружается…".into()),
+        textures: vec![],
+        part_tex: vec![],
     };
     let mut batch = crate::scene::AssetBatch { models: vec![(m.to_string(), crate::scene::ModelEntry { parts: vec![(mesh, vec![LOADING_MAT.to_string()])], info, bvh })], ..Default::default() };
     if !world.resource::<Lib>().mats.contains_key(LOADING_MAT) {

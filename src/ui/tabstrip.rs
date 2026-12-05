@@ -36,6 +36,13 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
             if r.clicked() {
                 actions.push(Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }));
             }
+            if !tabs::keeper() {
+                ui.add_space(8.0);
+                let r = ui.label(egui::RichText::new("Вкладки открыты в другом окне редактора — здесь только эта карта").color(TEXT_DIM).size(13.0)).on_hover_text(
+                    "Отложенные карты и их несохранённые правки — в первом окне. Здесь можно открыть одну карту; другая откроется вместо неё, с обычным вопросом о сохранении.",
+                );
+                theme::mark(ui.ctx(), "tab:other_window", r.rect);
+            }
             if let Some(o) = opening {
                 let name = o.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 ui.add_space(8.0);

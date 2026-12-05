@@ -419,7 +419,7 @@ fn lacking(world: &World, src: &Doc) -> Vec<(&'static str, String)> {
 fn lacking_text(l: &[(&'static str, String)]) -> String {
     let shown: Vec<String> = l.iter().take(3).map(|(k, n)| format!("{k} «{n}»")).collect();
     let more = if l.len() > 3 { format!(" и ещё {}", l.len() - 3) } else { String::new() };
-    format!("На этой карте нет: {}{more} — вместо них видна заглушка. Подключите набор или игру, где они есть", shown.join(", "))
+    format!("На этой карте нет: {} — вместо них видна заглушка. Подключите набор или игру, где они есть", shown.join(", ") + &more)
 }
 
 // ------------------------------------------------------------------------------------------ cut

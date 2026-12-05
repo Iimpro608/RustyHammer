@@ -38,7 +38,8 @@ def pick_face(ed, pos, ang):
     ed.call(cmd='camera', pos=pos, ang=ang)
     ed.settle(6)
     v = ed.view()
-    c = [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]
+    # right of the middle: in «Полный» at 1.25 the open tool column reaches past the view's middle
+    c = [v[0] + (v[2] - v[0]) * 0.75, (v[1] + v[3]) / 2]
     ed.inp({'move': c}, frames=3)
     ed.inp({'click_at': c}, frames=4)
     return ed.call(cmd='face', op='info')
@@ -59,6 +60,9 @@ def mine(ed):
 
 
 def open_edit(ed):
+    # a pointer left over the tool column opens its group's menu over the view
+    v = ed.view()
+    ed.inp({'move': [v[2] - 30, (v[1] + v[3]) / 2]}, frames=4)
     ed.key('g', frames=6)
     fi = pick_face(ed, [120, 256, 128], [0, 0])
     if fi.get('selected') != 1:

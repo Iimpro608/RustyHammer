@@ -175,7 +175,7 @@ try:
 
     if nogap:
         raise SystemExit
-    # ------------------------------------------------------------------ a ceiling of one's own, 3 units too high
+    # ------------------------------------------------------------------ a ceiling of one's own, 12 units too high (a narrower one lets in only a glimmer: vrad without -fast)
     e.key('Escape')
     ids = ceil[0].get('solids') or []
     if ids:
@@ -184,14 +184,14 @@ try:
         e.call(cmd='brush', op='clear')
     xs_out = [min(w['a'][0] for w in walls) - 8, max(w['a'][0] for w in walls) + 8]
     ys_out = [min(w['a'][1] for w in walls) - 8, max(w['a'][1] for w in walls) + 8]
-    made = e.call(cmd='brush', op='box', lo=[xs_out[0], ys_out[0], top + 3], hi=[xs_out[1], ys_out[1], top + 11])
+    made = e.call(cmd='brush', op='box', lo=[xs_out[0], ys_out[0], top + 12], hi=[xs_out[1], ys_out[1], top + 20])
     plate = (made.get('created') or [None])[0] if isinstance(made.get('created'), list) else made.get('created')
     e.call(cmd='brush', op='clear')
     e.settle(6)
     rows = ready_rows()
     gap = next((r for r in rows if r['key'] == 'gap'), None)
     print('   rows:', [(r['key'], r['text']) for r in rows])
-    check(gap is not None and 'Щель: свет пройдёт' in gap['text'], f'a slab 3 units over the walls is a slit: {gap and gap["text"]}')
+    check(gap is not None and 'Щель: свет пройдёт' in gap['text'], f'a slab 12 units over the walls is a slit: {gap and gap["text"]}')
     if builds and gap:
         out = build('the room with the slit')
         if out:

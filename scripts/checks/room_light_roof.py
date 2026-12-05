@@ -1,8 +1,10 @@
-"""A closed room under a roof, then with a stairwell by its wall up into the attic, built with the game's vbsp, vvis
-and vrad, through real input: a room pulled with «Комната», a roof put on it with «Крыша», a stair pulled with
-«Лестница» along a wall inside it so its stairwell through the ceiling reaches the wall. A roof keeps the sky off
-by itself (the build adds no light covers under it), and a stairwell by a wall gets none on that wall: both builds
-must still leave every face of the room under the ceiling black, the stair's too. The attic's light and that of the\nstairwell's sides (inside the ceiling, facing the attic) are printed.
+"""A closed room under a roof, then with a stairwell by its wall up into the attic, then with the gables taken off,
+built with the game's vbsp, vvis and vrad, through real input: a room pulled with «Комната», a roof put on it with
+«Крыша», a stair pulled with «Лестница» along a wall inside it so its stairwell through the ceiling reaches the wall,
+the roof picked in «Править» and «Фронтоны» switched off. Closed, the room under the ceiling, the attic without a
+lamp and the stairwell's sides must come out black, luxel by luxel as they are drawn (the row past a face's edge
+counts); with the ends open the attic must take the daylight in. The fast «Как в игре» view from inside the attic
+says the same: dark closed; open, daylight at its ends (it has no sky light under a roof, so the open attic's own\nfaces stay darker there than in the build).
 
 usage: room_light_roof.py   env RL_SB (sandbox), RL_EXE (editor), RL_SCALE (UI scale), RL_FULL=1 («Полный»), WF_CHECK_PORTS"""
 import json, os, sys, time
@@ -31,6 +33,13 @@ DARK = 2.0
 
 def info():
     return e.call(cmd='house', op='info')
+
+
+def has(name, timeout=3):
+    try:
+        return e.wait_rect(name, timeout)
+    except RuntimeError:
+        return None
 
 
 def parts(kind):
@@ -101,6 +110,51 @@ def light_in(out, box, skip_above=None, what=''):
     return max([(v or {}).get('max', 0.0) for v in s.values()] + [lx['max']]), len(rows)
 
 
+def drawn_in(out, box, toward, what):
+    """Brightest and mean drawn luxel of the faces in `box` that look at the point `toward` (the attic's inside, not
+    the roof's outer top over it: nothing over the box's floor that faces up), and how many there are."""
+    lx = [(p, b, n) for p, b, n in roomlight.seen(out, *box) if sum((toward[k] - p[k]) * n[k] for k in range(3)) > 0
+          and not (n[2] > 0.3 and p[2] > box[0][2] + 2.5)]
+    vals = [b for _, b, _ in lx]
+    m, mean = max(vals, default=0.0), sum(vals) / max(len(vals), 1)
+    hot = sorted([(b, p, n) for p, b, n in lx if b > DARK], key=lambda h: -h[0])
+    print(f'   {what}: {len(vals)} drawn luxels, brightest {m:.2f}, mean {mean:.2f}, {len(hot)} over {DARK}')
+    for b, p, n in hot[:4]:
+        print(f'     {b:.1f} at {[round(v, 1) for v in p]} facing {[round(v, 2) for v in n]}')
+    return m, mean, len(vals)
+
+
+def lum_at(img, p, r=3):
+    x, y = int(p[0]), int(p[1])
+    vals = []
+    for dx in range(-r, r + 1):
+        for dy in range(-r, r + 1):
+            q = img.getpixel((min(max(x + dx, 0), img.width - 1), min(max(y + dy, 0), img.height - 1)))
+            vals.append(0.2126 * q[0] + 0.7152 * q[1] + 0.0722 * q[2])
+    return sum(vals) / len(vals)
+
+
+def attic_view(name):
+    """A frame of the fast «Как в игре» view from inside the attic, along its ridge; the light of its floor, gables and
+    slopes at a few spots (0..255)."""
+    from PIL import Image
+    e.key('Escape')
+    e.call(cmd='camera', pos=[lo[0] + 30, (lo[1] + hi[1]) / 2, cz[1] + 40], ang=[12, 0])
+    e.settle(30)
+    time.sleep(2)
+    e.settle(10)
+    shot = e.shot(name)
+    img = Image.open(shot).convert('RGB')
+    cy = (lo[1] + hi[1]) / 2
+    spots = [(hi[0] - 0.5, cy, cz[1] + 30), (hi[0] - 0.5, cy - 60, cz[1] + 20), (hi[0] - 0.5, cy + 60, cz[1] + 20),
+             ((lo[0] + hi[0]) / 2, cy, cz[1] + 0.5), ((lo[0] + hi[0]) / 2 + 80, lo[1] + 30, cz[1] + 0.5), ((lo[0] + hi[0]) / 2 + 80, hi[1] - 30, cz[1] + 0.5)]
+    pts = [[c * scale for c in q] for q in px(*spots)]
+    vals = [lum_at(img, q) for q in pts if 0 <= q[0] < img.width and 0 <= q[1] < img.height]
+    print(f'   {shot}: fast view in the attic, gable {[round(v, 1) for v in vals[:3]]}, floor {[round(v, 1) for v in vals[3:]]}')
+    # the gable spots, where the daylight came in; the floor far off stays dim in both (no bounce in this view)
+    return (max(vals[:3]), vals) if len(vals) == 6 else (None, vals)
+
+
 try:
     e.settle(5)
     e.call(cmd='new_map', name='room roof', size='small', time='day', dir=nmlib.MAPS, force=True)
@@ -155,12 +209,18 @@ try:
     e.call(cmd='camera', pos=[-130, -900, Z + 500], ang=[20, 90])
     e.settle(10)
     print(e.shot('roofed'))
+    # inside the attic, low over its floor: the faces looking at it are the attic's, the roof's outer top is not
+    toward = ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, cz[1] + 30)
+    # the game's light in the view: the map has weather of its own and offers it
+    if has('daylight:offer_yes'):
+        e.click('daylight:offer_yes', frames=10)
+    fv_shut = attic_view('attic_fast_closed')
     out = build('the room under its roof')
     if out:
         m, n = light_in(out, box, over, 'room')
         check(n >= 5 and m <= DARK, f'under a roof the room is black inside: brightest luxel {m:.2f} on {n} faces')
-        ma, na = light_in(out, attic, None, 'attic')
-        print(f'   attic: brightest {ma:.2f} on {na} faces')
+        ma, _, na = drawn_in(out, attic, toward, 'attic')
+        check(na >= 100 and ma <= DARK, f'the closed attic without a lamp is black: brightest drawn luxel {ma:.2f} of {na}')
 
     # ------------------------------------------------------------------ a stair by the south wall, up through the ceiling
     check(take('Лестница'), '«Лестница» is taken')
@@ -213,13 +273,52 @@ try:
         under = (box[0], [box[1][0], box[1][1], cz[0] - 3])
         m, n = light_in(out, under, None, 'room under the ceiling')
         check(n >= 5 and m <= DARK, f'with a stairwell by the wall up into the attic the room under the ceiling is black: brightest {m:.2f} on {n} faces')
-        mr, nr = light_in(out, ([sa[0] - 80, inner - 4, cz[0] - 1], [sb[0] + 80, inner + 60, cz[1] + 1]), None, 'stairwell sides')
-        print(f'   the stairwell\'s sides: brightest {mr:.2f} on {nr} faces')
-        ma, na = light_in(out, attic, None, 'attic')
-        print(f'   attic: brightest {ma:.2f} on {na} faces')
+        well = ([sa[0] - 80, inner - 4, cz[0] - 1], [sb[0] + 80, inner + 60, cz[1] + 1])
+        # the sides look into the stairwell: at its middle, halfway through the ceiling
+        mr, _, nr = drawn_in(out, well, ((sa[0] + sb[0]) / 2, inner + 26, (cz[0] + cz[1]) / 2), 'stairwell sides')
+        check(nr >= 4 and mr <= DARK, f'the stairwell\'s sides are black: brightest drawn luxel {mr:.2f} of {nr}')
+        ma, _, na = drawn_in(out, attic, toward, 'attic')
+        check(na >= 100 and ma <= DARK, f'with the stairwell the attic is still black: brightest drawn luxel {ma:.2f} of {na}')
     e.call(cmd='camera', pos=cam_at, ang=[24, -90])
     e.settle(10)
     print(e.shot('stair_built'))
+
+    # ------------------------------------------------------------------ the gables off: the attic open at both ends
+    # «Править» sits in the row of the building tools
+    take('Крыша')
+    check(e.rect('seg:Править') is not None and e.click('seg:Править', frames=6) is not False, '«Править» is taken')
+    e.call(cmd='camera', pos=[-130, -900, Z + 500], ang=[20, 90])
+    e.settle(8)
+    hit = e.call(cmd='raycast', **{'from': [(lo[0] + hi[0]) / 2, lo[1] + 40, top + 2000]}, dir=[0, 0, -1])
+    rp = px(tuple(hit['point']) if hit.get('hit') else ((lo[0] + hi[0]) / 2, lo[1] + 40, top + 50))[0]
+    e.inp({'move': rp}, {'wait': 4}, {'click': 'left'}, {'wait': 6}, frames=10)
+    e.settle(6)
+    check(has('build:gables', 6) is not None, 'the roof picked by a click shows its card with «Фронтоны»')
+    # the switch sits low on the part's card: the card scrolled by the wheel until it is in the window
+    bottom = e.rect('view')[3]
+    for _ in range(20):
+        sw = e.rect('build:gables')
+        if sw and sw[3] <= bottom - 4:
+            break
+        e.inp({'move': [(sw[0] + sw[2]) / 2 if sw else bottom, bottom - 120]}, {'wait': 2}, {'wheel': -2}, frames=4)
+    # the wheel scrolls smoothly: clicked where it comes to rest
+    e.settle(12)
+    sw = e.wait_rect('build:gables')
+    u0 = len(e.call(cmd='history').get('undo') or [])
+    print('   switch at', sw, 'view bottom', bottom)
+    e.click_at((sw[0] + sw[2]) / 2, (sw[1] + sw[3]) / 2, frames=10)
+    e.settle(10)
+    check(len(e.call(cmd='history').get('undo') or []) == u0 + 1, 'switching the gables off is one undo step')
+    r = parts('roof')
+    check(r and not r[0].get('fill'), f'«Фронтоны» off: the ends are open: {r and r[0].get("fill")}')
+    print(e.shot('gables_off'))
+    fv_open = attic_view('attic_fast_open')
+    check(fv_shut[0] is not None and fv_open[0] is not None and fv_shut[0] < 10 and fv_open[0] > 100,
+          f'the fast view says it too: the closed attic dark at its gable end, open there it shows daylight ({fv_shut[0]} -> {fv_open[0]})')
+    out = build('the attic with its ends open')
+    if out:
+        ma, mean, na = drawn_in(out, attic, toward, 'open attic')
+        check(na >= 100 and ma > 40 and mean > 4, f'open at the ends the attic takes the daylight in: brightest {ma:.1f}, mean {mean:.1f}')
 finally:
     e.stop()
 finish()

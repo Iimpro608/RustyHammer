@@ -91,7 +91,8 @@ fn cube(o: u32, ns: vec3<f32>) -> vec3<f32> {
 }
 
 // world position covered from the sky (cave, crypt, house): no sky ambient in the fast view;
-// `up` is the normal's up part, the slack under the cell's top as lit.rs `sky_slack`
+// `up` is the normal's up part, the slack under the cell's top as lit.rs `sky_slack`; under a roof its underside
+// decides (lit.rs `SkyGrid::under`, stored after the tops)
 fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
     let off = u32(rd(19u));
     if (off == 0u) {
@@ -106,13 +107,15 @@ fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
         return 1.0;
     }
     let top = rd(off + u32(gz * w + gx));
-    return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)));
+    let under = rd(off + u32(w * h) + u32(gz * w + gx));
+    return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)) || wp.y < under);
 }
 
 fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
     var light = vec3<f32>(0.0);
     // a wall under the eaves still faces open sky: look a little way out from the surface
-    let open = sky_open(wp + n * 64.0, n.y);
+    // sideways only (lit.rs `sky_probe`): straight up, a floor under a low roof would look out over it
+    let open = sky_open(wp + vec3<f32>(n.x, 0.0, n.z) * 64.0, n.y);
     // sky ambient: the upper half of the cube sees the sky, sides half of it
     let amb = rd3(20u);
     let up = max(ns.z, 0.0);

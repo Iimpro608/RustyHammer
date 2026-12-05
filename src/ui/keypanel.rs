@@ -49,9 +49,11 @@ const BEVEL: &[(&str, &str)] = &[("{mouse:drag} от ребра", "на скол
 const HOLE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер отверстия"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "сбросить"), ("Esc ещё раз", "хватит")];
 const SHAPE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер формы"), ("{mouse:left} по углам", "форма «По точкам»"), ("Enter", "замкнуть точки"), ("Backspace", "убрать последнюю точку"), ("{mouse:right} или Esc", "сбросить")];
 const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("Ctrl", "без сетки"), ("{mouse:right}", "отменить проём"), ("Esc", "хватит")];
-const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
+const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
+const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
+const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стен"), ("Esc", "хватит")];
+/// While a wall or a room is being pulled the wheel moves the view instead of the flying speed.
+const BUILD_WHEEL: (&str, &str) = ("{mouse:wheel}", "ближе или дальше, не отпуская");
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const THING: &[(&str, &str)] = &[("{mouse:left} по земле", "поставить объект"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
 const PREFAB: &[(&str, &str)] = &[("{mouse:left} по земле или стене", "поставить копию"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
@@ -186,11 +188,17 @@ pub fn table(world: &World) -> Table {
         Tool::ShapeCut => t("shapecut", "Вырезать форму", rows(SHAPE)),
         Tool::Build => {
             let b = world.get_resource::<crate::build::BuildUi>();
+            let wheel = |mut r: Vec<Row>| {
+                if b.is_some_and(|b| b.held()) && super::flyhold::on(world) {
+                    r.insert(2.min(r.len()), rows(&[BUILD_WHEEL]).remove(0));
+                }
+                r
+            };
             match b.map(|b| (b.kind, b.alt_hold.is_some())) {
                 Some((crate::build::Kind::Wall | crate::build::Kind::Room, true)) => t("build_alt", "Высота стен", rows(BUILD_ALT)),
-                Some((crate::build::Kind::Wall, false)) => t("build_wall", "Стена", rows(BUILD_WALL)),
-                Some((crate::build::Kind::Room, false)) => t("build_room", "Комната", rows(BUILD_ROOM)),
-                _ => t("build", "Строить", rows(BUILD)),
+                Some((crate::build::Kind::Wall, false)) => t("build_wall", "Стена", wheel(rows(BUILD_WALL))),
+                Some((crate::build::Kind::Room, false)) => t("build_room", "Комната", wheel(rows(BUILD_ROOM))),
+                _ => t("build", "Строить", wheel(rows(BUILD))),
             }
         }
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {

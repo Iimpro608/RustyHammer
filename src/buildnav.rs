@@ -22,7 +22,8 @@ pub enum Step {
     Off,
     /// Starts once the map is built.
     Waiting,
-    Running,
+    /// NavGen's run of this build, by its number.
+    Running(u64),
     Finished(Result<Done, String>),
     /// Not made, and why.
     Skipped(String),
@@ -43,12 +44,12 @@ impl Step {
 
     /// The step itself says what went into the game: the build's line about the .nav it found would be about the old one.
     pub fn tells_game(&self) -> bool {
-        matches!(self, Step::Waiting | Step::Running | Step::Finished(Ok(_)))
+        matches!(self, Step::Waiting | Step::Running(_) | Step::Finished(Ok(_)))
     }
 
     /// The build's work is not over yet: the game is opened only after it.
     pub fn pending(&self) -> bool {
-        matches!(self, Step::Waiting | Step::Running)
+        matches!(self, Step::Waiting | Step::Running(_))
     }
 }
 
@@ -64,19 +65,28 @@ pub fn missing(st: &Settings) -> Option<String> {
     }
 }
 
+/// A new build is not started while navigation runs or is still to come: NavGen reads the built map, and a new
+/// build would replace that file and this job's launch of the game.
+pub fn busy(world: &World) -> Option<&'static str> {
+    let pending = world.get_resource::<BuildUi>().and_then(|b| b.job.as_ref()).is_some_and(|j| j.nav.pending());
+    (pending || crate::opt::nav::with(|n| n.running.is_some())).then_some("Сейчас собирается навигация — дождитесь её или остановите, потом соберите карту.")
+}
+
 pub fn add(app: &mut App) {
     app.add_systems(Update, (remember, chain));
 }
 
 /// The choice is kept between runs; whether NavGen is there is looked at when the dialog opens and when the
 /// settings change, not every frame.
-fn remember(mut b: ResMut<BuildUi>, st: Option<ResMut<Settings>>, mut read: Local<bool>, mut was_open: Local<bool>) {
+fn remember(mut b: ResMut<BuildUi>, st: Option<ResMut<Settings>>, mut seen: Local<Option<bool>>, mut was_open: Local<bool>) {
     let Some(mut st) = st else { return };
-    if !*read {
+    if *seen != Some(st.build_nav) {
+        // first frame, or the settings were changed elsewhere (reset to defaults): they win
         b.nav = st.build_nav;
-        *read = true;
+        *seen = Some(st.build_nav);
     } else if b.nav != st.build_nav {
         st.build_nav = b.nav;
+        *seen = Some(b.nav);
         if let Err(e) = st.save() {
             crate::wlog!("настройки не записаны: {e}");
         }
@@ -92,30 +102,30 @@ fn remember(mut b: ResMut<BuildUi>, st: Option<ResMut<Settings>>, mut read: Loca
 
 /// Starts NavGen when the build it waits for ends well, and takes its result when it is done.
 fn chain(world: &mut World) {
-    let Some((waiting, state)) = world.get_resource::<BuildUi>().and_then(|b| b.job.as_ref()).filter(|j| j.nav.pending()).map(|j| (matches!(j.nav, Step::Waiting), j.state.clone())) else { return };
-    let next = if waiting {
+    let Some((step, state)) = world.get_resource::<BuildUi>().and_then(|b| b.job.as_ref()).filter(|j| j.nav.pending()).map(|j| (j.nav.clone(), j.state.clone())) else { return };
+    let next = if let Step::Running(id) = step {
+        // the result of this run, not of whatever ran last: the shared one is cleared on a map switch
+        let Some(r) = crate::opt::nav::with(|n| n.ended.as_ref().filter(|(e, _)| *e == id).map(|(_, r)| r.clone())) else { return };
+        Step::Finished(r)
+    } else {
         let st = state.lock().unwrap();
         let Some(code) = st.exit else { return };
-        let (good, cancelled) = (code == 0 && st.error.is_none() && st.finished.is_some() && !st.cancelled, st.cancelled);
+        let (good, cancelled) = (code == 0 && st.error.is_none() && !st.cancelled, st.cancelled);
+        // the map this build made and where it put it: the open map may be another one by now
+        let out = st.finished.as_ref().and_then(|f| f.get("out")?.as_str().map(std::path::PathBuf::from));
+        let target = st.finished.as_ref().and_then(|f| f.get("installed")?.as_str().map(std::path::PathBuf::from));
         drop(st);
-        if cancelled {
-            Step::Skipped("Сборка отменена — навигация не собиралась.".into())
-        } else if !good {
-            Step::Skipped("Карта не собралась — навигация не собиралась.".into())
-        } else if let Some(why) = missing(world.resource::<Settings>()) {
-            Step::Skipped(why)
-        } else {
-            match crate::opt::nav::start(world) {
-                Ok(()) => Step::Running,
-                Err(e) => Step::Finished(Err(e)),
-            }
+        match out {
+            _ if cancelled => Step::Skipped("Сборка отменена — навигация не собиралась.".into()),
+            Some(out) if good => match missing(world.resource::<Settings>()) {
+                Some(why) => Step::Skipped(why),
+                None => match crate::opt::nav::start_for(world, out, target) {
+                    Ok(id) => Step::Running(id),
+                    Err(e) => Step::Finished(Err(e)),
+                },
+            },
+            _ => Step::Skipped("Карта не собралась — навигация не собиралась.".into()),
         }
-    } else {
-        if crate::opt::nav::with(|n| n.running.is_some()) {
-            return;
-        }
-        // another map opened meanwhile drops the result: the run was stopped
-        Step::Finished(crate::opt::nav::with(|n| n.result.clone()).unwrap_or_else(|| Err("Остановлено — навигация не записана.".into())))
     };
     if let Some(job) = world.resource_mut::<BuildUi>().job.as_mut() {
         job.nav = next;
@@ -163,7 +173,7 @@ pub fn step(ui: &mut egui::Ui, nav: &Step, actions: &mut Actions) {
     let mut time = None;
     let (words, col) = match nav {
         Step::Waiting => ("ждёт карту".to_string(), theme::TEXT_FAINT),
-        Step::Running => {
+        Step::Running(_) => {
             let (line, sec) = crate::opt::nav::with(|n| (n.line.clone(), n.running.as_ref().map_or(0.0, |r| r.0.elapsed().as_secs_f64())));
             time = Some(secs(sec));
             (if line.is_empty() { "идёт".to_string() } else { line }, theme::ACCENT)
@@ -176,7 +186,7 @@ pub fn step(ui: &mut egui::Ui, nav: &Step, actions: &mut Actions) {
     let row = ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Навигация").size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if matches!(nav, Step::Running) {
+            if matches!(nav, Step::Running(_)) {
                 let s = ui.small_button("Остановить");
                 theme::mark(ui.ctx(), "job:nav:stop", s.rect);
                 if s.clicked() {
@@ -192,7 +202,7 @@ pub fn step(ui: &mut egui::Ui, nav: &Step, actions: &mut Actions) {
     });
     theme::mark(ui.ctx(), "job:nav:step", row.response.rect);
     match nav {
-        Step::Running => ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)),
+        Step::Running(_) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)),
         Step::Finished(Ok(d)) => done(ui, d),
         Step::Finished(Err(e)) => {
             let r = ui.add(egui::Label::new(egui::RichText::new(format!("Карта собрана и в порядке, а навигацию собрать не вышло. {e}")).size(12.5).color(theme::WARN)).wrap());
@@ -241,7 +251,7 @@ pub fn json(nav: &Step) -> Value {
     match nav {
         Step::Off => Value::Null,
         Step::Waiting => json!({"state": "waiting"}),
-        Step::Running => crate::opt::nav::with(|n| json!({"state": "running", "line": n.line, "sec": n.running.as_ref().map(|r| r.0.elapsed().as_secs())})),
+        Step::Running(_) => crate::opt::nav::with(|n| json!({"state": "running", "line": n.line, "sec": n.running.as_ref().map(|r| r.0.elapsed().as_secs())})),
         Step::Finished(Ok(d)) => json!({
             "state": "done", "areas": d.areas, "links": d.links, "nav": d.nav, "sec": d.sec, "spawns": d.spawns, "reached": d.reached,
             "notes": d.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>(),

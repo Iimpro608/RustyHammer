@@ -10,11 +10,20 @@
   again    the editor opened again: the box is still ticked
   missing  NavGen set to a path where it is not: the box is greyed with the reason and where to set it; a click
            does not tick it; a draft makes no .nav
+  big      a copy of a real map (gm_bigcity from the workshop checks: streets, buildings, roofs, ladders) drafted
+           into the game with navigation: many areas on floors of several heights, every ladder joined to areas at
+           its top and bottom, the time said; then built again and «Остановить» pressed while NavGen works (a new
+           build is refused meanwhile): the
+           map stays whole and in the game, the .nav from before is untouched and no half-written file is left
+
+--bundled puts NavGen as the release archive does, NavGen\\NavGen.exe beside the editor, with no path in the
+settings, and takes dotnet off PATH: NAVGEN_DIR is then the self-contained folder (scripts/navgen_publish.ps1).
+The editor checked is NAV_EXE; it must be newer than every file of src/.
 
 Every window state is audited for cut and overlapping text; with --lang en also for Russian left on screen.
 
-usage: python build_nav.py [--scale 1.0] [--layout simple|full] [--lang ru|en] [off on area again missing]"""
-import argparse, json, os, re, shutil, struct, sys, time
+usage: python build_nav.py [--scale 1.0] [--layout simple|full] [--lang ru|en] [--bundled] [off on area again missing big]"""
+import argparse, glob, json, os, re, shutil, struct, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import assetslib as A
@@ -24,29 +33,42 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--scale', type=float, default=1.0)
 ap.add_argument('--layout', choices=('simple', 'full'), default='simple')
 ap.add_argument('--lang', choices=('ru', 'en'), default='ru')
+ap.add_argument('--bundled', action='store_true')
 ap.add_argument('parts', nargs='*')
 args = ap.parse_args()
 parts = args.parts or ['off', 'on', 'area', 'again', 'missing']
-TAG = f'bn{args.layout[0]}{args.scale:g}{args.lang}'.replace('.', '')
+TAG = f'bn{args.layout[0]}{args.scale:g}{args.lang}{"b" if args.bundled else ""}'.replace('.', '')
 
+REPO = os.path.dirname(os.path.dirname(HERE))
 A.W = A.SB + '/sbbuildnav'
 A.SHOTS, A.MAPS = A.W + '/shots', A.W + '/maps'
-A.BUILT = os.environ.get('NAV_EXE', 'C:/rh_sandbox/navtarget/release/rusty-hammer.exe')
+A.BUILT = os.environ.get('NAV_EXE') or sys.exit('NAV_EXE: the editor build to check')
+newest = max(glob.glob(REPO + '/src/**/*.rs', recursive=True), key=os.path.getmtime)
+if os.path.getmtime(A.BUILT) < os.path.getmtime(newest):
+    sys.exit(f'{A.BUILT} is older than {newest}: build it first')
 A.EXE = A.W + '/bin/wfbuildnav.exe'
-NAVGEN_SRC = 'C:/Users/user/Desktop/gmod-server/AAA_docs/navgen_ext/bin'
-NAVGEN = A.W + '/navgen/NavGen.exe'
+NAVGEN_SRC = os.environ.get('NAVGEN_DIR', 'C:/Users/user/Desktop/gmod-server/AAA_docs/navgen_ext/bin')
+NAVGEN = (os.path.dirname(A.EXE) + '/NavGen' if args.bundled else A.W + '/navgen') + '/NavGen.exe'
 GAME = A.W + '/game_maps'
 NAME = 'navbuild'
 # assetslib sets WF_OUT_DIR: the plain build writes to <it>/<map>
 OUT = f'{A.W}/out/{NAME}'
-for d in ('maps', 'out', 'lad', 'autosave', 'game_maps', 'navgen'):
+for d in ('maps', 'out', 'lad', 'autosave', 'game_maps', 'navgen', 'bin/NavGen'):
     shutil.rmtree(f'{A.W}/{d}', ignore_errors=True)
 os.makedirs(GAME)
 A.install_copy(A.BUILT)
-os.makedirs(os.path.dirname(NAVGEN))
-for f in os.listdir(NAVGEN_SRC):
-    if f.startswith('NavGen.') and not f.endswith('.pdb'):
-        shutil.copy2(f'{NAVGEN_SRC}/{f}', os.path.dirname(NAVGEN))
+if args.bundled:
+    shutil.copytree(NAVGEN_SRC, os.path.dirname(NAVGEN))
+    # the archive's users have no .NET: neither does this editor
+    os.environ['PATH'] = os.pathsep.join(p for p in os.environ['PATH'].split(os.pathsep) if not os.path.isfile(os.path.join(p, 'dotnet.exe')))
+    for k in ('DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_ROOT(x86)'):
+        os.environ.pop(k, None)
+    print('  bundled NavGen', NAVGEN, f'{sum(os.path.getsize(f) for f in glob.glob(os.path.dirname(NAVGEN) + "/**", recursive=True) if os.path.isfile(f)) / 2**20:.1f} MB; dotnet on PATH: {shutil.which("dotnet")}')
+else:
+    os.makedirs(os.path.dirname(NAVGEN))
+    for f in os.listdir(NAVGEN_SRC):
+        if f.startswith('NavGen.') and not f.endswith('.pdb'):
+            shutil.copy2(f'{NAVGEN_SRC}/{f}', os.path.dirname(NAVGEN))
 CYR = re.compile('[\u0400-\u04FF]')
 
 
@@ -63,7 +85,7 @@ def saved():
 
 
 def read_nav(path):
-    """Areas of a Source .nav (v16) with their corners; the header fields."""
+    """Areas of a Source .nav (v16) with their corners; the header fields. A count is read before it is added:\n    `off[0] += rd(..)` would take off[0] before rd moved it."""
     raw = open(path, 'rb').read()
     off = [0]
 
@@ -78,26 +100,42 @@ def read_nav(path):
         return head, []
     rd('B')
     for _ in range(rd('H')):
-        off[0] += rd('H')
+        n = rd('H')
+        off[0] += n
     rd('B')
     areas = []
     for _ in range(rd('I')):
         ident, _attr = rd('2I')
         nw, se = rd('3f'), rd('3f')
         ne, sw = rd('2f')
+        links = 0
         for _d in range(4):
-            off[0] += 4 * rd('I')
-        off[0] += 17 * rd('B')
+            k = rd('I')
+            links += k
+            off[0] += 4 * k
+        n = rd('B')
+        off[0] += 17 * n
         for _ in range(rd('I')):
             off[0] += 10
-            off[0] += 5 * rd('B')
+            n = rd('B')
+            off[0] += 5 * n
         rd('H')
+        ladders = []
         for _d in range(2):
-            off[0] += 4 * rd('I')
+            ladders += [rd('I') for _ in range(rd('I'))]
         off[0] += 24
-        off[0] += 5 * rd('I')
+        n = rd('I')
+        off[0] += 5 * n
         off[0] += 4
-        areas.append({'id': ident, 'nw': nw, 'se': se, 'ne': ne, 'sw': sw})
+        areas.append({'id': ident, 'nw': nw, 'se': se, 'ne': ne, 'sw': sw, 'links': links, 'ladders': ladders})
+    head['ladders'] = []
+    for _ in range(rd('I')):
+        ident, _width = rd('If')
+        top, bottom = rd('3f'), rd('3f')
+        _len, _dir = rd('fI')
+        tops, low = rd('4I'), rd('I')
+        head['ladders'].append({'id': ident, 'top': top, 'bottom': bottom, 'tops': [t for t in tops if t], 'bottom_area': low})
+    head['whole'] = off[0] == len(raw)
     return head, areas
 
 
@@ -124,12 +162,19 @@ def status(e):
     return e.call(cmd='compile', op='status')
 
 
-def fit(e, where):
-    """Cut or overlapping text on screen now; in English, Russian left."""
+def fit(e, where, besides=None):
+    """Cut or overlapping text on screen now; in English, Russian left. `besides` matches text outside this
+    feature: said, not counted."""
     e.settle(4)
     time.sleep(0.15)
     t = e.call(cmd='ui').get('texts') or {}
     cut, over = t.get('cut') or [], t.get('overlap') or []
+    if besides:
+        other = [c['text'] for c in cut if re.search(besides, c['text'])] + [(o['a'], o['b']) for o in over if re.search(besides, o['a']) or re.search(besides, o['b'])]
+        if other:
+            print(f'  NOTE {where}: text outside the build window cut or overlapping: {other[:6]}')
+        cut = [c for c in cut if not re.search(besides, c['text'])]
+        over = [o for o in over if not (re.search(besides, o['a']) or re.search(besides, o['b']))]
     check(not cut and not over, f'{where}: no cut or overlapping text {[c["text"] for c in cut][:4]} {[(o["a"], o["b"]) for o in over][:4]}')
     if args.lang == 'en':
         left = sorted({s for s in t.get('lines') or [] if CYR.search(s)})
@@ -167,11 +212,16 @@ def open_dialog(e):
 def build(e, mode, install, nav):
     open_dialog(e)
     e.click(f'build:mode:{mode}', frames=4)
-    s = status(e)
-    if bool(s.get('install')) != install:
-        press(e, 'build:install', 4)
-    if s.get('nav_off') is None and bool(status(e).get('nav')) != nav:
-        press(e, 'build:nav', 4)
+    for _ in range(3):
+        if bool(status(e).get('install')) != install:
+            press(e, 'build:install', 6)
+        s = status(e)
+        if s.get('nav_off') is None and bool(s.get('nav')) != nav:
+            press(e, 'build:nav', 6)
+        s = status(e)
+        if bool(s.get('install')) == install and (bool(s.get('nav')) == nav or s.get('nav_off')):
+            break
+        e.settle(8)
     s = status(e)
     check(bool(s.get('install')) == install and (bool(s.get('nav')) == nav or s.get('nav_off')), f'{mode}: ticked install={s.get("install")} nav={s.get("nav")} off={s.get("nav_off")}')
     e.click('build:go', frames=8)
@@ -186,11 +236,11 @@ def build(e, mode, install, nav):
     return j
 
 
-def open_ed(tag):
+def open_ed(tag, vmf=None):
     env = {'WF_INSTALL_DIR': GAME, 'WF_LAUNCH_DRY': '1', 'WF_TOOLSPP': 'none'}
     if args.lang == 'en':
         env['WF_LANG'] = 'en'
-    e = A.Ed(tag, args=[VMF], extra_env=env, scale=args.scale, size='1280x800')
+    e = A.Ed(tag, args=[vmf or VMF], extra_env=env, scale=args.scale, size='1280x800')
     e.wait_loaded(timeout=900)
     e.key('Escape', frames=6)
     if args.lang == 'en':
@@ -198,7 +248,8 @@ def open_ed(tag):
     return e
 
 
-settings(navgen_exe=NAVGEN, build_nav=False, simple=args.layout == 'simple', lesson_offers=False)
+NAVGEN_SET = '' if args.bundled else NAVGEN
+settings(navgen_exe=NAVGEN_SET, build_nav=False, simple=args.layout == 'simple', lesson_offers=False)
 VMF = A.make_map(NAME)
 bsp, nav, gbsp, gnav = f'{OUT}/{NAME}.bsp', f'{OUT}/{NAME}.nav', f'{GAME}/{NAME}.bsp', f'{GAME}/{NAME}.nav'
 
@@ -314,6 +365,95 @@ if 'missing' in parts:
         e.key('Escape', frames=6)
     finally:
         e.stop()
+
+# the list of the map's decals beside the view, not part of the build window
+OTHER = r'^(Наклейка|Decal)|^\d+$'
+BIG_SRC = A.SB + '/sbws/vmf/gm_bigcity.vmf'
+if 'big' in parts:
+    big = 'gm_bigcity'
+    d = f'{A.MAPS}/{big}'
+    os.makedirs(d, exist_ok=True)
+    shutil.copy2(BIG_SRC, f'{d}/{big}.vmf')
+    json.dump({'format': 1, 'name': big, 'game_content': True, 'mounts': [], 'output': 'out'}, open(f'{d}/{big}.rhproj', 'w'), indent=1)
+    src = open(BIG_SRC, encoding='utf-8', errors='replace').read()
+    asked_ladders = len(re.findall(r'(?i)"func_useableladder"|"func_ladder"|toolsinvisibleladder', src))
+    bbsp, bnav, bgbsp, bgnav = f'{A.W}/out/{big}/{big}.bsp', f'{A.W}/out/{big}/{big}.nav', f'{GAME}/{big}.bsp', f'{GAME}/{big}.nav'
+    settings(navgen_exe=NAVGEN_SET, build_nav=True)
+    e = open_ed(TAG + 'd', f'{d}/{big}.vmf')
+    try:
+        j = build(e, 'draft', True, True)
+        n = j.get('nav') or {}
+        print('  big: nav', json.dumps({k: v for k, v in n.items() if k != 'notes'}, ensure_ascii=False))
+        check(j.get('exit') == 0 and os.path.isfile(bgbsp), f'big: {big} built with the game\'s compilers into the sandbox game: exit {j.get("exit")} {j.get("error")}')
+        check(n.get('state') == 'done', f'big: step «Навигация» done: {n.get("state")} {n.get("error") or ""}')
+        check(isinstance(n.get('sec'), (int, float)) and n['sec'] > 0, f'big: the time is said: {n.get("sec")} s')
+        head, areas = read_nav(bnav) if os.path.isfile(bnav) else ({}, [])
+        check(head.get('magic') == 0xFEEDFACE and head.get('version') == 16 and head.get('whole') and head.get('bsp') == os.path.getsize(bbsp), f'big: header FEEDFACE v16 for this map, read to its end: {head.get("bsp")} / {os.path.getsize(bbsp) if os.path.isfile(bbsp) else None}')
+        check(len(areas) >= 500 and len(areas) == n.get('areas'), f'big: many areas: {len(areas)} (step says {n.get("areas")})')
+        bands = {}
+        for a in areas:
+            z = (a['nw'][2] + a['se'][2]) / 2
+            bands[int(z // 128)] = bands.get(int(z // 128), 0) + 1
+        levels = sorted(k * 128 for k, c in bands.items() if c >= 10)
+        zs = [(a['nw'][2] + a['se'][2]) / 2 for a in areas] or [0]
+        print(f'  big: {len(areas)} areas, heights {min(zs):.0f}..{max(zs):.0f}, 128-unit levels with 10+ areas: {levels}')
+        check(len(levels) >= 3 and max(zs) - min(zs) >= 256, f'big: floors of several heights covered: {levels}')
+        linked = sum(1 for a in areas if a['links'])
+        check(linked >= 0.9 * len(areas), f'big: areas joined to their neighbours: {linked} of {len(areas)}')
+        ids = {a['id'] for a in areas}
+        lads = head.get('ladders') or []
+        joined = [l for l in lads if l['bottom_area'] in ids and l['tops'] and all(t in ids for t in l['tops'])]
+        on_areas = {x for a in areas for x in a['ladders']}
+        print(f'  big: {asked_ladders} ladder pieces in the map, {len(lads)} ladders in the .nav, {len(joined)} joined top and bottom')
+        check(len(lads) > 0 and len(joined) == len(lads) and {l['id'] for l in lads} <= on_areas, f'big: every ladder joined to areas at its top and bottom: {len(joined)}/{len(lads)}')
+        check(os.path.isfile(bgnav) and open(bgnav, 'rb').read() == open(bnav, 'rb').read(), f'big: the .nav went into the game with the map: {n.get("in_game")}')
+        fit(e, 'build window, big map', OTHER)
+        e.shot('8_job_big')
+        e.key('Escape', frames=6)
+        # «Остановить» while NavGen works
+        before = open(bnav, 'rb').read()
+        open_dialog(e)
+        e.click('build:mode:draft', frames=4)
+        e.click('build:go', frames=8)
+        t0, j = time.time(), {}
+        while time.time() - t0 < 900:
+            j = status(e).get('job') or {}
+            n = j.get('nav') or {}
+            if n.get('state') == 'running' and (n.get('sec') or 0) >= 3 or n.get('state') not in (None, 'waiting', 'running'):
+                break
+            time.sleep(0.3)
+        check(n.get('state') == 'running', f'big: NavGen is at work on the new build: {n.get("state")} {n.get("line")}')
+        ok, r = e.try_call(cmd='compile', op='start', mode='draft', nav=False, install=False)
+        check(not ok and 'навигация' in str(r), f'big: no new build while NavGen reads this one: {r}')
+        e.click('job:nav:stop', frames=6)
+        t0 = time.time()
+        while time.time() - t0 < 60:
+            j = status(e).get('job') or {}
+            n = j.get('nav') or {}
+            if n.get('state') not in ('waiting', 'running'):
+                break
+            time.sleep(0.3)
+        e.settle(8)
+        print('  big, stopped: nav', json.dumps(n, ensure_ascii=False))
+        check(n.get('state') == 'failed' and any(w in (n.get('error') or '') for w in ('Остановлено', 'Stopped')),f'big: the step says it was stopped: {n.get("state")} {n.get("error")}')
+        with open(bbsp, 'rb') as f:
+            whole = f.read(4) == b'VBSP' and os.path.getsize(bbsp) == os.path.getsize(bgbsp)
+        check(j.get('exit') == 0 and whole, f'big: the map is whole, beside the build and in the game: exit {j.get("exit")}')
+        check(not glob.glob(f'{A.W}/out/{big}/*.rh_part') and not glob.glob(f'{GAME}/*.rh_part'), 'big: no half-written .nav left')
+        check(open(bnav, 'rb').read() == before and read_nav(bnav)[0].get('whole'), 'big: the .nav from before is untouched')
+        check(e.rect('job:nav:error') is not None, 'big: the build window says so')
+        fit(e, 'build window, big map stopped', OTHER)
+        e.shot('9_job_big_stopped')
+        ok, r = e.try_call(cmd='compile', op='start', mode='draft', nav=False, install=False)
+        check(ok, f'big: after the stop a new build starts: {r}')
+        t0 = time.time()
+        while ok and time.time() - t0 < 900 and (status(e).get('job') or {}).get('running', True):
+            time.sleep(0.5)
+    finally:
+        e.stop()
+
+if args.bundled and {'on', 'big'} & set(parts):
+    check(os.path.normpath(NAVGEN) in A.log_text().replace('/', os.sep), f'the NavGen beside the editor ran, with no .NET on PATH: {NAVGEN}')
 
 if not A.FAILS:
     shutil.rmtree(A.W + '/maps', ignore_errors=True)

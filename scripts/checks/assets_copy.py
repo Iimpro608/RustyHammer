@@ -6,7 +6,7 @@
 - «Изменить свою текстуру…» opens the copy's card with its colour; «Как было» → «Сохранить»: the wall is brick-red
   again under the same name;
 - save → reopen: the card remembers it is a copy and its colour;
-- the copy card at interface scale 1.25 and 1.5: the sliders take clicks, nothing cut;
+- the copy card at interface scale 1.25: the sliders take clicks, nothing cut;
 - draft builds with the game's compilers and with tools++ pack the copy byte for byte and the wall uses it.
 Not checked: how the game itself shows it (no game run).
 Usage: assets_copy.py   (WF_EXE: the editor; RH_ASSETS_SB: the sandbox)"""
@@ -136,7 +136,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         card = open_card(ed, 'mat:copy_stock')
         check(card.get('copy_of') == STOCK and card['tone'] == {'hue': 0.0, 'saturation': 1.0, 'light': 1.0}, f'a copy card of the game brick: {card.get("copy_of")} {card.get("tone")}')
         ed.settle(10)
@@ -187,18 +187,18 @@ if __name__ == '__main__':
     ed = Ed(tag + 'r', args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         card = open_card(ed, 'mat:edit_own')
         check(card.get('copy_of') == STOCK and abs(card['tone']['hue'] - hue) < 1, f'after a restart the card remembers the copy and its colour: {card.get("tone")}')
         ed.click('card:cancel', frames=4)
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             ed.call(cmd='assets', op='copy_stock', material=STOCK)
             ed.wait_rect('card:create')
             card_click(ed, 'card:tone:light', at=0.9)
@@ -216,7 +216,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

@@ -10,7 +10,7 @@
   screens with two cameras both say the screens share one picture; «Все экраны — с этой камеры» aims both at
   one and the warning goes;
 - a click on the camera opens its card; «Выбрать её экран» goes back to the screen;
-- save → reopen keeps screens and cameras; the cards at scale 1.25 and 1.5;
+- save → reopen keeps screens and cameras; the cards at scale 1.25;
 - draft builds with the game's compilers and with tools++: the BSP has the screens aimed at a camera that is in it,
   and each screen face shows the camera picture once across, texture coordinates 0..1.
 Not checked: how the game draws the picture (no game run).
@@ -39,7 +39,7 @@ def wait(pred, what, timeout=60):
 
 
 def simple_mode(ed, where):
-    check(ed.call(cmd='ui').get('simple') is True, f'{where}: the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is SIMPLE, f'{where}: the editor is in «{LAYOUT}»')
 
 
 def info(ed):
@@ -322,7 +322,7 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()

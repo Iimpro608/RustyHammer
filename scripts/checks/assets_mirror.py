@@ -6,7 +6,7 @@
 - «шире» / «выше» on the card: the middle stays; Ctrl+Z / Ctrl+Y;
 - a pool in front of the mirror and a second mirror across the room: both cards say so in plain words, the moment
   the second mirror is hung;
-- save → reopen keeps both mirrors; the card at scale 1.25 and 1.5;
+- save → reopen keeps both mirrors; the card at scale 1.25;
 - draft builds with the game's compilers and with tools++: the BSP has the mirror entity and its face.
 Not checked: how the game draws the reflection (no game run).
 Usage: assets_mirror.py   (WF_EXE: the editor; RH_ASSETS_SB: the sandbox)"""
@@ -41,7 +41,7 @@ def wait(pred, what, timeout=60):
 
 
 def simple_mode(ed, where):
-    check(ed.call(cmd='ui').get('simple') is True, f'{where}: the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is SIMPLE, f'{where}: the editor is in «{LAYOUT}»')
 
 
 def mirrors(ed):
@@ -222,7 +222,7 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()

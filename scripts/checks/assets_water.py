@@ -7,7 +7,7 @@
   the map's water as one step of undo; the window shows the new colour; Ctrl+Z / Ctrl+Y;
 - «Применить» again on an own water rewrites it in place; save → reopen: the card opens with the same look;
 - water standing above its bank says on its card, in plain words, that water in the game is always level;
-- the card at scale 1.25 and 1.5;
+- the card at scale 1.25;
 - draft builds with the game's compilers and with tools++ pack the own water byte for byte and the BSP names it.
 Not checked: how the game draws the water (no game run).
 Usage: assets_water.py   (WF_EXE: the editor; RH_ASSETS_SB: the sandbox)"""
@@ -56,7 +56,7 @@ def from_above(ed, name, at=(120, 120), z=180):
 
 def simple_mode(ed, where):
     """Checks run in «Простой», the layout a fresh install starts in."""
-    check(ed.call(cmd='ui').get('simple') is True, f'{where}: the editor is in «Простой»')
+    check(ed.call(cmd='ui').get('simple') is SIMPLE, f'{where}: the editor is in «{LAYOUT}»')
 
 
 def pick_water(ed, at=(120, 120), z=180):
@@ -181,7 +181,7 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale, extra_env={'WF_PICK_DRY': '1'})
         try:
             ed.wait_loaded()

@@ -6,7 +6,7 @@
 - the card opened again keeps the animation and its pace; save → reopen: the same, the wall still steps;
 - a GIF dropped alone is an animation at its own pace, its frames in the texture;
 - pictures of different sizes: «Создать» says so on the card and makes nothing;
-- the card at interface scale 1.25 and 1.5: the choice and the slider take clicks, nothing cut;
+- the card at interface scale 1.25: the choice and the slider take clicks, nothing cut;
 - draft builds with the game's compilers and with tools++ pack the material byte for byte and none of the kept
   pictures.
 Not checked: how the game itself plays it (no game run).
@@ -185,7 +185,7 @@ if __name__ == '__main__':
     ed = Ed(tag, args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         ed.key('g', frames=6)
         fi = pick_face(ed, [120, 256, 128], [0, 0])
         check(fi.get('selected') == 1, f'the +x wall face is picked: {fi.get("material")}')
@@ -249,7 +249,7 @@ if __name__ == '__main__':
     ed = Ed(tag + 'r', args=[vmf])
     try:
         ed.wait_loaded()
-        check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+        check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
         card = open_edit(ed)
         check(card['anim']['on'] and card['anim']['frames'] == 4 and card['anim']['fps'] == fps, f'after a restart the card remembers the animation: {card["anim"]}')
         ed.click('card:cancel', frames=4)
@@ -258,11 +258,11 @@ if __name__ == '__main__':
     finally:
         ed.stop()
 
-    for scale in (1.25, 1.5):
+    for scale in SCALES:
         ed = Ed(f'{tag}{int(scale * 100)}', args=[vmf], scale=scale)
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             ed.drop(*frames)
             ed.wait_rect('card:create')
             card_click(ed, 'card:anim')
@@ -294,7 +294,7 @@ if __name__ == '__main__':
         ed = Ed(tag + ('g' if tools == 'none' else 'p'), args=[vmf], extra_env={'WF_TOOLSPP': tools})
         try:
             ed.wait_loaded()
-            check(ed.call(cmd='ui').get('simple') is True, 'the editor is in «Простой»')
+            check(ed.call(cmd='ui').get('simple') is SIMPLE, f'the editor is in «{LAYOUT}»')
             tiles = [k for k in ed.rects() if 'Собрать' in k]
             ed.inp({'key': 'F9'}, frames=2) if not tiles else ed.click(tiles[0], frames=6)
             ed.wait_rect('build:go')

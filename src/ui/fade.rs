@@ -57,8 +57,10 @@ pub fn opacity(ctx: &Context, id: &str, on: bool, hold: bool) -> f32 {
     let near = s.rect.is_some_and(|r| pointer.is_some_and(|p| r.expand(MARGIN).contains(p)));
     // a drag that started on the panel keeps it up wherever the pointer goes
     let dragging = ctx.dragged_id().is_some() && ctx.input(|i| i.pointer.press_origin()).zip(s.rect).is_some_and(|(p, r)| r.contains(p));
-    // a list dropped from a panel reaches past its edge: the panel stays up while one is open
-    let busy = s.rect.is_some_and(|r| busy_in(ctx, r)) || egui::Popup::is_any_open(ctx);
+    // a list dropped from a panel reaches past its edge, a menu of the view may lie over the panel: the panel stays
+    // up while one is open, nothing of it half-seen under the menu
+    let menu = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Foreground, Id::new("ctx_menu"))));
+    let busy = s.rect.is_some_and(|r| busy_in(ctx, r)) || egui::Popup::is_any_open(ctx) || menu;
     let a = if !on || hold || near || dragging || busy || s.rect.is_none() {
         s.away = None;
         1.0

@@ -2660,9 +2660,11 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
         // where the picture lies on screen: the card and the keys stand clear of it, and checks ask for it
         theme::mark(ctx, "lesson:ghost_at", at);
         ctx.data_mut(|d| d.insert_temp(egui::Id::new(GHOST_AT), at));
+        crate::ui::keypanel::claim(ctx, "lesson picture", Some(at));
         ctx.request_repaint();
     } else {
         ctx.data_mut(|d| d.remove::<egui::Rect>(egui::Id::new(GHOST_AT)));
+        crate::ui::keypanel::claim(ctx, "lesson picture", None);
     }
 }
 

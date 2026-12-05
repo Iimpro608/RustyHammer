@@ -169,7 +169,44 @@ Open (known, not fixed here):
 - [x] on e9479de: `tabs_switch` 1.25 / 1.5 ALL OK (whole walk, menu inside the window, frames looked at),
       1.0 «Простой» ALL OK; `ux_lesson_look` 25 ok; `tabs_room` all ok (refusal in words, frame looked at;
       after «Отключиться» the click opens the map); `tabs_speed` ALL OK at 88 % CPU (stages above)
-- Not run: text_fit for the start screen with the tab list; tabs_room / tabs_speed on af5337b.
+- [x] merged `batch-next2` 7866df6 (3610a04). One conflict, `assets/lang/en.json` (both sides added entries at
+      the end; both kept, no duplicate keys). Everything else merged on its own. Added on top: the ground size
+      and «Добавить землю» windows drop their found piece, drag, draft and question when another map takes the
+      window (`groundsize::map_replaced`, from `drop::map_replaced`): `Editor.revision` starts at 0 on every map,
+      so a piece found on one map could match on the next.
+- Per-map state after the merge: added ground, tiers, a model part's material (`rh_mat<k>` keys) and the sky
+  live in the map and come back with the tab and its unsaved work. Step/snap and the build card's plinth switch
+  (`BuildUi`, for new buildings) are tool settings and stay global; a built plinth is part of its house.
+  The viewer refusals of the new commands come with batch-next2 (`collab::client::viewer_cmd` / `viewer_action`);
+  a second window holds one map and edits it as any editor does, so it has nothing extra to refuse.
+- [x] on the merged build (3610a04, «Простой», 1280×800): `cargo test --workspace` 785 ok / 0 failed; i18n missing
+      0 of 8464; `tabs_state` ALL OK (18 checks: added ground 64 → 68, tier 68 → 69, part material, sky; all back
+      after B and back, undo list kept, each step undoes and redoes, save → close → open keeps them; frame looked
+      at); `tabs_start_fit` 1.0 / 1.25 / 1.5 Russian and English ALL OK (five long names, the dot, nothing cut
+      or overlapping, the list above «Последние проекты», no Russian in English but map names; 1.5 frame looked
+      at); `tabs_switch` 1.0 «Простой» ALL OK (32); `tabs_two` ALL OK (19); `tabs_clip` 1.0 ALL OK (21);
+      `tabs_room` all ok; `tabs_speed` ALL OK (to Widows Field 1.7–2.4 s, to the small map 0.24–0.36 s);
+      in «Простой»: `ux_lesson_offer` 18 ok, `ux_lesson_back` 37, `ux_lesson_look` 25, `ux_lesson_mech` 13
+- [x] with the side-id fix on top: `cargo test --workspace` 786 ok / 0 failed; `tabs_state` 1.0 ALL OK
+- Not run: the tool column of `panels` (05042fb) with the tab strip at 1.0 / 1.25 / 1.5 — `panels` is not in
+  batch-next2 yet. In this branch the work area handed to the column starts below the tab strip
+  (`theme::set_work_rect` from the strip's bottom), and the column is kept inside it.
+  Not run on the merged build: `tabs_switch` 1.25 / 1.5 and «Полный», the full `text_fit` walk.
+
+Next, in order:
+1. When `panels` reaches batch-next2: merge it, run `ux_column` and `tabs_switch` at 1.0 / 1.25 / 1.5 and look at
+   the column under the tab strip.
+2. `tabs_switch` 1.25 / 1.5 and the full `text_fit` (Russian, English) on the merged build.
+3. Open from the review of the merge (read-only; the high one is fixed: a brush laid back from a parked tab may
+   carry side ids above the map's, and `Doc::add_solid` / `put_solid` now move the id counter past them, test
+   `a_brush_laid_back_with_higher_side_ids_keeps_them_its_own`):
+   - medium: a side or corner drag held through Ctrl+Tab may finish on the next map's brush with the same id
+     (`ui/grips.rs` drag not dropped on a switch);
+   - medium: `build::BuiltCache` is keyed by `Editor.revision` only, which starts at 0 on every map;
+   - medium: «Добавить землю» keeps `AddUi.own` (a material of the other map) after a switch;
+   - low: the model material card's picture and shader note are cached by material name across projects;
+     `groundsel` keeps `lay` and `last_click` across maps; a viewer's dry ground preview may write a project
+     material file (not the shared map).
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
   with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
   behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.

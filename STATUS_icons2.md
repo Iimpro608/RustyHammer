@@ -27,3 +27,9 @@
 
 ## Следующий шаг
 - Передать сводящему ветку `icons2` (2 коммита кода/рисунков поверх 991e420).
+
+## icons3 (от probe-1205 7493bc3)
+- Перерисованы в стиле набора: act_close_gap, warn_gap (без ромба), act_build_nav, ent_mirror,
+  ent_camera_screen; разведены пары: view_2d_front (был дом), app_about (был круг, как «Недавние»).
+- cargo test --workspace --release 821/0; text_fit 1280×800 при 1.0 — 0 ошибок.
+- Было/стало: docs/icons2/icons3_before_after.png.

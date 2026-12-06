@@ -40,6 +40,15 @@ fn title_row(ui: &mut Ui, set: Option<&IconSet>, icon: Option<Icon>, title: &str
     .response
 }
 
+/// A section's title without a frame, for a page that is one section already; `mark` names the row.
+pub fn title(ui: &mut Ui, set: Option<&IconSet>, icon: Option<Icon>, text: &str, right: &str, mark: &str) -> Response {
+    let r = title_row(ui, set, icon, text, right);
+    if !mark.is_empty() {
+        theme::mark(ui.ctx(), mark, r.rect);
+    }
+    r
+}
+
 /// A section in a frame with its icon and title; `mark` names the whole box.
 pub fn boxed<R>(ui: &mut Ui, set: Option<&IconSet>, icon: Option<Icon>, title: &str, mark: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     let out = frame(theme::LINE).show(ui, |ui| {
@@ -245,19 +254,21 @@ pub fn note(ui: &mut Ui, text: impl Into<String>) -> Response {
 
 /// An on/off item: the box and its words, an explanation beside it when short, else under it.
 pub fn check(ui: &mut Ui, on: &mut bool, label: &str, about: &str, mark: &str) -> Response {
-    let r = ui
+    let (r, words) = ui
         .horizontal_wrapped(|ui| {
             let r = ui.checkbox(on, RichText::new(label).size(ITEM));
-            if !about.is_empty() {
-                ui.label(RichText::new(about).size(NOTE).color(theme::TEXT_FAINT));
-            }
-            r
+            let words = (!about.is_empty()).then(|| ui.label(RichText::new(about).size(NOTE).color(theme::TEXT_FAINT)));
+            (r, words)
         })
         .inner;
     if !mark.is_empty() {
         theme::mark(ui.ctx(), mark, r.rect);
     }
-    r
+    // a tip given to the item shows over its explanation too
+    match words {
+        Some(w) => r.union(w),
+        None => r,
+    }
 }
 
 /// One way of a choice.
@@ -267,6 +278,8 @@ pub struct Tile<'a> {
     /// Faint words on the right of the title: a time, a count.
     pub right: String,
     pub about: &'a str,
+    /// A fainter line under bout: a note that depends on the map, kept apart so each part is translated.
+    pub faint: String,
     pub mark: String,
 }
 
@@ -298,6 +311,9 @@ pub fn tiles(ui: &mut Ui, set: Option<&IconSet>, list: &[Tile], chosen: usize) -
                 });
                 if !t.about.is_empty() {
                     note(ui, t.about);
+                }
+                if !t.faint.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&t.faint).size(NOTE).color(theme::TEXT_FAINT)).wrap());
                 }
             })
             .response

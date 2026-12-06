@@ -68,6 +68,7 @@ mod icons;
 mod input;
 mod kv;
 mod layers;
+mod license;
 mod limits;
 mod log;
 mod material;
@@ -330,6 +331,8 @@ fn main() {
         // the shared-editing server alone: no window, no graphics, no data folder of its own
         let args: Vec<String> = std::env::args().skip(1).collect();
         if args.first().is_some_and(|a| a == "--serve") {
+            #[cfg(feature = "licensed")]
+            license::require_cli("--serve");
             std::process::exit(collab::headless::run_headless(&args[1..]));
         }
         // read by the publishing and install scripts, which name their folders by it
@@ -348,6 +351,8 @@ fn main() {
     bg::init_pool();
     let migration = app::early_init();
     log::init();
+    #[cfg(feature = "licensed")]
+    license::boot();
     if let Some(from) = &migration.from {
         wlog!("данные перенесены из {}: файлов {}, не скопировано {}", from.display(), migration.files, migration.skipped.len());
     }
@@ -438,10 +443,14 @@ fn main() {
                 i += 1;
             }
             "--light-check" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--light-check");
                 lightcheck::run(&args[i + 1..]);
                 return;
             }
             "--inspect-material" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--inspect-material");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
                 println!("{:?}", vfs.origin(&material::vmt_path(m)));
@@ -449,6 +458,8 @@ fn main() {
                 return;
             }
             "--inspect-model" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--inspect-model");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 inspect_model(&paths.mount_cfg, &paths.gmod, m);
                 return;
@@ -476,6 +487,11 @@ fn main() {
         shots.push((out, p, [pitch, yaw]));
     }
 
+    // a run without a window has no key screen: it works only with a valid permit
+    #[cfg(feature = "licensed")]
+    if stats || headless || bench.is_some() || !shots.is_empty() {
+        license::require_cli("запуск без окна");
+    }
     if stats {
         let prog = Arc::new(Mutex::new(scene::Progress::default()));
         let la = scene::LoadArgs { vmf: paths.vmf.clone(), mount_cfg: paths.mount_cfg.clone(), gmod: paths.gmod.clone() };
@@ -493,7 +509,16 @@ fn main() {
     let bench = bench.map(|secs| (secs, bench_out));
     let offscreen = headless || bench.is_some() || !shots.is_empty();
     // scripted runs without a file keep opening the working copy, as they always did
-    let empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    #[allow(unused_mut)]
+    let mut empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    // without access only the key screen is up; a map named on the command line waits for the key
+    #[cfg(feature = "licensed")]
+    if !license::ok() {
+        if file_given {
+            license::open_later(paths.vmf.clone());
+        }
+        empty = true;
+    }
     app::project::set_cli(cli_mount, cli_gmod);
     let mut projects = app::project::ProjectState::default();
     let loader = if empty {
@@ -694,6 +719,8 @@ fn main() {
     kit::add(&mut app);
     repeat::add(&mut app);
     pivot::add(&mut app);
+    #[cfg(feature = "licensed")]
+    license::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
     let failed = app.run().is_error();
@@ -742,6 +769,9 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
         let result = result.clone();
         crate::bg::spawn_waited(move || {
             let r = (|| {
+                if !license::ok() {
+                    anyhow::bail!("нет доступа: ключ не проверен");
+                }
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
                     let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
@@ -882,6 +912,14 @@ fn poll_loader(world: &mut World) {
         (l.started, l.first)
     };
     let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
+    // access may have ended while the map was loading; the map still open stays the one that can be saved
+    if !license::ok() && world.get_resource::<editor::Editor>().is_some() {
+        wlog!("загрузка отброшена: нет доступа");
+        loaded.error = None;
+        *world.resource_mut::<Loaded>() = loaded;
+        return;
+    }
+    let r = if license::ok() { r } else { Err(anyhow::anyhow!("нет доступа: ключ не проверен")) };
     let scene = match r {
         Ok(s) => s,
         Err(e) => {

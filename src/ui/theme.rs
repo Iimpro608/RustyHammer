@@ -193,6 +193,8 @@ pub fn fit_scroll<R>(ui: &mut Ui, id: &str, bottom: f32, add: impl FnOnce(&mut U
         // a menu popup offers less height than `room`: without the minimum the list shows shorter than it may
         let out = lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(room).min_scrolled_height(room)).show(ui, add);
         lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
+        // the part on screen: marks inside are not clipped, checks scroll by this one
+        mark(ui.ctx(), format!("scroll:{id}"), out.inner_rect);
         let h = out.content_size.y;
         ui.data_mut(|d| d.insert_temp(key, (h, true)));
         out.inner

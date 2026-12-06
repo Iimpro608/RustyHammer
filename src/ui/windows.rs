@@ -529,6 +529,11 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                             theme::mark(ui.ctx(), "settings:nothing", r.rect);
                         }
                     } else {
+                        // the page says which section it is, as a framed section of the other windows does
+                        if let Some((_, name, icon)) = SECS.iter().find(|x| x.0 == sec) {
+                            super::form::title(ui, Some(set), Some(*icon), name, "", "settings:title");
+                            theme::rule(ui);
+                        }
                         if sec == "picture" {
                             prop::row_w(ui, "Скорость сейчас", NAME_W, "", |ui| {
                                 let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());

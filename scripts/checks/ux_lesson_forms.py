@@ -7,6 +7,7 @@
 usage: ux_lesson_forms.py   (editor started with --start; env WF_PORT, WF_SHOTS, WF_TAG)
 """
 import sys
+import time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from lessonlib import Lesson
 
@@ -100,6 +101,14 @@ def raised():
 
 def panel(m, frames=6):
     L.reach(m, area='block:panel')
+    # the panel may still be gliding to it: a person clicks once it has stopped
+    last, end = None, time.time() + 3
+    while time.time() < end:
+        r = L.rects().get(m)
+        if r and r == last:
+            break
+        last = r
+        e.settle(3)
     L.click(m, frames=frames)
 
 
@@ -119,6 +128,8 @@ panel('block:shape:text', frames=6)
 panel('block:text_mode:raised', frames=4)
 panel('block:text_mat:cvet_krasnyi', frames=4)
 panel('block:text_back:cvet_seryi', frames=4)
+tt = (e.ui() or {}).get('text') or {}
+e.check('krasn' in str(tt.get('mat')) and 'sery' in str(tt.get('back')), f'the tool holds red letters on a grey plate ({tt.get("mat")}, {tt.get("back")})')
 L.done(7, 'red letters on a grey plate chosen')
 L.aim([64, OY - 560, Z + 220], [10, 90])
 e.check(not raised(), 'the wall is flat before the word')

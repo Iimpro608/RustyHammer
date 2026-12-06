@@ -2107,8 +2107,10 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     let col = theme::ACCENT;
     let soft = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 64);
     let mut shown = 0;
+    let mut at = egui::Rect::NOTHING;
     for gh in ghost {
         if gh.kind == GhostKind::Swipe {
+            at = at.union(egui::Rect::from_center_size(view.center() - egui::vec2(0.0, view.height() * 0.12), egui::vec2(240.0, 240.0)));
             let Some(d) = gh.pts.first().map(|d| egui::vec2(d[0] as f32, d[1] as f32).normalized()).filter(|d| d.is_finite()) else { continue };
             let c = view.center() - egui::vec2(0.0, view.height() * 0.12);
             // the arrow slides along its way, so it reads as a motion of the hand
@@ -2123,6 +2125,8 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
         }
         let Some(pts): Option<Vec<egui::Pos2>> = gh.pts.iter().map(|q| cam.world_to_viewport(gt, Vec3::from_array(crate::scene::to_bevy(*q))).ok().map(|s| egui::pos2(s.x / zoom, s.y / zoom))).collect() else { continue };
         shown += 1;
+        // the ring's circle and an arrow's head reach past their points
+        at = at.union(egui::Rect::from_points(&pts).expand(if gh.kind == GhostKind::Ring { 20.0 } else { 8.0 }));
         match gh.kind {
             GhostKind::Fill => {
                 let hull = hull(&pts);
@@ -2159,7 +2163,12 @@ fn draw_ghost(ctx: &egui::Context, ghost: &[Ghost], cam: &Camera, gt: &GlobalTra
     }
     if shown > 0 {
         theme::mark(ctx, "lesson:ghost", view);
+        // where the picture lies on screen: the keys stand clear of it, and checks ask for it
+        theme::mark(ctx, "lesson:ghost_at", at);
+        crate::ui::keypanel::claim(ctx, "lesson picture", Some(at));
         ctx.request_repaint();
+    } else {
+        crate::ui::keypanel::claim(ctx, "lesson picture", None);
     }
 }
 

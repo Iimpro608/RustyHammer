@@ -2596,7 +2596,8 @@ pub fn system(
     }
     // moving the view under a drag already started would put the work somewhere else than aimed
     let (pressed, down, at) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.press_origin()));
-    if pressed && at.is_some_and(|p| view.contains(p) && !r.response.rect.contains(p)) {
+    // a press on a card or window over the view (a tool's card, a row of tools) is not work on the map
+    if pressed && at.is_some_and(|p| view.contains(p) && !r.response.rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order == egui::Order::Background)) {
         l.begun = true;
     }
     // the step's own camera, a stroke or a hand being played moves the view first

@@ -18,3 +18,7 @@ pub mod accounts;
 pub mod certs;
 pub mod config;
 pub mod inbox;
+
+#[path = "../../src/license/core.rs"]
+pub mod license_core;
+pub mod license;

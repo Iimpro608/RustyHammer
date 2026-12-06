@@ -920,7 +920,7 @@ const MAIN_PARTS: &[(&str, &str, &str)] = &[
     ("serde, serde_json, rayon, anyhow, texture2ddecoder", "служебные", "MIT / Apache-2.0"),
 ];
 
-fn about(ctx: &egui::Context, s: &mut Session) {
+fn about(ctx: &egui::Context, s: &mut Session, _icons: &icons::IconSet) {
     if !s.about {
         s.about_shown = None;
         return;
@@ -956,6 +956,13 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         });
         ui.add_space(8.0);
         ui.label(theme::dim("Редактор карт для движка Source (Garry's Mod): открывает и сохраняет VMF без потерь."));
+        #[cfg(feature = "licensed")]
+        {
+            ui.add_space(6.0);
+            if crate::license::about_rows(ui, _icons) {
+                close = true;
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let b = ui.button(if copied { "Скопировано" } else { "Скопировать" }).on_hover_text("Скопировать строку с версией и сборкой — вставьте её в сообщение о проблеме");
@@ -1051,11 +1058,15 @@ pub fn system(
         let rects = theme::take_marks(&ctx);
         // no top bar or status line here: windows opened from this screen keep to the whole window
         theme::set_work_rect(ctx.content_rect());
-        screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        // without access the key screen stands in for this one (license::draw)
+        let gated = !crate::license::ok();
+        if !gated {
+            screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        }
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
         actions.ui_report = serde_json::json!({
-            "screen": "start",
+            "screen": if gated { "license" } else { "start" },
             "recent": s.recent.len(),
             "selected": st.sel,
             "error": s.error,
@@ -1075,9 +1086,13 @@ pub fn system(
             crate::ui::check_strip(&ctx, egui::Rect::from_min_max(egui::pos2(c.right() - 320.0, c.top()), c.max));
         }
     }
+    if !crate::license::ok() {
+        s.about = false;
+        return Ok(());
+    }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());
-    about(&ctx, &mut s);
+    about(&ctx, &mut s, &u.icons);
     drop_overlay(&ctx, &s);
     Ok(())
 }

@@ -1284,6 +1284,10 @@ fn status(world: &mut World) -> Value {
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
+    #[cfg(feature = "licensed")]
+    if world.contains_resource::<crate::license::LicenseUi>() {
+        v["license"] = crate::license::status(world);
+    }
     if let Some(b) = &actions.build {
         let lines = b.proc.lines();
         v["build"] = json!({
@@ -1553,8 +1557,23 @@ pub fn run_now(world: &mut World, action: Action) {
     }
 }
 
+/// What still goes through while the editor has no access: looking at the window, its shots and settings,
+/// quitting, and saving a map that was open when access ran out.
+fn without_access(world: &World, a: &Action) -> bool {
+    match a {
+        Action::Status | Action::Perf { .. } | Action::Input { .. } | Action::WindowShot { .. } | Action::Ui(_) | Action::Quit | Action::Settings { .. } => true,
+        Action::App(crate::app::AppReq::State | crate::app::AppReq::About { .. }) => true,
+        Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     use crate::collab::client;
+    if !crate::license::ok() && !without_access(world, &p.action) {
+        finish(world, p, Err("нет доступа: ключ не проверен".into()));
+        return None;
+    }
     if client::viewer(world) {
         client::rollback_viewer(world);
         if client::viewer_action(world, &p.action) {

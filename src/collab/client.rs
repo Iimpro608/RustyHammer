@@ -31,6 +31,8 @@ const FLUSH_EVERY: Duration = Duration::from_millis(100);
 const STROKE_EVERY: Duration = Duration::from_secs(1);
 /// How often things whose state here may be stale are asked of the server again.
 const FACTS_AGAIN: Duration = Duration::from_secs(2);
+/// Asks for one thing after which its state here is left as it is (and logged) until the next map.
+const FACTS_TRIES: u8 = 5;
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 /// The drag of held things goes to the others this often.
 const MOVE_EVERY: Duration = Duration::from_millis(125);
@@ -227,6 +229,7 @@ pub struct Collab {
     // A catch-up starting at seq can omit a peer edit skipped behind an unconfirmed local edit.
     need_facts: BTreeSet<NetKey>,
     facts_asked: Option<Instant>,
+    facts_tries: BTreeMap<NetKey, u8>,
     /// Who last changed each thing, for «X changed it after you».
     pub last_by: HashMap<u64, u32>,
     link: Option<Link>,
@@ -316,6 +319,7 @@ impl Default for Collab {
             sent_keys: HashMap::new(),
             need_facts: BTreeSet::new(),
             facts_asked: None,
+            facts_tries: BTreeMap::new(),
             last_by: HashMap::new(),
             link: None,
             connecting: None,
@@ -1727,6 +1731,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                     let mut c = world.resource_mut::<Collab>();
                     c.map_seq = Some(seq);
                     c.need_facts.clear();
+                    c.facts_tries.clear();
                     // Until the replacement arrives the document still belongs to the previous line.
                     c.doc_epoch = None;
                 }
@@ -2045,6 +2050,7 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
     let mut errors = Vec::new();
     let mut resolved = Vec::new();
     let mut ground_in: Vec<(u64, ground::Cells)> = Vec::new();
+    let mut deferred: Vec<NetKey> = Vec::new();
     {
         // a ground change goes in less the numbers this editor has changes of its own on the way for: those come
         // to the server after it and win there too
@@ -2088,6 +2094,9 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
         for i in order {
             let it = ground_left[i].as_ref().unwrap_or(&items[i]);
             if skip[i] {
+                // another's change of a brush this editor has ground of its own on the way for: what the server has
+                // is asked once that settles, else a change that leaves the brush make-up as it was is lost here
+                if matches!(it.key, NetKey::Solid(_)) { deferred.push(it.key.clone()); }
                 continue;
             }
             // a ground change is history of its brush
@@ -2130,9 +2139,15 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
             ed.revision += 1;
         }
     }
+    if !deferred.is_empty() {
+        world.resource_mut::<Collab>().need_facts.extend(deferred);
+    }
     if !resolved.is_empty() {
         let mut c = world.resource_mut::<Collab>();
-        for key in resolved { c.need_facts.remove(key); }
+        for key in resolved {
+            c.need_facts.remove(key);
+            c.facts_tries.remove(key);
+        }
     }
     take_into_stroke(world, &ground_in);
     if let Source::Peer(by) = source {
@@ -2601,6 +2616,19 @@ fn ask_settled(world: &mut World) {
     }
     let mut c = world.resource_mut::<Collab>();
     c.facts_asked = Some(Instant::now());
+    for k in &idle {
+        let n = c.facts_tries.entry(k.clone()).or_insert(0);
+        *n += 1;
+        if *n > FACTS_TRIES {
+            crate::wlog!("Онлайн: {k:?} не сходится с сервером после {FACTS_TRIES} запросов, оставлено до новой карты");
+            c.need_facts.remove(k);
+            c.facts_tries.remove(k);
+        }
+    }
+    let idle: Vec<NetKey> = idle.into_iter().filter(|k| c.need_facts.contains(k)).collect();
+    if idle.is_empty() {
+        return;
+    }
     c.ask_facts(idle.into_iter());
 }
 
@@ -3317,6 +3345,51 @@ mod tests {
         assert!(asked.iter().any(|m| matches!(m, ToServer::Facts { keys } if keys.contains(&NetKey::Solid(7)))), "the brush is asked again");
         on_msg(&mut w, ToClient::Facts { facts: vec![fact] });
         assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), t0);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn a_whole_brush_from_another_skipped_for_own_ground_is_asked_later() {
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let mine = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(mine)).unwrap();
+        // the whole brush from someone else, its make-up unchanged, while own numbers wait to go
+        let theirs = rows(&t0, "row0\" \"0 0 0 0 0", "row0\" \"8 0 0 0 0");
+        let whole = Item {
+            key: NetKey::Solid(7),
+            before: NetState::Solid(Some(t0.clone()), crate::doc::SolidOwner::World),
+            after: NetState::Solid(Some(theirs.clone()), crate::doc::SolidOwner::World),
+        };
+        on_msg(&mut w, ToClient::Applied { seq: 2, by: 2, items: vec![whole], user: "А".into(), at: 1 });
+        assert!(!w.resource::<Editor>().doc.solid(7).unwrap().contains("\"row0\" \"8 0 0 0 0\""));
+        assert!(w.resource::<Collab>().need_facts.contains(&NetKey::Solid(7)));
+        flush(&mut w, true);
+        let op = w.resource::<Collab>().sent.back().unwrap().op;
+        on_msg(&mut w, ToClient::Ack { op, seq: 3 });
+        let _ = ops(&out);
+        w.resource_mut::<Collab>().flushed = Instant::now() - FLUSH_EVERY;
+        flush(&mut w, false);
+        assert!(ops(&out).iter().any(|m| matches!(m, ToServer::Facts { keys } if keys.contains(&NetKey::Solid(7)))));
+        let server = rows(&theirs, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        on_msg(&mut w, ToClient::Facts { facts: vec![Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(server.clone()), crate::doc::SolidOwner::World) }] });
+        assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), server);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn facts_that_never_settle_are_not_asked_forever() {
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        w.resource_mut::<Collab>().need_facts.insert(NetKey::Solid(7));
+        let mut asked = 0;
+        for _ in 0..10 {
+            w.resource_mut::<Collab>().facts_asked = None;
+            ask_settled(&mut w);
+            asked += ops(&out).iter().filter(|m| matches!(m, ToServer::Facts { .. })).count();
+        }
+        assert_eq!(asked, FACTS_TRIES as usize);
         assert!(w.resource::<Collab>().need_facts.is_empty());
     }
 

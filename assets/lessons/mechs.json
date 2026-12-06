@@ -1,0 +1,408 @@
+{
+  "id": "mechs",
+  "title": "Двери, кнопки и верёвка",
+  "about": "Блок становится дверью и кнопкой, дверь по счёту, две створки и верёвка между столбами",
+  "minutes": 9,
+  "part": "Вещи для игры",
+  "picture": "ent_rope",
+  "map": {
+    "size": "small",
+    "ground": "dirt",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [160, -8, 0],
+      "hi": [224, 0, 96],
+      "ground": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [88, -8, 40],
+      "hi": [104, 0, 56],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [160, 642, 0],
+      "hi": [224, 650, 96],
+      "ground": true
+    },
+    {
+      "cmd": "mech",
+      "op": "make",
+      "kind": "slide"
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [88, 642, 40],
+      "hi": [104, 650, 56],
+      "ground": true
+    },
+    {
+      "cmd": "mech",
+      "op": "make",
+      "kind": "button"
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-224, 642, 0],
+      "hi": [-96, 650, 112],
+      "ground": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [-40, 850, 0],
+      "hi": [-24, 866, 160],
+      "ground": true
+    },
+    {
+      "cmd": "brush",
+      "op": "box",
+      "lo": [216, 850, 0],
+      "hi": [232, 866, 160],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "tools": [],
+  "replaces": [
+    "mech",
+    "mech2"
+  ],
+  "steps": [
+    {
+      "chapter": "Дверь и кнопка",
+      "begin": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [100, -560, 220],
+            [12, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по высокому блоку справа.\nИз него мы сделаем дверь.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "mech:make:slide",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, -4, 48],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "Нажмите «Сделать дверью: едет» справа.\nБлок превратится в раздвижную дверь.",
+      "point": [
+        "mech:make:slide"
+      ],
+      "done": {
+        "label": "Дверь, которая едет",
+        "n": 1,
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "mech",
+          "op": "make",
+          "kind": "slide"
+        }
+      ]
+    },
+    {
+      "say": "Выберите маленький блок рядом нажатием {mouse:left}, а справа нажмите «Кнопка».\nЧерез него игрок будет открывать дверь.",
+      "point": [
+        "mech:make:button",
+        "view"
+      ],
+      "done": {
+        "label": "Кнопка",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [96, -4, 48],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "say": "В «Что происходит» выберите «Добавить действие», затем {mouse:left} по двери, «Открыть»\nТак кнопка свяжется с дверью.",
+      "point": [
+        "mech:add",
+        "mech:act:Open",
+        "view"
+      ],
+      "done": {
+        "label": "Связь",
+        "n": 1,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "arrow",
+          "from": [96, -8, 48],
+          "to": [192, -8, 48],
+          "ground": true
+        }
+      ]
+    },
+    {
+      "chapter": "Счёт нажатий, две створки, верёвка",
+      "begin": [
+        {
+          "cmd": "select",
+          "clear": true
+        },
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, 90, 220],
+            [12, 90]
+          ],
+          "do": []
+        }
+      ],
+      "say": "Нажмите {mouse:left} по двери справа.\nНа её карточке есть «По счёту».",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "mech:count:times",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [192, 646, 48],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, 90, 220],
+            [12, 90]
+          ],
+          "do": [
+            {
+              "tap": [192, 642, 48]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Справа выберите «После нескольких нажатий…», затем нажмите {mouse:left} по кнопке.\nДверь откроется с третьего раза.",
+      "point": [
+        "mech:count:times",
+        "view"
+      ],
+      "done": {
+        "label": "По счёту",
+        "class": "math_counter",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [96, 646, 48],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, 90, 220],
+            [12, 90]
+          ],
+          "do": [
+            {
+              "mark": "mech:count:times"
+            },
+            {
+              "tap": [96, 642, 48]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по широкому блоку слева.\nИз него получится дверь из двух створок.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "mark": "mech:make:double",
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-160, 646, 56],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [0, 90, 220],
+            [12, 90]
+          ],
+          "do": [
+            {
+              "key": "Escape"
+            },
+            {
+              "tap": [-160, 642, 56]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Выберите на карточке справа «Двустворчатая дверь».\nСтворки разойдутся в разные стороны.",
+      "point": [
+        "mech:make:double"
+      ],
+      "done": {
+        "label": "Двустворчатая дверь",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "mech:make:double"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Откройте слева «Объекты» и найдите справа «Верёвка».\nОна протягивается между двумя точками.",
+      "point": [
+        "thing:find",
+        "thing:kind:rope",
+        "tool:Объекты",
+        "group:game"
+      ],
+      "done": {
+        "mark": "rope:many",
+        "fresh": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "key": "Escape"
+            },
+            {
+              "row": "tool.thing"
+            },
+            {
+              "mark": "thing:find"
+            },
+            {
+              "text": "верёвка"
+            },
+            {
+              "mark": "thing:kind:rope"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по верху левого столба, потом правого.\nМежду ними провиснет верёвка.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Верёвка",
+        "class": "move_rope",
+        "in_ghost": true,
+        "fresh": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [-32, 858, 160],
+          "ground": true
+        },
+        {
+          "cmd": "ring",
+          "at": [224, 858, 160],
+          "ground": true
+        },
+        {
+          "cmd": "arrow",
+          "from": [-32, 858, 160],
+          "to": [224, 858, 160],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "ground": true,
+          "cam": [
+            [96, 290, 300],
+            [18, 90]
+          ],
+          "do": [
+            {
+              "tap": [-32, 858, 160]
+            },
+            {
+              "tap": [224, 858, 160]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "выбранный блок становится дверью или кнопкой: нужная строка на карточке справа",
+    "«Добавить действие» связывает кнопку с дверью; «По счёту» — после нескольких нажатий",
+    "«Двустворчатая дверь» — две створки; «Объекты» → «Верёвка»: {mouse:left} у начала и у конца"
+  ],
+  "guide": [
+    "tool.select"
+  ],
+  "next": "mapgame"
+}

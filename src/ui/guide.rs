@@ -677,7 +677,7 @@ fn window(ctx: &egui::Context, u: &mut UiState, g: &mut GuideUi, s: &Settings, r
                 if b.clicked() {
                     g.keys = !g.keys;
                 }
-                let b = ui.button("Обучение по шагам").on_hover_text("Короткие уроки: каждый — одна вещь руками, на своей учебной карте");
+                let b = ui.button("Обучение по шагам").on_hover_text("Уроки по частям: каждый собирает что-то готовое руками, на своей учебной карте");
                 theme::mark(ui.ctx(), "help:lessons", b.rect);
                 if b.clicked() {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));

@@ -1,4 +1,4 @@
-"""«Свет и время суток», the fog step, by real input on a fresh lesson map (sandbox sbworldls): the step names the
+"""«Свет, огонь и свои заготовки», its fog step, by real input on a fresh lesson map (sandbox sbworldls): the step names the
 tile as it is called, and counts by the map's weather, whichever way it got there: the tile after «День»,
 and «Показать». usage: world_lesson_fog.py [scale]"""
 import os, shutil, sys, time
@@ -22,8 +22,8 @@ nmlib.install_copy(os.environ.get('WF_EXE', nmlib.SB + '/worldtarget/release/rus
 open(nmlib.W + '/settings.json', 'w').write('{"tour_done": true}')
 os.makedirs(nmlib.W + '/lad/RustyHammer', exist_ok=True)
 open(nmlib.W + '/lad/RustyHammer/help_seen', 'w').write('1')
-FOG = 4  # «Туман» is the fifth step of the lesson
-LESSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lessons', 'light.json')
+FOG = 4  # «Туман» is the fifth step of the lesson, in its first part
+LESSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'assets', 'lessons', 'objects.json')
 
 
 def until(pred, timeout=10):
@@ -56,8 +56,14 @@ ed = Ed(tag, {'WF_SOUND_VOLUME': '0'}, args=('--start',), scale=scale)
 try:
     until(lambda: ed.rect('start:lessons') is not None, 60)
     ed.click('start:lessons', frames=10)
-    until(lambda: ed.rect('lesson:pick:light') is not None, 20)
-    ed.click('lesson:pick:light', frames=10)
+    until(lambda: ed.rect('lesson:pick:objects') is not None, 20)
+    # eight lessons do not all fit the list in a 1280×800 window: the wheel brings the tile up, as a person would
+    for _ in range(20):
+        r, v = ed.rect('lesson:pick:objects'), ed.rect('lesson:list')
+        if r is None or v is None or (v[1] - 1 <= r[1] and r[3] <= v[3] + 1):
+            break
+        ed.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, {'wheel': -2 if r[3] > v[3] else 2}, frames=6)
+    ed.click('lesson:pick:objects', frames=10)
     until(lambda: ed.call(cmd='status').get('loaded') and step(ed) is not None, 300)
     ed.settle(20)
     check(step(ed) == 0, f'the lesson starts at step 1: {step(ed)}')

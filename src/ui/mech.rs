@@ -314,13 +314,9 @@ fn chip_icon(ui: &mut egui::Ui, u: &UiState, icon: Option<crate::icons::Icon>, m
     r.on_hover_text(tip).clicked()
 }
 
-/// Names a widget for the port and the lessons; one a lesson step points at scrolls itself into view, the
-/// card is longer than the window and a beginner would not look below.
+/// Names a widget for the port and the lessons (one a lesson step points at scrolls itself into view).
 fn named(ui: &egui::Ui, name: &str, r: &egui::Response) {
     theme::mark(ui.ctx(), name.to_string(), r.rect);
-    if crate::lessons::points_at(ui.ctx(), name) {
-        r.scroll_to_me(None);
-    }
 }
 
 fn with_flag(h: &Head, flag: u32, on: bool) -> String {

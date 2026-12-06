@@ -7,7 +7,7 @@ the baseline of the letters beside them, be no taller than their line, have the 
 accent and lie inside the window; the status line must not overflow its row. Places: the status line and
 «Клавиши сейчас» with nothing selected, a thing selected, placing a model, sculpting, building; the panel
 note of «Линейка»; the hover hint of the «Выбор» tile; the cheat sheet (Shift+F1); a lesson step (the first
-step of «Осмотреться»). Every place leaves a shot.
+step of «Первые шаги»). Every place leaves a shot.
 
 usage: ux_mousehints.py   (env WF_PORT, WF_SHOTS, WF_TAG, WF_WINDOW=1280x800)
 """
@@ -217,11 +217,11 @@ if e.check(until(lambda: (ui().get('windows') or {}).get('keys'), 3), 'Shift+F1 
 r = e.mark('top:lessons')
 if e.check(r is not None, 'the top bar has «Обучение»'):
     e.click(centre(r), frames=10)
-    p = until(lambda: e.mark('lesson:pick:look'), 10)
+    p = until(lambda: e.mark('lesson:pick:basics'), 10)
     if e.check(p is not None, 'the lesson list is open'):
         e.click(centre(p), frames=10)
         lesson = lambda: ui().get('lesson') or {}
-        e.check(until(lambda: lesson().get('id') == 'look', 120), f'«Осмотреться» runs ({lesson()})')
+        e.check(until(lambda: lesson().get('id') == 'basics', 120), f'«Первые шаги» runs ({lesson()})')
         e.settle(30)
         say = lesson().get('say') or ''
         e.check(say.startswith('Зажмите [ПКМ]'), f'step 1 shows the right button held over the map ({say})')

@@ -28,6 +28,8 @@ import glob, hashlib, json, os, shutil, socket, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ownport
 
+POPEN = subprocess.Popen
+
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 W = os.environ['WF_LIC_DIR'].replace('\\', '/')
@@ -111,10 +113,13 @@ class Keys:
         self.proc = None
 
     def cmd(self, *args):
-        r = subprocess.run([RIG, '--folder', self.dir, *args], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
-        if r.returncode != 0:
-            raise RuntimeError(f'rh-license {" ".join(args)}: {r.stderr.strip()}')
-        return r.stdout.strip()
+        # the real Popen: a permit is also made from inside ownport's editor start, which wraps Popen for editors
+        p = POPEN([RIG, '--folder', self.dir, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                  errors='replace')
+        out, err = p.communicate(timeout=60)
+        if p.returncode != 0:
+            raise RuntimeError(f'rh-license {" ".join(args)}: {err.strip()}')
+        return out.strip()
 
     def start(self):
         s = socket.socket()
@@ -524,7 +529,9 @@ def main():
         e.quit()
         keys.start()
 
-        # 7. revoked: the renewal at the next start takes access away
+        # 7. revoked: the renewal at the next start takes access away (from a permit still valid, not the
+        # short one 6b left behind)
+        give_permit(keys, key, me, pc, 3600)
         keys.cmd('key', 'revoke', key)
         e = Ed(pc)
         l = until(lambda: (lambda l: l if not l.get('open') and l.get('why') else None)(e.lic()), 30) or {}

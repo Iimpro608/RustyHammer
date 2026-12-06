@@ -152,6 +152,13 @@ pub struct Room {
 }
 
 impl Room {
+    /// Ends a room this editor runs: its server saves the map and stops. True when there was one.
+    #[allow(dead_code)]
+    pub fn end_hosting(&mut self) -> bool {
+        self.dlg = None;
+        self.host.take().is_some()
+    }
+
     /// The window is being closed: a room this editor runs is asked about first. True when it was.
     pub fn close_requested(&mut self) -> bool {
         let Some(h) = &mut self.host else { return false };

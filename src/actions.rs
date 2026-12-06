@@ -1287,6 +1287,10 @@ fn status(world: &mut World) -> Value {
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
+    #[cfg(feature = "licensed")]
+    if world.contains_resource::<crate::license::LicenseUi>() {
+        v["license"] = crate::license::status(world);
+    }
     if let Some(b) = &actions.build {
         let lines = b.proc.lines();
         v["build"] = json!({
@@ -1434,6 +1438,11 @@ fn check_png_path(path: &std::path::Path) -> Result<(), String> {
     if !parent.is_dir() {
         return Err(format!("{}: folder does not exist", parent.display()));
     }
+    // without access a shot is the one file still written: an old name is unlinked first, so a link
+    // standing there cannot carry the picture over a map
+    if !crate::license::ok() && std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -1556,8 +1565,24 @@ pub fn run_now(world: &mut World, action: Action) {
     }
 }
 
+/// What still goes through while the editor has no access: looking at the window, its shots and settings,
+/// quitting, and saving a map that was open when access ran out.
+fn without_access(world: &World, a: &Action) -> bool {
+    match a {
+        Action::Status | Action::Perf { .. } | Action::Input { .. } | Action::WindowShot { .. } | Action::Ui(_) | Action::Quit | Action::Settings { .. } => true,
+        Action::App(crate::app::AppReq::State | crate::app::AppReq::About { .. }) => true,
+        Action::Drop(crate::drop::DropReq::Status) => true,
+        Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     use crate::collab::client;
+    if !crate::license::ok() && !without_access(world, &p.action) {
+        finish(world, p, Err("нет доступа: ключ не проверен".into()));
+        return None;
+    }
     if client::viewer(world) {
         client::rollback_viewer(world);
         if client::viewer_action(world, &p.action) {
@@ -3003,6 +3028,10 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
 
 /// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
 fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
+    // this path also runs the edits script and writes copies; after access ended only the plain writer saves
+    if !crate::license::ok() {
+        return Err("нет доступа: рабочая копия сборки сохраняется только с ключом".into());
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let python = paths.python.clone();

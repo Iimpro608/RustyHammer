@@ -335,9 +335,10 @@ try:
         C = C[0]
         oc = hole_of(e, C).get('owned') or {}
         check(oc.get('lo') == own_d.get('lo') and oc.get('hi') == own_d.get('hi'), f'it shares the door\'s hole: {oc} vs {own_d}')
-        # a place on the wall clear of the other doors and of the window put in later
+        # the place on the wall farthest from the other doors (the copy is gone again before the window goes in)
         xs = [x['origin'][0] for x in e.call(cmd='list', model=DOOR)['entities'] if x['id'] != C]
-        to = next((t for t in (-190, -100, 0, 100) if all(abs(t - x) >= 100 for x in xs)), None)
+        to = max(range(-184, 185, 8), key=lambda t: min(abs(t - x) for x in xs))
+        to = to if min(abs(to - x) for x in xs) >= 80 else None
         if check(to is not None, f'room on the wall for the copy: doors at {xs}'):
             u5 = e.status()['undo']
             n_before = len(solids(e))

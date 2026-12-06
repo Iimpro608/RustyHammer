@@ -64,6 +64,8 @@ else:
 L.done(5, '«Проём…» open on the piece')
 L.aim([-120, -600, Z + 90], [5, 90])
 L.drag_w([-200, -32, Z + 40], [-80, -32, Z + 140], frames=16)
+# the frame waits on the wall until «Вырезать» beside it
+L.click('cut:bar:go', frames=10)
 L.done(6, 'a hole through the piece')
 h = e.call(cmd='raycast', **{'from': [-140, -300, Z + 90], 'dir': [0, 1, 0]}) or {}
 e.check(not h.get('hit') or h['point'][1] > 40, f'a level ray passes through the hole in the piece ({h.get("point")})')

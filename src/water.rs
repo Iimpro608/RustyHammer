@@ -49,6 +49,23 @@ pub struct WaterReq {
     /// material: the one water material of the whole map.
     #[serde(default)]
     pub material: Option<String>,
+    /// own: the look of the map's own water.
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub colour: Option<[u8; 3]>,
+    #[serde(default)]
+    pub see: Option<f32>,
+    /// own: compass degrees the ripples run toward (0 east, 90 north); none — they drift as in the game's water.
+    #[serde(default)]
+    pub toward: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    /// own: ripples from a picture; picture: the answer of the dialog, a path.
+    #[serde(default)]
+    pub ripples: Option<bool>,
+    #[serde(default)]
+    pub picture: Option<String>,
 }
 
 /// What the card shows about a selection made only of water.
@@ -69,6 +86,8 @@ pub struct WaterView {
     /// The map's water material, and the ground paints a bank can take: (texture, name).
     pub material: String,
     pub paints: Vec<(String, String)>,
+    /// The look of that material for «Свой вид воды», and whether it is an own water already.
+    pub look: Option<(crate::content::ownwater::WaterLook, bool)>,
 }
 
 /// Drawing new water: armed by «Создать воду», a drag on the ground gives the rectangle.
@@ -278,7 +297,7 @@ pub fn view(b: &Brushes, ids: &BTreeSet<u64>) -> Option<WaterView> {
     }
     if open > 0 {
         warnings.push(format!(
-            "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает. Опустите уровень или поднимите берег."
+            "Край воды выше берега ({open} из {total} точек края): там гладь висит над землёй. Сборка это пропускает, но вода в игре всегда ровная и по склону не стекает. Опустите уровень или поднимите берег; для воды на склоне — несколько вод ступенями."
         ));
     }
     Some(WaterView { first: ids.first().copied(), count: ids.len(), level, bottom, size, warnings, open_at, shape: None, ..Default::default() })
@@ -407,6 +426,24 @@ pub(crate) fn water_material(world: &World) -> String {
     material_of(world.resource::<Brushes>(), world.resource::<Editor>(), world.get_resource::<WaterDraw>().and_then(|d| d.look.as_deref()))
 }
 
+/// The look of water material `m` for the card: an own water's settings, or a game water's as the start of one.
+pub(crate) fn look_of(world: &World, m: &str) -> Option<(crate::content::ownwater::WaterLook, bool)> {
+    use crate::content::ownwater;
+    let vfs = world.get_resource::<crate::assets::Lib>()?.vfs.clone();
+    let text = vfs.read(&format!("materials/{m}.vmt")).map(|b| String::from_utf8_lossy(&b).into_owned())?;
+    if let Some(l) = ownwater::read(&text) {
+        return Some((l, true));
+    }
+    let (shader, params) = crate::material::as_written(&vfs, m)?;
+    let bottom = params.iter().any(|n| n.key.eq_ignore_ascii_case("$bottommaterial"));
+    (shader.eq_ignore_ascii_case("water") && bottom).then(|| (ownwater::start(m, &params), false))
+}
+
+/// The picture the ripple dialog gave, with the water it was asked for; taken by that water's card.
+static PICKED: std::sync::Mutex<Option<(String, std::path::PathBuf)>> = std::sync::Mutex::new(None);
+/// The ripple dialogs asked for while WF_PICK_DRY is set (checks run hidden, a system dialog would wait).
+static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The same from the brushes; `first` is the material picked for the first water of a map that has none.
 pub(crate) fn material_of(b: &Brushes, ed: &Editor, first: Option<&str>) -> String {
     let mut n: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -452,11 +489,18 @@ fn info(world: &mut World) -> ActionResult {
     let b = world.resource::<Brushes>();
     let d = world.resource::<WaterDraw>();
     let v = view(b, &ids);
-    Ok(json!({
+    let mut out = json!({
         "water": v.as_ref().map(|v| json!({"count": v.count, "level": v.level, "bottom": v.bottom, "size": v.size, "warnings": v.warnings, "open_at": v.open_at})),
         "ids": ids.iter().collect::<Vec<_>>(),
         "drawing": d.armed, "depth": d.depth, "draw_level": d.level, "last": d.last,
-    }))
+        "asked_picture": ASKED.load(std::sync::atomic::Ordering::Relaxed),
+    });
+    let m = water_material(world);
+    out["look"] = match look_of(world, &m) {
+        Some((l, own)) => json!({"material": m, "own": own, "from": l.from, "colour": l.colour, "see": l.see, "toward": l.flow.map(|f| f.toward), "speed": l.flow.map(|f| f.speed), "ripples": l.picture}),
+        None => json!({"material": m}),
+    };
+    Ok(out)
 }
 
 pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
@@ -624,6 +668,56 @@ pub fn op(world: &mut World, r: WaterReq) -> ActionResult {
             v["material"] = json!(m);
             v["changed"] = json!(n);
             Ok(v)
+        }
+        "own" => {
+            use crate::content::ownwater::{Flow, WaterLook};
+            let cur = water_material(world);
+            let (was, own) = look_of(world, &cur).ok_or("у воды карты нет своего вида: сначала выберите вид воды игры")?;
+            let from = r.from.clone().unwrap_or(was.from.clone());
+            let look = WaterLook {
+                from,
+                colour: r.colour.unwrap_or(was.colour),
+                see: r.see.unwrap_or(was.see),
+                // the card sends the whole look: no direction is still water
+                flow: r.toward.map(|t| Flow { toward: t, speed: r.speed.unwrap_or(crate::content::ownwater::SPEED_DEFAULT) }),
+                picture: r.ripples.unwrap_or(was.picture),
+            };
+            let picture = r.picture.as_deref().map(std::path::PathBuf::from);
+            let m = crate::content::make_water(world, &look, picture.as_deref(), own.then_some(cur.as_str()))?;
+            crate::brushes::stale_view(world);
+            let mut v = if m == cur {
+                info(world)?
+            } else {
+                // a new own water becomes the map's water as one step of undo, like a look of the game's
+                op(world, WaterReq { op: "material".into(), material: Some(m.clone()), ..Default::default() })?
+            };
+            v["made"] = json!(m);
+            v["look"] = info(world)?["look"].clone();
+            Ok(v)
+        }
+        "pick_picture" => {
+            if std::env::var_os("WF_PICK_DRY").is_some() {
+                ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut v = info(world)?;
+                v["dry"] = json!(true);
+                return Ok(v);
+            }
+            let m = water_material(world);
+            crate::bg::spawn(move || {
+                let r = rfd::FileDialog::new().set_title(crate::lang::tr("Картинка ряби")).add_filter(crate::lang::tr("Картинки"), &["png", "jpg", "jpeg", "tga", "bmp"]).pick_file();
+                if let Some(p) = r {
+                    *PICKED.lock().unwrap() = Some((m, p));
+                }
+            });
+            info(world)
+        }
+        "picture" => {
+            let p = std::path::PathBuf::from(r.picture.as_deref().ok_or("picture")?);
+            if !p.is_file() {
+                return Err(format!("{}: нет такого файла", p.display()));
+            }
+            *PICKED.lock().unwrap() = Some((water_material(world), p));
+            info(world)
         }
         "info" => info(world),
         other => Err(format!("unknown water op {other}")),
@@ -909,6 +1003,156 @@ pub(crate) fn look_row(ui: &mut egui::Ui, actions: &mut crate::actions::Actions,
     ui.label(theme::faint("Вид воды один на всю карту: выбор меняет всю воду."));
 }
 
+/// What «Свой вид воды» holds while the person picks, before «Применить».
+#[derive(Clone)]
+struct OwnDraft {
+    /// The water's look the draft started from: when that changes (applied, undone, another map) the draft goes.
+    base: crate::content::ownwater::WaterLook,
+    look: crate::content::ownwater::WaterLook,
+    picture: Option<std::path::PathBuf>,
+}
+
+/// Ready colours of water, as the window shows them.
+const COLOURS: [(&str, [u8; 3]); 6] =
+    [("зеленоватая", [60, 112, 92]), ("синяя", [40, 92, 160]), ("бирюзовая", [40, 152, 152]), ("бурая", [132, 100, 60]), ("серая", [100, 104, 112]), ("почти чёрная", [24, 28, 28])];
+
+/// «Свой вид воды»: colour, how far one sees in, flow and ripples of the map's water, made into an own water.
+fn own_look(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView) {
+    use crate::content::ownwater::{self, Flow};
+    let Some((cur, own)) = w.look.clone() else { return };
+    let id = egui::Id::new("water_own").with(&w.material);
+    let fresh = OwnDraft { base: cur.clone(), look: cur.clone(), picture: None };
+    let mut d = ui.ctx().data(|m| m.get_temp::<OwnDraft>(id)).filter(|d| d.base == cur).unwrap_or_else(|| fresh.clone());
+    {
+        let mut picked = PICKED.lock().unwrap();
+        if picked.as_ref().is_some_and(|(m, _)| *m == w.material) {
+            d.picture = picked.take().map(|x| x.1);
+            d.look.picture = true;
+        }
+    }
+    let head = egui::CollapsingHeader::new("Свой вид воды").id_salt("water_own_head").show(ui, |ui| {
+        egui::Grid::new("water_own").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Цвет");
+            ui.horizontal_wrapped(|ui| {
+                for (k, (name, c)) in COLOURS.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                    let on = d.look.colour == *c;
+                    ui.painter().rect_filled(r, 3.0, egui::Color32::from_rgb(c[0], c[1], c[2]));
+                    if on {
+                        ui.painter().rect_stroke(r.expand(1.5), 3.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
+                    }
+                    theme::mark(ui.ctx(), format!("water:own:colour:{k}"), r);
+                    if resp.on_hover_text(*name).clicked() {
+                        d.look.colour = *c;
+                    }
+                }
+                let r = egui::widgets::color_picker::color_edit_button_srgb(ui, &mut d.look.colour).on_hover_text("Любой цвет");
+                theme::mark(ui.ctx(), "water:own:colour", r.rect);
+            });
+            ui.end_row();
+            ui.label("Видно вглубь");
+            let mut see = d.look.see;
+            let r = ui
+                .add(egui::Slider::new(&mut see, ownwater::SEE_RANGE).logarithmic(true).custom_formatter(|v, _| metres(v)))
+                .on_hover_text("Как далеко под водой видно дно и вещи: мутная вода — близко, чистая — далеко");
+            theme::mark(ui.ctx(), "water:own:see", r.rect);
+            d.look.see = see;
+            ui.end_row();
+            ui.label("Течение");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.radio(d.look.flow.is_none(), "стоит");
+                    theme::mark(ui.ctx(), "water:own:still", r.rect);
+                    if r.clicked() {
+                        d.look.flow = None;
+                    }
+                    let r = ui.radio(d.look.flow.is_some(), "течёт");
+                    theme::mark(ui.ctx(), "water:own:flow", r.rect);
+                    if r.clicked() && d.look.flow.is_none() {
+                        d.look.flow = Some(Flow { toward: 0.0, speed: ownwater::SPEED_DEFAULT });
+                    }
+                });
+                if let Some(f) = d.look.flow.as_mut() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (a, code, label) in [(90.0, "n", "на север"), (0.0, "e", "на восток"), (270.0, "s", "на юг"), (180.0, "w", "на запад")] {
+                            let r = ui.radio((f.toward - a).abs() < 0.5, label).on_hover_text("Север — как на компасе в углу вида");
+                            theme::mark(ui.ctx(), format!("water:own:to:{code}"), r.rect);
+                            if r.clicked() {
+                                f.toward = a;
+                            }
+                        }
+                    });
+                    let r = ui.add(egui::Slider::new(&mut f.speed, ownwater::SPEED_RANGE).show_value(false).text("быстрее")).on_hover_text("Как быстро бежит рябь");
+                    theme::mark(ui.ctx(), "water:own:speed", r.rect);
+                    // what flows is the picture of the ripples: worth saying where it is chosen
+                    let r = ui.add(egui::Label::new("Течёт только рябь: вещи и людей вода не сносит. В окне вода стоит — бежит она в игре.").wrap());
+                    theme::mark(ui.ctx(), "water:own:flow_note", r.rect);
+                }
+            });
+            ui.end_row();
+            ui.label("Рябь");
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.radio(!d.look.picture, "как у воды игры");
+                    theme::mark(ui.ctx(), "water:own:ripples:game", r.rect);
+                    if r.clicked() {
+                        d.look.picture = false;
+                        d.picture = None;
+                    }
+                    let r = ui.radio(d.look.picture, "из своей картинки");
+                    theme::mark(ui.ctx(), "water:own:ripples:own", r.rect);
+                    if r.clicked() {
+                        d.look.picture = true;
+                    }
+                });
+                if d.look.picture {
+                    ui.horizontal_wrapped(|ui| {
+                        let b = ui.button("Выбрать картинку…").on_hover_text("Светлое на картинке станет гребнями волн, тёмное — впадинами");
+                        theme::mark(ui.ctx(), "water:own:pick", b.rect);
+                        if b.clicked() {
+                            actions.push(Action::Water(WaterReq { op: "pick_picture".into(), ..Default::default() }));
+                        }
+                        match &d.picture {
+                            Some(p) => ui.label(theme::dim(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())),
+                            None if cur.picture => ui.label(theme::dim("своя картинка уже есть")),
+                            None => ui.label(egui::RichText::new("картинка не выбрана").color(theme::WARN)),
+                        };
+                    });
+                }
+            });
+            ui.end_row();
+        });
+        let changed = d.look != cur || d.picture.is_some();
+        let ready = !d.look.picture || d.picture.is_some() || cur.picture;
+        ui.horizontal(|ui| {
+            let b = ui.add_enabled(changed && ready, egui::Button::new("Применить")).on_hover_text(crate::cmds::fill("Вся вода карты станет такой. {key:edit.undo} вернёт прежний вид воды, если он был из игры"));
+            theme::mark(ui.ctx(), "water:own:apply", b.rect);
+            if b.clicked() {
+                actions.push(Action::Water(WaterReq {
+                    op: "own".into(),
+                    from: Some(d.look.from.clone()),
+                    colour: Some(d.look.colour),
+                    see: Some(d.look.see),
+                    toward: d.look.flow.map(|f| f.toward),
+                    speed: d.look.flow.map(|f| f.speed),
+                    ripples: Some(d.look.picture),
+                    picture: d.picture.as_ref().map(|p| p.display().to_string()),
+                    ..Default::default()
+                }));
+            }
+            let b = ui.add_enabled(changed, egui::Button::new("Как было"));
+            theme::mark(ui.ctx(), "water:own:reset", b.rect);
+            if b.clicked() {
+                d = fresh.clone();
+            }
+        });
+        let where_ = if own { "Это своя вода из «Мои текстуры»: на других картах с ней она изменится тоже." } else { "Станет своей водой в «Мои текстуры» и попадёт в карту при сборке." };
+        ui.add(egui::Label::new(theme::faint(where_)).wrap());
+    });
+    theme::mark(ui.ctx(), "water:own", head.header_response.rect);
+    ui.ctx().data_mut(|m| m.insert_temp(id, d));
+}
+
 /// The ground paint of the bank and the bed: the editor's pick or one of the ground's own paints.
 fn bank_paint(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &WaterView, s: &crate::shape::CardInfo) {
     if let Some(m) = bank_combo(ui, &w.paints, s.paint.as_deref()) {
@@ -1006,6 +1250,7 @@ fn shape_card(ui: &mut egui::Ui, actions: &mut crate::actions::Actions, w: &Wate
         ui.end_row();
     });
     look_row(ui, actions, &w.material);
+    own_look(ui, actions, w);
     ui.add_space(4.0);
     let b = ui.button("Править точки").on_hover_text(crate::cmds::fill("Вид сверху на всю воду: точки можно тащить, {mouse:left} по линии — новая точка"));
     theme::mark(ui.ctx(), "shape:points", b.rect);
@@ -1083,6 +1328,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut crate::actions::Acti
         }
     });
     look_row(ui, actions, &w.material);
+    own_look(ui, actions, w);
     if let Some([sx, sy]) = w.size {
         theme::section(ui, "Размер");
         ui.horizontal(|ui| {

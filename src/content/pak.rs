@@ -192,12 +192,12 @@ pub fn add(bsp: &Path, files: &[(String, Vec<u8>)]) -> Result<u64, String> {
         return Err(format!("в карте было бы {} файлов, больше {} не помещается", old.len() + files.len(), u16::MAX));
     }
     let zip = write_zip(old, files);
-    if b.len() as u64 + zip.len() as u64 > i32::MAX as u64 {
-        return Err("карта стала бы больше 2 ГБ, игра такую не откроет".into());
-    }
     // the pak is normally the last thing in the file; when something follows it the new one goes at the end
     let last = (0..64).filter(|&k| k != PAK_LUMP).filter_map(|k| lump(&b, k).ok()).all(|(o, l)| l == 0 || o + l <= ofs);
     let at = if last && ofs > 0 { ofs } else { b.len().div_ceil(4) * 4 };
+    if at as u64 + zip.len() as u64 > i32::MAX as u64 {
+        return Err("карта стала бы больше 2 ГБ, игра такую не откроет".into());
+    }
     b.truncate(at.min(b.len()));
     b.resize(at, 0);
     b.extend(&zip);

@@ -728,6 +728,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     // the corner line may reach under this side: then this side ends above it
     let low = if gr.right() > right.left() { (vy - 18.0).min(right.bottom()) } else { right.bottom() };
+    let top = top + open_tabs(ui, actions, egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low)), busy || loading);
     let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low));
     if s.recent.is_empty() {
         first_steps(ui, right);
@@ -737,6 +738,58 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if loading {
         loading_panel(ui, st, loader, s, full);
     }
+    // closing a tab with parked work asks here too: no map is open to ask over
+    crate::ui::tabstrip::ask_close(ctx, actions);
+}
+
+/// The tabs left open last time, before any map is opened: parked work is seen at once. Returns the height
+/// taken.
+fn open_tabs(ui: &mut egui::Ui, actions: &mut Actions, area: egui::Rect, busy: bool) -> f32 {
+    if !crate::tabs::keeper() {
+        let r = ui.painter().text(area.min, egui::Align2::LEFT_TOP, "Вкладки открыты в другом окне редактора — здесь можно открыть одну карту", egui::FontId::proportional(13.0), TEXT_FAINT);
+        theme::mark(ui.ctx(), "start:tabs:other_window", r);
+        return r.height() + 18.0;
+    }
+    let tabs = crate::tabs::list();
+    if tabs.is_empty() {
+        return 0.0;
+    }
+    let r = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Открытые вкладки:").color(TEXT_FAINT).size(13.0));
+                for (i, t) in tabs.iter().enumerate() {
+                    // room on the left for the unsaved dot, painted as on the strip (the fonts have no dot glyph)
+                    let title = if t.parked { format!("    {}", t.title()) } else { t.title() };
+                    let tip = if t.parked { "Здесь несохранённые правки: откройте вкладку, они вернутся" } else { "Открыть эту вкладку" };
+                    let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(title).size(13.0).color(TEXT))).on_hover_text(format!("{tip}\n{}\nСредняя кнопка мыши или правая — закрыть", t.path.display()));
+                    let close = Action::Tabs(crate::tabs::TabsReq::Close { index: None, path: Some(t.path.clone()), choice: None });
+                    if b.middle_clicked() {
+                        actions.push(close.clone());
+                    }
+                    b.context_menu(|ui| {
+                        let c = ui.button("Закрыть вкладку");
+                        theme::mark(ui.ctx(), format!("start:tab:{i}:close"), c.rect);
+                        if c.clicked() {
+                            actions.push(close.clone());
+                            ui.close();
+                        }
+                    });
+                    if t.parked {
+                        let c = egui::pos2(b.rect.left() + 12.0, b.rect.center().y);
+                        ui.painter().circle_filled(c, 3.5, theme::ACCENT);
+                    }
+                    theme::mark(ui.ctx(), format!("start:tab:{i}"), b.rect);
+                    if b.clicked() {
+                        actions.push(Action::Tabs(crate::tabs::TabsReq::Switch { index: None, path: Some(t.path.clone()) }));
+                    }
+                }
+            });
+        })
+        .response
+        .rect;
+    theme::mark(ui.ctx(), "start:tabs", r);
+    r.height() + 18.0
 }
 
 fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Session, actions: &mut Actions, area: egui::Rect, busy: bool, loading: bool) {

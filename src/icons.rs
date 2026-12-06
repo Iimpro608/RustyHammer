@@ -60,6 +60,7 @@ icon_table! {
     ReplaceMat "act_replace_mat" 18 "Заменить материал везде на карте";
     ClipCopy "act_clip_copy" 18 "Копировать в буфер ({key:sel.copy})";
     Paste "act_paste" 18 "Вставить у курсора ({key:edit.paste})";
+    ClipCut "act_clip_cut" 18 "Вырезать в буфер ({key:sel.cut})";
     Delete "act_delete" 18 "Удалить";
     GroundAll "act_ground_all" 18 "Выбрать всю землю";
     GroundMaterial "act_ground_material" 18 "Материал всей земли";
@@ -310,6 +311,11 @@ icon_table! {
     FileBackups "file_backups" 18 "Резервные копии и автокопии";
     FileExport "file_export" 18 "Выбранное — в отдельный VMF";
     FileImport "file_import" 18 "Вставить карту VMF группой";
+    TabNew "tab_new" 16 "Открыть ещё одну карту во вкладке";
+    TabClose "tab_close" 14 "Закрыть вкладку";
+    TabUnsaved "tab_unsaved" 10 "Во вкладке есть несохранённые правки";
+    TabNext "tab_next" 18 "Следующая вкладка ({key:file.tab_next})";
+    TabPrev "tab_prev" 18 "Предыдущая вкладка ({key:file.tab_prev})";
     MapSmall "map_small" 40 "Новая карта: малая — деревня или поляна";
     MapMedium "map_medium" 40 "Новая карта: средняя — несколько мест и дороги";
     MapLarge "map_large" 40 "Новая карта: большая — целый край";
@@ -768,6 +774,14 @@ pub fn paint_vector(p: &egui::Painter, r: egui::Rect, icon: Icon, c: egui::Color
         Icon::Copy => {
             rect((-0.8, -0.8), (0.3, 0.3));
             rect((-0.3, -0.3), (0.8, 0.8));
+        }
+        Icon::ClipCut => {
+            rect((-0.6, -0.6), (0.6, 0.85));
+            rect((-0.25, -0.85), (0.25, -0.5));
+            p.circle_stroke(pt(-0.22, 0.5), u * 0.14, s);
+            p.circle_stroke(pt(0.22, 0.5), u * 0.14, s);
+            p.line_segment([pt(-0.12, 0.38), pt(0.25, -0.15)], s);
+            p.line_segment([pt(0.12, 0.38), pt(-0.25, -0.15)], s);
         }
         Icon::ClipCopy | Icon::Paste => {
             rect((-0.6, -0.6), (0.6, 0.85));

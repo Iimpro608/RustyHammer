@@ -138,6 +138,8 @@ pub struct Session {
     pub launched_empty: bool,
     /// The picture for the recent list is on its way; the close comes after it.
     closing_shot: bool,
+    /// The map's revision when that picture was asked for: an edit made while it was taken is not dropped.
+    closing_rev: Option<u64>,
     /// The «Новая карта» card is up.
     pub new_map: bool,
     pub new_map_error: Option<String>,
@@ -357,9 +359,17 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
         }
         "discard" => {
             crate::drop_autosave(world, true);
+            if let Some(p) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
+                crate::tabs::clean(&p);
+            }
             run_after(world, after)
         }
-        "cancel" => AppOut::Done(Ok(json!({"cancelled": true}))),
+        "cancel" => {
+            crate::tabs::take_neighbour();
+            // a lesson waiting for its own map does not start on this one
+            crate::lessons::map_refused(world);
+            AppOut::Done(Ok(json!({"cancelled": true})))
+        }
         other => {
             world.resource_mut::<Session>().confirm = Some(after);
             AppOut::Done(Err(format!("choice is save, discard or cancel, not {other}")))
@@ -387,7 +397,14 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
         }
         return AppOut::Done(Err(e));
     }
-    if dirty(world) && !force {
+    if !force && world.get_resource::<Editor>().is_some_and(|e| !recent::same_path(&e.doc.path, &path)) {
+        // another map opens in a tab of its own; the unsaved work of this one waits in its tab
+        if crate::tabs::can_park(world) {
+            crate::tabs::park_for(&path);
+        } else if dirty(world) {
+            return ask(world, After::Open { path });
+        }
+    } else if dirty(world) && !force {
         return ask(world, After::Open { path });
     }
     let mut s = world.resource_mut::<Session>();
@@ -417,6 +434,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     let r = files::write_doc(world, &path, project::backups_keep(world), !copy)?;
     if !copy {
         after_write(world, &path);
+        crate::tabs::renamed(&was, &path);
     }
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
     let mode = mode_of(world, &path);
@@ -501,11 +519,31 @@ fn thumb_shot(world: &mut World, path: &Path) -> Option<Action> {
 fn close_after_shot(world: &mut World) -> AppOut {
     let path = world.get_resource::<Editor>().map(|e| e.doc.path.clone());
     let shot_done = std::mem::take(&mut world.resource_mut::<Session>().closing_shot);
+    // the close queued behind the picture is for the map the picture was of: a tab switch in between put
+    // another one on screen, and that one stays
+    if shot_done {
+        let rev = world.resource_mut::<Session>().closing_rev.take();
+        if rev.is_some() && rev != world.get_resource::<Editor>().map(|e| e.revision) && dirty(world) {
+            crate::tabs::take_closing();
+            return ask(world, After::Close);
+        }
+        if let Some(was) = crate::tabs::take_closing() {
+            if !path.as_ref().is_some_and(|p| recent::same_path(p, &was)) {
+                crate::wlog!("закрытие {} отменено: на экране уже другая карта", was.display());
+                crate::tabs::take_neighbour();
+                return AppOut::Done(Ok(json!({"closed": false})));
+            }
+        }
+    }
     // a map closed before its scene warmed up keeps the picture from its last save
     let warm = world.resource::<crate::Loaded>().at.is_some_and(|a| a.elapsed() >= world.resource::<Actions>().warmup);
-    let shot = path.filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
+    let shot = path.clone().filter(|_| !shot_done && warm && crate::actions::main_cam_pub(world).is_some()).and_then(|p| thumb_shot(world, &p));
     if let Some(shot) = shot {
-        world.resource_mut::<Session>().closing_shot = true;
+        let rev = world.get_resource::<Editor>().map(|e| e.revision);
+        let mut s = world.resource_mut::<Session>();
+        s.closing_shot = true;
+        s.closing_rev = rev;
+        crate::tabs::set_closing(path.clone());
         world.resource_mut::<Actions>().push_quiet(shot);
         world.resource_mut::<Actions>().push(Action::App(AppReq::Close { force: true }));
         return AppOut::Done(Ok(json!({"closing": true})));
@@ -523,10 +561,12 @@ pub fn close_map(world: &mut World) {
     crate::plainbuild::stop_hole_test();
     crate::content::sendpack::close();
     project::closed(world);
+    let mut next_tab = None;
     if let Some(path) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
         if let Some(view) = camera_view(world) {
             world.resource_mut::<Session>().recent = recent::update(&path, |e| e.view = Some(view));
         }
+        next_tab = crate::tabs::closed(&path);
     }
     let old: Vec<Entity> = world
         .query_filtered::<Entity, Or<(With<WorldPart>, With<EntRoot>, With<crate::brushes::BrushLive>)>>()
@@ -575,6 +615,11 @@ pub fn close_map(world: &mut World) {
     s.opening = None;
     s.recent = recent::load();
     crate::wlog!("карта закрыта");
+    // a tab closed from the strip or with Ctrl+W hands the window to its neighbour
+    let neighbour = crate::tabs::take_neighbour();
+    if let Some(next) = next_tab.filter(|_| neighbour) {
+        world.resource_mut::<Actions>().push(Action::App(AppReq::Open { path: next, force: true }));
+    }
 }
 
 fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
@@ -696,6 +741,7 @@ fn watch_load(world: &mut World) {
     }
     world.resource_mut::<Session>().seen_load = at;
     if let Some(e) = error {
+        crate::tabs::load_failed();
         let words = files::parse_error_ru(&crate::log::ru(&e));
         let mut s = world.resource_mut::<Session>();
         s.error = Some(words.clone());
@@ -723,7 +769,8 @@ fn watch_load(world: &mut World) {
     let places = if mode == MapMode::WorkingCopy { world.resource::<Session>().wf_places.clone().unwrap_or_default() } else { Vec::new() };
     world.insert_resource(crate::Places(places));
     if new_map {
-        if let Some((pos, ang)) = recent::get(&path).and_then(|e| e.view) {
+        // a tab coming back has put its own camera
+        if let Some((pos, ang)) = recent::get(&path).and_then(|e| e.view).filter(|_| !crate::tabs::own_camera(&path)) {
             let _ = crate::actions::set_camera(world, pos, ang);
         }
         retarget_autosave(world, &path);
@@ -803,6 +850,9 @@ fn remember_on_exit(world: &mut World, mut ev: Local<bool>) {
         crate::drop_autosave(world, false);
     } else if world.resource::<Actions>().discard_on_exit {
         crate::drop_autosave(world, true);
+        if let Some(p) = world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
+            crate::tabs::clean(&p);
+        }
     }
 }
 

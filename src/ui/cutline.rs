@@ -87,6 +87,12 @@ pub struct CutUi {
 }
 
 impl CutUi {
+    /// The line drawn so far, its press and preview go; the last message stays.
+    pub fn drop_held(&mut self) {
+        let last = self.last.take();
+        *self = CutUi { last, ..Default::default() };
+    }
+
     /// The left button is down on the line.
     pub fn held(&self) -> bool {
         self.press.is_some() && self.a.is_some()
@@ -550,6 +556,15 @@ impl Default for BevelUi {
 }
 
 impl BevelUi {
+    /// The edge picked and its drag and preview go; round, segments and size stay.
+    pub fn drop_held(&mut self) {
+        self.hover = None;
+        self.edge = None;
+        self.drag = None;
+        self.preview = None;
+        self.why = None;
+        self.go = false;
+    }
     pub fn busy(&self) -> bool {
         self.drag.is_some()
     }

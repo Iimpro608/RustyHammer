@@ -2558,6 +2558,19 @@ fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwn
     states_of(world, &ids, &s.carried, m)
 }
 
+/// The brushes a copy of the selection takes, as «Копия рядом» does: the picked ones with their mech pairs,
+/// what they carry and the plinths of built walls.
+pub(crate) fn copy_set(world: &World) -> Vec<u64> {
+    let s = world.resource::<BrushSel>();
+    let mut ids = with_pairs(world, s.ids.iter().copied());
+    for id in s.carried_solids.iter().copied().chain(plinths_of_sel(world)) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// Brushes of the plinths the selected built walls and rooms take along, not selected themselves.
 fn plinths_of_sel(world: &World) -> Vec<u64> {
     let s = world.resource::<BrushSel>();

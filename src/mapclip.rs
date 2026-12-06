@@ -1,0 +1,606 @@
+//! Ctrl+C, Ctrl+X and Ctrl+V of a piece of the map — things, blocks, whole buildings — within a map, into
+//! another map opened later and into another running editor.
+//!
+//! The clipboard holds text of our own: a head line, one JSON line about the piece and the piece itself as a
+//! VMF standing on its bottom middle, as «Мои заготовки» keep it. It is kept in the window and put in the
+//! system clipboard; text there that does not start with the head line is not ours and is passed over.
+//! Pasting puts the piece down the way a prefab is put down (`prefab::plan`).
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bevy::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::actions::ActionResult;
+use crate::brushedit::Rigid;
+use crate::doc::Doc;
+use crate::editor::Editor;
+use crate::prefab::Parts;
+
+pub const HEAD: &str = "RUSTYHAMMER-CLIP 1";
+
+/// What the JSON line says about the piece.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Meta {
+    /// The map it was copied from, as a path on this computer.
+    pub from: String,
+    pub things: usize,
+    pub blocks: usize,
+    /// The map's own resources the piece uses: game path, the file on this computer.
+    pub files: Vec<(String, String)>,
+    /// Groups («Сгруппировать») among the copied things, by their ids in the piece.
+    pub groups: Vec<Vec<u64>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Piece {
+    pub meta: Meta,
+    pub vmf: String,
+}
+
+impl Piece {
+    pub fn text(&self) -> String {
+        format!("{HEAD}\n{}\n{}", serde_json::to_string(&self.meta).unwrap_or_default(), self.vmf)
+    }
+
+    /// Ours, or nothing: any other text, a broken head or a VMF that does not read.
+    pub fn read(text: &str) -> Option<Piece> {
+        if text.len() > MAX_TEXT || !text.starts_with(HEAD) {
+            return None;
+        }
+        let mut lines = text.splitn(3, '\n');
+        if lines.next()?.trim_end() != HEAD {
+            return None;
+        }
+        let mut meta: Meta = serde_json::from_str(lines.next()?.trim()).ok()?;
+        let vmf = lines.next()?.to_string();
+        let doc = Doc::from_text(PathBuf::from("clip.vmf"), vmf.clone()).ok()?;
+        // the counts shown come from the piece itself, not from what the text says about it
+        let parts = Parts::whole(&doc);
+        (meta.things, meta.blocks) = (parts.things(), parts.solids.len());
+        Some(Piece { meta, vmf })
+    }
+
+    /// The piece as a document. From another map its things leave that map's layers and Hammer groups
+    /// behind: the numbers name groups this map does not have.
+    pub fn doc(&self, same_map: bool) -> Result<Doc, String> {
+        let text = if same_map { self.vmf.clone() } else { without_layers(&self.vmf) };
+        Doc::from_text(PathBuf::from("clip.vmf"), text).map_err(|e| format!("в буфере испорченный кусок карты: {e}"))
+    }
+}
+
+fn without_layers(vmf: &str) -> String {
+    vmf.split_inclusive('\n')
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with("\"visgroupid\"") || t.starts_with("\"groupid\""))
+        })
+        .collect()
+}
+
+/// A piece bigger than this is not a copy of part of a map: such clipboard text is not read at all.
+const MAX_TEXT: usize = 256 << 20;
+
+/// The last copy made in this window, or found in the system clipboard from another editor.
+#[derive(Resource, Default)]
+pub struct Clip {
+    pub text: Option<Arc<String>>,
+    pub things: usize,
+    pub blocks: usize,
+    /// File name of the map it came from.
+    pub from: String,
+    /// The system clipboard's change counter when it was last looked at.
+    seen: u32,
+    looked: Option<Instant>,
+}
+
+impl Clip {
+    pub fn count(&self) -> usize {
+        self.things.saturating_add(self.blocks)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+    }
+
+    fn hold(&mut self, text: String, meta: &Meta) {
+        self.things = meta.things;
+        self.blocks = meta.blocks;
+        self.from = Path::new(&meta.from).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        self.text = Some(Arc::new(text));
+    }
+}
+
+// ------------------------------------------------------------------------------------------ system clipboard
+
+/// A test run reads and writes this file in place of the machine's clipboard, so a check never touches what
+/// the person at the computer copied.
+fn stand_in() -> Option<PathBuf> {
+    std::env::var_os("WF_CLIPBOARD_TEXT_FILE").map(PathBuf::from)
+}
+
+fn put_system(text: &str) -> Result<(), String> {
+    if let Some(f) = stand_in() {
+        return std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()));
+    }
+    arboard::Clipboard::new().and_then(|mut c| c.set_text(text.to_string())).map_err(|e| format!("буфер обмена недоступен: {e}"))
+}
+
+fn system_text() -> Option<String> {
+    if let Some(f) = stand_in() {
+        return std::fs::read_to_string(f).ok();
+    }
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+
+/// The system clipboard holds a piece of map: whatever picture was there before, this copy came after it.
+pub fn system_holds_piece() -> bool {
+    system_text().is_some_and(|t| t.starts_with(HEAD))
+}
+
+/// Changes whenever anything is put in the system clipboard; 0 when it cannot be read.
+fn system_seq() -> u32 {
+    if let Some(f) = stand_in() {
+        return std::fs::metadata(f).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u32 | 1);
+    }
+    #[cfg(windows)]
+    {
+        clipboard_win::raw::seq_num().map_or(0, |n| n.get())
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// A piece another editor copied shows in this window's menus and card once the clipboard changes;
+/// the text itself is read only then.
+pub fn watch(mut clip: ResMut<Clip>) {
+    if clip.looked.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+        return;
+    }
+    clip.looked = Some(Instant::now());
+    let seq = system_seq();
+    if seq == 0 || seq == clip.seen {
+        return;
+    }
+    clip.seen = seq;
+    if let Some(p) = system_text().and_then(|t| Piece::read(&t)) {
+        let text = p.text();
+        clip.hold(text, &p.meta);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ copy
+
+/// What a copy takes when nothing is named: what «Копия рядом» would copy; ground pieces when only
+/// ground is selected.
+fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
+    let (mut ids, mut brushes) = crate::prefab::chosen(world);
+    let doc = &world.resource::<Editor>().doc;
+    if let Some(s) = world.get_resource::<crate::brushes::BrushSel>() {
+        ids.extend(s.carried.iter().copied().filter(|id| doc.is_point(*id) && !ids.contains(id)).collect::<Vec<_>>());
+    }
+    for b in crate::brushes::copy_set(world) {
+        if !brushes.contains(&b) {
+            brushes.push(b);
+        }
+    }
+    if ids.is_empty() && brushes.is_empty() {
+        if let Some(g) = world.get_resource::<crate::groundsel::GroundSel>() {
+            brushes.extend(g.ids.iter().copied().filter(|id| doc.solid(*id).is_some()));
+        }
+    }
+    (ids, brushes)
+}
+
+/// The piece of `doc` made of these things and brushes, standing on its bottom middle; the things left out
+/// (decals) counted.
+pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) -> Result<(Piece, usize, Vec<u64>), String> {
+    let parts = Parts::of(doc, ids, brushes);
+    let left = ids.iter().filter(|id| doc.is_point(**id)).count().saturating_sub(parts.points.len());
+    if parts.points.is_empty() && parts.solids.is_empty() {
+        return Err(if left > 0 { "Наклейки копируются только вместе с блоками, на которых лежат".into() } else { "Ничего не выбрано: выберите вещи или блоки".into() });
+    }
+    let (lo, hi) = parts.bounds();
+    let anchor = [((lo[0] + hi[0]) / 2.0).round(), ((lo[1] + hi[1]) / 2.0).round(), lo[2].round()];
+    let at_zero = parts.moved(&Rigid::translate([-anchor[0], -anchor[1], -anchor[2]]), None);
+    let vmf = at_zero.text(doc.line_break());
+    let inside: HashSet<u64> = parts.points.iter().map(|(id, _)| *id).collect();
+    let groups = groups.iter().map(|g| g.iter().copied().filter(|id| inside.contains(id)).collect::<Vec<u64>>()).filter(|g| g.len() > 1).collect();
+    let meta = Meta { from: doc.path.display().to_string(), things: parts.things(), blocks: parts.solids.len(), files: Vec::new(), groups };
+    let taken = parts.points.iter().map(|(id, _)| *id).collect();
+    Ok((Piece { meta, vmf }, left, taken))
+}
+
+/// Copies the named things and brushes, or what is selected. Returns the piece and what it was made of.
+pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>) -> Result<(Value, Vec<u64>, Vec<u64>), String> {
+    if world.get_resource::<Editor>().is_none() {
+        return Err("Карта не открыта".into());
+    }
+    let (ids, brushes) = match (ids, brushes) {
+        (None, None) => chosen(world),
+        (i, b) => {
+            let doc = &world.resource::<Editor>().doc;
+            (i.unwrap_or_default().into_iter().filter(|id| doc.is_point(*id)).collect(), b.unwrap_or_default().into_iter().filter(|id| doc.solid(*id).is_some()).collect())
+        }
+    };
+    let groups: Vec<Vec<u64>> = world.resource::<crate::tools::Groups>().list.values().cloned().collect();
+    // what is cut is what went into the piece: a decal that could not be copied stays on the map
+    let (mut piece, left, ids) = piece_of(&world.resource::<Editor>().doc, &ids, &brushes, &groups)?;
+    piece.meta.files = own_files(world, &piece);
+    let text = piece.text();
+    let system = put_system(&text);
+    if let Err(e) = &system {
+        crate::wlog!("кусок карты не положен в буфер обмена: {e}");
+    }
+    let mut clip = world.resource_mut::<Clip>();
+    clip.hold(text, &piece.meta);
+    clip.seen = system_seq();
+    // a picture copied after this is what the next Ctrl+V means
+    crate::content::clip::mark_copy();
+    let n = piece.meta.things + piece.meta.blocks;
+    let mut v = json!({"copied": n, "things": piece.meta.things, "blocks": piece.meta.blocks, "files": piece.meta.files.len(), "groups": piece.meta.groups.len(), "system": system.is_ok()});
+    let mut said = vec![format!("Скопировано: {}. {} — вставить у курсора, и на другой карте тоже", count_words(piece.meta.things, piece.meta.blocks), crate::cmds::kt(crate::cmds::Cmd::Paste))];
+    if left > 0 {
+        said.push("наклейки не копируются: они лежат на гранях блоков".into());
+    }
+    v["notice"] = json!(said.join("; "));
+    Ok((v, ids, brushes))
+}
+
+/// «3 вещи и 12 блоков».
+fn count_words(things: usize, blocks: usize) -> String {
+    let t = format!("{things} {}", crate::names::plural(things, "вещь", "вещи", "вещей"));
+    let b = format!("{blocks} {}", crate::names::plural(blocks, "блок", "блока", "блоков"));
+    match (things, blocks) {
+        (_, 0) => t,
+        (0, _) => b,
+        _ => format!("{t} и {b}"),
+    }
+}
+
+/// The map's own files (its project folder, a library pack) the piece needs, with where they are.
+fn own_files(world: &World, piece: &Piece) -> Vec<(String, String)> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Vec::new() };
+    let Ok(doc) = piece.doc(true) else { return Vec::new() };
+    let u = crate::content::usage(&lib.vfs, &crate::content::refs(&doc), &[]);
+    u.pack.into_iter().map(|(rel, p)| (rel, p.display().to_string())).collect()
+}
+
+// ------------------------------------------------------------------------------------------ paste
+
+/// The piece to paste: another editor's newer copy in the system clipboard, else this window's.
+fn current(world: &mut World) -> Option<Piece> {
+    // what this window last copied or took stays the piece until something else is put in the clipboard: a
+    // copy that could not be written there must not lose to an older piece still in it
+    let seq = system_seq();
+    let newer = seq != 0 && seq != world.resource::<Clip>().seen;
+    if let Some(p) = newer.then(system_text).flatten().and_then(|t| Piece::read(&t)) {
+        let text = p.text();
+        let mut clip = world.resource_mut::<Clip>();
+        clip.hold(text, &p.meta);
+        clip.seen = seq;
+        return Some(p);
+    }
+    world.resource::<Clip>().text.as_ref().and_then(|t| Piece::read(t))
+}
+
+pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
+    if world.get_resource::<Editor>().is_none() {
+        return Err("Карта не открыта".into());
+    }
+    let piece = current(world).ok_or_else(|| format!("Буфер пуст: сначала выберите и скопируйте ({})", crate::cmds::kt(crate::cmds::Cmd::Copy)))?;
+    let here = world.resource::<Editor>().doc.path.clone();
+    let same_map = crate::app::recent::same_path(Path::new(&piece.meta.from), &here);
+    let src = piece.doc(same_map)?;
+    let shared = crate::collab::client::shared();
+    let brought = if same_map || shared { Brought::default() } else { bring_files(world, &piece.meta.files) };
+    let mats: BTreeSet<String> = crate::content::refs(&src).materials.into_keys().collect();
+    if world.contains_resource::<crate::brushes::Brushes>() {
+        for m in &mats {
+            crate::brushes::ensure_material(world, m);
+        }
+    }
+    let at = [at[0].round() as f64, at[1].round() as f64, at[2].round() as f64];
+    let next = crate::build::follow::free_group(world);
+    let placed = crate::prefab::plan(&mut world.resource_mut::<Editor>().doc, &src, &Rigid::translate(at), next, !same_map);
+    if placed.ents.is_empty() && placed.solids.is_empty() {
+        return Err("В буфере пустой кусок карты".into());
+    }
+    let notice = placed.notice();
+    let crate::prefab::Placed { ents, solids, new_points, new_solids, ids, missing, .. } = placed;
+    crate::editor::apply_mixed(world, "Вставка", ents, solids)?;
+    let mut groups = 0;
+    for g in &piece.meta.groups {
+        let now: Vec<u64> = g.iter().filter_map(|id| ids.get(id).copied()).collect();
+        if now.len() > 1 && crate::tools::group(world, &now, false).is_ok() {
+            groups += 1;
+        }
+    }
+    // things and blocks are never selected together: with blocks in the piece the blocks are what the hand
+    // moves next, and the things on them go along
+    if new_solids.is_empty() {
+        world.resource_mut::<crate::editor::Selection>().ids = new_points.iter().copied().collect();
+    } else {
+        crate::brushes::select(world, new_solids.clone(), false, new_solids.first().copied(), None);
+    }
+    let lacking = lacking(world, &src);
+    let mut said: Vec<String> = Vec::new();
+    said.push(format!("Вставлено: {}", count_words(piece.meta.things, piece.meta.blocks)));
+    if let Some(n) = notice {
+        said.push(n);
+    }
+    if brought.copied > 0 {
+        said.push(format!("свои файлы перенесены в ресурсы этой карты: {}", brought.copied));
+    }
+    if shared && !same_map && !piece.meta.files.is_empty() {
+        said.push("в общей правке свои файлы другой карты не переносятся — у остальных их нет".into());
+    }
+    if !lacking.is_empty() {
+        said.push(lacking_text(&lacking));
+    }
+    let v = json!({
+        "pasted": new_points.len() + new_solids.len(), "things": new_points, "brushes": new_solids, "at": at,
+        "from": piece.meta.from, "same_map": same_map, "groups": groups, "copied_files": brought.copied,
+        "missing_links": missing, "lacking": lacking.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(),
+        "notice": said.join(". "),
+    });
+    Ok(v)
+}
+
+/// What a map's own resources are made of; nothing else is copied along.
+const CONTENT: &[&str] = &["vmt", "vtf", "mdl", "vvd", "vtx", "phy", "ani", "wav", "mp3", "ogg", "pcf"];
+
+#[derive(Default)]
+struct Brought {
+    copied: usize,
+}
+
+/// Own files of the other map this one cannot see go into its project's folder, under the same game path.
+fn bring_files(world: &mut World, files: &[(String, String)]) -> Brought {
+    let mut b = Brought::default();
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return b };
+    let Some(root) = vfs.project_root() else { return b };
+    let Ok(root_real) = std::fs::canonicalize(&root) else { return b };
+    for (rel, from) in files {
+        let from = Path::new(from);
+        // the clipboard text may come from anywhere: only a file that is the game path it claims to be, into
+        // a folder that really is inside the project, and never over a file already there
+        let fits = from.to_string_lossy().replace('\\', "/").to_ascii_lowercase().ends_with(&format!("/{}", rel.to_ascii_lowercase()));
+        let content = Path::new(rel).extension().is_some_and(|e| CONTENT.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
+        if vfs.exists(rel) || !crate::vfs::safe_rel(rel) || !fits || !content || !from.is_file() {
+            continue;
+        }
+        let to = root.join(rel);
+        let inside = to.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok() && std::fs::canonicalize(d).is_ok_and(|d| d.starts_with(&root_real)));
+        let ok = inside
+            && std::fs::OpenOptions::new().write(true).create_new(true).open(&to).and_then(|mut out| std::fs::File::open(from).and_then(|mut inp| std::io::copy(&mut inp, &mut out))).is_ok();
+        if ok {
+            b.copied += 1;
+        } else {
+            crate::wlog!("вставка: файл {} не скопирован в {}", from.display(), to.display());
+        }
+    }
+    if b.copied > 0 {
+        crate::content::rescan(world);
+    }
+    b
+}
+
+/// Textures, models and sounds the pasted piece uses that this map cannot find: kind word, name.
+fn lacking(world: &World, src: &Doc) -> Vec<(&'static str, String)> {
+    let Some(lib) = world.get_resource::<crate::assets::Lib>() else { return Vec::new() };
+    let r = crate::content::refs(src);
+    let mut out = Vec::new();
+    for m in r.materials.keys().filter(|m| !m.is_empty() && !m.starts_with("tools/")) {
+        if !lib.vfs.exists(&format!("materials/{m}.vmt")) {
+            out.push(("текстура", m.clone()));
+        }
+    }
+    for m in r.models.keys() {
+        if !lib.vfs.exists(m) {
+            out.push(("модель", m.clone()));
+        }
+    }
+    for s in r.sounds.keys() {
+        if !lib.vfs.exists(&format!("sound/{s}")) {
+            out.push(("звук", s.clone()));
+        }
+    }
+    out
+}
+
+fn lacking_text(l: &[(&'static str, String)]) -> String {
+    let shown: Vec<String> = l.iter().take(3).map(|(k, n)| format!("{k} «{n}»")).collect();
+    let more = if l.len() > 3 { format!(" и ещё {}", l.len() - 3) } else { String::new() };
+    format!("На этой карте нет: {} — вместо них видна заглушка. Подключите набор или игру, где они есть", shown.join(", ") + &more)
+}
+
+// ------------------------------------------------------------------------------------------ cut
+
+/// The things and brushes a cut takes away after copying them; brushes go through the block delete, which
+/// knows roads, built walls and cut text.
+pub fn cut(world: &mut World) -> Result<(Value, crate::actions::Action), String> {
+    let (v, ids, _) = copy(world, None, None)?;
+    let blocks = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty());
+    let next = crate::actions::Action::Delete { ids: if blocks || ids.is_empty() { None } else { Some(ids) } };
+    Ok((v, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::SolidOwner;
+
+    fn owners(solids: &[(u64, Option<String>, SolidOwner)]) -> BTreeSet<u64> {
+        solids.iter().filter_map(|s| s.2.entity()).collect()
+    }
+
+    fn side(id: u64, a: [i32; 3], b: [i32; 3], c: [i32; 3]) -> String {
+        format!(
+            "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{id}\"\n\t\t\t\"plane\" \"({} {} {}) ({} {} {}) ({} {} {})\"\n\t\t\t\"material\" \"BRICK/BRICKWALL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n",
+            a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+        )
+    }
+
+    /// An axis box as Hammer writes it, ids from `id` on.
+    fn solid(id: u64, lo: [i32; 3], hi: [i32; 3]) -> String {
+        let [x0, y0, z0] = lo;
+        let [x1, y1, z1] = hi;
+        let mut s = format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n");
+        s += &side(id + 1, [x0, y1, z1], [x1, y1, z1], [x1, y0, z1]);
+        s += &side(id + 2, [x0, y0, z0], [x1, y0, z0], [x1, y1, z0]);
+        s += &side(id + 3, [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]);
+        s += &side(id + 4, [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]);
+        s += &side(id + 5, [x1, y1, z1], [x0, y1, z1], [x0, y1, z0]);
+        s += &side(id + 6, [x1, y0, z0], [x0, y0, z0], [x0, y0, z1]);
+        s += "\t}\n";
+        s
+    }
+
+    fn point(id: u64, class: &str, name: &str, origin: &str, conn: &str) -> String {
+        let conn = if conn.is_empty() { String::new() } else { format!("\tconnections\n\t{{\n{conn}\t}}\n") };
+        format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{origin}\"\n{conn}\teditor\n\t{{\n\t\t\"visgroupid\" \"7\"\n\t}}\n}}\n")
+    }
+
+    const WALL: &str = "wall1 a=0,0 b=256,0 z=0,0,128 t=8 mo=BRICK/BRICKWALL001A mi=BRICK/BRICKWALL001A me=BRICK/BRICKWALL001A g=r1";
+
+    /// Map A: a built wall, a door, a button that opens the door and lights a lamp, the lamp.
+    fn map_a() -> String {
+        let mut s = String::from("versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n");
+        s += &solid(2, [-512, -512, -16], [512, 512, 0]);
+        s += "}\n";
+        s += &format!("entity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n\t\"rh_part\" \"{WALL}\"\n{}}}\n", solid(21, [0, -4, 0], [256, 4, 128]));
+        s += &format!("entity\n{{\n\t\"id\" \"30\"\n\t\"classname\" \"func_door\"\n\t\"targetname\" \"dver\"\n{}}}\n", solid(31, [64, -2, 0], [112, 2, 96]));
+        s += &point(40, "func_button_point", "knopka", "40 -24 48", "\t\t\"OnPressed\" \"dver,Open,,0,-1\"\n\t\t\"OnPressed\" \"lampa,TurnOn,,0,-1\"\n");
+        s += &point(41, "light", "lampa", "128 -40 120", "");
+        s
+    }
+
+    fn map_b() -> String {
+        let mut s = String::from("versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n");
+        s += &solid(500, [-2048, -2048, 64], [2048, 2048, 80]);
+        s += "}\n";
+        // the target already has a lamp named like the one in the piece
+        s += &point(600, "light", "lampa", "0 0 100", "");
+        s
+    }
+
+    fn all_ids(doc: &Doc) -> Vec<u64> {
+        let text = doc.render();
+        crate::doc::text_ids(&text)
+    }
+
+    fn lay(doc: &mut Doc, p: &crate::prefab::Placed) {
+        for (id, e) in &p.ents {
+            doc.put(*id, e.clone()).unwrap();
+        }
+        for (id, t, o) in &p.solids {
+            doc.add_solid(*id, t.clone().unwrap(), o.clone()).unwrap();
+        }
+    }
+
+    fn copy_all_but_world(a: &Doc) -> Piece {
+        let ids: Vec<u64> = a.points().map(|(id, _)| id).collect();
+        let brushes: Vec<u64> = a.solids().filter(|(_, o)| o.entity().is_some()).map(|(id, _)| id).collect();
+        piece_of(a, &ids, &brushes, &[vec![40, 41]]).unwrap().0
+    }
+
+    #[test]
+    fn foreign_text_is_not_ours() {
+        assert!(Piece::read("hello").is_none());
+        assert!(Piece::read(&format!("{HEAD}\nnot json\nworld")).is_none());
+        assert!(Piece::read("versioninfo\n{\n}\n").is_none());
+        let a = Doc::from_text("a.vmf".into(), map_a()).unwrap();
+        let p = copy_all_but_world(&a);
+        let back = Piece::read(&p.text()).expect("our own text reads back");
+        assert_eq!(back.meta, p.meta);
+        // Windows line ends on the way through the clipboard
+        assert!(Piece::read(&p.text().replace('\n', "\r\n")).is_some());
+    }
+
+    #[test]
+    fn a_piece_stands_on_its_bottom_middle() {
+        let a = Doc::from_text("a.vmf".into(), map_a()).unwrap();
+        let p = copy_all_but_world(&a);
+        assert_eq!((p.meta.things, p.meta.blocks), (4, 2));
+        assert_eq!(p.meta.groups, vec![vec![40, 41]]);
+        let d = p.doc(true).unwrap();
+        let parts = Parts::whole(&d);
+        let (lo, hi) = parts.bounds();
+        assert_eq!([lo[2], ((lo[0] + hi[0]) / 2.0).round(), ((lo[1] + hi[1]) / 2.0).round()], [0.0, 0.0, 0.0]);
+        // from another map the layer marks are gone, from the same one they stay
+        assert!(p.doc(true).unwrap().render().contains("visgroupid"));
+        assert!(!p.doc(false).unwrap().render().contains("visgroupid"));
+    }
+
+    #[test]
+    fn a_name_kept_is_not_taken_by_a_copy_renamed_before_it() {
+        // the target has «lampa»; the piece has «lampa» and «lampa_2»: the first is renamed, the second keeps its own
+        let ent = |id: u64, name: &str, x: i32| format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"light\"\n\t\"targetname\" \"{name}\"\n\t\"origin\" \"{x} 0 0\"\n}}\n");
+        let text = format!("versioninfo\n{{\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n{}{}", ent(2, "lampa", 0), ent(3, "lampa_2", 64));
+        let src = Doc::from_text("a.vmf".into(), text).unwrap();
+        let mut b = Doc::from_text("b.vmf".into(), map_b()).unwrap();
+        let placed = crate::prefab::plan(&mut b, &src, &Rigid::translate([0.0, 0.0, 0.0]), 1, true);
+        let name = |src_id: u64| {
+            let id = placed.ids[&src_id];
+            placed.ents.iter().find(|(i, _)| *i == id).and_then(|(_, e)| e.as_ref()).and_then(|e| e.get("targetname")).unwrap().to_string()
+        };
+        assert_eq!(name(3), "lampa_2");
+        assert!(!name(2).eq_ignore_ascii_case("lampa") && !name(2).eq_ignore_ascii_case("lampa_2"), "{}", name(2));
+    }
+    #[test]
+    fn pasting_renumbers_renames_and_keeps_links_and_the_building() {
+        let a = Doc::from_text("a.vmf".into(), map_a()).unwrap();
+        let p = copy_all_but_world(&a);
+        let src = p.doc(false).unwrap();
+        let mut b = Doc::from_text("b.vmf".into(), map_b()).unwrap();
+        let before = all_ids(&b);
+        let mut names_seen: Vec<HashSet<String>> = Vec::new();
+        for (round, at) in [[1000.0, 200.0, 80.0], [-800.0, 0.0, 80.0]].into_iter().enumerate() {
+            let placed = crate::prefab::plan(&mut b, &src, &Rigid::translate(at), 1 + round as u64, true);
+            lay(&mut b, &placed);
+            // every id of the file once, the target's own untouched
+            let ids = all_ids(&b);
+            let uniq: HashSet<u64> = ids.iter().copied().collect();
+            assert_eq!(uniq.len(), ids.len(), "ids repeat after paste {round}");
+            assert!(before.iter().all(|id| uniq.contains(id)));
+            // names unique over the whole map
+            let names: Vec<String> = b.heads().iter().filter_map(|(_, h)| h.get("targetname").map(str::to_ascii_lowercase)).collect();
+            let set: HashSet<String> = names.iter().cloned().collect();
+            assert_eq!(set.len(), names.len(), "names repeat after paste {round}: {names:?}");
+            // the pasted button opens the pasted door and lights the pasted lamp
+            let new: HashSet<u64> = placed.new_points.iter().copied().chain(owners(&placed.solids)).collect();
+            let head = |class: &str| b.heads().into_iter().find(|(id, h)| new.contains(id) && h.class() == class).map(|(_, h)| h).unwrap();
+            let button = head("func_button_point");
+            let door = head("func_door").get("targetname").unwrap().to_string();
+            let lamp = head("light").get("targetname").unwrap().to_string();
+            let rows = crate::outputs::rows(&button.conn);
+            assert!(rows.iter().any(|r| r.target.eq_ignore_ascii_case(&door) && r.input == "Open"), "{rows:?} → {door}");
+            assert!(rows.iter().any(|r| r.target.eq_ignore_ascii_case(&lamp) && r.input == "TurnOn"), "{rows:?} → {lamp}");
+            assert!(!lamp.eq_ignore_ascii_case("lampa"), "the target's own lamp keeps its name");
+            if round == 0 {
+                // a name the target does not have is kept
+                assert_eq!(door, "dver");
+            }
+            names_seen.push(set);
+            // the wall is still a built wall, moved with the piece, in a room group of its own
+            let wall = head("func_detail");
+            let built = crate::build::parts::parse(wall.get(crate::build::parts::KEY).expect("the recipe came along")).unwrap();
+            let crate::build::parts::Part::Wall(w) = &built.part else { panic!("not a wall") };
+            assert_eq!(built.group.as_deref(), Some(format!("r{}", 1 + round).as_str()));
+            assert!((w.a[0] - (at[0] - 128.0)).abs() < 0.01 && (w.bottom - at[2]).abs() < 0.01, "{:?} {}", w.a, w.bottom);
+        }
+        assert_ne!(names_seen[0], names_seen[1]);
+        // the result is a map that saves and reads back the same
+        let text = b.render();
+        let again = Doc::from_text("b.vmf".into(), text.clone()).unwrap();
+        assert_eq!(again.render(), text);
+    }
+}

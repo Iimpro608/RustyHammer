@@ -600,14 +600,14 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
         Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
         GroundMaterial | GroundDelete | GroundLay | GroundAdd |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
-        Paste | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
+        Paste | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
         FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
         ToolSelect | ToolMeasure | ToolFigure | GroundSelect | Build | Focus | Hide | ShowAll | Isolate | Copy | SameModel | InRadius |
         Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | SkyPick | WorldPanel | LitGame |
         GroupThings | GroupBuild | GroupGround | GroupLight | GroupGame | Legend | Settings | Help | Keys | Palette | Stats |
         Heavy | Limits | OptHidden | OptDetail | OptPortal | OptFade | Problems | History | Checkpoint | Bookmark | Search |
         Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | Markers | Daylight |
-        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About => false,
+        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About | TabNext | TabPrev => false,
     }
 }
 
@@ -623,7 +623,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
         Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Slot { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
         CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
-        Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) => true,
+        Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) | Cut => true,
         Save { path } => path.is_none(),
         Repeat { info, .. } => !info,
         Restore { apply } => *apply,
@@ -695,7 +695,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         CrashTest { .. } | View { .. } | Catalog { .. } | Favorite { .. } | Thumbs { .. } | Settings { .. } | Tags { .. } |
         Sound { .. } | Where { .. } | Stats { .. } | Limits { .. } | Bookmark { .. } | Kit { .. } | Isolate | Ui(_) |
         Compile(_) | Input { .. } | SaveAs(_) | Recent(_) | Project(_) | SaveVersion(_) | ExportVmf(_) | Explain { .. } |
-        NewMap(_) | BuildSettings { .. } | Visgroups(_) | Foreign { .. } | Leak(_) | Ready(_) | Cubemaps(_) | SendPack(_) | Quit => false,
+        NewMap(_) | BuildSettings { .. } | Visgroups(_) | Foreign { .. } | Leak(_) | Ready(_) | Cubemaps(_) | SendPack(_) | Tabs(_) | Quit => false,
     }
 }
 

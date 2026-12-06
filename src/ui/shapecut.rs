@@ -50,8 +50,25 @@ pub struct ShapeUi {
     pub hole_at: Option<V2>,
 }
 
-impl Default for ShapeUi {
-    fn default() -> Self {
+impl ShapeUi {
+    /// The outline being drawn or waiting for what to do with it goes; the kind and sizes stay.
+    pub fn drop_held(&mut self) {
+        self.face = None;
+        self.centre = None;
+        self.pointer = None;
+        self.points.clear();
+        self.outline = None;
+        self.preview.clear();
+        self.preview_for = None;
+        self.why = None;
+        self.last_click = None;
+        self.enter = false;
+        self.pop = false;
+        self.hole_at = None;
+    }
+}
+
+impl Default for ShapeUi {    fn default() -> Self {
         ShapeUi {
             kind: Kind::Circle,
             smooth: 16,

@@ -207,6 +207,8 @@ class Lesson:
         sides and up. Nothing moves when the points already show."""
         # a row or card opened by the last click draws a frame later
         self.e.settle(4)
+        # aimed through the view as it is now: the lesson or a «Показать» may have moved it since the check did
+        self.cam = self.e.call(cmd='camera') or self.cam
         if not self.cam or all(not self.blocked(self.px(p), pad) for p in pts):
             return True
         pos, ang = self.aimed if getattr(self, 'aimed', None) else (self.cam['pos'], self.cam['ang'])
@@ -415,8 +417,10 @@ class Lesson:
         if getattr(self, 'aimed', None):
             self.aim(*self.aimed)
         # the step it went on to fits the view to its own picture once more: aim through that view
-        if self.lesson():
-            self.e.settle(6)
+        ls = self.lesson()
+        if ls:
+            if self.pictured(ls.get('step') or 0):
+                self.wait_mark('lesson:ghost_at', tries=20)
             self.picture_clear()
 
     def part(self, k, n, of, name=None):

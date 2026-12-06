@@ -150,6 +150,41 @@ pub struct Card {
     pub sides: Vec<PathBuf>,
     /// Extra maps of a texture set for a wall material.
     pub set: Option<import::TexMaps>,
+    /// True when any map in the set differs in size from the colour picture or is not a power of two.
+    pub set_size_note: bool,
+}
+
+impl Card {
+    pub fn refresh_set_note(&mut self) {
+        self.set_size_note = set_needs_resize(self.size, &self.image, self.set.as_ref());
+    }
+}
+
+fn image_dims(p: &Path) -> Option<(u32, u32)> {
+    if import::ext_of(p) == "vtf" {
+        return std::fs::read(p).ok().and_then(|b| crate::texture::vtf_size(&b));
+    }
+    image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+fn set_needs_resize(color_size: Option<(u32, u32)>, image: &Path, set: Option<&import::TexMaps>) -> bool {
+    let Some(s) = set.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut dims: Vec<(u32, u32)> = Vec::new();
+    if let Some(d) = color_size.or_else(|| image_dims(image)) {
+        dims.push(d);
+    }
+    for p in [&s.normal, &s.roughness, &s.ao, &s.height, &s.metal, &s.arm].into_iter().flatten() {
+        if let Some(d) = image_dims(p) {
+            dims.push(d);
+        }
+    }
+    if dims.is_empty() {
+        return false;
+    }
+    let first = dims[0];
+    dims.iter().any(|&(w, h)| !w.is_power_of_two() || !h.is_power_of_two() || (w, h) != first)
 }
 
 /// A picture that looks like a panorama shot all round: twice as wide as high, and big enough to be one.
@@ -367,6 +402,23 @@ enum Done {
 static PICKED_PACKS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 static PICKED_EXPORT: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
 static PICKED_SHARE: Mutex<Option<(bool, Option<PathBuf>)>> = Mutex::new(None);
+static PICKED_MAP: Mutex<Option<(u64, String, Option<PathBuf>)>> = Mutex::new(None);
+
+/// Opens a file dialog to choose one surface map for a waiting texture card.
+pub fn pick_set_map(card_id: u64, slot: &str) {
+    if shared().dialog_open {
+        return;
+    }
+    shared().dialog_open = true;
+    let slot = slot.to_string();
+    crate::bg::spawn(move || {
+        let r = rfd::FileDialog::new()
+            .set_title(crate::lang::tr("Выбрать карту поверхности"))
+            .add_filter(crate::lang::tr("Картинки"), &["png", "jpg", "jpeg", "tga", "bmp"])
+            .pick_file();
+        *PICKED_MAP.lock().unwrap() = Some((card_id, slot, r));
+    });
+}
 
 pub fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -421,12 +473,32 @@ fn group(files: &[(String, PathBuf)]) -> Vec<Entry> {
             claimed.extend(fs.iter().cloned());
             out.push(Entry { rel: rel.clone(), kind: Kind::Model, files: fs, bytes, name: rel.clone(), title: None });
         } else if let Some(m) = rel.strip_suffix(".vmt").and_then(|r| r.strip_prefix("materials/")) {
+            if import::is_pbr_part(m, |base| by.get(format!("materials/{base}.vmt").as_str()).and_then(|f| std::fs::read_to_string(f).ok())) {
+                continue;
+            }
             let text = std::fs::read_to_string(p).unwrap_or_default();
             let mut fs = vec![rel.clone()];
             for t in import::vmt_refs_with(&text, |r| by.contains_key(r)).0 {
                 let r = format!("materials/{t}.vtf");
                 if by.contains_key(r.as_str()) && !fs.contains(&r) {
                     fs.push(r);
+                }
+            }
+            for fb in import::vmt_fallbacks(&text) {
+                if import::is_pbr_part(&fb, |base| (base == m).then(|| text.clone())) {
+                    let fb_rel = format!("materials/{fb}.vmt");
+                    if let Some(fb_p) = by.get(fb_rel.as_str()) {
+                        if !fs.contains(&fb_rel) {
+                            fs.push(fb_rel);
+                        }
+                        let fb_text = std::fs::read_to_string(fb_p).unwrap_or_default();
+                        for t in import::vmt_refs_with(&fb_text, |r| by.contains_key(r)).0 {
+                            let r = format!("materials/{t}.vtf");
+                            if by.contains_key(r.as_str()) && !fs.contains(&r) {
+                                fs.push(r);
+                            }
+                        }
+                    }
                 }
             }
             let bytes = fs.iter().filter_map(|f| by.get(f.as_str())).map(|p| size(p)).sum();
@@ -813,39 +885,50 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     for (n, why) in &plan.refused {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
-    let mut cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
     // six pictures named by the sides of a sky are one sky: one card for them all
     let sides: Vec<Option<usize>> = plan.images.iter().map(|p| p.file_stem().and_then(|s| import::side_of(&s.to_string_lossy()))).collect();
     let sky = plan.images.len() == 6 && (0..6).all(|k| sides.iter().filter(|s| **s == Some(k)).count() == 1);
+    let mut cards: Vec<u64> = Vec::new();
     if sky {
         let mut ordered = vec![PathBuf::new(); 6];
         for (p, s) in plan.images.iter().zip(&sides) {
             ordered[s.unwrap()] = p.clone();
         }
-        let mut s = shared();
-        let keep = s.cards.iter().find(|c| c.image == ordered[1] && cards.contains(&c.id)).map(|c| c.id);
-        s.cards.retain(|c| !cards.contains(&c.id) || Some(c.id) == keep);
-        if let Some(c) = s.cards.iter_mut().find(|c| Some(c.id) == keep) {
+        let id = new_card_with(ordered[1].clone(), None, None);
+        if let Some(c) = shared().cards.iter_mut().find(|c| c.id == id) {
             c.usage = Use::Sky;
             c.sides = ordered;
             // «nebo ft» is named after the sky, not its side
             let t = c.title.clone();
             c.title = t.rsplit_once(' ').map(|(a, _)| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(t);
         }
-        cards.retain(|id| Some(*id) == keep);
-    }
-    // several pictures at once may be the frames of one animation: the first card offers it, in name order
-    if !sky && (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
-        let mut all = plan.images.clone();
-        all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        let mut s = shared();
-        let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
-        let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
-        if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
-            c.anim.frames = all[1..].to_vec();
-            c.anim.group = group;
-            // several pictures are several textures until asked otherwise, a GIF among them too
-            c.anim.on = false;
+        cards.push(id);
+    } else {
+        let tagged: Vec<(PathBuf, bool)> = plan
+            .images
+            .iter()
+            .map(|img| (img.clone(), paths.iter().any(|root| root.is_dir() && img.starts_with(root))))
+            .collect();
+        let grouped = texset::collect_cards(&tagged);
+        let any_set = grouped.iter().any(|(_, set, _)| set.is_some());
+        let mut card_images: Vec<PathBuf> = Vec::with_capacity(grouped.len());
+        for (img, set, base_title) in grouped {
+            card_images.push(img.clone());
+            cards.push(new_card_with(img, set, base_title));
+        }
+        // several pictures at once may be the frames of one animation: the first card offers it, in name order
+        if !any_set && (2..=vtf::MAX_FRAMES).contains(&card_images.len()) {
+            let mut all = card_images;
+            all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            let mut s = shared();
+            let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
+            let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
+            if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
+                c.anim.frames = all[1..].to_vec();
+                c.anim.group = group;
+                // several pictures are several textures until asked otherwise, a GIF among them too
+                c.anim.on = false;
+            }
         }
     }
     if !added.is_empty() {
@@ -877,8 +960,14 @@ fn card_info(id: u64, image: &Path) -> Done {
 }
 
 fn new_card(image: PathBuf) -> u64 {
+    let found = texset::discover(&image);
+    let title = (found.has_extra() && !found.base.is_empty()).then(|| found.base.replace('_', " "));
+    new_card_with(image, found.to_maps(), title)
+}
+
+fn new_card_with(image: PathBuf, set: Option<import::TexMaps>, base_title: Option<String>) -> u64 {
     let stem = image.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let title = stem.replace(['_', '-'], " ").trim().to_string();
+    let title = base_title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| stem.replace(['_', '-'], " ").trim().to_string());
     let mut s = shared();
     s.next_card += 1;
     let id = s.next_card;
@@ -886,17 +975,19 @@ fn new_card(image: PathBuf) -> u64 {
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
     let lower = title.to_lowercase();
+    let has_set = set.as_ref().is_some_and(|m| !m.is_empty());
     let usage = if s.sticker_next {
         Use::Sticker
     } else if is_panorama(size) || ["небо", "sky", "панорам", "panorama"].iter().any(|w| lower.contains(w)) {
         Use::Sky
-    } else if import::guess_surface(&title, Use::Wall) == "grass" {
+    } else if !has_set && import::guess_surface(&title, Use::Wall) == "grass" {
         Use::Ground
     } else {
         Use::Wall
     };
     let surface = import::guess_surface(&title, usage).to_string();
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new(), set: None });
+    let set_size_note = set_needs_resize(size, &image, set.as_ref());
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new(), set, set_size_note });
     crate::bg::spawn(move || {
         send_done(card_info(id, &image));
     });
@@ -987,6 +1078,7 @@ fn edit_own(material: &str) -> Result<Value, String> {
             copy_of: look.copy_of.clone(),
             tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
             sides: Vec::new(),
+            set_size_note: set_needs_resize(size, &image, set.as_ref()),
             set,
             anim: CardAnim { frames: kept.clone(), group: Vec::new(), in_file: 1, on: look.fps.is_some(), fps: look.fps.unwrap_or(ANIM_FPS) },
             note: if from_own {
@@ -1096,6 +1188,7 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
             anim: CardAnim::default(),
             sides: Vec::new(),
             set: None,
+            set_size_note: false,
         });
         id
     };
@@ -1108,7 +1201,7 @@ fn redraw_material(world: &mut World, m: &str) {
     let copy_key = format!("{m}{}", crate::assets::MODEL_COPY);
     let (old, old_copy) = {
         let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
-        let own: Vec<String> = ["", "_normal", "_mrao", "_height", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
+        let own: Vec<String> = ["", "_normal", "_normalh", "_mrao", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
         lib.tex.retain(|k, _| !own.iter().any(|o| crate::scene::tex_file(k) == o));
         (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
     };
@@ -1164,7 +1257,7 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let making = MAKING.lock().unwrap();
     // a material also writes its relief map and the ground's second picture beside it: «kamen» must not
     // overwrite a texture named «kamen_normal», nor «kamen_b» the second picture of «kamen»
-    const PARTS: [&str; 5] = ["", "_normal", "_mrao", "_height", "_b"];
+    const PARTS: [&str; 6] = ["", "_normal", "_normalh", "_mrao", "_pbr", "_b"];
     let used = |m: &str| {
         let (vmt, vtf) = (format!("materials/{m}.vmt"), format!("materials/{m}.vtf"));
         vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists()
@@ -1374,10 +1467,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
             Ok(_held) => {
                 let result = if card.editing.is_some() { import::remake_held(&root, &job) } else { import::make_held(&root, &job) };
                 let noted = match &result {
-                    Ok(files) => {
-                        let m = if job.usage == Use::Sky { job.material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
-                        library::note_held(&root, &m, note)
-                    }
+                    Ok(_) => library::note_held(&root, &job.material, note),
                     Err(_) => Ok(()),
                 };
                 (result, noted)
@@ -1408,7 +1498,7 @@ fn finished(world: &mut World) {
                 match result {
                     Ok(files) => {
                         // a sky is six materials named after it
-                        let m = if card.usage == Use::Sky { material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
+                        let m = material.clone();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
                         if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
@@ -1516,6 +1606,7 @@ fn finished(world: &mut World) {
                 let mut s = shared();
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                     c.size = size.or(c.size);
+                    c.refresh_set_note();
                     c.alpha = alpha;
                     c.anim.in_file = frames;
                     // a GIF plays at its own pace; a card opened again keeps what was chosen
@@ -2012,6 +2103,27 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
             start_export(&id, to);
         }
     }
+    if let Some((card_id, slot, path)) = PICKED_MAP.lock().unwrap().take() {
+        let mut s = shared();
+        s.dialog_open = false;
+        if let (Some(p), Some(c)) = (path, s.cards.iter_mut().find(|c| c.id == card_id)) {
+            let set = c.set.get_or_insert_with(Default::default);
+            match slot.as_str() {
+                "normal" => {
+                    set.normal_gl = texset::is_normal_gl(&p);
+                    set.normal = Some(p);
+                }
+                "roughness" => set.roughness = Some(p),
+                "ao" => set.ao = Some(p),
+                "height" => set.height = Some(p),
+                "metal" => set.metal = Some(p),
+                "arm" => set.arm = Some(p),
+                _ => {}
+            }
+            c.refresh_set_note();
+            c.error = None;
+        }
+    }
     // the catalogue takes the library's models whenever the library, the project folder or the content changes
     if let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) {
         let key = (library::rev(), shared().rev, std::sync::Arc::as_ptr(&vfs) as usize);
@@ -2094,6 +2206,13 @@ fn reveal(world: &mut World, p: &Path) {
 
 // ------------------------------------------------------------------------------------------ control
 
+/// Deserializes an optional path field where absence means "leave unchanged" (`None`), `null` or `""` means
+/// "clear" (`Some(None)`), and a non-empty path means "set" (`Some(Some(path))`).
+fn opt_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<PathBuf>>, D::Error> {
+    let v: Option<PathBuf> = Option::deserialize(d)?;
+    Ok(Some(v.filter(|p| !p.as_os_str().is_empty())))
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssetsReq {
@@ -2141,6 +2260,21 @@ pub enum AssetsReq {
         anim: Option<bool>,
         #[serde(default)]
         fps: Option<f32>,
+        /// Texture-set maps: omitted leaves untouched, null or "" clears, a path sets.
+        #[serde(default, deserialize_with = "opt_path")]
+        normal: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        roughness: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        ao: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        height: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        metal: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        arm: Option<Option<PathBuf>>,
+        #[serde(default)]
+        normal_gl: Option<bool>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -2261,7 +2395,18 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
+            let path_str = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+            let set = json!({
+                "normal": c.set.as_ref().and_then(|m| path_str(&m.normal)),
+                "roughness": c.set.as_ref().and_then(|m| path_str(&m.roughness)),
+                "ao": c.set.as_ref().and_then(|m| path_str(&m.ao)),
+                "height": c.set.as_ref().and_then(|m| path_str(&m.height)),
+                "metal": c.set.as_ref().and_then(|m| path_str(&m.metal)),
+                "arm": c.set.as_ref().and_then(|m| path_str(&m.arm)),
+                "normal_gl": c.set.as_ref().is_some_and(|m| m.normal_gl),
+                "size_note": c.set_size_note,
+            });
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "set": set, "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
         })
         .collect();
     json!({
@@ -2296,7 +2441,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps, normal, roughness, ao, height, metal, arm, normal_gl } => {
             if let Some(on) = anim {
                 let k = match id {
                     Some(id) => Some(id),
@@ -2360,6 +2505,37 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             if let Some(x) = fps {
                 c.anim.fps = x.clamp(ANIM_FPS_RANGE.0, ANIM_FPS_RANGE.1);
+            }
+            if normal.is_some() || roughness.is_some() || ao.is_some() || height.is_some() || metal.is_some() || arm.is_some() || normal_gl.is_some() {
+                let set = c.set.get_or_insert_with(Default::default);
+                if let Some(p) = normal {
+                    if let (Some(path), None) = (&p, normal_gl) {
+                        set.normal_gl = texset::is_normal_gl(path);
+                    }
+                    set.normal = p;
+                }
+                if let Some(p) = roughness {
+                    set.roughness = p;
+                }
+                if let Some(p) = ao {
+                    set.ao = p;
+                }
+                if let Some(p) = height {
+                    set.height = p;
+                }
+                if let Some(p) = metal {
+                    set.metal = p;
+                }
+                if let Some(p) = arm {
+                    set.arm = p;
+                }
+                if let Some(gl) = normal_gl {
+                    set.normal_gl = gl;
+                }
+                if c.set.as_ref().is_some_and(|m| m.is_empty()) {
+                    c.set = None;
+                }
+                c.refresh_set_note();
             }
             c.error = None;
             drop(s);
@@ -2732,5 +2908,43 @@ mod tests {
         let got: Vec<(&str, Vec<&str>)> = used.iter().map(|x| (x.uid.as_str(), x.paths.iter().map(String::as_str).collect())).collect();
         assert_eq!(got, vec![("ua", vec!["materials/a/old.vmt", "models/a/x.mdl"]), ("ub", vec!["models/b/gone.mdl"]), ("ud", vec![])]);
         assert_eq!(used[0].things, 2);
+    }
+
+    #[test]
+    fn card_request_distinguishes_omitted_clear_and_set_for_maps() {
+        let req: AssetsReq = serde_json::from_str(r#"{"op":"card","normal":"a/n_gl.png","roughness":null,"ao":""}"#).unwrap();
+        let AssetsReq::Card { normal, roughness, ao, height, normal_gl, .. } = req else { panic!("expected Card") };
+        assert_eq!(normal, Some(Some(PathBuf::from("a/n_gl.png"))));
+        assert_eq!(roughness, Some(None));
+        assert_eq!(ao, Some(None));
+        assert_eq!(height, None);
+        assert_eq!(normal_gl, None);
+    }
+
+    #[test]
+    fn group_hides_pbr_companion_vmt_and_attaches_its_textures_to_base_material() {
+        let dir = std::env::temp_dir().join(format!("rh_group_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/rh")).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, text).unwrap();
+            (rel.to_string(), p)
+        };
+        let files = vec![
+            write("materials/rh/wall.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/wall\"\r\n\t\"$bumpmap\" \"rh/wall_normal\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh/wall_pbr\"\r\n\t}\r\n}\r\n"),
+            write("materials/rh/wall_pbr.vmt", "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"rh/wall\"\r\n\t\"$bumpmap\" \"rh/wall_normalh\"\r\n\t\"$mraotexture\" \"rh/wall_mrao\"\r\n}\r\n"),
+            write("materials/rh/wall.vtf", "c"),
+            write("materials/rh/wall_normal.vtf", "n"),
+            write("materials/rh/wall_normalh.vtf", "nh"),
+            write("materials/rh/wall_mrao.vtf", "m"),
+        ];
+        let entries = group(&files);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "rh/wall");
+        for f in ["materials/rh/wall.vmt", "materials/rh/wall.vtf", "materials/rh/wall_normal.vtf", "materials/rh/wall_pbr.vmt", "materials/rh/wall_normalh.vtf", "materials/rh/wall_mrao.vtf"] {
+            assert!(entries[0].files.contains(&f.to_string()), "{f} in {:?}", entries[0].files);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

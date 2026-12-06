@@ -87,6 +87,9 @@ fn material(vfs: &Vfs, m: &str, files: &mut BTreeSet<String>, bytes: &mut u64, d
     if let Some(i) = include {
         material(vfs, &i, files, bytes, depth + 1);
     }
+    for sub in import::vmt_materials(&text) {
+        material(vfs, &sub, files, bytes, depth + 1);
+    }
 }
 
 pub fn report(vfs: &Vfs, refs: &Refs, packed: bool) -> Report {

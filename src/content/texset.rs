@@ -237,6 +237,64 @@ fn dir_images(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// True when a file name marks an OpenGL normal map (Y up, green channel must be flipped for Source).
+pub fn is_normal_gl(path: &Path) -> bool {
+    let p = parse_path(path);
+    if p.kind == MapKind::Normal {
+        return p.normal_gl;
+    }
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    stem.split(|c: char| matches!(c, '_' | '-' | ' ')).any(|t| matches!(t, "gl" | "opengl"))
+}
+
+/// Groups dropped or picked picture paths into cards, running [`discover`] for each set so dropping several maps
+/// of one set (or a whole folder of sets) produces one card per set rather than one per map.
+/// Each input is `(path, from_dir)` where `from_dir` is true when `path` came from a dropped folder.
+/// Returns `(colour_image, extra_maps, optional_base_title)`.
+pub fn collect_cards(images: &[(PathBuf, bool)]) -> Vec<(PathBuf, Option<import::TexMaps>, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen_sets: std::collections::BTreeSet<(PathBuf, String)> = std::collections::BTreeSet::new();
+    // All colour-kind images present in this drop by (dir, base)
+    let mut drop_colors: std::collections::BTreeSet<(PathBuf, String)> = std::collections::BTreeSet::new();
+    for (p, _) in images {
+        if is_readable_image(p) {
+            let parsed = parse_path(p);
+            if parsed.kind == MapKind::Color {
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                drop_colors.insert((dir, parsed.base));
+            }
+        }
+    }
+    for (p, from_dir) in images {
+        if !is_readable_image(p) {
+            out.push((p.clone(), None, None));
+            continue;
+        }
+        let parsed = parse_path(p);
+        let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+        if parsed.kind != MapKind::Color {
+            let s = discover(p);
+            // A non-colour map whose colour is in the drop or lies beside it never gets a card of its own;
+            // inside a dropped folder only sets with a colour map produce cards.
+            if *from_dir || s.color.is_some() || drop_colors.contains(&(dir, parsed.base)) {
+                continue;
+            }
+            out.push((p.clone(), None, None));
+            continue;
+        }
+        let s = discover(p);
+        if s.has_extra() || parsed.explicit_kind {
+            if !seen_sets.insert((dir, parsed.base.clone())) {
+                continue;
+            }
+        }
+        let title = (s.has_extra() && !s.base.is_empty()).then(|| s.base.replace('_', " "));
+        let color = s.color.clone().unwrap_or_else(|| p.clone());
+        out.push((color, s.to_maps(), title));
+    }
+    out
+}
+
 /// Finds a texture set from one picture path (scanning its folder for sibling maps under the same base name)
 /// or from a folder (picking the fullest set inside it). Files in unreadable formats such as `.exr` and `.hdr`
 /// are skipped.
@@ -389,6 +447,43 @@ mod tests {
         assert_eq!(sb.normal.as_ref(), Some(&b_nor));
         assert!(sb.normal_gl);
         assert_eq!(sb.roughness.as_ref(), Some(&b_rgh));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn dropping_a_set_or_folder_makes_one_card_per_set() {
+        let d = tmp("collect");
+        let a_col = touch(&d, "brick_diff.png");
+        let a_nor = touch(&d, "brick_nor_gl.png");
+        let a_rgh = touch(&d, "brick_rough.png");
+        let b_col = touch(&d, "metal_Color.png");
+        let b_nor = touch(&d, "metal_NormalDX.png");
+        let orphan_nor = touch(&d, "stray_NormalDX.png");
+
+        // Dropping all files of one set makes one card
+        let got = collect_cards(&[(a_col.clone(), false), (a_nor.clone(), false), (a_rgh.clone(), false)]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, a_col);
+        assert_eq!(got[0].2.as_deref(), Some("brick"));
+        let maps = got[0].1.as_ref().unwrap();
+        assert_eq!(maps.normal.as_ref(), Some(&a_nor));
+        assert!(maps.normal_gl);
+        assert_eq!(maps.roughness.as_ref(), Some(&a_rgh));
+
+        // Dropping only a non-colour map whose colour lies beside it makes no card
+        assert!(collect_cards(&[(a_nor.clone(), false)]).is_empty());
+
+        // Dropping a folder makes one card per set with a colour map (orphan normal skipped)
+        let dir_files: Vec<(PathBuf, bool)> = vec![a_col.clone(), a_nor, a_rgh, b_col.clone(), b_nor.clone(), orphan_nor]
+            .into_iter()
+            .map(|p| (p, true))
+            .collect();
+        let from_dir = collect_cards(&dir_files);
+        assert_eq!(from_dir.len(), 2);
+        assert_eq!(from_dir[0].0, a_col);
+        assert_eq!(from_dir[1].0, b_col);
+        assert_eq!(from_dir[1].1.as_ref().and_then(|m| m.normal.as_ref()), Some(&b_nor));
+        assert!(!from_dir[1].1.as_ref().unwrap().normal_gl);
         let _ = std::fs::remove_dir_all(d);
     }
 }

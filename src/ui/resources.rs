@@ -636,17 +636,28 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 }
             }
             if edit.usage == Use::Wall {
+                set_choice(ui, card.id, &mut edit.set, card.set_size_note);
                 ui.add_space(4.0);
-                let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
-                theme::mark(ui.ctx(), "card:relief", r.rect);
-                if edit.relief {
-                    ui.horizontal(|ui| {
-                        ui.add_space(24.0);
-                        ui.label(theme::faint("мелко"));
-                        let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
-                        theme::mark(ui.ctx(), "card:depth", s.rect);
-                        ui.label(theme::faint("глубоко"));
-                    });
+                let has_set_normal = edit.set.as_ref().is_some_and(|s| s.normal.is_some());
+                if has_set_normal {
+                    let mut off = false;
+                    let r = ui
+                        .add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность"))
+                        .on_disabled_hover_text("Используется карта неровностей из набора");
+                    theme::mark(ui.ctx(), "card:relief", r.rect);
+                    ui.label(theme::faint("Используется карта неровностей из набора"));
+                } else {
+                    let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
+                    theme::mark(ui.ctx(), "card:relief", r.rect);
+                    if edit.relief {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(theme::faint("мелко"));
+                            let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
+                            theme::mark(ui.ctx(), "card:depth", s.rect);
+                            ui.label(theme::faint("глубоко"));
+                        });
+                    }
                 }
                 let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
                 theme::mark(ui.ctx(), "card:shiny", r.rect);
@@ -759,7 +770,8 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
     {
         let mut s = content::shared();
         if let Some(c) = s.cards.iter_mut().find(|c| c.id == card.id) {
-            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone, c.anim.fps) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone, edit.anim.fps);
+            let set_changed = c.set != edit.set;
+            let looks = (c.relief, c.depth, c.shiny, c.grain, c.motion, c.tone, c.anim.fps) != (edit.relief, edit.depth, edit.shiny, edit.grain, edit.motion, edit.tone, edit.anim.fps) || set_changed;
             if looks || c.title != edit.title || c.usage != edit.usage || c.second != edit.second || c.surface != edit.surface || c.fit != edit.fit || c.clear != edit.clear || c.glow != edit.glow {
                 c.title = edit.title;
                 c.usage = edit.usage;
@@ -775,6 +787,10 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 c.motion = edit.motion;
                 c.tone = edit.tone;
                 c.anim.fps = edit.anim.fps;
+                if set_changed {
+                    c.set = edit.set;
+                    c.refresh_set_note();
+                }
                 c.error = None;
             }
         }
@@ -931,6 +947,135 @@ fn motion_choice(ui: &mut egui::Ui, m: &mut Motion) {
             *speed = v.copysign(*speed);
         }
     }
+}
+
+fn file_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// «Карты поверхности» of a wall texture card: normal, roughness, AO, height and metalness rows (with a packed
+/// ARM map shown as the source of its three rows), normal green direction, and a size note when maps need resizing.
+fn set_choice(ui: &mut egui::Ui, card_id: u64, set: &mut Option<crate::content::import::TexMaps>, size_note: bool) {
+    let has_any = set.as_ref().is_some_and(|s| !s.is_empty());
+    ui.add_space(6.0);
+    let head = egui::CollapsingHeader::new("Карты поверхности")
+        .id_salt(("card_set", card_id))
+        .default_open(has_any)
+        .show(ui, |ui| {
+            let arm_path = set.as_ref().and_then(|s| s.arm.clone());
+            let mut maps = set.clone().unwrap_or_default();
+            let mut changed = false;
+
+            egui::Grid::new(("card_set_grid", card_id)).num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+                let rows: [(&str, &str, Option<PathBuf>, bool); 5] = [
+                    ("normal", "Неровности", maps.normal.clone(), false),
+                    ("roughness", "Шероховатость", maps.roughness.clone(), true),
+                    ("ao", "Затенение в щелях", maps.ao.clone(), true),
+                    ("height", "Высота", maps.height.clone(), false),
+                    ("metal", "Металл", maps.metal.clone(), true),
+                ];
+                for (code, label, direct, uses_arm) in rows {
+                    let from_arm = direct.is_none() && uses_arm && arm_path.is_some();
+                    let shown = direct.as_ref().or_else(|| if from_arm { arm_path.as_ref() } else { None });
+                    let l = ui.label(label);
+                    let name_resp = match shown {
+                        Some(p) => {
+                            let text = if from_arm { format!("{} (общая)", file_label(p)) } else { file_label(p) };
+                            let tip = if from_arm {
+                                format!("{}\nОбщая карта (затенение, шероховатость, металл)", p.display())
+                            } else {
+                                p.display().to_string()
+                            };
+                            ui.add_sized(vec2(150.0, 20.0), egui::Label::new(theme::dim(text)).truncate()).on_hover_text(tip)
+                        }
+                        None => ui.add_sized(vec2(150.0, 20.0), egui::Label::new(theme::faint("нет"))),
+                    };
+                    let pick = ui.small_button("Выбрать…");
+                    theme::mark(ui.ctx(), format!("card:set:{code}:pick"), pick.rect);
+                    if pick.clicked() {
+                        content::pick_set_map(card_id, code);
+                    }
+                    let clear = ui.add_enabled_ui(shown.is_some(), |ui| ui.small_button("Убрать")).inner;
+                    theme::mark(ui.ctx(), format!("card:set:{code}:clear"), clear.rect);
+                    if clear.clicked() {
+                        match code {
+                            "normal" => {
+                                maps.normal = None;
+                                maps.normal_gl = false;
+                            }
+                            "roughness" => {
+                                if maps.roughness.is_some() {
+                                    maps.roughness = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            "ao" => {
+                                if maps.ao.is_some() {
+                                    maps.ao = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            "height" => maps.height = None,
+                            "metal" => {
+                                if maps.metal.is_some() {
+                                    maps.metal = None;
+                                } else {
+                                    maps.arm = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                        changed = true;
+                    }
+                    let row_rect = Rect::from_min_max(
+                        egui::pos2(l.rect.min.x.min(name_resp.rect.min.x).min(pick.rect.min.x).min(clear.rect.min.x), l.rect.min.y.min(name_resp.rect.min.y).min(pick.rect.min.y).min(clear.rect.min.y)),
+                        egui::pos2(l.rect.max.x.max(name_resp.rect.max.x).max(pick.rect.max.x).max(clear.rect.max.x), l.rect.max.y.max(name_resp.rect.max.y).max(pick.rect.max.y).max(clear.rect.max.y)),
+                    );
+                    theme::mark(ui.ctx(), format!("card:set:{code}"), row_rect);
+                    ui.end_row();
+                }
+            });
+
+            if maps.normal.is_some() {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let r_gl = ui
+                        .radio(maps.normal_gl, "Свет сверху (OpenGL)")
+                        .on_hover_text("Как у карт с пометкой GL / OpenGL: редактор сам перевернёт зелёный канал для игры");
+                    theme::mark(ui.ctx(), "card:set:gl", r_gl.rect);
+                    if r_gl.clicked() && !maps.normal_gl {
+                        maps.normal_gl = true;
+                        changed = true;
+                    }
+                    let r_dx = ui
+                        .radio(!maps.normal_gl, "Свет снизу (DirectX)")
+                        .on_hover_text("Как у карт с пометкой DX / DirectX: родной формат игры, без переворота");
+                    theme::mark(ui.ctx(), "card:set:dx", r_dx.rect);
+                    if r_dx.clicked() && maps.normal_gl {
+                        maps.normal_gl = false;
+                        changed = true;
+                    }
+                });
+            }
+
+            if size_note {
+                ui.add_space(2.0);
+                let r = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Размеры карт разные или некратные — редактор сам приведёт их к одному размеру").color(theme::WARN),
+                    )
+                    .wrap(),
+                );
+                theme::mark(ui.ctx(), "card:set:size_note", r.rect);
+            }
+
+            if changed {
+                *set = (!maps.is_empty()).then_some(maps);
+            }
+        });
+    theme::mark(ui.ctx(), "card:set", head.header_response.rect);
 }
 
 fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {

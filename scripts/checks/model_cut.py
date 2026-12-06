@@ -8,6 +8,8 @@ under it, one undo step for both.
 - Ctrl+Z takes back door and hole together, Ctrl+Y puts both back.
 - The door dragged along the wall by its arrow takes its hole along in the same step; the old place is
   closed.
+- A copy put in the very place of a door and moved alone: the door keeps the hole, the copy gets its own in
+  the same step; deleting the copy from the shared hole offers no filling.
 - Shift held while placing: the door goes in with no hole. «Под модель» on the card, a click on that door:
   the hole is cut then.
 - A door pointed at a pillar narrower than itself: the reason is said before the click, and the click cuts
@@ -318,6 +320,52 @@ try:
             check(od and all(abs(a - b) < 1.01 for a, b in zip(wd, gd)), f'moved together, door {d} took its hole along: {gd} vs {wd}')
         check(e.status()['undo'] == u4 + 1, f'two doors and their holes moved in one step: {u4} -> {e.status()["undo"]}')
         print(e.shot('c2_two_moved'))
+        e.key('Escape', frames=4)
+
+    # ---------------------------------------------------------------- two models in one hole, one moved
+    # a copy put in the very place of a door shares its hole; moved alone along the wall it leaves the hole to
+    # the door still standing in it and gets one of its own in the same step
+    own_d = hole_of(e, D).get('owned') or {}
+    src = next(x for x in e.call(cmd='list', model=DOOR)['entities'] if x['id'] == D)
+    had = set(doors(e))
+    e.call(cmd='place', model=DOOR, pos=src['origin'], angles=src.get('angles') or [0, 0, 0], ground=False)
+    e.settle(4)
+    C = [d for d in doors(e) if d not in had]
+    if check(len(C) == 1 and own_d, f'a copy stands in the door\'s place: {C}'):
+        C = C[0]
+        oc = hole_of(e, C).get('owned') or {}
+        check(oc.get('lo') == own_d.get('lo') and oc.get('hi') == own_d.get('hi'), f'it shares the door\'s hole: {oc} vs {own_d}')
+        # a place on the wall clear of the other doors and of the window put in later
+        xs = [x['origin'][0] for x in e.call(cmd='list', model=DOOR)['entities'] if x['id'] != C]
+        to = next((t for t in (-190, -100, 0, 100) if all(abs(t - x) >= 100 for x in xs)), None)
+        if check(to is not None, f'room on the wall for the copy: doors at {xs}'):
+            u5 = e.status()['undo']
+            n_before = len(solids(e))
+            e.call(cmd='select', ids=[C])
+            e.settle(4)
+            e.call(cmd='move', ids=[C], delta=[to - src['origin'][0], 0, 0])
+            F.until(lambda: e.status()['undo'] > u5 and (hole_of(e, C).get('owned') or {}).get('lo') not in (None, own_d.get('lo')), 8)
+            e.settle(6)
+            od = hole_of(e, D).get('owned') or {}
+            check(od.get('lo') == own_d.get('lo') and od.get('hi') == own_d.get('hi'), f'the door left standing keeps its hole: {od} vs {own_d}')
+            rc = hole_of(e, C)
+            oc = rc.get('owned') or {}
+            wc = expected(rc['corners'], bottom)
+            gc = (oc.get('lo', [0, 0])[0], oc.get('lo', [0, 0])[1], oc.get('hi', [0, 0])[0], oc.get('hi', [0, 0])[1])
+            check(oc and all(abs(a - b) < 1.01 for a, b in zip(wc, gc)), f'the copy moved alone got its own hole where it is now: {gc} vs {wc}')
+            check(e.status()['undo'] == u5 + 1, f'the move and the new hole are one step: {u5} -> {e.status()["undo"]}')
+            check(len(solids(e)) != n_before, 'the wall was cut again for the new hole')
+            print(e.shot('c3_copy_moved'))
+            e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
+            e.settle(6)
+            back = hole_of(e, C).get('owned') or {}
+            check(back.get('lo') == own_d.get('lo') and len(solids(e)) == n_before, f'one Ctrl+Z puts the copy back in the shared hole, the new hole gone: {back}')
+        # the copy deleted from the shared hole: nothing to fill, the door still stands in it
+        e.call(cmd='delete', ids=[C])
+        e.settle(8)
+        check(not ui(e).get('model_cut_offer'), f'deleting the copy offers no filling of the hole the door keeps: {ui(e).get("model_cut_offer")}')
+        od = hole_of(e, D).get('owned') or {}
+        check(od.get('lo') == own_d.get('lo'), 'the door keeps its hole')
         e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- a pillar narrower than the door

@@ -29,6 +29,8 @@ try:
     if e.ui().get('tour'):
         e.key('Escape')
     e.full()
+    # grid steps are checked here; neighbours nearby on the map would pull the side to their level
+    e.call(cmd='settings', set={'stick': False})
     e.call(cmd='camera', **CAM)
     r = e.call(cmd='brush', op='box', lo=[-8400, 11440, 649], hi=[-8208, 11632, 777])
     sid = r['created']

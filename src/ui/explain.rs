@@ -147,19 +147,23 @@ pub fn why(world: &World, o: Vec3, d: Vec3) -> Option<Why> {
         }
     }
     let g = ground?;
+    // the map's own ground is taken by a click: nothing to explain
+    if crate::modes::current(world).picks(crate::modes::Thing::Ground) && crate::groundsel::hit(world, o, d).is_some_and(|(_, t)| (t as f32 - g).abs() < 4.0) {
+        return None;
+    }
     // the displaced surface is not the brush's own box: a displacement within reach of the hit still counts
     if let Some((id, t, kind)) = skipped.filter(|s| (s.1 as f32) <= g + 2.0 || s.2 == "displacement" && (s.1 as f32 - g).abs() < 512.0) {
         let _ = t;
         let text = match kind {
-            "brush_hidden" => format!("Блок {id} скрыт — щелчком не выбирается"),
-            "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо): щелчком не выбирается"),
-            _ => "Рельеф: земля карты, а не вещь — щелчком не выбирается; её лепят в «Земля»".to_string(),
+            "brush_hidden" => format!("Блок {id} скрыт — его не выбрать"),
+            "tool_brush" => format!("Блок {id} служебный (все стороны — текстуры tools/: clip, nodraw, небо) — его не выбрать"),
+            _ => "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".to_string(),
         };
         let fix = (kind == "brush_hidden").then_some(Fix::BrushesShowAll);
         return Some(Why { code: kind, text, id: Some(id), fix });
     }
     if brushes.is_some_and(|b| b.info.values().any(|i| i.geo.disp)) {
-        return Some(Why { code: "displacement", text: "Рельеф: земля карты, а не вещь — щелчком не выбирается".into(), id: None, fix: None });
+        return Some(Why { code: "displacement", text: "Этот рельеф не земля карты, а часть другой вещи: так его не выбрать. Лепят его в «Земля».".into(), id: None, fix: None });
     }
     Some(Why { code: "ground", text: "Геометрия карты без блока в этом редакторе: не выбирается".into(), id: None, fix: None })
 }
@@ -180,7 +184,7 @@ fn filtered_ent(world: &World, o: Vec3, d: Vec3, inv: Vec3, limit: f32) -> Optio
     let (id, _) = best?;
     let name = overlay::title(ed, world.get_resource::<crate::catalog::Catalog>().map(|c| &*c), id);
     if view.hidden.contains(&id) {
-        return Some(Why { code: "hidden", text: format!("«{name}» скрыта — щелчком не выбирается"), id: Some(id), fix: Some(Fix::Show(id)) });
+        return Some(Why { code: "hidden", text: format!("«{name}» скрыта — её не выбрать"), id: Some(id), fix: Some(Fix::Show(id)) });
     }
     let layer = ents.layer.get(&id).copied().unwrap_or(Layer::Other);
     if view.layers_off.contains(&layer) {
@@ -225,6 +229,12 @@ pub fn hover(world: &mut World, mut rest: Local<Option<(Vec2, Instant, bool)>>) 
     }
     let Some((p, r)) = cursor_ray(world).filter(|_| tool_ok && !over_ui) else {
         *rest = None;
+        // a hover note speaks for the select tools: under another tool it would hide that tool's own hint
+        // (over the interface it stays, so its button can be reached)
+        let mut ex = world.resource_mut::<Explain>();
+        if !tool_ok && ex.note.as_ref().is_some_and(|n| !n.2) {
+            ex.note = None;
+        }
         return;
     };
     match rest.as_mut() {

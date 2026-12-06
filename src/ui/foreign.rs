@@ -8,7 +8,7 @@ use super::theme::{self, ACCENT, TEXT, TEXT_DIM};
 
 pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Session>, mut more: Local<bool>) -> Result {
     let Some((_, items)) = crate::foreign::note() else { return Ok(()) };
-    if s.start || u.extra.tour.is_some() {
+    if s.start {
         return Ok(());
     }
     let Some(view) = u.extra.marks.get("view").copied() else { return Ok(()) };
@@ -20,7 +20,7 @@ pub fn system(mut contexts: EguiContexts, u: Res<UiState>, s: Res<crate::app::Se
         .fixed_pos(egui::pos2(view.left() + 12.0, view.top() + 12.0))
         .show(&ctx, |ui| {
             let r = egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-                ui.set_max_width(380.0);
+                ui.set_max_width(380.0_f32.min(view.width() - 44.0).max(200.0));
                 ui.label(egui::RichText::new("Неизвестное, сохранено как есть").size(14.5).color(ACCENT));
                 ui.label(egui::RichText::new("В карте есть то, что редактор не показывает или не правит. Оно не теряется: при сохранении записывается так, как было в файле.").size(12.5).color(TEXT_DIM));
                 if *more {

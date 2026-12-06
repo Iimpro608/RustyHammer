@@ -182,6 +182,14 @@ pub enum Action {
         #[serde(default)]
         kv: Option<Map<String, Value>>,
     },
+    /// «Материалы модели»: `material` in place of texture `index` of the props, or their own back with none.
+    Slot {
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
+        index: usize,
+        #[serde(default)]
+        material: Option<String>,
+    },
     /// Exact placement of several entities as one step (what a gizmo drag produces).
     Transform {
         items: Vec<TfItem>,
@@ -204,6 +212,21 @@ pub enum Action {
     /// Copies of the things set where the items say (Source), as one undo step; the originals stay.
     CopyTo {
         items: Vec<TfItem>,
+    },
+    /// Many copies at once (repeat.rs): «Ещё так же» after a moved copy, or with `ring` the copies around the
+    /// chosen centre; `pick` starts or drops choosing that centre, `centre` sets it.
+    Repeat {
+        #[serde(default)]
+        count: Option<u32>,
+        #[serde(default)]
+        ring: bool,
+        #[serde(default)]
+        pick: Option<bool>,
+        #[serde(default)]
+        centre: Option<[f64; 3]>,
+        /// Only report: whether «Ещё так же» applies, the ring's centre and the counts.
+        #[serde(default)]
+        info: bool,
     },
     /// A row: `count` copies of the things, each `step` (Source units) further on, as one undo step.
     Row {
@@ -343,6 +366,9 @@ pub enum Action {
         /// Source x0, y0, x1, y1 for a rectangle.
         #[serde(default)]
         rect: Option<[f32; 4]>,
+        /// Source x, y corners for an outline (area «outline»).
+        #[serde(default)]
+        poly: Option<Vec<[f32; 2]>>,
         #[serde(default)]
         recipe: Option<String>,
         #[serde(default)]
@@ -653,6 +679,13 @@ pub enum Action {
     /// (delta), delete, hide, show_all, ground, stale_apply / stale_forget (rec), info.
     Brush(crate::brushes::BrushReq),
     Water(crate::water::WaterReq),
+    /// The ground as one thing: select it, one material on it, delete it, lay it again.
+    GroundSel(crate::groundsel::GroundReq),
+    /// Things by points: op arm (what water|flat, width, depth, bank), make (pts [[x,y,z,width]…], closed, level),
+    /// enter, pop, cancel, info, probe (at).
+    Shape(crate::shape::ShapeReq),
+    /// Each thing's own history: `list` (the picked thing or `key`), `restore` entry `at`, `stats`, `flush`.
+    Objhist(crate::objhist::HistReq),
     /// The «Мир» panel: op info, set (part, keys), moon (height, bearing), preset (preset), add (part),
     /// overview (on); stroke joins changes into one undo step.
     World(crate::world::WorldReq),
@@ -670,6 +703,7 @@ pub enum Action {
     House(crate::build::HouseReq),
     /// «Что тяжёлое»: what makes the map heavy (op heavy|wait; measure, view, top, open, refresh, heat).
     Opt(crate::opt::OptReq),
+    Cordon(crate::cordon::CordonReq),
     /// Mouse and keys as the window would get them: `steps` like {"move":[x,y]}, {"click":"left"},
     /// {"press":"left"}, {"drag":{"to":[x,y],"frames":8}}, {"key":"Escape"}, {"wait":3}. One step a frame;
     /// `status` shows what is still pending.
@@ -718,6 +752,12 @@ pub enum Action {
     Io(crate::outputs::IoReq),
     /// «Механизмы»: make (kind, ids), zone (lo, hi, once), link, unlink, rename, hinge, links, broken, owner, preview, select.
     Mech(crate::mech::MechReq),
+    /// «Игровые объекты»: zone (kind or class, lo, hi, yaw, text), fgd (class or query).
+    Game(crate::gameobj::GameReq),
+    /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
+    Prefab(crate::prefab::PrefabReq),
+    /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
+    Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
     Foreign {
         #[serde(default)]
@@ -734,6 +774,8 @@ pub enum Action {
     /// «Наклейка» (info_overlay): op place (from, dir, material, size, angle), shape (overlay, size, angle, material,
     /// stroke), reattach (overlay), info, materials (query).
     Decal(crate::decal::DecalReq),
+    /// Shared editing: join (addr, code, name), leave, status, save, digest, save_copy (path), drop.
+    Collab(crate::collab::client::CollabReq),
     Quit,
 }
 
@@ -741,6 +783,9 @@ pub enum Action {
 #[derive(Deserialize, Debug, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct UiReq {
+    /// Keep every painted text in the report (`texts.lines`) from now on.
+    #[serde(default)]
+    pub lines: Option<bool>,
     /// "catalog" or "map".
     #[serde(default)]
     pub source: Option<String>,
@@ -788,6 +833,9 @@ pub struct UiReq {
     pub menu_at: Option<[f32; 2]>,
     #[serde(default)]
     pub close_menu: bool,
+    /// Shows this text in the toast, as a command's word would come: for checks of its layout.
+    #[serde(default)]
+    pub toast: Option<String>,
     #[serde(default)]
     pub keys: Option<bool>,
     #[serde(default)]
@@ -798,9 +846,6 @@ pub struct UiReq {
     pub problems: Option<bool>,
     #[serde(default)]
     pub history: Option<bool>,
-    /// Tour step to show; -1 closes it.
-    #[serde(default)]
-    pub tour: Option<i32>,
     /// The 2D views to have open: "top", "front", "side".
     #[serde(default)]
     pub views: Option<Vec<String>>,
@@ -840,9 +885,15 @@ impl Action {
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
         "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
-        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to",
-        "visgroups", "foreign", "io", "mech", "leak", "ready", "cubemaps", "send_pack", "decal",
+        "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
+        "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
     ];
+
+    /// Undo, saving, building, opening or closing a map, selecting another thing: a number typed into a card and not
+    /// yet taken with Enter is written first, for the thing it was typed for.
+    pub fn leaves_fields(&self) -> bool {
+        matches!(self, Action::Undo | Action::Redo | Action::Save { .. } | Action::SaveAs(_) | Action::SaveVersion(_) | Action::Open { .. } | Action::NewMap(_) | Action::Build { .. } | Action::Compile(_) | Action::Select { .. } | Action::Quit | Action::App(crate::app::AppReq::Close { .. }))
+    }
 
     fn needs_scene(&self) -> bool {
         !matches!(
@@ -851,6 +902,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
+                | Action::Collab(_)
         )
     }
 }
@@ -901,11 +953,19 @@ pub enum ToolReq {
     /// «Вершины» for a slope: only the top edges, and they go up and down.
     Slope,
     Clip,
+    /// «Срезать угол»: an edge of a block cut off flat or rounded.
+    Bevel,
+    /// «Отверстие»: «Вырезать форму» set up for a plain hole, through or to a depth.
+    Hole,
     /// «Проём»: a hole of a chosen shape dragged on a wall.
     Cutout,
+    /// «Вырезать форму»: an outline on any face of a block, cut through it or kept.
+    ShapeCut,
     /// «Приставная лестница»: a climb dragged up a wall.
     Ladder,
     Decal,
+    /// «Править углы»: the corners of the selected outline block as handles.
+    OutlineEdit,
 }
 
 #[derive(Resource)]
@@ -962,7 +1022,8 @@ enum ScriptKind {
 impl Actions {
     pub fn new(warmup: Duration) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(), job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
+        Self { tx, rx: Mutex::new(rx), queue: VecDeque::new(),
+            job: None, side: None, pic_req: None, pic: None, quit_at: None, discard_on_exit: false, last_ui: None, report: None, tool_req: None, warmup, build: None, quit_after_save: false, replace_done: false, crash_test: false, hang_test: false, ui_req: Vec::new(), ui_report: Value::Null }
     }
 
     pub fn sender(&self) -> mpsc::Sender<Pending> {
@@ -1143,6 +1204,10 @@ pub fn ent_json(id: u64, e: &Ent, world: &World) -> Value {
     if let Some(n) = e.get("targetname") {
         v["targetname"] = json!(n);
     }
+    let sw = crate::slots::swaps(e);
+    if !sw.is_empty() {
+        v["mats"] = json!(sw.iter().map(|s| json!({"index": s.index, "orig": s.orig, "material": s.mat})).collect::<Vec<_>>());
+    }
     let ents = world.resource::<Ents>();
     if let Some(l) = ents.layer.get(&id) {
         v["layer"] = json!(l.code());
@@ -1197,7 +1262,11 @@ fn status(world: &mut World) -> Value {
     let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed());
     let ms = diag.get(&FrameTimeDiagnosticsPlugin::FRAME_TIME).and_then(|d| d.smoothed());
     let mut v = json!({
+        "build": crate::app::version::ID,
+        "version": crate::app::VERSION,
         "map": loader.map.clone(),
+        // where Ctrl+S writes: after «Сохранить как» no longer the map that was opened
+        "file": world.get_resource::<Editor>().map(|e| e.doc.path.display().to_string()),
         "loaded": loaded.done && loaded.error.is_none(),
         "error": loaded.error.clone(),
         "fps": fps.map(|f| f.round()),
@@ -1207,12 +1276,20 @@ fn status(world: &mut World) -> Value {
         "busy": actions.busy(),
         "job": actions.job_label(),
         "input_pending": world.resource::<crate::input::Script>().pending(),
+        "port_only_input": crate::input::port_only(),
+        "viewer_refused": world.get_resource::<crate::collab::client::Collab>().map_or(0, |c| c.viewer_refused),
+        "restored_from_minimised": crate::input::restored(),
+        "pointer": world.resource::<crate::input::Pointer>().pos.map(|p| [p.x, p.y]),
     });
     {
         let s = world.resource::<crate::app::Session>();
         v["start_screen"] = json!(s.start);
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
+    }
+    #[cfg(feature = "licensed")]
+    if world.contains_resource::<crate::license::LicenseUi>() {
+        v["license"] = crate::license::status(world);
     }
     if let Some(b) = &actions.build {
         let lines = b.proc.lines();
@@ -1361,6 +1438,11 @@ fn check_png_path(path: &std::path::Path) -> Result<(), String> {
     if !parent.is_dir() {
         return Err(format!("{}: folder does not exist", parent.display()));
     }
+    // without access a shot is the one file still written: an old name is unlinked first, so a link
+    // standing there cannot carry the picture over a map
+    if !crate::license::ok() && std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -1463,7 +1545,52 @@ fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
 }
 
+/// Actions that put another map in the editor's place.
+pub(crate) fn replaces_map(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::Open { .. } | Action::NewMap(_) => true,
+        Action::App(r) => matches!(r, AppReq::Open { .. } | AppReq::OpenShared { .. } | AppReq::WorkingCopy { .. } | AppReq::Close { .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }),
+        _ => false,
+    }
+}
+
+/// An action run at once, outside the queue: a typed number written before what comes next sees the map.
+pub fn run_now(world: &mut World, action: Action) {
+    if let Some(job) = execute(world, Pending { action, reply: None }) {
+        let mut a = world.resource_mut::<Actions>();
+        if a.job.is_none() {
+            a.job = Some(job);
+        }
+    }
+}
+
+/// What still goes through while the editor has no access: looking at the window, its shots and settings,
+/// quitting, and saving a map that was open when access ran out.
+fn without_access(world: &World, a: &Action) -> bool {
+    match a {
+        Action::Status | Action::Perf { .. } | Action::Input { .. } | Action::WindowShot { .. } | Action::Ui(_) | Action::Quit | Action::Settings { .. } => true,
+        Action::App(crate::app::AppReq::State | crate::app::AppReq::About { .. }) => true,
+        Action::Drop(crate::drop::DropReq::Status) => true,
+        Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
+    use crate::collab::client;
+    if !crate::license::ok() && !without_access(world, &p.action) {
+        finish(world, p, Err("нет доступа: ключ не проверен".into()));
+        return None;
+    }
+    if client::viewer(world) {
+        client::rollback_viewer(world);
+        if client::viewer_action(world, &p.action) {
+            client::viewer_refusal(world);
+            p.answer(Err(client::VIEWER_TEXT.into()));
+            return None;
+        }
+    }
     let mut action = p.action.clone();
     if let Some(mut r) = brush_route(world, &action) {
         // Delete pressed in the editor asks before taking what is inside; the control port deletes at once
@@ -1472,8 +1599,28 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         }
         action = Action::Brush(r);
     }
+    if let Some(a) = crate::groundsel::route(world, &action, p.reply.is_none()) {
+        action = a;
+    }
     if matches!(&action, Action::Select { clear: true, .. }) && world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) {
         let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "clear".into(), ..Default::default() });
+    }
+    if matches!(&action, Action::App(crate::app::AppReq::OpenShared { .. })) {
+        if !client::is_shared_copy(world, &action) { return None; }
+    } else if crate::collab::active(world) && replaces_map(&action) {
+        finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
+        return None;
+    }
+    if let Some(text) = crate::drop::refuses(world, &action) {
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
+        return None;
+    }
+    if let Some(what) = crate::collab::client::unshared_action(&action) {
+        let text = crate::collab::client::not_shared_text(what);
+        crate::ui::modebar::say(world, text.clone(), None);
+        finish(world, p, Err(text));
+        return None;
     }
     let hiding = crate::hidden::before(world, &action);
     if let Some(r) = crate::hidden::undo_redo(world, &action) {
@@ -1483,11 +1630,15 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     let r: ActionResult = match action {
         Action::Brush(req) => crate::brushes::op(world, req),
         Action::Water(req) => crate::water::op(world, req),
+        Action::GroundSel(req) => crate::groundsel::op(world, req),
+        Action::Shape(req) => crate::shape::op(world, req),
+        Action::Objhist(req) => crate::objhist::op(world, req),
         Action::World(req) => crate::world::op(world, req),
         Action::Disp(req) => crate::disp_make::op(world, req),
         Action::Face(req) => crate::faces::op(world, req),
         Action::House(req) => crate::build::op(world, req),
         Action::Opt(req) => crate::opt::op(world, req),
+        Action::Cordon(req) => crate::cordon::op(world, req),
         Action::Input { steps } => {
             let n = world.resource_mut::<crate::input::Script>().queue(steps);
             Ok(json!({"queued": n}))
@@ -1623,6 +1774,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Visgroups(r) => crate::visgroups::action(world, r),
         Action::Io(r) => crate::outputs::action(world, r),
         Action::Mech(r) => crate::mech::action(world, r),
+        Action::Game(r) => crate::gameobj::action(world, r),
+        Action::Prefab(r) => crate::prefab::action(world, r),
+        Action::Drop(r) => crate::drop::action(world, r),
         Action::Foreign { close } => Ok(crate::foreign::info(world, close)),
         Action::Leak(r) => crate::leak::op(world, r),
         Action::Ready(r) => crate::ready::op(world, r),
@@ -1650,6 +1804,9 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 Err(e)
             }
         },
+        // a shared map is written by its server
+        Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
+        Action::Collab(r) => crate::collab::client::request(world, r),
         Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
@@ -1929,6 +2086,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         }
                     }
                 }
+                // swapped materials name the textures of the old model: another model starts with its own
+                if before.1.as_deref().map(crate::vfs::normalize) != e.get("model").map(crate::vfs::normalize) {
+                    for k in crate::slots::keys_of(&e) {
+                        e.remove(&k);
+                    }
+                }
                 if let Some(m) = scene::prop_model(&e) {
                     if before != (e.class().to_ascii_lowercase(), e.get("model").map(|m| m.to_ascii_lowercase())) {
                         let cls = e.class().to_string();
@@ -1955,6 +2118,49 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 }
             }
             Ok(r)
+        })(),
+        Action::Slot { ids, index, material } => (|| {
+            let ids = target_ids(world, &ids)?;
+            let mat = match &material {
+                Some(m) => Some(crate::slots::clean_material(m).ok_or_else(|| format!("«{m}» — не имя материала"))?),
+                None => None,
+            };
+            if let Some(m) = &mat {
+                let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+                let Some((shader, _)) = crate::material::shader_params(&vfs, m) else { return Err(format!("материал {m} не найден")) };
+                if let Some(why) = crate::slots::refused(m, &shader) {
+                    world.resource_mut::<Actions>().report = Some(Report { title: "Материал не подходит для модели".into(), lines: vec![], warnings: vec![format!("{m}: {why}.")], error: true });
+                    return Err(format!("{m}: {why}"));
+                }
+            }
+            let mut states = Vec::new();
+            for id in &ids {
+                let mut e = get_ent(world, *id);
+                let Some(model) = scene::prop_model(&e) else { continue };
+                let k = crate::slots::key(index);
+                // a key written another way for the same texture ("rh_mat03") goes too
+                for old in crate::slots::keys_of(&e).into_iter().filter(|o| crate::slots::index_of(o) == Some(index) && !o.eq_ignore_ascii_case(&k)) {
+                    e.remove(&old);
+                }
+                match &mat {
+                    Some(m) => {
+                        let info = editor::model_info(world, &model).ok_or_else(|| format!("{model} не загрузилась"))?;
+                        let Some((name, own)) = info.textures.get(index) else { return Err(format!("у {model} нет материала №{index}")) };
+                        // the model's own material picked again is no swap
+                        if m == own {
+                            e.remove(&k);
+                        } else {
+                            e.set(&k, crate::slots::value(name, m));
+                        }
+                    }
+                    None => e.remove(&k),
+                }
+                states.push((*id, Some(e)));
+            }
+            if states.is_empty() {
+                return Err("в выделении нет моделей".into());
+            }
+            edited(world, if mat.is_some() { "Материал модели" } else { "Свой материал модели" }, states)
         })(),
         Action::Transform { items, notice } => (|| {
             let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
@@ -2034,33 +2240,48 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     }
                     if lo.x > hi.x {
                         // a fine nudging grid would leave the copy almost on top of the original
-                        let g = world.resource::<ViewState>().grid.max(editor::BLOCK_GRID);
+                        let g = world.resource::<ViewState>().grid.max(editor::COPY_GAP);
                         [g, g, 0.0]
                     } else {
                         beside_offset(world, lo, hi)
                     }
                 }
             };
-            let mut states = Vec::new();
-            let mut new_ids = Vec::new();
-            for id in &ids {
-                let mut e = editor::clone_for_copy(&get_ent(world, *id));
+            // a rope is copied whole: any node of it picked, or both its ends on things copied
+            let ids = crate::rope::copy_set(&world.resource::<Editor>().doc, &ids);
+            let src: Vec<(u64, crate::doc::Ent)> = ids.iter().map(|id| (*id, get_ent(world, *id))).collect();
+            let mut names = crate::mech::Names::of(&world.resource::<Editor>().doc);
+            let states = crate::rope::copy_batch(world, &mut names, &src, |_, e| {
                 let o = e.vec3("origin").unwrap_or([0.0; 3]);
                 e.set("origin", fmt_vec3([o[0] + off[0], o[1] + off[1], o[2] + off[2]]));
-                let nid = world.resource_mut::<Editor>().doc.alloc_id();
-                new_ids.push(nid);
-                states.push((nid, Some(e)));
+            });
+            let new_ids: Vec<u64> = states.iter().map(|s| s.0).collect();
+            {
+                let doc = &world.resource::<Editor>().doc;
+                crate::objhist::copied(ids.iter().zip(&new_ids).map(|(o, n)| (crate::objhist::Key::E(*n), crate::objhist::thing_name(doc, crate::objhist::Key::E(*o)))).collect::<Vec<_>>());
             }
-            let r = edited(world, "Копия", states)?;
+            let counted = {
+                let ix = crate::mech::index(&world.resource::<Editor>().doc, 0);
+                ids.iter().any(|id| !crate::mechcount::counts_for(&ix, *id).is_empty())
+            };
+            let mut r = edited(world, "Копия", states)?;
             world.resource_mut::<Selection>().ids = new_ids.iter().copied().collect();
+            crate::repeat::copied_things(ids.clone(), new_ids);
+            if counted && r.is_object() {
+                r["notice"] = json!(crate::mechcount::COPY_NOTE);
+            }
             Ok(r)
         })(),
         Action::Row { ids, step, count } => crate::kit::row(world, &ids, step, count),
+        Action::Repeat { info: true, .. } => Ok(crate::repeat::status(world)),
+        Action::Repeat { count, ring, pick, centre, .. } => crate::repeat::op(world, count, ring, pick, centre),
         Action::CopyTo { items } => crate::kit::copy_to(world, &items),
         Action::Delete { ids } => (|| {
             let ids = target_ids(world, &ids)?;
             let states = ids.iter().map(|id| (*id, None)).collect();
-            edited(world, "Удаление", states)
+            let r = edited(world, "Удаление", states)?;
+            crate::mechcount::tidy(world)?;
+            Ok(r)
         })(),
         Action::Place { model, class, pos, angles, skin, ground, color, brightness, kv } => (|| {
             let at_bevy = match pos {
@@ -2255,14 +2476,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             "erase" => crate::foliage::erase(world, center, radius, &models, erase_any, stroke),
             o => Err(format!("op must be paint or erase, not {o}")),
         },
-        Action::Populate { op, area, rect, recipe, rows, density, seed } => match op.as_str() {
+        Action::Populate { op, area, rect, poly, recipe, rows, density, seed } => match op.as_str() {
             "plan" => (|| {
                 let key = recipe.clone().unwrap_or_else(|| if rows.is_some() { "own".into() } else { "forest_edge".into() });
                 let rows = match rows {
                     Some(r) => r,
                     None => crate::populate::recipe(&key).ok_or_else(|| format!("no recipe {key}"))?.rows,
                 };
-                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
+                let spec = crate::populate::Spec { area: area.unwrap_or_default(), rect, poly, recipe: key, rows, density: density.unwrap_or(1.0), seed: seed.unwrap_or_else(tools::seed_now) };
                 crate::populate::start(world, spec)
             })(),
             "apply" => crate::populate::apply(world),
@@ -2541,7 +2762,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 "vertex" => Some(ToolReq::Vertex),
                 "slope" => Some(ToolReq::Slope),
                 "clip" => Some(ToolReq::Clip),
+                "bevel" | "corner" => Some(ToolReq::Bevel),
+                "hole" => Some(ToolReq::Hole),
                 "cutout" | "opening" => Some(ToolReq::Cutout),
+                "shapecut" | "shape" => Some(ToolReq::ShapeCut),
                 "ladder" => Some(ToolReq::Ladder),
                 "decal" => Some(ToolReq::Decal),
                 _ => None,
@@ -2669,8 +2893,25 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             crate::work::stamp(world, pos, v, seed)
         }
         Action::Ui(req) => {
-            if req == UiReq::default() {
-                Ok(world.resource::<Actions>().ui_report.clone())
+            if let Some(on) = req.lines.filter(|_| UiReq { lines: None, ..req.clone() } == UiReq::default()) {
+                crate::ui::textaudit::want_lines(on);
+                Ok(json!({"lines": on}))
+            } else if let Some(t) = req.toast.as_deref().filter(|_| UiReq { toast: None, ..req.clone() } == UiReq::default()) {
+                crate::ui::toast(world, t);
+                Ok(json!({"toast": t}))
+            } else if req == UiReq::default() {
+                let mut r = world.resource::<Actions>().ui_report.clone();
+                // chips read as «[ЛКМ]», and where they were painted; a text kept with its tokens (a status
+                // message is filled only when drawn) says its words too, but what was painted is left as it is:
+                // a token on screen is a bug a check must see
+                let painted = r.get_mut("texts").and_then(|t| t.get_mut("lines")).map(std::mem::take);
+                crate::mouse::mark_json(&mut r);
+                if let Some(mut p) = painted {
+                    crate::mouse::mark_painted(&mut p);
+                    r["texts"]["lines"] = p;
+                }
+                r["mouse"] = crate::mouse::report();
+                Ok(r)
             } else {
                 world.resource_mut::<Actions>().ui_req.push(req);
                 Ok(json!({"queued": true}))
@@ -2787,6 +3028,10 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
 
 /// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
 fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
+    // this path also runs the edits script and writes copies; after access ended only the plain writer saves
+    if !crate::license::ok() {
+        return Err("нет доступа: рабочая копия сборки сохраняется только с ключом".into());
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let python = paths.python.clone();
@@ -2851,6 +3096,9 @@ fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc,
 fn build(world: &mut World, install: bool, gentle: bool) -> ActionResult {
     if world.resource::<Actions>().build.as_ref().map(|b| !b.proc.done()).unwrap_or(false) {
         return Err("a build is already running".into());
+    }
+    if let Some(why) = crate::buildnav::busy(world) {
+        return Err(why.into());
     }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
@@ -3175,8 +3423,15 @@ pub fn run_actions(world: &mut World) {
             return;
         }
     }
+    // a number typed and taken (Enter, the field left) is written before anything queued after it
+    crate::ui::typing::flush_done(world);
     // several quick actions per frame, so a scripted session does not crawl at the frame rate
     for _ in 0..32 {
+        if let Some(a) = world.resource::<Actions>().queue.front().map(|p| p.action.clone()).filter(|a| a.leaves_fields()) {
+            // closing the map ends a fall first, so the typed text is still written for it
+            let _ = crate::drop::refuses(world, &a);
+            crate::ui::typing::flush(world);
+        }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
         let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
         let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));

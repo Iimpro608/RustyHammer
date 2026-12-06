@@ -435,6 +435,7 @@ pub fn build_vfs(c: &Content) -> Result<vfs::Vfs, String> {
     let t = std::time::Instant::now();
     let v = vfs::Vfs::build(&c.sources);
     v.set_project(Some(c.own.clone()));
+    v.set_library(crate::content::library::mounted());
     v.set_borrowed(c.borrowed.clone());
     crate::wlog!("содержимое: {} файлов, пакетов GMA {}, {:.2} с", v.file_count(), v.gma_paths.len(), t.elapsed().as_secs_f32());
     Ok(v)
@@ -1151,13 +1152,13 @@ fn pick(world: &mut World, what: String) -> Result<Value, String> {
             d = d.set_directory(s);
         }
         let r = match w.as_str() {
-            "gmod" => d.set_title("Выберите папку GarrysMod").pick_folder(),
-            "game" | "output" | "folder" | "addons" => d.set_title("Выберите папку").pick_folder(),
-            "vpk" => d.add_filter("Архив VPK (*_dir.vpk)", &["vpk"]).pick_file(),
-            "gma" => d.add_filter("Аддон GMod (*.gma)", &["gma"]).pick_file(),
+            "gmod" => d.set_title(crate::lang::tr("Выберите папку GarrysMod")).pick_folder(),
+            "game" | "output" | "folder" | "addons" => d.set_title(crate::lang::tr("Выберите папку")).pick_folder(),
+            "vpk" => d.add_filter(crate::lang::tr("Архив VPK (*_dir.vpk)"), &["vpk"]).pick_file(),
+            "gma" => d.add_filter(crate::lang::tr("Аддон GMod (*.gma)"), &["gma"]).pick_file(),
             "mount_cfg" => d.add_filter("mount.cfg", &["cfg"]).pick_file(),
-            "save_to" => d.add_filter("Проект Rusty Hammer", &[EXT]).set_file_name(format!("project.{EXT}")).save_file(),
-            _ => d.add_filter("Программа", &["exe", "py", "bat", "cmd"]).pick_file(),
+            "save_to" => d.add_filter(crate::lang::tr("Проект Rusty Hammer"), &[EXT]).set_file_name(format!("project.{EXT}")).save_file(),
+            _ => d.add_filter(crate::lang::tr("Программа"), &["exe", "py", "bat", "cmd"]).pick_file(),
         };
         *PICKED.lock().unwrap() = Some((w, r));
     });

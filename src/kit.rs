@@ -178,19 +178,19 @@ pub fn row(world: &mut World, ids: &Option<Vec<u64>>, step: [f32; 3], count: u32
         return Err(format!("в ряду от 1 до {MAX_ROW} копий"));
     }
     let ids = crate::actions::target_ids(world, ids)?;
+    let ids = crate::rope::copy_set(&world.resource::<crate::editor::Editor>().doc, &ids);
+    let src: Vec<(u64, crate::doc::Ent)> = ids.iter().map(|id| (*id, crate::actions::get_ent(world, *id))).collect();
+    let mut names = crate::mech::Names::of(&world.resource::<crate::editor::Editor>().doc);
     let mut states = Vec::new();
     let mut last = Vec::new();
     for k in 1..=count {
-        last.clear();
-        for id in &ids {
-            let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, *id));
+        let kf = k as f32;
+        let made = crate::rope::copy_batch(world, &mut names, &src, |_, e| {
             let o = e.vec3("origin").unwrap_or([0.0; 3]);
-            let kf = k as f32;
             e.set("origin", crate::doc::fmt_vec3([o[0] + step[0] * kf, o[1] + step[1] * kf, o[2] + step[2] * kf]));
-            let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
-            last.push(nid);
-            states.push((nid, Some(e)));
-        }
+        });
+        last = made.iter().map(|s| s.0).collect();
+        states.extend(made);
     }
     let r = crate::actions::edited(world, "Ряд", states)?;
     world.resource_mut::<crate::editor::Selection>().ids = last.into_iter().collect();
@@ -204,25 +204,24 @@ pub fn copy_to(world: &mut World, items: &[crate::actions::TfItem]) -> crate::ac
     }
     let ids: Vec<u64> = items.iter().map(|i| i.id).collect();
     crate::actions::target_ids(world, &Some(ids))?;
-    let mut states = Vec::new();
-    let mut made = Vec::new();
-    for it in items {
-        let mut e = crate::editor::clone_for_copy(&crate::actions::get_ent(world, it.id));
-        let mut tf = crate::editor::ent_transform(&e);
+    // each copy has a place of its own, so a rope hanging on them is not carried along: its ends stay
+    let src: Vec<(u64, crate::doc::Ent)> = items.iter().map(|it| (it.id, crate::actions::get_ent(world, it.id))).collect();
+    let mut names = crate::mech::Names::of(&world.resource::<crate::editor::Editor>().doc);
+    let states = crate::rope::copy_batch(world, &mut names, &src, |k, e| {
+        let it = &items[k];
+        let mut tf = crate::editor::ent_transform(e);
         if let Some(o) = it.origin {
             tf.translation = Vec3::from_array(crate::scene::to_bevy32(o));
         }
         if let Some(a) = it.angles {
             tf.rotation = crate::scene::angles_to_quat(a[0], a[1], a[2]);
         }
-        crate::editor::set_transform(&mut e, &tf);
+        crate::editor::set_transform(e, &tf);
         if let Some(a) = it.angles {
             e.set("angles", crate::doc::fmt_vec3(a));
         }
-        let nid = world.resource_mut::<crate::editor::Editor>().doc.alloc_id();
-        made.push(nid);
-        states.push((nid, Some(e)));
-    }
+    });
+    let made: Vec<u64> = states.iter().map(|s| s.0).collect();
     let r = crate::actions::edited(world, "Копия", states)?;
     world.resource_mut::<crate::editor::Selection>().ids = made.into_iter().collect();
     Ok(r)
@@ -302,6 +301,10 @@ fn row_handles(
         let end = Vec3::new(centre.x, mid_y, centre.z) + d * (len * 0.5 + 14.0);
         let Ok(px) = cam.world_to_viewport(gt, end) else { continue };
         let at = egui::pos2(px.x / zoom, px.y / zoom);
+        // a handle projected past the view would lie over a panel and take its clicks
+        if !crate::ui::theme::view_rect().contains(at) {
+            continue;
+        }
         let size = 26.0;
         egui::Area::new(egui::Id::new(name)).order(egui::Order::Foreground).fixed_pos(at - egui::vec2(size, size) * 0.5).show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::drag());
@@ -311,7 +314,7 @@ fn row_handles(
             p.circle_filled(r.center(), size * 0.5, if hot { accent } else { egui::Color32::from_rgba_unmultiplied(30, 26, 22, 230) });
             p.circle_stroke(r.center(), size * 0.5, egui::Stroke::new(2.0, accent));
             p.text(r.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(18.0), if hot { egui::Color32::BLACK } else { accent });
-            let resp = resp.on_hover_text("Потяните — продолжить ряд такими же");
+            let resp = resp.on_hover_text(crate::cmds::fill("{mouse:drag} — продолжить ряд такими же"));
             if resp.drag_started() {
                 *pull = Some(Pull { id, centre, dir: d, len, count: 0 });
             }
@@ -325,7 +328,7 @@ fn row_handles(
                     }
                     let boxes = (1..=pl.count).map(|k| (lo + pl.dir * pl.len * k as f32, hi + pl.dir * pl.len * k as f32)).collect();
                     *ROW.lock().unwrap() = Some((boxes, std::time::Instant::now()));
-                    egui::Area::new(egui::Id::new("kit:row:count")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(16.0, -10.0)).show(ui.ctx(), |ui| {
+                    egui::Area::new(egui::Id::new("kit:row:count")).order(egui::Order::Tooltip).fixed_pos(pos + egui::vec2(16.0, -10.0)).constrain_to(crate::ui::theme::view_rect()).show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(format!("+{}", pl.count)).size(16.0).strong()).wrap_mode(egui::TextWrapMode::Extend));
                         });

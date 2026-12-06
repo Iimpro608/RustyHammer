@@ -10,7 +10,7 @@ import sys, time
 sys.path.insert(0, __file__.rsplit('/', 1)[0].rsplit('\\', 1)[0])
 from uxlib import Ed, centre
 
-IDS = sys.argv[1:] or ['house']
+IDS = sys.argv[1:] or ['build']
 e = Ed()
 
 
@@ -54,14 +54,14 @@ for n, lid in enumerate(IDS):
             break
         time.sleep(0.5)
     e.settle(30)
-    if e.ui().get('tour') is not None:
-        e.inp({'key': 'Escape'}, frames=6)
     f0 = e.call(cmd='status').get('file')
     e.check(wait_mark('starter:lessons', tries=30) is not None, f'{lid}: the empty map\'s tiles offer «Учиться по шагам…»')
     e.shot(f'{lid}_starter')
     click('starter:lessons', frames=10)
     e.check(wait_mark('lesson:picker', tries=10) is not None, f'{lid}: it opens the lesson picker')
     e.shot(f'{lid}_picker_here')
+    # the picker scrolls: a tile below the fold has a rect a click would miss
+    e.reach(f'lesson:pick:{lid}', area='lesson:list')
     click(f'lesson:pick:{lid}', frames=10)
     for _ in range(40):
         if lesson():
@@ -76,6 +76,9 @@ for n, lid in enumerate(IDS):
     shown, skipped, stuck = [], [], []
     for k in range(of):
         ls = lesson()
+        # a step this build has no tool for is passed over by the lesson itself
+        if ls and (ls.get('step') or 0) > k:
+            continue
         if not ls or ls.get('step') != k:
             e.check(False, f'{lid}: step {k + 1} is on the card ({ls})')
             break
@@ -103,6 +106,10 @@ for n, lid in enumerate(IDS):
             skipped.append(k + 1)
             click('lesson:skip', frames=8)
         e.settle(4)
+    # a pile still falling refuses map requests: wait it out
+    end = time.time() + 30
+    while time.time() < end and (e.call(cmd='drop', op='status') or {}).get('active'):
+        time.sleep(0.5)
     parts = (e.call(cmd='house', op='info') or {}).get('parts') or []
     kinds = {}
     for p in parts:

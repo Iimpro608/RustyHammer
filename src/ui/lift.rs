@@ -1,11 +1,11 @@
-//! Height while placing. With a ghost under the cursor («Поставить», «Свет», «Блок») holding Alt pins the ghost
-//! over the ground point it was at, and moving the mouse up or down lifts or lowers it, by grid steps unless Ctrl
-//! is held. Letting Alt go keeps the height: the ghost follows the cursor again that much above the ground, and
-//! the next things of the same tool go up there too until the height is reset — a short tap of Alt, or «На землю»
-//! on the chip that shows while a height is set. Only the interface changes here; the click that puts the thing
-//! down is the one undo step, as before.
+//! Height of a new block with Alt. With «Блок» in hand, holding Alt and moving the mouse up or down makes the
+//! block taller or lower: its base stays on the ground where it is, only its top follows the mouse, by grid
+//! steps unless Ctrl is held. Letting Alt go keeps that height for the next blocks too, as the card's height
+//! field does. Nothing is lifted into the air while it is being made: things go down on the ground, and are
+//! raised afterwards with the vertical arrow. Only the interface changes here; the drag that makes the block
+//! is the one undo step, as before.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy_egui::egui;
@@ -14,13 +14,10 @@ use super::{Tool, UiState, theme};
 use crate::MainCam;
 use crate::editor::ViewState;
 
-/// Furthest a thing goes up or down from the ground this way, Source units.
-const LIMIT: f32 = 16384.0;
-/// Alt let go this soon, with the mouse still, resets the height.
-const TAP: Duration = Duration::from_millis(500);
-/// Window points the mouse may wander during a tap.
-const TAP_PX: f32 = 3.0;
+/// Tallest and lowest block Alt makes, Source units.
+const MAX_H: f32 = 8192.0;
 
+/// Tools that put a thing down where the pointer is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Which {
     Place,
@@ -38,10 +35,6 @@ impl Which {
         }
     }
 
-    fn idx(self) -> usize {
-        self as usize
-    }
-
     pub fn code(self) -> &'static str {
         match self {
             Which::Place => "place",
@@ -51,76 +44,72 @@ impl Which {
     }
 }
 
-/// Alt is down: where the thing is pinned and how the mouse maps to height.
+/// Alt is down over «Блок»: where the block is pinned and how the mouse maps to its height.
 #[derive(Clone, Copy, Debug)]
 pub struct Hold {
-    which: Which,
     /// Ground point and normal under the cursor when Alt went down.
     hit: (Vec3, Vec3),
     px0: Vec2,
+    /// The height when Alt went down.
     base: f32,
     /// World units per window point of vertical mouse travel.
     unit: f32,
-    at: Instant,
-    moved: bool,
-    /// Another key or a button went down during the hold: letting Alt go is then no tap.
-    used: bool,
-    /// «Блок»: the base being dragged, as it was when Alt went down.
+    pub at: Instant,
+    /// The base being dragged, as it was when Alt went down.
     pub block: Option<([f64; 3], [f64; 3], [bool; 4])>,
 }
 
 #[derive(Default)]
 pub struct Lift {
-    by: [f32; 3],
     pub hold: Option<Hold>,
-    /// The ground point and the lifted one this frame, for the line between them.
+    /// The block's base and top while its height is set, for the line between them.
     pub line: Option<(Vec3, Vec3)>,
-    /// The map the heights were set on (`Loaded::at`).
+    /// The map the hold started on (`Loaded::at`).
     map: Option<Instant>,
+    /// Esc gave the hold up: Alt starts no new one until it is let go.
+    stopped: bool,
 }
 
 impl Lift {
-    /// Heights belong to one map: another one opened or made starts everything on the ground.
+    /// Another map opened or made drops a hold in progress.
     pub fn follow_map(&mut self, at: Option<Instant>) {
         if self.map != at {
             *self = Lift { map: at, ..Default::default() };
         }
     }
 
-    pub fn by(&self, w: Which) -> f32 {
-        self.by[w.idx()]
-    }
-
-    pub fn reset(&mut self, w: Which) {
-        self.by[w.idx()] = 0.0;
-        self.hold = None;
-    }
-
     pub fn holding(&self) -> bool {
         self.hold.is_some()
     }
 
-    pub fn json(&self, tool: &Tool) -> serde_json::Value {
+    /// Esc during a hold: the height it started from, to put back.
+    pub fn cancel(&mut self) -> Option<f32> {
+        self.line = None;
+        let h = self.hold.take()?;
+        self.stopped = true;
+        Some(h.base)
+    }
+
+    pub fn json(&self, tool: &Tool, block_height: f32) -> serde_json::Value {
         let w = Which::of(tool);
         serde_json::json!({
             "tool": w.map(|w| w.code()),
-            "by": w.map(|w| self.by(w)),
             "holding": self.hold.is_some(),
-            "all": {"place": self.by[0], "light": self.by[1], "block": self.by[2]},
+            "block_height": block_height,
             "line": self.line.map(|(a, b)| [crate::scene::to_source(a), crate::scene::to_source(b)]),
         })
     }
 }
 
-/// Height in words: «+48 (0,9 м)».
+/// A height in words: «128 (2,4 м)».
 pub fn words(v: f32) -> String {
     let m = crate::names::num((v / crate::tools::UNITS_PER_M) as f64, 1);
-    format!("{}{} ({m} м)", if v > 0.0 { "+" } else { "" }, crate::names::num(v as f64, 0))
+    format!("{} ({m} м)", crate::names::num(v as f64, 0))
 }
 
-/// World units one window point of vertical mouse travel lifts a thing at `at`: up the screen as fast as the
-/// cursor where the vertical shows on screen, by the ground's scale where it does not (looking straight down).
-fn unit_at(world: &mut World, at: Vec3) -> f32 {
+/// World units one window point of vertical mouse travel adds at `at`: up the screen as fast as the cursor
+/// where the vertical shows on screen, by the ground's scale where it does not (looking straight down).
+pub(crate) fn unit_at(world: &mut World, at: Vec3) -> f32 {
     let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<MainCam>>();
     let Ok((cam, gt)) = q.single(world) else { return 1.0 };
     let side = gt.right().as_vec3();
@@ -130,110 +119,107 @@ fn unit_at(world: &mut World, at: Vec3) -> f32 {
 
 /// Window points that 64 units of height take, from how long 64 units look upright (`dv`) and across (`dh`).
 /// The vertical fades in between a quarter and 0.45 of the across length, so tilting the camera never
-/// makes the same mouse move suddenly lift several times more.
+/// makes the same mouse move suddenly change the height several times faster.
 fn screen_len(dv: f32, dh: f32) -> f32 {
     let t = ((dv / dh.max(1e-3) - 0.25) / 0.2).clamp(0.0, 1.0);
     let t = t * t * (3.0 - 2.0 * t);
     (dh + (dv - dh) * t).max(1e-3)
 }
 
-/// One frame of a placing tool: starts, follows and ends the Alt hold. Returns the ground hit the tool should
-/// use — the pinned one while Alt is down.
+/// The block height for a mouse travel: whole grid steps (whole units with Ctrl), never under one step.
+pub(crate) fn height_for(base: f32, travel: f32, unit: f32, step: Option<f32>) -> f32 {
+    let raw = base + travel * unit;
+    let v = match step {
+        Some(s) => (raw / s).round() * s,
+        None => raw.round(),
+    };
+    v.clamp(step.unwrap_or(1.0), MAX_H)
+}
+
+/// One frame of «Блок»: starts, follows and ends the Alt hold and sets the block height from it. Returns the
+/// ground hit the tool should use — the pinned one while Alt is down.
 pub fn frame(world: &mut World, which: Which, hit: Option<(Vec3, Vec3)>, over_ui: bool) -> Option<(Vec3, Vec3)> {
+    if which != Which::Block {
+        idle(&mut world.resource_mut::<UiState>());
+        return hit;
+    }
     let keys = world.resource::<ButtonInput<KeyCode>>();
     let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    let other = keys.get_just_pressed().any(|k| !matches!(k, KeyCode::AltLeft | KeyCode::AltRight)) || world.resource::<ButtonInput<MouseButton>>().get_just_pressed().next().is_some();
     let pointer = world.resource::<crate::input::Pointer>().pos;
     let step = {
         let v = world.resource::<ViewState>();
-        (v.snap && !ctrl).then(|| if which == Which::Block { v.block_grid() } else { v.grid }.max(1.0))
+        (v.snap && !ctrl).then(|| v.block_grid().max(1.0))
     };
+    let pressed = world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Left);
     let mut lift = std::mem::take(&mut world.resource_mut::<UiState>().lift);
     lift.line = None;
-    if lift.hold.is_some_and(|h| h.which != which) {
+    // a block started with Alt already down starts under the cursor, not where Alt went down
+    if pressed && lift.hold.is_some_and(|h| h.block.is_none()) {
         lift.hold = None;
     }
-    let mut said = None;
+    let mut height = None;
+    if !alt {
+        lift.stopped = false;
+    }
     if let Some(h) = lift.hold.as_mut() {
-        h.used |= other;
         if !alt {
-            if !h.moved && !h.used && h.at.elapsed() < TAP && lift.by[which.idx()] != 0.0 {
-                lift.by[which.idx()] = 0.0;
-                said = Some("Высота сброшена: снова на земле");
-            }
             lift.hold = None;
         } else if let Some(p) = pointer {
-            h.moved |= (p - h.px0).length() > TAP_PX;
-            let raw = h.base + (h.px0.y - p.y) * h.unit;
-            let v = match step {
-                Some(s) => (raw / s).round() * s,
-                None => raw.round(),
-            };
-            lift.by[which.idx()] = v.clamp(-LIMIT, LIMIT) + 0.0;
+            height = Some(height_for(h.base, h.px0.y - p.y, h.unit, step));
         }
-    } else if alt && !over_ui {
+    } else if alt && !over_ui && !lift.stopped {
         if let (Some(h), Some(p)) = (hit, pointer) {
-            let base = lift.by[which.idx()];
+            let base = world.resource::<UiState>().block_height;
             // taken once: the camera may move during the hold, the feel of the mouse should not
             let unit = unit_at(world, h.0 + Vec3::Y * base);
-            lift.hold = Some(Hold { which, hit: h, px0: p, base, unit, at: Instant::now(), moved: false, used: false, block: None });
+            lift.hold = Some(Hold { hit: h, px0: p, base, unit, at: Instant::now(), block: None });
         }
     }
     let out = lift.hold.map(|h| h.hit).or(hit);
     let holding = lift.hold.is_some();
-    world.resource_mut::<UiState>().lift = lift;
-    if holding {
-        world.resource_mut::<UiState>().hit = out;
+    let mut u = world.resource_mut::<UiState>();
+    u.lift = lift;
+    if let Some(v) = height {
+        u.block_height = v;
     }
-    if let Some(s) = said {
-        world.resource_mut::<crate::actions::Actions>().last_ui = Some(s.into());
+    if holding {
+        u.hit = out;
     }
     out
 }
 
-/// Not a placing tool: no hold, no line.
+/// Not «Блок»: no hold, no line.
 pub fn idle(u: &mut UiState) {
     u.lift.hold = None;
     u.lift.line = None;
 }
 
-/// The thin line from the ground up to the lifted thing.
+/// The thin line from the block's base up to its top while Alt sets the height.
 pub fn gizmos(l: &Lift, g: &mut Gizmos) {
     let Some((a, b)) = l.line else { return };
+    mark(a, b, g);
+}
+
+/// A height being set: a line from base to top with a cross at each end. Walls in «Строить» show the same.
+pub fn mark<C: GizmoConfigGroup>(a: Vec3, b: Vec3, g: &mut Gizmos<C>) {
     let c = Color::srgb(0.98, 0.82, 0.45);
     g.line(a, b, c);
     g.line(a - Vec3::X * 10.0, a + Vec3::X * 10.0, c);
     g.line(a - Vec3::Z * 10.0, a + Vec3::Z * 10.0, c);
+    g.line(b - Vec3::X * 10.0, b + Vec3::X * 10.0, c);
+    g.line(b - Vec3::Z * 10.0, b + Vec3::Z * 10.0, c);
 }
 
-/// Over the 3D view: the chip that says a height is set (with the way back to the ground) and, next to the
-/// cursor, the height while Alt is down and the one line on what to press.
+/// How long a refused shape keeps its reason by the pointer.
+pub const REFUSED_SECS: f32 = 4.0;
+
+/// Next to the cursor over the 3D view: the height while Alt is down, and the one line on what to press.
 pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bool) {
     let Some(which) = Which::of(&u.tool) else { return };
-    let by = u.lift.by(which);
-    if by != 0.0 {
-        let mut down = false;
-        let r = egui::Area::new(egui::Id::new("lift_chip")).order(egui::Order::Middle).pivot(egui::Align2::CENTER_TOP).fixed_pos(egui::pos2(view.center().x, view.top() + 10.0)).constrain_to(view).show(ctx, |ui| {
-            theme::over_view_frame().inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let what = match which {
-                        Which::Place => "Вещи встанут выше земли",
-                        Which::Light => "Свет встанет выше обычного",
-                        Which::Block => "Блоки встанут выше земли",
-                    };
-                    let t = ui.label(egui::RichText::new(format!("Высота {}", words(by))).size(13.5).color(theme::ACCENT)).on_hover_text(format!("{what}: на столько единиц. Alt + мышь вверх-вниз — поменять, короткое нажатие Alt — на землю"));
-                    theme::mark(ui.ctx(), "lift:chip_text", t.rect);
-                    let b = ui.button("На землю").on_hover_text("Следующие встанут на землю, как обычно (или коротко нажмите Alt)");
-                    theme::mark(ui.ctx(), "lift:reset", b.rect);
-                    down = b.clicked();
-                });
-            });
-        });
-        theme::mark(ctx, "lift:chip", r.response.rect);
-        if down {
-            u.lift.reset(which);
-        }
+    // corners clicked one by one have their own words by the pointer
+    if which == Which::Block && u.block_shape == "outline" && !u.lift.holding() {
+        return;
     }
     let Some(c) = u.cursor else { return };
     let zoom = u.zoom.max(0.1);
@@ -242,32 +228,46 @@ pub fn overlay(ctx: &egui::Context, u: &mut UiState, view: egui::Rect, hints: bo
         return;
     }
     let mut lines: Vec<(String, egui::Color32, f32)> = Vec::new();
-    if u.lift.holding() {
-        lines.push((format!("Высота {}", words(u.lift.by(which))), theme::TEXT, 14.0));
-        lines.push(("мышь вверх-вниз · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
+    let wall = which == Which::Block && ((u.block_shape == "outline" && u.outline.plane.is_some()) || (u.block_shape == "figure" && super::figdraw::on_wall(u) && u.fig.busy()));
+    let arch = which == Which::Block && u.block_shape == "figure" && u.fig.shown.is_some_and(|f| f.up);
+    if u.lift.holding() && wall {
+        lines.push((format!("Толщина блока {}", words(u.block_height)), theme::TEXT, 14.0));
+        lines.push(("мышь вверх — толще, вниз — тоньше · сторона у стены стоит на месте · Ctrl — без шага · отпустите Alt — толщина останется".into(), theme::OVER_VIEW_DIM, 12.0));
+    } else if u.lift.holding() && arch {
+        lines.push((format!("Высота арки {}", words(u.block_height)), theme::TEXT, 14.0));
+        lines.push(("мышь вверх — выше, вниз — ниже · низ стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
+    } else if u.lift.holding() {
+        lines.push((format!("Высота блока {}", words(u.block_height)), theme::TEXT, 14.0));
+        lines.push(("мышь вверх — выше, вниз — ниже · основание стоит на месте · Ctrl — без шага · отпустите Alt — высота останется".into(), theme::OVER_VIEW_DIM, 12.0));
     } else if hints {
-        let what = match which {
-            Which::Block => "тяните — блок",
-            _ => "щелчок — поставить",
+        let line = match which {
+            Which::Block if u.block_shape == "pipe" => crate::cmds::fill(&format!("{{mouse:drag}} от края до края — ляжет круг трубы. Зажмите Alt и ведите мышь вверх-вниз — высота трубы ({}). Esc — хватит", words(u.block_height))),
+            Which::Block if u.block_shape == "text" => super::textdraw::hint(u),
+            Which::Block if u.block_shape == "figure" && super::figdraw::on_wall(u) => crate::cmds::fill(&format!("{{mouse:drag}} по стене от угла до угла — из неё выйдет {}. Зажмите Alt и ведите мышь вверх-вниз — толщина ({}). Esc — хватит", u.fig.kind.name().to_lowercase(), words(u.block_height))),
+            Which::Block if u.block_shape == "figure" => crate::cmds::fill(&format!("{{mouse:drag}} от угла до угла — ляжет {}. Зажмите Alt и ведите мышь вверх-вниз — высота ({}). Esc — хватит", u.fig.kind.name().to_lowercase(), words(u.block_height))),
+            Which::Block if u.block_shape == "dome" => crate::cmds::fill("{mouse:drag} от края до края — ляжет круг купола. Зажмите Alt и ведите мышь вверх-вниз — своя высота купола. Esc — хватит"),
+            Which::Block => crate::cmds::fill(&format!("{{mouse:drag}} — блок · зажмите Alt и ведите мышь вверх-вниз — высота блока ({}) · Esc — хватит", words(u.block_height))),
+            _ => crate::cmds::fill("{mouse:left} — поставить на землю · поднять выше — потом, стрелкой вверх · Esc — хватит"),
         };
-        lines.push((format!("{what} · зажмите Alt и ведите мышь вверх-вниз — высота · Esc — хватит"), theme::OVER_VIEW_DIM, 12.0));
+        lines.push((line, theme::OVER_VIEW_DIM, 12.0));
+    }
+    let refused = u.round.refused.as_ref().filter(|r| which == Which::Block && u.block.is_none() && r.1.elapsed().as_secs_f32() < REFUSED_SECS).map(|r| r.0.clone());
+    let shape = u.fig.why.as_ref().filter(|_| which == Which::Block && u.block_shape == "figure" && u.fig.busy()).cloned().or_else(|| u.text.why.clone().filter(|_| which == Which::Block && u.block_shape == "text" && u.text.shown.is_some()));
+    if let Some(w) = u.round.why.as_ref().filter(|_| which == Which::Block && u.block.is_some()).cloned().or(shape).or(refused) {
+        lines.insert(0, (format!("Так нельзя: {w}"), egui::Color32::from_rgb(255, 120, 110), 14.0));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     if lines.is_empty() {
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("lift_hint")));
-    let galleys: Vec<_> = lines.into_iter().map(|(t, col, size)| (painter.layout_no_wrap(t, egui::FontId::proportional(size), col), col)).collect();
+    let galleys: Vec<_> = lines.into_iter().map(|(t, col, size)| (painter.layout(t, egui::FontId::proportional(size), col, theme::hint_wrap()), col)).collect();
     let w = galleys.iter().map(|g| g.0.size().x).fold(0.0, f32::max);
     let h: f32 = galleys.iter().map(|g| g.0.size().y + 8.0).sum();
     // under the cursor and to the right; turned back inside the view near its edges
-    let mut x = cp.x + 18.0;
-    if x + w + 8.0 > view.right() {
-        x = (cp.x - 18.0 - w).max(view.left() + 4.0);
-    }
-    let mut y = cp.y + 22.0;
-    if y + h > view.bottom() - 4.0 {
-        y = cp.y - 22.0 - h;
-    }
+    let p = theme::beside_cursor(cp, egui::vec2(w + 12.0, h), egui::vec2(18.0 - 6.0, 22.0)) + egui::vec2(6.0, 0.0);
+    let x = p.x;
+    let mut y = p.y;
     let top = y;
     for (g, col) in galleys {
         let r = egui::Rect::from_min_size(egui::pos2(x, y), g.size()).expand2(egui::vec2(6.0, 3.0));
@@ -284,8 +284,7 @@ mod tests {
 
     #[test]
     fn height_words() {
-        assert_eq!(words(48.0), "+48 (0,9 м)");
-        assert!(words(-16.0).starts_with("-16 ("), "{}", words(-16.0));
+        assert_eq!(words(128.0), "128 (2,4 м)");
     }
 
     #[test]
@@ -305,15 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn heights_stay_with_their_map() {
+    fn height_follows_the_mouse_and_stays_a_block() {
+        // up the screen is taller, by whole grid steps
+        assert_eq!(height_for(128.0, 40.0, 2.0, Some(16.0)), 208.0);
+        assert_eq!(height_for(128.0, -40.0, 2.0, Some(16.0)), 48.0);
+        // never flat or turned inside out
+        assert_eq!(height_for(128.0, -400.0, 2.0, Some(16.0)), 16.0);
+        assert_eq!(height_for(128.0, -400.0, 2.0, None), 1.0);
+        assert_eq!(height_for(128.0, 3.3, 1.0, None), 131.0);
+    }
+
+    #[test]
+    fn a_new_map_drops_the_hold() {
         let a = Instant::now();
         let mut l = Lift::default();
         l.follow_map(Some(a));
-        l.by = [48.0, 16.0, 64.0];
+        l.line = Some((Vec3::ZERO, Vec3::Y));
         l.follow_map(Some(a));
-        assert_eq!(l.by(Which::Place), 48.0);
-        l.follow_map(Some(a + Duration::from_secs(1)));
-        assert_eq!(l.by, [0.0; 3]);
-        assert!(!l.holding());
+        assert!(l.line.is_some());
+        l.follow_map(Some(a + std::time::Duration::from_secs(1)));
+        assert!(l.line.is_none() && !l.holding());
     }
 }

@@ -1,0 +1,255 @@
+{
+  "id": "prefab",
+  "title": "Своя заготовка: сохранить и поставить",
+  "about": "Сохраните бочку и ящик как заготовку и поставьте пару ещё дважды",
+  "minutes": 4,
+  "part": "Вещи для игры",
+  "picture": "ui_kit",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "setup": [
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_c17/oildrum001.mdl",
+      "pos": [
+        96,
+        160,
+        0
+      ],
+      "ground": true
+    },
+    {
+      "cmd": "place",
+      "class": "prop_physics",
+      "model": "models/props_junk/wood_crate001a.mdl",
+      "pos": [
+        16,
+        160,
+        20
+      ],
+      "ground": true
+    },
+    {
+      "cmd": "select",
+      "clear": true
+    }
+  ],
+  "steps": [
+    {
+      "say": "Нажмите {mouse:left} по бочке, затем с Shift — по ящику рядом.\nВыберутся обе вещи сразу.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "picked": "oildrum",
+        "selected": 2
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            96,
+            160,
+            24
+          ],
+          "ground": true
+        },
+        {
+          "cmd": "ring",
+          "at": [
+            16,
+            160,
+            20
+          ],
+          "ground": true
+        }
+      ],
+      "show": [
+        {
+          "cmd": "select",
+          "model": "oildrum|wood_crate"
+        }
+      ]
+    },
+    {
+      "say": "На карточке справа нажмите «Сохранить как заготовку».\nТак вы запомните пару для будущих карт.",
+      "point": [
+        "card:Сохранить как заготовку",
+        "brush:prefab"
+      ],
+      "done": {
+        "mark": "prefab:name"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "card:Сохранить как заготовку"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите название, например «Бочка и ящик», и нажмите «Запомнить».\nПо имени её легко найти в каталоге.",
+      "point": [
+        "prefab:name",
+        "prefab:save"
+      ],
+      "done": {
+        "prefab_saved": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "prefab:name"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "Бочка и ящик"
+            },
+            {
+              "mark": "prefab:save"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Справа откройте «Каталог», затем «Заготовки» и нажмите на свою.\nЗаготовка окажется в руке.",
+      "point": [
+        "prefab:item:*",
+        "cat:prefabs",
+        "seg:Каталог"
+      ],
+      "done": {
+        "prefab_held": true
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "mark": "seg:Вещи"
+            },
+            {
+              "mark": "seg:Каталог"
+            },
+            {
+              "mark": "cat:prefabs"
+            },
+            {
+              "mark": "prefab:item:*"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по земле на левой отметке.\nНа это место встанет вся пара целиком.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Заготовка «*»",
+        "model": "oildrum",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            -224,
+            -160
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [
+              0,
+              -800,
+              500
+            ],
+            [
+              32,
+              90
+            ]
+          ],
+          "do": [
+            {
+              "tap": [
+                -224,
+                -160
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Нажмите {mouse:left} по правой отметке.\nКаждое нажатие ставит ещё одну такую же пару.",
+      "point": [
+        "view"
+      ],
+      "done": {
+        "label": "Заготовка «*»",
+        "model": "oildrum",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            224,
+            -160
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [
+              0,
+              -800,
+              500
+            ],
+            [
+              32,
+              90
+            ]
+          ],
+          "do": [
+            {
+              "tap": [
+                224,
+                -160
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "выбранное запоминается кнопкой «Сохранить как заготовку» — и остаётся для всех карт",
+    "«Каталог» → «Заготовки»: {mouse:left} по земле ставит копию, сколько нужно раз"
+  ],
+  "guide": [],
+  "next": "mech"
+}

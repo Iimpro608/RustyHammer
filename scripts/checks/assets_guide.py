@@ -15,6 +15,10 @@ install_copy()
 vmf = make_map('rhguide', roof=False)
 SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'ui', 'toolgroups.rs')
 IDS = ['tool.select'] + re.findall(r'^\s*tm?\("([a-z._]+)"', open(SRC, encoding='utf-8').read(), re.M)
+# mechanisms have no tool of their own: the guide lists them after the strip (MECH_ITEMS in guide.rs)
+GUIDE = os.path.join(os.path.dirname(__file__), '..', '..', 'src', 'ui', 'guide.rs')
+_mech = re.search(r'const MECH_ITEMS: [^=]*= &\[(.*?)\];', open(GUIDE, encoding='utf-8').read(), re.S)
+IDS += re.findall(r'\("(mech\.[a-z_]+)",', _mech.group(1)) if _mech else []
 
 
 def ui(ed):
@@ -112,11 +116,12 @@ try:
     ed.shot('2_scrolled')
 
     # plain words
-    for q, want in (('трава', 'tool.foliage'), ('стены', 'build.wall'), ('высота', 'tool.place'), ('озеро', 'water.create'), ('крышу', 'build.roof'), ('свет', 'tool.light')):
+    for q, want in (('трава', 'tool.foliage'), ('стены', 'build.wall'), ('высота', 'tool.block'), ('озеро', 'water.create'), ('крышу', 'build.roof'), ('свет', 'tool.light')):
         s = search(ed, q)
         check(want in s and len(s) < len(IDS), f'«{q}» finds {want} ({len(s)}: {s[:6]})')
+    # only a block is raised with Alt now; a placed thing is lifted by its arrow, so its card does not say «высота»
     s = search(ed, 'высота')
-    check({'tool.place', 'tool.block', 'tool.light'} <= set(s), f'«высота» finds the three placing tools: {s}')
+    check({'tool.block', 'build.room', 'tool.measure'} <= set(s), f'«высота» finds the block, the room and the ruler: {s}')
     ed.shot('3_search')
     s = search(ed, 'ыыыы')
     check(s == [], 'nonsense finds nothing and says so')

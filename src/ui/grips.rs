@@ -62,6 +62,12 @@ pub struct GripDrag {
     /// Why the brush would refuse the change as it stands now; drawn red while dragging.
     pub refused: Option<String>,
     checked: Option<(f32, Vec3)>,
+    /// Laid on a neighbour's face: the exact distance of a side, the exact move of corners, Source.
+    fine: Option<f64>,
+    fine_off: Option<[f64; 3]>,
+    /// The pull and the corner move as the pointer has them, before the step.
+    free_dist: f32,
+    free_off: Vec3,
 }
 
 #[derive(Default)]
@@ -246,31 +252,33 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
             g.screen = if shown { cam.as_ref().and_then(|(c, gt)| c.world_to_viewport(gt, g.center).ok()) } else { None };
         }
     }
-    let (alt, esc) = {
+    let (alt, esc, ctrl) = {
         let k = world.resource::<ButtonInput<KeyCode>>();
-        (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape))
+        (k.pressed(KeyCode::AltLeft) || k.pressed(KeyCode::AltRight), k.just_pressed(KeyCode::Escape), k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight))
     };
     // corners go up and down with Alt, or without it for «Скат»
     let alt = alt != world.resource::<UiState>().grips.slope;
-    if esc && world.resource::<UiState>().grips.drag.is_some() {
+    if (esc || super::flyhold::cancels(world)) && world.resource::<UiState>().grips.drag.is_some() {
         world.resource_mut::<UiState>().grips.drag = None;
         return true;
     }
     if let Some(mut d) = world.resource::<UiState>().grips.drag.clone() {
-        let grid = world.resource::<ViewState>().block_grid();
+        let grid = world.resource::<ViewState>().move_step(ctrl);
         if let Some((_, r)) = ray {
             match d.grip.kind {
                 Kind::Face(_) | Kind::Stretch(_) => match d.head_on {
                     Some((p0, upp)) => {
                         let p = ray.map(|r| r.0).unwrap_or(p0);
-                        d.dist = (((p0.y - p.y) * upp) / grid).round() * grid;
+                        d.free_dist = (p0.y - p.y) * upp;
+                        d.dist = (d.free_dist / grid).round() * grid;
                     }
                     None => {
                         // measured from where the press met the line: the press is up to a reach away from
                         // the grip's centre, and a plain click must not move the face a grid step
                         if let Some(t) = line_param(r, d.grip.center, d.grip.normal) {
                             let t0 = *d.t0.get_or_insert(t);
-                            d.dist = ((t - t0) / grid).round() * grid;
+                            d.free_dist = t - t0;
+                            d.dist = (d.free_dist / grid).round() * grid;
                         }
                     }
                 },
@@ -289,24 +297,35 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
                         } else {
                             step.y = 0.0;
                         }
+                        d.free_off = d.base + step;
                         d.off = d.base + (step / grid).round() * grid;
                     }
                 }
             }
         }
+        stick_grip(world, &mut d, ctrl);
         if d.checked != Some((d.dist, d.off)) {
             d.checked = Some((d.dist, d.off));
             d.refused = refusal(world, &d);
         }
         if just_released || !pressed {
             world.resource_mut::<UiState>().grips.drag = None;
+            crate::stick::clear();
+            // the block refuses this as it stands: nothing to send, the reason stays in the status line
+            if let Some(why) = d.refused.clone() {
+                world.resource_mut::<Actions>().last_ui = Some(why);
+                return true;
+            }
             let brush = Some(d.brush);
+            let dist = d.fine.unwrap_or(d.dist as f64);
+            let moved = if d.fine.is_some() { dist.abs() > 1e-3 } else { dist.abs() >= 0.5 };
+            let s = d.fine_off.unwrap_or_else(|| to_source(d.off).map(|v| v.round() as f64));
+            let shifted = s.iter().any(|v| v.abs() > 1e-3);
             let req = match d.grip.kind {
-                Kind::Face(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "face_move".into(), brush, side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
-                Kind::Stretch(side) if d.dist.abs() >= 0.5 => Some(BrushReq { op: "stretch".into(), side: Some(side), dist: Some(d.dist as f64), ..Default::default() }),
-                Kind::Corner(_) | Kind::Edge(..) if d.off.length() >= 0.5 => {
-                    let s = to_source(d.off);
-                    let to = d.grip.src.iter().map(|p| [p[0] + s[0].round() as f64, p[1] + s[1].round() as f64, p[2] + s[2].round() as f64]).collect();
+                Kind::Face(side) if moved => Some(BrushReq { op: "face_move".into(), brush, side: Some(side), dist: Some(dist), ..Default::default() }),
+                Kind::Stretch(side) if moved => Some(BrushReq { op: "stretch".into(), side: Some(side), dist: Some(dist), ..Default::default() }),
+                Kind::Corner(_) | Kind::Edge(..) if shifted => {
+                    let to = d.grip.src.iter().map(|p| [p[0] + s[0], p[1] + s[1], p[2] + s[2]]).collect();
                     Some(BrushReq { op: "corners_move".into(), brush, from: Some(d.grip.src.clone()), to: Some(to), ..Default::default() })
                 }
                 _ => None,
@@ -337,6 +356,10 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
             .map(|(g, _)| (brush, g.clone()))
     };
     let Some((Some(brush), grip)) = hit else { return false };
+    if crate::collab::client::viewer(world) {
+        crate::collab::client::viewer_refusal(world);
+        return true;
+    }
     let head_on = match (grip.kind, &cam) {
         (Kind::Face(_) | Kind::Stretch(_), Some((c, gt))) if grip.normal.dot(*r.direction).abs() > HEAD_ON => {
             // units per pixel at the face: a known span beside it, measured on screen
@@ -350,8 +373,90 @@ pub fn viewport(world: &mut World, corners_mode: bool, ray: Option<(Vec2, Ray3d)
     };
     // taken at the press: a quick hand is already a step further by the next frame
     let t0 = matches!(grip.kind, Kind::Face(_) | Kind::Stretch(_)).then(|| line_param(r, grip.center, grip.normal)).flatten();
-    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0, up: alt, head_on, refused: None, checked: None });
+    world.resource_mut::<UiState>().grips.drag = Some(GripDrag { brush, grip, dist: 0.0, off: Vec3::ZERO, base: Vec3::ZERO, anchor: None, t0, up: alt, head_on, refused: None, checked: None, fine: None, fine_off: None, free_dist: 0.0, free_off: Vec3::ZERO });
     true
+}
+
+/// Lays the pulled side or the dragged corner on a neighbour's face, its level or the ground when it comes
+/// within a few pixels; only a side square to an axis catches.
+fn stick_grip(world: &mut World, d: &mut GripDrag, ctrl: bool) {
+    d.fine = None;
+    d.fine_off = None;
+    if !crate::stick::on(world, ctrl) {
+        crate::stick::clear();
+        return;
+    }
+    let stretch = matches!(d.grip.kind, Kind::Stretch(_));
+    let skip: std::collections::HashSet<u64> = if stretch { world.resource::<BrushSel>().ids.iter().copied().collect() } else { [d.brush].into() };
+    let Some(reach) = crate::stick::reach_in(world, d.grip.center) else { return };
+    let b = world.resource::<crate::brushes::Brushes>();
+    match d.grip.kind {
+        Kind::Face(_) | Kind::Stretch(_) => {
+            let n = to_source(d.grip.normal);
+            let Some(k) = (0..3).find(|k| n[*k].abs() > 1.0 - 1e-6) else {
+                crate::stick::clear();
+                return;
+            };
+            // a press that has not moved yet must not pull the side onto a wall
+            if d.dist.abs() < 0.5 && d.free_dist.abs() < 0.5 {
+                crate::stick::clear();
+                return;
+            }
+            let up = n[k] > 0.0;
+            let sign = if up { 1.0 } else { -1.0 };
+            let bx = if stretch { b.bounds(&skip.iter().copied().collect()) } else { b.info.get(&d.brush).map(|i| (i.geo.lo, i.geo.hi)) };
+            let Some((mut lo, mut hi)) = bx else { return };
+            // a convex block's side facing straight along an axis is its extent that way
+            let plane = if up { hi[k] } else { lo[k] };
+            // looked for from where the pointer is, so a neighbour is caught whatever the step
+            let face = plane + sign * (d.free_dist as f64).round();
+            if up {
+                hi[k] = face;
+            } else {
+                lo[k] = face;
+            }
+            let mut sides = [[false; 2]; 3];
+            sides[k][up as usize] = true;
+            let planes = crate::stick::around(b, lo, hi, &skip);
+            let ground = (k == 2 && !up).then(|| b.ground_z((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, lo[2] + reach.max(8.0), reach.max(64.0), &skip)).flatten();
+            let (by, caught) = crate::stick::snap(&planes, lo, hi, sides, reach, ground);
+            if up {
+                hi[k] += by[k];
+            } else {
+                lo[k] += by[k];
+            }
+            if !caught.is_empty() {
+                let fine = (face + by[k] - plane) * sign;
+                d.fine = Some(fine);
+                d.dist = fine as f32;
+            }
+            crate::stick::show(caught, lo, hi);
+        }
+        _ => {
+            let Some(p0) = d.grip.src.first().copied() else { return };
+            let stepped = to_source(d.off).map(|v| v.round() as f64);
+            if stepped == [0.0; 3] && d.free_off.length() < 0.5 {
+                crate::stick::clear();
+                return;
+            }
+            let s = to_source(d.free_off).map(|v| v.round() as f64);
+            let p = [p0[0] + s[0], p0[1] + s[1], p0[2] + s[2]];
+            let mut sides = [[false; 2]; 3];
+            for k in if d.up { &[2][..] } else { &[0, 1][..] } {
+                sides[*k] = [true, true];
+            }
+            let planes = crate::stick::around(b, p, p, &skip);
+            let (by, caught) = crate::stick::snap(&planes, p, p, sides, reach, None);
+            let q = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { p[k] + by[k] } else { p0[k] + stepped[k] });
+            if !caught.is_empty() {
+                // an axis that caught nothing keeps its step
+                let fine = [0, 1, 2].map(|k| if caught.iter().any(|c| c.axis == k) { s[k] + by[k] } else { stepped[k] });
+                d.fine_off = Some(fine);
+                d.off = bevy(fine) - bevy([0.0; 3]);
+            }
+            crate::stick::show(caught, q, q);
+        }
+    }
 }
 
 /// What the brush would answer to the drag as it stands: the same test the change itself runs.
@@ -361,7 +466,7 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
         if d.dist.abs() < 0.5 {
             return None;
         }
-        return crate::brushes::stretch_plan(world, &ids, side, d.dist as f64).err().map(|e| e.replacen("Так не", "так не", 1));
+        return crate::brushes::stretch_plan(world, &ids, side, d.fine.unwrap_or(d.dist as f64)).err();
     }
     let text = world.resource::<Editor>().doc.solid(d.brush)?.to_string();
     match d.grip.kind {
@@ -369,21 +474,21 @@ fn refusal(world: &World, d: &GripDrag) -> Option<String> {
             if d.dist.abs() < 0.5 {
                 return None;
             }
-            crate::brushedit::move_face(&text, side, d.dist as f64).is_none().then(|| "грань так не встанет: блок вывернется или потеряет другую грань".to_string())
+            crate::refusal::face(&text, side, d.fine.unwrap_or(d.dist as f64)).map(str::to_string)
         }
         _ => {
             if d.off.length() < 0.5 {
                 return None;
             }
-            let s = to_source(d.off);
-            let to: Vec<[f64; 3]> = d.grip.src.iter().map(|p| [p[0] + s[0].round() as f64, p[1] + s[1].round() as f64, p[2] + s[2].round() as f64]).collect();
+            let s = d.fine_off.unwrap_or_else(|| to_source(d.off).map(|v| v.round() as f64));
+            let to: Vec<[f64; 3]> = d.grip.src.iter().map(|p| [p[0] + s[0], p[1] + s[1], p[2] + s[2]]).collect();
             let mut n = 0u64;
             crate::reshape::move_corners(&text, &d.grip.src, &to, || {
                 n += 1;
                 n
             })
             .err()
-            .map(|e| format!("так нельзя: {}", e.text()))
+            .map(|e| crate::refusal::corner(&e))
         }
     }
 }
@@ -442,7 +547,14 @@ pub fn paint(ctx: &egui::Context, g: &Grips, zoom: f32, view: egui::Rect) {
             };
             match &d.refused {
                 Some(why) => {
-                    painter.text(at, egui::Align2::RIGHT_BOTTOM, format!("{text}\n{why}"), egui::FontId::proportional(13.0), theme::WARN);
+                    // a whole sentence: wrapped, on a dark plate so it reads over any wall
+                    // over the bar beside the selection too, or the bar hides words of the reason
+                    let top = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("brush_grips_why"))).with_clip_rect(view);
+                    let g = top.layout(format!("{text}\n{why}"), egui::FontId::proportional(13.0), theme::WARN, 300.0);
+                    let r = egui::Rect::from_min_size(at - g.size(), g.size());
+                    let r = r.translate(egui::vec2((view.left() + 4.0 - r.left()).max(0.0), (view.top() + 4.0 - r.top()).max(0.0)));
+                    top.rect_filled(r.expand(4.0), 3.0, egui::Color32::from_black_alpha(220));
+                    top.galley(r.min, g, theme::WARN);
                 }
                 None => {
                     painter.text(at, egui::Align2::RIGHT_BOTTOM, text, egui::FontId::proportional(13.0), theme::ACCENT);

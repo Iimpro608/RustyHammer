@@ -64,9 +64,9 @@ def bounds(i):
 
 
 def type_height(e, h):
-    """The number on the brush card, typed."""
+    """The number on the brush card, typed in metres (h in units)."""
     e.click('brush:height', frames=4)
-    e.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': str(h)}, {'key': 'Enter'}, frames=8)
+    e.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': f'{h / 52.4934:.2f}'}, {'key': 'Enter'}, frames=8)
     e.settle(6)
     return e.call(cmd='brush', op='info')
 
@@ -161,7 +161,8 @@ try:
     e.call(cmd='brush', op='clear')
     e.settle(4)
     wt = ft + 128
-    a, b = px(e, (24, -141, ft + 60), (90, -120, wt))
+    # the wall's front beside the door: its top above the door is where the bar over the door stands
+    a, b = px(e, (24, -141, ft + 60), (90, -129, ft + 60))
     e.inp({'move': a}, {'wait': 3}, {'click': 'left'}, frames=8)
     e.inp({'move': b}, {'wait': 3}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, frames=8)
     e.settle(6)

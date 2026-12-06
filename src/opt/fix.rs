@@ -183,6 +183,10 @@ pub fn to_model(doc: &mut Doc, ids: &[u64]) -> Result<Vec<(u64, Option<String>, 
 }
 
 pub fn apply(world: &mut World, ids: &[u64]) -> Result<usize, String> {
+    crate::collab::client::allow_edit(world)?;
+    if crate::collab::client::waiting_for_ids(world) {
+        return Err(crate::collab::client::WAIT_IDS.into());
+    }
     let changes = {
         let mut ed = world.resource_mut::<Editor>();
         to_model(&mut ed.doc, ids)?

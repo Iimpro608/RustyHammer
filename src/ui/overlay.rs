@@ -147,6 +147,7 @@ pub fn draw_markers(
     sel: &Selection,
     set: &Settings,
     lib: Option<&Lib>,
+    game_light: bool,
 ) {
     u.overlay.hits.clear();
     u.overlay.badges.clear();
@@ -188,6 +189,12 @@ pub fn draw_markers(
             }
         }
         if !set.markers || dist > range {
+            continue;
+        }
+        // the game's light is the view of how the map looks: a helper point behind a wall or a roof would
+        // show through it as a grey disc there; one picked (from the list, by a frame) still shows, to see
+        // where it is
+        if game_light && u.occluded.contains(id) && !sel.ids.contains(id) {
             continue;
         }
         ms.push(M { id: *id, pos, dist });
@@ -321,13 +328,13 @@ pub fn hover_label(ctx: &egui::Context, u: &UiState, ed: &editor::Editor, cat: O
     };
     let mut text = title(ed, cat, first);
     if let Some(c) = cyc {
-        text = format!("{text}   ·   {} из {} — щелчок: следующее", c.cur + 1, c.ids.len());
+        text = format!("{text}   ·   {}", crate::cmds::fill(&format!("{} из {} — {{mouse:left}}: следующее", c.cur + 1, c.ids.len())));
     }
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "hover_label".into()));
     let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), TEXT);
     let extra = (more > 0).then(|| painter.layout_no_wrap(format!("+{more}"), egui::FontId::proportional(12.0), Color32::BLACK));
     let w = g.size().x + 34.0 + extra.as_ref().map(|x| x.size().x + 14.0).unwrap_or(0.0);
-    let r = Rect::from_min_size(cursor + vec2(16.0, 14.0), vec2(w, 24.0));
+    let r = Rect::from_min_size(theme::beside_cursor(cursor, vec2(w, 24.0), vec2(16.0, 14.0)), vec2(w, 24.0));
     painter.rect(r, 6, Color32::from_rgba_unmultiplied(22, 23, 26, 235), egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
     if let Some(e) = ed.doc.get(first) {
         let icon = names::icon_of(e.class(), e.get("model").is_some());
@@ -358,10 +365,13 @@ pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat:
     let pick = u.overlay.pick.as_ref()?;
     let mut chosen = None;
     let set = &u.icons;
-    let area = egui::Area::new(egui::Id::new("pick_list")).order(egui::Order::Foreground).interactable(armed).fixed_pos(pick.at + vec2(14.0, 10.0)).show(ctx, |ui| {
+    let view = theme::view_rect();
+    let area = egui::Area::new(egui::Id::new("pick_list")).order(egui::Order::Foreground).interactable(armed).fixed_pos(pick.at + vec2(14.0, 10.0)).constrain_to(view).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).inner_margin(6).show(ui, |ui| {
-            ui.set_max_width(360.0);
+            ui.set_max_width(360.0_f32.min(view.width() - 24.0).max(200.0));
             ui.label(theme::faint(format!("Здесь {} — выберите строку · ↑ ↓ или Tab · Enter — готово · Esc — закрыть", pick.ids.len())));
+            // the list is kept inside the view by moving it up, so it may take the view's height less its header
+            theme::fit_scroll(ui, "pick_list", ui.cursor().top() + view.height() - 60.0, |ui| {
             for (k, id) in pick.ids.iter().enumerate().take(24) {
                 let on = k == pick.cur;
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(240.0), 24.0), egui::Sense::click());
@@ -381,6 +391,7 @@ pub fn pick_list(ctx: &egui::Context, u: &mut UiState, ed: &editor::Editor, cat:
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
             }
+            });
             if pick.ids.len() > 24 {
                 ui.label(theme::faint(format!("и ещё {}", pick.ids.len() - 24)));
             }

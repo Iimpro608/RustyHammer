@@ -69,7 +69,9 @@ impl Measure {
     }
     fn limit(self) -> f64 {
         match self {
-            Measure::Seams | Measure::Faces | Measure::Brushes | Measure::Planes => 65_536.0,
+            Measure::Seams | Measure::Faces | Measure::Planes => 65_536.0,
+            // the compiler's 131 072 sides at six a block
+            Measure::Brushes => 21_845.0,
         }
     }
     fn what(self) -> &'static str {
@@ -209,6 +211,20 @@ fn open_cell() -> &'static Mutex<bool> {
 /// Opens the window (from «Ещё», the limits window or the command palette).
 pub fn open_window() {
     *open_cell().lock().unwrap() = true;
+}
+
+static MODELS_REQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opens the window on «Модели» (from the build window's line about models the build lost).
+pub fn open_models() {
+    MODELS_REQ.store(true, std::sync::atomic::Ordering::Relaxed);
+    open_window();
+}
+
+/// The window is on screen: the build window moves aside for it.
+pub fn shown() -> bool {
+    SHOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn add(app: &mut App) {
@@ -354,6 +370,18 @@ fn vbsp_record(dir: &std::path::Path, raw: &std::path::Path) -> Option<String> {
     let k = recs.iter().rposition(|r| r.1)?;
     let end = recs.get(k + 1).map_or(all.len(), |r| r.0);
     Some(all[recs[k].0..end].to_string())
+}
+
+/// Models the finished build at `bsp` could not load, for the build window; read off the main thread.
+pub fn lost_of(bsp: &std::path::Path) -> Vec<String> {
+    crate::bsp::Bsp::read(bsp).map(|b| lost_models(bsp, &placed_models(bsp, &b))).unwrap_or_default()
+}
+
+/// Water of the finished build at `bsp` that the game will not treat as water (`Bsp::dry_water`); the plain copy
+/// one folder up when the packed one has its lumps compressed. Read off the main thread.
+pub fn dry_water_of(bsp: &std::path::Path) -> Vec<([f32; 3], [f32; 3])> {
+    let raw = bsp.parent().filter(|d| d.ends_with("final")).and_then(|d| Some(d.parent()?.join(bsp.file_name()?)));
+    std::iter::once(bsp.to_path_buf()).chain(raw).find_map(|p| crate::bsp::Bsp::read(&p).ok().and_then(|b| b.dry_water())).unwrap_or_default()
 }
 
 /// Models the build that wrote `bsp` could not load: vbsp drops their static copies and still finishes. Only the
@@ -570,7 +598,11 @@ fn sub(p: &Piece, places: &[(String, [f32; 2])]) -> String {
 
 fn drive(world: &mut World) {
     if std::mem::take(&mut *open_cell().lock().unwrap()) {
-        world.resource_mut::<OptState>().open = true;
+        let mut st = world.resource_mut::<OptState>();
+        st.open = true;
+        if MODELS_REQ.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            st.models = true;
+        }
     }
     let (open, have, busy, mut want) = {
         let st = world.resource::<OptState>();
@@ -597,7 +629,7 @@ fn drive(world: &mut World) {
         let note = match r {
             Ok(n) => {
                 crate::wlog!("рельеф: проще {n} участков");
-                format!("Сделано: {} рельефа проще. Отменить — Ctrl+Z. Новые цифры будут после сборки.", crate::names::count(n, "участок", "участка", "участков"))
+                format!("Сделано: {} рельефа проще. Отменить — {}. Новые цифры будут после сборки.", crate::names::count(n, "участок", "участка", "участков"), crate::cmds::kt(crate::cmds::Cmd::Undo))
             }
             Err(e) => format!("Не сделано: {e}"),
         };
@@ -634,7 +666,7 @@ fn run_props(world: &mut World) {
         st.pnote = Some(match r {
             Ok(n) => {
                 crate::wlog!("модели: {} — {n}", k.title());
-                format!("Сделано: «{}» — {}. Отменить — Ctrl+Z.", k.title(), crate::names::count(n, "копия", "копии", "копий"))
+                format!("Сделано: «{}» — {}. Отменить — {}.", k.title(), crate::names::count(n, "копия", "копии", "копий"), crate::cmds::kt(crate::cmds::Cmd::Undo))
             }
             Err(e) => format!("Не сделано: {e}"),
         });
@@ -672,8 +704,9 @@ fn run_lod(world: &mut World) {
                 let m = l.made.as_ref().and_then(|r| r.as_ref().ok()).map(|m| m.model.clone()).unwrap_or_default();
                 crate::wlog!("LOD: {n} копий → {m}");
                 world.resource_mut::<OptState>().pnote = Some(format!(
-                    "Сделано: {} теперь с LOD ({m}). Отменить — Ctrl+Z; файл модели останется в «Ресурсах» среди неиспользуемых.",
-                    crate::names::count(n, "копия", "копии", "копий")
+                    "Сделано: {} теперь с LOD ({m}). Отменить — {}; файл модели останется в «Ресурсах» среди неиспользуемых.",
+                    crate::names::count(n, "копия", "копии", "копий"),
+                    crate::cmds::kt(crate::cmds::Cmd::Undo)
                 ));
                 keep = false;
             }
@@ -706,8 +739,9 @@ fn run_fix(world: &mut World) {
                 let mut st = world.resource_mut::<OptState>();
                 st.done.push(f.piece);
                 st.note = Some(format!(
-                    "Сделано: {} теперь отдельная модель. Отменить — Ctrl+Z. Новые цифры будут после сборки.",
-                    crate::names::count(n, "блок", "блока", "блоков")
+                    "Сделано: {} теперь отдельная модель. Отменить — {}. Новые цифры будут после сборки.",
+                    crate::names::count(n, "блок", "блока", "блоков"),
+                    crate::cmds::kt(crate::cmds::Cmd::Undo)
                 ));
                 keep = false;
             }
@@ -904,7 +938,8 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
         let more = if lost.len() > 4 { format!(" и ещё {}", lost.len() - 4) } else { String::new() };
         let r = ui.label(
             egui::RichText::new(format!(
-                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Проверьте, что файлы этих моделей лежат в «Ресурсах» проекта, и соберите карту ещё раз. Не помогло — верните прежние модели (Ctrl+Z)."
+                "В последней сборке компилятор не нашёл файлы моделей: {names}{more}. Их копий в собранной карте нет — в игре они не появятся. Проверьте, что файлы этих моделей лежат в «Ресурсах» проекта, и соберите карту ещё раз. Не помогло — верните прежние модели ({}).",
+                crate::cmds::kt(crate::cmds::Cmd::Undo)
             ))
             .size(13.0)
             .color(theme::WARN),
@@ -945,7 +980,7 @@ fn models_ui(ui: &mut egui::Ui, st: &mut OptState, actions: &mut crate::actions:
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
                         theme::mark(ui.ctx(), format!("opt:prop:{}:apply", kind.code()), b.rect);
-                        if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                        if b.on_hover_text(crate::cmds::fill("Одним шагом; отменить — {key:edit.undo}")).clicked() {
                             apply = Some(*kind);
                         }
                         let b = ui.add_enabled(!ids.is_empty(), egui::Button::new(egui::RichText::new("Показать").size(13.5)).min_size(egui::vec2(92.0, 30.0)));
@@ -1099,7 +1134,7 @@ fn lod_panel(ui: &mut egui::Ui, l: &lod::Lod, tex: &mut std::collections::HashMa
             }
             let b = ui.add_enabled(made && !busy, egui::Button::new(egui::RichText::new("Поставить на карту").size(13.5)).min_size(egui::vec2(150.0, 32.0)));
             theme::mark(ui.ctx(), "opt:lod:apply", b.rect);
-            if b.on_hover_text("Положить модель в «Ресурсы» и перевести на неё все копии одним шагом; Ctrl+Z вернёт как было").clicked() {
+            if b.on_hover_text(crate::cmds::fill("Положить модель в «Ресурсы» и перевести на неё все копии одним шагом; {key:edit.undo} вернёт как было")).clicked() {
                 *cmd = Some(Some(FixCmd::Apply));
             }
             let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
@@ -1188,6 +1223,21 @@ fn pct_ru(p: f64) -> String {
     if p < 0.1 { "меньше 0,1 %".into() } else { format!("{p:.1} %").replace('.', ",") }
 }
 
+/// The panel's first line from a build's report: (heavy, the answer). Heavy from half the engine limit on.
+pub fn plain_of(rep: &Report) -> (bool, String) {
+    let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
+    let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let pct = v / m.limit() * 100.0;
+    if pct < 50.0 {
+        return (false, format!("Карта лёгкая: швы {:.0} %, грани {:.0} % предела движка", rep.tj_lump as f64 / 655.36, rep.faces as f64 / 655.36));
+    }
+    let top = rep.pieces.iter().max_by(|a, b| m.of(a).total_cmp(&m.of(b)));
+    match top {
+        Some(p) => (true, format!("Тяжело вот здесь: «{}» — {} занято на {pct:.0} %", title(p), m.title().to_lowercase())),
+        None => (true, format!("Тяжело: {} занято на {pct:.0} % предела движка", m.title().to_lowercase())),
+    }
+}
+
 pub fn verdict_text(rep: &Report) -> String {
     let shares = [(Measure::Seams, rep.tj_lump as f64), (Measure::Faces, rep.faces as f64)];
     let (m, v) = shares.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
@@ -1200,13 +1250,16 @@ pub fn verdict_text(rep: &Report) -> String {
             rep.faces as f64 / 655.36
         );
     }
-    let mut s = format!("Больше всего занято: {} — {pct:.0} % предела движка.", m.title().to_lowercase());
+    // each sentence goes through the dictionary on its own: glued together they match no key, and the split
+    // at paint time cuts the keys' own dots and spaces off
+    use crate::lang::tr;
+    let mut s = tr(&format!("Больше всего занято: {} — {pct:.0} % предела движка.", m.title().to_lowercase())).into_owned();
     if let Some((_, p)) = top {
-        s += &format!(" Больше всех берёт «{}» — {} %.", title(p), format!("{:.1}", m.of(p) / m.limit() * 100.0).replace('.', ","));
+        s += &tr(&format!(" Больше всех берёт «{}» — {} %.", title(p), format!("{:.1}", m.of(p) / m.limit() * 100.0).replace('.', ",")));
         if m == Measure::Seams && p.world < p.solids.len() {
-            s += " Кнопка «Облегчить» в его строке уберёт эти швы из предела.";
+            s += &tr(" Кнопка «Облегчить» в его строке уберёт эти швы из предела.");
         } else if p.world * 2 > p.cost.brushes {
-            s += " Это мировые блоки: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.";
+            s += &tr(" Это мировые блоки: они держат карту замкнутой и закрывают вид за собой, поэтому одной кнопкой их не переделать.");
         }
     }
     s
@@ -1245,7 +1298,7 @@ fn main_ui(ui: &mut egui::Ui, st: &mut OptState, _brushes: usize) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let b = ui.add(egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(104.0, 30.0)));
                 theme::mark(ui.ctx(), "opt:disp:apply", b.rect);
-                if b.on_hover_text("Одним шагом; отменить — Ctrl+Z").clicked() {
+                if b.on_hover_text(crate::cmds::fill("Одним шагом; отменить — {key:edit.undo}")).clicked() {
                     st.disp_cmd = true;
                 }
             });
@@ -1310,7 +1363,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
             }
             let b = ui.add_enabled(ready.is_ok() && !f.ids.is_empty(), egui::Button::new(egui::RichText::new("Применить").size(13.5)).min_size(egui::vec2(110.0, 32.0)));
             theme::mark(ui.ctx(), "opt:fix:apply", b.rect);
-            if b.on_hover_text("Одним шагом; Ctrl+Z вернёт как было").clicked() {
+            if b.on_hover_text(crate::cmds::fill("Одним шагом; {key:edit.undo} вернёт как было")).clicked() {
                 *cmd = Some(Some(FixCmd::Apply));
             }
             let b = ui.add(egui::Button::new(egui::RichText::new("Отмена").size(13.5)).min_size(egui::vec2(90.0, 32.0)));
@@ -1374,6 +1427,7 @@ fn fix_panel(ui: &mut egui::Ui, f: &fix::Fix, rev: u64, cmd: &mut Option<Option<
 }
 
 fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actions: ResMut<crate::actions::Actions>, ed: Option<Res<Editor>>) -> Result {
+    SHOWN.store(st.open, std::sync::atomic::Ordering::Relaxed);
     if !st.open {
         return Ok(());
     }
@@ -1381,7 +1435,9 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<OptState>, mut actio
     let mut open = st.open;
     let brushes = ed.as_ref().map(|e| e.doc.solids().count()).unwrap_or(0);
     let rev = ed.as_ref().map(|e| e.revision).unwrap_or(0);
-    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_width(560.0).default_height(620.0).resizable(true).show(&ctx, |ui| {
+    // the left of the 3D view: the build window keeps its bottom right while this one is open
+    let at = theme::view_rect().left_top() + egui::vec2(16.0, 16.0);
+    let resp = egui::Window::new("Что тяжёлое").id(egui::Id::new("opt_heavy")).constrain_to(theme::work_rect()).open(&mut open).default_pos(at).default_size(theme::fit_size([560.0, 620.0])).resizable(true).show(&ctx, |ui| {
         let st = &mut *st;
         ui.horizontal(|ui| {
             for (on, name, code) in [(false, "Блоки и швы", "brushes"), (true, "Модели", "models")] {
@@ -1606,7 +1662,7 @@ pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
         return summary::op(world, &req.op);
     }
     if req.op.starts_with("nav") {
-        return nav::op(world, &req.op, req.path);
+        return nav::op(world, &req.op, req.path, req.index);
     }
     if req.op.starts_with("fade") {
         return fade::op(world, &req.op, req.index);

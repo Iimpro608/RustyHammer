@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
-use super::{Tool, UiState, theme};
+use super::{Tool, UiState, prop, theme};
 use crate::actions::{Action, Actions};
 use crate::decal::{self, DecalReq, Quad};
 use crate::editor::{Editor, Selection, ViewState};
@@ -31,6 +31,15 @@ pub struct DecalUi {
     sel_key: Option<(u64, u64)>,
     pub last: Option<String>,
     preview: Option<[V3; 4]>,
+    /// The «Окна» shelf is shown above the pictures.
+    pub shelf: bool,
+}
+
+impl DecalUi {
+    /// A picture being laid or sized under the left button, or turned by its knob.
+    pub fn held(&self) -> bool {
+        self.drag.is_some() || self.turn.is_some()
+    }
 }
 
 #[derive(Clone)]
@@ -164,7 +173,7 @@ fn press(world: &mut World, o: V3, d: V3) {
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
     refresh_sel(world);
-    if buttons.just_pressed(MouseButton::Right) {
+    if super::flyhold::cancels(world) {
         let mut u = world.resource_mut::<UiState>();
         if u.decal.drag.is_some() || u.decal.turn.is_some() {
             u.decal.drag = None;
@@ -301,21 +310,82 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         _ => return,
     };
     let zoom = u.zoom.max(0.1);
-    let at = egui::pos2(c.x / zoom + 18.0, c.y / zoom + 20.0);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("decal_hint")));
-    let g = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), theme::TEXT);
-    let r = egui::Rect::from_min_size(at, g.size()).expand(5.0);
-    painter.rect_filled(r, 4.0, egui::Color32::from_black_alpha(190));
-    painter.galley(at, g, theme::TEXT);
+    theme::cursor_hint(ctx, "decal_hint", egui::pos2(c.x / zoom, c.y / zoom), text, theme::TEXT, "decal:hint");
 }
 
 fn short(m: &str) -> &str {
     m.rsplit('/').next().unwrap_or(m)
 }
 
+fn push_json(actions: &mut Actions, v: serde_json::Value) {
+    if let Ok(a) = serde_json::from_value::<Action>(v) {
+        actions.push(a);
+    }
+}
+
+/// «Окна»: window pictures drawn by the editor and one's own pictures made «для наклейки или окна».
+fn shelf(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &Arc<crate::vfs::Vfs>, actions: &mut Actions) {
+    ui.horizontal(|ui| {
+        let r = ui.selectable_label(u.decal.shelf, "Окна и свои картинки");
+        theme::mark(ui.ctx(), "decal:shelf", r.rect);
+        if r.on_hover_text("Окно на стене без проёма: дом не рисует комнату за ним — это быстрее в игре").clicked() {
+            u.decal.shelf = !u.decal.shelf;
+            if u.decal.shelf {
+                push_json(actions, serde_json::json!({"cmd": "assets", "op": "windows"}));
+            }
+        }
+        let b = ui.button("Своя картинка…").on_hover_text("PNG или JPG с диска станет наклейкой: окно, вывеска, пятно. Картинку можно и перетащить в окно редактора.");
+        theme::mark(ui.ctx(), "decal:own_picture", b.rect);
+        if b.clicked() {
+            crate::content::shared().sticker_next = true;
+            push_json(actions, serde_json::json!({"cmd": "assets", "op": "pick_picture"}));
+        }
+        let b = ui.button("Вставить из буфера").on_hover_text(crate::cmds::fill("Картинка, скопированная в браузере, снимок экрана или файл картинки из папки станет наклейкой. То же — {key:edit.paste}"));
+        theme::mark(ui.ctx(), "decal:paste_picture", b.rect);
+        if b.clicked() {
+            push_json(actions, serde_json::json!({"cmd": "assets", "op": "paste_picture", "sticker": true}));
+        }
+    });
+    if !u.decal.shelf {
+        return;
+    }
+    let mine: Vec<String> = u.decal.all.iter().filter(|m| m.starts_with("overlays/mytex_") || vfs.library_pack(&format!("materials/{m}.vmt")).is_some()).cloned().collect();
+    if mine.is_empty() {
+        ui.label(theme::dim("Рисую окна…"));
+        return;
+    }
+    let cur = u.decal.material.clone();
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        for m in &mine {
+            ui.vertical(|ui| {
+                ui.set_width(64.0);
+                let tex = f.thumb(ui.ctx(), vfs, m);
+                let title = crate::content::material_title(m).unwrap_or_else(|| short(m).to_string());
+                let r = crate::faces::swatch(ui, tex, 64.0).on_hover_text(format!("{title}\n{m}"));
+                if *m == cur {
+                    ui.painter().rect_stroke(r.rect.expand(1.0), 3.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Outside);
+                }
+                theme::mark(ui.ctx(), format!("decal:shelf:{m}"), r.rect);
+                ui.add(egui::Label::new(theme::faint(title)).truncate());
+                if super::cutout::taken(&r) {
+                    chosen = Some(m.clone());
+                }
+            });
+        }
+    });
+    if let Some(m) = chosen {
+        if let Some(id) = u.decal.sel.as_ref().map(|s| s.id) {
+            actions.push(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(id), material: Some(m.clone()), ..Default::default() }));
+        }
+        u.decal.material = m;
+    }
+}
+
 /// The card: the chosen picture's size and turn, and the pictures to choose from.
 pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vfs: &Arc<crate::vfs::Vfs>, actions: &mut Actions) {
-    let rev = crate::content::rev();
+    let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
     if u.decal.all_rev != Some(rev) {
         u.decal.all = decal::materials(vfs);
         u.decal.all_rev = Some(rev);
@@ -323,62 +393,63 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, f: &mut crate::faces::FaceUi, vf
             u.decal.material = u.decal.all.first().cloned().unwrap_or_default();
         }
     }
-    let frame = egui::Frame::new().fill(theme::SURFACE).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8));
+    let frame = prop::frame();
     frame.show(ui, |ui| {
-        theme::section(ui, "Наклейка");
-        ui.label(theme::dim("Выберите картинку и щёлкните по стене, полу или земле. Потяните, не отпуская, — размер. Кружок над выбранной наклейкой поворачивает её."));
+        ui.set_width(ui.available_width());
+        prop::title(ui, "Наклейка");
+        prop::note(ui, "Выберите картинку и нажмите {mouse:left} по стене, полу или земле. Не отпуская, потяните — так задаётся размер. Кружок над выбранной наклейкой поворачивает её.");
         if let Some(s) = u.decal.sel.clone() {
-            ui.add_space(4.0);
-            ui.label(format!("Выбрана: {}", short(&s.q.material)));
+            prop::section(ui, &format!("Выбрана: {}", short(&s.q.material)));
             if s.lost {
-                ui.colored_label(theme::WARN, "Стены или пола под ней больше нет — в игре её не будет.");
-                let r = ui.button("Прикрепить заново");
-                theme::mark(ui.ctx(), "decal:reattach", r.rect);
-                if r.clicked() {
-                    actions.push(Action::Decal(DecalReq { op: "reattach".into(), overlay: Some(s.id), ..Default::default() }));
-                }
+                prop::warn(ui, "Стены или пола под ней больше нет — в игре её не будет.");
+                prop::buttons(ui, |ui| {
+                    let r = ui.button("Прикрепить заново");
+                    theme::mark(ui.ctx(), "decal:reattach", r.rect);
+                    if r.clicked() {
+                        actions.push(Action::Decal(DecalReq { op: "reattach".into(), overlay: Some(s.id), ..Default::default() }));
+                    }
+                });
             }
             let [w, h] = s.q.half();
             let k = crate::tools::UNITS_PER_M as f64;
             let (mut wm, mut hm, mut a) = (2.0 * w / k, 2.0 * h / k, s.q.angle().round());
             let mut size: Option<[f64; 2]> = None;
             let mut turn: Option<f64> = None;
-            egui::Grid::new("decal_sel").num_columns(2).spacing([10.0, 3.0]).show(ui, |ui| {
-                ui.label("Ширина");
-                let r = ui.add(egui::DragValue::new(&mut wm).range(0.08..=39.0).speed(0.01).suffix(" м").max_decimals(2));
-                theme::mark(ui.ctx(), "decal:width", r.rect);
-                if r.drag_started() {
+            let (id, owner) = (s.id, super::typing::Owner::Ent(s.id));
+            let resize = move |half: [f64; 2]| Some(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(id), size: Some(half), ..Default::default() }));
+            prop::row(ui, "Ширина", "", |ui| {
+                let t = prop::typed_field(ui, "decal:width", owner, &mut wm, 0.08..=39.0, 0.01, 2, " м", move |x| resize([x * k / 2.0, h * (x * k / 2.0) / w.max(0.01)]));
+                if t.resp.drag_started() {
                     u.decal.stroke += 1;
                 }
-                if r.changed() {
+                if !t.typing && t.resp.changed() {
                     size = Some([wm * k / 2.0, h * (wm * k / 2.0) / w.max(0.01)]);
                 }
-                ui.end_row();
-                ui.label("Высота");
-                let r = ui.add(egui::DragValue::new(&mut hm).range(0.08..=39.0).speed(0.01).suffix(" м").max_decimals(2));
-                theme::mark(ui.ctx(), "decal:height", r.rect);
-                if r.drag_started() {
+            });
+            prop::row(ui, "Высота", "", |ui| {
+                let t = prop::typed_field(ui, "decal:height", owner, &mut hm, 0.08..=39.0, 0.01, 2, " м", move |x| resize([w, x * k / 2.0]));
+                if t.resp.drag_started() {
                     u.decal.stroke += 1;
                 }
-                if r.changed() {
+                if !t.typing && t.resp.changed() {
                     size = Some([w, hm * k / 2.0]);
                 }
-                ui.end_row();
-                ui.label("Поворот");
-                let r = ui.add(egui::Slider::new(&mut a, -180.0..=180.0).step_by(1.0).suffix("°"));
-                theme::mark(ui.ctx(), "decal:angle", r.rect);
+            });
+            prop::row(ui, "Поворот", "", |ui| {
+                let r = prop::slider(ui, "decal:angle", &mut a, -180.0..=180.0, 1.0, "°");
                 if r.drag_started() {
                     u.decal.stroke += 1;
                 }
                 if r.changed() {
                     turn = Some(a);
                 }
-                ui.end_row();
             });
             if size.is_some() || turn.is_some() {
                 actions.push(Action::Decal(DecalReq { op: "shape".into(), overlay: Some(s.id), size, angle: turn, stroke: Some(u.decal.stroke), ..Default::default() }));
             }
         }
+        prop::section(ui, "Картинка");
+        shelf(ui, u, f, vfs, actions);
         ui.add_space(6.0);
         let r = ui.add(egui::TextEdit::singleline(&mut u.decal.query).hint_text("Поиск картинки").desired_width(f32::INFINITY));
         theme::mark(ui.ctx(), "decal:search", r.rect);

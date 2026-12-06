@@ -4,7 +4,6 @@ the other wing then refuses a second roof; a hip on an L is refused with the rea
 picks which wing runs through; a flat roof covers an L too; parts stand on each other; save and reopen.
 usage: h10_lroof.py [scale]; leaves maps/h10_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 

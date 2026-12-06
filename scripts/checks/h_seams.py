@@ -4,7 +4,6 @@ must raise the estimate by their expected cost and turn the line into a warning;
 The limits window's primindices row carries the same estimate.
 usage: h_seams.py   (run h_cost.py first)"""
 import os, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 
 CD = W + '/cost'

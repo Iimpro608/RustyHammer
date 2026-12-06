@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
 
+use super::prop;
 use super::theme::{self, TEXT};
 use super::{Tool, UiState};
 use crate::brushes::Brushes;
@@ -112,8 +113,8 @@ pub fn hover(world: &mut World) {
     let pos = world.resource::<crate::input::Pointer>().pos;
     let (tool_ok, over_ui) = {
         let u = world.resource::<UiState>();
-        // a drag has its own readout by the cursor
-        (matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) && u.drag.is_none(), u.over_ui)
+        // a drag has its own readout by the cursor; while drawing build areas their handles have theirs
+        (matches!(u.tool, Tool::Select | Tool::Move | Tool::Rotate) && u.drag.is_none() && u.frame.over.is_none() && u.area_tool.is_none(), u.over_ui)
     };
     let Some(pos) = pos.filter(|_| tool_ok && !over_ui) else {
         let mut h = world.resource_mut::<SurfaceHover>();
@@ -190,7 +191,10 @@ pub fn label(
             let cp = egui::pos2(c.x / u.zoom, c.y / u.zoom);
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "wheel_said".into()));
             let g = painter.layout_no_wrap(said.clone(), egui::FontId::proportional(15.0), theme::ACCENT);
-            let r = egui::Rect::from_min_size(cp + egui::vec2(18.0, -34.0), g.size() + egui::vec2(16.0, 8.0));
+            let size = g.size() + egui::vec2(16.0, 8.0);
+            let v = theme::view_rect();
+            let at = cp + egui::vec2(18.0, -34.0);
+            let r = egui::Rect::from_min_size(egui::pos2(at.x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), at.y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0)), size);
             painter.rect(r, 6, theme::OVER_VIEW, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
             painter.galley(r.min + egui::vec2(8.0, 4.0), g, theme::ACCENT);
             theme::mark(&ctx, "terrain:wheel_said", r);
@@ -200,8 +204,9 @@ pub fn label(
     if let (true, Some(c)) = (shapes.leading(), u.cursor) {
         let cp = egui::pos2(c.x / u.zoom, c.y / u.zoom);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "ditch_hint".into()));
-        let g = painter.layout_no_wrap("Отпустите — выкопать · ПКМ или Esc — отмена".into(), egui::FontId::proportional(14.0), TEXT);
-        let r = egui::Rect::from_min_size(cp + egui::vec2(18.0, 16.0), g.size() + egui::vec2(16.0, 8.0));
+        let g = painter.layout(crate::cmds::fill("Отпустите — выкопать · {mouse:right} или Esc — отмена"), egui::FontId::proportional(14.0), TEXT, theme::hint_wrap());
+        let size = g.size() + egui::vec2(16.0, 8.0);
+        let r = egui::Rect::from_min_size(theme::beside_cursor(cp, size, egui::vec2(18.0, 16.0)), size);
         painter.rect(r, 6, egui::Color32::from_rgba_unmultiplied(22, 23, 26, 235), egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
         painter.galley(r.min + egui::vec2(8.0, 4.0), g, TEXT);
         theme::mark(&ctx, "terrain:ditch_hint", r);
@@ -219,7 +224,7 @@ pub fn label(
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, "surface_label".into()));
     let g = painter.layout_no_wrap(s.text.clone(), egui::FontId::proportional(13.0), TEXT);
     let w = g.size().x + 34.0;
-    let r = egui::Rect::from_min_size(cp + egui::vec2(16.0, 14.0), egui::vec2(w, 24.0));
+    let r = egui::Rect::from_min_size(theme::beside_cursor(cp, egui::vec2(w, 24.0), egui::vec2(16.0, 14.0)), egui::vec2(w, 24.0));
     painter.rect(r, 6, theme::OVER_VIEW, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
     icons::paint(&painter, egui::Rect::from_center_size(r.left_center() + egui::vec2(14.0, 0.0), egui::vec2(14.0, 14.0)), s.kind.icon(), kind_tint(s.kind), &u.icons);
     painter.galley(r.left_center() + egui::vec2(26.0, -g.size().y / 2.0), g, TEXT);
@@ -230,84 +235,82 @@ pub fn label(
     Ok(())
 }
 
+/// The brushes of «Рельеф» in the three things they do.
+const BRUSH_GROUPS: [(&str, &[crate::sculpt::Brush]); 3] = {
+    use crate::sculpt::Brush::*;
+    [("Лепить", &[Raise, Lower, Smooth, Blur, Flatten, Plateau, Noise, Erode]), ("Формы", &[Ramp, Stamp, Trail]), ("Красить", &[Paint, Auto])]
+};
+
 /// The card of the «Рельеф» tool above the panel.
 pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::sculpt::Brush;
-    theme::section(ui, "Кисть «Рельеф»");
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for b in Brush::ALL {
-            let r = theme::chip(ui, &u.icons, None, b.label(), None, u.terrain.brush == b).on_hover_text(b.tip());
-            theme::mark(ui.ctx(), format!("terrain:brush:{}", b.code()), r.rect);
-            if r.clicked() {
-                u.terrain.brush = b;
+    prop::title(ui, "Кисть «Рельеф»");
+    for (name, list) in BRUSH_GROUPS {
+        prop::row(ui, name, "", |ui| {
+            let cells: Vec<prop::Cell> = list.iter().map(|b| prop::Cell::new(b.label(), format!("terrain:brush:{}", b.code())).tip(b.tip())).collect();
+            let cur = u.terrain.brush;
+            if let Some(k) = prop::grid(ui, &format!("brush_{name}"), &cells, &|i| list[i] == cur) {
+                u.terrain.brush = list[k];
             }
-        }
-    });
-    ui.add_space(4.0);
-    if u.terrain.brush == Brush::Ramp {
+        });
+    }
+    let b = u.terrain.brush;
+    prop::section(ui, b.label());
+    if b == Brush::Ramp {
         ramp_card(ui, u);
-    } else if u.terrain.brush == Brush::Trail {
+    } else if b == Brush::Trail {
         crate::trail::card(ui, &mut u.terrain);
     } else {
         brush_rows(ui, u);
     }
-    if u.terrain.brush == Brush::Stamp {
+    if b == Brush::Stamp {
         stamp_card(ui, u);
     }
-    if u.terrain.brush == Brush::Erode {
+    if b == Brush::Erode {
         crate::erosion::card(ui, &mut u.terrain);
     }
-    if u.terrain.brush == Brush::Paint {
-        ui.add_space(2.0);
+    if b == Brush::Paint {
         crate::paint::card(ui, &mut u.terrain);
     }
-    if u.terrain.brush == Brush::Auto {
-        ui.add_space(2.0);
+    if b == Brush::Auto {
         let planned = u.terrain.auto_planned;
         crate::autopaint::card(ui, &mut u.terrain, planned);
     }
     // without a palette (no blends on this map) the face's own two textures are the choice
-    if u.terrain.brush == Brush::Paint && u.terrain.swatches.is_empty() {
+    if b == Brush::Paint && u.terrain.swatches.is_empty() {
         match &u.terrain.pair {
-            Some((_, a, Some(b))) => {
-                let (a, b) = (crate::paint::name_of(a), crate::paint::name_of(b));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-                    let r = theme::chip(ui, &u.icons, None, &format!("к «{a}»"), None, !u.terrain.paint_second).on_hover_text("Красить первой текстурой участка");
-                    theme::mark(ui.ctx(), "terrain:paint:first", r.rect);
-                    if r.clicked() {
-                        u.terrain.paint_second = false;
-                    }
-                    let r = theme::chip(ui, &u.icons, None, &format!("к «{b}»"), None, u.terrain.paint_second).on_hover_text("Красить второй текстурой участка");
-                    theme::mark(ui.ctx(), "terrain:paint:second", r.rect);
-                    if r.clicked() {
-                        u.terrain.paint_second = true;
+            Some((_, a, Some(bb))) => {
+                let (a, bb) = (crate::paint::name_of(a), crate::paint::name_of(bb));
+                prop::row(ui, "Красить", "", |ui| {
+                    let cells = [prop::Cell::new(format!("«{a}»"), "terrain:paint:first").tip("Красить первой текстурой участка"), prop::Cell::new(format!("«{bb}»"), "terrain:paint:second").tip("Красить второй текстурой участка")];
+                    if let Some(k) = prop::choice(ui, "paint_pair", &cells, Some(u.terrain.paint_second as usize)) {
+                        u.terrain.paint_second = k == 1;
                     }
                 });
             }
             Some((_, a, None)) => {
-                ui.colored_label(theme::WARN, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
+                prop::warn_plain(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
             }
             None => {
-                ui.label(super::kb("Наведите кисть на землю — здесь появятся её две текстуры"));
+                prop::note(ui, "Наведите кисть на землю — здесь появятся её две текстуры");
             }
         }
     }
-    let r = ui.checkbox(&mut u.terrain.follow, "вещи идут за землёй").on_hover_text("То, что стояло на изменённой земле, поднимается и опускается вместе с ней");
-    theme::mark(ui.ctx(), "terrain:follow", r.rect);
-    ui.label(super::kb("Мазок — один шаг отмены · Shift — сгладить"));
-    ui.add_space(6.0);
-    let n = ui.button("Новый рельеф…").on_hover_text("Нарисовать прямоугольник новой земли, которую можно лепить");
-    theme::mark(ui.ctx(), "terrain:new", n.rect);
-    if n.clicked() {
-        u.terrain.create_terrain = true;
-    }
-    let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
-    theme::mark(ui.ctx(), "terrain:water", b.rect);
-    if b.clicked() {
-        u.terrain.create_water = true;
-    }
+    prop::section(ui, "Ещё");
+    prop::check(ui, "Вещи", "То, что стояло на изменённой земле, поднимается и опускается вместе с ней", "terrain:follow", &mut u.terrain.follow, "идут за землёй");
+    prop::note(ui, "Мазок — один шаг отмены · Shift — сгладить");
+    prop::buttons(ui, |ui| {
+        let n = ui.button("Новый рельеф…").on_hover_text("Нарисовать прямоугольник новой земли, которую можно лепить");
+        theme::mark(ui.ctx(), "terrain:new", n.rect);
+        if n.clicked() {
+            u.terrain.create_terrain = true;
+        }
+        let b = ui.button("Создать воду…").on_hover_text("Нарисовать озеро или пруд прямоугольником на земле");
+        theme::mark(ui.ctx(), "terrain:water", b.rect);
+        if b.clicked() {
+            u.terrain.create_water = true;
+        }
+    });
 }
 
 pub fn kind_tint(k: Kind) -> egui::Color32 {
@@ -321,15 +324,11 @@ pub fn kind_tint(k: Kind) -> egui::Color32 {
 fn brush_rows(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::sculpt::{Brush, RADIUS, STRENGTH};
     let stamp = u.terrain.brush == Brush::Stamp;
-    egui::Grid::new("terrain_brush").num_columns(2).spacing([10.0, 4.0]).show(ui, |ui| {
-        ui.label(super::kb(if stamp { "Размер" } else { "Радиус" }));
-        let r = ui.add(egui::DragValue::new(&mut u.terrain.radius).range(RADIUS).speed(4.0).suffix(" ед.")).on_hover_text("Колесо над картой");
-        theme::mark(ui.ctx(), "terrain:radius", r.rect);
-        ui.end_row();
-        ui.label(super::kb(if stamp { "Высота" } else { "Сила" }));
-        let r = ui.add(egui::Slider::new(&mut u.terrain.strength, STRENGTH).step_by(1.0)).on_hover_text("Shift+колесо над картой");
-        theme::mark(ui.ctx(), "terrain:strength", r.rect);
-        ui.end_row();
+    prop::row(ui, if stamp { "Размер" } else { "Радиус" }, "{mouse:wheel} над картой", |ui| {
+        prop::field(ui, "terrain:radius", &mut u.terrain.radius, *RADIUS.start()..=*RADIUS.end(), 4.0, prop::Unit::Units, true);
+    });
+    prop::row(ui, if stamp { "Высота" } else { "Сила" }, "Shift + {mouse:wheel} над картой", |ui| {
+        prop::slider(ui, "terrain:strength", &mut u.terrain.strength, *STRENGTH.start()..=*STRENGTH.end(), 1.0, "");
     });
     if stamp || matches!(u.terrain.brush, Brush::Auto | Brush::Erode) {
         return;
@@ -342,13 +341,13 @@ fn brush_rows(ui: &mut egui::Ui, u: &mut UiState) {
 }
 
 /// A small picture tile with a frame; returns the click.
-fn tile(ui: &mut egui::Ui, mark: String, on: bool, tip: &str, draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32)) -> bool {
-    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 30.0), egui::Sense::click());
+fn tile(ui: &mut egui::Ui, w: f32, mark: String, on: bool, tip: &str, draw: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32)) -> bool {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
     let p = ui.painter();
-    p.rect_filled(r, 4.0, theme::BG);
+    p.rect_filled(r, 4.0, if on { theme::ACCENT_BG } else { theme::BG });
     let ink = if on { theme::ACCENT } else { theme::TEXT };
     draw(p, r.shrink(5.0), ink);
-    let edge = if on { egui::Stroke::new(2.0, theme::ACCENT) } else { egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }) };
+    let edge = if on { egui::Stroke::new(1.5, theme::ACCENT) } else { egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }) };
     p.rect_stroke(r, 4.0, edge, egui::StrokeKind::Inside);
     for m in mark.split(' ') {
         theme::mark(ui.ctx(), m.to_string(), r);
@@ -356,148 +355,163 @@ fn tile(ui: &mut egui::Ui, mark: String, on: bool, tip: &str, draw: impl FnOnce(
     resp.on_hover_text(tip).clicked()
 }
 
+/// Width of each of `n` picture tiles across the value column, at most 44.
+fn tile_w(ui: &egui::Ui, n: usize) -> f32 {
+    ((ui.available_width() - (n - 1) as f32 * prop::GAP) / n as f32).floor().min(44.0)
+}
+
 fn falloff_row(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::sculpt::{Brush, Falloff};
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        ui.add_sized([46.0, 30.0], egui::Label::new(super::kb("Край")));
-        for f in Falloff::ALL {
-            let on = u.terrain.falloff == f;
-            // the paint brush's soft and hard edge are two of these
-            let also = match (u.terrain.brush == Brush::Paint, f) {
-                (true, Falloff::Smooth) => " paint:soft",
-                (true, Falloff::Flat) => " paint:hard",
-                _ => "",
-            };
-            let click = tile(ui, format!("terrain:falloff:{}{also}", f.code()), on, f.label(), |p, r, ink| {
-                // the brush's profile: strength across the circle, centre in the middle
-                let n = 24;
-                let mut pts = vec![r.left_bottom()];
-                for k in 0..=n {
-                    let x = k as f32 / n as f32;
-                    let w = f.w(((x - 0.5).abs() * 2.0) as f64) as f32;
-                    pts.push(egui::pos2(r.left() + x * r.width(), r.bottom() - w * r.height()));
+    prop::row(ui, "Край", "Как кисть слабеет от середины к краю", |ui| {
+        let w = tile_w(ui, Falloff::ALL.len());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = prop::GAP;
+            for f in Falloff::ALL {
+                let on = u.terrain.falloff == f;
+                // the paint brush's soft and hard edge are two of these
+                let also = match (u.terrain.brush == Brush::Paint, f) {
+                    (true, Falloff::Smooth) => " paint:soft",
+                    (true, Falloff::Flat) => " paint:hard",
+                    _ => "",
+                };
+                let click = tile(ui, w, format!("terrain:falloff:{}{also}", f.code()), on, f.label(), |p, r, ink| {
+                    // the brush's profile: strength across the circle, centre in the middle
+                    let n = 24;
+                    let mut pts = vec![r.left_bottom()];
+                    for k in 0..=n {
+                        let x = k as f32 / n as f32;
+                        let w = f.w(((x - 0.5).abs() * 2.0) as f64) as f32;
+                        pts.push(egui::pos2(r.left() + x * r.width(), r.bottom() - w * r.height()));
+                    }
+                    pts.push(r.right_bottom());
+                    // the peaks are concave, so the fill is a mesh of columns and the edge single segments:
+                    // a polygon or a joined path of them spills a line out of the tile
+                    let fill = ink.gamma_multiply(0.35);
+                    let mut mesh = egui::Mesh::default();
+                    for q in &pts[1..pts.len() - 1] {
+                        mesh.colored_vertex(egui::pos2(q.x, r.bottom()), fill);
+                        mesh.colored_vertex(*q, fill);
+                    }
+                    for k in 0..(pts.len() - 3) as u32 {
+                        let a = 2 * k;
+                        mesh.add_triangle(a, a + 1, a + 3);
+                        mesh.add_triangle(a, a + 3, a + 2);
+                    }
+                    p.add(egui::Shape::mesh(mesh));
+                    for s in pts[1..pts.len() - 1].windows(2) {
+                        p.line_segment([s[0], s[1]], egui::Stroke::new(1.5, ink));
+                    }
+                });
+                if click {
+                    u.terrain.falloff = f;
+                    u.terrain.hard = f == Falloff::Flat;
                 }
-                pts.push(r.right_bottom());
-                p.add(egui::Shape::convex_polygon(pts.clone(), ink.gamma_multiply(0.35), egui::Stroke::NONE));
-                p.add(egui::Shape::line(pts[1..pts.len() - 1].to_vec(), egui::Stroke::new(1.5, ink)));
-            });
-            if click {
-                u.terrain.falloff = f;
-                u.terrain.hard = f == Falloff::Flat;
             }
-        }
+        });
     });
 }
 
 fn mirror_row(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::sculpt::Mirror;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        ui.add_sized([46.0, 30.0], egui::Label::new(super::kb("Зеркало")));
-        for m in Mirror::ALL {
-            let on = u.terrain.mirror == m;
-            let click = tile(ui, format!("terrain:mirror:{}", m.code()), on, m.tip(), |p, r, ink| {
-                // the map from above, the brush as a dot and its copies as rings
-                let sq = egui::Rect::from_center_size(r.center(), egui::vec2(r.height(), r.height()));
-                p.rect_stroke(sq, 2.0, egui::Stroke::new(1.0, ink.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-                let dash = egui::Stroke::new(1.0, ink);
-                if matches!(m, Mirror::X | Mirror::Both) {
-                    p.add(egui::Shape::dashed_line(&[sq.center_top(), sq.center_bottom()], dash, 2.0, 2.0));
+    prop::row(ui, "Зеркало", "Кисть повторяется зеркально на другой половине карты", |ui| {
+        let w = tile_w(ui, Mirror::ALL.len());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = prop::GAP;
+            for m in Mirror::ALL {
+                let on = u.terrain.mirror == m;
+                let click = tile(ui, w, format!("terrain:mirror:{}", m.code()), on, m.tip(), |p, r, ink| {
+                    // the map from above, the brush as a dot and its copies as rings
+                    let sq = egui::Rect::from_center_size(r.center(), egui::vec2(r.height(), r.height()));
+                    p.rect_stroke(sq, 2.0, egui::Stroke::new(1.0, ink.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                    let dash = egui::Stroke::new(1.0, ink);
+                    if matches!(m, Mirror::X | Mirror::Both) {
+                        p.add(egui::Shape::dashed_line(&[sq.center_top(), sq.center_bottom()], dash, 2.0, 2.0));
+                    }
+                    if matches!(m, Mirror::Y | Mirror::Both) {
+                        p.add(egui::Shape::dashed_line(&[sq.left_center(), sq.right_center()], dash, 2.0, 2.0));
+                    }
+                    let o = egui::vec2(sq.width() * 0.25, sq.height() * 0.25);
+                    let c = sq.center();
+                    let me = c + egui::vec2(-o.x, -o.y);
+                    p.circle_filled(me, 2.5, ink);
+                    let mut others = Vec::new();
+                    if matches!(m, Mirror::X | Mirror::Both) {
+                        others.push(c + egui::vec2(o.x, -o.y));
+                    }
+                    if matches!(m, Mirror::Y | Mirror::Both) {
+                        others.push(c + egui::vec2(-o.x, o.y));
+                    }
+                    if m == Mirror::Both {
+                        others.push(c + o);
+                    }
+                    for q in others {
+                        p.circle_stroke(q, 2.5, egui::Stroke::new(1.0, ink));
+                    }
+                });
+                if click {
+                    u.terrain.mirror = m;
                 }
-                if matches!(m, Mirror::Y | Mirror::Both) {
-                    p.add(egui::Shape::dashed_line(&[sq.left_center(), sq.right_center()], dash, 2.0, 2.0));
-                }
-                let o = egui::vec2(sq.width() * 0.25, sq.height() * 0.25);
-                let c = sq.center();
-                let me = c + egui::vec2(-o.x, -o.y);
-                p.circle_filled(me, 2.5, ink);
-                let mut others = Vec::new();
-                if matches!(m, Mirror::X | Mirror::Both) {
-                    others.push(c + egui::vec2(o.x, -o.y));
-                }
-                if matches!(m, Mirror::Y | Mirror::Both) {
-                    others.push(c + egui::vec2(-o.x, o.y));
-                }
-                if m == Mirror::Both {
-                    others.push(c + o);
-                }
-                for q in others {
-                    p.circle_stroke(q, 2.5, egui::Stroke::new(1.0, ink));
-                }
-            });
-            if click {
-                u.terrain.mirror = m;
             }
+        });
+        if u.terrain.mirror != crate::sculpt::Mirror::Off {
+            prop::note(ui, "Ось — середина земли карты, видна линией у кисти");
         }
     });
-    if u.terrain.mirror != crate::sculpt::Mirror::Off {
-        ui.label(theme::dim("Ось — середина земли карты, видна линией у кисти"));
-    }
 }
 
 fn level_row(ui: &mut egui::Ui, u: &mut UiState) {
     let t = &mut u.terrain;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-        ui.label(super::kb("Высота"));
-        let r = ui.selectable_label(t.level_z.is_none(), "где начат мазок").on_hover_text("Земля выравнивается до высоты под кистью в начале мазка");
-        theme::mark(ui.ctx(), "terrain:level:start", r.rect);
-        if r.clicked() {
-            t.level_z = None;
-            t.level_pick = false;
+    prop::row(ui, "До высоты", "Высота, к которой тянется земля", |ui| {
+        let cells = [
+            prop::Cell::new("где начат мазок", "terrain:level:start").tip("Земля выравнивается до высоты под кистью в начале мазка"),
+            prop::Cell::new("пипеткой", "terrain:level:pick").tip("Нажмите {mouse:left} по земле — её высота станет целью. То же: Alt + {mouse:left}"),
+        ];
+        let cur = if t.level_pick { Some(1) } else if t.level_z.is_none() { Some(0) } else { None };
+        match prop::choice(ui, "level", &cells, cur) {
+            Some(0) => {
+                t.level_z = None;
+                t.level_pick = false;
+            }
+            Some(_) => t.level_pick = !t.level_pick,
+            None => {}
         }
-        let mut z = t.level_z.unwrap_or(0.0);
-        if t.level_z.is_some() {
-            let r = ui.add(egui::DragValue::new(&mut z).speed(1.0).suffix(" ед.")).on_hover_text("Можно ввести число");
-            theme::mark(ui.ctx(), "terrain:level:value", r.rect);
+        if let Some(mut z) = t.level_z {
+            let r = prop::field(ui, "terrain:level:value", &mut z, -65536.0..=65536.0, 1.0, prop::Unit::Units, true);
             if r.changed() {
                 t.level_z = Some(z);
             }
         }
-        let r = ui.selectable_label(t.level_pick, "Пипетка").on_hover_text("Щёлкните по земле — её высота станет целью. То же: Alt+щелчок");
-        theme::mark(ui.ctx(), "terrain:level:pick", r.rect);
-        if r.clicked() {
-            t.level_pick = !t.level_pick;
+        if t.level_pick {
+            ui.colored_label(theme::ACCENT, crate::cmds::fill("Нажмите {mouse:left} по земле, чтобы взять высоту"));
         }
     });
-    if t.level_pick {
-        ui.colored_label(theme::ACCENT, "Щёлкните по земле, чтобы взять высоту");
-    }
 }
 
 fn ramp_card(ui: &mut egui::Ui, u: &mut UiState) {
-    ui.horizontal(|ui| {
-        ui.label(super::kb("Ширина"));
-        let r = ui.add(egui::Slider::new(&mut u.terrain.ramp_width, crate::shapes::WIDTH).step_by(8.0).suffix(" ед.")).on_hover_text("Колесо над картой");
-        theme::mark(ui.ctx(), "terrain:ramp:width", r.rect);
+    prop::row(ui, "Ширина", "{mouse:wheel} над картой", |ui| {
+        prop::slider(ui, "terrain:ramp:width", &mut u.terrain.ramp_width, *crate::shapes::WIDTH.start()..=*crate::shapes::WIDTH.end(), 8.0, " ед.");
     });
-    let hint = if u.terrain.ramp_a.is_some() { "Щёлкните, где склон кончится · Esc — заново" } else { "Щёлкните, где склон начнётся" };
-    ui.label(egui::RichText::new(hint).small().color(theme::TEXT_DIM));
+    prop::note(ui, if u.terrain.ramp_a.is_some() { "Нажмите {mouse:left}, где склон кончится · Esc — заново" } else { "Нажмите {mouse:left}, где склон начнётся" });
     if let Some(s) = &u.terrain.ramp_said {
-        let r = ui.colored_label(theme::WARN, s.as_str());
+        let r = prop::warn(ui, s.as_str());
         theme::mark(ui.ctx(), "terrain:ramp:said", r.rect);
     }
 }
 
 fn stamp_card(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::shapes::Stamp;
-    ui.add_space(2.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-        for s in Stamp::ALL {
-            let r = theme::chip(ui, &u.icons, None, s.label(), None, u.terrain.stamp == s);
-            theme::mark(ui.ctx(), format!("terrain:stamp:{}", s.code()), r.rect);
-            if r.clicked() {
-                u.terrain.stamp = s;
-            }
+    prop::row(ui, "Форма", "", |ui| {
+        let cells: Vec<prop::Cell> = Stamp::ALL.iter().map(|s| prop::Cell::new(s.label(), format!("terrain:stamp:{}", s.code()))).collect();
+        let cur = u.terrain.stamp;
+        if let Some(k) = prop::grid(ui, "stamp", &cells, &|i| Stamp::ALL[i] == cur) {
+            u.terrain.stamp = Stamp::ALL[k];
         }
     });
     let tip = if u.terrain.stamp == Stamp::Ditch {
-        "Зажмите кнопку и ведите мышь — канава пройдёт по следу, длинная и с поворотами; ПКМ или Esc — отмена. Просто щелчок — короткий кусок, R — повернуть его · колесо — ширина"
+        "Зажмите {mouse:left} и тяните — канава пройдёт по следу, длинная и с поворотами; {mouse:right} или Esc — отмена. Просто {mouse:left} — короткий кусок, R — повернуть его · {mouse:wheel} — ширина"
     } else {
-        "Щелчок — поставить · R — повернуть · колесо — размер"
+        "{mouse:left} — поставить · R — повернуть · {mouse:wheel} — размер"
     };
-    let r = ui.label(egui::RichText::new(tip).small().color(theme::TEXT_DIM));
+    let r = prop::note(ui, tip);
     theme::mark(ui.ctx(), "terrain:stamp:tip", r.rect);
 }

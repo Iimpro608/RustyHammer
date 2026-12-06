@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::bsp::Bsp;
 use crate::doc::{Doc, SolidOwner};
 use crate::editor::Editor;
-use crate::ui::theme;
+use crate::ui::{form, theme};
 
 /// Name the test build is written under (edits.py TEST_NAME).
 pub const TEST_NAME: &str = "rp_wf_edit";
@@ -41,6 +41,8 @@ pub enum Proof {
     Engine,
     Sdk,
     Tools,
+    /// Found by compiling maps either side of it with the vbsp++ we ship.
+    Compiler,
     Derived,
 }
 
@@ -50,6 +52,7 @@ impl Proof {
             Proof::Engine => "engine",
             Proof::Sdk => "sdk",
             Proof::Tools => "tools",
+            Proof::Compiler => "compiler",
             Proof::Derived => "derived",
         }
     }
@@ -58,6 +61,7 @@ impl Proof {
             Proof::Engine => "проверено по engine.dll Garry's Mod",
             Proof::Sdk => "по Source SDK 2013, в движке GMod не проверено",
             Proof::Tools => "только по таблице vbsp++/vrad++, в движке не проверено",
+            Proof::Compiler => "проверено сборкой: дальше vbsp++ не собирает",
             Proof::Derived => "выведено из другого предела",
         }
     }
@@ -88,8 +92,12 @@ pub enum DocKey {
     Models,
     /// t-junction indices the build tool's parts are expected to cost
     Seams,
-    /// Farthest brush corner or entity from the centre along any axis.
+    /// Farthest brush corner or entity from the centre east-west or north-south.
     Extent,
+    /// The same up or down.
+    ExtentZ,
+    /// Lightmap bytes of the displacements.
+    DispLight,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,12 +154,13 @@ pub const DEFS: &[Def] = &[
         what: "Сколько раз блоки числятся в листьях (для столкновений). Длинные блоки через много листьев едят больше всего.",
         advice: "Не тяни длинные блоки через всю карту; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::BrushCells },
-    Def { id: "brushes", title: "Блоки", limit: Some(65_536), unit: Unit::Count, proof: Proof::Engine,
-        what: "Все блоки мира, деталей и подвижных частей (земля сюда не идёт).",
+    // 131 072 sides / 6: a box has six, a slanted block more with its bevels, so the sides run out first
+    Def { id: "brushes", title: "Блоки", limit: Some(21_845), unit: Unit::Count, proof: Proof::Derived,
+        what: "Все блоки мира, деталей и подвижных частей (земля сюда не идёт). Сам движок GMod принял бы 65 536, но vbsp++ раньше упирается в стороны блоков: у простого блока их шесть, у косого больше, так что блоков выходит не больше 21 845.",
         advice: "Склей мелкую кладку в модель; убери блоки, которых не видно и о которые никто не споткнётся.",
         est: Est::Delta(DocKey::Brushes), attr: Attr::BrushCells },
-    Def { id: "brushsides", title: "Стороны блоков", limit: Some(655_350), unit: Unit::Count, proof: Proof::Engine,
-        what: "Стороны блоков плюс скосы, которые vbsp добавляет для столкновений.",
+    Def { id: "brushsides", title: "Стороны блоков", limit: Some(131_072), unit: Unit::Count, proof: Proof::Compiler,
+        what: "Стороны блоков плюс скосы, которые vbsp добавляет для столкновений. Карта с 130 855 сторонами собирается, с 131 455 vbsp++ останавливается на MAX_MAP_BRUSHSIDES (движок GMod принял бы 655 350).",
         advice: "Меньше многогранных блоков; сложные формы — моделью.",
         est: Est::Scaled, attr: Attr::BrushCells },
     Def { id: "edges", title: "Рёбра", limit: Some(256_000), unit: Unit::Count, proof: Proof::Sdk,
@@ -202,7 +211,7 @@ pub const DEFS: &[Def] = &[
     Def { id: "lighting", title: "Карты освещения", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
         what: "Lightmap-ы граней (больший из LDR и HDR). Растут от площади и мелкого lightmapscale.",
         advice: "Крупнее lightmapscale (32–64) на дальних, тёмных и скрытых гранях.",
-        est: Est::Never, attr: Attr::BrushCells },
+        est: Est::Delta(DocKey::DispLight), attr: Attr::BrushCells },
     Def { id: "visdata", title: "Данные видимости", limit: Some(16 * 1024 * 1024), unit: Unit::Bytes, proof: Proof::Sdk,
         what: "Что видно из каждого места (vvis).", advice: "Меньше мелких мировых блоков; мелочь — в func_detail.",
         est: Est::Never, attr: Attr::None },
@@ -219,9 +228,12 @@ pub const DEFS: &[Def] = &[
         what: "Стороны func_areaportal.", advice: "—", est: Est::Never, attr: Attr::None },
     Def { id: "cubemaps", title: "Кубкарты", limit: Some(1_024), unit: Unit::Count, proof: Proof::Sdk,
         what: "env_cubemap.", advice: "Одной кубкарты на комнату хватает.", est: Est::Never, attr: Attr::None },
-    Def { id: "extents", title: "Размер карты", limit: Some(16_384), unit: Unit::Coord, proof: Proof::Sdk,
-        what: "Самая дальняя точка мира от центра по любой оси. За ±16 384 ломаются физика, видимость и сетевые координаты.",
-        advice: "Сдвинь карту к центру или сожми пустые края («Файл → Границы мира…»).", est: Est::Now(DocKey::Extent), attr: Attr::None },
+    Def { id: "extents", title: "Место вширь", limit: Some(16_384), unit: Unit::Coord, proof: Proof::Sdk,
+        what: "Самая дальняя точка мира от центра по длине и ширине. За ±16 384 ломаются физика, видимость и сетевые координаты. Карта во весь размер вширь — это нормально: место кончилось только по сторонам, вверх и вниз карта растёт ярусами.",
+        advice: "Новую землю — ярусом ниже или выше («Добавить землю…»), или сожми пустые края («Файл → Границы мира…»).", est: Est::Now(DocKey::Extent), attr: Attr::None },
+    Def { id: "extents_z", title: "Место ввысь", limit: Some(16_384), unit: Unit::Coord, proof: Proof::Sdk,
+        what: "Самая дальняя точка мира от центра вверх или вниз. Предел тот же — ±16 384; здесь помещаются ярусы один над другим.",
+        advice: "Опусти небо пониже («Файл → Границы мира…») или сделай ярусы ниже ростом.", est: Est::Now(DocKey::ExtentZ), attr: Attr::None },
     Def { id: "pakfile", title: "Вложенные файлы", limit: None, unit: Unit::Bytes, proof: Proof::Tools,
         what: "Файлы внутри BSP (материалы, модели, звуки). Жёсткого предела нет, но весь BSP качает каждый игрок.",
         advice: "Не вкладывай то, что уже есть у игроков в паках мастерской.", est: Est::Never, attr: Attr::None },
@@ -355,8 +367,9 @@ fn fill_from_bsp(lb: &mut LastBuild, b: &Bsp) {
         lb.details = g;
     }
     if let Some((lo, hi)) = b.world_bounds() {
-        let m = lo.iter().chain(hi.iter()).fold(0f32, |a, x| a.max(x.abs()));
+        let m = [lo[0], lo[1], hi[0], hi[1]].iter().fold(0f32, |a, x| a.max(x.abs()));
         v.insert("extents", m as f64);
+        v.insert("extents_z", lo[2].abs().max(hi[2].abs()) as f64);
     }
 }
 
@@ -410,6 +423,10 @@ pub struct DocCounts {
     pub seams: usize,
     #[serde(default)]
     pub extent: usize,
+    #[serde(default)]
+    pub extent_z: usize,
+    #[serde(default = "not_counted")]
+    pub disp_light: usize,
 }
 
 impl DocCounts {
@@ -425,6 +442,8 @@ impl DocCounts {
             DocKey::Models => self.models,
             DocKey::Seams => self.seams,
             DocKey::Extent => self.extent,
+            DocKey::ExtentZ => self.extent_z,
+            DocKey::DispLight => self.disp_light,
         }
     }
 }
@@ -523,19 +542,62 @@ fn top(map: HashMap<String, (usize, Vec<u64>)>, brushes: bool, n: usize) -> Vec<
 }
 
 /// Per-brush figures of `solid_stats`, by (doc epoch, brush id) with the text version.
-pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]), f64)>;
+pub type StatCache = HashMap<(u64, u64), (u32, (usize, usize, [f64; 3]), [f64; 2], usize)>;
 
-/// The largest absolute coordinate of a brush's plane points.
-fn solid_reach(text: &str) -> f64 {
-    let mut m = 0f64;
+/// The largest absolute coordinate of a brush's plane points across (x, y) and up or down (z).
+fn solid_reach(text: &str) -> [f64; 2] {
+    let mut m = [0f64; 2];
     for l in text.lines() {
         if let Some(rest) = l.trim_start().strip_prefix("\"plane\" \"") {
-            for v in rest.split(|c: char| c == '(' || c == ')' || c == ' ' || c == '"').filter_map(|x| x.parse::<f64>().ok()) {
-                m = m.max(v.abs());
+            for (k, v) in rest.split(|c: char| c == '(' || c == ')' || c == ' ' || c == '"').filter_map(|x| x.parse::<f64>().ok()).enumerate() {
+                let a = usize::from(k % 3 == 2);
+                m[a] = m[a].max(v.abs());
             }
         }
     }
     m
+}
+
+/// Lightmap bytes the displacements of a brush text cost: per displaced side (extent / lightmapscale + 1)² luxels
+/// of 4 bytes, the extent being the brush's longest side across. vrad keeps LDR and HDR apart, each against the
+/// limit.
+pub fn disp_light(text: &str) -> usize {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    let mut scale = 16.0;
+    let mut out = 0usize;
+    let mut sides: Vec<f64> = Vec::new();
+    for l in text.lines() {
+        let t = l.trim_start();
+        if let Some(rest) = t.strip_prefix("\"plane\" \"") {
+            let v: Vec<f64> = rest.split(|c: char| c == '(' || c == ')' || c == ' ' || c == '"').filter_map(|x| x.parse::<f64>().ok()).collect();
+            for p in v.chunks(3).filter(|p| p.len() == 3) {
+                for a in 0..3 {
+                    lo[a] = lo[a].min(p[a]);
+                    hi[a] = hi[a].max(p[a]);
+                }
+            }
+        } else if let Some(v) = t.strip_prefix("\"lightmapscale\" \"").and_then(|r| r.trim_end().strip_suffix('"')).and_then(|x| x.parse::<f64>().ok()) {
+            scale = v.max(1.0);
+        } else if t == "dispinfo" {
+            sides.push(scale);
+        }
+    }
+    if sides.is_empty() || lo[0] > hi[0] {
+        return 0;
+    }
+    let mut ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    ext.sort_by(|a, b| b.total_cmp(a));
+    for s in sides {
+        out += disp_light_of(ext[0], ext[1], s);
+    }
+    out
+}
+
+/// Bytes of lighting one displacement face of `a` × `b` units takes at lightmap scale `s`: vbsp gives it
+/// ceil(extent / scale) + 1 luxels a side, vrad samples one more each way, 4 bytes a luxel and 4 for the average.
+pub fn disp_light_of(a: f64, b: f64, s: f64) -> usize {
+    let lux = |e: f64| (e / s.max(1.0)).ceil() as usize + 2;
+    lux(a) * lux(b) * 4 + 4
 }
 
 pub fn scan(doc: &Doc) -> DocScan {
@@ -549,10 +611,11 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
     c.entdata += kv_bytes(&world_kv) + 64;
     let mut classes: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
     let mut props: HashMap<String, (usize, Vec<u64>)> = HashMap::new();
-    let mut reach = 0f64;
+    let mut reach = [0f64; 2];
     for (id, e) in doc.points() {
         if let Some(o) = e.vec3("origin") {
-            reach = o.iter().fold(reach, |a, v| a.max(v.abs() as f64));
+            reach[0] = reach[0].max((o[0].abs()).max(o[1].abs()) as f64);
+            reach[1] = reach[1].max(o[2].abs() as f64);
         }
         let cls = e.class().to_ascii_lowercase();
         if cls == "prop_static" {
@@ -581,22 +644,24 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
     for (sid, owner) in doc.solids() {
         let Some(text) = doc.solid(sid) else { continue };
         let ver = doc.solid_ver(sid);
-        let (sides, disp, mid) = match cache.get(&(doc.epoch, sid)) {
-            Some((v, st, r)) if *v == ver => {
-                reach = reach.max(*r);
-                *st
+        let ((sides, disp, mid), light) = match cache.get(&(doc.epoch, sid)) {
+            Some((v, st, r, l)) if *v == ver => {
+                reach = [reach[0].max(r[0]), reach[1].max(r[1])];
+                (*st, *l)
             }
             _ => {
                 let st = solid_stats(text);
                 let r = solid_reach(text);
-                reach = reach.max(r);
-                cache.insert((doc.epoch, sid), (ver, st, r));
-                st
+                let l = if st.1 > 0 { disp_light(text) } else { 0 };
+                reach = [reach[0].max(r[0]), reach[1].max(r[1])];
+                cache.insert((doc.epoch, sid), (ver, st, r, l));
+                (st, l)
             }
         };
         let key = ((mid[0] / CELL).floor() as i64, (mid[1] / CELL).floor() as i64);
         if disp > 0 {
             c.disp += disp;
+            c.disp_light += light;
             let (v, t) = disp_size(text);
             c.disp_verts += v;
             c.disp_tris += t;
@@ -655,7 +720,8 @@ pub fn scan_cached(doc: &Doc, cache: &mut StatCache) -> DocScan {
     let dcells = dcells.into_iter().map(|(k, v)| (cell_label(k), v)).collect();
     built.parts = is_built.values().filter(|b| **b).count();
     c.seams = built.seams;
-    c.extent = reach.ceil() as usize;
+    c.extent = reach[0].ceil() as usize;
+    c.extent_z = reach[1].ceil() as usize;
     DocScan { counts: c, cells: top(cells, true, 8), disp_cells: top(dcells, true, 8), props: top(props, false, 10), classes: top(classes, false, 10), built }
 }
 
@@ -757,6 +823,41 @@ pub fn rows(last: Option<&LastBuild>, now: Option<&DocCounts>, snap: Option<&Doc
             Row { def: d, last: l, est, level }
         })
         .collect()
+}
+
+/// How many more grounds needing `need` (displacements, their vertices, their lightmap bytes) the budgets still
+/// take, and the limit that runs out first. None when nothing is known of the map yet.
+pub fn room_for(rows: &[Row], need: [usize; 3]) -> Option<(usize, &'static Def)> {
+    let mut best: Option<(usize, &'static Def)> = None;
+    for (id, n) in ["dispinfo", "dispverts", "lighting"].into_iter().zip(need) {
+        let Some(r) = rows.iter().find(|r| r.def.id == id) else { continue };
+        let (Some(lim), Some(used)) = (r.def.limit, r.est.or(r.last)) else { continue };
+        if n == 0 {
+            continue;
+        }
+        let k = ((lim as f64 - used).max(0.0) / n as f64).floor() as usize;
+        if best.is_none_or(|b| k < b.0) {
+            best = Some((k, r.def));
+        }
+    }
+    best
+}
+
+/// The rows as the limits window shows them now.
+pub fn rows_now(world: &World) -> Vec<Row> {
+    let Some(st) = world.get_resource::<LimitsState>() else { return Vec::new() };
+    let fresh;
+    let scan = match &st.scan {
+        Some(s) => &s.counts,
+        None => match world.get_resource::<Editor>() {
+            Some(ed) => {
+                fresh = scan(&ed.doc).counts;
+                &fresh
+            }
+            None => return Vec::new(),
+        },
+    };
+    rows(st.last.as_deref(), Some(scan), st.base())
 }
 
 pub fn fmt_n(v: f64) -> String {
@@ -960,11 +1061,15 @@ fn refresh(mut st: ResMut<LimitsState>, ed: Option<Res<Editor>>) {
     }
     let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
     let mut chip = chip_cell().lock().unwrap();
-    let worst = rows.iter().filter(|r| r.def.limit.is_some()).max_by(|a, b| a.level.cmp(&b.level).then(a.pct().unwrap_or(0.0).total_cmp(&b.pct().unwrap_or(0.0))));
+    // a map as wide as the engine allows is not full: it grows up and down, so the width speaks only once it is over
+    let worst = rows.iter().filter(|r| r.def.limit.is_some() && (r.def.id != "extents" || r.level == Level::Over)).max_by(|a, b| a.level.cmp(&b.level).then(a.pct().unwrap_or(0.0).total_cmp(&b.pct().unwrap_or(0.0))));
     if let Some(w) = worst.filter(|w| w.pct().is_some()) {
         chip.level = Some(w.level);
         chip.text = format!("Лимиты: {} {:.0}%", w.def.title.to_lowercase(), w.pct().unwrap_or(0.0) * 100.0);
-        chip.tip = format!("Самый полный предел движка — {}: {}. Щелчок — все лимиты.", w.def.title, w.level.ru());
+        chip.tip = format!("Самый полный предел движка — {}: {}. Нажмите — все лимиты.", w.def.title, w.level.ru());
+        if let Some(r) = rows.iter().find(|r| r.def.id == "extents" && r.level == Level::Close) {
+            chip.tip.push_str(&format!("\nВширь карта во весь размер движка ({:.0}%): это не переполнение — новая земля ляжет ярусом ниже или выше.", r.pct().unwrap_or(0.0) * 100.0));
+        }
         chip.over = rows.iter().filter(|r| r.level == Level::Over).map(|r| r.def.title.to_string()).collect();
     } else {
         chip.level = None;
@@ -1006,15 +1111,20 @@ fn groups_for<'a>(d: &Def, scan: Option<&'a DocScan>, last: Option<&'a LastBuild
     }
 }
 
-fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut actions: ResMut<crate::actions::Actions>) -> Result {
+fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut actions: ResMut<crate::actions::Actions>, ui_state: Option<Res<crate::ui::UiState>>) -> Result {
     if !st.open {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = st.open;
     let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
-    egui::Window::new("Лимиты движка").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_width(640.0).default_height(560.0).resizable(true).show(&ctx, |ui| {
+    let icons = ui_state.as_deref().map(|u| &u.icons);
+    egui::Window::new("Лимиты движка").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(crate::ui::theme::fit_size([640.0, 560.0])).resizable(true).show(&ctx, |ui| {
         let last = st.last.clone();
+        // where the numbers come from and what changed since: one framed section above the list
+        let outer = ui;
+        let mut about = form::begin(outer, icons, Some(crate::icons::Icon::Stats), "Откуда числа");
+        let ui = &mut about.content_ui;
         ui.horizontal_wrapped(|ui| {
             match last.as_deref() {
                 Some(b) if b.error.is_none() => {
@@ -1030,6 +1140,16 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
             "«оценка сейчас» — по документу: сущности, модели, блоки и рельеф считаются почти точно; плоскости, вершины и грани — грубо, пропорционально сторонам блоков; швы, листья и свет — только после сборки.",
         ));
         theme::mark(ui.ctx(), "limits:intro", intro.rect);
+        if let Some(r) = rows.iter().find(|r| r.def.id == "extents" && r.level == Level::Close) {
+            let up = rows.iter().find(|r| r.def.id == "extents_z").and_then(|r| r.est.or(r.last)).unwrap_or(0.0);
+            let free = (2.0 * 16_384.0 - 2.0 * up).max(0.0) / crate::tools::UNITS_PER_M as f64;
+            let l = ui.label(egui::RichText::new(format!(
+                "Вширь карта во весь размер движка ({:.0}%) — это не переполнение: вверх и вниз свободно ещё не меньше {:.0} м, туда ложатся новые земли ярусами («Добавить землю…»).",
+                r.pct().unwrap_or(0.0) * 100.0,
+                free
+            )).color(theme::ACCENT));
+            theme::mark(ui.ctx(), "limits:wide", l.rect);
+        }
         if let (Some(n), Some(s)) = (st.scan.as_ref(), st.base()) {
             let d = |a: usize, b: usize| a as i64 - b as i64;
             let parts: Vec<String> = [
@@ -1049,7 +1169,7 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
         if let Some(b) = st.scan.as_ref().map(|s| s.built.clone()).filter(|b| b.parts > 0) {
             let r = ui
                 .add(egui::Label::new(theme::dim(format!("Из них постройки «Строить»: {} частей · {} блоков · {} сторон", b.parts, b.brushes, b.sides))).sense(egui::Sense::click()))
-                .on_hover_text("Щелчок — выделить их блоки");
+                .on_hover_text("Нажмите — выделить их блоки");
             theme::mark(ui.ctx(), "limits:built", r.rect);
             if r.clicked() {
                 select_group(&mut actions, &Group { label: String::new(), amount: b.brushes, ids: b.solids.clone(), brushes: true });
@@ -1060,6 +1180,8 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 ui.colored_label(theme::WARN, n);
             }
         }
+        form::end(about, outer, "limits:about");
+        let ui = outer;
         ui.horizontal(|ui| {
             ui.checkbox(&mut st.only_bad, "только близкие к пределу");
             let r = ui.button("Что тяжёлое…").on_hover_text("Какие постройки и материалы съедают пределы — с показом на карте");
@@ -1068,15 +1190,16 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 crate::opt::open_window();
             }
         });
-        theme::rule(ui);
         let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();
         sorted.sort_by(|a, b| b.level.cmp(&a.level).then(b.pct().unwrap_or(-1.0).total_cmp(&a.pct().unwrap_or(-1.0))));
-        let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for r in sorted {
-                row_ui(ui, &mut st, &mut actions, r);
-            }
+        form::boxed(ui, icons, Some(crate::icons::Icon::Limits), "Пределы карты", "limits:list_box", |ui| {
+            let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for r in sorted {
+                    row_ui(ui, &mut st, &mut actions, r);
+                }
+            });
+            theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
         });
-        theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
     });
     st.open = open;
     Ok(())
@@ -1132,10 +1255,13 @@ fn row_ui(ui: &mut egui::Ui, st: &mut LimitsState, actions: &mut crate::actions:
         }
         match (r.est, d.est) {
             (Some(e), _) => {
-                let delta = r.last.map(|l| e - l).filter(|x| x.abs() >= 0.5).map(|x| format!(" ({}{})", if x > 0.0 { "+" } else { "" }, fmt_val(x, d.unit))).unwrap_or_default();
+                // the blanks of «· сейчас {}{}{}{}» stand side by side and reach the dictionary as one piece, which
+                // no entry matches: each part is put into English on its own
+                let tr = |s: String| crate::lang::tr(&s).into_owned();
+                let delta = r.last.map(|l| e - l).filter(|x| x.abs() >= 0.5).map(|x| format!(" ({}{})", if x > 0.0 { "+" } else { "" }, tr(fmt_val(x, d.unit)))).unwrap_or_default();
                 let pct = d.limit.map(|l| format!(" {:.0}%", e / l as f64 * 100.0)).unwrap_or_default();
-                let rough = if d.est == Est::Scaled { "≈ грубо " } else { "≈ " };
-                ui.label(egui::RichText::new(format!("· сейчас {rough}{}{pct}{delta}", fmt_val(e, d.unit))).size(12.5).color(theme::TEXT_DIM));
+                let rough = if d.est == Est::Scaled { format!("≈ {} ", tr("грубо".into())) } else { "≈ ".into() };
+                ui.label(egui::RichText::new(format!("· сейчас {rough}{}{pct}{delta}", tr(fmt_val(e, d.unit)))).size(12.5).color(theme::TEXT_DIM));
             }
             (None, Est::Never) => {
                 ui.label(theme::faint("· до сборки не оценить"));
@@ -1229,6 +1355,35 @@ pub fn action(world: &mut World, open: Option<bool>, refresh: bool, id: Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The largest new map: wide as the engine allows, so the width is close, but the height and the budgets are
+    /// not, and the status bar speaks of the budgets.
+    #[test]
+    fn widest_map_is_not_full() {
+        use crate::app::newmap::{MAX_SIDE, NewMapReq, Spec, vmf_text};
+        let spec = Spec::of(&NewMapReq { width: Some(MAX_SIDE), length: Some(MAX_SIDE), ..Default::default() }).unwrap();
+        let d = Doc::from_text("x.vmf".into(), vmf_text(&spec).unwrap()).unwrap();
+        let c = scan(&d).counts;
+        assert_eq!(c.disp, 62 * 62);
+        assert_eq!(c.extent, 15_888);
+        assert!(c.extent_z < 6_200, "{}", c.extent_z);
+        // a ground this big is lit at 32: a square of 512 is 18 × 18 luxels of 4 bytes and the average
+        assert_eq!(c.disp_light, 62 * 62 * (18 * 18 * 4 + 4));
+        let r = rows(None, Some(&c), None);
+        let get = |id: &str| r.iter().find(|r| r.def.id == id).unwrap().clone();
+        assert_eq!(get("extents").level, Level::Close);
+        assert_eq!(get("extents_z").level, Level::Ok);
+        assert_eq!(get("lighting").level, Level::Ok);
+        assert!(get("dispinfo").pct().unwrap() < 0.25);
+        // two more grounds of the same size fit; then the lightmaps run out
+        let (k, by) = room_for(&r, [c.disp, c.disp_verts, c.disp_light]).unwrap();
+        assert_eq!((k, by.id), (2, "lighting"));
+        // «Большая» keeps the finer light
+        let large = Spec::of(&NewMapReq { size: Some("large".into()), ..Default::default() }).unwrap();
+        let d = Doc::from_text("x.vmf".into(), vmf_text(&large).unwrap()).unwrap();
+        // 64 such squares built by vrad came to 296 192 bytes: 4 628 a square
+        assert_eq!(scan(&d).counts.disp_light, 1024 * 4628);
+    }
 
     #[test]
     fn levels_and_format() {

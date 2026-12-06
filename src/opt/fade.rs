@@ -145,7 +145,7 @@ fn gather(world: &mut World, pick: Pick) -> Result<(), String> {
     }
     if copies.is_empty() {
         return Err(match pick {
-            Pick::Selected => "среди выбранного нет моделей — выберите модели щелчком в 3D-виде".into(),
+            Pick::Selected => crate::cmds::fill("среди выбранного нет моделей — выберите модели в 3D-виде: {mouse:left} по модели"),
             _ => "мелких моделей без дальности нет — здесь всё в порядке".into(),
         });
     }
@@ -207,7 +207,7 @@ fn apply(world: &mut World) -> Result<usize, String> {
     with(|s| {
         let m = s.copies.iter().map(|c| c.end * M).fold(0.0, f32::max);
         let tris = crate::limits::fmt_n(s.tris as f64);
-        let note = format!("Дальность поставлена у копий: {n} (до {m:.0} м). Дальше неё игра не рисует {tris} {}. Отменить — Ctrl+Z.", plural(s.tris, "треугольник", "треугольника", "треугольников"));
+        let note = format!("Дальность поставлена у копий: {n} (до {m:.0} м). Дальше неё игра не рисует {tris} {}. Отменить — {}.", plural(s.tris, "треугольник", "треугольника", "треугольников"), crate::cmds::kt(crate::cmds::Cmd::Undo));
         *s = Fade { rev: s.rev, note: Some(note), ..Default::default() };
     });
     Ok(n)
@@ -265,11 +265,7 @@ pub fn forget() {
 }
 
 fn plural(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'static str {
-    match (n % 10, n % 100) {
-        (1, h) if h != 11 => one,
-        (2..=4, h) if !(12..=14).contains(&h) => few,
-        _ => many,
-    }
+    crate::lang::plural(n, one, few, many)
 }
 
 /// Selected things, for the button that takes them; counted where the world is at hand.
@@ -312,7 +308,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     ui.label(egui::RichText::new("Дальность моделей").strong());
     ui.label(theme::faint("Дальше этой дальности игра модель не рисует: мелочь вдали всё равно не разглядеть, а кадр рисуется быстрее. Вблизи всё как было."));
     ui.horizontal_wrapped(|ui| {
-        let b = ui.add_enabled(ready_ui && selected > 0, egui::Button::new(format!("Выбранные модели ({selected})"))).on_hover_text("Выберите модели щелчком в 3D-виде (Ctrl — несколько)");
+        let b = ui.add_enabled(ready_ui && selected > 0, egui::Button::new(format!("Выбранные модели ({selected})"))).on_hover_text(crate::cmds::fill("Выберите модели в 3D-виде: {mouse:left} по модели, Ctrl + {mouse:left} — несколько"));
         theme::mark(ui.ctx(), "opt:fade:pick", b.rect);
         if b.clicked() {
             send(actions, "fade_pick", None);
@@ -371,7 +367,7 @@ pub fn panel(ui: &mut egui::Ui, ready_ui: bool, rev: (u64, u64), actions: &mut A
     }
     let a = ui
         .add_enabled(!stale, egui::Button::new(format!("Поставить дальность ({})", s.copies.len())).min_size(egui::vec2(ui.available_width(), 28.0)))
-        .on_hover_text("Одним шагом: Ctrl+Z отменит.");
+        .on_hover_text(crate::cmds::fill("Одним шагом: {key:edit.undo} отменит."));
     theme::mark(ui.ctx(), "opt:fade:apply", a.rect);
     if a.clicked() {
         send(actions, "fade_apply", None);

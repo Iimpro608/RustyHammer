@@ -9,6 +9,7 @@ pub mod newmap;
 pub mod project;
 pub mod recent;
 pub mod time;
+pub mod version;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
@@ -29,14 +30,17 @@ pub const AUTHOR: &str = "IOBI";
 pub const GITHUB: &str = "https://github.com/Iimpro608";
 
 /// A folder shipped with the program (`scripts`, `assets/icons`): next to the exe in an installed copy,
-/// a few levels up from a cargo build, else the source tree it was built from. `probe` is a file
-/// that must be inside, so an unrelated folder of the same name is skipped.
+/// a few levels up from a cargo build, else (developer builds only) the source tree it was built from.
+/// `probe` is a file that must be inside, so an unrelated folder of the same name is skipped.
 pub fn resource_dir(rel: &str, probe: &str) -> Option<PathBuf> {
     let mut c = Vec::new();
     if let Some(exe) = std::env::current_exe().ok().map(|p| p.canonicalize().unwrap_or(p)) {
         c.extend(exe.ancestors().skip(1).take(6).map(|d| d.join(rel)));
     }
-    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel));
+    // a published copy carries what it needs; on someone else's machine the build machine's tree means nothing
+    if !version::published() {
+        c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel));
+    }
     c.into_iter().find(|d| d.join(probe).is_file()).map(|d| d.to_string_lossy().trim_start_matches(r"\\?\").into())
 }
 
@@ -117,6 +121,10 @@ pub struct Session {
     pub saved_at: Option<SystemTime>,
     pub confirm: Option<After>,
     pub about: bool,
+    /// What «Скопировать» in «О программе» put on the clipboard last, and when.
+    pub about_copied: Option<(String, std::time::Instant)>,
+    /// The version lines «О программе» painted on its last frame; None while it is closed.
+    pub about_shown: Option<Vec<String>>,
     pub recent: Vec<recent::Entry>,
     /// A native file dialog is open; its answer comes through here.
     dialog: Option<Mutex<mpsc::Receiver<(DialogKind, Option<PathBuf>)>>>,
@@ -158,6 +166,8 @@ pub enum AppReq {
         #[serde(default)]
         force: bool,
     },
+    #[serde(skip)]
+    OpenShared { path: PathBuf },
     /// The Widows Field working copy (made by edits.py when missing), as the start screen button does.
     WorkingCopy {
         #[serde(default)]
@@ -236,7 +246,7 @@ pub fn add(app: &mut App) {
         .add_systems(Update, (watch_load, poll_dialog, drops).chain().after(crate::actions::run_actions))
         .add_systems(Update, window_title)
         .add_systems(Update, window_icon)
-        .add_systems(Last, remember_on_exit);
+        .add_systems(Last, (crate::drop::on_exit, remember_on_exit).chain());
 }
 
 /// Before anything else reads the data folder.
@@ -258,7 +268,7 @@ pub fn is_plain(world: &World) -> bool {
 }
 
 fn dirty(world: &World) -> bool {
-    world.get_resource::<Editor>().map(|e| e.doc.is_dirty()).unwrap_or(false)
+    world.get_resource::<Editor>().map(|e| e.doc.is_dirty() && !crate::collab::active(world)).unwrap_or(false)
 }
 
 pub fn has_map(world: &World) -> bool {
@@ -269,6 +279,7 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
     match req {
         AppReq::State => AppOut::Done(Ok(state_json(world))),
         AppReq::Open { path, force } => open(world, path, force),
+        AppReq::OpenShared { path } => open(world, path, true),
         AppReq::WorkingCopy { force, rebuild } => {
             if dirty(world) && !force {
                 return ask(world, if rebuild { After::Rebuild } else { After::WorkingCopy });
@@ -287,7 +298,6 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
         }
         AppReq::Dialog { kind } => AppOut::Done(native_dialog(world, kind)),
         AppReq::DialogResult { kind, path } => {
-            world.resource_mut::<Session>().dialog_kind = None;
             match (kind, path) {
                 (_, None) => AppOut::Done(Ok(json!({"cancelled": true}))),
                 (DialogKind::Open, Some(p)) => open(world, p, false),
@@ -323,7 +333,7 @@ pub fn execute(world: &mut World, req: AppReq) -> AppOut {
         AppReq::About { show } => {
             let mut s = world.resource_mut::<Session>();
             s.about = show.unwrap_or(!s.about);
-            AppOut::Done(Ok(json!({"about": s.about, "name": NAME, "version": VERSION, "author": AUTHOR, "github": GITHUB})))
+            AppOut::Done(Ok(json!({"about": s.about, "name": NAME, "version": VERSION, "build": version::ID, "line": version::line(), "author": AUTHOR, "github": GITHUB})))
         }
     }
 }
@@ -359,7 +369,7 @@ fn answer(world: &mut World, choice: &str) -> AppOut {
 
 fn run_after(world: &mut World, after: After) -> AppOut {
     match after {
-        After::Open { path } => open(world, path, true),
+        After::Open { path } => AppOut::Then(Action::App(AppReq::Open { path, force: true })),
         After::WorkingCopy => AppOut::Then(Action::Open { path: None, fresh: false, force: true }),
         After::Rebuild => AppOut::Then(Action::Open { path: None, fresh: true, force: true }),
         After::Close => close_after_shot(world),
@@ -386,7 +396,7 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
     AppOut::Reload(path)
 }
 
-/// Writes the map to a new file and goes on editing that one.
+/// Writes the map to a new file. A viewer keeps working with the server's document.
 pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     if !has_map(world) {
         return Err("Карта не открыта".into());
@@ -403,8 +413,11 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
     if mode_of(world, &path) == MapMode::WorkingCopy && !recent::same_path(&was, &path) {
         return Err("Это файл рабочей копии Вдовьего поля: его нельзя перезаписать другой картой. Выберите другое имя.".into());
     }
-    let r = files::write_doc(world, &path, project::backups_keep(world))?;
-    after_write(world, &path);
+    let copy = crate::collab::client::viewer(world);
+    let r = files::write_doc(world, &path, project::backups_keep(world), !copy)?;
+    if !copy {
+        after_write(world, &path);
+    }
     crate::wlog!("сохранено как {} (было {})", path.display(), was.display());
     let mode = mode_of(world, &path);
     Ok(json!({"saved_as": r, "was": was.display().to_string(), "mode": mode.code()}))
@@ -413,7 +426,7 @@ pub fn save_as(world: &mut World, path: &Path) -> ActionResult {
 /// Saving a map that is not the working copy: the file itself, with a backup.
 pub fn save_plain(world: &mut World) -> ActionResult {
     let path = world.resource::<Editor>().doc.path.clone();
-    let r = files::write_doc(world, &path, project::backups_keep(world))?;
+    let r = files::write_doc(world, &path, project::backups_keep(world), true)?;
     crate::wlog!("сохранено: {}", path.display());
     after_write(world, &path);
     world.resource_mut::<Actions>().last_ui = Some(format!("Сохранено: {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
@@ -422,6 +435,7 @@ pub fn save_plain(world: &mut World) -> ActionResult {
 
 /// After the map is written: when, the recent list, its picture, the autosave name.
 fn after_write(world: &mut World, path: &Path) {
+    crate::content::after_save(world, path);
     let mode = mode_of(world, path);
     {
         let mut s = world.resource_mut::<Session>();
@@ -523,6 +537,7 @@ pub fn close_map(world: &mut World) {
             em.despawn();
         }
     }
+    crate::drop::map_replaced(world);
     world.remove_resource::<Editor>();
     world.remove_resource::<crate::brushes::Brushes>();
     world.remove_resource::<crate::Restore>();
@@ -579,19 +594,19 @@ fn native_dialog(world: &mut World, kind: DialogKind) -> ActionResult {
     std::thread::Builder::new()
         .name("file-dialog".into())
         .spawn(move || {
-            let mut d = rfd::FileDialog::new().add_filter("Карта Source (*.vmf)", &["vmf"]);
+            let mut d = rfd::FileDialog::new().add_filter(crate::lang::tr("Карта Source (*.vmf)"), &["vmf"]);
             if let Some(dir) = start_dir {
                 d = d.set_directory(dir);
             }
             let r = match kind {
-                DialogKind::Open => d.set_title("Открыть карту").pick_file(),
-                DialogKind::Import => d.set_title("Вставить карту в открытую").pick_file(),
+                DialogKind::Open => d.set_title(crate::lang::tr("Открыть карту")).pick_file(),
+                DialogKind::Import => d.set_title(crate::lang::tr("Вставить карту в открытую")).pick_file(),
                 DialogKind::Export => {
                     let stem = name.as_deref().and_then(|n| n.rsplit_once('.')).map(|(s, _)| s.to_string()).unwrap_or_else(|| "map".into());
-                    d.set_title("Сохранить выбранное").set_file_name(format!("{stem}_part.vmf")).save_file()
+                    d.set_title(crate::lang::tr("Сохранить выбранное")).set_file_name(format!("{stem}_part.vmf")).save_file()
                 }
                 DialogKind::SaveAs => {
-                    let d = d.set_title("Сохранить карту как");
+                    let d = d.set_title(crate::lang::tr("Сохранить карту как"));
                     match name {
                         Some(n) => d.set_file_name(n).save_file(),
                         None => d.save_file(),
@@ -617,10 +632,28 @@ fn poll_dialog(world: &mut World) {
             Err(mpsc::TryRecvError::Disconnected) => None,
         }
     };
-    world.resource_mut::<Session>().dialog = None;
+    let mut s = world.resource_mut::<Session>();
+    s.dialog = None;
+    s.dialog_kind = None;
     if let Some((kind, path)) = got {
         world.resource_mut::<Actions>().push(Action::App(AppReq::DialogResult { kind, path }));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn collab_import_picker_clears_status_when_the_result_is_queued() {
+    let mut w = World::new();
+    w.init_resource::<Session>();
+    w.insert_resource(Actions::new(std::time::Duration::ZERO));
+    let (tx, rx) = mpsc::channel();
+    let mut s = w.resource_mut::<Session>();
+    s.dialog = Some(Mutex::new(rx));
+    s.dialog_kind = Some(DialogKind::Import);
+    tx.send((DialogKind::Import, Some("picked.vmf".into()))).unwrap();
+    poll_dialog(&mut w);
+    let s = w.resource::<Session>();
+    assert!(s.dialog.is_none() && s.dialog_kind.is_none());
 }
 
 /// A .vmf dropped on the window opens like a pick in the file dialog; resources go into the project.
@@ -631,9 +664,14 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
             FileDragAndDrop::HoveredFileCanceled { .. } => s.drop_hover = None,
             FileDragAndDrop::DroppedFile { path_buf, .. } => {
                 s.drop_hover = None;
+                if !crate::license::ok() {
+                    continue;
+                }
                 // pictures, models and sounds go into the open map's project; a map file opens
                 let vmf = path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
-                if crate::content::accepting() && !vmf {
+                // packs and a teammate's map with its packs are taken with no map open too
+                let pack = crate::content::library::is_pack_file(path_buf) || crate::content::library::is_pack_folder(path_buf);
+                if (crate::content::accepting() && !vmf) || pack {
                     crate::content::queue_drop(path_buf.clone());
                 } else {
                     actions.push(Action::App(AppReq::Open { path: path_buf.clone(), force: false }));
@@ -716,6 +754,7 @@ fn window_title(s: Res<Session>, ed: Option<Res<Editor>>, mut win: Query<&mut Wi
         }
         _ => NAME.to_string(),
     };
+    let t = if crate::input::port_only() { format!("{t} — {}", crate::lang::tr(crate::input::MARK)) } else { t };
     if w.title != t {
         w.title = t;
     }
@@ -782,6 +821,10 @@ pub fn state_json(world: &World) -> Value {
         "error": s.error,
         "asking": s.confirm.as_ref().map(|a| a.text()),
         "about": s.about,
+        "about_copied": s.about_copied.as_ref().map(|c| c.0.clone()),
+        "about_shown": s.about_shown,
+        "build": version::ID,
+        "build_line": version::line(),
         "new_map": s.new_map,
         "new_map_error": s.new_map_error,
         "dialog": s.dialog_kind.map(|k| format!("{k:?}").to_lowercase()),

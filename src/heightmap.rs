@@ -176,8 +176,13 @@ pub fn area(doc: &crate::doc::Doc, f: &Found) -> Result<Area, String> {
         max_height: 0.0,
         others: 0,
     };
+    // ground on two heights (a tier over another) would fill the count with squares of another tier
+    if f.tiles.iter().any(|t| (t.hi[2] - a.z0).abs() > 0.5 || (t.lo[2] - a.z_lo).abs() > 0.5) {
+        return Err("Земля лежит на разной высоте или ярусами: картинка ложится только на одну ровную землю на одной высоте.".into());
+    }
+    let cells: std::collections::HashSet<(i64, i64)> = f.tiles.iter().map(|t| ((t.lo[0] / TILE).round() as i64, (t.lo[1] / TILE).round() as i64)).collect();
     let (nx, ny) = a.across();
-    if nx * ny != f.tiles.len() {
+    if nx * ny != f.tiles.len() || cells.len() != f.tiles.len() {
         return Err("Квадраты земли не складываются в прямоугольник: картинка ложится только на сплошную землю.".into());
     }
     let top = f.shell.as_ref().map(|s| s.hi[2]).unwrap_or(a.z0 + 4096.0 + HEADROOM);
@@ -376,9 +381,9 @@ pub fn pick(what: &str, start: Option<PathBuf>) {
             d = d.set_directory(s);
         }
         let r = if w == "export" {
-            d.set_title("Сохранить высоты в картинку").add_filter("Картинка PNG, 16 бит", &["png"]).set_file_name("heights.png").save_file()
+            d.set_title(crate::lang::tr("Сохранить высоты в картинку")).add_filter(crate::lang::tr("Картинка PNG, 16 бит"), &["png"]).set_file_name("heights.png").save_file()
         } else {
-            d.set_title("Картинка высот").add_filter("Картинка высот (PNG, RAW 16 бит)", &["png", "r16", "raw"]).pick_file()
+            d.set_title(crate::lang::tr("Картинка высот")).add_filter(crate::lang::tr("Картинка высот (PNG, RAW 16 бит)"), &["png", "r16", "raw"]).pick_file()
         };
         *PICKED.lock().unwrap() = Some((w, r));
     });
@@ -512,11 +517,46 @@ pub fn create(world: &mut World) -> ActionResult {
     editor::apply_mixed_stroke(world, "Рельеф из картинки", vec![], solids, None)?;
     let mut st = world.resource_mut::<HeightmapState>();
     st.made = true;
-    st.note = Some((format!("Готово: {} участков рельефа. Отменить — Ctrl+Z.", a.tiles.len()), false));
+    st.note = Some((format!("Готово: {} участков рельефа. Отменить — {}.", a.tiles.len(), crate::cmds::kt(crate::cmds::Cmd::Undo)), false));
     Ok(json!({ "tiles": a.tiles.len(), "plan": p }))
 }
 
+/// The queries that only read the ground: answered as they are, the panel left alone.
+    fn read(world: &World, r: &HeightmapReq) -> Option<ActionResult> {
+    match r.op.as_str() {
+        "sample" => {
+        let t = world.resource::<crate::terrain::Terrain>();
+        let pts: Vec<Value> = r.at.clone().unwrap_or_default().iter().map(|p| json!(t.height_at(p[0], p[1], 1.0e6))).collect();
+        Some(Ok(json!({ "z": pts })))
+    }
+    "paint" => {
+        // per point: the ground's material, the blend of its nearest vertex as the paint brush leaves it, and
+            // which square it is (brush and side)
+        let t = world.resource::<crate::terrain::Terrain>();
+        let pts: Vec<Value> = r
+            .at
+            .clone()
+            .unwrap_or_default()
+            .iter()
+            .map(|q| {
+                let hit = t.patches.iter().filter_map(|p| p.height_at(q[0], q[1], 1.0e6).map(|z| (p, z))).max_by(|a, b| a.1.total_cmp(&b.1));
+                hit.and_then(|(p, _)| {
+                    let k = (0..p.pos.len()).min_by(|a, b| ((p.pos[*a][0] - q[0]).hypot(p.pos[*a][1] - q[1])).total_cmp(&(p.pos[*b][0] - q[0]).hypot(p.pos[*b][1] - q[1])))?;
+                    Some(json!([p.material, p.alpha.get(k).copied().unwrap_or(0.0), format!("{}:{}", p.solid, p.side)]))
+                })
+                .unwrap_or(Value::Null)
+            })
+            .collect();
+        Some(Ok(json!({ "paint": pts })))
+    }
+        _ => None,
+    }
+}
+
 pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
+    if let Some(res) = read(world, &r) {
+        return res;
+    }
     if let Some(on) = r.on {
         world.resource_mut::<HeightmapState>().open = on;
     }
@@ -569,11 +609,6 @@ pub fn op(world: &mut World, r: HeightmapReq) -> ActionResult {
             let mut v = state_json(world.resource::<HeightmapState>());
             v["export"] = json!({ "path": path, "w": w, "h": h, "range": range });
             return Ok(v);
-        }
-        "sample" => {
-            let t = world.resource::<crate::terrain::Terrain>();
-            let pts: Vec<Value> = r.at.clone().unwrap_or_default().iter().map(|p| json!(t.height_at(p[0], p[1], 1.0e6))).collect();
-            return Ok(json!({ "z": pts }));
         }
         "pick" => {
             let start = world.resource::<Editor>().doc.path.parent().map(Path::to_path_buf);

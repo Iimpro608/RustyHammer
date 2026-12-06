@@ -249,22 +249,24 @@ pub fn report(world: &World) -> serde_json::Value {
 
 /// The «Обветрить» part of the tool card.
 pub fn card(ui: &mut bevy_egui::egui::Ui, t: &mut crate::sculpt::SculptUi) {
-    use crate::ui::theme;
+    use crate::ui::{prop, theme};
     match t.erode_busy {
         Some(f) => {
             ui.add(bevy_egui::egui::ProgressBar::new(f).text("Склоны осыпаются…"));
-            let r = ui.button("Остановить").on_hover_text("Ничего не записывать; то же — Esc");
-            theme::mark(ui.ctx(), "erode:stop", r.rect);
-            if r.clicked() {
-                t.erode_cancel = true;
-            }
+            prop::buttons(ui, |ui| {
+                let r = ui.button("Остановить").on_hover_text("Ничего не записывать; то же — Esc");
+                theme::mark(ui.ctx(), "erode:stop", r.rect);
+                if r.clicked() {
+                    t.erode_cancel = true;
+                }
+            });
         }
         None => {
             if let Some(s) = &t.erode_said {
                 let r = ui.colored_label(theme::ACCENT, s.as_str());
                 theme::mark(ui.ctx(), "erode:said", r.rect);
             }
-            ui.label(theme::dim("Щелчок по склону · сила — как долго осыпается"));
+            prop::note(ui, "{mouse:left} по склону · сила — как долго осыпается");
         }
     }
 }

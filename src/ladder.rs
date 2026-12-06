@@ -342,7 +342,8 @@ pub fn follow(doc: &mut Doc, states: &mut Vec<(u64, Option<Ent>)>) {
 #[derive(Resource, Default)]
 pub struct Drawn {
     rev: Option<(u64, Option<u64>)>,
-    list: Vec<(V3, V3, V3, Vec<V3>, bool)>,
+    /// climb, top, facing, step-offs, has a problem, is the selected one
+    list: Vec<(V3, V3, V3, Vec<V3>, bool, bool)>,
 }
 
 fn prepare(world: &mut World) {
@@ -368,7 +369,7 @@ fn prepare(world: &mut World) {
         if checked {
             warns = Some((id, p.warns.clone()));
         }
-        list.push((p.p0, p.p1, p.n, downs, checked && !p.warns.is_empty()));
+        list.push((p.p0, p.p1, p.n, downs, checked && !p.warns.is_empty(), checked));
     }
     if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
         u.ladder.warns = warns;
@@ -392,7 +393,7 @@ fn bevy(p: V3) -> Vec3 {
 
 /// A ladder as it will be climbed: the path with arrows up it, the player's box at both ends, and a ring
 /// with a stalk where he steps off. Nothing like rungs: the game shows none.
-pub fn draw_one(g: &mut Gizmos<crate::mech::MechGizmos>, p0: V3, p1: V3, n: V3, downs: &[V3], col: Color) {
+pub fn draw_one<C: GizmoConfigGroup>(g: &mut Gizmos<C>, p0: V3, p1: V3, n: V3, downs: &[V3], col: Color) {
     let side = [-n[1], n[0], 0.0];
     g.line(bevy(p0), bevy(p1), col);
     let mut z = p0[2] + 24.0;
@@ -426,10 +427,16 @@ pub fn draw_one(g: &mut Gizmos<crate::mech::MechGizmos>, p0: V3, p1: V3, n: V3, 
     }
 }
 
-fn draw(mut g: Gizmos<crate::mech::MechGizmos>, d: Res<Drawn>) {
-    for (p0, p1, n, downs, bad) in &d.list {
+/// The selected ladder shows through walls and roofs; the others only where the blocks leave them in view,
+/// or every ladder inside a house would show through its roof.
+fn draw(mut over: Gizmos<crate::mech::MechGizmos>, mut g: Gizmos, d: Res<Drawn>) {
+    for (p0, p1, n, downs, bad, picked) in &d.list {
         let col = if *bad { Color::srgb(1.0, 0.55, 0.2) } else { Color::srgb(0.45, 0.95, 0.55) };
-        draw_one(&mut g, *p0, *p1, *n, downs, col);
+        if *picked {
+            draw_one(&mut over, *p0, *p1, *n, downs, col);
+        } else {
+            draw_one(&mut g, *p0, *p1, *n, downs, col);
+        }
     }
 }
 

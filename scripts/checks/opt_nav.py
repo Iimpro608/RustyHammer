@@ -26,7 +26,8 @@ shutil.rmtree(A.W + '/lad', ignore_errors=True)
 os.makedirs(A.SHOTS, exist_ok=True)
 A.install_copy(A.BUILT)
 SIZE = '2560x1440' if scale > 1.2 else None
-NAVGEN = 'C:/Users/user/Desktop/gmod-server/AAA_docs/navgen_ext/bin/NavGen.exe'
+# NAVGEN_EXE: a copy, while NavGen's own folder is being rebuilt
+NAVGEN = os.environ.get('NAVGEN_EXE', 'C:/Users/user/Desktop/gmod-server/AAA_docs/navgen_ext/bin/NavGen.exe')
 
 world = []
 for i, (lo, hi) in enumerate([((-16, -16, -16), (1040, 1040, 0)), ((-16, -16, 256), (1040, 1040, 272)), ((-16, -16, 0), (0, 1040, 256)), ((1024, -16, 0), (1040, 1040, 256)),
@@ -131,8 +132,9 @@ finally:
 data = open(nav_path, 'rb').read() if os.path.exists(nav_path) else b''
 magic, ver = struct.unpack_from('<II', data, 0) if len(data) >= 8 else (0, 0)
 check(magic == 0xFEEDFACE, f'the .nav is a nav file (magic {magic:#x}, version {ver})')
-reports = A.W + '/lad/RustyHammer/navgen/' + name
-check(os.path.isdir(reports), 'the reports stay in the editor\'s own folder of the sandbox')
+base = A.W + '/lad/RustyHammer/navgen'
+reports = [d for d in (os.listdir(base) if os.path.isdir(base) else []) if d.startswith(name + '.')]
+check(any(os.path.isfile(f'{base}/{d}/build.json') for d in reports), f'the reports stay in the editor\'s own folder of the sandbox: {reports}')
 if not A.FAILS:
     shutil.rmtree(A.W + '/maps', ignore_errors=True)
 A.finish()

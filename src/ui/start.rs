@@ -19,6 +19,7 @@ use crate::{AppPaths, Loaded, Loader};
 const LOGO: &[u8] = include_bytes!("../../assets/app/rusty_hammer.png");
 const LOGO_SMALL: &[u8] = include_bytes!("../../assets/app/rusty_hammer_small.png");
 const FONT_LICENSE: &str = include_str!("../../assets/FiraSans-License.txt");
+const MONO_LICENSE: &str = include_str!("../../assets/fonts/Hack-License.txt");
 const THIRD_PARTY: &str = include_str!("../../assets/app/THIRD_PARTY.txt");
 
 #[derive(Default)]
@@ -276,12 +277,21 @@ fn action_button(ui: &mut egui::Ui, set: &IconSet, rect: egui::Rect, icon: Icon,
         )
     };
     p.rect(rect, 8, bg, stroke, egui::StrokeKind::Inside);
-    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + 28.0, rect.center().y), egui::vec2(22.0, 22.0));
+    let compact = sub.is_empty() && keys.is_empty();
+    let ir = egui::Rect::from_center_size(egui::pos2(rect.left() + if compact { 18.0 } else { 28.0 }, rect.center().y), egui::vec2(22.0, 22.0));
     icons::paint(p, ir, icon, fg, set);
-    let x = rect.left() + 54.0;
+    let x = rect.left() + if compact { 35.0 } else { 54.0 };
     let tw = rect.right() - x - if keys.is_empty() { 14.0 } else { 70.0 };
-    if sub.is_empty() {
-        p.galley(egui::pos2(x, rect.center().y - 10.0), fit(p, title, 16.5, fg, tw), fg);
+    if compact {
+        let mut label = p.layout(title.into(), egui::FontId::proportional(14.0), fg, tw);
+        if label.size().y > rect.height() - 4.0 {
+            label = fit(p, title, 14.0, fg, tw);
+        }
+        p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, fg);
+    } else if rect.height() < 46.0 {
+        // no room for the second line: the title alone
+        let label = fit(p, title, 15.5, fg, tw);
+        p.galley(egui::pos2(x, rect.center().y - label.size().y / 2.0), label, fg);
     } else {
         p.galley(egui::pos2(x, rect.center().y - 20.0), fit(p, title, 16.5, fg, tw), fg);
         p.galley(egui::pos2(x, rect.center().y + 2.0), fit(p, sub, 12.5, sub_c, tw), sub_c);
@@ -306,7 +316,8 @@ struct CardOut {
 fn recent_card(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, e: &recent::Entry, rect: egui::Rect, k: usize, big: bool, selected: bool) -> CardOut {
     let exists = e.path.exists();
     let resp = ui.interact(rect, egui::Id::new(("recent_card", k)), egui::Sense::click());
-    theme::mark(ui.ctx(), format!("recent:{k}"), rect);
+    // a card half under the fold of the grid is marked by the part that shows
+    theme::mark(ui.ctx(), format!("recent:{k}"), rect.intersect(ui.clip_rect()));
     let hov = resp.hovered();
     let pic = if big { rect } else { egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), (rect.width() * 9.0 / 16.0).round())) };
     let p = ui.painter().clone();
@@ -482,33 +493,54 @@ fn error_banner(ui: &mut egui::Ui, set: &IconSet, msg: &str) -> bool {
 fn first_steps(ui: &mut egui::Ui, area: egui::Rect) {
     let w = area.width().min(760.0);
     let steps = [
-        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, Ctrl+O или перетащите файл в окно."),
-        ("Осмотритесь", "Правая кнопка мыши — повернуть взгляд, с ней W A S D — лететь, колесо — скорость. Щелчок выбирает вещь, стрелки на ней двигают."),
-        ("Сохраните", "Ctrl+S. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
+        ("Откройте карту", "Рабочую копию Вдовьего поля или любой файл .vmf — кнопкой слева, {key:file.open} или перетащите файл в окно."),
+        ("Осмотритесь", "Зажмите {mouse:right} и ведите мышь — взгляд повернётся; не отпуская, W A S D — лететь, {mouse:wheel} — скорость. {mouse:left} по вещи — выбрать её, стрелки на ней двигают её."),
+        ("Сохраните", "{key:file.save}. Прежняя версия файла уходит в копии карты, её можно вернуть из меню «Файл»."),
     ];
     let h = 96.0 * steps.len() as f32 + 150.0;
     let top = area.top() + ((area.height() - h) * 0.35).max(0.0);
     let p = ui.painter().clone();
-    theme::mark(ui.ctx(), "start:first:head", p.text(egui::pos2(area.left(), top), egui::Align2::LEFT_TOP, "С чего начать", egui::FontId::proportional(26.0), TEXT));
+    // a small window shows as much as fits, whole pieces only, and nothing below `area`
+    let bottom = area.bottom();
+    let head = fit(&p, "С чего начать", 26.0, TEXT, w);
+    let hr = egui::Rect::from_min_size(egui::pos2(area.left(), top), head.size());
+    p.galley(hr.min, head, TEXT);
+    theme::mark(ui.ctx(), "start:first:head", hr);
     let sub = p.layout("Здесь будут ваши карты — с картинкой того места, где вы остановились.".into(), egui::FontId::proportional(14.0), TEXT_DIM, w);
-    theme::mark(ui.ctx(), "start:first:sub", egui::Rect::from_min_size(egui::pos2(area.left(), top + 38.0), sub.size()));
-    p.galley(egui::pos2(area.left(), top + 38.0), sub, TEXT_DIM);
-    let mut y = top + 84.0;
+    let sr = egui::Rect::from_min_size(egui::pos2(area.left(), top + 38.0), sub.size());
+    if sr.bottom() > bottom {
+        return;
+    }
+    theme::mark(ui.ctx(), "start:first:sub", sr);
+    p.galley(sr.min, sub, TEXT_DIM);
+    let mut y = (top + 84.0).max(sr.bottom() + 16.0);
     for (n, (title, text)) in steps.iter().enumerate() {
+        let tg = fit(&p, title, 17.0, TEXT, w - 62.0);
+        let g = p.layout(crate::cmds::fill(text), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let tall = (26.0 + g.size().y).max(44.0);
+        if y + tall > bottom {
+            return;
+        }
         let c = egui::pos2(area.left() + 22.0, y + 22.0);
         p.circle_filled(c, 22.0, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 34));
         p.circle_stroke(c, 22.0, egui::Stroke::new(1.5, ACCENT));
         p.text(c, egui::Align2::CENTER_CENTER, (n + 1).to_string(), egui::FontId::proportional(19.0), ACCENT);
-        let t = p.text(egui::pos2(area.left() + 62.0, y + 2.0), egui::Align2::LEFT_TOP, *title, egui::FontId::proportional(17.0), TEXT);
-        let g = p.layout(text.to_string(), egui::FontId::proportional(13.5), TEXT_DIM, w - 62.0);
+        let t = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 2.0), tg.size());
+        p.galley(t.min, tg, TEXT);
         let body = egui::Rect::from_min_size(egui::pos2(area.left() + 62.0, y + 26.0), g.size());
         p.galley(body.min, g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("start:first:step{n}"), t.union(body).union(egui::Rect::from_center_size(c, egui::vec2(44.0, 44.0))));
-        y += 96.0;
+        y += (tall + 14.0).max(96.0);
     }
-    theme::mark(ui.ctx(), "start:first:hint", p.text(egui::pos2(area.left(), y + 4.0), egui::Align2::LEFT_TOP, "Начните с кнопки слева — выделенная подходит для первого раза.", egui::FontId::proportional(13.0), TEXT_FAINT));
-    let r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 30.0), egui::vec2(320.0, 28.0));
-    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам"));
+    let hint = p.layout("Начните с кнопки слева — выделенная подходит для первого раза.".into(), egui::FontId::proportional(13.0), TEXT_FAINT, w);
+    let hint_r = egui::Rect::from_min_size(egui::pos2(area.left(), y + 4.0), hint.size());
+    let r = egui::Rect::from_min_size(egui::pos2(area.left(), hint_r.bottom() + 10.0), egui::vec2(320.0f32.min(w), 28.0));
+    if r.bottom() > bottom {
+        return;
+    }
+    p.galley(hint_r.min, hint, TEXT_FAINT);
+    theme::mark(ui.ctx(), "start:first:hint", hint_r);
+    let b = ui.put(r, egui::Button::new("Или пройдите «Обучение» — дом по шагам").truncate());
     theme::mark(ui.ctx(), "start:first:lessons", b.rect);
     if b.clicked() {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
@@ -541,10 +573,13 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
 
     let m = (full.width() * 0.035).clamp(28.0, 88.0);
+    // the corner line's distance from the bottom edge: a small window keeps room under it for the check strip
+    let foot = (m * 0.55).max(22.0) + 8.0;
     let line = super::nogame::start_line(ui, full, actions);
     let mut inner = full.shrink(m);
     inner.min.y = inner.min.y.max(full.top() + line + 8.0);
-    let lw = (full.width() * 0.27).clamp(330.0, 560.0);
+    // a narrow window (a small laptop at a large interface scale) still leaves the right side some room
+    let lw = (full.width() * 0.27).clamp(330.0, 560.0).min(full.width() * 0.48);
     let left = egui::Rect::from_min_size(inner.min, egui::vec2(lw, inner.height()));
     let right = egui::Rect::from_min_max(egui::pos2(left.right() + m * 1.1, inner.top()), inner.max);
 
@@ -552,46 +587,74 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     // the line about a missing game takes its room from the emblem, so the buttons stay where they were
     let es = ((lw * 0.42).clamp(128.0, 236.0) - line).max(64.0);
     // on a short window the emblem gives way so the buttons end above the version line in the corner
-    let buttons = if wf { 4.0 } else { 3.0 };
+    let buttons = if wf { 5.0 } else { 4.0 };
     let below = 14.0 + 56.0 * 1.25 + 46.0 + buttons * (62.0 + 12.0) + 4.0;
-    let es = es.min(full.bottom() - m * 0.55 - 8.0 - 24.0 - inner.top() - below).max(48.0);
-    let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
-    glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
-    p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-    let ts = (es * 0.26).clamp(34.0, 56.0);
-    let mut y = er.bottom() + 14.0;
-    theme::mark(ctx, "start:emblem", er);
+    let es = es.min(full.bottom() - foot - 24.0 - inner.top() - below);
+    // too short even for the small emblem: it goes, the name gets smaller, the buttons get lower
+    let tight = es < 48.0;
+    let mut y = inner.top();
+    let ts = if tight { 26.0 } else { (es * 0.26).clamp(34.0, 56.0) };
+    if !tight {
+        let er = egui::Rect::from_min_size(left.min + egui::vec2(-es * 0.06, 0.0), egui::vec2(es, es));
+        glow(&p, er.center(), es * 0.9, egui::Color32::from_rgba_unmultiplied(236, 120, 30, 26));
+        p.image(emblem(ctx, false, es), er, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        theme::mark(ctx, "start:emblem", er);
+        y = er.bottom() + 14.0;
+    }
     theme::mark(ctx, "start:title", p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, app::NAME, egui::FontId::proportional(ts), TEXT));
     y += ts * 1.25;
-    theme::mark(ctx, "start:subtitle", p.text(egui::pos2(left.left(), y), egui::Align2::LEFT_TOP, "Редактор карт для движка Source", egui::FontId::proportional(16.0), TEXT_DIM));
-    y += 46.0;
-    let bh = 62.0;
+    let subtitle = fit(&p, "Редактор карт для движка Source", 16.0, TEXT_DIM, lw);
+    let sr = egui::Rect::from_min_size(egui::pos2(left.left(), y), subtitle.size());
+    p.galley(sr.min, subtitle, TEXT_DIM);
+    theme::mark(ctx, "start:subtitle", sr);
+    y += if tight { 30.0 } else { 46.0 };
+    // the emblem has already given all it can: then the buttons get lower, so they end above the corner line
+    let room = full.bottom() - foot - 24.0 - y;
+    let (bh, gap) = if room >= buttons * (62.0 + 12.0) {
+        (62.0, 12.0)
+    } else if !tight {
+        ((room / buttons - 8.0).clamp(40.0, 62.0), 8.0)
+    } else {
+        ((room / buttons - 6.0).clamp(30.0, 62.0), 6.0)
+    };
     let open_r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     let primary_open = !s.recent.is_empty() || !wf;
     if action_button(ui, set, open_r, Icon::FileOpen, "Открыть карту…", "Файл .vmf из любой папки", &cmds::keys_text(Cmd::FileOpen, settings), primary_open, "start:open").clicked() && !s.dialog_open() {
         actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
     }
-    y += bh + 12.0;
+    y += bh + gap;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
     if action_button(ui, set, r, Icon::KindTerrain, "Новая карта…", "Земля, небо и свет — с нуля", "", false, "start:new").clicked() && !busy {
         s.new_map = true;
         s.new_map_error = None;
     }
-    y += bh + 12.0;
+    y += bh + gap;
     let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
-    if action_button(ui, set, r, Icon::Help, "Обучение", "Построить дом, замок или поляну по шагам", "", false, "start:lessons").clicked() && !busy {
+    if action_button(ui, set, r, Icon::Lessons, "Обучение", "Короткие уроки по шагам на учебных картах", "", false, "start:lessons").clicked() && !busy {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("wf_open_lessons"), true));
     }
-    y += bh + 12.0;
+    y += bh + gap;
+    let half = (lw - gap) / 2.0;
+    let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(half, bh));
+    if action_button(ui, set, r, Icon::RoomJoin, "Онлайн", "Комната друга", "", false, "start:together")
+        .on_hover_text("Войти в комнату друга по адресу и коду").clicked() && !busy {
+        crate::collab::room::open_join(ui.ctx());
+    }
+    let r = r.translate(egui::vec2(half + gap, 0.0));
+    if action_button(ui, set, r, Icon::ServerJoin, "Подключиться к серверу…", "", "", false, "start:server")
+        .on_hover_text("К постоянному серверу по адресу, имени и паролю").clicked() && !busy {
+        crate::collab::room::open_server(ui.ctx());
+    }
+    y += bh + gap;
     if wf {
         let r = egui::Rect::from_min_size(egui::pos2(left.left(), y), egui::vec2(lw, bh));
         if action_button(ui, set, r, Icon::Project, "Рабочая копия Вдовьего поля", "Карта генератора: ваши правки записываются", "", !primary_open, "start:wf").clicked() {
             actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
         }
-        y += bh + 12.0;
+        y += bh + gap;
     }
     // the corner line below keeps its place; on a short window the hint gives way to it
-    let vy = full.bottom() - m * 0.55 - 8.0;
+    let vy = full.bottom() - foot;
     let hint = p.layout_no_wrap("или перетащите файл .vmf в это окно".into(), egui::FontId::proportional(13.0), TEXT_FAINT);
     if y + 4.0 + hint.size().y + 10.0 < vy - 10.0 {
         let r = egui::Rect::from_min_size(egui::pos2(left.left() + 2.0, y + 4.0), hint.size());
@@ -610,7 +673,13 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
 
     // corner: version and «О программе», quiet
     let about_g = p.layout_no_wrap("О программе".into(), egui::FontId::proportional(13.0), TEXT_DIM);
-    let ver = format!("версия {} · сделано {}", app::VERSION, app::AUTHOR);
+    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
+    let mut ver = format!("версия {} · {} · сделано {}", app::VERSION, app::version::build_text(), app::AUTHOR);
+    let links = 18.0 + about_g.size().x + 18.0 + guide_g.size().x;
+    if left.left() + p.layout_no_wrap(ver.clone(), egui::FontId::proportional(12.5), TEXT_FAINT).size().x + links > full.right() - m * 0.5 {
+        // the build and the author are in «О программе» as well
+        ver = format!("версия {}", app::VERSION);
+    }
     theme::mark(ctx, "start:version", p.text(egui::pos2(left.left(), vy), egui::Align2::LEFT_CENTER, &ver, egui::FontId::proportional(12.5), TEXT_FAINT));
     let vw = p.layout_no_wrap(ver, egui::FontId::proportional(12.5), TEXT_FAINT).size().x;
     let ar = egui::Rect::from_min_size(egui::pos2(left.left() + vw + 18.0, vy - about_g.size().y / 2.0 - 3.0), about_g.size() + egui::vec2(0.0, 6.0));
@@ -624,7 +693,6 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if about.clicked() {
         s.about = true;
     }
-    let guide_g = p.layout_no_wrap("Справочник по инструментам".into(), egui::FontId::proportional(13.0), TEXT_DIM);
     let gr = egui::Rect::from_min_size(egui::pos2(ar.right() + 18.0, ar.top()), guide_g.size() + egui::vec2(0.0, 6.0));
     let guide = ui.interact(gr, egui::Id::new("start_guide"), egui::Sense::click()).on_hover_text(format!("Что делает каждый инструмент и как им пользоваться ({})", cmds::keys_text(Cmd::Help, settings)));
     theme::mark(ctx, "start:guide", gr);
@@ -658,7 +726,9 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
             .rect;
         top = r.bottom() + 18.0;
     }
-    let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), right.max);
+    // the corner line may reach under this side: then this side ends above it
+    let low = if gr.right() > right.left() { (vy - 18.0).min(right.bottom()) } else { right.bottom() };
+    let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low));
     if s.recent.is_empty() {
         first_steps(ui, right);
     } else {
@@ -677,7 +747,7 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     let h = h.union(p.text(head + egui::vec2(h.width() + 10.0, 7.0), egui::Align2::LEFT_TOP, n.to_string(), egui::FontId::proportional(14.0), TEXT_FAINT));
     theme::mark(ui.ctx(), "start:recent:head", h);
     // the key hint only where it does not run into the heading
-    let keys = p.layout_no_wrap("Enter — открыть · стрелки — выбрать · правая кнопка — ещё".into(), egui::FontId::proportional(12.5), TEXT_FAINT);
+    let keys = p.layout_no_wrap(crate::cmds::fill("Enter — открыть · стрелки — выбрать · {mouse:right} — ещё"), egui::FontId::proportional(12.5), TEXT_FAINT);
     let kr = egui::Rect::from_min_size(egui::pos2(area.right() - keys.size().x, area.top() + 7.0), keys.size());
     if kr.left() > h.right() + 24.0 {
         p.galley(kr.min, keys, TEXT_FAINT);
@@ -691,7 +761,10 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     // the latest map is the big card; the more space the others leave, the taller it is
     let rest_rows = if n > 1 { 1.0 } else { 0.0 };
     let big_h = (body.height() - rest_rows * (ch + gap)).min(body.width() * 9.0 / 16.0).max(240.0).min(body.height());
-    st.sel = st.sel.min(n - 1);
+    // on a short window the big card takes the whole side; the others wait for a taller one
+    let show_grid = n > 1 && body.bottom() - (body.top() + big_h) - gap >= 60.0;
+    let last = if show_grid { n - 1 } else { 0 };
+    st.sel = st.sel.min(last);
 
     // keys: arrows walk the cards, Enter opens the chosen one
     if !busy {
@@ -699,14 +772,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
             (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::Enter))
         });
         let sel = st.sel;
-        if r && sel + 1 < n {
+        if r && sel < last {
             st.sel = sel + 1;
         }
         if l && sel > 0 {
             st.sel = sel - 1;
         }
         if dn {
-            st.sel = if sel == 0 { 1.min(n - 1) } else { (sel + cols).min(n - 1) };
+            st.sel = if sel == 0 { 1.min(last) } else { (sel + cols).min(last) };
         }
         if up {
             st.sel = if sel <= cols { 0 } else { sel - cols };
@@ -720,7 +793,7 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
     let mut outs: Vec<(usize, CardOut)> = Vec::new();
     let big = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), big_h));
     outs.push((0, recent_card(ui, st, set, &list[0], big, 0, true, st.sel == 0)));
-    if n > 1 {
+    if show_grid {
         let grid_top = big.bottom() + gap;
         let grid = egui::Rect::from_min_max(egui::pos2(body.left(), grid_top), egui::pos2(body.right() + 8.0, body.bottom()));
         let rows = (n - 1).div_ceil(cols);
@@ -847,14 +920,25 @@ const MAIN_PARTS: &[(&str, &str, &str)] = &[
     ("serde, serde_json, rayon, anyhow, texture2ddecoder", "служебные", "MIT / Apache-2.0"),
 ];
 
-fn about(ctx: &egui::Context, s: &mut Session) {
+fn about(ctx: &egui::Context, s: &mut Session, _icons: &icons::IconSet) {
     if !s.about {
+        s.about_shown = None;
         return;
     }
+    let ver_text = format!("Версия {}, {}", app::VERSION, app::version::build_text());
+    let date_text = format!("Собрана {}", app::version::date());
     let mut open = true;
-    egui::Window::new("О программе").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(540.0).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0)).show(ctx, |ui| {
-        ui.set_width(540.0);
-        ui.set_max_width(540.0);
+    let mut close = false;
+    // before a map is open there is no work area yet; an unbounded one put the anchored window at NaN
+    let work = theme::work_rect();
+    let work = if work.is_finite() { work } else { ctx.content_rect() };
+    let width = 540.0f32.min(work.width() - 40.0).max(320.0);
+    let copied = s.about_copied.as_ref().is_some_and(|(_, t)| t.elapsed() < std::time::Duration::from_secs(2));
+    let mut copy = false;
+    let about = egui::Window::new("О программе").constrain_to(work).id(egui::Id::new("app_about")).open(&mut open).collapsible(false).resizable(false).default_width(width).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0));
+    let win = theme::fit_window(ctx, about, egui::Id::new("app_about")).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.set_max_width(width);
         ui.horizontal(|ui| {
             let id = emblem(ui.ctx(), false, 96.0);
             ui.add(egui::Image::new((id, egui::vec2(96.0, 96.0))));
@@ -862,7 +946,9 @@ fn about(ctx: &egui::Context, s: &mut Session) {
             ui.vertical(|ui| {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(app::NAME).size(22.0).strong().color(TEXT));
-                ui.label(theme::dim(format!("Версия {}", app::VERSION)));
+                let r = ui.label(egui::RichText::new(&ver_text).color(TEXT));
+                theme::mark(ui.ctx(), "about:version", r.rect);
+                ui.label(theme::dim(&date_text));
                 ui.label(egui::RichText::new(format!("Сделано {}", app::AUTHOR)).color(TEXT));
                 let link = ui.hyperlink_to(egui::RichText::new("github.com/Iimpro608").color(ACCENT), app::GITHUB).on_hover_text(app::GITHUB);
                 theme::mark(ui.ctx(), "about:github", link.rect);
@@ -870,13 +956,34 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         });
         ui.add_space(8.0);
         ui.label(theme::dim("Редактор карт для движка Source (Garry's Mod): открывает и сохраняет VMF без потерь."));
+        #[cfg(feature = "licensed")]
+        {
+            ui.add_space(6.0);
+            if crate::license::about_rows(ui, _icons) {
+                close = true;
+            }
+        }
         ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let b = ui.button(if copied { "Скопировано" } else { "Скопировать" }).on_hover_text("Скопировать строку с версией и сборкой — вставьте её в сообщение о проблеме");
+            theme::mark(ui.ctx(), "about:copy", b.rect);
+            copy = b.clicked();
+            let b = ui.button("Закрыть");
+            theme::mark(ui.ctx(), "about:close", b.rect);
+            close = b.clicked();
+        });
+        ui.add_space(4.0);
         let c = egui::CollapsingHeader::new("Сторонние компоненты и лицензии").id_salt("about_licences").show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(theme::fit_h(300.0, 380.0)).show(ui, |ui| {
                 theme::section(ui, "Шрифт");
                 ui.label("Fira Sans — SIL Open Font License 1.1");
                 egui::CollapsingHeader::new("Текст лицензии шрифта").id_salt("about_font").show(ui, |ui| {
                     ui.label(egui::RichText::new(FONT_LICENSE).size(11.0).color(TEXT_DIM));
+                });
+                // the letters of «Надпись» in the «Ровный» font
+                ui.label("Hack — MIT, Bitstream Vera License");
+                egui::CollapsingHeader::new("Текст лицензии шрифта Hack").id_salt("about_font_mono").show(ui, |ui| {
+                    ui.label(egui::RichText::new(MONO_LICENSE).size(11.0).color(TEXT_DIM));
                 });
                 theme::section(ui, "Библиотеки");
                 for (n, what, lic) in MAIN_PARTS {
@@ -899,7 +1006,23 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         ui.add_space(4.0);
         ui.label(theme::faint(format!("Данные программы: {}", app::data::dir().display())));
     });
-    if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if let Some(w) = &win {
+        theme::mark(ctx, "about:win", w.response.rect);
+    }
+    s.about_shown = Some(vec![ver_text, date_text]);
+    if copy {
+        let line = app::version::line();
+        // a check drives the editor on someone's desktop: the clipboard there is theirs
+        if !crate::input::port_only() {
+            ctx.copy_text(line.clone());
+        }
+        crate::wlog!("версия скопирована: {line}");
+        s.about_copied = Some((line, std::time::Instant::now()));
+    }
+    if copied {
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+    if !open || close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         s.about = false;
     }
 }
@@ -924,17 +1047,26 @@ pub fn system(
         theme::setup(&ctx);
         u.icons = icons::load(&ctx);
         u.fonts_set = true;
+    } else if u.icons.stale(&ctx) {
+        u.icons = icons::load(&ctx);
     }
     if s.start {
-        if (ctx.zoom_factor() - settings.ui_scale).abs() > 1e-3 {
-            ctx.set_zoom_factor(settings.ui_scale);
-        }
+        // the start screen has no bars: its windows fit the whole window, at the zoom of this pass
+        theme::set_work_rect(ctx.content_rect());
+        super::textaudit::set_screen(ctx.content_rect(), theme::zoom(&ctx));
+        u.zoom = theme::zoom(&ctx);
         let rects = theme::take_marks(&ctx);
-        screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        // no top bar or status line here: windows opened from this screen keep to the whole window
+        theme::set_work_rect(ctx.content_rect());
+        // without access the key screen stands in for this one (license::draw)
+        let gated = !crate::license::ok();
+        if !gated {
+            screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        }
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
         actions.ui_report = serde_json::json!({
-            "screen": "start",
+            "screen": if gated { "license" } else { "start" },
             "recent": s.recent.len(),
             "selected": st.sel,
             "error": s.error,
@@ -942,11 +1074,25 @@ pub fn system(
             "asking": s.confirm.is_some(),
             "drop_hover": s.drop_hover.as_ref().map(|p| p.display().to_string()),
             "rects": theme::marks_json(&rects),
+            "typing": u.typing,
+            "egui_focused": ctx.input(|i| i.focused),
+            "caret": ctx.text_edit_focused(),
+            "texts": super::textaudit::report(),
         });
+        super::geometry_report(&ctx, &mut actions.ui_report);
+        if crate::input::port_only() {
+            // in the bottom right corner: the version line holds the left one, the cards end above it
+            let c = ctx.content_rect();
+            crate::ui::check_strip(&ctx, egui::Rect::from_min_max(egui::pos2(c.right() - 320.0, c.top()), c.max));
+        }
+    }
+    if !crate::license::ok() {
+        s.about = false;
+        return Ok(());
     }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());
-    about(&ctx, &mut s);
+    about(&ctx, &mut s, &u.icons);
     drop_overlay(&ctx, &s);
     Ok(())
 }
@@ -955,132 +1101,149 @@ pub fn system(
 pub fn file_menu(ui: &mut egui::Ui, actions: &mut Actions, s: &mut Session, settings: &Settings, ready: bool, wf: bool) {
     let m = ui.menu_button("Файл", |ui| {
         ui.set_min_width(280.0);
-        let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
-            let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(cmds::keys_text(c, settings)));
-            theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
-            r.clicked()
-        };
-        let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
-        theme::mark(ui.ctx(), "file:new", r.rect);
-        if r.clicked() {
-            s.new_map = true;
-            s.new_map_error = None;
-            ui.close();
-        }
-        if item(ui, Cmd::FileOpen, "Открыть…", !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
-            ui.close();
-        }
-        let rm = ui.menu_button("Недавние", |ui| {
-            ui.set_min_width(320.0);
-            let list = s.recent.clone();
-            if list.is_empty() {
-                ui.label(theme::faint("Пока пусто"));
+        // a large interface on a small screen leaves less height than the whole menu takes, and «О программе» is last
+        let tall = (ui.ctx().content_rect().height() - 70.0).max(160.0);
+        // a popup gives its contents less height than the window has: without the minimum the list scrolled
+        // even where the whole menu fits
+        let shown = egui::ScrollArea::vertical().id_salt("file_menu").max_height(tall).min_scrolled_height(tall).show(ui, |ui| {
+            let item = |ui: &mut egui::Ui, c: Cmd, text: &str, enabled: bool| -> bool {
+                let key = super::keycap::menu(c);
+                let r = ui.add_enabled(enabled, egui::Button::new(text).shortcut_text(&key));
+                theme::mark(ui.ctx(), format!("file:{}", cmds::def(c).id), r.rect);
+                super::keycap::note_menu(ui.ctx(), format!("file:{}", cmds::def(c).id), &key);
+                r.clicked()
+            };
+            let r = ui.add_enabled(!s.dialog_open(), egui::Button::new("Новая карта…"));
+            theme::mark(ui.ctx(), "file:new", r.rect);
+            if r.clicked() {
+                s.new_map = true;
+                s.new_map_error = None;
+                ui.close();
             }
-            for (k, e) in list.iter().take(12).enumerate() {
-                let exists = e.path.exists();
-                let r = ui.add_enabled(exists, egui::Button::new(e.name()).shortcut_text(time::when(time::from_unix(e.opened)))).on_hover_text(e.path.display().to_string());
-                theme::mark(ui.ctx(), format!("file:recent:{k}"), r.rect);
-                if r.clicked() {
-                    actions.push(Action::App(AppReq::Open { path: e.path.clone(), force: false }));
-                    ui.close();
+            if item(ui, Cmd::FileOpen, "Открыть…", !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Open }));
+                ui.close();
+            }
+            let rm = ui.menu_button("Недавние", |ui| {
+                ui.set_min_width(320.0);
+                let list = s.recent.clone();
+                if list.is_empty() {
+                    ui.label(theme::faint("Пока пусто"));
                 }
+                for (k, e) in list.iter().take(12).enumerate() {
+                    let exists = e.path.exists();
+                    let r = ui.add_enabled(exists, egui::Button::new(e.name()).shortcut_text(time::when(time::from_unix(e.opened)))).on_hover_text(e.path.display().to_string());
+                    theme::mark(ui.ctx(), format!("file:recent:{k}"), r.rect);
+                    if r.clicked() {
+                        actions.push(Action::App(AppReq::Open { path: e.path.clone(), force: false }));
+                        ui.close();
+                    }
+                }
+                if !list.is_empty() {
+                    ui.separator();
+                    if ui.button("Очистить список").clicked() {
+                        actions.push(Action::Recent(app::RecentReq { remove: None, clear: true }));
+                        ui.close();
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "file:recent", rm.response.rect);
+            ui.separator();
+            if item(ui, Cmd::Save, "Сохранить", ready && !actions.busy()) {
+                actions.push(Action::Save { path: None });
+                ui.close();
             }
-            if !list.is_empty() {
+            if item(ui, Cmd::FileSaveAs, "Сохранить как…", ready && !s.dialog_open()) {
+                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
+                ui.close();
+            }
+            let full = !settings.simple;
+            if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
+                actions.push(Action::SaveVersion(app::history::VersionReq {}));
+                ui.close();
+            }
+            if item(ui, Cmd::FileBackups, "Копии карты…", ready) {
+                actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
+                ui.close();
+            }
+            if full {
                 ui.separator();
-                if ui.button("Очистить список").clicked() {
-                    actions.push(Action::Recent(app::RecentReq { remove: None, clear: true }));
+                if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
+                    actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
                     ui.close();
                 }
+                if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
+                    actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
+                    ui.close();
+                }
+                if item(ui, Cmd::Project, "Проект…", ready) {
+                    actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
+                    ui.close();
+                }
+            }
+            if s.mode == Some(MapMode::Plain) {
+                let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
+                theme::mark(ui.ctx(), "file:ready", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
+                    ui.close();
+                }
+                let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
+                theme::mark(ui.ctx(), "file:sendpack", r.rect);
+                if r.clicked() {
+                    actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
+                    ui.close();
+                }
+                let r = ui
+                    .add_enabled(ready && !s.dialog_open(), egui::Button::new("Отдать карту товарищу…"))
+                    .on_hover_text("Один файл: карта и все наборы, из которых она берёт модели и текстуры. Товарищ перетащит его в окно своего редактора — и карта откроется со всеми вещами");
+                theme::mark(ui.ctx(), "file:share", r.rect);
+                if r.clicked() {
+                    actions.push(Action::Assets(crate::content::AssetsReq::ShareMap { path: None, whole_mine: false }));
+                    ui.close();
+                }
+                let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
+                theme::mark(ui.ctx(), "file:buildset", r.rect);
+                if r.clicked() {
+                    super::buildset::open();
+                    ui.close();
+                }
+            }
+            let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
+            theme::mark(ui.ctx(), "file:bounds", r.rect);
+            if r.clicked() {
+                crate::bounds::set_open(true);
+                ui.close();
+            }
+            ui.separator();
+            if wf {
+                let r = ui.button("Рабочая копия Вдовьего поля");
+                theme::mark(ui.ctx(), "file:wf", r.rect);
+                if r.clicked() {
+                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
+                    ui.close();
+                }
+                // a beginner meets it on the start screen when the copy fails to open
+                let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
+                if let Some(r) = &r {
+                    theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
+                }
+                if r.is_some_and(|r| r.clicked()) {
+                    actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
+                    ui.close();
+                }
+            }
+            if item(ui, Cmd::FileClose, "Закрыть карту", ready) {
+                actions.push(Action::App(AppReq::Close { force: false }));
+                ui.close();
+            }
+            ui.separator();
+            if item(ui, Cmd::About, "О программе", true) {
+                s.about = true;
+                ui.close();
             }
         });
-        theme::mark(ui.ctx(), "file:recent", rm.response.rect);
-        ui.separator();
-        if item(ui, Cmd::Save, "Сохранить", ready && !actions.busy()) {
-            actions.push(Action::Save { path: None });
-            ui.close();
-        }
-        if item(ui, Cmd::FileSaveAs, "Сохранить как…", ready && !s.dialog_open()) {
-            actions.push(Action::App(AppReq::Dialog { kind: DialogKind::SaveAs }));
-            ui.close();
-        }
-        let full = !settings.simple;
-        if full && item(ui, Cmd::FileVersion, "Сохранить версию", ready && !actions.busy()) {
-            actions.push(Action::SaveVersion(app::history::VersionReq {}));
-            ui.close();
-        }
-        if item(ui, Cmd::FileBackups, "Копии карты…", ready) {
-            actions.push(Action::Backups(app::history::BackupsReq::Show { show: Some(true) }));
-            ui.close();
-        }
-        if full {
-            ui.separator();
-            if item(ui, Cmd::FileExport, "Выбранное в VMF…", ready && !s.dialog_open()) {
-                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Export }));
-                ui.close();
-            }
-            if item(ui, Cmd::FileImport, "Вставить карту…", ready && !s.dialog_open()) {
-                actions.push(Action::App(AppReq::Dialog { kind: DialogKind::Import }));
-                ui.close();
-            }
-            if item(ui, Cmd::Project, "Проект…", ready) {
-                actions.push(Action::Project(app::project::ProjectReq::Show { show: Some(true) }));
-                ui.close();
-            }
-        }
-        if s.mode == Some(MapMode::Plain) {
-            let r = ui.add_enabled(ready, egui::Button::new("Проверить карту…")).on_hover_text("Что помешает собрать карту или испортит игру — со ссылкой на место");
-            theme::mark(ui.ctx(), "file:ready", r.rect);
-            if r.clicked() {
-                actions.push(Action::Ready(crate::ready::ReadyReq { op: Some("open".into()) }));
-                ui.close();
-            }
-            let r = ui.add_enabled(ready, egui::Button::new("Упаковать карту для отправки…")).on_hover_text("Положить в собранную карту всё своё: модели, материалы, звуки, небо — чтобы у игроков не было ошибок и шахматки");
-            theme::mark(ui.ctx(), "file:sendpack", r.rect);
-            if r.clicked() {
-                actions.push(Action::SendPack(crate::content::sendpack::SendReq { op: Some("open".into()) }));
-                ui.close();
-            }
-            let r = ui.add_enabled(ready, egui::Button::new("Настройки сборки…"));
-            theme::mark(ui.ctx(), "file:buildset", r.rect);
-            if r.clicked() {
-                super::buildset::open();
-                ui.close();
-            }
-        }
-        let r = ui.add_enabled(ready, egui::Button::new("Границы мира…"));
-        theme::mark(ui.ctx(), "file:bounds", r.rect);
-        if r.clicked() {
-            crate::bounds::set_open(true);
-            ui.close();
-        }
-        ui.separator();
-        if wf {
-            let r = ui.button("Рабочая копия Вдовьего поля");
-            theme::mark(ui.ctx(), "file:wf", r.rect);
-            if r.clicked() {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: false }));
-                ui.close();
-            }
-            // a beginner meets it on the start screen when the copy fails to open
-            let r = if full { Some(ui.button("Пересобрать рабочую копию").on_hover_text("Собрать копию заново из карты генератора и записанных правок, если она не открывается или испорчена")) } else { None };
-            if let Some(r) = &r {
-                theme::mark(ui.ctx(), "file:wf_rebuild", r.rect);
-            }
-            if r.is_some_and(|r| r.clicked()) {
-                actions.push(Action::App(AppReq::WorkingCopy { force: false, rebuild: true }));
-                ui.close();
-            }
-        }
-        if item(ui, Cmd::FileClose, "Закрыть карту", ready) {
-            actions.push(Action::App(AppReq::Close { force: false }));
-            ui.close();
-        }
-        ui.separator();
-        if item(ui, Cmd::About, "О программе", true) {
-            s.about = true;
-            ui.close();
-        }
+        theme::mark(ui.ctx(), "file:menu", shown.inner_rect);
     });
     theme::mark(ui.ctx(), "menu:Файл", m.response.rect);
 }

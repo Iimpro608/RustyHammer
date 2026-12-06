@@ -44,6 +44,8 @@ pub enum Origin {
 pub struct Vfs {
     map: HashMap<String, Src>,
     vpks: Vec<source_vpk::Vpk>,
+    /// Beside `vpks`: the VPK ships with Garry's Mod itself (see [`stock_vpk`]).
+    stock: Vec<bool>,
     pub roots: Vec<PathBuf>,
     pub vpk_paths: Vec<PathBuf>,
     pub gma_paths: Vec<PathBuf>,
@@ -56,6 +58,14 @@ pub struct Vfs {
     /// Folders the editor reads although the map's project does not name them (the launch mount.cfg): players
     /// are not known to have them, so their files count as a package's.
     borrowed: std::sync::RwLock<Vec<PathBuf>>,
+    /// Enabled packs of the editor's library, after the project folder and before everything else.
+    library: std::sync::RwLock<Vec<LibPack>>,
+}
+
+struct LibPack {
+    id: String,
+    title: String,
+    files: HashMap<String, PathBuf>,
 }
 
 #[derive(Default)]
@@ -68,7 +78,41 @@ struct Overlay {
 const INDEXED: [&str; 5] = ["materials", "models", "sound", "scripts", "particles"];
 
 fn indexed(n: &str) -> bool {
-    INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/')
+    INDEXED.iter().any(|d| n.len() > d.len() && n.starts_with(d) && n.as_bytes()[d.len()] == b'/') && safe_rel(n)
+}
+
+/// A name that, joined to a folder, stays in it on Windows: plain parts split by `/`, none of them `.`/`..`, no
+/// root, drive or stream (`:`), no device name such as `nul.mdl` or `COM1`, no trailing dot or space. Names in a
+/// workshop package are the author's and get written to disk.
+pub fn safe_rel(n: &str) -> bool {
+    !n.is_empty() && n.split('/').all(safe_part)
+}
+
+fn safe_part(p: &str) -> bool {
+    const DEVICES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
+    if p.is_empty() || p == "." || p == ".." || p.ends_with(['.', ' ']) {
+        return false;
+    }
+    if p.chars().any(|c| c < ' ' || "<>:\"\\|?*".contains(c)) {
+        return false;
+    }
+    let stem = p.split('.').next().unwrap_or("").trim_end().to_ascii_lowercase();
+    let numbered = (stem.starts_with("com") || stem.starts_with("lpt")) && stem.chars().count() == 4 && stem.chars().nth(3).is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c));
+    !DEVICES.contains(&stem.as_str()) && !numbered
+}
+
+/// A VPK every Garry's Mod player has: the game's own two in garrysmod/, or one in sourceengine/ beside it. VPKs of
+/// other games the project mounts (Counter-Strike: Source and the like) are not: they are bought apart, and a game
+/// mounted here may be missing at a friend's.
+pub fn stock_vpk(p: &Path) -> bool {
+    let low = |s: Option<&std::ffi::OsStr>| s.map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let (dir, name) = (low(p.parent().and_then(|d| d.file_name())), low(p.file_name()));
+    let beside_game = p.parent().and_then(|d| d.parent()).is_some_and(|g| g.join("garrysmod").join("gameinfo.txt").is_file());
+    match dir.as_str() {
+        "garrysmod" => ["garrysmod_dir.vpk", "fallbacks_dir.vpk"].contains(&name.as_str()),
+        "sourceengine" => beside_game,
+        _ => false,
+    }
 }
 
 /// What the game itself shows: garrysmod/, its addon folders, then the game's and sourceengine's VPKs.
@@ -280,6 +324,7 @@ impl Vfs {
 
         let mut map: HashMap<String, Src> = HashMap::new();
         let mut vpks = Vec::new();
+        let mut stock = Vec::new();
         let mut kept_vpks = Vec::new();
         let mut gmas = Vec::new();
         let mut gma_titles = Vec::new();
@@ -302,6 +347,7 @@ impl Vfs {
                         }
                     }
                     vpks.push(v);
+                    stock.push(stock_vpk(p));
                     kept_vpks.push(p.clone());
                 }
                 Source::Gma(p) if gma_paths.get(gi) == Some(p) => {
@@ -320,7 +366,7 @@ impl Vfs {
                 _ => {}
             }
         }
-        Self { map, vpks, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default() }
+        Self { map, vpks, stock, roots, vpk_paths: kept_vpks, gma_paths: gmas, gma_titles, missing_roots, project: Default::default(), borrowed: Default::default(), library: Default::default() }
     }
 
     pub fn set_borrowed(&self, roots: Vec<PathBuf>) {
@@ -339,14 +385,71 @@ impl Vfs {
         self.set_project(root);
     }
 
-    /// Every path under a folder (`particles/`), from the project and from everything mounted.
+    /// Every path under a folder (`particles/`), from the project, the library and everything mounted.
     pub fn files_under(&self, prefix: &str) -> Vec<String> {
         let p = normalize(prefix);
         let mut v: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(&p)).cloned().collect();
+        for l in self.library.read().unwrap().iter() {
+            v.extend(l.files.keys().filter(|k| k.starts_with(&p)).cloned());
+        }
         v.extend(self.map.keys().filter(|k| k.starts_with(&p)).cloned());
         v.sort();
         v.dedup();
         v
+    }
+
+    /// The library's enabled packs (id, name, folder), read now.
+    pub fn set_library(&self, packs: Vec<(String, String, PathBuf)>) {
+        let v: Vec<LibPack> = packs.into_iter().map(|(id, title, root)| LibPack { id, title, files: index_root(&root).into_iter().collect() }).collect();
+        *self.library.write().unwrap() = v;
+    }
+
+    fn lib_file(&self, key: &str) -> Option<PathBuf> {
+        self.library.read().unwrap().iter().find_map(|p| p.files.get(key).cloned())
+    }
+
+    /// The file is read from a pack of the library (and not from the project folder).
+    pub fn is_library(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        !self.project.read().unwrap().files.contains_key(&key) && self.lib_file(&key).is_some()
+    }
+
+    /// The library pack a file is read from: its folder name and its name.
+    pub fn library_pack(&self, rel: &str) -> Option<(String, String)> {
+        let key = normalize(rel);
+        if self.project.read().unwrap().files.contains_key(&key) {
+            return None;
+        }
+        self.library.read().unwrap().iter().find(|p| p.files.contains_key(&key)).map(|p| (p.id.clone(), p.title.clone()))
+    }
+
+    /// Model files of the library's packs, with the pack's folder name and name.
+    /// Game paths of the enabled library packs' files that end with `ext` (".vmt").
+    pub fn library_files(&self, ext: &str) -> Vec<String> {
+        let mut v: Vec<String> = self.library.read().unwrap().iter().flat_map(|p| p.files.keys().filter(|k| k.ends_with(ext)).cloned().collect::<Vec<_>>()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    pub fn library_models(&self) -> Vec<(String, String, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in self.library.read().unwrap().iter() {
+            for k in p.files.keys().filter(|k| k.starts_with("models/") && k.ends_with(".mdl")) {
+                if seen.insert(k.clone()) {
+                    out.push((k.clone(), p.id.clone(), p.title.clone()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The loose file on disk a path is read from, when it is one of the project's or the library's.
+    pub fn own_file(&self, rel: &str) -> Option<PathBuf> {
+        let key = normalize(rel);
+        self.project.read().unwrap().files.get(&key).cloned().or_else(|| self.lib_file(&key))
     }
 
     pub fn project_root(&self) -> Option<PathBuf> {
@@ -376,12 +479,17 @@ impl Vfs {
 
     pub fn exists(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        self.project.read().unwrap().files.contains_key(&key) || self.map.contains_key(&key)
+        self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() || self.map.contains_key(&key)
     }
 
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
         let key = normalize(rel);
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
+            if let Ok(b) = std::fs::read(p) {
+                return Some(b);
+            }
+        }
+        if let Some(p) = self.lib_file(&key) {
             if let Ok(b) = std::fs::read(p) {
                 return Some(b);
             }
@@ -400,12 +508,22 @@ impl Vfs {
         }
     }
 
+    /// The game's own copy of a file, past any addon that shadows it.
+    pub fn read_stock(&self, rel: &str) -> Option<Vec<u8>> {
+        let key = normalize(rel);
+        self.vpks.iter().zip(&self.stock).filter(|(_, s)| **s).find_map(|(v, _)| v.contains(&key).then(|| v.read(&key).ok()).flatten())
+    }
+
     /// Indexed files whose path starts with `prefix` (lowercase, forward slashes).
     pub fn list(&self, prefix: &str) -> Vec<String> {
         let mut v: Vec<String> = self.map.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
         let own: Vec<String> = self.project.read().unwrap().files.keys().filter(|k| k.starts_with(prefix) && !self.map.contains_key(*k)).cloned().collect();
         v.extend(own);
+        for p in self.library.read().unwrap().iter() {
+            v.extend(p.files.keys().filter(|k| k.starts_with(prefix) && !self.map.contains_key(*k)).cloned());
+        }
         v.sort();
+        v.dedup();
         v
     }
 
@@ -433,16 +551,24 @@ impl Vfs {
         v
     }
 
-    /// The file is read from an addon package, which the compilers cannot open.
+    /// The file is read from a package the compilers cannot open: an addon .gma, or a VPK of another game that only
+    /// the editor mounts. They are given loose folders and the game's own VPKs, nothing else.
     pub fn in_package(&self, rel: &str) -> bool {
         let key = normalize(rel);
-        !self.project.read().unwrap().files.contains_key(&key) && matches!(self.map.get(&key), Some(Src::Gma(..)))
+        if self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() {
+            return false;
+        }
+        match self.map.get(&key) {
+            Some(Src::Gma(..)) => true,
+            Some(Src::Vpk(i)) => !self.stock[*i as usize],
+            _ => false,
+        }
     }
 
     /// The title of the package a file is read from (an addon .gma or a borrowed folder), and the file's size.
     pub fn package_of(&self, rel: &str) -> Option<(String, u64)> {
         let key = normalize(rel);
-        if self.project.read().unwrap().files.contains_key(&key) {
+        if self.project.read().unwrap().files.contains_key(&key) || self.lib_file(&key).is_some() {
             return None;
         }
         match self.map.get(&key)? {
@@ -460,19 +586,31 @@ impl Vfs {
         }
     }
 
-    /// Where a player gets the file from: `Base` for the game's own VPKs (every player has them), else the place
-    /// it is read from here — the project, an addon or a folder — with its size. None when it is nowhere.
+    /// Where a player gets the file from: `Base` for Garry's Mod's own VPKs (every player has them), else the place
+    /// it is read from here — the project, an addon, a folder, another game's VPK — with its size. None when it
+    /// is nowhere.
     pub fn source_of(&self, rel: &str) -> Option<Origin> {
         let key = normalize(rel);
         if let Some(p) = self.project.read().unwrap().files.get(&key) {
             return Some(Origin::Own { from: "проект".into(), bytes: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) });
         }
-        // an addon here may shadow a game file; the player still has the game's own
-        if self.vpks.iter().any(|v| v.contains(&key)) {
+        // a library file is what the editor reads and the build packs, even over a game file of the same path
+        if let Some((_, title)) = self.library_pack(&key) {
+            let bytes = self.lib_file(&key).and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+            return Some(Origin::Own { from: format!("набор «{title}»"), bytes });
+        }
+        // an addon here may shadow a game file; the player still has the game's own, and a map that packed the
+        // addon's copy would put it over the game's for everyone on the server
+        if self.vpks.iter().zip(&self.stock).any(|(v, s)| *s && v.contains(&key)) {
             return Some(Origin::Base);
         }
         Some(match self.map.get(&key)? {
-            Src::Vpk(_) => Origin::Base,
+            Src::Vpk(i) if self.stock[*i as usize] => Origin::Base,
+            Src::Vpk(i) => {
+                let p = &self.vpk_paths[*i as usize];
+                let from = p.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                Origin::Own { from, bytes: self.vpks[*i as usize].entry(&key).map_or(0, |e| e.len()) }
+            }
             Src::Gma(i, _, len) => Origin::Own { from: self.gma_titles.get(*i as usize).cloned().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| self.gma_paths[*i as usize].file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), bytes: *len },
             Src::Loose(p) => {
                 let root = self.roots.iter().filter(|r| p.starts_with(r)).max_by_key(|r| r.as_os_str().len());
@@ -482,8 +620,15 @@ impl Vfs {
         })
     }
 
+    /// Folders that hold the game's own VPKs (garrysmod, sourceengine).
+    pub fn stock_dirs(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.vpk_paths.iter().zip(&self.stock).filter(|(_, s)| **s).filter_map(|(p, _)| p.parent().map(Path::to_path_buf)).collect();
+        v.dedup();
+        v
+    }
+
     pub fn origin(&self, rel: &str) -> Option<String> {
-        if let Some(p) = self.project.read().unwrap().files.get(&normalize(rel)) {
+        if let Some(p) = self.own_file(rel) {
             return Some(p.display().to_string());
         }
         match self.map.get(&normalize(rel))? {

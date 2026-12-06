@@ -1,0 +1,231 @@
+{
+  "id": "things",
+  "title": "Огонь, звук и точка появления",
+  "about": "Объекты для игры: огонь, звук в точке и место, где появится игрок",
+  "minutes": 3,
+  "part": "Вещи для игры",
+  "picture": "ent_env_fire",
+  "map": {
+    "size": "small",
+    "ground": "grass",
+    "time": "day"
+  },
+  "tools": [
+    "tool.thing"
+  ],
+  "steps": [
+    {
+      "say": "Нажмите слева «Объекты» или клавишу {key:group.game}.\nЗдесь лежит всё для игры: огонь, звук, точка старта.",
+      "point": [
+        "tool:Объекты",
+        "group:game"
+      ],
+      "done": {
+        "row": "tool.thing"
+      },
+      "show": [
+        {
+          "cmd": "hand",
+          "do": [
+            {
+              "row": "tool.thing"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «огонь», выберите «Огонь» и нажмите {mouse:left} по отметке.\nВ игре здесь загорится костёр.",
+      "point": [
+        "thing:kind:fire",
+        "thing:find",
+        "view"
+      ],
+      "done": {
+        "class": "env_fire",
+        "ground": true,
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            -192,
+            192
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [
+              0,
+              -500,
+              400
+            ],
+            [
+              35,
+              90
+            ]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "огонь"
+            },
+            {
+              "mark": "thing:kind:fire",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [
+                -192,
+                192
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «звук», выберите «Звук в точке», нажмите {mouse:left} у огня.\nЗвук заиграет, когда игрок подойдёт близко.",
+      "point": [
+        "thing:kind:sound",
+        "thing:find",
+        "view"
+      ],
+      "done": {
+        "class": "ambient_generic",
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            0,
+            192
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [
+              0,
+              -500,
+              400
+            ],
+            [
+              35,
+              90
+            ]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "звук"
+            },
+            {
+              "mark": "thing:kind:sound",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [
+                0,
+                192
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "say": "Введите справа «появ», выберите «Точка появления игрока», нажмите {mouse:left} по отметке.\nЗдесь начнётся игра для игрока.",
+      "point": [
+        "thing:kind:spawn",
+        "thing:find",
+        "view"
+      ],
+      "done": {
+        "class": "info_player_start",
+        "ground": true,
+        "in_ghost": true
+      },
+      "ghost": [
+        {
+          "cmd": "ring",
+          "at": [
+            192,
+            192
+          ]
+        }
+      ],
+      "show": [
+        {
+          "cmd": "hand",
+          "cam": [
+            [
+              0,
+              -500,
+              400
+            ],
+            [
+              35,
+              90
+            ]
+          ],
+          "do": [
+            {
+              "mark": "thing:find"
+            },
+            {
+              "chord": [
+                "Control",
+                "a"
+              ]
+            },
+            {
+              "text": "появ"
+            },
+            {
+              "mark": "thing:kind:spawn",
+              "in": "thing:panel"
+            },
+            {
+              "tap": [
+                192,
+                192
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "learned": [
+    "«Объекты» слева — огонь, дым, искры, звук и точка появления: {mouse:left} по месту",
+    "R или {mouse:wheel} поворачивает следующую вещь перед тем, как поставить"
+  ],
+  "guide": [
+    "tool.thing"
+  ],
+  "next": "prefab"
+}

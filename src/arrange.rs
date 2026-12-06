@@ -2,7 +2,7 @@
 //! A thing is one piece; of blocks, each plain or detail block is one, and a mechanism (a door, a lift) or a
 //! built part (a wall, a room) with all its blocks is one.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bevy::prelude::*;
 use serde_json::json;
@@ -14,7 +14,7 @@ use crate::editor::{Editor, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
-    /// Across the middle of the selection, along axis 0 (X) or 1 (Y).
+    /// Across the middle of the selection, along axis 0 (X), 1 (Y) or 2 (Z: upside down in place).
     Mirror(usize),
     /// Edges or middles on one line along an axis: -1 the low edge, 0 the middle, 1 the high edge.
     Align(usize, i8),
@@ -32,7 +32,7 @@ impl Op {
             _ => None,
         };
         match s.split('_').collect::<Vec<_>>().as_slice() {
-            ["mirror", a] => ax(a).filter(|k| *k < 2).map(Op::Mirror),
+            ["mirror", a] => ax(a).map(Op::Mirror),
             ["align", a, w] => Some(Op::Align(
                 ax(a)?,
                 match *w {
@@ -125,9 +125,12 @@ pub fn mirror_axis(r: &crate::brushedit::M3) -> Option<usize> {
     (diag && neg.len() == 1 && (0..3).all(|i| r[i][i].abs() == 1.0)).then(|| neg[0])
 }
 
-/// Pitch, yaw, roll seen in a mirror across axis `k` (0 X, 1 Y): the thing faces the mirrored way. A model
-/// itself is not turned inside out: an unsymmetric one stands turned, not mirrored.
+/// Pitch, yaw, roll seen in a mirror across axis `k` (0 X, 1 Y, 2 Z): the thing faces the mirrored way. A model
+/// itself is not turned inside out: an unsymmetric one stands turned, not mirrored; across Z it hangs upside down.
 pub fn mirror_angles(a: [f32; 3], k: usize) -> [f32; 3] {
+    if k == 2 {
+        return [-a[0], a[1], (a[2] + 180.0).rem_euclid(360.0)];
+    }
     let yaw = if k == 0 { 180.0 - a[1] } else { -a[1] };
     let roll = if a[2] == 0.0 { 0.0 } else { -a[2] };
     [a[0], yaw.rem_euclid(360.0), roll]
@@ -245,15 +248,30 @@ fn block_pieces(world: &World) -> Vec<(Piece, Vec<u64>)> {
     let ed = world.resource::<Editor>();
     let b = world.resource::<crate::brushes::Brushes>();
     let sel = world.resource::<crate::brushes::BrushSel>();
+    // a wall or room taken whole goes with its plinth, and a room's parts go as one
+    let along = crate::build::follow::plinths_along(world, &sel.ids.iter().copied().collect());
+    let lead: HashMap<u64, u64> = along.iter().flat_map(|(w, ps)| ps.iter().map(move |p| (*p, *w))).collect();
+    let extra: Vec<u64> = along.iter().flat_map(|x| x.1.iter().copied()).filter(|id| !sel.ids.contains(id)).collect();
+    let room_of: HashMap<u64, &str> = world.get_resource::<crate::build::BuiltCache>().map(|c| c.parts.iter().filter_map(|f| f.built.group.as_deref().map(|g| (f.ent, g))).collect()).unwrap_or_default();
+    let mut rooms: Vec<&str> = Vec::new();
     let mut groups: BTreeMap<(u64, u64), Vec<u64>> = BTreeMap::new();
-    for s in &sel.ids {
-        let own = ed.doc.solid_owner(*s).and_then(|o| o.entity());
+    for s in sel.ids.iter().chain(&extra) {
+        let k = lead.get(s).copied().unwrap_or(*s);
+        let own = ed.doc.solid_owner(k).and_then(|o| o.entity());
         // a built part follows its recipe as a whole, like a mechanism
         let whole = own.filter(|e| ed.doc.head(*e).is_some_and(|h| !h.class().eq_ignore_ascii_case("func_detail") || h.get(crate::build::parts::KEY).is_some()));
-        groups.entry(match whole {
-            Some(e) => (0, e),
+        let key = match whole.map(|e| (e, room_of.get(&e))) {
+            Some((_, Some(g))) => {
+                let i = rooms.iter().position(|x| x == g).unwrap_or_else(|| {
+                    rooms.push(g);
+                    rooms.len() - 1
+                });
+                (2, i as u64)
+            }
+            Some((e, None)) => (0, e),
             None => (1, *s),
-        }).or_default().push(*s);
+        };
+        groups.entry(key).or_default().push(*s);
     }
     groups
         .into_values()
@@ -322,7 +340,7 @@ mod tests {
         assert_eq!(Op::parse("mirror_y"), Some(Op::Mirror(1)));
         assert_eq!(Op::parse("align_z_min"), Some(Op::Align(2, -1)));
         assert_eq!(Op::parse("spread_x"), Some(Op::Spread(0)));
-        assert_eq!(Op::parse("mirror_z"), None);
+        assert_eq!(Op::parse("mirror_z"), Some(Op::Mirror(2)));
         assert_eq!(Op::parse("align_x"), None);
     }
 

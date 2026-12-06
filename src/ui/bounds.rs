@@ -59,13 +59,14 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
     let Some(f) = st.found.clone() else { return Ok(()) };
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = true;
-    egui::Window::new("Границы мира")
+    let win = egui::Window::new("Границы мира")
         .id(egui::Id::new("world_bounds"))
         .constrain_to(theme::work_rect())
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0))
+        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0));
+    theme::fit_window(&ctx, win, egui::Id::new("world_bounds"))
         .show(&ctx, |ui| {
             // the two pictures shrink on a short window so everything stays in sight
             let work_h = theme::work_rect().height();
@@ -82,11 +83,11 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
             };
             let (wx, wy) = (sh.hi[0] - sh.lo[0], sh.hi[1] - sh.lo[1]);
             ui.label(egui::RichText::new(format!("Игровое поле {} × {}, небо на высоте {}", fmt(wx), fmt(wy), fmt(sh.hi[2]))).size(16.0).color(TEXT));
-            let hint = if tight {
-                "Тяните жёлтые края. Отменить — Ctrl+Z."
+            let hint = crate::cmds::fill(if tight {
+                "Зажмите {mouse:left} на жёлтом крае и тяните. Отменить — {key:edit.undo}."
             } else {
-                "Тяните жёлтые края: карта растёт или сжимается квадратами земли по 512, небо идёт следом. Красная рамка — предел движка ±16 384. Отменить — Ctrl+Z."
-            };
+                "Зажмите {mouse:left} на жёлтом крае и тяните: карта растёт или сжимается квадратами земли по 512, небо идёт следом. Красная рамка — предел движка ±16 384. Отменить — {key:edit.undo}."
+            });
             ui.label(egui::RichText::new(hint).size(13.0).color(TEXT_DIM));
             ui.add_space(6.0);
 
@@ -116,6 +117,11 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
             }
             p.line_segment([sp(-LIMIT, 0.0), sp(LIMIT, 0.0)], Stroke::new(1.0, Color32::from_white_alpha(14)));
             p.line_segment([sp(0.0, -LIMIT), sp(0.0, LIMIT)], Stroke::new(1.0, Color32::from_white_alpha(14)));
+            // the other tiers' boxes: the edges stop short of them
+            for o in f.shells.iter().filter(|o| o.lo != sh.lo || o.hi != sh.hi) {
+                let r = Rect::from_two_pos(sp(o.lo[0], o.lo[1]), sp(o.hi[0], o.hi[1]));
+                p.rect_stroke(r, 0.0, Stroke::new(1.0, TEXT_FAINT), egui::StrokeKind::Middle);
+            }
             let field = Rect::from_two_pos(sp(sh.lo[0], sh.lo[1]), sp(sh.hi[0], sh.hi[1]));
             p.rect_filled(field, 0.0, Color32::from_rgba_unmultiplied(110, 120, 70, 70));
             // ground squares, once they are big enough to see
@@ -181,7 +187,8 @@ pub fn system(mut contexts: EguiContexts, st: Res<BoundsState>, mut actions: Res
                     drag.sent = None;
                 }
             }
-            p.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, "сверху · серая рамка — вещи", egui::FontId::proportional(11.5), TEXT_FAINT);
+            let legend = if f.shells.len() > 1 { "сверху · серая рамка — вещи, тонкая — другие ярусы" } else { "сверху · серая рамка — вещи" };
+            p.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, legend, egui::FontId::proportional(11.5), TEXT_FAINT);
 
             // from the side: the sky's height
             ui.add_space(8.0);

@@ -8,7 +8,9 @@ pub const MAX_SIDE: u32 = 1024;
 
 const FMT_DXT1: u32 = 13;
 const FMT_DXT5: u32 = 15;
+const FMT_BGR888: u32 = 3;
 const FLAG_EIGHTBITALPHA: u32 = 0x2000;
+const FLAG_NORMAL: u32 = 0x80;
 
 pub struct Encoded {
     pub bytes: Vec<u8>,
@@ -20,7 +22,7 @@ pub struct Encoded {
 /// The largest power of two not above `v`, at least 4.
 fn pow2_floor(v: u32) -> u32 {
     let mut p = 4;
-    while p * 2 <= v {
+    while p <= v / 2 {
         p *= 2;
     }
     p
@@ -28,16 +30,30 @@ fn pow2_floor(v: u32) -> u32 {
 
 /// Side for a picture side: the nearest power of two (rounding 0.75 up), capped.
 pub fn target_side(v: u32) -> u32 {
-    let lo = pow2_floor(v.max(4));
+    let v = v.clamp(4, MAX_SIDE * 2);
+    let lo = pow2_floor(v);
     let s = if (v as f32) >= lo as f32 * 1.5 { lo * 2 } else { lo };
     s.min(MAX_SIDE)
 }
 
 /// RGBA8 picture of any size into a VTF.
+/// [`encode_as`] with the alpha channel only when the picture has see-through places.
 pub fn encode(rgba: &image::RgbaImage) -> Encoded {
+    encode_as(rgba, false)
+}
+
+/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
+/// game turns the glow off for a texture that has none.
+pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
     let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
-    let img = if (w, h) == rgba.dimensions() { rgba.clone() } else { image::imageops::resize(rgba, w, h, image::imageops::FilterType::Lanczos3) };
-    let alpha = img.pixels().any(|p| p.0[3] < 250);
+    // judged on the picture itself: scaling down can blur a grate's thin holes away
+    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
+    // a big photo is halved first, so the fine filter only ever spans a few source pixels
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
     let mut mips: Vec<image::RgbaImage> = vec![img];
     while {
         let l = mips.last().unwrap();
@@ -46,11 +62,163 @@ pub fn encode(rgba: &image::RgbaImage) -> Encoded {
         let l = mips.last().unwrap();
         mips.push(half(l));
     }
-    let mut bytes = header(w, h, alpha, mips.len() as u8, reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]));
+    let dxt5 = alpha || with_alpha;
+    let mut bytes = header(w, h, dxt5, mips.len() as u8, reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]));
     for m in mips.iter().rev() {
-        bytes.extend(compress(m, alpha));
+        bytes.extend(compress(m, dxt5));
     }
     Encoded { bytes, w, h, alpha }
+}
+
+/// One sky face, square and a power of two: DXT1 without smaller copies (the sky is always far, the engine
+/// never steps down), clamped at the edges so the faces meet without a seam.
+pub fn encode_sky(img: &image::RgbaImage) -> Vec<u8> {
+    const CLAMP_S: u32 = 0x4;
+    const CLAMP_T: u32 = 0x8;
+    const NO_MIP: u32 = 0x100;
+    const NO_LOD: u32 = 0x200;
+    let (w, h) = img.dimensions();
+    let mut b = header_of(w, h, CLAMP_S | CLAMP_T | NO_MIP | NO_LOD, FMT_DXT1, 1, 1, reflectivity(img));
+    b.extend(compress(img, false));
+    b
+}
+
+/// Most frames an animation takes: every frame is a whole texture in the map.
+pub const MAX_FRAMES: usize = 64;
+/// Biggest side of an animation's frame: 64 frames at 1024 would add some 40 MB to the map.
+pub const ANIM_MAX_SIDE: u32 = 512;
+
+/// Side of an animation's frame for a picture side.
+pub fn anim_side(v: u32) -> u32 {
+    target_side(v).min(ANIM_MAX_SIDE)
+}
+
+/// A frame scaled to the size the animation stores, as soon as it is read: a long GIF of big frames is never all
+/// in memory at full size.
+pub fn fit_frame(img: image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = (anim_side(img.width()), anim_side(img.height()));
+    if img.dimensions() == (w, h) {
+        return img;
+    }
+    let mut src = img;
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = half(&src);
+    }
+    image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+}
+
+/// Several pictures as the frames of one VTF, for the game's AnimatedTexture. Every frame takes the first one's size;
+/// the data runs mip by mip from the smallest, each mip holding all frames in turn, as the engine reads it.
+pub fn encode_frames(frames: &[image::RgbaImage], with_alpha: bool) -> Encoded {
+    let Some(first) = frames.first() else { return encode_as(&image::RgbaImage::new(4, 4), with_alpha) };
+    if frames.len() == 1 {
+        return encode_as(first, with_alpha);
+    }
+    let frames = &frames[..frames.len().min(MAX_FRAMES)];
+    let (w, h) = (target_side(first.width()), target_side(first.height()));
+    let alpha = frames.iter().any(|f| f.pixels().any(|p| p.0[3] < 250));
+    let chains: Vec<Vec<image::RgbaImage>> = frames
+        .iter()
+        .map(|f| {
+            let mut src = std::borrow::Cow::Borrowed(f);
+            while src.width() >= w * 4 && src.height() >= h * 4 {
+                src = std::borrow::Cow::Owned(half(&src));
+            }
+            let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
+            let mut mips = vec![img];
+            while mips.last().is_some_and(|l| l.width() > 1 || l.height() > 1) {
+                let next = half(mips.last().unwrap());
+                mips.push(next);
+            }
+            mips
+        })
+        .collect();
+    let dxt5 = alpha || with_alpha;
+    let n = chains[0].len();
+    let mut bytes = header_of(w, h, if dxt5 { FLAG_EIGHTBITALPHA } else { 0 }, if dxt5 { FMT_DXT5 } else { FMT_DXT1 }, n as u8, frames.len() as u16, reflectivity(&chains[0][n.saturating_sub(4).min(n - 1)]));
+    for m in (0..n).rev() {
+        for c in &chains {
+            bytes.extend(compress(&c[m], dxt5));
+        }
+    }
+    Encoded { bytes, w, h, alpha }
+}
+
+/// Biggest side of a relief map: it is stored uncompressed (DXT blocks break up the slopes into steps), and at
+/// half the colour's detail nobody sees the difference in the game.
+pub const NORMAL_MAX_SIDE: u32 = 512;
+
+/// Relief strength the card starts at, and its range: how steep a full black-to-white step in the picture is.
+pub const RELIEF_DEFAULT: f32 = 2.0;
+pub const RELIEF_RANGE: std::ops::RangeInclusive<f32> = 0.5..=6.0;
+
+/// A tangent-space normal map from the picture's brightness: light parts stand out, dark ones (mortar, cracks) sink.
+/// Stored the way the game's own maps are (checked against the stock HL2 bricks and concrete): red leans to the
+/// picture's right, green to the picture's bottom, BGR888 with every mip, the normal-map flag set.
+pub fn encode_normal(rgba: &image::RgbaImage, strength: f32) -> Encoded {
+    let (w, h) = (target_side(rgba.width()).min(NORMAL_MAX_SIDE), target_side(rgba.height()).min(NORMAL_MAX_SIDE));
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Triangle) };
+    let n0 = normals(&img, strength);
+    let mut mips = vec![(w, h, n0)];
+    while {
+        let l = mips.last().unwrap();
+        l.0 > 1 || l.1 > 1
+    } {
+        let (lw, lh, l) = mips.last().unwrap();
+        let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
+        let mut out = vec![[0.0f32; 3]; (nw * nh) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let mut s = [0.0f32; 3];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = ((x * 2 + dx).min(lw - 1), (y * 2 + dy).min(lh - 1));
+                    let v = l[(sy * lw + sx) as usize];
+                    for k in 0..3 {
+                        s[k] += v[k];
+                    }
+                }
+                out[(y * nw + x) as usize] = unit(s);
+            }
+        }
+        mips.push((nw, nh, out));
+    }
+    let mut bytes = header_of(w, h, FLAG_NORMAL, FMT_BGR888, mips.len() as u8, 1, [0.5; 3]);
+    for (_, _, m) in mips.iter().rev() {
+        for v in m {
+            let b = |c: f32| ((c * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+            bytes.extend([b(v[2]), b(v[1]), b(v[0])]);
+        }
+    }
+    Encoded { bytes, w, h, alpha: false }
+}
+
+fn unit(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if l < 1e-6 { [0.0, 0.0, 1.0] } else { [v[0] / l, v[1] / l, v[2] / l] }
+}
+
+/// Per-pixel normals (x right, y down the picture, z out of the wall) from a Sobel slope of brightness. The
+/// picture wraps at its edges, as it tiles on the wall.
+fn normals(img: &image::RgbaImage, strength: f32) -> Vec<[f32; 3]> {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let lum: Vec<f32> = img.pixels().map(|p| (0.299 * p.0[0] as f32 + 0.587 * p.0[1] as f32 + 0.114 * p.0[2] as f32) / 255.0).collect();
+    let at = |x: i64, y: i64| lum[(y.rem_euclid(h) * w + x.rem_euclid(w)) as usize];
+    // the slope per pixel scales with the picture's size; per texture width it does not, so a 128 and a 512
+    // picture of the same wall get the same relief
+    let k = strength * (w.max(h) as f32 / 256.0);
+    let mut out = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1)) / 8.0;
+            let dy = (at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1)) / 8.0;
+            out.push(unit([-dx * k, -dy * k, 1.0]));
+        }
+    }
+    out
 }
 
 fn half(src: &image::RgbaImage) -> image::RgbaImage {
@@ -89,6 +257,10 @@ fn reflectivity(img: &image::RgbaImage) -> [f32; 3] {
 }
 
 fn header(w: u32, h: u32, alpha: bool, mips: u8, refl: [f32; 3]) -> Vec<u8> {
+    header_of(w, h, if alpha { FLAG_EIGHTBITALPHA } else { 0 }, if alpha { FMT_DXT5 } else { FMT_DXT1 }, mips, 1, refl)
+}
+
+fn header_of(w: u32, h: u32, flags: u32, format: u32, mips: u8, frames: u16, refl: [f32; 3]) -> Vec<u8> {
     let mut b = vec![0u8; 80];
     b[0..4].copy_from_slice(b"VTF\0");
     b[4..8].copy_from_slice(&7u32.to_le_bytes());
@@ -96,13 +268,13 @@ fn header(w: u32, h: u32, alpha: bool, mips: u8, refl: [f32; 3]) -> Vec<u8> {
     b[12..16].copy_from_slice(&80u32.to_le_bytes());
     b[16..18].copy_from_slice(&(w as u16).to_le_bytes());
     b[18..20].copy_from_slice(&(h as u16).to_le_bytes());
-    b[20..24].copy_from_slice(&(if alpha { FLAG_EIGHTBITALPHA } else { 0 }).to_le_bytes());
-    b[24..26].copy_from_slice(&1u16.to_le_bytes());
+    b[20..24].copy_from_slice(&flags.to_le_bytes());
+    b[24..26].copy_from_slice(&frames.to_le_bytes());
     for k in 0..3 {
         b[32 + k * 4..36 + k * 4].copy_from_slice(&refl[k].to_le_bytes());
     }
     b[48..52].copy_from_slice(&1.0f32.to_le_bytes());
-    b[52..56].copy_from_slice(&(if alpha { FMT_DXT5 } else { FMT_DXT1 }).to_le_bytes());
+    b[52..56].copy_from_slice(&format.to_le_bytes());
     b[56] = mips;
     // no low-res thumbnail: the engine takes format -1 with size 0
     b[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -236,12 +408,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frames_go_into_one_file_and_come_back_in_order() {
+        let colours = [[220u8, 20, 20, 255], [20, 220, 20, 255], [20, 20, 220, 255]];
+        let frames: Vec<image::RgbaImage> = colours.iter().map(|c| image::RgbaImage::from_pixel(8, 8, image::Rgba(*c))).collect();
+        let e = encode_frames(&frames, false);
+        assert_eq!(crate::texture::frame_count(&e.bytes), 3);
+        for (k, c) in colours.iter().enumerate() {
+            let (w, h, px) = crate::texture::frame_rgba(&e.bytes, k as u16).unwrap();
+            assert_eq!((w, h), (8, 8));
+            let strongest = (0..3).max_by_key(|&i| px[i]).unwrap();
+            assert_eq!(strongest, (0..3).max_by_key(|&i| c[i]).unwrap(), "frame {k}: {:?}", &px[..4]);
+        }
+        // the view's stack: three frames on top of each other, only mips that stay whole blocks
+        let (t, n) = crate::texture::load_strip(&e.bytes).unwrap();
+        assert_eq!((n, t.width, t.height, t.mip_count), (3, 8, 24, 2));
+        assert_eq!(t.data.len(), (8 * 24 / 16 + 4 * 12 / 16) * 8);
+        assert!(crate::texture::load_strip(&encode(&frames[0]).bytes).is_none());
+    }
+
+    #[test]
     fn sides() {
         assert_eq!(target_side(1000), 1024);
         assert_eq!(target_side(700), 512);
         assert_eq!(target_side(4000), 1024);
         assert_eq!(target_side(3), 4);
         assert_eq!(target_side(256), 256);
+        assert_eq!(target_side(u32::MAX), 1024);
+        assert_eq!(target_side(1), 4);
+    }
+
+    #[test]
+    fn edge_sizes() {
+        // 1×1, a thin strip, and a grate whose one-pixel holes a downscale would blur away
+        for (w, h) in [(1, 1), (1, 300), (5, 3)] {
+            let e = encode(&image::RgbaImage::from_pixel(w, h, image::Rgba([10, 200, 30, 255])));
+            assert!(!e.alpha && e.w >= 4 && e.h >= 4 && e.w.is_power_of_two() && e.h.is_power_of_two(), "{w}×{h}");
+            let (rw, rh, px) = crate::texture::load_rgba(&e.bytes).unwrap();
+            assert_eq!((rw, rh), (e.w, e.h));
+            assert!(px.chunks(4).all(|p| p[1] > 180), "{w}×{h}");
+        }
+        let grate = image::RgbaImage::from_fn(4000, 4000, |x, y| image::Rgba([90, 90, 90, if x % 9 == 0 && y % 9 == 0 { 0 } else { 255 }]));
+        let e = encode(&grate);
+        assert!(e.alpha && e.w == 1024);
     }
 
     #[test]
@@ -260,6 +468,37 @@ mod tests {
         let p = at(100, 40);
         assert!((p[2] as i32 - 90).abs() < 12, "{p:?}");
         assert!((p[1] as i32 - 80 * 130 / 128).abs() < 24, "{p:?}");
+    }
+
+    #[test]
+    fn relief_leans_away_from_the_slope() {
+        // a bright vertical band in the middle of a dark picture, a bright horizontal band lower down
+        let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+            let v = if (24..40).contains(&x) || (44..52).contains(&y) { 230 } else { 30 };
+            image::Rgba([v, v, v, 255])
+        });
+        let e = encode_normal(&img, RELIEF_DEFAULT);
+        assert_eq!((e.w, e.h), (64, 64));
+        let flags = u32::from_le_bytes(e.bytes[20..24].try_into().unwrap());
+        let fmt = u32::from_le_bytes(e.bytes[52..56].try_into().unwrap());
+        assert_eq!((flags & FLAG_NORMAL, fmt), (FLAG_NORMAL, FMT_BGR888));
+        assert_eq!(e.bytes.len(), 80 + (1..=64u32).filter(|s| s.is_power_of_two()).map(|s| (s * s * 3) as usize).sum::<usize>());
+        let (w, _, px) = crate::texture::load_rgba(&e.bytes).expect("own relief map reads back");
+        let at = |x: u32, y: u32| &px[((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize];
+        // left edge of the band climbs to the right: the normal leans left (red low); right edge the other way
+        assert!(at(23, 10)[0] < 110 && at(40, 10)[0] > 146, "{:?} {:?}", at(23, 10), at(40, 10));
+        // top edge of the lower band climbs downwards: green (down the picture) low; bottom edge high
+        assert!(at(10, 43)[1] < 110 && at(10, 52)[1] > 146, "{:?} {:?}", at(10, 43), at(10, 52));
+        // flat parts face straight out
+        let f = at(4, 20);
+        assert!((f[0] as i32 - 128).abs() <= 2 && (f[1] as i32 - 128).abs() <= 2 && f[2] > 250, "{f:?}");
+    }
+
+    #[test]
+    fn relief_stays_small_and_uncompressed() {
+        let e = encode_normal(&image::RgbaImage::from_pixel(2000, 1000, image::Rgba([100, 100, 100, 255])), RELIEF_DEFAULT);
+        assert_eq!((e.w, e.h), (512, 512));
+        assert_eq!(u32::from_le_bytes(e.bytes[52..56].try_into().unwrap()), FMT_BGR888);
     }
 
     #[test]

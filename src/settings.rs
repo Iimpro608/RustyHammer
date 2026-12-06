@@ -11,6 +11,16 @@ use serde::{Deserialize, Serialize};
 use crate::editor::ViewState;
 use crate::{Autosave, CamCtl, MainCam};
 
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct SavedServer {
+    pub addr: String,
+    pub user: String,
+    pub server_name: String,
+    pub fingerprint: String,
+    pub last: u64,
+}
+
 #[derive(Resource, Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Settings {
@@ -46,14 +56,23 @@ pub struct Settings {
     pub legend: bool,
     /// "default" or "hammer".
     pub hotkeys: String,
+    /// Keys the user gave commands over the chosen set.
+    pub keys: crate::cmds::UserKeys,
     /// Buttons beside the selection in the 3D view.
     pub float_bar: bool,
     /// Hints in the status line that follow what is going on.
     pub hints: bool,
+    /// Buttons show the key that does the same, in a small cap.
+    pub key_caps: bool,
     /// The guided tour was seen (finished or skipped).
     pub tour_done: bool,
     /// Where each lesson of «Обучение» stopped.
     pub lessons: crate::lessons::ProgressMap,
+    /// A tool taken for the first time offers its lesson. Unset: on, except when the editor is driven
+    /// through the control port, so checks of other things never meet the offer.
+    pub lesson_offers: Option<bool>,
+    /// Tool rows whose lesson was offered already.
+    pub lessons_offered: Vec<String>,
     /// Each placed copy gets its own turn and size.
     pub place_vary: bool,
     /// Up to this many degrees either way.
@@ -66,6 +85,8 @@ pub struct Settings {
     pub problem_marks: bool,
     /// Where NavGen.exe is; empty — its usual place.
     pub navgen_exe: String,
+    /// «Собрать навигацию» in «Собрать карту»: NavGen makes the .nav after each good build.
+    pub build_nav: bool,
     /// A moved or copied building takes the things inside and on it along.
     pub take_along: bool,
     /// Degrees per step when blocks are turned by the ring; Ctrl turns them freely.
@@ -78,6 +99,12 @@ pub struct Settings {
     pub handle_size: f32,
     /// The layer switches stay on screen as a small window.
     pub layers_pinned: bool,
+    /// Last address joined for shared editing, and the name given there.
+    pub collab_addr: String,
+    pub collab_name: String,
+    pub server_addr: String,
+    pub server_user: String,
+    pub servers: Vec<SavedServer>,
     /// Problem kinds (codes) the owner said are not problems.
     pub problems_ignored_kinds: Vec<String>,
     /// Single things whose problems are not counted, as "id:kind".
@@ -90,6 +117,27 @@ pub struct Settings {
     pub game_view_hint_seen: bool,
     /// Lines on the ground of the 3D view every few metres, with the edge of the map.
     pub ground_grid: bool,
+    /// Folder of «Наборы» picked by the owner; empty — Documents/RustyHammer/packs.
+    pub library_dir: String,
+    /// «Клавиши сейчас» at the bottom left of the view is open; folded it is one line.
+    pub keys_panel: bool,
+    /// «не возвращать»: a model taken from the large catalogue closes it for good, not until it is placed.
+    pub big_stay_closed: bool,
+    /// A dragged or drawn block, side, corner or thing lands flush on a neighbour's face, on its level or on the ground when it comes near; Ctrl ignores it.
+    pub stick: bool,
+    /// While a drag or a placement is held the camera still flies, turns and zooms.
+    pub move_while_placing: bool,
+    /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
+    /// except when the editor is driven through the control port, so checks of other things see them opaque.
+    pub fade_panels: Option<bool>,
+    /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
+    pub lang: Option<String>,
+}
+
+/// A hand-edited `lang` that is not a string is dropped alone instead of failing the whole file.
+fn lang_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_str().map(str::to_string))
 }
 
 impl Default for Settings {
@@ -115,28 +163,45 @@ impl Default for Settings {
             marker_range: 3500.0,
             legend: false,
             hotkeys: "default".into(),
+            keys: Default::default(),
             float_bar: true,
             hints: true,
+            key_caps: true,
             tour_done: false,
             lessons: Default::default(),
+            lesson_offers: None,
+            lessons_offered: Vec::new(),
             place_vary: false,
             vary_yaw: 180.0,
             vary_scale: 0.1,
             surface_snap: false,
             problem_marks: true,
             navgen_exe: String::new(),
+            build_nav: false,
             take_along: true,
             block_turn: 15.0,
             simple: true,
             pinned: Vec::new(),
             handle_size: 1.0,
             layers_pinned: false,
+            collab_addr: String::new(),
+            collab_name: String::new(),
+            server_addr: String::new(),
+            server_user: String::new(),
+            servers: Vec::new(),
             problems_ignored_kinds: Vec::new(),
             problems_ignored: Vec::new(),
             daylight: false,
             daylight_hint_seen: false,
             game_view_hint_seen: false,
             ground_grid: false,
+            library_dir: String::new(),
+            keys_panel: true,
+            big_stay_closed: false,
+            stick: true,
+            move_while_placing: true,
+            fade_panels: None,
+            lang: None,
         }
     }
 }
@@ -156,6 +221,11 @@ pub fn write_atomic(f: &std::path::Path, text: &str) -> Result<(), String> {
 
 pub const FPS_CHOICES: [u32; 5] = [30, 60, 120, 144, 0];
 
+/// «Размер интерфейса» range. Past 125 % the tool column and the side panel leave too little of the view at
+/// 1280×800; a larger size saved by an older build opens at 125 %.
+pub const UI_SCALE_MIN: f32 = 0.75;
+pub const UI_SCALE_MAX: f32 = 1.25;
+
 /// Picture presets: name, draw distance, trees and bushes up to (0 — all), shadow setting of
 /// «Как в игре (быстро)» (index into `lit::QUALITY`).
 pub const PRESETS: [(&str, f32, f32, usize); 3] = [("Низко", 20000.0, 3000.0, 0), ("Средне", 40000.0, 6000.0, 1), ("Высоко", 60000.0, 0.0, 2)];
@@ -174,8 +244,30 @@ pub fn file() -> PathBuf {
 }
 
 impl Settings {
+    pub fn remember_server(&mut self, server: SavedServer) {
+        self.servers.retain(|s| s.addr != server.addr);
+        self.servers.insert(0, server);
+        self.trim_servers();
+    }
+
+    fn trim_servers(&mut self) {
+        self.servers.sort_by_key(|s| std::cmp::Reverse(s.last));
+        let mut seen = std::collections::HashSet::new();
+        self.servers.retain(|s| seen.insert(s.addr.clone()));
+        self.servers.truncate(12);
+    }
+
     pub fn load() -> Settings {
-        std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().clamped()
+        let text = std::fs::read_to_string(file()).ok();
+        let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
+        crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
+        // a file that is there but unreadable is still an existing user's: no first-start language pick
+        let (lang, picked) = crate::lang::initial(s.lang.as_deref(), std::fs::metadata(file()).is_ok());
+        crate::lang::set(lang);
+        if picked {
+            s.lang = Some(lang.code().into());
+        }
+        s
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -183,13 +275,14 @@ impl Settings {
     }
 
     pub fn clamped(mut self) -> Settings {
+        self.trim_servers();
         self.draw_distance = self.draw_distance.clamp(2000.0, 200000.0);
         self.foliage_distance = self.foliage_distance.clamp(0.0, 30000.0);
         self.mouse_sens = self.mouse_sens.clamp(0.1, 5.0);
         self.fly_speed = self.fly_speed.clamp(25.0, 20000.0);
         self.fly_accel = self.fly_accel.clamp(0.0, 2.0);
         self.fov = self.fov.clamp(30.0, 110.0);
-        self.ui_scale = self.ui_scale.clamp(0.75, 2.0);
+        self.ui_scale = self.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         self.autosave_min = self.autosave_min.clamp(1, 60);
         self.marker_size = self.marker_size.clamp(0.5, 2.5);
         self.handle_size = self.handle_size.clamp(0.75, 2.0);
@@ -200,6 +293,7 @@ impl Settings {
         if self.hotkeys != "hammer" {
             self.hotkeys = "default".into();
         }
+        self.lang = self.lang.as_deref().and_then(crate::lang::Lang::parse).map(|l| l.code().into());
         self
     }
 
@@ -213,8 +307,11 @@ impl Settings {
         let mut v = self.json();
         let obj = v.as_object_mut().unwrap();
         for (k, x) in patch {
-            if !obj.contains_key(k) {
+            if !obj.contains_key(k) && k != "lang" {
                 return Err(format!("нет настройки {k}"));
+            }
+            if k == "lang" && !x.is_null() && x.as_str().and_then(crate::lang::Lang::parse).is_none() {
+                return Err(format!("язык {x}: ru или en"));
             }
             obj.insert(k.clone(), x.clone());
         }
@@ -265,6 +362,11 @@ pub fn apply(
         }
     }
     autosave.every = Duration::from_secs(set.autosave_min as u64 * 60);
+    if !first && prev.lang != set.lang {
+        // cleared: the language the next start would pick for an existing settings file
+        let l = set.lang.as_deref().and_then(crate::lang::Lang::parse).unwrap_or_else(|| crate::lang::initial(None, true).0);
+        crate::lang::set(l);
+    }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
             b.take_along = set.take_along;
@@ -361,7 +463,7 @@ pub fn auto_preset(
 /// Sleeps out the rest of the frame when a limit is set: in front the FPS limit, behind other windows
 /// or minimised the background one.
 pub fn limit(set: Res<Settings>, win: Query<&Window, With<PrimaryWindow>>, mut last: Local<Option<Instant>>) {
-    let focused = win.single().map(|w| w.focused).unwrap_or(true);
+    let focused = win.single().map(crate::input::in_front).unwrap_or(true);
     // the first-start pick measures the machine, not the limit
     let picking = PICKING.load(std::sync::atomic::Ordering::Relaxed);
     let fps = if picking { 0 } else if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit };
@@ -398,5 +500,16 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
+    }
+
+    #[test]
+    fn interface_size_over_125_opens_at_125() {
+        for (saved, opens) in [(1.5, 1.25), (2.0, 1.25), (1.25, 1.25), (1.1, 1.1), (0.5, 0.75)] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"ui_scale": {saved}}}"#)).unwrap();
+            assert_eq!(s.clamped().ui_scale, opens, "saved {saved}");
+        }
+        let mut m = serde_json::Map::new();
+        m.insert("ui_scale".into(), 1.5.into());
+        assert_eq!(Settings::default().merged(&m).unwrap().ui_scale, UI_SCALE_MAX);
     }
 }

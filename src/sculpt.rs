@@ -68,19 +68,19 @@ impl Brush {
 
     pub fn tip(self) -> &'static str {
         match self {
-            Brush::Raise => "Ведите с зажатой кнопкой — земля растёт",
-            Brush::Lower => "Ведите с зажатой кнопкой — земля опускается",
+            Brush::Raise => "{mouse:drag} — земля растёт",
+            Brush::Lower => "{mouse:drag} — земля опускается",
             Brush::Smooth => "Сглаживает бугры и ямы",
             Brush::Flatten => "Тянет землю к высоте точки, где мазок начался",
             Brush::Noise => "Добавляет неровности",
             Brush::Blur => "Убирает мелкие бугры, а гребни и большие формы оставляет",
             Brush::Plateau => "Ровная площадка на высоте, где мазок начался; края уходят откосом",
-            Brush::Ramp => "Щелчок — начало, второй щелчок — конец: ровный склон между ними",
-            Brush::Stamp => "Холм, яма, воронка… щелчком, R — повернуть; канаву ведите мышью с зажатой кнопкой",
+            Brush::Ramp => "{mouse:left} — начало, второй {mouse:left} — конец: ровный склон между ними",
+            Brush::Stamp => "Холм, яма, воронка… {mouse:left} — поставить, R — повернуть; {mouse:drag} — канава",
             Brush::Trail => "Точки по земле — тропа: ровная поперёк, своей текстурой",
-            Brush::Erode => "Щелчок: крутые склоны в круге осыпаются, внизу копится осыпь — как за годы ветров и дождей",
+            Brush::Erode => "{mouse:left} по склону — крутые склоны в круге осыпаются, внизу копится осыпь — как за годы ветров и дождей",
             Brush::Paint => "Смешивает две текстуры участка",
-            Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно до щелчка",
+            Brush::Auto => "Камень на склонах, трава на ровном, грязь у воды; что получится, видно ещё до нажатия {mouse:left}",
         }
     }
 
@@ -953,29 +953,33 @@ pub fn write_as(world: &mut World, touched: &BTreeSet<usize>, id: Option<u64>, l
     for m in &mats {
         crate::brushes::ensure_material(world, m);
     }
-    let mut solids = Vec::new();
-    {
+    let solids: Vec<_> = {
+        use rayon::prelude::*;
         let t = world.resource::<Terrain>();
         let ed = world.resource::<Editor>();
         let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
         let keep = |o: &str, n: &str| crate::paint::keep_factor(&vfs, o, n);
-        for (sid, list) in &by_solid {
-            let (Some(text), Some(owner)) = (ed.doc.solid(*sid), ed.doc.solid_owner(*sid)) else { continue };
-            let mut text = text.to_string();
-            for &pi in list {
-                let p = &t.patches[pi];
-                if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
-                    match crate::disp_make::rewrite_disp(&text, p) {
-                        Some(x) => text = x,
-                        None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+        // each brush text is rewritten whole per patch: a long river touches dozens of them
+        let jobs: Vec<(u64, &Vec<usize>, &str, &crate::doc::SolidOwner)> =
+            by_solid.iter().filter_map(|(sid, list)| Some((*sid, list, ed.doc.solid(*sid)?, ed.doc.solid_owner(*sid)?))).collect();
+        jobs.into_par_iter()
+            .map(|(sid, list, text, owner)| {
+                let mut text = text.to_string();
+                for &pi in list {
+                    let p = &t.patches[pi];
+                    if crate::disp_make::side_power(&text, p.side) != Some(p.power) {
+                        match crate::disp_make::rewrite_disp(&text, p) {
+                            Some(x) => text = x,
+                            None => crate::wlog!("рельеф: не переписать квадрат {} стороны {}", p.solid, p.side),
+                        }
                     }
+                    text = write_patch(&text, p);
+                    text = crate::paint::set_material_sized(&text, p.side, &p.material, keep);
                 }
-                text = write_patch(&text, p);
-                text = crate::paint::set_material_sized(&text, t.patches[pi].side, &t.patches[pi].material, keep);
-            }
-            solids.push((*sid, Some(text), owner.clone()));
-        }
-    }
+                (sid, Some(text), owner.clone())
+            })
+            .collect()
+    };
     if let Err(e) = crate::editor::apply_mixed_stroke(world, label, Vec::new(), solids, id) {
         crate::wlog!("рельеф: {e}");
     }

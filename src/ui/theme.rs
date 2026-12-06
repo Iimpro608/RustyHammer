@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use bevy_egui::egui::{self, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, Ui, vec2};
+use bevy_egui::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{self, Icon, IconSet};
 
@@ -43,9 +43,16 @@ pub const RADIUS: u8 = 5;
 
 pub fn setup(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    // The usual monospace style below also uses Fira. Fingerprints need equal-width hex digits.
+    let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+    fonts.families.insert(egui::FontFamily::Name("fingerprint".into()), mono);
     fonts.font_data.insert("fira".into(), Arc::new(egui::FontData::from_static(include_bytes!("../../assets/FiraSans-Regular.ttf"))));
+    fonts.font_data.insert("mouse".into(), Arc::new(crate::mouse::font_data()));
     for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().insert(0, "fira".into());
+        let f = fonts.families.entry(fam).or_default();
+        f.insert(0, "fira".into());
+        // the mouse emblems of hints live in the private-use area no other font has
+        f.push("mouse".into());
     }
     ctx.set_fonts(fonts);
     let mut v = egui::Visuals::dark();
@@ -143,10 +150,145 @@ pub fn work_rect() -> Rect {
     WORK.lock().ok().and_then(|w| *w).unwrap_or(Rect::EVERYTHING)
 }
 
+/// A scroll height of `want` points, lowered so a window with `chrome` points of title, header and buttons
+/// around it still fits the work area (a large interface on a small screen).
+pub fn fit_h(want: f32, chrome: f32) -> f32 {
+    let w = work_rect();
+    if w.is_finite() { want.min((w.height() - chrome).max(120.0)) } else { want }
+}
+
+static VIEW: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+
+/// The 3D view between the tool column and the side panel, as the last frame laid it out.
+pub fn view_rect() -> Rect {
+    VIEW.lock().ok().and_then(|w| *w).unwrap_or_else(work_rect)
+}
+
+pub fn set_view_rect(r: Rect) {
+    if let Ok(mut w) = VIEW.lock() {
+        *w = Some(r);
+    }
+}
+
 pub fn set_work_rect(r: Rect) {
     if let Ok(mut w) = WORK.lock() {
         *w = Some(r);
     }
+}
+
+/// The body of a menu or a window that scrolls only once it is taller than the room down to the bottom of the
+/// window (a large interface on a small screen); one that fits is laid out as it always was. Whether it fits is
+/// known from its own height, kept from the last frame it was laid out whole.
+pub fn fit_scroll<R>(ui: &mut Ui, id: &str, bottom: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let key = egui::Id::new(("fit_scroll", id));
+    let room = (bottom - ui.cursor().top() - 8.0).max(120.0);
+    // the height laid out whole, and whether the last frame scrolled
+    let last: Option<(f32, bool)> = ui.data(|d| d.get_temp(key));
+    // a body that scrolls stays scrolled until it is clearly shorter than the room: the two ways of measuring
+    // differ by the gap after the last row, and a body on the edge would flip between them every frame
+    let scroll = last.is_some_and(|(h, was)| if was { h > room - 8.0 } else { h > room + 0.5 });
+    if scroll {
+        let from = marks_made(ui.ctx());
+        // a menu popup offers less height than `room`: without the minimum the list shows shorter than it may
+        let out = lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(room).min_scrolled_height(room)).show(ui, add);
+        lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
+        // the part on screen: marks inside are not clipped, checks scroll by this one
+        mark(ui.ctx(), format!("scroll:{id}"), out.inner_rect);
+        let h = out.content_size.y;
+        ui.data_mut(|d| d.insert_temp(key, (h, true)));
+        out.inner
+    } else {
+        // straight into the parent, as before: a scope would add a gap even when the body is empty
+        let top = ui.cursor().top();
+        let r = add(ui);
+        let h = ui.cursor().top() - top;
+        ui.data_mut(|d| d.insert_temp(key, (h, false)));
+        r
+    }
+}
+
+/// Where a hint card of `width` points goes over the top of the 3D view, and the width it gets: centred, and
+/// narrowed to the view when the view is narrower (a large interface on a small screen).
+pub fn over_view(view: Option<Rect>, width: f32) -> (Pos2, f32) {
+    let Some(v) = view else { return (pos2(120.0, 60.0), width) };
+    // the card's frame adds 10 points of margin on each side
+    let w = width.min(v.width() - 32.0).max(200.0);
+    let x = (v.center().x - w / 2.0).max(v.left() + 6.0);
+    (pos2(x, v.top() + 12.0), w)
+}
+
+/// A window's first size, cut to the work area: on a large interface a size meant for 100 % runs past the screen.
+pub fn fit_size(size: [f32; 2]) -> [f32; 2] {
+    let w = work_rect();
+    if !w.is_finite() {
+        return size;
+    }
+    [size[0].min((w.width() - 16.0).max(240.0)), size[1].min((w.height() - 16.0).max(160.0))]
+}
+
+/// A window sized to its content that came out taller than the work area gets a scroll bar and the work area's
+/// height; one that fits is shown as it always was.
+pub fn fit_window<'a>(ctx: &egui::Context, win: egui::Window<'a>, id: egui::Id) -> egui::Window<'a> {
+    let w = work_rect();
+    if !w.is_finite() {
+        return win;
+    }
+    let room = (w.height() - 12.0).max(160.0);
+    let key = egui::Id::new(("fit_window", id));
+    // the room it was too tall for: a larger room (the interface made smaller) measures it whole again
+    let tall_for: Option<f32> = ctx.data(|d| d.get_temp(key));
+    let tall = tall_for.is_some_and(|r| room <= r + 0.5) || ctx.memory(|m| m.area_rect(id)).is_some_and(|r| r.height() > room + 1.0);
+    if !tall {
+        ctx.data_mut(|d| d.remove::<f32>(key));
+        return win;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, tall_for.map_or(room, |r| r.max(room))));
+    win.vscroll(true).max_height(room - 36.0)
+}
+
+/// The lowest a menu or a window may reach: the bottom of the work area, or of the window when there is none.
+pub fn bottom_room(ctx: &egui::Context) -> f32 {
+    let w = work_rect();
+    if w.is_finite() { w.bottom().min(ctx.content_rect().bottom()) } else { ctx.content_rect().bottom() }
+}
+
+/// Where a box of `size` goes beside the cursor at `cp` (points): right of it and below, turned to the other side
+/// near an edge of the 3D view, and kept inside the view whenever it fits there.
+pub fn beside_cursor(cp: Pos2, size: Vec2, gap: Vec2) -> Pos2 {
+    let v = view_rect();
+    let mut x = cp.x + gap.x;
+    if x + size.x > v.right() - 4.0 {
+        x = cp.x - gap.x - size.x;
+    }
+    let mut y = cp.y + gap.y;
+    if y + size.y > v.bottom() - 4.0 {
+        y = cp.y - gap.y - size.y;
+    }
+    pos2(x.min(v.right() - 4.0 - size.x).max(v.left() + 4.0), y.min(v.bottom() - 4.0 - size.y).max(v.top() + 4.0))
+}
+
+/// Widest a line of a hint at the pointer runs before it wraps, so it fits a narrow view.
+pub fn hint_wrap() -> f32 {
+    (view_rect().width() - 24.0).max(160.0)
+}
+
+/// The hint at the pointer of a tool drawing in the 3D view: a dark box with the text, beside the cursor and
+/// inside the view.
+pub fn cursor_hint(ctx: &egui::Context, layer: &str, cp: Pos2, text: String, color: Color32, mark_as: &str) -> Rect {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(layer)));
+    let g = painter.layout(text, egui::FontId::proportional(13.0), color, hint_wrap());
+    // the text 18, 20 points from the cursor, its box 5 points around it
+    let at = beside_cursor(cp, g.size() + vec2(10.0, 10.0), vec2(13.0, 15.0)) + vec2(5.0, 5.0);
+    let r = Rect::from_min_size(at, g.size()).expand(5.0);
+    painter.rect_filled(r, 4.0, Color32::from_black_alpha(190));
+    painter.galley(at, g, TEXT);
+    mark(ctx, mark_as, r);
+    r
+}
+
+/// Window pixels per interface point in the pass being laid out.
+pub fn zoom(ctx: &egui::Context) -> f32 {
+    ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0)
 }
 
 /// A named widget area for the control port: name, rect in points, and the window pixels per point of the
@@ -158,6 +300,54 @@ pub type Mark = (String, Rect, f32);
 pub fn mark(ctx: &egui::Context, name: impl Into<String>, r: Rect) {
     let px = ctx.pixels_per_point() / ctx.native_pixels_per_point().unwrap_or(1.0);
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<Mark>>(egui::Id::new("wf_rects")).push((name.into(), r, px)));
+}
+
+/// How many marks this pass has made so far: the start of those a scrolled body is about to make.
+pub fn marks_made(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects")).map_or(0, |v| v.len()))
+}
+
+/// The offset [`lesson_sight`] asked for on the last frame, applied once.
+pub fn lesson_offset(ctx: &egui::Context, key: egui::Id, area: egui::ScrollArea) -> egui::ScrollArea {
+    match ctx.data_mut(|d| d.remove_temp::<f32>(key.with("lesson_to"))) {
+        Some(y) => area.vertical_scroll_offset(y),
+        None => area,
+    }
+}
+
+/// A scrolled body (marks from `from` on, `shown` the part on screen at `offset`, `content` tall) holding the
+/// button a lesson step names: scrolled to it on the next frame. Until then `seen:<name>` holds the part on
+/// screen and `hidden:<name>` says none of it is, so the step does not ring an empty spot.
+pub fn lesson_sight(ctx: &egui::Context, key: egui::Id, from: usize, shown: Rect, offset: f32, content: f32) {
+    if !crate::lessons::pointing(ctx) {
+        return;
+    }
+    let made: Vec<Mark> = ctx.data(|d| d.get_temp::<Vec<Mark>>(egui::Id::new("wf_rects"))).and_then(|v| v.get(from..).map(|s| s.to_vec())).unwrap_or_default();
+    let mut to = None;
+    for (n, r, _) in made {
+        if shown.contains_rect(r) || !crate::lessons::points_at(ctx, &n) {
+            continue;
+        }
+        to.get_or_insert(offset + r.center().y - shown.center().y);
+        // the marks themselves stay whole: checks scroll by them
+        let seen = r.intersect(shown);
+        if seen.is_positive() {
+            mark(ctx, format!("seen:{n}"), seen);
+        } else {
+            mark(ctx, format!("hidden:{n}"), shown);
+        }
+    }
+    // once per step: after that the body is the user's to scroll, and a step naming two buttons far apart
+    // would otherwise pull it back to the first one every frame
+    let names = crate::lessons::pointed(ctx);
+    let done = ctx.data(|d| d.get_temp::<Vec<String>>(key.with("lesson_seen"))).is_some_and(|n| n == names);
+    if let Some(y) = to.filter(|_| !done).map(|y: f32| y.min(content - shown.height()).max(0.0)) {
+        ctx.data_mut(|d| {
+            d.insert_temp(key.with("lesson_to"), y);
+            d.insert_temp(key.with("lesson_seen"), names);
+        });
+        ctx.request_repaint();
+    }
 }
 
 pub fn take_marks(ctx: &egui::Context) -> Vec<Mark> {
@@ -175,6 +365,13 @@ pub fn marks_json(marks: &[Mark]) -> serde_json::Map<String, serde_json::Value> 
 }
 
 pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32) -> Response {
+    icon_button_key(ui, set, icon, tip, active, enabled, size, None).0
+}
+
+/// [`icon_button_sized`] with a key cap in its bottom right corner, when the key is short enough to leave the
+/// icon readable; the second value tells whether the cap was drawn.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_key(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, enabled: bool, size: f32, key: Option<&str>) -> (Response, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), if enabled { Sense::click() } else { Sense::hover() });
     let hovered = resp.hovered() && enabled;
     let bg = if active {
@@ -201,12 +398,39 @@ pub fn icon_button_sized(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, acti
         let t: String = icon.meaning().chars().take(2).collect();
         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, t, FontId::proportional(12.0), fg);
     }
-    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
+    let capped = key.is_some_and(|k| super::keycap::icon_corner(ui.painter(), rect, k));
+    (if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }, capped)
+}
+
+/// A wide icon button: the icon, then its key cap beside it. For bars that can grow (the buttons over the
+/// selection), where a corner cap would cover the icon.
+pub fn icon_key_button(ui: &mut Ui, set: &IconSet, icon: Icon, tip: &str, active: bool, size: f32, cap: Option<&super::keycap::Cap>) -> Response {
+    let room = cap.map(|c| super::keycap::size(ui.painter(), &c.slot));
+    let w = size + room.map_or(0.0, |r| r.x + 3.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, size), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if active { ACCENT_BG } else if hovered { SURFACE_HI } else { Color32::TRANSPARENT };
+    let fg = if active { ACCENT } else if hovered { TEXT } else { Color32::from_gray(190) };
+    ui.painter().rect_filled(rect, RADIUS, bg);
+    let isz = (size * 0.62).round();
+    icons::paint(ui.painter(), Rect::from_center_size(egui::pos2(rect.left() + size / 2.0, rect.center().y), vec2(isz, isz)), icon, fg, set);
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
+        let s = super::keycap::size(ui.painter(), k);
+        super::keycap::paint_at(ui.painter(), egui::pos2(rect.left() + size - 1.0, rect.center().y - s.y / 2.0), k, active);
+    }
+    resp.on_hover_text(tip)
 }
 
 /// Icon with a caption under it, for the tool strip.
 #[allow(clippy::too_many_arguments)]
 pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, h: f32) -> bool {
+    tool_tile_key(ui, set, icon, label, tip, active, enabled, h, None)
+}
+
+/// [`tool_tile_sized`] with the key that does the same in the top right corner; a tile too narrow for the cap
+/// beside its icon shows none (the key stays in the tooltip).
+#[allow(clippy::too_many_arguments)]
+pub fn tool_tile_key(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip: &str, active: bool, enabled: bool, h: f32, key: Option<&str>) -> bool {
     let size = vec2(ui.available_width(), h);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     mark(ui.ctx(), format!("tool:{label}"), rect);
@@ -245,7 +469,18 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
     icons::paint(ui.painter(), ir, icon, fg, set);
     if !bare {
         let (dy, px) = if big { (9.0, 12.5) } else if compact { (7.5, 10.5) } else { (9.0, 11.5) };
+        // a long caption in a narrow column («Река по точкам» in a one-column strip) gets smaller, not cut
+        let room = rect.width() - 6.0;
+        let w = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(px), fg).size().x;
+        let px = if w > room { (px * room / w).max(8.0) } else { px };
         ui.painter().text(egui::pos2(rect.center().x, rect.bottom() - dy), egui::Align2::CENTER_CENTER, label, FontId::proportional(px), fg);
+    }
+    if let Some(k) = key {
+        // the cap stays above the caption
+        let room = Rect::from_min_max(rect.shrink2(vec2(4.0, 1.0)).min, egui::pos2(rect.right() - 4.0, ir.bottom()));
+        if enabled && super::keycap::tile_corner(ui.painter(), room, ir, k, active) {
+            super::keycap::note(ui.ctx(), format!("tool:{label}"), k);
+        }
     }
     let tip = if bare { format!("{label}\n{tip}") } else { tip.to_string() };
     let resp = if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) };
@@ -254,6 +489,11 @@ pub fn tool_tile_sized(ui: &mut Ui, set: &IconSet, icon: Icon, label: &str, tip:
 
 /// Rounded chip that switches on and off; an icon goes in front when it has art.
 pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool) -> Response {
+    chip_key(ui, set, icon, text, count, on, None)
+}
+
+/// [`chip`] with the key that does the same, dim, after its words.
+pub fn chip_key(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: Option<usize>, on: bool, cap: Option<&super::keycap::Cap>) -> Response {
     let font = FontId::proportional(12.5);
     let label = match count {
         Some(n) => format!("{text}  {n}"),
@@ -261,7 +501,8 @@ pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: O
     };
     let galley = ui.painter().layout_no_wrap(label, font, if on { TEXT } else { Color32::from_gray(195) });
     let has_icon = icon.is_some_and(|i| icons::has_art(i, set));
-    let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 };
+    let key_w = cap.map_or(0.0, |c| super::keycap::size(ui.painter(), &c.slot).x + 6.0);
+    let w = galley.size().x + 18.0 + if has_icon { 18.0 } else { 0.0 } + key_w;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
     let bg = if on {
         ACCENT_BG
@@ -277,7 +518,12 @@ pub fn chip(ui: &mut Ui, set: &IconSet, icon: Option<Icon>, text: &str, count: O
         icons::paint(ui.painter(), ir, i, if on { ACCENT } else { TEXT_DIM }, set);
         x += 18.0;
     }
+    let text_w = galley.size().x;
     ui.painter().galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    if let Some(k) = cap.and_then(|c| c.text.as_deref()) {
+        let s = super::keycap::size(ui.painter(), k);
+        super::keycap::paint_at(ui.painter(), egui::pos2(x + text_w + 6.0, rect.center().y - s.y / 2.0), k, on);
+    }
     resp
 }
 
@@ -342,8 +588,9 @@ pub fn segmented_icons(ui: &mut Ui, set: &IconSet, items: &[(Icon, &str, &str)],
     out
 }
 
-/// One row of three numbers with axis-coloured letters. True when a value was committed.
-pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], speed: f64, suffix: &str) -> bool {
+/// One row of three numbers of the thing `owner` with axis-coloured letters. True when a drag was let go; a
+/// typed number is written by `write(axis, value)` for that thing (see `typing`).
+pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], speed: f64, suffix: &'static str, owner: u64, write: impl Fn(usize, f64) -> Option<crate::actions::Action> + Clone + Send + 'static) -> bool {
     let mut commit = false;
     ui.horizontal(|ui| {
         ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new(label).color(TEXT_DIM).size(12.5)));
@@ -353,10 +600,14 @@ pub fn axis_row(ui: &mut Ui, label: &str, letters: [&str; 3], v: &mut [f32; 3], 
         for k in 0..3 {
             let (r, _) = ui.allocate_exact_size(vec2(14.0, 22.0), Sense::hover());
             ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, letters[k], FontId::proportional(12.5), AXIS[k]);
-            // typed numbers apply on Enter or focus loss, as one undo step
-            let resp = ui.add_sized([w, 22.0], egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false));
-            mark(ui.ctx(), format!("axis:{label}:{k}"), resp.rect);
-            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            let shown = v[k] as f64;
+            let dv = egui::DragValue::new(&mut v[k]).speed(speed).max_decimals(2).suffix(suffix).update_while_editing(false);
+            let wr = write.clone();
+            let t = ui.allocate_ui(vec2(w, 22.0), |ui| {
+                super::typing::num(ui, super::typing::Owner::Ent(owner), egui::Id::new(("axis", label, k, owner)), dv, || super::typing::comma(shown, 2, suffix), super::typing::parse_comma(suffix), move |x| wr(k, x))
+            }).inner;
+            mark(ui.ctx(), format!("axis:{label}:{k}"), t.resp.rect);
+            if !t.typing && t.resp.drag_stopped() {
                 commit = true;
             }
         }

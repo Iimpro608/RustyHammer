@@ -83,7 +83,9 @@ pub struct BrowserUi {
     /// Model whose tags and name are being edited.
     pub tag_edit: Option<String>,
     pub name_buf: String,
-    cat_key: Option<(String, String, bool, Vec<String>, u64)>,
+    cat_key: Option<(String, String, bool, Vec<String>, u64, String)>,
+    /// Only models of this pack (its title, «Набор «Двери»»); empty — from everywhere.
+    pub pack: String,
     pub(crate) cat_rows: Vec<String>,
     /// Tile labels beside `cat_rows`: like labels are numbered, «Стол из дерева 2».
     pub(crate) cat_labels: Vec<String>,
@@ -106,6 +108,9 @@ pub struct BrowserUi {
     pub big: bool,
     /// The rows changed: the large catalogue starts again from its top.
     big_top: bool,
+    /// The large catalogue was closed by a model taken from it: it comes back, at the same place, once that model
+    /// is placed or placing is given up.
+    pub big_back: bool,
 }
 
 impl Default for BrowserUi {
@@ -123,6 +128,7 @@ impl Default for BrowserUi {
             tag_edit: None,
             name_buf: String::new(),
             cat_key: None,
+            pack: String::new(),
             cat_rows: Vec::new(),
             cat_labels: Vec::new(),
             counts: HashMap::new(),
@@ -138,6 +144,7 @@ impl Default for BrowserUi {
             kit_focus: false,
             big: false,
             big_top: false,
+            big_back: false,
         }
     }
 }
@@ -280,6 +287,8 @@ fn tile(ui: &mut egui::Ui, size: egui::Vec2, thumb: Option<TextureId>, fallback:
 
 /// One line of text cut with «…» to fit `w` points, by measured width.
 fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync::Arc<egui::Galley> {
+    // cut the words that will be shown: a cut Russian name no longer matches its English entry
+    let s = &*crate::lang::tr(s);
     let font = egui::FontId::proportional(size);
     let g = ui.painter().layout_no_wrap(s.to_string(), font.clone(), col);
     if g.size().x <= w {
@@ -305,6 +314,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
     ui.label(theme::dim(path));
     if let Some(i) = cat.item(path) {
         ui.label(theme::dim(format!("{} · {}", i.cat_label, if i.static_prop { "prop_static" } else { "prop_dynamic, нет $staticprop" })));
+        ui.label(theme::dim(format!("откуда: {}", i.pack_title)));
     }
     let tags = cat.tags_of(path);
     if !tags.is_empty() {
@@ -321,7 +331,7 @@ fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet,
             ui.label(theme::faint(format!("материал (звук шагов и ударов): {}", surface_ru(&a.surfaceprop))));
         }
     }
-    ui.label(theme::faint(action));
+    ui.label(theme::faint(crate::cmds::fill(action)));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -355,9 +365,10 @@ pub fn panel(
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
         icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Search, TEXT_DIM, set);
-        let hint = if u.browser.source == Source::Catalog { "Поиск: бочка, дерево, barrel… (Ctrl+F)" } else { "Модель, класс, имя или z<0 & class=prop_static" };
+        let hint = if u.browser.source == Source::Catalog { crate::cmds::fill("Поиск: бочка, дерево, barrel… ({key:view.search})") } else { "Модель, класс, имя или z<0 & class=prop_static".to_string() };
         let w = ui.available_width() - if u.simple { 34.0 } else { 66.0 };
         let r = ui.add(egui::TextEdit::singleline(&mut u.browser.search).hint_text(hint).desired_width(w).min_size(vec2(0.0, if u.simple { 28.0 } else { 0.0 })));
+        theme::mark(ui.ctx(), "cat:search", r.rect);
         if std::mem::take(&mut u.browser.focus_search) {
             r.request_focus();
         }
@@ -383,6 +394,23 @@ pub fn panel(
         }
     });
 
+    // what is not a model is there before the models are read
+    if u.browser.source == Source::Catalog {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            let r = theme::chip(ui, set, Some(Icon::GroupObjects), "Объекты игры", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, существа, двери и кнопки, зоны, надписи — и любой объект игры");
+            theme::mark(ui.ctx(), "cat:game", r.rect);
+            if r.clicked() {
+                u.tool = Tool::Thing;
+            }
+            let n = crate::prefab::items().len();
+            let r = theme::chip(ui, set, Some(Icon::Prefabs), "Мои заготовки", (n > 0).then_some(n), matches!(u.tool, Tool::Prefab(_))).on_hover_text("То, что вы запомнили сами: выберите на карте вещи или блоки и нажмите в карточке «Сохранить как заготовку»");
+            theme::mark(ui.ctx(), "cat:prefabs", r.rect);
+            if r.clicked() {
+                u.tool = Tool::Prefab(String::new());
+            }
+        });
+    }
     let Some(cat) = cat else {
         ui.label(theme::dim("Каталог появится после загрузки карты."));
         return;
@@ -390,10 +418,11 @@ pub fn panel(
     let mut retry = false;
     match &cat.state {
         LoadState::Exporting(_, t) => {
-            ui.horizontal(|ui| {
+            let r = ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::dim(format!("Собираю каталог моделей… {:.0} с", t.elapsed().as_secs_f32())));
             });
+            theme::mark(ui.ctx(), "browser:collecting", r.response.rect);
             if cat.first_build {
                 ui.label(theme::faint("Первый запуск: программа просматривает модели игры и пакетов. Обычно это меньше минуты, потом каталог открывается сразу."));
             }
@@ -427,6 +456,7 @@ pub fn panel(
             }
         }
     }
+
     if retry {
         cat.start_export();
     }
@@ -458,7 +488,7 @@ pub fn panel(
             for (name, list) in &cat.kits {
                 let code = format!("kit:{name}");
                 let on = u.browser.quick == code;
-                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text("Мой набор; ПКМ — строить из него, рассыпать кистью или удалить");
+                let r = theme::chip(ui, set, Some(Icon::Kit), name, Some(list.len()), on).on_hover_text(crate::cmds::fill("Мой набор; {mouse:right} — строить из него, рассыпать кистью или удалить"));
                 theme::mark(ui.ctx(), format!("kit:set:{name}"), r.rect);
                 if r.clicked() {
                     u.browser.quick = if on { String::new() } else { code.clone() };
@@ -493,13 +523,62 @@ pub fn panel(
         });
     }
 
+    if u.browser.source == Source::Catalog {
+        if let Some(p) = super::packs::SHOW_IN_CATALOG.lock().unwrap().take() {
+            u.browser.pack = p;
+            u.browser.search.clear();
+            u.browser.quick.clear();
+        }
+        ui.horizontal(|ui| {
+            let cur = if u.browser.pack.is_empty() { "Из всех наборов".to_string() } else { u.browser.pack.clone() };
+            let c = egui::ComboBox::from_id_salt("cat_pack").selected_text(cur).width(ui.available_width() - 90.0).show_ui(ui, |ui| {
+                let r = ui.selectable_label(u.browser.pack.is_empty(), "Из всех наборов");
+                theme::mark(ui.ctx(), "cat:pack:all", r.rect);
+                if r.clicked() {
+                    u.browser.pack.clear();
+                }
+                // what every player has first, then the library's packs, the project's, the addons
+                let mut by: Vec<(u8, String, usize)> = Vec::new();
+                for i in &cat.items {
+                    if i.banned || crate::catalog::is_lod(&i.path) {
+                        continue;
+                    }
+                    let rank = match i.pack.as_str() {
+                        p if p == crate::stock::PACK => 0,
+                        p if p.starts_with(crate::catalog::LIB_PACK) => 1,
+                        crate::catalog::OWN_PACK => 2,
+                        crate::catalog::ADDON_PACK => 4,
+                        _ => 3,
+                    };
+                    match by.iter_mut().find(|(_, t, _)| *t == i.pack_title) {
+                        Some(x) => x.2 += 1,
+                        None => by.push((rank, i.pack_title.clone(), 1)),
+                    }
+                }
+                by.sort_by(|a, b| (a.0, a.1.to_lowercase()).cmp(&(b.0, b.1.to_lowercase())));
+                for (_, t, n) in by {
+                    let r = ui.selectable_label(u.browser.pack == t, format!("{t} · {n}"));
+                    theme::mark(ui.ctx(), format!("cat:pack:{t}"), r.rect);
+                    if r.clicked() {
+                        u.browser.pack = t;
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "cat:pack", c.response.rect);
+            let b = ui.button("Наборы…").on_hover_text("Добавить набор моделей (аддон, .gma, .zip), включить, выключить, отдать товарищу");
+            theme::mark(ui.ctx(), "cat:packs", b.rect);
+            if b.clicked() {
+                crate::content::shared().packs_open = true;
+            }
+        });
+    }
     if u.browser.replace_for {
         egui::Frame::new().fill(ACCENT_BG).corner_radius(theme::RADIUS).inner_margin(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 icons::paint(ui.painter(), Rect::from_min_size(ui.cursor().min + vec2(0.0, 3.0), vec2(16.0, 16.0)), Icon::Replace, ACCENT, set);
                 ui.add_space(20.0);
-                ui.add(egui::Label::new(format!("Щёлкните модель — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
+                ui.add(egui::Label::new(format!("Нажмите на модель в каталоге — она встанет вместо выбранного ({})", sel.ids.len())).wrap());
             });
             ui.horizontal(|ui| {
                 ui.add_space(20.0);
@@ -670,7 +749,7 @@ fn filter_summary(ui: &mut egui::Ui, u: &mut UiState) {
         ui.label(theme::faint("Фильтры:"));
         let simple = u.simple;
         for t in u.browser.filter.on.iter().filter(|t| !simple || !t.starts_with("kind_")) {
-            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Щелчок — убрать этот фильтр");
+            let r = theme::chip(ui, set, Some(Icon::Close), &tagger::label(t), None, true).on_hover_text("Нажмите — убрать этот фильтр");
             theme::mark(ui.ctx(), format!("filter:off:{t}"), r.rect);
             if r.clicked() {
                 drop = Some(t.clone());
@@ -704,7 +783,7 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
                         continue;
                     }
                     let r = theme::chip(ui, set, Icon::from_id(t), &tagger::label(t), Some(n), on);
-                    let r = r.on_hover_text(Icon::from_id(t).map(|i| i.meaning()).unwrap_or(t));
+                    let r = r.on_hover_text(Icon::from_id(t).map(|i| crate::cmds::fill(i.meaning())).unwrap_or_else(|| t.to_string()));
                     if t.starts_with("kind_") {
                         theme::mark(ui.ctx(), format!("kind:{t}"), r.rect);
                     }
@@ -724,9 +803,9 @@ fn filters(ui: &mut egui::Ui, u: &mut UiState, cat: &Catalog) {
 
 fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut Catalog, tex: &HashMap<String, TextureId>, sel: &Selection) {
     let filt: Vec<String> = u.browser.filter.on.iter().cloned().collect();
-    let key = (u.browser.search.trim().to_lowercase(), u.browser.quick.clone(), u.browser.show_hidden, filt, cat.rev);
+    let key = (u.browser.search.trim().to_lowercase(), u.browser.quick.clone(), u.browser.show_hidden, filt, cat.rev, u.browser.pack.clone());
     if u.browser.cat_key.as_ref() != Some(&key) {
-        let base: Vec<String> = cat.search(&key.0, &key.1, "", key.2).into_iter().map(|i| i.path.clone()).collect();
+        let base: Vec<String> = cat.search(&key.0, &key.1, "", key.2).into_iter().filter(|i| key.5.is_empty() || i.pack_title == key.5).map(|i| i.path.clone()).collect();
         let mut counts: HashMap<String, usize> = HashMap::new();
         let mut rows = Vec::new();
         for p in &base {
@@ -754,17 +833,18 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                 if *n > 1 { format!("{l} {n}") } else { l }
             })
             .collect();
+        // a placed model bumps the catalogue (its «Недавние»): the same rows keep their place
+        u.browser.big_top |= rows != u.browser.cat_rows;
         u.browser.cat_rows = rows;
         u.browser.counts = counts;
         u.browser.cat_key = Some(key);
-        u.browser.big_top = true;
     }
     if u.browser.big {
         ui.add_space(4.0);
         egui::Frame::new().fill(SURFACE).corner_radius(theme::RADIUS).inner_margin(10).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
-            ui.add(egui::Label::new("Плитки открыты крупно на месте вида. Поиск, вид и фильтры здесь меняют их сразу; щелчок по плитке — поставить.").wrap());
+            ui.add(egui::Label::new("Плитки открыты крупно на месте вида. Поиск, вид и фильтры здесь меняют их сразу; нажмите на плитку — поставить.").wrap());
             let r = ui.button("Закрыть крупный каталог").on_hover_text("Esc");
             theme::mark(ui.ctx(), "browser:big_close", r.rect);
             if r.clicked() {
@@ -779,13 +859,15 @@ fn catalog_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
 /// The catalogue's large view over the 3D view: the same tiles and clicks as the panel's grid, bigger.
 /// A click that takes a model closes it.
 #[allow(clippy::too_many_arguments)]
-pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection, view: Rect) {
+#[allow(clippy::too_many_arguments)]
+pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, cat: Option<&mut Catalog>, tex: &HashMap<String, TextureId>, sel: &Selection, view: Rect, s: &mut crate::settings::Settings) {
     let Some(cat) = cat.filter(|c| c.ready()) else { return };
     // nothing has filled the rows yet: the panel works them out from its search and filters
     if u.browser.cat_key.is_none() {
         return;
     }
     let mut close = false;
+    let mut took = false;
     egui::Area::new(egui::Id::new("big_catalog")).order(egui::Order::Foreground).fixed_pos(view.min).show(ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).inner_margin(egui::Margin::same(12)).show(ui, |ui| {
             let inner = view.shrink(12.0);
@@ -802,17 +884,32 @@ pub fn big_catalog(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, 
                     let r = ui.button("Закрыть").on_hover_text("Вернуться к 3D-виду (Esc)");
                     theme::mark(ui.ctx(), "big:close", r.rect);
                     close |= r.clicked();
-                    ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    let c = ui.checkbox(&mut s.big_stay_closed, "не возвращать");
+                    theme::mark(ui.ctx(), "big:stay", c.rect);
+                    // right to left, the hint would run over the title on the left when the row is short
+                    let hint = ui.painter().layout_no_wrap("поиск и фильтры — в панели справа".into(), egui::TextStyle::Body.resolve(ui.style()), theme::TEXT_FAINT).size().x;
+                    if ui.available_width() > hint + 8.0 {
+                        ui.label(theme::faint("поиск и фильтры — в панели справа"));
+                    }
                 });
             });
+            let note = if s.big_stay_closed {
+                "Нажатие на плитку закроет каталог: ставьте вещь на карте. Открыть снова — кнопкой в панели справа."
+            } else {
+                "Нажмите на плитку и ставьте вещь на карте; поставили или отменили (Esc) — каталог вернётся сюда же, пока не нажмёте «Закрыть»."
+            };
+            let n = ui.label(theme::faint(note));
+            theme::mark(ui.ctx(), "big:note", n.rect);
             ui.add_space(6.0);
             if catalog_grid(ui, u, actions, cat, tex, sel, true) {
                 close = true;
+                took = true;
             }
         });
     });
     if close {
         u.browser.big = false;
+        u.browser.big_back = took && !s.big_stay_closed && matches!(u.tool, Tool::Place(_));
     }
 }
 
@@ -828,9 +925,9 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                 ui.label(theme::dim(crate::names::count(u.browser.cat_rows.len(), "модель", "модели", "моделей")));
             }
             if scatter {
-                ui.label(theme::faint("щелчок — в кисть или из неё"));
+                ui.label(theme::faint("нажатие — в кисть или из неё"));
             } else if foliage {
-                ui.label(theme::faint("щелчок — в кисть «Растения» или из неё"));
+                ui.label(theme::faint("нажатие — в кисть «Растения» или из неё"));
             }
         });
     }
@@ -882,7 +979,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                         super::resources::own_badge(ui.painter(), resp.rect);
                     }
                     theme::mark(ui.ctx(), if big { format!("big:{k}") } else { format!("model:{k}") }, resp.rect);
-                    let what = if replace_for { "Щелчок — заменить выбранное" } else if scatter || foliage { "Щелчок — в кисть, ПКМ — ещё" } else { "Щелчок — поставить, ПКМ — ещё" };
+                    let what = if replace_for { "Нажмите — заменить выбранное" } else if scatter || foliage { "Нажмите — в кисть, {mouse:right} — ещё" } else { "Нажмите — поставить, {mouse:right} — ещё" };
                     let resp = resp.on_hover_ui(|ui| {
                         model_tip(ui, cat, path, set, what);
                         theme::mark(ui.ctx(), "tip:model", ui.min_rect());
@@ -919,7 +1016,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                             ui.close();
                         }
                         let on_map = cat.item(path).map(|i| i.on_map).unwrap_or(false);
-                        if ui.add_enabled(on_map, egui::Button::new("Где на карте (Shift+F)")).on_disabled_hover_text("На карте её нет").clicked() {
+                        if ui.add_enabled(on_map, egui::Button::new(crate::cmds::fill("Где на карте ({key:sel.where})"))).on_disabled_hover_text("На карте её нет").clicked() {
                             where_model = Some(path.clone());
                             ui.close();
                         }
@@ -1214,7 +1311,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                                 toggle = Some(g.key.clone());
                             }
                             let resp = row(ui, thumb, Some((g.icon, g.tint)), &g.title, &g.sub, Some(format!("×{}", g.ids.len())), all_sel, false, set, &[]);
-                            let resp = resp.on_hover_text("Щелчок — выбрать все такие, Shift — добавить к выбору; ПКМ — ещё");
+                            let resp = resp.on_hover_text(crate::cmds::fill("Нажмите — выбрать все такие, Shift — добавить к выбору; {mouse:right} — ещё"));
                             if resp.clicked() {
                                 let shift = ui.input(|i| i.modifiers.shift);
                                 select = Some((g.ids.clone(), shift));
@@ -1253,16 +1350,16 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                         if mine {
                             ui.painter().text(rect.right_center() - vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, "правка", egui::FontId::proportional(11.0), ACCENT);
                         }
-                        let resp = resp.on_hover_text("Щелчок — выбрать и показать; ПКМ — ещё");
+                        let resp = resp.on_hover_text(crate::cmds::fill("Нажмите — выбрать и показать; {mouse:right} — ещё"));
                         if resp.clicked() {
                             select = Some((vec![id], false));
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Показать (F)").clicked() {
+                            if ui.button(crate::cmds::fill("Показать ({key:sel.focus})")).clicked() {
                                 select = Some((vec![id], false));
                                 ui.close();
                             }
-                            if ui.button("Где ещё такие (Shift+F)").clicked() {
+                            if ui.button(crate::cmds::fill("Где ещё такие ({key:sel.where})")).clicked() {
                                 where_ids = Some(g.ids.clone());
                                 ui.close();
                             }
@@ -1299,7 +1396,7 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
                         let resp = resp.on_hover_ui(|ui| {
                             ui.label(egui::RichText::new(&g.title).strong());
                             ui.label(theme::dim(&g.sub));
-                            ui.label(theme::faint(format!("{} на карте · щелчок — выбрать все, ПКМ — по одной", g.ids.len())));
+                            ui.label(theme::faint(crate::cmds::fill(&format!("{} на карте · нажмите — выбрать все, {{mouse:right}} — по одной", g.ids.len()))));
                         });
                         if resp.clicked() {
                             let shift = ui.input(|i| i.modifiers.shift);
@@ -1350,7 +1447,7 @@ pub fn tag_window(ctx: &egui::Context, u: &mut UiState, cat: &mut Catalog, tex: 
     let Some(path) = u.browser.tag_edit.clone() else { return };
     let mut open = true;
     let set = &u.icons;
-    egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+    crate::ui::theme::fit_window(ctx, egui::Window::new("Метки модели").constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("tag_edit")).open(&mut open).collapsible(false).resizable(false).default_width(420.0), egui::Id::new("tag_edit")).show(ctx, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
             match tex.get(&path) {

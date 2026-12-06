@@ -1,0 +1,51 @@
+{
+  "id": "shapes",
+  "title": "Разные формы блока: труба, купол и срез",
+  "about": "Труба и купол из «Блока», срезанный угол у ящика",
+  "minutes": 4,
+  "part": "Блоки",
+  "picture": "kind_block",
+  "map": { "size": "small", "ground": "dirt", "time": "day" },
+  "setup": [
+    { "cmd": "brush", "op": "box", "lo": [-64, -448, 0], "hi": [64, -320, 128], "ground": true },
+    { "cmd": "select", "clear": true }
+  ],
+  "tools": ["tool.bevel"],
+  "steps": [
+    {
+      "say": "Возьмите «Блок» под кнопкой «…» в ряду «Строить».\nОн умеет делать разные фигуры.",
+      "point": ["tool:Блок", "group:more:build", "group:build"],
+      "done": { "row": "tool.block" }
+    },
+    {
+      "say": "Выберите справа «Труба» и протяните {mouse:drag} по земле.\nТруба повторит ваше движение.",
+      "point": ["block:shape:pipe", "view"],
+      "done": { "label": "Новый блок: труба", "n": 1 },
+      "ghost": [{ "cmd": "box", "lo": [-128, -128, 0], "hi": [128, 128, 128], "ground": true }]
+    },
+    {
+      "say": "Теперь «Купол» — протяните {mouse:drag} рядом с трубой.",
+      "point": ["block:shape:dome", "view"],
+      "done": { "label": "Новый блок: купол", "n": 1 },
+      "ghost": [{ "cmd": "box", "lo": [192, -128, 0], "hi": [448, 128, 128], "ground": true }]
+    },
+    {
+      "say": "Нажмите Esc, выберите ящик впереди {mouse:left} и включите справа «Срезать угол».\nТак вы подготовите ящик к срезу.",
+      "point": ["brush:bevel", "view"],
+      "done": { "row": "tool.bevel" },
+      "ghost": [{ "cmd": "ring", "at": [0, -384, 128], "ground": true }]
+    },
+    {
+      "say": "Зажмите {mouse:left} на верхнем ребре и тяните поперёк верха.\nУгол срежется ровно.",
+      "point": ["view"],
+      "done": { "label": "Срезать угол", "n": 1 },
+      "ghost": [{ "cmd": "arrow", "from": [0, -448, 128], "to": [0, -416, 128], "ground": true }]
+    }
+  ],
+  "learned": [
+    "«Блок» — на карточке справа формы: клин, цилиндр, труба, купол, по точкам",
+    "«Срезать угол» — {mouse:drag} по ребру блока срезает или скругляет угол"
+  ],
+  "guide": ["tool.block", "tool.bevel"],
+  "next": "points"
+}

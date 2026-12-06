@@ -5,7 +5,7 @@
 use bevy::prelude::*;
 use bevy_egui::egui;
 
-use super::{Tab, Tool, UiState, browser, handles, theme, toolgroups};
+use super::{Tab, Tool, UiState, browser, handles, keycap, theme, toolgroups};
 use crate::actions::{Action, Actions};
 use crate::cmds::Cmd;
 use crate::editor::Selection;
@@ -40,11 +40,14 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
     let c = egui::pos2(rect.right() - 11.0, rect.center().y + 1.0);
     ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-4.0, -2.5), c + egui::vec2(4.0, -2.5), c + egui::vec2(0.0, 2.5)], theme::TEXT_DIM, egui::Stroke::NONE));
     theme::mark(ui.ctx(), "top:workmode", rect);
-    let resp = resp.on_hover_text(format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, щелчок выбирает только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len()));
+    let resp = resp.on_hover_text(crate::cmds::fill(&format!("Режим: {} — {}.\nВ режиме под рукой только его инструменты, а нажатием {{mouse:left}} выбираются только его вещи.\nAlt+1…Alt+{} — сменить режим", d.label, d.about, MODES.len())));
     egui::Popup::menu(&resp).width(330.0).show(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for (i, m) in MODES.iter().enumerate() {
-            let (r, row) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+        for m in MODES.iter() {
+            // the row is as tall as its wrapped line on what the mode is for
+            let w = ui.available_width();
+            let about = ui.painter().layout(crate::cmds::fill(m.about), egui::FontId::proportional(11.0), theme::TEXT_FAINT, w - 44.0);
+            let (r, row) = ui.allocate_exact_size(egui::vec2(w, (21.0 + about.size().y + 5.0).max(40.0)), egui::Sense::click());
             let here = m.mode == cur;
             if here {
                 ui.painter().rect_filled(r, theme::RADIUS, theme::ACCENT_BG);
@@ -54,8 +57,9 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
             let c = if here { theme::ACCENT } else { egui::Color32::from_gray(210) };
             icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(r.left() + 18.0, r.center().y), egui::vec2(20.0, 20.0)), m.icon, c, set);
             ui.painter().text(egui::pos2(r.left() + 36.0, r.top() + 12.0), egui::Align2::LEFT_CENTER, m.label, egui::FontId::proportional(14.0), if here { theme::TEXT } else { egui::Color32::from_gray(215) });
-            ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, format!("Alt+{}", i + 1), egui::FontId::proportional(11.5), theme::TEXT_DIM);
-            let about = ui.painter().layout(m.about.to_string(), egui::FontId::proportional(11.0), theme::TEXT_FAINT, r.width() - 44.0);
+            let key = keycap::mode(m.mode);
+            ui.painter().text(egui::pos2(r.right() - 8.0, r.top() + 12.0), egui::Align2::RIGHT_CENTER, &key, egui::FontId::proportional(11.5), theme::TEXT_DIM);
+            keycap::note_menu(ui.ctx(), format!("workmode:{}", m.code), &key);
             ui.painter().galley(egui::pos2(r.left() + 36.0, r.top() + 21.0), about, theme::TEXT_FAINT);
             theme::mark(ui.ctx(), format!("workmode:{}", m.code), r);
             if row.clicked() {
@@ -71,23 +75,38 @@ pub fn switcher(ui: &mut egui::Ui, set: &IconSet, cur: Mode, compact: bool, req:
 /// behind «…».
 #[allow(clippy::too_many_arguments)]
 pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &mut bool, row: Option<&str>, h: f32, ready: bool, run: &mut Vec<Cmd>, mode_req: &mut Option<&'static str>) {
-    let shown = modes::tools(mode, simple && !*more);
     let all = modes::tools(mode, false);
+    // a lesson step pointing at a tool «Простой» keeps behind «…» opens it: the pointer has nothing to show else
+    if simple && !*more {
+        let front = modes::tools(mode, true);
+        *more = all.iter().any(|d| !front.iter().any(|f| f.id == d.id) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)));
+    }
+    let shown = modes::tools(mode, simple && !*more);
     if all.is_empty() {
         ui.add_space(4.0);
-        ui.add(egui::Label::new(theme::faint("Щелчок выбирает только вещи этого режима")).wrap());
+        ui.add(egui::Label::new(theme::faint(crate::cmds::fill("Нажатием {mouse:left} выбираются только вещи этого режима"))).wrap());
         return;
     }
     for (i, d) in shown.iter().enumerate() {
         let on = row == Some(d.id);
+        let cap = keycap::mode_tool(i);
         let key = if i < 9 { format!(" ({})", i + 1) } else { String::new() };
-        let tip = format!("{}{key}\n{}", d.label, d.hint);
+        let tip = crate::cmds::fill(&format!("{}{key}\n{}", d.label, d.hint));
         let before = ui.cursor().min;
-        if theme::tool_tile_sized(ui, set, d.icon, d.label, &tip, on, ready || d.always, h) {
+        if theme::tool_tile_key(ui, set, d.icon, d.label, &tip, on, ready || d.always, h, cap.as_deref()) {
             run.push(d.cmd);
             *mode_req = d.mode;
         }
-        theme::mark(ui.ctx(), format!("mode:tool:{}", d.id), egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
+        let mark = format!("mode:tool:{}", d.id);
+        let rect = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
+        theme::mark(ui.ctx(), mark.clone(), rect);
+        // a lesson step pointing at a tile below the column's fold brings it into sight
+        if !ui.clip_rect().contains_rect(rect) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)) {
+            ui.scroll_to_rect(rect, None);
+        }
+        if let Some(k) = cap.as_deref().filter(|_| keycap::drawn(ui.ctx(), &format!("tool:{}", d.label))) {
+            keycap::note(ui.ctx(), mark, k);
+        }
     }
     if simple && all.len() > shown.len() {
         let rest: Vec<&str> = all.iter().filter(|d| !shown.iter().any(|s| s.id == d.id)).map(|d| d.label).collect();
@@ -114,7 +133,7 @@ pub fn keys_line(mode: Mode, simple: bool) -> Option<String> {
     let keys: Vec<String> = modes::tools(mode, simple).iter().take(9).enumerate().map(|(i, d)| format!("{} {}", i + 1, d.label)).collect();
     let all = Mode::All.key_text();
     if keys.is_empty() {
-        return Some(format!("{}: щелчок выбирает только вещи этого режима · {all} — все инструменты", mode.def().label));
+        return Some(format!("{}: нажатием {{mouse:left}} выбираются только вещи этого режима · {all} — все инструменты", mode.def().label));
     }
     Some(format!("{}: {} · {all} — все инструменты", mode.def().label, keys.join(" · ")))
 }
@@ -142,7 +161,7 @@ pub fn apply(world: &mut World) {
     let (tool, row) = {
         let u = world.resource::<UiState>();
         let kind = world.get_resource::<crate::build::BuildUi>().map_or(crate::build::Kind::Wall, |b| b.kind);
-        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind);
+        let mode = toolgroups::mode_now(&u.tool, u.terrain.brush, kind, u.shape.hole);
         (u.tool.clone(), toolgroups::holding(&u.tool, mode).map(|d| d.id))
     };
     if !modes::holds_tool(cur, &tool, row) {
@@ -152,17 +171,95 @@ pub fn apply(world: &mut World) {
     }
 }
 
+/// Lets go of whatever the pointer is doing in the views, keeping the tool in hand: a drag goes back, a
+/// sculpt stroke is finished, a frame, a block or a cut line being drawn is forgotten.
+pub fn let_go(world: &mut World) {
+    handles::cancel(world);
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        crate::sculpt::finish(world);
+    }
+    super::frame::end(world);
+    let mut u = world.resource_mut::<UiState>();
+    u.grips.drag = None;
+    u.block = None;
+    u.block_box = None;
+    u.cutl.reset();
+    u.bevel.drag_off();
+    u.press = None;
+    u.cut.drag = None;
+    u.stroke = None;
+    u.drag = None;
+    u.extra.ortho.drop_drags();
+    u.rope.drag = None;
+    u.ladder.drag = None;
+    u.outline.armed = false;
+    u.hist.pinned = None;
+    u.hist.hover = None;
+    if let Some(e) = u.outline.edit.as_mut() {
+        e.drag = None;
+    }
+    drop(u);
+    if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
+        s.pts.drag = None;
+        s.edit.drag = None;
+    }
+    if let Some(mut b) = world.get_resource_mut::<crate::build::BuildUi>() {
+        if let Some(d) = b.draw.as_mut() {
+            d.press = None;
+        }
+    }
+    if let Some(mut c) = world.get_resource_mut::<crate::cordon::CordonUi>() {
+        c.let_go();
+    }
+}
+
+/// A change of permissions can arrive between the press and release of a drag.
+pub(crate) fn put_down_edits(world: &mut World) -> bool {
+    let Some(u) = world.get_resource::<UiState>() else { return false };
+    let tool_down = !matches!(u.tool, Tool::Select | Tool::Measure | Tool::Figure)
+        && world.get_resource::<ButtonInput<MouseButton>>().is_some_and(|b| b.pressed(MouseButton::Left));
+    let mut editing = tool_down || u.hd.dragging() || u.grips.drag.is_some() || u.stroke.is_some() || u.block.is_some() || u.extra.ortho.editing();
+    if !matches!(u.tool, Tool::Measure | Tool::Figure) {
+        world.resource_mut::<UiState>().tool = Tool::Select;
+    }
+    if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
+        editing |= s.armed || s.edit.drag.is_some();
+        s.armed = false;
+        if s.edit.drag.is_some() {
+            s.edit = s.sel.as_ref().map(|(_, spec, _)| crate::points::Points::from(spec.pts.clone(), spec.widths.clone(), spec.closed)).unwrap_or_default();
+        }
+    }
+    if let Some(mut w) = world.get_resource_mut::<crate::water::WaterDraw>() {
+        editing |= w.armed;
+        w.armed = false;
+        w.start = None;
+    }
+    if let Some(mut t) = world.get_resource_mut::<crate::disp_new::TerrainDraw>() {
+        editing |= t.armed;
+        t.armed = false;
+        t.start = None;
+    }
+    if let Some(mut c) = world.get_resource_mut::<crate::cordon::CordonUi>() {
+        editing |= c.edit;
+        c.edit = false;
+    }
+    if let Some(mut b) = world.get_resource_mut::<crate::build::BuildUi>() {
+        if b.draw.is_some() || b.grab.is_some() || b.slide.is_some() || b.egrab.is_some() || b.roof_slide.is_some() || b.hatch_slide.is_some() {
+            editing = true;
+            while b.back() {}
+        }
+    }
+    let_go(world);
+    editing
+}
+
 /// Into mode `m`. With `end_tool` the tool in hand is put down and whatever it was dragging is dropped,
 /// not applied; a tool that brought the mode along stays in hand. With `trim` the selection keeps only
 /// what the new mode picks (a group stays whole while one of its things fits); navigation that chose the
 /// mode for its selection passes false.
 pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
     if end_tool {
-        handles::cancel(world);
-        let stroke = world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some());
-        if stroke {
-            crate::sculpt::finish(world);
-        }
+        let_go(world);
         if let Some(mut b) = world.get_resource_mut::<crate::build::BuildUi>() {
             while b.back() {}
         }
@@ -178,18 +275,8 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
             }
         }
         let mut u = world.resource_mut::<UiState>();
-        u.grips.drag = None;
-        u.block = None;
-        u.block_box = None;
-        u.clip = None;
-        u.clip_line = None;
-        u.press = None;
-        u.cut.drag = None;
-        u.stroke = None;
-        u.drag = None;
         u.overlay.pick = None;
         u.overlay.cycle = None;
-        u.extra.ortho.drop_drags();
         u.tool = Tool::Select;
         u.tg.open = None;
         u.tg.more = false;
@@ -224,7 +311,7 @@ pub fn switch(world: &mut World, m: Mode, end_tool: bool, trim: bool) {
             world.resource_mut::<Actions>().push(Action::Brush(crate::brushes::BrushReq { op: "clear".into(), ..Default::default() }));
         }
     }
-    let tip = keys_line(m, world.resource::<Settings>().simple);
+    let tip = keys_line(m, world.resource::<Settings>().simple).map(|t| crate::mouse::words(&t));
     crate::wlog!("режим: {} ({})", m.def().label, tip.unwrap_or_default());
 }
 
@@ -257,6 +344,13 @@ const NOTE_FOR: f32 = 6.0;
 /// that lands on a note that just appeared there goes through to the view.
 const REST_S: f32 = 0.25;
 
+impl Note {
+    /// Where it was put, once drawn.
+    pub fn at(&self) -> Option<egui::Pos2> {
+        self.at
+    }
+}
+
 pub fn say(world: &mut World, text: String, go: Option<Mode>) {
     if let Some(mut u) = world.get_resource_mut::<UiState>() {
         say_ui(&mut u, text, go);
@@ -272,7 +366,8 @@ pub fn say_ui(u: &mut UiState, text: String, go: Option<Mode>) {
 pub fn note(ctx: &egui::Context, u: &mut UiState, view: egui::Rect) {
     let Some(n) = u.mode_note.as_mut() else { return };
     let pointer = ctx.pointer_latest_pos();
-    let at = *n.at.get_or_insert_with(|| pointer.filter(|p| view.contains(*p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
+    // a pointer over a panel puts the note at the view's edge next to it
+    let at = *n.at.get_or_insert_with(|| pointer.map(|p| view.clamp(p)).unwrap_or(view.center()) + egui::vec2(16.0, -16.0));
     let over = egui::Id::new("mode_note");
     if ctx.memory(|m| m.area_rect(over.with("go"))).is_some_and(|r| pointer.is_some_and(|p| r.contains(p))) {
         n.since = std::time::Instant::now();

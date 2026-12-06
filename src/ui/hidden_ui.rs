@@ -19,7 +19,9 @@ use crate::names;
 use crate::settings::Settings;
 
 /// The one tooltip of every «Скрыть» button: what it does and where hidden things are found.
-pub const HIDE_TIP: &str = "Скрыть в редакторе (H) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» (Alt+H); Ctrl+Z тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.";
+pub fn hide_tip() -> String {
+    crate::cmds::fill("Скрыть в редакторе ({key:sel.hide}) — карта и игра не меняются.\nСкрытое — на плашке «Скрыто» внизу вида: там список, «Показать» и «Показать всё» ({key:view.show_all}); {key:edit.undo} тоже возвращает.\nСкрытое не сохраняется: при новом открытии карты всё снова видно.")
+}
 
 const PLATE_SECS: f32 = 6.0;
 
@@ -64,6 +66,7 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                 let alpha = ((PLATE_SECS - age) / 0.5).clamp(0.0, 1.0);
                 let area = egui::Area::new(egui::Id::new("hide_plate")).order(egui::Order::Foreground).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(pos2(view_rect.center().x, view_rect.bottom() - 64.0)).show(ctx, |ui| {
                     ui.set_opacity(alpha);
+                    ui.set_max_width(view_rect.width() - 24.0);
                     egui::Frame::new().fill(theme::SURFACE).stroke(egui::Stroke::new(1.0, theme::ACCENT)).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let r = ui.label(egui::RichText::new(format!("Скрыто: {}", st.label)).size(14.0));
@@ -130,7 +133,7 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
                     u.extra.hidden_list = false;
                 }
                 if n_ents > 0 || brush_hidden > 0 {
-                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text("Показывать скрытое бледным контуром. Контур щелчком не выбирается — вернуть можно из списка");
+                    let r = theme::chip(ui, &u.icons, Some(Icon::Select), "Призраком", None, u.extra.ghost_hidden).on_hover_text(crate::cmds::fill("Показывать скрытое бледным контуром. Контур нажатием {mouse:left} не выбрать — вернуть можно из списка"));
                     theme::mark(ui.ctx(), "hidden:ghost", r.rect);
                     if r.clicked() {
                         u.extra.ghost_hidden = !u.extra.ghost_hidden;
@@ -147,7 +150,8 @@ pub fn show(ctx: &egui::Context, u: &mut UiState, actions: &mut Actions, view_re
     let at = pos2(view_rect.left() + 12.0, chip.response.rect.top() - 6.0);
     egui::Area::new(egui::Id::new("hidden_list")).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(6).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-            ui.set_width(360.0);
+            // the frame's margins and the gap to the view's edge stay inside a narrow view
+            ui.set_width(360.0_f32.min(view_rect.width() - 44.0).max(200.0));
             ui.label(egui::RichText::new("Скрыто в редакторе").strong());
             ui.label(theme::faint("Скрытое в карту не пишется; при новом открытии карты скрытые вещи снова видны."));
             ui.add_space(4.0);

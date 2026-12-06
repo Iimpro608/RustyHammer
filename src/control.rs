@@ -6,8 +6,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -29,10 +30,46 @@ pub fn start(port: u16, tx: mpsc::Sender<Pending>) -> std::io::Result<u16> {
     Ok(bound)
 }
 
+/// Clients connected now, and when one was last seen.
+static CLIENTS: AtomicU32 = AtomicU32::new(0);
+static SEEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn seen() {
+    if let Ok(mut s) = SEEN.lock() {
+        *s = Some(Instant::now());
+    }
+}
+
+/// How long the port has had no client, once it had one; none while one is connected or before the first.
+pub fn idle_for() -> Option<Duration> {
+    if CLIENTS.load(Ordering::Relaxed) > 0 {
+        return None;
+    }
+    SEEN.lock().ok().and_then(|s| *s).map(|t| t.elapsed())
+}
+
+struct Client;
+
+impl Client {
+    fn new() -> Client {
+        CLIENTS.fetch_add(1, Ordering::Relaxed);
+        seen();
+        Client
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        seen();
+        CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn serve(stream: TcpStream, tx: mpsc::Sender<Pending>) {
     if !stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false) {
         return;
     }
+    let _client = Client::new();
     let Ok(read_half) = stream.try_clone() else { return };
     let mut reader = BufReader::new(read_half);
     let mut out = stream;

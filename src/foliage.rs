@@ -451,7 +451,7 @@ pub fn make_prop(kind: &Kind, p: Vec3, n: Vec3, yaw: f32, s: f32, lean: bool) ->
 
 pub fn paint(world: &mut World, a: Paint) -> ActionResult {
     if a.models.is_empty() {
-        return Err("для кисти не выбрано ни одной модели: возьмите набор или щёлкните с Alt по дереву на карте".into());
+        return Err(crate::cmds::fill("для кисти не выбрано ни одной модели: возьмите набор или нажмите Alt + {mouse:left} по дереву на карте"));
     }
     if !(a.radius >= 16.0 && a.radius <= 4096.0) {
         return Err("radius must be 16..4096".into());

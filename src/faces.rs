@@ -17,7 +17,7 @@ use crate::brushes::{self, Brushes};
 use crate::editor::{self, Editor};
 use crate::icons::{Icon, IconSet};
 use crate::scene::{to_bevy32, to_source};
-use crate::ui::theme;
+use crate::ui::{prop, theme};
 use crate::vfs::Vfs;
 
 #[derive(Resource, Default)]
@@ -29,6 +29,11 @@ pub struct FaceSel {
     pub eyedrop: bool,
     press: Option<Vec2>,
     rev: u64,
+    /// «Кисть»: every click on a face, or a drag across faces, lays this material.
+    pub paint: Option<String>,
+    /// The stroke being painted and the faces it has already covered.
+    stroke: Option<(u64, BTreeSet<(u64, usize)>)>,
+    strokes: u64,
 }
 
 /// Texture axes of a side: texel = (p · u) / scale + shift.
@@ -55,6 +60,10 @@ pub struct FaceView {
     pub brushes: usize,
     /// Brush materials of the map, for the browser's first section.
     pub map_mats: Vec<String>,
+    /// «Кисть» and its material.
+    pub paint: Option<String>,
+    /// «Заменить везде»: the material and how many faces of the map have it.
+    pub replace: Option<(String, usize)>,
     seen: (u64, u64, Option<(u64, usize)>, usize),
 }
 
@@ -102,6 +111,9 @@ pub struct FaceReq {
     /// nudge: a shift in parts of the texture's own width and height, so it means the same on every face.
     #[serde(default)]
     pub frac: Option<[f64; 2]>,
+    /// replace_all: the material that goes away.
+    #[serde(default)]
+    pub from_mat: Option<String>,
 }
 
 #[derive(Default, Reflect, GizmoConfigGroup)]
@@ -202,6 +214,8 @@ fn span(poly: &[V3], axis: V3) -> (f64, f64) {
 #[derive(Clone, Debug)]
 enum Edit {
     Material(String),
+    /// A picture made to cover a face once: the material, stretched to the face.
+    MaterialFit(String),
     Set { shift: [Option<f64>; 2], scale: [Option<f64>; 2], rot: Option<f64> },
     Nudge { shift: [f64; 2], frac: [f64; 2], scale: [f64; 2], rot: f64, grow: f64 },
     Fit,
@@ -229,6 +243,11 @@ fn apply_edit(e: &Edit, m: &Mapping, poly: &[V3], n: V3, size: (u32, u32)) -> Ve
     };
     match e {
         Edit::Material(name) => return vec![("material", name.to_ascii_uppercase())],
+        Edit::MaterialFit(name) => {
+            let mut kv = apply_edit(&Edit::Fit, &m, poly, n, size);
+            kv.insert(0, ("material", name.to_ascii_uppercase()));
+            return kv;
+        }
         Edit::Look { material, scale, rot } => {
             m.scale = *scale;
             turn_to(&mut m, *rot);
@@ -350,6 +369,11 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
     } else {
         world.resource::<FaceSel>().faces.iter().copied().collect()
     };
+    edit_on(world, label, e, stroke, targets)
+}
+
+/// Rewrites the given faces as one step; a step with the same `stroke` joins the last one.
+fn edit_on(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, targets: Vec<(u64, usize)>) -> ActionResult {
     if targets.is_empty() {
         return Err("no faces selected".into());
     }
@@ -371,7 +395,10 @@ fn edit(world: &mut World, label: &str, e: &Edit, stroke: Option<u64>, whole: bo
                 let Some(kv) = kvs.get(*s) else { continue };
                 let Some(m) = mapping(kv) else { continue };
                 let Some((poly, n)) = face_poly(text, *s) else { continue };
-                let mat = get(kv, "material").unwrap_or("");
+                let mat = match e {
+                    Edit::MaterialFit(new) => new.as_str(),
+                    _ => get(kv, "material").unwrap_or(""),
+                };
                 let size = brushes::tex_size(world, mat);
                 t = brushedit::set_side(&t, *s, &apply_edit(e, &m, &poly, n, size));
             }
@@ -434,6 +461,8 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             let mut s = world.resource_mut::<FaceSel>();
             s.faces.clear();
             s.eyedrop = false;
+            s.paint = None;
+            s.stroke = None;
             s.rev += 1;
             Ok(json!({"selected": 0}))
         }
@@ -449,6 +478,14 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             let m = mapping(&kv).ok_or("the face has no texture axes")?;
             let material = get(&kv, "material").unwrap_or("").to_string();
             world.resource_mut::<FaceSel>().eyedrop = false;
+            // with «Кисть» on, Alt+click only loads the brush
+            if world.resource::<FaceSel>().paint.is_some() {
+                let mut s = world.resource_mut::<FaceSel>();
+                s.paint = Some(crate::vfs::normalize(&material));
+                s.rev += 1;
+                world.resource_mut::<FaceUi>().remember(&material);
+                return Ok(json!({"material": material, "paint": true}));
+            }
             let n = world.resource::<FaceSel>().faces.len();
             let applied = if n > 0 {
                 brushes::ensure_material(world, &material);
@@ -466,7 +503,9 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             if !brushes::ensure_material(world, &name) {
                 return Err(format!("no material {name}"));
             }
-            let res = edit(world, "Материал", &Edit::Material(name.clone()), None, whole)?;
+            let fit = crate::content::library::note_of(&name).is_some_and(|n| n.fit);
+            let e = if fit { Edit::MaterialFit(name.clone()) } else { Edit::Material(name.clone()) };
+            let res = edit(world, if fit { "Материал по размеру грани" } else { "Материал" }, &e, None, whole)?;
             world.resource_mut::<FaceUi>().remember(&name);
             Ok(res)
         }
@@ -492,9 +531,87 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             edit(world, "Выравнивание текстуры", &Edit::Justify(c(&r.h), c(&r.v)), None, whole)
         }
         "reset" => edit(world, "Сброс текстуры", &Edit::Reset, None, whole),
+        "paint_mode" => {
+            // on with a material, on with the faces' own material or the last one used, or off
+            let want = r.on.unwrap_or(true);
+            let m = if want {
+                let m = r.material.clone().map(|m| crate::vfs::normalize(&m)).or_else(|| world.resource::<FaceView>().material.clone()).or_else(|| world.resource::<FaceUi>().recent.first().cloned());
+                let m = m.ok_or_else(|| crate::cmds::fill("Сначала выберите материал: «Сменить…» или Alt + {mouse:left} по грани"))?;
+                if !brushes::ensure_material(world, &m) {
+                    return Err(format!("нет материала {m}"));
+                }
+                world.resource_mut::<FaceUi>().remember(&m);
+                Some(m)
+            } else {
+                None
+            };
+            let mut s = world.resource_mut::<FaceSel>();
+            s.paint = m.clone();
+            s.stroke = None;
+            s.eyedrop = false;
+            if m.is_some() {
+                s.faces.clear();
+            }
+            s.rev += 1;
+            Ok(json!({"paint": m}))
+        }
+        "paint" => {
+            // one dab of a stroke: dabs of the same stroke are one undo step
+            let Some(f) = target(world, &r) else { return Err("no face there".into()) };
+            let m = r.material.clone().map(|m| crate::vfs::normalize(&m)).or_else(|| world.resource::<FaceSel>().paint.clone()).ok_or("«Кисть» выключена")?;
+            if !brushes::ensure_material(world, &m) {
+                return Err(format!("нет материала {m}"));
+            }
+            edit_on(world, "Покрасить грани", &Edit::Material(m), r.stroke, vec![f])
+        }
+        "replace_all" => {
+            let (Some(from), Some(to)) = (r.from_mat.clone(), r.material.clone()) else { return Err("replace_all: give from_mat and material".into()) };
+            let (from, to) = (crate::vfs::normalize(&from), crate::vfs::normalize(&to));
+            if !brushes::ensure_material(world, &to) {
+                return Err(format!("нет материала {to}"));
+            }
+            let targets = faces_with(world, &from);
+            let n = targets.len();
+            if n == 0 {
+                return Err(format!("на карте нет граней с {from}"));
+            }
+            edit_on(world, "Заменить материал везде", &Edit::Material(to), None, targets)?;
+            world.resource_mut::<FaceUi>().replace_from = None;
+            Ok(json!({"faces": n}))
+        }
+        "count" => {
+            let m = crate::vfs::normalize(&r.material.clone().ok_or("count: give material")?);
+            Ok(json!({"faces": faces_with(world, &m).len()}))
+        }
+        "replace_from" => {
+            world.resource_mut::<FaceUi>().replace_from = r.material.clone().map(|m| crate::vfs::normalize(&m));
+            world.resource_mut::<FaceSel>().rev += 1;
+            Ok(info(world))
+        }
         "info" => Ok(info(world)),
         other => Err(format!("unknown face op {other}")),
     }
+}
+
+/// Every face of the map's blocks with material `m` (normalised); ground patches are left alone.
+fn faces_with(world: &World, m: &str) -> Vec<(u64, usize)> {
+    let ed = world.resource::<Editor>();
+    let Some(b) = world.get_resource::<Brushes>() else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut ids: Vec<u64> = b.info.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let Some(text) = ed.doc.solid(id) else { continue };
+        if brushedit::has_disp(text) {
+            continue;
+        }
+        for (s, kv) in brushedit::side_kvs(text).iter().enumerate() {
+            if get(kv, "material").is_some_and(|x| crate::vfs::normalize(x) == m) {
+                out.push((id, s));
+            }
+        }
+    }
+    out
 }
 
 pub fn info(world: &mut World) -> Value {
@@ -509,7 +626,28 @@ pub fn info(world: &mut World) -> Value {
         "map": v.map.as_ref().map(|m| json!({"u": m.u, "v": m.v, "shift": m.shift, "scale": m.scale, "rot": m.rot})),
         "hover": s.hover.map(|f| json!([f.0, f.1])),
         "eyedrop": s.eyedrop,
+        "paint": s.paint,
+        "replace": v.replace.as_ref().map(|(m, n)| json!({"material": m, "faces": n})),
     })
+}
+
+/// Another map is open: no faces picked, no brush armed, no replacement waiting.
+pub fn forget(world: &mut World) {
+    if let Some(mut s) = world.get_resource_mut::<FaceSel>() {
+        s.faces.clear();
+        s.paint = None;
+        s.stroke = None;
+        s.eyedrop = false;
+        s.hover = None;
+        s.rev += 1;
+    }
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        f.replace_from = None;
+        f.replace_to = None;
+        f.replace_pick = false;
+        f.paint_pick = false;
+        f.browser = false;
+    }
 }
 
 // ------------------------------------------------------------------------------------------ view
@@ -531,13 +669,17 @@ fn refresh_now(world: &mut World) {
     if world.resource::<FaceView>().seen == (rev, srev, hover, key) {
         return;
     }
+    let replace = world.resource::<FaceUi>().replace_from.clone().map(|m| {
+        let n = faces_with(world, &m).len();
+        (m, n)
+    });
     // faces of brushes that are gone drop out
     let alive: BTreeSet<(u64, usize)> = {
         let ed = world.resource::<Editor>();
         world.resource::<FaceSel>().faces.iter().copied().filter(|(id, _)| ed.doc.solid(*id).is_some()).collect()
     };
     world.resource_mut::<FaceSel>().faces = alive.clone();
-    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, key), eyedrop: world.resource::<FaceSel>().eyedrop, ..default() };
+    let mut v = FaceView { count: alive.len(), brushes, seen: (rev, srev, hover, key), eyedrop: world.resource::<FaceSel>().eyedrop, paint: world.resource::<FaceSel>().paint.clone(), replace, ..default() };
     v.map_mats = world.resource::<FaceView>().map_mats.clone();
     if v.map_mats.is_empty() {
         if let Some(b) = world.get_resource::<Brushes>() {
@@ -612,7 +754,7 @@ fn draw(mut g: Gizmos<FaceLines>, v: Res<FaceView>, u: Option<Res<crate::ui::UiS
 }
 
 /// The face tool in the 3D view: hover, click to select (Shift adds), Alt-click or the eyedropper takes a look.
-pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, left_pressed: bool, left_released: bool, shift: bool, alt: bool) {
+pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, left_pressed: bool, left_down: bool, left_released: bool, shift: bool, alt: bool) {
     let src = ray.filter(|_| !over_ui).map(|(p, r)| {
         let o = to_source(r.origin);
         let d = to_source(*r.direction);
@@ -626,6 +768,29 @@ pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, le
         world.resource_mut::<FaceSel>().press = None;
         return;
     };
+    // «Кисть»: a press starts a stroke, every face the held button passes over is painted once
+    if world.resource::<FaceSel>().paint.is_some() && !alt {
+        let mut s = world.resource_mut::<FaceSel>();
+        if left_pressed {
+            s.strokes += 1;
+            let id = s.strokes;
+            s.stroke = Some((id, BTreeSet::new()));
+        }
+        // a press and release within one frame still paints the face under it
+        let mut paint = None;
+        if let (Some(f), Some((id, done))) = (hover, s.stroke.as_mut()) {
+            if (left_down || left_pressed) && done.insert(f) {
+                paint = Some((f, *id));
+            }
+        }
+        if !left_down || left_released {
+            s.stroke = None;
+        }
+        if let Some((f, id)) = paint {
+            world.resource_mut::<Actions>().push(Action::Face(FaceReq { op: "paint".into(), brush: Some(f.0), side: Some(f.1), stroke: Some(id), ..default() }));
+        }
+        return;
+    }
     if left_pressed {
         world.resource_mut::<FaceSel>().press = Some(p);
     }
@@ -665,7 +830,20 @@ pub struct FaceUi {
     /// Another tool asked for a material: a pick goes to `picked` instead of onto faces.
     pub target: bool,
     pub picked: Option<String>,
+    /// «Заменить везде»: the material to be replaced, while its new one is being chosen and confirmed.
+    pub replace_from: Option<String>,
+    /// «Кисть» was asked for with no material: the catalogue's pick loads it.
+    pub paint_pick: bool,
+    /// The catalogue is choosing the new material for «Заменить везде», and the choice.
+    pub replace_pick: bool,
+    pub replace_to: Option<String>,
     own_rev: u64,
+    /// Where the browser's materials come from: "" all, "game", "project", or a library pack's folder name.
+    pub pack: String,
+    /// No map and no project behind the browser: see [`browser_body`].
+    pub bare: bool,
+    /// The pick goes on a model: materials made for models are offered too.
+    pub for_model: bool,
 }
 
 /// Folders of materials that never go on a brush.
@@ -681,18 +859,21 @@ impl FaceUi {
 
     fn list(&mut self, vfs: &Vfs) -> &[String] {
         // an import adds materials: the list is read again, and pictures of the project's own are redrawn
-        let rev = crate::content::rev();
+        let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
         if self.own_rev != rev {
             self.own_rev = rev;
             self.all.clear();
-            self.thumbs.retain(|n, _| !vfs.is_project(&format!("materials/{n}.vmt")));
+            self.thumbs.retain(|n, _| {
+                let r = format!("materials/{n}.vmt");
+                !(vfs.is_project(&r) || vfs.is_library(&r))
+            });
         }
         if self.all.is_empty() {
             self.all = vfs
                 .list("materials/")
                 .into_iter()
                 .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
-                .filter(|n| !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
+                .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
                 .collect();
         }
         &self.all
@@ -758,10 +939,9 @@ fn req(op: &str) -> FaceReq {
 }
 
 /// One number of the mapping: dragging it is one undo step.
-fn num(ui: &mut egui::Ui, f: &mut FaceUi, label: &str, mark: &str, val: f64, speed: f64, suffix: &str) -> Option<(f64, Option<u64>)> {
-    ui.label(theme::dim(label));
+fn num(ui: &mut egui::Ui, f: &mut FaceUi, w: f32, prefix: &str, mark: &str, val: f64, speed: f64, suffix: &str) -> Option<(f64, Option<u64>)> {
     let mut x = val;
-    let resp = ui.add(egui::DragValue::new(&mut x).update_while_editing(false).speed(speed).max_decimals(3).suffix(suffix));
+    let resp = ui.add_sized([w, 24.0], egui::DragValue::new(&mut x).update_while_editing(false).speed(speed).max_decimals(3).prefix(prefix).suffix(suffix));
     theme::mark(ui.ctx(), format!("face:{mark}"), resp.rect);
     if resp.drag_started() {
         f.stroke += 1;
@@ -774,136 +954,234 @@ fn num(ui: &mut egui::Ui, f: &mut FaceUi, label: &str, mark: &str, val: f64, spe
     (resp.changed() && (x - val).abs() > 1e-9).then_some((x, stroke))
 }
 
+/// Buttons that each do one thing to the faces, laid as an even grid of cells.
+fn deeds(ui: &mut egui::Ui, id: &str, items: Vec<(String, String, &str, FaceReq)>, out: &mut Vec<FaceReq>) {
+    let cells: Vec<prop::Cell> = items.iter().map(|(t, m, tip, _)| prop::Cell::new(t.clone(), m.clone()).tip(*tip)).collect();
+    if let Some(k) = prop::grid(ui, id, &cells, &|_| false) {
+        out.push(items[k].3.clone());
+    }
+}
+
 /// The right panel while the face tool is on.
 pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceView, f: &mut FaceUi, vfs: &Arc<Vfs>) {
-    theme::section(ui, "Грани и материал");
+    prop::frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        card_rows(ui, set, actions, v, f, vfs);
+    });
+}
+
+fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceView, f: &mut FaceUi, vfs: &Arc<Vfs>) {
+    prop::title(ui, "Грани и материал");
     if v.count == 0 {
-        ui.label(theme::dim("Щёлкните по грани постройки или стены. Shift — добавить ещё, Alt — взять вид щёлкнутой грани."));
+        prop::note(ui, "Нажмите {mouse:left} по грани постройки или стены. Shift + {mouse:left} — добавить ещё, Alt + {mouse:left} — взять вид этой грани.");
         if v.brushes > 0 {
-            ui.label(theme::dim(format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes)));
+            prop::note(ui, format!("Пока грани не выбраны, материал и кнопки ниже меняют все стороны выбранных блоков ({}).", v.brushes));
         }
-        ui.add_space(6.0);
     } else {
-        ui.label(theme::dim(format!("Выбрано граней: {}", v.count)));
+        prop::note(ui, format!("Выбрано граней: {}", v.count));
     }
-    ui.horizontal(|ui| {
-        let tex = v.material.as_ref().and_then(|m| f.thumb(ui.ctx(), vfs, m));
-        let r = swatch(ui, tex, 64.0).on_hover_text("Выбрать материал");
-        theme::mark(ui.ctx(), "face:swatch", r.rect);
-        if r.clicked() {
-            f.browser = true;
-        }
-        ui.vertical(|ui| {
-            let name = match (&v.material, v.count) {
-                (_, 0) if v.brushes == 0 => "—".to_string(),
-                (Some(m), _) => m.clone(),
-                (None, _) => "разные материалы".into(),
-            };
-            ui.add(egui::Label::new(egui::RichText::new(name).strong()).wrap());
-            if v.material.is_some() {
-                ui.label(theme::faint(format!("{}×{} текселей", v.size.0, v.size.1)));
+    prop::section(ui, "Материал");
+    prop::row(ui, "Картинка", "", |ui| {
+        ui.horizontal(|ui| {
+            let tex = v.material.as_ref().and_then(|m| f.thumb(ui.ctx(), vfs, m));
+            let r = swatch(ui, tex, 56.0).on_hover_text("Выбрать материал");
+            theme::mark(ui.ctx(), "face:swatch", r.rect);
+            if r.clicked() {
+                f.browser = true;
             }
-            ui.horizontal(|ui| {
-                let b = ui.button("Сменить…").on_hover_text("Каталог материалов");
-                theme::mark(ui.ctx(), "face:browse", b.rect);
-                if b.clicked() {
-                    f.browser = true;
-                }
-                let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text("Следующий щелчок по грани берёт её материал, масштаб и поворот (то же — щелчок с Alt)");
-                theme::mark(ui.ctx(), "face:eyedrop", e.rect);
-                if e.clicked() {
-                    actions.push(Action::Face(FaceReq { op: "eyedrop".into(), on: Some(!v.eyedrop), ..default() }));
+            ui.vertical(|ui| {
+                let name = match (&v.material, v.count) {
+                    (_, 0) if v.brushes == 0 => "—".to_string(),
+                    (Some(m), _) => m.rsplit('/').next().unwrap_or(m).to_string(),
+                    (None, _) => "разные материалы".into(),
+                };
+                let l = ui.add(egui::Label::new(egui::RichText::new(name).size(13.0)).truncate());
+                if let Some(m) = &v.material {
+                    l.on_hover_text(m.as_str());
+                    ui.label(theme::faint(format!("{}×{} точек", v.size.0, v.size.1)));
                 }
             });
         });
     });
+    prop::bare(ui, |ui| {
+        ui.horizontal(|ui| {
+            let b = ui.button("Сменить…").on_hover_text("Каталог материалов");
+            theme::mark(ui.ctx(), "face:browse", b.rect);
+            if b.clicked() {
+                f.browser = true;
+            }
+            let e = ui.selectable_label(v.eyedrop, "Пипетка").on_hover_text(crate::cmds::fill("Следующее нажатие {mouse:left} по грани берёт её материал, масштаб и поворот (то же — Alt + {mouse:left})"));
+            theme::mark(ui.ctx(), "face:eyedrop", e.rect);
+            if e.clicked() {
+                actions.push(Action::Face(FaceReq { op: "eyedrop".into(), on: Some(!v.eyedrop), ..default() }));
+            }
+        });
+        ui.add_space(4.0);
+        let b = ui
+            .button("Окно-картинка")
+            .on_hover_text(crate::cmds::fill("Окно, нарисованное на стене, без проёма: в игре дом не рисует комнату за ним, это быстро. Потом нажмите {mouse:left} по стене, куда его поставить."));
+        theme::mark(ui.ctx(), "face:window", b.rect);
+        if b.clicked() {
+            if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "windows", "take": true})) {
+                actions.push(a);
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        let on = v.paint.is_some();
+        let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text(crate::cmds::fill("Красить по граням: каждое нажатие {mouse:left} по грани или {mouse:drag} по граням кладёт материал кисти. Alt + {mouse:left} берёт материал с грани в кисть. {key:edit.undo} отменяет весь мазок. Esc — выключить"));
+        theme::mark(ui.ctx(), "face:paint", b.rect);
+        if b.clicked() {
+            if !on && v.material.is_none() && f.recent.is_empty() {
+                // nothing to paint with yet: the catalogue first, its tile loads the brush
+                f.browser = true;
+                f.paint_pick = true;
+            } else {
+                actions.push(Action::Face(FaceReq { op: "paint_mode".into(), on: Some(!on), ..default() }));
+            }
+        }
+        if let (Some(m), Some(count)) = (&v.material, (v.count > 0).then_some(())) {
+            let _ = count;
+            let b = theme::chip(ui, set, Some(Icon::ReplaceMat), "Заменить везде на карте…", None, f.replace_from.is_some()).on_hover_text("Этот материал на всех гранях карты сменится на тот, что вы выберете; сначала покажется, сколько граней");
+            theme::mark(ui.ctx(), "face:replace", b.rect);
+            if b.clicked() {
+                f.replace_to = None;
+                f.replace_pick = true;
+                f.browser = true;
+                actions.push(Action::Face(FaceReq { op: "replace_from".into(), material: Some(m.clone()), ..default() }));
+            }
+        }
+    });
+    if let Some(m) = &v.paint {
+        let r = ui.label(egui::RichText::new(format!("Кисть: {} — {}", m.rsplit('/').next().unwrap_or(m), crate::cmds::fill("{mouse:left} или {mouse:drag} по граням — красить. Esc — выключить"))).color(theme::ACCENT));
+        theme::mark(ui.ctx(), "face:paint_note", r.rect);
+    }
+    if let (Some((from, n)), Some(to)) = (&v.replace, f.replace_to.clone()) {
+        let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_string();
+        let r = ui.label(egui::RichText::new(format!("«{}» на {} гранях карты станет «{}».", short(from), n, short(&to))).color(theme::ACCENT));
+        theme::mark(ui.ctx(), "face:replace_note", r.rect);
+        ui.horizontal(|ui| {
+            let b = ui.button(format!("Заменить ({n})"));
+            theme::mark(ui.ctx(), "face:replace_go", b.rect);
+            if b.clicked() {
+                actions.push(Action::Face(FaceReq { op: "replace_all".into(), from_mat: Some(from.clone()), material: Some(to.clone()), ..default() }));
+                f.replace_to = None;
+            }
+            let b = ui.button("Отмена");
+            theme::mark(ui.ctx(), "face:replace_cancel", b.rect);
+            if b.clicked() {
+                f.replace_to = None;
+                actions.push(Action::Face(FaceReq { op: "replace_from".into(), ..default() }));
+            }
+        });
+    } else if v.replace.is_some() && !f.browser && !f.replace_pick {
+        // the catalogue was closed without a choice
+        actions.push(Action::Face(FaceReq { op: "replace_from".into(), ..default() }));
+    }
     crate::disp_make::card(ui, actions);
     if v.map.is_none() && v.brushes == 0 {
         return;
     }
-    ui.add_space(8.0);
     let mut out: Vec<FaceReq> = Vec::new();
-    ui.horizontal_wrapped(|ui| {
-        for (icon, label, tip, r) in [
-            (Icon::Fit, "По размеру", "Текстура ровно один раз на грань", req("fit")),
-            (Icon::AlignWorld, "По миру", "Оси текстуры по осям мира, как у соседних стен", FaceReq { mode: Some("world".into()), ..req("align") }),
-            (Icon::AlignFace, "По грани", "Оси в плоскости грани — для скатов и наклонных стен", FaceReq { mode: Some("face".into()), ..req("align") }),
-        ] {
-            let b = theme::chip(ui, set, Some(icon), label, None, false).on_hover_text(tip);
-            theme::mark(ui.ctx(), format!("face:{label}"), b.rect);
-            if b.clicked() {
-                out.push(r);
-            }
-        }
-        let b = ui.button("Сброс").on_hover_text("По миру, масштаб 0.25, без сдвига и поворота");
-        theme::mark(ui.ctx(), "face:Сброс", b.rect);
-        if b.clicked() {
-            out.push(req("reset"));
-        }
-    });
-    ui.add_space(6.0);
-    ui.label(theme::dim("Прижать текстуру к краю грани"));
-    ui.horizontal(|ui| {
-        for (label, h, vv) in [("←", Some("left"), None), ("→", Some("right"), None), ("↑", None, Some("top")), ("↓", None, Some("bottom")), ("центр", Some("center"), Some("center"))] {
-            let b = ui.button(label);
-            theme::mark(ui.ctx(), format!("face:just_{label}"), b.rect);
-            if b.clicked() {
-                out.push(FaceReq { op: "justify".into(), h: h.map(Into::into), v: vv.map(Into::into), ..default() });
-            }
-        }
+    prop::section(ui, "Уложить");
+    let s = |t: &str| t.to_string();
+    deeds(
+        ui,
+        "face_lay",
+        vec![
+            (s("По размеру"), s("face:По размеру"), "Текстура ровно один раз на грань", req("fit")),
+            (s("По миру"), s("face:По миру"), "Оси текстуры по осям мира, как у соседних стен", FaceReq { mode: Some("world".into()), ..req("align") }),
+            (s("По грани"), s("face:По грани"), "Оси в плоскости грани — для скатов и наклонных стен", FaceReq { mode: Some("face".into()), ..req("align") }),
+            (s("Сброс"), s("face:Сброс"), "По миру, масштаб 0.25, без сдвига и поворота", req("reset")),
+        ],
+        &mut out,
+    );
+    prop::row(ui, "К краю", "Прижать текстуру к краю грани", |ui| {
+        let items = [("←", Some("left"), None), ("→", Some("right"), None), ("↑", None, Some("top")), ("↓", None, Some("bottom")), ("центр", Some("center"), Some("center"))]
+            .into_iter()
+            .map(|(label, h, vv)| (s(label), format!("face:just_{label}"), "Прижать текстуру к краю грани", FaceReq { op: "justify".into(), h: h.map(Into::into), v: vv.map(Into::into), ..default() }))
+            .collect();
+        deeds(ui, "face_just", items, &mut out);
     });
     // the same without numbers: a step is an eighth of the texture, so a pattern lines up again after eight
-    ui.add_space(6.0);
-    ui.label(theme::dim("Подвинуть, повернуть, увеличить"));
-    ui.horizontal_wrapped(|ui| {
-        for (label, mark, tip, r) in [
-            ("Левее", "nudge_l", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.125, 0.0]), ..req("nudge") }),
-            ("Правее", "nudge_r", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([-0.125, 0.0]), ..req("nudge") }),
-            ("Выше", "nudge_u", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, 0.125]), ..req("nudge") }),
-            ("Ниже", "nudge_d", "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, -0.125]), ..req("nudge") }),
-            ("⟲ 90°", "rot_l90", "Повернуть на четверть оборота", FaceReq { rot: Some(90.0), ..req("nudge") }),
-            ("⟳ 90°", "rot_r90", "Повернуть на четверть оборота", FaceReq { rot: Some(-90.0), ..req("nudge") }),
-            ("Крупнее", "grow", "Рисунок вдвое крупнее", FaceReq { grow: Some(2.0), ..req("nudge") }),
-            ("Мельче", "shrink", "Рисунок вдвое мельче", FaceReq { grow: Some(0.5), ..req("nudge") }),
-        ] {
-            let b = ui.button(label).on_hover_text(tip);
-            theme::mark(ui.ctx(), format!("face:{mark}"), b.rect);
-            if b.clicked() {
-                out.push(r);
-            }
-        }
+    prop::row(ui, "Сдвинуть", "На 1/8 текстуры", |ui| {
+        deeds(
+            ui,
+            "face_nudge",
+            vec![
+                (s("Левее"), s("face:nudge_l"), "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.125, 0.0]), ..req("nudge") }),
+                (s("Правее"), s("face:nudge_r"), "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([-0.125, 0.0]), ..req("nudge") }),
+                (s("Выше"), s("face:nudge_u"), "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, 0.125]), ..req("nudge") }),
+                (s("Ниже"), s("face:nudge_d"), "Сдвинуть на 1/8 текстуры", FaceReq { frac: Some([0.0, -0.125]), ..req("nudge") }),
+            ],
+            &mut out,
+        );
+    });
+    prop::row(ui, "Повернуть", "", |ui| {
+        deeds(
+            ui,
+            "face_turn",
+            vec![
+                (s("⟲ 90°"), s("face:rot_l90"), "Повернуть на четверть оборота", FaceReq { rot: Some(90.0), ..req("nudge") }),
+                (s("⟳ 90°"), s("face:rot_r90"), "Повернуть на четверть оборота", FaceReq { rot: Some(-90.0), ..req("nudge") }),
+            ],
+            &mut out,
+        );
+    });
+    prop::row(ui, "Рисунок", "", |ui| {
+        deeds(
+            ui,
+            "face_grow",
+            vec![
+                (s("Крупнее"), s("face:grow"), "Рисунок вдвое крупнее", FaceReq { grow: Some(2.0), ..req("nudge") }),
+                (s("Мельче"), s("face:shrink"), "Рисунок вдвое мельче", FaceReq { grow: Some(0.5), ..req("nudge") }),
+            ],
+            &mut out,
+        );
     });
     if let Some(m) = v.map.clone() {
-        ui.add_space(8.0);
-        ui.label(theme::dim("Точно, числами"));
-        egui::Grid::new("face_map").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
-            if let Some((x, s)) = num(ui, f, "Сдвиг U", "shift_u", m.shift[0], 1.0, "") {
-                out.push(FaceReq { op: "set".into(), shift_u: Some(x), stroke: s, ..default() });
-            }
-            if let Some((x, s)) = num(ui, f, "V", "shift_v", m.shift[1], 1.0, "") {
-                out.push(FaceReq { op: "set".into(), shift_v: Some(x), stroke: s, ..default() });
-            }
-            ui.end_row();
-            if let Some((x, s)) = num(ui, f, "Масштаб U", "scale_u", m.scale[0], 0.005, "") {
-                out.push(FaceReq { op: "set".into(), scale_u: Some(x), stroke: s, ..default() });
-            }
-            if let Some((x, s)) = num(ui, f, "V", "scale_v", m.scale[1], 0.005, "") {
-                out.push(FaceReq { op: "set".into(), scale_v: Some(x), stroke: s, ..default() });
-            }
-            ui.end_row();
-            if let Some((x, s)) = num(ui, f, "Поворот", "rot", m.rot, 0.5, "°") {
-                out.push(FaceReq { op: "set".into(), rot: Some(x), stroke: s, ..default() });
-            }
+        prop::section(ui, "Точно, числами");
+        let half = |ui: &egui::Ui| ((ui.available_width() - 4.0) / 2.0).min(prop::FIELD_W);
+        prop::row(ui, "Сдвиг", "Сдвиг текстуры поперёк (U) и вдоль (V), в точках текстуры", |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = half(ui);
+                if let Some((x, s)) = num(ui, f, w, "U ", "shift_u", m.shift[0], 1.0, "") {
+                    out.push(FaceReq { op: "set".into(), shift_u: Some(x), stroke: s, ..default() });
+                }
+                if let Some((x, s)) = num(ui, f, w, "V ", "shift_v", m.shift[1], 1.0, "") {
+                    out.push(FaceReq { op: "set".into(), shift_v: Some(x), stroke: s, ..default() });
+                }
+            });
+        });
+        prop::row(ui, "Масштаб", "Меньше — рисунок мельче", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = half(ui);
+                if let Some((x, s)) = num(ui, f, w, "U ", "scale_u", m.scale[0], 0.005, "") {
+                    out.push(FaceReq { op: "set".into(), scale_u: Some(x), stroke: s, ..default() });
+                }
+                if let Some((x, s)) = num(ui, f, w, "V ", "scale_v", m.scale[1], 0.005, "") {
+                    out.push(FaceReq { op: "set".into(), scale_v: Some(x), stroke: s, ..default() });
+                }
+            });
+        });
+        prop::row(ui, "Поворот", "", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = half(ui);
+                if let Some((x, s)) = num(ui, f, w, "", "rot", m.rot, 0.5, "°") {
+                    out.push(FaceReq { op: "set".into(), rot: Some(x), stroke: s, ..default() });
+                }
                 for (t, d) in [("−15°", -15.0), ("+15°", 15.0)] {
-                    let b = ui.small_button(t);
+                    let b = ui.add_sized([((w - 4.0) / 2.0).max(30.0), 24.0], egui::Button::new(t));
                     theme::mark(ui.ctx(), format!("face:rot{t}"), b.rect);
                     if b.clicked() {
                         out.push(FaceReq { op: "nudge".into(), rot: Some(d), ..default() });
                     }
                 }
             });
-            ui.end_row();
         });
     }
     for r in out {
@@ -918,21 +1196,145 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
     }
     let mut open = true;
     let mut pick: Option<String> = None;
-    egui::Window::new("Материалы").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size([620.0, 560.0]).collapsible(false).show(ctx, |ui| {
+    egui::Window::new("Материалы").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(crate::ui::theme::fit_size([620.0, 560.0])).collapsible(false).show(ctx, |ui| {
+        pick = browser_body(ui, v, f, actions, vfs);
+    });
+    if let Some(n) = pick {
+        if f.replace_pick {
+            f.remember(&n);
+            f.replace_to = Some(n);
+            f.replace_pick = false;
+            f.browser = false;
+        } else if f.target {
+            f.remember(&n);
+            f.picked = Some(n);
+            f.target = false;
+            f.for_model = false;
+            f.browser = false;
+        } else if v.paint.is_some() || f.paint_pick {
+            f.paint_pick = false;
+            f.browser = false;
+            actions.push(Action::Face(FaceReq { op: "paint_mode".into(), on: Some(true), material: Some(n), ..default() }));
+        } else {
+            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
+        }
+    }
+    if !open {
+        f.browser = false;
+        f.target = false;
+        f.for_model = false;
+        f.paint_pick = false;
+        f.replace_pick = false;
+    }
+}
+
+/// What the material window holds: search, sources, the grid of pictures. Returns the material clicked. With
+/// `f.bare` there is no map and no project yet (the «Новая карта» card): nothing of a map or of importing.
+pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) -> Option<String> {
+    let mut pick: Option<String> = None;
+    {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(300.0));
             theme::mark(ui.ctx(), "mat:search", r.rect);
-            let c = ui.selectable_label(f.only_map, "Только с этой карты");
-            theme::mark(ui.ctx(), "mat:only_map", c.rect);
-            if c.clicked() {
-                f.only_map = !f.only_map;
+            if !f.bare {
+                let c = ui.selectable_label(f.only_map, "Только с этой карты");
+                theme::mark(ui.ctx(), "mat:only_map", c.rect);
+                if c.clicked() {
+                    f.only_map = !f.only_map;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let packs = crate::content::library::packs();
+            // a pack switched off or removed since it was chosen: back to all of them, as the label already says
+            if !matches!(f.pack.as_str(), "" | "game" | "project") && !packs.iter().any(|p| p.id == f.pack && p.m.on) {
+                f.pack.clear();
+            }
+            if f.bare && f.pack == "project" {
+                f.pack.clear();
+            }
+            let label = |code: &str| match code {
+                "" => "Все наборы".to_string(),
+                "game" => "Игра".to_string(),
+                "project" => "Свои ресурсы проекта".to_string(),
+                id => packs.iter().find(|p| p.id == id).map(|p| format!("Набор «{}»", p.m.name)).unwrap_or_else(|| "Все наборы".into()),
+            };
+            let c = egui::ComboBox::from_id_salt("mat_pack").selected_text(label(&f.pack)).width(220.0).show_ui(ui, |ui| {
+                let mut codes: Vec<String> = vec!["".into(), "game".into()];
+                if !f.bare {
+                    codes.push("project".into());
+                }
+                codes.extend(packs.iter().filter(|p| p.m.on).map(|p| p.id.clone()));
+                for code in codes {
+                    let r = ui.selectable_label(f.pack == code, label(&code));
+                    theme::mark(ui.ctx(), format!("mat:pack:{code}"), r.rect);
+                    if r.clicked() {
+                        f.pack = code;
+                    }
+                }
+            });
+            theme::mark(ui.ctx(), "mat:pack", c.response.rect);
+            if f.bare {
+                return;
+            }
+            let b = ui.button("Своя текстура из картинки…").on_hover_text("PNG, JPG или TGA с диска станет текстурой для стен и полов. Картинку можно и просто перетащить в окно.");
+            theme::mark(ui.ctx(), "mat:own_picture", b.rect);
+            if b.clicked() {
+                if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "pick_picture"})) {
+                    actions.push(a);
+                }
+            }
+            let b = ui.button("Вставить из буфера").on_hover_text(crate::cmds::fill("Картинка, скопированная в браузере («Копировать изображение»), снимок экрана или файл картинки из папки станет своей текстурой. То же — {key:edit.paste}"));
+            theme::mark(ui.ctx(), "mat:paste_picture", b.rect);
+            if b.clicked() {
+                if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "paste_picture"})) {
+                    actions.push(a);
+                }
+            }
+            // the picked face wears a texture made from a picture: its card opens again
+            if let Some(m) = v.material.as_ref().filter(|m| crate::content::can_edit(m)) {
+                let b = ui.button("Изменить свою текстуру…").on_hover_text("Открыть карточку текстуры выбранной грани: рельеф, блеск, свечение, звук шагов. Текстура поменяется везде, где лежит.");
+                theme::mark(ui.ctx(), "mat:edit_own", b.rect);
+                if b.clicked() {
+                    if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "edit_own", "material": m})) {
+                        actions.push(a);
+                    }
+                }
+            } else if let Some(m) = v.material.as_ref().filter(|m| !m.to_ascii_lowercase().starts_with("tools/")) {
+                // a game texture: a copy of its own in another colour, the game's relief and shine kept
+                let b = ui.button("Сделать свою копию…").on_hover_text("Своя текстура из текстуры выбранной грани, другого цвета: оттенок, насыщенность, светлее или темнее. Рельеф, блеск и звук шагов останутся как у текстуры игры.");
+                theme::mark(ui.ctx(), "mat:copy_stock", b.rect);
+                if b.clicked() {
+                    if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "copy_stock", "material": m})) {
+                        actions.push(a);
+                    }
+                }
             }
         });
         let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let hit = |n: &str| words.iter().all(|w| n.contains(w.as_str()));
+        let pack = f.pack.clone();
+        let from = |n: &str| -> bool {
+            let r = format!("materials/{n}.vmt");
+            match pack.as_str() {
+                "" => true,
+                "game" => !vfs.is_project(&r) && !vfs.is_library(&r),
+                "project" => vfs.is_project(&r),
+                id => vfs.library_pack(&r).is_some_and(|(p, _)| p == id),
+            }
+        };
+        let for_model = f.for_model;
+        let hit = |n: &str| (for_model || !n.starts_with("models/")) && words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str()))) && from(n);
         let mut list: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let own: Vec<String> = f.list(vfs).iter().filter(|n| vfs.is_project(&format!("materials/{n}.vmt"))).cloned().collect();
+        let own: Vec<String> = f
+            .list(vfs)
+            .iter()
+            .filter(|n| {
+                let r = format!("materials/{n}.vmt");
+                vfs.is_project(&r) || vfs.is_library(&r)
+            })
+            .cloned()
+            .collect();
         for n in own.iter().chain(f.recent.iter()).chain(v.map_mats.iter()) {
             if hit(n) && seen.insert(n.clone()) {
                 list.push(n.clone());
@@ -945,7 +1347,11 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         }
         let n_own = own.iter().filter(|n| hit(n)).count();
         let lead = if n_own > 0 { format!("{n_own} своих · ") } else { String::new() };
-        ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
+        if f.bare {
+            ui.label(theme::faint(format!("{lead}всего {}", list.len())));
+        } else {
+            ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
+        }
         let tile = egui::vec2(112.0, 132.0);
         let cols = ((ui.available_width() / (tile.x + 6.0)).floor() as usize).max(1);
         let rows = list.len().div_ceil(cols);
@@ -961,9 +1367,18 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                                 crate::ui::resources::own_badge(ui.painter(), r.rect);
                             }
                             theme::mark(ui.ctx(), format!("mat:{n}"), r.rect);
-                            let short = n.rsplit('/').next().unwrap_or(n);
+                            let title = crate::content::material_title(n);
+                            let short = title.clone().unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_string());
                             ui.add(egui::Label::new(theme::faint(short)).truncate());
-                            if r.on_hover_text(n.as_str()).clicked() {
+                            let r_vmt = format!("materials/{n}.vmt");
+                            let whence = match vfs.library_pack(&r_vmt) {
+                                Some((_, p)) => format!("набор «{p}»"),
+                                None if vfs.is_project(&r_vmt) => "свои ресурсы проекта".into(),
+                                None => "игра".into(),
+                            };
+                            let fit = crate::content::library::note_of(n).is_some_and(|x| x.fit);
+                            let tip = format!("{}{n}\nоткуда: {whence}{}", title.map(|t| format!("{t}\n")).unwrap_or_default(), if fit { "\nложится одной картинкой на всю грань" } else { "" });
+                            if r.on_hover_text(tip).clicked() {
                                 pick = Some(n.clone());
                             }
                         });
@@ -971,21 +1386,8 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
                 });
             }
         });
-    });
-    if let Some(n) = pick {
-        if f.target {
-            f.remember(&n);
-            f.picked = Some(n);
-            f.target = false;
-            f.browser = false;
-        } else {
-            actions.push(Action::Face(FaceReq { op: "material".into(), material: Some(n), ..default() }));
-        }
     }
-    if !open {
-        f.browser = false;
-        f.target = false;
-    }
+    pick
 }
 
 #[cfg(test)]

@@ -20,6 +20,11 @@ pub enum Mount {
     Above(f32),
     /// Out from the clicked surface by this many units, pointing away from it.
     Surface(f32),
+    /// An invisible box standing on the clicked floor, this wide, deep and high (Source units): a brush
+    /// entity the game feels, not sees.
+    Zone([f32; 3]),
+    /// A panel this wide and high hung flat on the clicked wall, its middle at the click.
+    Wall([f32; 2]),
 }
 
 pub struct Kind {
@@ -31,6 +36,42 @@ pub struct Kind {
     pub icon: Icon,
     pub mount: Mount,
     pub keys: &'static [(&'static str, &'static str)],
+    /// Which section of «Игровые объекты» it stands in (`GROUPS`).
+    pub group: &'static str,
+    /// Classes of the same kind a beginner picks between, with their words; the first is `class`.
+    pub variants: &'static [(&'static str, &'static str)],
+}
+
+/// Sections of the catalogue «Объекты», by what the things do. «light» and «props» also lead to the light tool
+/// and the model catalogue; «other» ends with «Любой объект игры».
+pub static GROUPS: &[(&str, &str)] = &[
+    ("player", "Игрок и появление"),
+    ("light", "Свет"),
+    ("props", "Предметы и модели"),
+    ("npc", "Существа"),
+    ("weapons", "Оружие и припасы"),
+    ("sound", "Звук"),
+    ("zones", "Области и срабатывания"),
+    ("doors", "Двери и кнопки"),
+    ("fire", "Огонь, дым, пар, искры"),
+    ("rope", "Верёвки и провода"),
+    ("text", "Надписи"),
+    ("glass", "Зеркала и экраны"),
+    ("other", "Прочее"),
+];
+
+/// A thing of any class from the game's descriptions: «Любой объект игры».
+pub const OTHER: &str = "other";
+
+/// Kinds of the «Двери и кнопки» section: a click puts a block of the kind's size and makes it this mechanism
+/// (`mech::MECHS`), one step.
+pub fn mech_of(k: &Kind) -> Option<&'static str> {
+    k.key.strip_prefix("mech_")
+}
+
+/// A box size turned by `yaw` to the nearest quarter: a door turned 90° is deep where it was wide.
+pub fn turned(size: [f32; 3], yaw: f32) -> [f32; 3] {
+    if ((yaw / 90.0).round() as i64).rem_euclid(2) == 1 { [size[1], size[0], size[2]] } else { size }
 }
 
 /// Sound a new «Звук в точке» starts with: a base-game file with loop points.
@@ -50,6 +91,8 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntSpawn,
         mount: Mount::Feet,
         keys: &[("spawnflags", "0")],
+        group: "player",
+        variants: &[],
     },
     Kind {
         key: "sound",
@@ -59,6 +102,8 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntSound,
         mount: Mount::Above(16.0),
         keys: &[("health", "10"), ("pitch", "100"), ("pitchstart", "100"), ("radius", "1250"), ("spawnflags", "0")],
+        group: "sound",
+        variants: &[],
     },
     Kind {
         key: "fire",
@@ -70,6 +115,8 @@ pub static KINDS: &[Kind] = &[
         // 1 burns for ever, 4 starts lit, 16 stays where it stands: without it the game drops the fire to
         // whatever is below when it lights (base.fgd, env_fire)
         keys: &[("firesize", "64"), ("fireattack", "4"), ("firetype", "0"), ("health", "30"), ("ignitionpoint", "32"), ("damagescale", "1.0"), ("spawnflags", "21")],
+        group: "fire",
+        variants: &[],
     },
     Kind {
         key: "smoke",
@@ -95,6 +142,8 @@ pub static KINDS: &[Kind] = &[
             ("rendercolor", "255 255 255"),
             ("renderamt", "255"),
         ],
+        group: "fire",
+        variants: &[],
     },
     Kind {
         key: "steam",
@@ -117,6 +166,8 @@ pub static KINDS: &[Kind] = &[
             ("renderamt", "255"),
             ("spawnflags", "0"),
         ],
+        group: "fire",
+        variants: &[],
     },
     Kind {
         key: "spark",
@@ -127,6 +178,8 @@ pub static KINDS: &[Kind] = &[
         mount: Mount::Surface(2.0),
         // 64 — искрит с начала; без паузы (MaxDelay 0) искры шли бы десять раз в секунду
         keys: &[("MaxDelay", "2"), ("Magnitude", "1"), ("TrailLength", "1"), ("spawnflags", "64")],
+        group: "fire",
+        variants: &[],
     },
     Kind {
         key: "glow",
@@ -146,6 +199,8 @@ pub static KINDS: &[Kind] = &[
             ("HDRColorScale", "1"),
             ("spawnflags", "1"),
         ],
+        group: "light",
+        variants: &[],
     },
     Kind {
         key: "cubemap",
@@ -155,11 +210,340 @@ pub static KINDS: &[Kind] = &[
         icon: Icon::EntCubemap,
         mount: Mount::Above(64.0),
         keys: &[("cubemapsize", "0"), ("sides", "")],
+        group: "light",
+        variants: &[],
+    },
+    Kind {
+        key: "weapon",
+        class: "weapon_smg1",
+        label: "Оружие",
+        what: "Лежит на земле; игрок подбирает его, проходя рядом.",
+        icon: Icon::EntWeapon,
+        mount: Mount::Floor,
+        keys: &[("spawnflags", "0")],
+        group: "weapons",
+        variants: &[
+            ("weapon_smg1", "пистолет-пулемёт"),
+            ("weapon_pistol", "пистолет"),
+            ("weapon_357", "револьвер"),
+            ("weapon_shotgun", "дробовик"),
+            ("weapon_ar2", "импульсная винтовка"),
+            ("weapon_crossbow", "арбалет"),
+            ("weapon_rpg", "ракетница"),
+            ("weapon_frag", "граната"),
+            ("weapon_crowbar", "монтировка"),
+            ("weapon_stunstick", "дубинка"),
+            ("weapon_physcannon", "грави-пушка"),
+        ],
+    },
+    Kind {
+        key: "ammo",
+        class: "item_ammo_smg1",
+        label: "Патроны",
+        what: "Коробка патронов: игрок подбирает её, если у него есть такое оружие.",
+        icon: Icon::EntAmmo,
+        mount: Mount::Floor,
+        keys: &[("spawnflags", "0")],
+        group: "weapons",
+        variants: &[
+            ("item_ammo_smg1", "к пистолету-пулемёту"),
+            ("item_ammo_pistol", "к пистолету"),
+            ("item_ammo_357", "к револьверу"),
+            ("item_box_buckshot", "к дробовику"),
+            ("item_ammo_ar2", "к импульсной винтовке"),
+            ("item_ammo_crossbow", "стрелы к арбалету"),
+            ("item_rpg_round", "ракета"),
+            ("item_ammo_smg1_grenade", "подствольная граната"),
+        ],
+    },
+    Kind {
+        key: "health",
+        class: "item_healthkit",
+        label: "Аптечка",
+        what: "Лечит игрока, который её подберёт.",
+        icon: Icon::EntHealth,
+        mount: Mount::Floor,
+        keys: &[("spawnflags", "0")],
+        group: "weapons",
+        variants: &[("item_healthkit", "большая: +25 здоровья"), ("item_healthvial", "малая: +10 здоровья")],
+    },
+    Kind {
+        key: "armor",
+        class: "item_battery",
+        label: "Броня",
+        what: "Батарея костюма: прибавляет игроку 15 брони.",
+        icon: Icon::EntArmor,
+        mount: Mount::Floor,
+        keys: &[("spawnflags", "0")],
+        group: "weapons",
+        variants: &[],
+    },
+    Kind {
+        key: "charger",
+        class: "item_healthcharger",
+        label: "Зарядник на стене",
+        what: "Висит на стене; игрок жмёт «Использовать» и лечится или заряжает броню.",
+        icon: Icon::EntCharger,
+        mount: Mount::Surface(0.0),
+        keys: &[("spawnflags", "0")],
+        group: "weapons",
+        variants: &[("item_healthcharger", "здоровья"), ("item_suitcharger", "брони")],
+    },
+    Kind {
+        key: "npc",
+        class: "npc_citizen",
+        label: "Житель или существо",
+        what: "Живёт своей жизнью: ходит, говорит, нападает или убегает — каждый по-своему.",
+        icon: Icon::EntNpc,
+        mount: Mount::Floor,
+        keys: &[("spawnflags", "0")],
+        group: "npc",
+        variants: &[
+            ("npc_citizen", "житель"),
+            ("npc_combine_s", "солдат Альянса"),
+            ("npc_metropolice", "полицейский"),
+            ("npc_zombie", "зомби"),
+            ("npc_fastzombie", "быстрый зомби"),
+            ("npc_headcrab", "хедкраб"),
+            ("npc_antlion", "муравьиный лев"),
+            ("npc_crow", "ворона"),
+            ("npc_pigeon", "голубь"),
+        ],
+    },
+    Kind {
+        key: "teleport",
+        class: "trigger_teleport",
+        label: "Телепорт",
+        what: "Кто войдёт в зону, тут же окажется у выхода. Выход — отдельная точка, её можно перенести куда угодно.",
+        icon: Icon::EntTeleport,
+        mount: Mount::Zone([64.0, 64.0, 96.0]),
+        keys: &[("spawnflags", "1"), ("StartDisabled", "0")],
+        group: "zones",
+        variants: &[],
+    },
+    Kind {
+        key: "hurt",
+        class: "trigger_hurt",
+        label: "Опасная зона",
+        what: "Ранит того, кто в ней стоит: огонь, ток, яд, пропасть.",
+        icon: Icon::EntHurt,
+        mount: Mount::Zone([128.0, 128.0, 64.0]),
+        keys: &[("spawnflags", "1"), ("StartDisabled", "0"), ("damage", "10"), ("damagecap", "20"), ("damagetype", "0"), ("damagemodel", "0"), ("nodmgforce", "0")],
+        group: "zones",
+        variants: &[],
+    },
+    Kind {
+        key: "push",
+        class: "trigger_push",
+        label: "Толкающая зона",
+        what: "Толкает игрока по стрелке: ветер, батут, течение.",
+        icon: Icon::EntPush,
+        mount: Mount::Zone([128.0, 128.0, 128.0]),
+        keys: &[("spawnflags", "1"), ("StartDisabled", "0"), ("speed", "400"), ("alternateticksfix", "0")],
+        group: "zones",
+        variants: &[],
+    },
+    Kind {
+        key: "message",
+        class: "point_message",
+        label: "Надпись в воздухе",
+        what: "Текст висит в этой точке; его видно, когда подойдёшь близко.",
+        icon: Icon::EntText,
+        mount: Mount::Above(48.0),
+        keys: &[("message", "Надпись"), ("radius", "256"), ("developeronly", "0"), ("spawnflags", "0")],
+        group: "text",
+        variants: &[],
+    },
+    Kind {
+        key: "hint",
+        class: "trigger_multiple",
+        label: "Подсказка в зоне",
+        what: "Кто войдёт в зону, увидит на экране текст: «Найди ключ», «Сюда».",
+        icon: Icon::EntHint,
+        mount: Mount::Zone([128.0, 128.0, 96.0]),
+        keys: &[("spawnflags", "1"), ("StartDisabled", "0"), ("wait", "5")],
+        group: "text",
+        variants: &[],
+    },
+    // a block of this size (wide, deep, high) made into the mechanism after `mech_`; any block becomes one in its card
+    Kind {
+        key: "mech_slide",
+        class: "func_door",
+        label: "Дверь, которая едет",
+        what: "Уезжает вверх, когда игрок нажмёт E: ворота, решётка. Куда едет — в её карточке.",
+        icon: Icon::EntDoorSlide,
+        mount: Mount::Zone([64.0, 8.0, 112.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_swing",
+        class: "func_door_rotating",
+        label: "Дверь на петлях",
+        what: "Поворачивается на петлях, когда игрок нажмёт E: дверь, калитка, ворота.",
+        icon: Icon::EntDoorSwing,
+        mount: Mount::Zone([64.0, 8.0, 112.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_button",
+        class: "func_button",
+        label: "Кнопка",
+        what: "Игрок нажимает E, глядя на неё; что она делает — в её карточке, «Что происходит».",
+        icon: Icon::EntButton,
+        mount: Mount::Zone([16.0, 16.0, 48.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_lever",
+        class: "func_rot_button",
+        label: "Рычаг",
+        what: "Нажали E — рычаг повернулся: «включили»; ещё раз — назад.",
+        icon: Icon::MechLever,
+        mount: Mount::Zone([8.0, 8.0, 48.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_mover",
+        class: "func_movelinear",
+        label: "Подвижная платформа",
+        what: "Едет из одного места в другое по сигналу кнопки или зоны.",
+        icon: Icon::EntMover,
+        mount: Mount::Zone([128.0, 128.0, 16.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_spin",
+        class: "func_rotating",
+        label: "Крутится",
+        what: "Крутится всё время: вентилятор, лопасти, мельница.",
+        icon: Icon::MechSpin,
+        mount: Mount::Zone([96.0, 8.0, 96.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    Kind {
+        key: "mech_break",
+        class: "func_breakable",
+        label: "Ломается",
+        what: "Разлетается на куски от ударов, выстрелов и взрывов: доски, ящик, окно.",
+        icon: Icon::EntBreak,
+        mount: Mount::Zone([64.0, 64.0, 64.0]),
+        keys: &[],
+        group: "doors",
+        variants: &[],
+    },
+    // a brush of its own, see `mirror`
+    Kind {
+        key: "mirror",
+        class: crate::mirror::CLASS,
+        label: "Зеркало",
+        what: "Висит на стене и отражает комнату, вещи и других игроков. Видно в игре, после сборки.",
+        icon: Icon::EntMirror,
+        mount: Mount::Wall(crate::mirror::SIZE),
+        keys: &[],
+        group: "glass",
+        variants: &[],
+    },
+    // a brush and a camera of their own, see `screen`
+    Kind {
+        key: "camera_screen",
+        class: crate::screen::CLASS,
+        label: "Экран с камеры",
+        what: "Экран на стене показывает, что видит камера в другом месте карты. Видно в игре, после сборки.",
+        icon: Icon::EntCameraScreen,
+        mount: Mount::Wall(crate::screen::SIZE),
+        keys: &[],
+        group: "glass",
+        variants: &[],
+    },
+    // put down by clicks of its own, see `ui::rope`
+    Kind {
+        key: "rope",
+        class: "move_rope",
+        label: "Верёвка",
+        what: "Верёвка, провод, цепь или трос между двумя точками; провисает, как в игре.",
+        icon: Icon::EntRope,
+        mount: Mount::Floor,
+        keys: &[],
+        group: "rope",
+        variants: &[],
     },
 ];
 
 pub fn kind(key: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.key == key)
+}
+
+/// The kind whose variants include `class`, with the variant's words.
+pub fn variant_of(class: &str) -> Option<(&'static Kind, &'static str)> {
+    KINDS.iter().find_map(|k| k.variants.iter().find(|(c, _)| c.eq_ignore_ascii_case(class)).map(|(_, w)| (k, *w)))
+}
+
+/// Keys a variant needs besides its kind's: the soldier and the policeman come armed.
+pub fn variant_keys(class: &str) -> &'static [(&'static str, &'static str)] {
+    match class {
+        "npc_combine_s" => &[("additionalequipment", "weapon_smg1"), ("NumGrenades", "5"), ("model", "models/combine_soldier.mdl")],
+        "npc_metropolice" => &[("additionalequipment", "weapon_stunstick")],
+        "npc_citizen" => &[("citizentype", "0")],
+        _ => &[],
+    }
+}
+
+/// Keys the variants of a kind set that another variant does not take: dropped on the way between them.
+pub fn variant_only_keys() -> impl Iterator<Item = &'static str> {
+    ["additionalequipment", "NumGrenades", "model", "citizentype"].into_iter()
+}
+
+/// Map-name words for the names a zone kind gives its parts.
+pub fn zone_word(key: &str) -> &'static str {
+    match key {
+        "teleport" => "Телепорт",
+        "hint" => "Подсказка",
+        "hurt" => "Опасная зона",
+        "push" => "Толкающая зона",
+        _ => "Зона",
+    }
+}
+
+/// How far the exit of a new teleport stands ahead of its zone, Source units.
+pub const TELEPORT_REACH: f32 = 256.0;
+
+/// The point a new teleport sends to: `TELEPORT_REACH` along `yaw` from the bottom centre of its zone.
+pub fn teleport_exit(bottom: [f32; 3], yaw: f32) -> [f32; 3] {
+    let (s, c) = yaw.to_radians().sin_cos();
+    [bottom[0] + c * TELEPORT_REACH, bottom[1] + s * TELEPORT_REACH, bottom[2] + 1.0]
+}
+
+/// Keys of a game_text that shows `text` to whoever walks in, a few seconds, in the middle low on the screen.
+pub fn hint_text_keys(text: &str) -> Vec<(String, String)> {
+    [
+        ("message", text),
+        ("x", "-1"),
+        ("y", "0.7"),
+        ("effect", "0"),
+        ("color", "255 236 170"),
+        ("color2", "240 110 0"),
+        ("fadein", "0.5"),
+        ("fadeout", "0.5"),
+        ("holdtime", "4"),
+        ("fxtime", "0.25"),
+        ("channel", "1"),
+        ("spawnflags", "0"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
 }
 
 /// Classes Garry's Mod spawns players at; maps of other games carry their own.
@@ -594,6 +978,21 @@ mod tests {
         assert_eq!(with_flag(80, 16, false), 64);
     }
 
+    #[test]
+    fn doors_and_buttons_are_mechanisms_and_every_kind_has_a_section() {
+        for k in KINDS {
+            assert!(GROUPS.iter().any(|(g, _)| *g == k.group), "{} in no section", k.key);
+            if let Some(m) = mech_of(k) {
+                let mech = crate::mech::mech(m).unwrap_or_else(|| panic!("{m} is no mechanism"));
+                assert_eq!(mech.class, k.class, "{m}");
+                assert!(matches!(k.mount, Mount::Zone(_)), "{m} is put as a block");
+            }
+        }
+        assert_eq!(turned([64.0, 8.0, 112.0], 90.0), [8.0, 64.0, 112.0]);
+        assert_eq!(turned([64.0, 8.0, 112.0], 180.0), [64.0, 8.0, 112.0]);
+        assert_eq!(turned([64.0, 8.0, 112.0], -90.0), [8.0, 64.0, 112.0]);
+    }
+
     fn wav(chunks: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut body = b"WAVE".to_vec();
         for (id, data) in chunks {
@@ -624,4 +1023,68 @@ mod tests {
         assert_eq!(wav_loops(&wav(&[fmt, data, (b"smpl", smpl)])), Some(true));
         assert_eq!(wav_loops(b"ID3\x03mp3"), None);
     }
+}
+
+/// The model the game draws for a game object that has one (weapons, ammo, kits, chargers, people); the
+/// editor shows it in place of a marker. A person's own `model` key wins.
+pub fn world_model(e: &crate::doc::Ent) -> Option<String> {
+    let c = e.class().to_ascii_lowercase();
+    if c.starts_with("npc_") {
+        if let Some(m) = e.get("model").filter(|m| m.to_ascii_lowercase().ends_with(".mdl")) {
+            return Some(m.replace('\\', "/").to_ascii_lowercase());
+        }
+    }
+    let m = match c.as_str() {
+        "weapon_smg1" => "models/weapons/w_smg1.mdl",
+        "weapon_shotgun" => "models/weapons/w_shotgun.mdl",
+        "weapon_pistol" => "models/weapons/w_pistol.mdl",
+        "weapon_357" => "models/weapons/w_357.mdl",
+        "weapon_ar2" => "models/weapons/w_irifle.mdl",
+        "weapon_crossbow" => "models/weapons/w_crossbow.mdl",
+        "weapon_rpg" => "models/weapons/w_rocket_launcher.mdl",
+        "weapon_frag" => "models/weapons/w_grenade.mdl",
+        "weapon_crowbar" => "models/weapons/w_crowbar.mdl",
+        "weapon_stunstick" => "models/weapons/w_stunbaton.mdl",
+        "weapon_physcannon" => "models/weapons/w_physics.mdl",
+        "weapon_slam" => "models/weapons/w_slam.mdl",
+        "weapon_bugbait" => "models/weapons/w_bugbait.mdl",
+        "item_ammo_pistol" | "item_ammo_pistol_large" => "models/items/boxsrounds.mdl",
+        "item_ammo_smg1" | "item_ammo_smg1_large" => "models/items/boxmrounds.mdl",
+        "item_ammo_ar2" | "item_ammo_ar2_large" => "models/items/combine_rifle_cartridge01.mdl",
+        "item_ammo_357" | "item_ammo_357_large" => "models/items/357ammo.mdl",
+        "item_box_buckshot" => "models/items/boxbuckshot.mdl",
+        "item_ammo_crossbow" => "models/items/crossbowrounds.mdl",
+        "item_rpg_round" => "models/weapons/w_missile_closed.mdl",
+        "item_ammo_smg1_grenade" => "models/items/ar2_grenade.mdl",
+        "item_ammo_ar2_altfire" => "models/items/combine_rifle_ammo01.mdl",
+        "item_healthkit" => "models/items/healthkit.mdl",
+        "item_healthvial" => "models/healthvial.mdl",
+        "item_battery" => "models/items/battery.mdl",
+        "item_healthcharger" => "models/props_combine/health_charger001.mdl",
+        "item_suitcharger" => "models/props_combine/suit_charger001.mdl",
+        "npc_citizen" => "models/humans/group01/male_07.mdl",
+        "npc_zombie" => "models/zombie/classic.mdl",
+        "npc_fastzombie" => "models/zombie/fast.mdl",
+        "npc_poisonzombie" => "models/zombie/poison.mdl",
+        "npc_zombine" => "models/zombie/zombie_soldier.mdl",
+        "npc_headcrab" => "models/headcrabclassic.mdl",
+        "npc_combine_s" => "models/combine_soldier.mdl",
+        "npc_metropolice" => "models/police.mdl",
+        "npc_antlion" => "models/antlion.mdl",
+        "npc_antlionguard" => "models/antlion_guard.mdl",
+        "npc_barney" => "models/barney.mdl",
+        "npc_alyx" => "models/alyx.mdl",
+        "npc_kleiner" => "models/kleiner.mdl",
+        "npc_eli" => "models/eli.mdl",
+        "npc_monk" => "models/monk.mdl",
+        "npc_vortigaunt" => "models/vortigaunt.mdl",
+        "npc_dog" => "models/dog.mdl",
+        "npc_crow" => "models/crow.mdl",
+        "npc_pigeon" => "models/pigeon.mdl",
+        "npc_manhack" => "models/manhack.mdl",
+        "npc_rollermine" => "models/roller.mdl",
+        "npc_turret_floor" => "models/combine_turrets/floor_turret.mdl",
+        _ => return None,
+    };
+    Some(m.to_string())
 }

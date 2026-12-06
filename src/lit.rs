@@ -73,15 +73,24 @@ pub struct SkyGrid {
 }
 
 impl SkyGrid {
-    /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`.
-    pub fn open(&self, p: Vec3) -> f32 {
+    /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`. `up` is the surface normal's up part:
+    /// see `sky_slack`.
+    pub fn open(&self, p: Vec3, up: f32) -> f32 {
         let gx = ((p.x - self.x0) / SKY_CELL).floor();
         let gz = ((p.z - self.z0) / SKY_CELL).floor();
         if gx < 0.0 || gz < 0.0 || gx >= self.w as f32 || gz >= self.h as f32 {
             return 1.0;
         }
-        if p.y < self.top[gz as usize * self.w + gx as usize] - 24.0 { 0.0 } else { 1.0 }
+        if p.y < self.top[gz as usize * self.w + gx as usize] - sky_slack(up) { 0.0 } else { 1.0 }
     }
+}
+
+/// How far under a cell's highest surface a point must be to count as covered. Ground and floors need room for
+/// the bumps of the cell they lie in. A wall must not get that much: a built ceiling's top is one unit under the
+/// wall tops and its underside nine, and 24 would light a band of every inner wall right under the ceiling.
+/// Kept in step with wf.wgsl `sky_open`.
+pub fn sky_slack(up: f32) -> f32 {
+    4.0 + 20.0 * up.abs().min(1.0)
 }
 
 #[derive(Default, Clone)]
@@ -466,6 +475,9 @@ fn bar(
     // inside the 3D view: over the side panel it would hide the card under it
     let zoom = ctx.zoom_factor();
     let room = uis.as_ref().and_then(|u| u.view_rect).map_or_else(crate::ui::theme::work_rect, |r| egui::Rect::from_min_max((r.min.to_vec2() / zoom).to_pos2(), (r.max.to_vec2() / zoom).to_pos2()));
+    if icons.as_ref().is_some_and(|s| s.stale(&ctx)) {
+        *icons = None;
+    }
     let set = icons.get_or_insert_with(|| crate::icons::load(&ctx));
     // a view too narrow for the bar beside the group's row (large interface scale) gets it under the row
     // instead of pushed back over it
@@ -482,16 +494,33 @@ fn bar(
         (Some(prev), Some(row)) if short && at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
+    // beside or under a row low in a small view it would cover the middle of the view, where the work is aimed
+    // and clicked: it stands above the row, or in the top right corner of the view when there is no room above
+    let at = match (prev, row) {
+        (Some(prev), Some(row)) if egui::Rect::from_min_size(at, prev.size()).contains(room.center()) => {
+            if row.min.y - 4.0 - prev.height() >= room.min.y + 4.0 {
+                egui::pos2(at.x, row.min.y - 4.0 - prev.height())
+            } else {
+                egui::pos2(room.max.x - 4.0 - prev.width(), room.min.y + 4.0)
+            }
+        }
+        _ => at,
+    };
+    // a bar wider than the view starts at its left edge, not past it
+    let at = egui::pos2(at.x.max(room.min.x + 4.0), at.y);
     egui::Area::new(bar_id)
         .order(egui::Order::Middle)
         .fixed_pos(at)
         .constrain_to(room)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                let line = ui.horizontal(|ui| {
+                // the bar's width with short names on one row, from the last frame it was laid out that way
+                let short_id = egui::Id::new(("light_bar_short", lit.mode as u8, settings.simple));
+                let narrow = short && ui.ctx().data(|d| d.get_temp::<f32>(short_id)).is_some_and(|w| w > room.width() - 8.0);
+                let bar_row = |ui: &mut egui::Ui| {
                     let name = |m: Mode, s: &'static str| if short { s } else { m.label() };
                     let items = [
-                        (Icon::Sky, name(Mode::Flat, "Ровный"), "«Ровный свет» — свет редактора: всё видно одинаково"),
+                        (Icon::Daylight, name(Mode::Flat, "Ровный"), "«Ровный свет» — свет редактора: всё видно одинаково"),
                         (Icon::EntLight, name(Mode::Fast, "Быстрый"), "«Как в игре (быстро)»: луна, небо и источники света карты сейчас, с тенями от ближних; без отражённого света"),
                         (Icon::Build, name(Mode::Baked, "Запечённый"), "«Как в игре (запечённый)»: свет последней сборки карты; изменённое после сборки — штриховкой. Яркость с игрой ещё не сверена: в игре может быть светлее или темнее"),
                     ];
@@ -552,9 +581,13 @@ fn bar(
                             check.open = !check.open;
                         }
                     }
-                });
+                };
+                // past even the short names the view is narrower than the bar: it goes on in a second row
+                let line = if narrow { ui.set_max_width(room.width() - 20.0); ui.horizontal_wrapped(bar_row) } else { ui.horizontal(bar_row) };
                 if !short {
                     ui.ctx().data_mut(|d| d.insert_temp(full_id, line.response.rect.width() + 14.0));
+                } else if !narrow {
+                    ui.ctx().data_mut(|d| d.insert_temp(short_id, line.response.rect.width() + 14.0));
                 }
                 // the fog lives in things' fields: a sculpt dab or a block edit leaves it, and the map's load time
                 // tells maps apart
@@ -633,7 +666,7 @@ fn atmosphere(ui: &mut bevy_egui::egui::Ui, lit: &mut Lit, env: &mut crate::env:
                         actions.push(preset(code, "fog_preset"));
                     }
                 }
-                ui.label(theme::faint("Туман виден в игре сразу, без сборки света. Отменить — Ctrl+Z"));
+                ui.label(theme::faint(crate::cmds::fill("Туман виден в игре сразу, без сборки света. Отменить — {key:edit.undo}")));
             });
             theme::mark(ui.ctx(), "light:add_fog", r.response.rect);
         }
@@ -657,7 +690,7 @@ fn atmosphere(ui: &mut bevy_egui::egui::Ui, lit: &mut Lit, env: &mut crate::env:
                 actions.push(preset(code, "preset"));
             }
         }
-        ui.label(theme::faint("Луна, солнце, туман и небо — одним шагом, Ctrl+Z отменит. Туман и небо в игре сразу; свет луны и солнца — после сборки карты"));
+        ui.label(theme::faint(crate::cmds::fill("Луна, солнце, туман и небо — одним шагом, {key:edit.undo} отменит. Туман и небо в игре сразу; свет луны и солнца — после сборки карты")));
     });
     theme::mark(ui.ctx(), "light:time", r.response.rect);
 }
@@ -801,7 +834,7 @@ fn check_bsp(world: &mut World, now: bool) {
     }
 }
 
-fn touch_materials(world: &mut World) {
+pub(crate) fn touch_materials(world: &mut World) {
     let mut mats = world.resource_mut::<Assets<WfMaterial>>();
     let ids: Vec<AssetId<WfMaterial>> = mats.ids().collect();
     // the bind groups hold the old buffer and atlas until the material itself reports a change
@@ -1575,7 +1608,7 @@ fn shadow_cap(world: &mut World, n: usize) -> usize {
     let key = (world.resource::<Lit>().quality, world.resource::<Lit>().loaded_at);
     let held = world.query_filtered::<(), With<ShadowLight>>().iter(world).count();
     let limit = {
-        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(|w| w.focused);
+        let focused = world.query_filtered::<&Window, With<bevy::window::PrimaryWindow>>().iter(world).next().is_none_or(crate::input::in_front);
         let set = world.resource::<crate::settings::Settings>();
         if !focused && set.background_fps > 0 { set.background_fps } else { set.fps_limit }
     };

@@ -4,7 +4,8 @@ import glob, json, os, shutil, socket, subprocess, sys, time
 
 import ownport
 
-SB = 'C:/rh_sandbox'
+# WF_NM_SB: a sandbox of one's own
+SB = os.environ.get('WF_NM_SB', 'C:/rh_sandbox')
 W = SB + '/sbnew'
 SHOTS = W + '/shots'
 MAPS = W + '/maps'
@@ -138,7 +139,23 @@ class Ed:
 
     def click(self, name, frames=4):
         r = self.wait_rect(name)
+        # a row of the «Строить» card may lie below the fold of its scroll area: marks are not clipped
+        if r and name.startswith(('build:', 'prop:')) and name != 'build:view':
+            r = self.scroll_to(r, name)
+        elif r and name.startswith('thing:') and name != 'thing:panel':
+            if self.scroll_to(r, name, area='thing:panel') != r:
+                # the wheel scrolls smoothly: the tile is clicked where it comes to rest
+                r = self.wait_rect(name)
         self.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, frames)
+
+    def scroll_to(self, r, name, area='build:view', tries=30):
+        for _ in range(tries):
+            v = self.rect(area)
+            if v is None or (v[1] - 1 <= r[1] and r[3] <= v[3] + 1):
+                return r
+            self.inp({'move': [(v[0] + v[2]) / 2, (v[1] + v[3]) / 2]}, {'wait': 2}, {'wheel': -2 if r[3] > v[3] else 2}, frames=4)
+            r = self.rect(name) or r
+        return r
 
     def key(self, k, frames=4):
         self.inp({'key': k}, frames=frames)
@@ -192,6 +209,27 @@ def check(c, msg):
     print(('ok   ' if c else 'FAIL ') + msg, flush=True)
     if not c:
         FAILS.append(msg)
+
+
+def other_disk_checks():
+    """With WF_GAME_OTHER_DISK=1 (links fail but on the game's disk, as with the game on another disk): every stand-in
+    went where WF_STANDIN_WANT says ('near': WF_GAME_DISK_DIR, 'copy': VPKs copied) and nothing of ours is left."""
+    if os.environ.get('WF_GAME_OTHER_DISK') != '1':
+        return
+    want = os.environ.get('WF_STANDIN_WANT', 'near')
+    near = os.path.normcase(os.path.normpath(os.environ.get('WF_GAME_DISK_DIR', '')))
+    text = ''
+    for f in glob.glob(W + '/lad/**/rusty-hammer.log', recursive=True):
+        text += open(f, encoding='utf-8', errors='replace').read()
+    made = [l for l in text.splitlines() if 'папка игры для сборки:' in l]
+    for l in made:
+        print('  ', l.split('] ', 1)[-1])
+    if want == 'near':
+        ok = made and all(near in os.path.normcase(os.path.normpath(l.split(': ', 1)[1].rsplit(' (', 1)[0])) and 'near: true' in l for l in made)
+    else:
+        ok = made and all('Copy' in l for l in made)
+    check(bool(ok), f'with the game on another disk every stand-in is made {want}: {len(made)} made')
+    check(not os.path.exists(near) or not os.listdir(near), f'nothing of ours is left on the game\'s disk: {near}')
 
 
 def finish():

@@ -5,12 +5,24 @@ mod actions;
 mod app;
 mod arrange;
 mod assets;
+mod drop;
+mod lang;
+mod fgd;
+mod gameobj;
+mod phy;
+mod prefab;
 mod bg;
 mod brush;
 mod bsp;
 mod litbsp;
 mod openings;
 mod cutout;
+mod tunnel;
+mod shapecut;
+mod freecut;
+mod figure;
+mod polyblock;
+mod roundblock;
 mod lightcheck;
 mod lamp;
 mod lit;
@@ -18,16 +30,25 @@ mod litbake;
 mod litcheck;
 mod litglow;
 mod brushedit;
+mod refusal;
+mod stick;
 mod reshape;
+mod join;
+mod edgestrip;
+mod repeat;
+mod pivot;
 mod brushes;
 mod build;
 mod buildjob;
+mod buildnav;
 mod lessons;
 mod catalog;
 mod content;
 mod kit;
 mod carry;
 mod cmds;
+mod mouse;
+mod collab;
 mod control;
 mod crashcopy;
 mod doc;
@@ -46,6 +67,7 @@ mod icons;
 mod input;
 mod kv;
 mod layers;
+mod license;
 mod limits;
 mod log;
 mod material;
@@ -57,6 +79,8 @@ mod owner;
 mod perf;
 mod pick;
 mod plainbuild;
+mod gameview;
+mod gaps;
 mod bounds;
 mod heightmap;
 mod visgroups;
@@ -68,18 +92,36 @@ mod decal;
 mod render;
 mod names;
 mod opt;
+mod cordon;
 mod scene;
 mod settings;
 mod sound;
 mod stock;
 mod tagger;
 mod terrain;
+mod textblock;
 mod things;
 mod outputs;
 mod mech;
+mod mechcount;
+mod mechfix;
+mod mechpair;
+mod mechset;
+mod mechspin;
+mod mechzone;
 mod ladder;
+mod mirror;
+mod screen;
+mod rope;
 mod sculpt;
 mod water;
+mod groundsel;
+mod groundadd;
+mod groundsize;
+mod points;
+mod shape;
+mod objhist;
+mod road;
 mod disp_stale;
 mod disp_make;
 mod disp_new;
@@ -87,6 +129,7 @@ mod paint;
 mod autopaint;
 mod shapes;
 mod sky3d;
+mod slots;
 mod erosion;
 mod trail;
 mod texture;
@@ -239,7 +282,7 @@ pub fn crash_autosave() {
 /// compilers on one card). Bevy's default quits without a word and without the panic hook, so the crash copy
 /// is written here first.
 fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut World, _render: &mut World) -> bevy::render::error_handler::RenderErrorPolicy {
-    wlog!("СБОЙ видеокарты: {:?} {}", error.ty, error.description);
+    wlog!("СБОЙ видеокарты: {:?} {}; {}", error.ty, error.description, app::version::line());
     crashcopy::write_now("после сбоя видеокарты");
     main.write_message(AppExit::error());
     bevy::render::error_handler::RenderErrorPolicy::StopRendering
@@ -248,6 +291,7 @@ fn on_render_error(error: &bevy::render::error_handler::RenderError, main: &mut 
 fn usage() -> ! {
     eprintln!(
         "rusty-hammer [<map.vmf>] [--mount <mount.cfg>] [--gmod <GarrysMod dir>]\n\
+         \x20 --version | --build-id   print the version line or the bare build identifier and exit\n\
          \x20 without a map: the start screen; with --control, --headless or a shot: the Widows Field working copy\n\
          \x20 --wf   the Widows Field working copy (prepared by edits.py open when missing)\n\
          \x20 --start   the start screen even with --control\n\
@@ -258,7 +302,8 @@ fn usage() -> ! {
          \x20 --shotlist <file>   lines: <out.png> x y z pitch yaw (Source coordinates)\n\
          \x20 --size W H   shot size (default 1600 900)\n\
          \x20 --bench <seconds> [--bench-out <file>]   offscreen frame-time run along a path\n\
-         \x20 --stats   load only and print counts"
+         \x20 --stats   load only and print counts\n\
+         \x20 --serve <map.vmf> [--port N] [--bind ADDR] [--code CODE]   shared editing server, no window"
     );
     std::process::exit(2)
 }
@@ -280,9 +325,32 @@ fn attach_parent_console() {
 fn main() {
     #[cfg(windows)]
     attach_parent_console();
+    {
+        // the shared-editing server alone: no window, no graphics, no data folder of its own
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "--serve") {
+            #[cfg(feature = "licensed")]
+            license::require_cli("--serve");
+            std::process::exit(collab::headless::run_headless(&args[1..]));
+        }
+        // read by the publishing and install scripts, which name their folders by it
+        match args.first().map(String::as_str) {
+            Some("--build-id") => {
+                println!("{}", app::version::ID);
+                return;
+            }
+            Some("--version") => {
+                println!("{}", app::version::line());
+                return;
+            }
+            _ => {}
+        }
+    }
     bg::init_pool();
     let migration = app::early_init();
     log::init();
+    #[cfg(feature = "licensed")]
+    license::boot();
     if let Some(from) = &migration.from {
         wlog!("данные перенесены из {}: файлов {}, не скопировано {}", from.display(), migration.files, migration.skipped.len());
     }
@@ -373,10 +441,14 @@ fn main() {
                 i += 1;
             }
             "--light-check" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--light-check");
                 lightcheck::run(&args[i + 1..]);
                 return;
             }
             "--inspect-material" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--inspect-material");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
                 println!("{:?}", vfs.origin(&material::vmt_path(m)));
@@ -384,6 +456,8 @@ fn main() {
                 return;
             }
             "--inspect-model" => {
+                #[cfg(feature = "licensed")]
+                license::require_cli("--inspect-model");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
                 inspect_model(&paths.mount_cfg, &paths.gmod, m);
                 return;
@@ -411,6 +485,11 @@ fn main() {
         shots.push((out, p, [pitch, yaw]));
     }
 
+    // a run without a window has no key screen: it works only with a valid permit
+    #[cfg(feature = "licensed")]
+    if stats || headless || bench.is_some() || !shots.is_empty() {
+        license::require_cli("запуск без окна");
+    }
     if stats {
         let prog = Arc::new(Mutex::new(scene::Progress::default()));
         let la = scene::LoadArgs { vmf: paths.vmf.clone(), mount_cfg: paths.mount_cfg.clone(), gmod: paths.gmod.clone() };
@@ -428,7 +507,16 @@ fn main() {
     let bench = bench.map(|secs| (secs, bench_out));
     let offscreen = headless || bench.is_some() || !shots.is_empty();
     // scripted runs without a file keep opening the working copy, as they always did
-    let empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    #[allow(unused_mut)]
+    let mut empty = !file_given && !want_wf && (want_start || (!offscreen && control.is_none()));
+    // without access only the key screen is up; a map named on the command line waits for the key
+    #[cfg(feature = "licensed")]
+    if !license::ok() {
+        if file_given {
+            license::open_later(paths.vmf.clone());
+        }
+        empty = true;
+    }
     app::project::set_cli(cli_mount, cli_gmod);
     let mut projects = app::project::ProjectState::default();
     let loader = if empty {
@@ -459,6 +547,7 @@ fn main() {
         },
         None => None,
     };
+    input::arm(control_port.is_some());
     let shots_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shots")))
@@ -487,7 +576,7 @@ fn main() {
     } else {
         app.add_plugins(DefaultPlugins.set(image_plugin).set(TaskPoolPlugin { task_pool_options: TaskPoolOptions::with_num_threads(bg::workers()) }).set(WindowPlugin {
             primary_window: Some(Window {
-                title: app::NAME.into(),
+                title: if input::port_only() { format!("{} — {}", app::NAME, input::MARK) } else { app::NAME.into() },
                 // WF_SCALE stands in for the Windows display scaling, to check the editor at 125 % or 150 %
                 // WF_WINDOW=2560x1440 sets the window size in pixels for the same kind of check
                 resolution: {
@@ -503,6 +592,8 @@ fn main() {
                 },
                 present_mode: PresentMode::AutoVsync,
                 visible: !hidden,
+                // a check's window comes up behind the window someone works in
+                focused: !input::port_only(),
                 ..default()
             }),
             close_when_requested: false,
@@ -534,6 +625,10 @@ fn main() {
     terrain::add(&mut app);
     sculpt::add(&mut app);
     water::add(&mut app);
+    groundsel::add(&mut app);
+    groundsize::add(&mut app);
+    groundadd::add(&mut app);
+    shape::add(&mut app);
     bounds::add(&mut app);
     leak::add(&mut app);
     ready::add(&mut app);
@@ -549,6 +644,10 @@ fn main() {
     erosion::add(&mut app);
     trail::add(&mut app);
     input::add(&mut app);
+    collab::client::add(&mut app);
+    collab::room::add(&mut app);
+    collab::content::add(&mut app);
+    collab::srvwin::add(&mut app);
     perf::add(&mut app);
     if !offscreen {
         idle::add(&mut app);
@@ -567,9 +666,13 @@ fn main() {
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
-        .insert_resource(settings::Settings::load())
+        .insert_resource({
+            lang::install();
+            settings::Settings::load()
+        })
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
+        .init_resource::<drop::Dropping>()
         .init_resource::<tools::Groups>()
         .init_resource::<tools::Clip>()
         .init_resource::<tools::Figures>()
@@ -580,6 +683,7 @@ fn main() {
         .init_resource::<Ents>()
         .init_resource::<Selection>()
         .init_resource::<History>()
+        .init_resource::<objhist::ObjHist>()
         .init_resource::<ViewState>()
         .init_resource::<hidden::HideSteps>()
         .init_resource::<work::Finder>()
@@ -591,6 +695,9 @@ fn main() {
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
+        .add_systems(Update, drop::tick.after(actions::run_actions))
+        .add_systems(Update, collab::client::observe_history.after(actions::run_actions).before(editor::trim_history))
+        .add_systems(Last, objhist_on_exit.after(crate::drop::on_exit))
         .add_systems(Last, (settings::auto_preset, settings::limit).chain())
         .add_systems(PostUpdate, ui::draw_selection);
     if offscreen {
@@ -599,15 +706,29 @@ fn main() {
         ui::add(&mut app);
         limits::add(&mut app);
         opt::add(&mut app);
+        cordon::add(&mut app);
+        rope::add(&mut app);
         buildjob::add(&mut app);
+        buildnav::add(&mut app);
     content::add(&mut app);
     kit::add(&mut app);
+    repeat::add(&mut app);
+    pivot::add(&mut app);
+    #[cfg(feature = "licensed")]
+    license::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
     if app.run().is_error() {
         crash_autosave();
     } else {
         crashcopy::end_session();
+    }
+}
+
+/// The things' histories go to disk before the editor stops.
+fn objhist_on_exit(world: &mut World) {
+    if world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty()) {
+        objhist::shutdown(world);
     }
 }
 
@@ -640,6 +761,9 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
         let result = result.clone();
         crate::bg::spawn_waited(move || {
             let r = (|| {
+                if !license::ok() {
+                    anyhow::bail!("нет доступа: ключ не проверен");
+                }
                 if let Some((py, script)) = prep {
                     prog.lock().unwrap().stage = "Готовлю рабочую копию (edits.py open)".into();
                     let (code, lines) = owner::run(&py, &script, &["open", "--no-launch"]).map_err(|e| anyhow::anyhow!(e))?;
@@ -716,6 +840,17 @@ fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
             for (i, sm) in m.meshes.iter().enumerate() {
                 let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k] as f32)), [0, 1, 2].map(|k| hi[k].max(p[k] as f32))));
                 println!("mesh {i}: {} verts, {} tris, min {lo:?} max {hi:?}", sm.pos.len(), sm.idx.len() / 3);
+                for cands in &sm.materials {
+                    let found = cands.iter().find(|c| vfs.exists(&material::vmt_path(c)));
+                    let base = found.and_then(|c| material::resolve(&vfs, c).base);
+                    let tex = base.as_ref().map(|b| match vfs.read(b).map(|bytes| texture::load(&bytes)) {
+                        None => "missing".to_string(),
+                        Some(Ok(t)) => format!("{:?} {}x{}", t.src_format, t.src_width, t.src_height),
+                        Some(Err(texture::TexError::Unsupported(f))) => format!("unsupported {f:?}"),
+                        Some(Err(texture::TexError::Parse(e))) => e,
+                    });
+                    println!("  material {cands:?} -> {found:?}, base {base:?}: {tex:?}");
+                }
             }
         }
     }
@@ -769,6 +904,14 @@ fn poll_loader(world: &mut World) {
         (l.started, l.first)
     };
     let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
+    // access may have ended while the map was loading; the map still open stays the one that can be saved
+    if !license::ok() && world.get_resource::<editor::Editor>().is_some() {
+        wlog!("загрузка отброшена: нет доступа");
+        loaded.error = None;
+        *world.resource_mut::<Loaded>() = loaded;
+        return;
+    }
+    let r = if license::ok() { r } else { Err(anyhow::anyhow!("нет доступа: ключ не проверен")) };
     let scene = match r {
         Ok(s) => s,
         Err(e) => {
@@ -818,15 +961,27 @@ fn poll_loader(world: &mut World) {
             let (mesh, aabb) = render::make_world_mesh(m);
             let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let layer = layers::of_world(&key.0);
-            world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key)));
+            let zone = brushes::zone_faces(&key.0);
+            let e = world.spawn((Mesh3d(h), MeshMaterial3d(mat), Transform::IDENTITY, aabb, WorldPart(layer), brushes::WorldChunk(key))).id();
+            if zone {
+                world.entity_mut(e).insert(brushes::ZoneFaces);
+            }
         }
     });
+    drop::map_replaced(world);
+    // a screen of the last map waiting for its camera: the id may name another brush in this one
+    if let Some(mut u) = world.get_resource_mut::<ui::UiState>() {
+        u.thing.camera_for = None;
+    }
     world.insert_resource(editor::Editor { doc, world_bvh, water_bvh, revision: 0, saved_revision: 0, touched: HashSet::new(), found: std::collections::HashMap::new(), unrecorded: None, forget: Vec::new(), recorded: HashSet::new(), opened_recorded: None });
     world.insert_resource(Ents::default());
     world.insert_resource(Selection::default());
     world.insert_resource(work::Finder::default());
     world.insert_resource(work::Problems::default());
     world.insert_resource(History::default());
+    repeat::forget();
+    pivot::forget();
+    faces::forget(world);
     world.insert_resource(hidden::HideSteps::default());
     world.resource_mut::<ViewState>().hidden.clear();
     editor::read_recorded(world);
@@ -848,6 +1003,7 @@ fn poll_loader(world: &mut World) {
         g.timings.push((format!("сборка на главном потоке {:.2} с", t.elapsed().as_secs_f32()), t0.elapsed().as_secs_f32()));
     }
     info_span!("load_groups").in_scope(|| tools::load_groups(world));
+    info_span!("load_objhist").in_scope(|| objhist::load(world));
     minimap::cancel(world);
     {
         let mut m = world.resource_mut::<minimap::Minimap>();
@@ -892,7 +1048,8 @@ fn poll_loader(world: &mut World) {
     if world.resource::<Catalog>().ready() {
         editor::relayer(world);
     }
-    if first {
+    // a shared map's copy is the server's, not something to put old work back over
+    if first && !collab::active(world) {
         check_autosave(world);
     }
     *world.resource_mut::<Loaded>() = loaded;
@@ -1148,6 +1305,15 @@ fn catalog_poll(world: &mut World, mut logged: Local<Option<String>>, mut seen: 
 /// Keeps the crash copy in step with the document: a snapshot of the unsaved changes for the background
 /// writer, and no copy at all once nothing is unsaved.
 fn autosave(world: &mut World, mut seen: Local<Option<(u64, u64)>>, mut snapped: Local<Option<Instant>>, mut gave: Local<Option<Instant>>) {
+    // in shared editing the server keeps every change; a crash copy of the local copy would only offer
+    // stale work against the next map that comes
+    if collab::active(world) {
+        return;
+    }
+    // copies thrown by «Набросать» hang in the air until the fall ends: the crash copy waits for it
+    if world.get_resource::<drop::Dropping>().is_some_and(|d| d.active()) {
+        return;
+    }
     let Some(ed) = world.get_resource::<editor::Editor>() else { return };
     let now = (ed.revision, ed.doc.epoch);
     let mut file = None;
@@ -1188,7 +1354,7 @@ fn apply_visibility(
     ents: Res<Ents>,
     cam: Query<&Transform, (With<MainCam>, Without<EntRoot>)>,
     mut q: Query<(&EntRoot, &Transform, &mut Visibility), Without<WorldPart>>,
-    mut wq: Query<(&WorldPart, &mut Visibility), Without<EntRoot>>,
+    mut wq: Query<(&WorldPart, &mut Visibility, Option<&brushes::ZoneFaces>), Without<EntRoot>>,
 ) {
     *tick += 1;
     let fading = view.foliage_distance > 0.0;
@@ -1203,8 +1369,8 @@ fn apply_visibility(
             continue;
         }
         let layer = ents.layer.get(&root.id).copied().unwrap_or(Layer::Other);
-        let show = sel.ids.contains(&root.id)
-            || (!view.layers_off.contains(&layer)
+        let show = !ents.backstage.contains(&root.id) && sel.ids.contains(&root.id)
+            || (!ents.backstage.contains(&root.id) && !view.layers_off.contains(&layer)
                 && (!view.only_mine || ents.mine.contains(&root.id))
                 && !(fading && layer.is_foliage() && tf.translation.distance_squared(c.translation) > d2));
         if !show {
@@ -1215,8 +1381,9 @@ fn apply_visibility(
             *vis = want;
         }
     }
-    for (wp, mut vis) in &mut wq {
-        let want = if view.layers_off.contains(&wp.0) { Visibility::Hidden } else { Visibility::Inherited };
+    let quiet = view.zones_quiet();
+    for (wp, mut vis, zone) in &mut wq {
+        let want = if view.layers_off.contains(&wp.0) || (quiet && zone.is_some()) { Visibility::Hidden } else { Visibility::Inherited };
         if *vis != want {
             *vis = want;
         }

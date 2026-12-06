@@ -371,20 +371,23 @@ impl Groups {
         out
     }
 
-    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
-        let Some(f) = &self.file else { return Ok(()) };
+    pub fn text(&self, doc: &crate::doc::Doc) -> String {
         let groups: Vec<Value> = self
             .list
             .values()
             .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
             .collect();
-        crate::settings::write_atomic(f, &serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default())
+        serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default()
+    }
+
+    pub fn save(&self, doc: &crate::doc::Doc) -> Result<(), String> {
+        let Some(f) = &self.file else { return Ok(()) };
+        crate::settings::write_atomic(f, &self.text(doc))
     }
 }
 
 pub fn groups_file(doc_path: &std::path::Path) -> PathBuf {
-    let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    doc_path.with_file_name(format!(".{stem}.wfgroups.json"))
+    crate::doc::groups_file(doc_path)
 }
 
 /// Groups of this file whose members still exist as the same thing.
@@ -448,6 +451,9 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
         return Err(format!("группы не записаны: {e}"));
     }
     let n = g.list.len();
+    // kept with the document too: shared editing sends it like any other change
+    let text = g.text(&world.resource::<Editor>().doc);
+    world.resource_mut::<Editor>().doc.set_aside(crate::collab::server::GROUPS, Some(text));
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))
 }
@@ -457,11 +463,31 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
 #[derive(Resource, Default)]
 pub struct Clip {
     pub ents: Vec<Ent>,
+    /// The id each one had where it was copied: ends of ropes on them are remapped on paste.
+    pub src: Vec<u64>,
+    /// What each was copied from, as the history names it.
+    pub from: Vec<String>,
     /// Bottom centre of what was copied, Source.
     pub anchor: [f32; 3],
 }
 
 pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
+    // a rope goes whole: any node of it, or both its ends on what is copied
+    let ids: Vec<u64> = {
+        let doc = &world.resource::<Editor>().doc;
+        let things: std::collections::HashSet<u64> = ids.iter().copied().filter(|i| !doc.get(*i).is_some_and(crate::rope::is_node)).collect();
+        let mut all = ids.to_vec();
+        for r in crate::rope::ropes(doc) {
+            if r.ids.iter().any(|i| ids.contains(i)) {
+                all.extend(r.ids.iter().copied());
+            }
+        }
+        all.extend(crate::rope::going_with(doc, &things).0);
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|i| seen.insert(*i));
+        all
+    };
+    let ids = ids.as_slice();
     let ents = world.resource::<Ents>();
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
@@ -477,23 +503,45 @@ pub fn copy(world: &mut World, ids: &[u64]) -> ActionResult {
     let anchor = to_source(Vec3::new((lo.x + hi.x) * 0.5, lo.y, (lo.z + hi.z) * 0.5));
     let list: Vec<Ent> = ids.iter().map(|id| editor::clone_for_copy(&actions::get_ent(world, *id))).collect();
     let n = list.len();
-    world.insert_resource(Clip { ents: list, anchor });
+    let from = ids.iter().map(|id| crate::objhist::thing_name(&world.resource::<Editor>().doc, crate::objhist::Key::E(*id))).collect();
+    world.insert_resource(Clip { ents: list, src: ids.to_vec(), from, anchor });
+    crate::content::clip::mark_copy();
     Ok(json!({"copied": n, "anchor": anchor}))
 }
 
 pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
-    let clip = world.get_resource::<Clip>().filter(|c| !c.ents.is_empty()).map(|c| (c.ents.clone(), c.anchor)).ok_or("the clipboard is empty")?;
+    let clip = world.get_resource::<Clip>().filter(|c| !c.ents.is_empty()).map(|c| (c.ents.clone(), c.anchor, c.src.clone(), c.from.clone())).ok_or("the clipboard is empty")?;
     let d = [at[0] - clip.1[0], at[1] - clip.1[1], at[2] - clip.1[2]];
     let mut states = Vec::new();
     let mut ids = Vec::new();
-    for e in clip.0 {
+    let mut things = std::collections::HashMap::new();
+    for (k, e) in clip.0.into_iter().enumerate() {
         let mut e = e;
         let o = e.vec3("origin").unwrap_or([0.0; 3]);
         e.set("origin", fmt_vec3([o[0] + d[0], o[1] + d[1], o[2] + d[2]]));
         let id = world.resource_mut::<Editor>().doc.alloc_id();
         ids.push(id);
+        if let Some(src) = clip.2.get(k).filter(|_| !crate::rope::is_node(&e)) {
+            let name = e.get("targetname").map(str::to_string);
+            things.insert(*src, crate::rope::Copied { id, was: name.clone(), name });
+        }
         states.push((id, Some(e)));
     }
+    // pasted ropes are chains of their own, on the pasted things; a parent that is not on this map is let go
+    crate::rope::copied(&world.resource::<Editor>().doc, &mut states, &things);
+    {
+        let doc = &world.resource::<Editor>().doc;
+        let mut named: std::collections::HashSet<String> = doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(|n| n.to_ascii_lowercase())).collect();
+        named.extend(states.iter().filter_map(|(_, e)| e.as_ref().and_then(|e| e.get("targetname")).map(|n| n.to_ascii_lowercase())));
+        for (_, e) in states.iter_mut() {
+            if let Some(e) = e.as_mut().filter(|e| crate::rope::is_node(e)) {
+                if e.get("parentname").is_some_and(|p| !named.contains(&p.to_ascii_lowercase())) {
+                    e.remove("parentname");
+                }
+            }
+        }
+    }
+    crate::objhist::copied(ids.iter().zip(&clip.3).map(|(n, f)| (crate::objhist::Key::E(*n), f.clone())).collect::<Vec<_>>());
     let r = actions::edited(world, "Вставка", states)?;
     world.resource_mut::<Selection>().ids = ids.iter().copied().collect();
     Ok(r)

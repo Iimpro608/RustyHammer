@@ -4,14 +4,7 @@ use crate::doc::Ent;
 
 /// The Russian form of a noun after a number: 1 модель, 2 модели, 5 моделей, 21 модель, 11 моделей.
 pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let (d, h) = (n % 10, n % 100);
-    if d == 1 && h != 11 {
-        one
-    } else if (2..=4).contains(&d) && !(12..=14).contains(&h) {
-        few
-    } else {
-        many
-    }
+    crate::lang::plural(n, one, few, many)
 }
 
 /// A number for reading: at most `places` decimals, no trailing zeros, a decimal comma (12,5 · 3 · 0,25).
@@ -19,7 +12,7 @@ pub fn num(v: f64, places: usize) -> String {
     let s = format!("{v:.places$}");
     let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
     let s = if s == "-0" { "0".to_string() } else { s };
-    s.replace('.', ",")
+    if crate::lang::en() { s } else { s.replace('.', ",") }
 }
 
 /// A whole number with a no-break space between thousands: «16 384».
@@ -91,7 +84,36 @@ pub fn class_ru(class: &str) -> String {
         "func_areaportal" => "Портал видимости",
         "func_illusionary" => "Призрачный блок",
         "func_water_analog" => "Вода (блок)",
+        "func_button" => "Кнопка",
+        "func_rot_button" => "Рычаг",
+        "func_breakable" => "Разбиваемый блок",
+        "func_wall_toggle" => "Часть из блоков",
+        "func_rotating" => "Крутящаяся часть",
+        "func_reflective_glass" => "Зеркало",
+        "func_monitor" => "Экран с камеры",
+        "point_camera" => "Камера экрана",
+        "func_movelinear" => "Подвижная часть",
+        "trigger_multiple" | "trigger_once" => "Зона",
+        "trigger_hurt" => "Зона: урон",
+        "trigger_push" => "Зона: выталкивает",
+        "trigger_teleport" => "Зона: переносит",
+        "info_teleport_destination" => "Точка прибытия",
+        "logic_branch" => "Состояние: видно или спрятано",
+        "logic_relay" => "Цепочка действий",
+        "logic_auto" => "Запуск при загрузке карты",
+        "point_template" => "Образец для починки",
+        "math_counter" => "Счёт нажатий",
+        "item_healthkit" => "Аптечка",
+        "item_healthvial" => "Аптечка, малая",
+        "item_battery" => "Броня",
+        "item_healthcharger" => "Зарядник здоровья",
+        "item_suitcharger" => "Зарядник брони",
+        "point_message" => "Надпись в воздухе",
+        "game_text" => "Текст на экране",
         _ => {
+            if let Some((k, v)) = crate::things::variant_of(&c) {
+                return format!("{}: {v}", k.label);
+            }
             if let Some(r) = c.strip_prefix("trigger_") {
                 return format!("Триггер {r}");
             }
@@ -127,6 +149,17 @@ pub fn icon_of(class: &str, has_model: bool) -> Icon {
         "env_spark" => Icon::EntSpark,
         "env_cubemap" => Icon::EntCubemap,
         "info_particle_system" => Icon::EntParticles,
+        "item_healthkit" | "item_healthvial" => Icon::EntHealth,
+        "item_battery" => Icon::EntArmor,
+        "item_healthcharger" | "item_suitcharger" => Icon::EntCharger,
+        "trigger_teleport" | "info_teleport_destination" | "info_target_teleport" => Icon::EntTeleport,
+        "trigger_hurt" => Icon::EntHurt,
+        "trigger_push" => Icon::EntPush,
+        "point_message" => Icon::EntText,
+        "game_text" | "env_hudhint" | "env_message" => Icon::EntHint,
+        _ if c.starts_with("weapon_") => Icon::EntWeapon,
+        _ if c.starts_with("item_ammo") || c.starts_with("item_box_") || c == "item_rpg_round" => Icon::EntAmmo,
+        _ if c.starts_with("npc_") => Icon::EntNpc,
         _ if has_model => Icon::EntProp,
         _ => Icon::EntGeneric,
     }

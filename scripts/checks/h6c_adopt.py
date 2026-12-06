@@ -1,12 +1,11 @@
-"""«Считать стеной» on the sandbox test map: two plain boxes are added to the map copy. In «Править» a click
-on the thin one offers it as a wall and the button turns it into one (length along its long side, its
-long faces as outer and inner, the ground as base); undo brings the box back. The thick one is refused
-with the reason, and a click on the ground picks nothing.
+"""A plain block in «Править», on the sandbox test map with two plain boxes added: a click on a block that is no
+part of «Строить» does not make it one. It picks the block as «Выбор» does (the block is selected, its card has
+the ordinary size fields), the map and the undo list stay as they were. That holds for a thin box, a thick one
+and the ground alike; a height typed on the card then changes the block itself, still the same plain world
+block, in one undo step.
 usage: h6c_adopt.py [scale]"""
-import re, shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
+import os, re, sys, time
 from hlib import *
-from onground import stands
 
 scale = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 tag = 'h6c_' + scale.replace('.', '')
@@ -48,10 +47,6 @@ def info():
     return ed.house(op='info')
 
 
-def walls():
-    return [p for p in info()['parts'] if p['kind'] == 'wall']
-
-
 def px(*pts):
     return ed.house(op='screen', pts=[list(p) for p in pts])['px']
 
@@ -60,70 +55,70 @@ def click(p, frames=8):
     ed.inp({'move': p}, {'wait': 2}, {'click': 'left'}, frames=frames)
 
 
-def ctrl(k):
-    ed.inp({'key_down': 'Control'}, {'key': k}, {'key_up': 'Control'}, frames=8)
-
-
 def cam(pos, ang):
     ed.call(cmd='camera', pos=pos, ang=ang)
     ed.settle(8)
 
 
+def text_of(i):
+    ok, r = ed.try_call(cmd='brush', op='text', brush=i)
+    return r.get('text') if ok else None
+
+
+def to_edit():
+    ed.click('group:build') if ed.rect('tool:Стена') is None else None
+    ed.click('tool:Стена')
+    ed.click('seg:Править')
+
+
+def picked(name, sid, at, cpos, cang):
+    """Clicks block `sid` in «Править»: it is selected as by «Выбор», nothing written."""
+    to_edit()
+    cam(cpos, cang)
+    before = {k: text_of(k) for k in (90001, 90101)}
+    u0 = ed.call(cmd='status')['undo']
+    click(px(at)[0])
+    ed.settle(6)
+    sel = ed.call(cmd='brush', op='info')
+    i = info()
+    print(f'   {name}: selected {sel["ids"]}, build sel {i["sel"]}')
+    ok_sel = sel['ids'] == [sid] if sid else len(sel['ids']) == 1
+    check(ok_sel and i['sel'] is None, f'{name}: a click picks the block itself: {sel["ids"]}')
+    check(ed.rect('brush:width') is not None and ed.rect('brush:height') is not None, f'{name}: its card has the ordinary size fields')
+    check(ed.call(cmd='status')['undo'] == u0 and {k: text_of(k) for k in (90001, 90101)} == before and not [p for p in i['parts'] if p['kind'] == 'wall'],
+          f'{name}: nothing written, no wall made, no undo step')
+    ed.shot(f'{name}_picked')
+    return sel['ids']
+
+
 try:
     ed.wait_loaded()
     time.sleep(2)
-    ed.click('group:build') if ed.rect('tool:Стена') is None else None; ed.click('tool:Стена')
-    ed.click('seg:Править')
-    cam([0, -500, 200], [15, 90])
+    picked('thin', 90001, (0, 0, 60), [0, -500, 200], [15, 90])
+    picked('thick', 90101, (500, 400, 120), [500, -100, 300], [25, 90])
+    picked('ground', None, (1000, 1200, 0), [1000, 700, 300], [30, 90])
 
-    # 1. the thin box is offered as a wall
-    spot = px((0, 0, 60))[0]
-    click(spot)
-    pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90001 and pl['refused'] is None, f'the thin box is picked and can be a wall: {pl}')
-    ed.shot('1_plain')
-    ed.click('build:adopt', frames=10)
-    ed.settle(6)
-    w = walls()
-    check(len(w) == 1, f'it became one wall: {len(w)}')
-    if w:
-        w = w[0]
-        xs = sorted([w['a'][0], w['b'][0]])
-        check(xs == [-128, 128] and w['a'][1] == 6 and w['b'][1] == 6, f'a–b along its long side, through the middle: {w["a"]} {w["b"]}')
-        check(w['t'] == 12 and w['top'] == 120 and w['bottom'] == -16 and w['base'] == 0, f'thick 12, top 120, foot -16, base on the ground: t {w["t"]} {w["bottom"]}/{w["base"]}/{w["top"]}')
-        out_y = -1 if w['b'][0] > w['a'][0] else 1
-        want = [OUT, INN] if out_y < 0 else [INN, OUT]
-        check(w['mats'][:2] == want and w['mats'][2] == TOP, f'faces kept: {w["mats"]}')
-        check(info()['sel'] is not None and info()['sel']['ent'] == w['ent'], 'the new wall is picked for editing')
-    ed.shot('2_wall')
-    ctrl('z')
-    check(not walls(), f'undo takes the wall back: {len(walls())}')
-    click(spot)
-    pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90001, f'and the box is there again: {pl}')
-
-    # 2. the thick box is refused, with the reason on the card
-    cam([500, -100, 300], [25, 90])
-    click(px((500, 400, 120))[0])
-    pl = info()['plain']
-    check(pl is not None and pl['solid'] == 90101 and pl['refused'], f'the thick box is refused: {pl}')
-    ed.shot('3_refused')
-
-    # 3. the ground is not a candidate
-    cam([1500, 1500, 300], [20, 90])
-    click(px((1500, 2300, 0))[0])
-    check(info()['plain'] is None and info()['sel'] is None, f'a click on the ground picks nothing: {info()["plain"]}')
-
-    # 4. adopted and saved: the box is gone from the world, the wall is in the file
-    cam([0, -500, 200], [15, 90])
-    click(spot)
-    ed.click('build:adopt', frames=10)
-    ed.settle(6)
-    stands(ed, check, 'before saving')
-    ctrl('s')
+    # a height typed on the card changes the block itself, in one step; it stays a plain world block
+    picked('thin again', 90001, (0, 0, 60), [0, -500, 200], [15, 90])
+    u0 = ed.call(cmd='status')['undo']
+    r = ed.rect('brush:height')
+    ed.click_at((r[0] + r[2]) / 2, (r[1] + r[3]) / 2)
+    ed.inp({'key_down': 'Control'}, {'key': 'a'}, {'key_up': 'Control'}, {'text': '3'}, {'key': 'Enter'}, frames=10)
+    ed.settle(8)
+    ids = ed.call(cmd='brush', op='info')['ids']
+    t = text_of(ids[0]) if ids else None
+    zs = [float(x) for x in re.findall(r'\(\S+ \S+ (\S+)\)', t or '')]
+    print(f'   after the height field: ids {ids}, z {min(zs) if zs else None}..{max(zs) if zs else None}, undo {u0}→{ed.call(cmd="status")["undo"]}')
+    ed.shot('resized')
+    check(bool(zs) and ed.call(cmd='status')['undo'] == u0 + 1 and abs((max(zs) - min(zs)) - 3 / 0.01905) < 2, 'a height of 3 m typed on the card makes the block 3 m high in one step')
+    out = f'{W}/maps/{tag}_saved.vmf'
+    if os.path.exists(out):
+        os.remove(out)
+    ed.call(cmd='save', path=out)
     time.sleep(1)
-    txt = open(MAP, encoding='utf-8').read()
-    check(not re.search(r'"id" "90001"', txt) and 'rh_part' in txt and 'wall1' in txt, 'saved: the box gone, the wall recipe there')
+    txt = open(out, encoding='utf-8').read()
+    world = txt[:txt.find('\nentity')]
+    check('rh_part' not in txt and '"material" "' + OUT + '"' in world, 'saved: still a plain world block, no recipe')
 finally:
     ed.stop()
 print('FAILS', len(FAILS))

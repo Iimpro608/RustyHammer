@@ -69,7 +69,7 @@ impl Sampler {
     /// The fast view's light, with the moon and every light traced against world brushes instead of shadow maps.
     fn fast(&self, p: Vec3, n: Vec3) -> Vec3 {
         let ns = Vec3::new(n.x, -n.z, n.y);
-        let open = self.sky.as_ref().map(|s| s.open(p + n * 64.0)).unwrap_or(1.0);
+        let open = self.sky.as_ref().map(|s| s.open(p + n * 64.0, n.y)).unwrap_or(1.0);
         let o = p + n;
         let mut light = Vec3::ZERO;
         if let Some(s) = &self.sun {
@@ -114,7 +114,7 @@ impl Sampler {
         let c = feet + Vec3::Y * CHEST;
         let m = |d: f32| (d * 0.01905).round().max(1.0) as i64;
         let mut parts: Vec<String> = Vec::new();
-        let covered = self.sky.as_ref().is_some_and(|s| s.open(c) <= 0.0);
+        let covered = self.sky.as_ref().is_some_and(|s| s.open(c, 1.0) <= 0.0);
         if covered {
             parts.push("над головой крыша: луна и небо сюда не светят".into());
         } else if let Some(s) = &self.sun {
@@ -704,7 +704,7 @@ fn probe_label(mut contexts: bevy_egui::EguiContexts, mut c: ResMut<Check>, lit:
     let pl = s.player(p);
     c.last_probe = Some((sl, pl, s.exact()));
     let approx = if s.exact() { "" } else { " ≈" };
-    egui::Area::new(egui::Id::new("light_probe")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 18.0)).interactable(false).show(&ctx, |ui| {
+    egui::Area::new(egui::Id::new("light_probe")).order(egui::Order::Tooltip).fixed_pos(at + egui::vec2(18.0, 18.0)).constrain_to(theme::view_rect()).interactable(false).show(&ctx, |ui| {
         egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
             ui.label(format!("поверхность{approx} {sl:.4} · {}", words(sl)));
             match pl {

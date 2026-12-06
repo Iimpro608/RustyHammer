@@ -24,6 +24,31 @@ const MIN_SIDE: f64 = 64.0;
 const DEPTH: f64 = 64.0;
 /// Ground farther than this above or below the drag start is not the border's ground.
 const REACH: f64 = 1024.0;
+/// The same when the drag starts on a block, a roof or over nothing: new land there keeps the drag's height and
+/// neither replaces nor follows the ground below.
+const NEAR: f64 = 32.0;
+
+/// How far up or down from a drag started at `s` ground still counts as the ground drawn on.
+fn reach_at(world: &World, s: [f64; 3]) -> f64 {
+    let on_ground = world.get_resource::<crate::terrain::Terrain>().and_then(|t| t.height_at(s[0], s[1], s[2] + 8.0)).is_some_and(|z| (z - s[2]).abs() <= 8.0);
+    if on_ground { REACH } else { NEAR }
+}
+
+pub const OUTSIDE_SKY: &str = "Здесь за небом карты: новая земля оказалась бы снаружи, и карта не соберётся. Землю рядом с этой или отдельно кладёт «Добавить землю…» (на карточке земли или по {mouse:right} на земле) — небо вокруг неё вырастет само.";
+
+/// Why the rectangle cannot become ground spanning heights `zlo..zhi` (its backing brush included): some of it is
+/// outside every sky box the editor reads. A map whose sky the editor does not read is not judged.
+fn outside_sky(world: &World, r: [f64; 4], zlo: f64, zhi: f64) -> Option<String> {
+    let f = crate::bounds::find(&world.resource::<Editor>().doc, &mut crate::bounds::InfoCache::new());
+    if f.shells.is_empty() {
+        return None;
+    }
+    let inside = f.shells.iter().any(|s| r[0] >= s.lo[0] - 0.5 && r[2] <= s.hi[0] + 0.5 && r[1] >= s.lo[1] - 0.5 && r[3] <= s.hi[1] + 0.5 && zlo >= s.lo[2] - 0.5 && zhi <= s.hi[2] + 0.5);
+    (!inside).then(|| crate::cmds::fill(OUTSIDE_SKY))
+}
+
+/// The engine's coordinate limit: a cursor ray that meets the drag plane past it is near the horizon, not a place.
+const WORLD_LIMIT: f64 = 16384.0;
 /// GMod's dispinfo limit, as in limits.rs.
 const DISP_LIMIT: usize = 16_384;
 
@@ -41,12 +66,16 @@ pub struct TerrainDraw {
     pub overlap: Vec<[f64; 4]>,
     /// Released over ground: the question whether to give it the new shape.
     pub ask: Option<Ask>,
+    /// Height of the last point the cursor met: off the ground the drag goes on in its plane.
+    pub level: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ask {
     pub rect: [f64; 4],
     pub at: f64,
+    /// The height window of the drag that asked: the answer reshapes the same ground the question showed.
+    pub reach: f64,
     /// Some of the rectangle has no ground under it: nothing appears there.
     pub partly_empty: bool,
 }
@@ -65,63 +94,79 @@ fn cuts(lo: f64, hi: f64) -> Vec<f64> {
     (0..=n).map(|i| if i == n { hi } else { (lo + (hi - lo) * i as f64 / n as f64).round() }).collect()
 }
 
-fn snapped(world: &World, r: [f64; 4]) -> [f64; 4] {
+fn snapped(world: &World, r: [f64; 4], reach: f64) -> [f64; 4] {
     let v = world.resource::<ViewState>();
     let st = if v.snap { v.block_grid() as f64 } else { 1.0 };
     let q = |x: f64| (x / st).round() * st;
     let g = [q(r[0].min(r[2])), q(r[1].min(r[3])), q(r[0].max(r[2])), q(r[1].max(r[3]))];
-    edge_snap(world, g)
+    edge_snap(world, g, reach)
 }
 
-/// A side of the rectangle this close to the edge of ground beside it goes onto that edge: the new border then lies on
-/// the neighbour's border and takes its heights, with no strip of nothing between them.
+/// How near a side drawn through the control port must come to the edge of ground beside it to go onto it.
 const EDGE_SNAP: f64 = 64.0;
 
-fn edge_snap(world: &World, r: [f64; 4]) -> [f64; 4] {
-    let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return r };
+/// How near a side drawn by hand must come to the edge of ground beside it: a few pixels where it is drawn,
+/// none with Ctrl or with «Прилипать к соседним» off.
+fn hand_reach(world: &World, at: [f64; 3]) -> f64 {
+    let ctrl = world.get_resource::<ButtonInput<KeyCode>>().is_some_and(|k| k.pressed(KeyCode::ControlLeft) || k.pressed(KeyCode::ControlRight));
+    if !crate::stick::on(world, ctrl) {
+        return 0.0;
+    }
+    let p = Vec3::from_array(crate::scene::to_bevy32([at[0] as f32, at[1] as f32, at[2] as f32]));
+    crate::stick::reach_in(world, p).unwrap_or(0.0)
+}
+
+/// A side of the rectangle within `reach` of the edge of ground beside it goes onto that edge: the new border then
+/// lies on the neighbour's border and takes its heights, with no strip of nothing between them.
+fn edge_snap(world: &World, r: [f64; 4], reach: f64) -> [f64; 4] {
+    let Some(t) = world.get_resource::<crate::terrain::Terrain>().filter(|_| reach > 0.0) else { return r };
     let mut out = r;
+    let mut caught = Vec::new();
     // (side index, axis, the other axis' span)
     for (i, axis) in [(0usize, 0usize), (2, 0), (1, 1), (3, 1)] {
         let o = 1 - axis;
         let (lo, hi) = (r[o], r[o + 2]);
-        let mut best: Option<f64> = None;
+        let mut best: Option<(f64, [f64; 3], [f64; 3])> = None;
         for p in &t.patches {
             if p.normal[2] < 0.5 || p.hi[o] <= lo + 1.0 || p.lo[o] >= hi - 1.0 {
                 continue;
             }
             for e in [p.lo[axis], p.hi[axis]] {
                 let d = (e - r[i]).abs();
-                if d <= EDGE_SNAP && best.is_none_or(|b| d < (b - r[i]).abs()) {
-                    best = Some(e);
+                if d <= reach && best.is_none_or(|b| d < (b.0 - r[i]).abs()) {
+                    best = Some((e, p.lo, p.hi));
                 }
             }
         }
-        if let Some(e) = best {
+        if let Some((e, lo, hi)) = best {
             out[i] = e.round();
+            caught.push(crate::stick::Catch { axis, at: out[i], how: crate::stick::How::Flush, lo, hi });
         }
     }
     if out[2] - out[0] < MIN_SIDE || out[3] - out[1] < MIN_SIDE {
         return r;
     }
+    let z = caught.first().map_or(0.0, |c| c.hi[2]);
+    crate::stick::show(caught, [out[0], out[1], z], [out[2], out[3], z]);
     out
 }
 
 /// Parts of `r` where terrain already lies within REACH of `at`, one rectangle per patch. Sharing only an edge with
 /// a neighbour is not overlap.
-pub fn overlap(world: &World, r: [f64; 4], at: f64) -> Vec<[f64; 4]> {
+pub fn overlap(world: &World, r: [f64; 4], at: f64, reach: f64) -> Vec<[f64; 4]> {
     let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return vec![] };
     let mut out = Vec::new();
     for p in &t.patches {
         let o = [r[0].max(p.lo[0]), r[1].max(p.lo[1]), r[2].min(p.hi[0]), r[3].min(p.hi[1])];
-        if o[2] - o[0] < 1.0 || o[3] - o[1] < 1.0 || p.hi[2] < at - REACH || p.lo[2] > at + REACH || p.normal[2] < 0.5 {
+        if o[2] - o[0] < 1.0 || o[3] - o[1] < 1.0 || p.hi[2] < at - reach || p.lo[2] > at + reach || p.normal[2] < 0.5 {
             continue;
         }
         // the box can overlap where the surface does not (a slanted patch); ask the surface itself. Only the
         // uppermost terrain there counts: a cave floor or ceiling under a hole is not ground to sculpt.
         let near = (0..5).flat_map(|i| (0..5).map(move |j| (i, j))).any(|(i, j)| {
             let (x, y) = (o[0] + (o[2] - o[0]) * (0.1 + 0.2 * i as f64), o[1] + (o[3] - o[1]) * (0.1 + 0.2 * j as f64));
-            let Some(z) = p.height_at(x, y, at + REACH).filter(|z| (z - at).abs() <= REACH) else { return false };
-            t.height_at(x, y, at + REACH).is_none_or(|top| top <= z + 0.5)
+            let Some(z) = p.height_at(x, y, at + reach).filter(|z| (z - at).abs() <= reach) else { return false };
+            t.height_at(x, y, at + reach).is_none_or(|top| top <= z + 0.5)
         });
         if near {
             out.push(o);
@@ -189,18 +234,18 @@ fn ground_material(world: &World, r: [f64; 4], z: f64) -> String {
 
 /// Ground height on the rectangle's border at (x, y): the terrain on the line itself, else just outside it on the
 /// side (ox, oy), else the drag height.
-fn border_fn(world: &World, at: f64) -> impl Fn(f64, f64, f64, f64) -> f64 + '_ {
+fn border_fn(world: &World, at: f64, reach: f64) -> impl Fn(f64, f64, f64, f64) -> f64 + '_ {
     let b = world.resource::<Brushes>();
     let t = world.get_resource::<crate::terrain::Terrain>();
     let skip: HashSet<u64> = b.info.iter().filter(|(_, i)| i.geo.water).map(|(id, _)| *id).collect();
     move |x: f64, y: f64, ox: f64, oy: f64| -> f64 {
         // terrain on the border line itself: exact, so the new edge lies on the neighbour's edge
-        if let Some(z) = t.and_then(|t| t.height_at(x, y, at)).filter(|z| (z - at).abs() <= REACH) {
+        if let Some(z) = t.and_then(|t| t.height_at(x, y, at)).filter(|z| (z - at).abs() <= reach) {
             return z;
         }
         // else just outside the border (a brush, or no terrain there)
         for (dx, dy) in [(ox, oy), (-ox, -oy)] {
-            if let Some(z) = crate::water::ground_top(b, x + dx, y + dy, at + REACH, &skip).filter(|z| (z - at).abs() <= REACH) {
+            if let Some(z) = crate::water::ground_top(b, x + dx, y + dy, at + reach, &skip).filter(|z| (z - at).abs() <= reach) {
                 return z;
             }
         }
@@ -217,9 +262,9 @@ fn along_profile(xs: &[f64], v: &[f64], x: f64) -> f64 {
 }
 
 /// The Coons patch of the rectangle's border, for any point inside: what new land there would start as.
-fn coons(world: &World, r: [f64; 4], at: f64) -> impl Fn(f64, f64) -> f64 + use<> {
+fn coons(world: &World, r: [f64; 4], at: f64, reach: f64) -> impl Fn(f64, f64) -> f64 + use<> {
     let [x0, y0, x1, y1] = r;
-    let ground = border_fn(world, at);
+    let ground = border_fn(world, at, reach);
     let fine = |lo: f64, hi: f64| -> Vec<f64> {
         let n = ((hi - lo) / 8.0).ceil().max(1.0) as usize;
         (0..=n).map(|i| lo + (hi - lo) * i as f64 / n as f64).collect()
@@ -239,18 +284,18 @@ fn coons(world: &World, r: [f64; 4], at: f64) -> impl Fn(f64, f64) -> f64 + use<
 }
 
 /// Whether some of the rectangle has no ground near the drag height under it.
-fn partly_empty(world: &World, r: [f64; 4], at: f64) -> bool {
+fn partly_empty(world: &World, r: [f64; 4], at: f64, reach: f64) -> bool {
     let Some(t) = world.get_resource::<crate::terrain::Terrain>() else { return true };
     (0..9).flat_map(|i| (0..9).map(move |j| (i, j))).any(|(i, j)| {
         let (x, y) = (r[0] + (r[2] - r[0]) * (0.05 + 0.1125 * i as f64), r[1] + (r[3] - r[1]) * (0.05 + 0.1125 * j as f64));
-        t.height_at(x, y, at).is_none_or(|z| (z - at).abs() > REACH)
+        t.height_at(x, y, at).is_none_or(|z| (z - at).abs() > reach)
     })
 }
 
 /// The ground already inside `r` takes the shape new land would have there. Vertices on the border stay, so the
 /// edge meets the ground around it; only the uppermost ground near the drag height moves. One undo step.
-fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
-    let h = coons(world, r, at);
+fn refit(world: &mut World, r: [f64; 4], at: f64, reach: f64) -> ActionResult {
+    let h = coons(world, r, at, reach);
     let mut before: HashMap<usize, Vec<crate::brush::V3>> = HashMap::new();
     let mut moved = 0usize;
     let inside = |v: &crate::brush::V3| v[0] > r[0] + 0.5 && v[0] < r[2] - 0.5 && v[1] > r[1] + 0.5 && v[1] < r[3] - 0.5;
@@ -258,7 +303,7 @@ fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
         let list: Vec<usize> = (0..t.patches.len())
             .filter(|&i| {
                 let p = &t.patches[i];
-                p.normal[2] >= 0.5 && p.hi[0] > r[0] && p.lo[0] < r[2] && p.hi[1] > r[1] && p.lo[1] < r[3] && p.hi[2] >= at - REACH && p.lo[2] <= at + REACH
+                p.normal[2] >= 0.5 && p.hi[0] > r[0] && p.lo[0] < r[2] && p.hi[1] > r[1] && p.lo[1] < r[3] && p.hi[2] >= at - reach && p.lo[2] <= at + reach
             })
             .collect();
         // every goal from the ground as it is: a vertex moved first would cover its twin on the next patch
@@ -268,9 +313,9 @@ fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
                 .pos
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| inside(v) && (v[2] - at).abs() <= REACH)
+                .filter(|(_, v)| inside(v) && (v[2] - at).abs() <= reach)
                 // a cave floor under a hole in the ground is not this ground
-                .filter(|(_, v)| t.height_at(v[0], v[1], at + REACH).is_none_or(|top| top <= v[2] + 0.5))
+                .filter(|(_, v)| t.height_at(v[0], v[1], at + reach).is_none_or(|top| top <= v[2] + 0.5))
                 .filter_map(|(k, v)| {
                     let z = h(v[0], v[1]);
                     ((z - v[2]).abs() > 1e-6).then_some((k, z))
@@ -305,16 +350,26 @@ fn refit(world: &mut World, r: [f64; 4], at: f64) -> ActionResult {
     Ok(json!({"replaced": moved, "patches": touched.len(), "rect": r}))
 }
 
-fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool) -> ActionResult {
-    let [x0, y0, x1, y1] = snapped(world, rect);
+/// `rect` starts at the corner the drag started on, unless `reach` is given (the height window the drag had);
+/// `snap` is how near a side goes onto the edge of ground beside it. `replace` only reshapes ground already there.
+fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool, snap: f64, reach: Option<f64>) -> ActionResult {
+    let reach = reach.unwrap_or_else(|| reach_at(world, [rect[0], rect[1], at]));
+    let [x0, y0, x1, y1] = snapped(world, rect, snap);
     if x1 - x0 < MIN_SIDE || y1 - y0 < MIN_SIDE {
-        return Err(format!("слишком маленький прямоугольник: нужно хотя бы {MIN_SIDE}×{MIN_SIDE} ед."));
+        let m = crate::app::newmap::metres(MIN_SIDE);
+        return Err(format!("Слишком маленький прямоугольник: нужно хотя бы {m} × {m}."));
     }
-    if !overlap(world, [x0, y0, x1, y1], at).is_empty() {
+    if (x0.abs().max(x1.abs()).max(y0.abs()).max(y1.abs())) > WORLD_LIMIT {
+        return Err(crate::cmds::fill(OUTSIDE_SKY));
+    }
+    if !overlap(world, [x0, y0, x1, y1], at, reach).is_empty() {
         if !replace {
             return Err(OVERLAP.into());
         }
-        return refit(world, [x0, y0, x1, y1], at);
+        return refit(world, [x0, y0, x1, y1], at, reach);
+    }
+    if replace {
+        return Err("Земли здесь больше нет — заменять нечего. Протяните прямоугольник заново.".into());
     }
     let power = world.resource::<DispUi>().power;
     let seg = 1usize << power;
@@ -333,7 +388,7 @@ fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool) -> ActionRe
         v
     };
     let (xs, ys) = (along(&cx), along(&cy));
-    let ground = border_fn(world, at);
+    let ground = border_fn(world, at, reach);
     let e = 0.25;
     let south: Vec<f64> = xs.iter().map(|&x| ground(x, y0, 0.0, -e)).collect();
     let north: Vec<f64> = xs.iter().map(|&x| ground(x, y1, 0.0, e)).collect();
@@ -345,13 +400,17 @@ fn create(world: &mut World, rect: [f64; 4], at: f64, replace: bool) -> ActionRe
         (1.0 - v) * south[i] + v * north[i] + (1.0 - u) * west[j] + u * east[j]
             - ((1.0 - u) * (1.0 - v) * south[0] + u * (1.0 - v) * south[nx] + (1.0 - u) * v * north[0] + u * v * north[nx])
     };
-    let mut low = f64::MAX;
+    let (mut low, mut high) = (f64::MAX, f64::MIN);
     for i in 0..=nx {
         for j in 0..=ny {
             low = low.min(h(i, j));
+            high = high.max(h(i, j));
         }
     }
     let top = low.floor();
+    if let Some(why) = outside_sky(world, [x0, y0, x1, y1], top - DEPTH, high) {
+        return Err(why);
+    }
     let mat = ground_material(world, [x0, y0, x1, y1], at);
     let mut solids = Vec::new();
     for (a, wx) in cx.windows(2).enumerate() {
@@ -397,7 +456,9 @@ pub fn op(world: &mut World, r: &DispReq) -> ActionResult {
         "new" | "replace" => {
             let rect = r.rect.ok_or("rect")?;
             let at = r.at.ok_or("at: the height the drag started on")?;
-            let res = create(world, rect, at, r.op == "replace");
+            // a replacement confirms the rectangle the question showed, already snapped
+            let asked = if r.op == "replace" { world.resource::<TerrainDraw>().ask.filter(|a| a.rect == rect && a.at == at).map(|a| a.reach) } else { None };
+            let res = create(world, rect, at, r.op == "replace", if r.op == "replace" { 0.0 } else { EDGE_SNAP }, asked);
             if r.op == "replace" {
                 let mut d = world.resource_mut::<TerrainDraw>();
                 d.ask = None;
@@ -435,7 +496,20 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         (Some(r), false) => world.resource::<Editor>().world_bvh.ray(r.origin, *r.direction, 1e7).map(|h| to_source(r.origin + *r.direction * h.t)),
         _ => None,
     };
-    let at = hit.map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]);
+    let mut at = hit.map(|p| [p[0] as f64, p[1] as f64, p[2] as f64]);
+    if let Some(p) = at {
+        world.resource_mut::<TerrainDraw>().level = Some(p[2]);
+    } else if let Some(r) = ray.filter(|_| !over_ui) {
+        // past the ground's edge the cursor meets nothing: it goes on in the plane of the last height under it
+        let level = world.resource::<TerrainDraw>().level.or_else(|| world.get_resource::<crate::terrain::Terrain>().and_then(|t| t.patches.iter().map(|p| p.hi[2]).reduce(f64::max))).unwrap_or(0.0);
+        let plane = Vec3::from_array(to_bevy32([0.0, 0.0, level as f32]));
+        if let Some(t) = r.intersect_plane(plane, InfinitePlane3d::new(Vec3::Y)) {
+            let p = to_source(r.get_point(t));
+            if p[0].abs().max(p[1].abs()) as f64 <= WORLD_LIMIT {
+                at = Some([p[0] as f64, p[1] as f64, level]);
+            }
+        }
+    }
     if world.resource::<TerrainDraw>().start.is_none() {
         let mut d = world.resource_mut::<TerrainDraw>();
         d.cur = at;
@@ -446,15 +520,16 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
                 d.overlap.clear();
             }
             d.start = at;
+            d.last = at.is_none().then(|| "Здесь нет места для земли: наведите на землю, на блок или рядом с землёй, а не в небо.".to_string());
         }
         return true;
     }
     if pressed {
         if let Some(p) = at {
             let s = world.resource::<TerrainDraw>().start.unwrap_or(p);
-            let r = snapped(world, [s[0], s[1], p[0], p[1]]);
+            let r = snapped(world, [s[0], s[1], p[0], p[1]], hand_reach(world, p));
             let changed = world.resource::<TerrainDraw>().rect != Some(r);
-            let o = if changed { Some(overlap(world, r, s[2])) } else { None };
+            let o = if changed { Some(overlap(world, r, s[2], reach_at(world, s))) } else { None };
             let mut d = world.resource_mut::<TerrainDraw>();
             d.cur = at;
             d.rect = Some(r);
@@ -471,17 +546,19 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         (d.start.take(), d.cur)
     };
     if let (Some(s), Some(c)) = (s, c) {
-        match create(world, [s[0], s[1], c[0], c[1]], s[2], false) {
+        let reach = hand_reach(world, c);
+        match create(world, [s[0], s[1], c[0], c[1]], s[2], false, reach, None) {
             Ok(_) => world.resource_mut::<TerrainDraw>().armed = false,
             Err(e) if e == OVERLAP => {
                 // the rectangle and its red part stay drawn while the question is up
-                let r = snapped(world, [s[0], s[1], c[0], c[1]]);
-                let o = overlap(world, r, s[2]);
-                let empty = partly_empty(world, r, s[2]);
+                let r = snapped(world, [s[0], s[1], c[0], c[1]], reach);
+                let near = reach_at(world, s);
+                let o = overlap(world, r, s[2], near);
+                let empty = partly_empty(world, r, s[2], near);
                 let mut d = world.resource_mut::<TerrainDraw>();
                 d.rect = Some(r);
                 d.overlap = o;
-                d.ask = Some(Ask { rect: r, at: s[2], partly_empty: empty });
+                d.ask = Some(Ask { rect: r, at: s[2], reach: near, partly_empty: empty });
                 d.last = None;
             }
             Err(e) => world.resource_mut::<TerrainDraw>().last = Some(e),
@@ -537,12 +614,12 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
     if !d.armed {
         return;
     }
-    let pos = view.map_or(egui::pos2(120.0, 60.0), |r| egui::pos2(r.center().x - 210.0, r.top() + 12.0));
+    let (pos, w) = theme::over_view(view, 420.0);
     egui::Area::new(egui::Id::new("terrain_new")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
-            ui.set_width(420.0);
+            ui.set_width(w);
             ui.label(egui::RichText::new("Новый рельеф").strong());
-            ui.label(theme::dim("Протяните прямоугольник по земле. Края встанут вровень с землёй вокруг, середина — плавно между ними; дальше лепите кистью «Рельеф»."));
+            ui.label(theme::dim(crate::cmds::fill("Зажмите {mouse:left} и протяните прямоугольник по земле. Края встанут вровень с землёй вокруг, середина — плавно между ними; дальше лепите кистью «Рельеф».")));
             ui.horizontal(|ui| {
                 ui.label(theme::dim("Густота"));
                 for (p, label) in [(2, "5×5"), (3, "9×9"), (4, "17×17")] {
@@ -556,9 +633,9 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
             if let Some(a) = d.ask {
                 let r = ui.label(egui::RichText::new("Здесь уже есть земля (красное). Заменить её?").color(theme::WARN).strong());
                 theme::mark(ui.ctx(), "terrain_new:ask", r.rect);
-                ui.label(theme::dim("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — Ctrl+Z."));
+                ui.label(theme::dim(crate::cmds::fill("Земля в прямоугольнике станет новой: края — вровень с землёй вокруг, середина — плавно между ними. Краска и вещи на земле останутся. Вернуть — {key:edit.undo}.")));
                 if a.partly_empty {
-                    let r = ui.label(theme::dim("Где земли нет, ничего не появится: там протяните прямоугольник отдельно."));
+                    let r = ui.label(theme::dim(crate::cmds::fill("Где земли нет, ничего не появится: там зажмите {mouse:left} и протяните прямоугольник отдельно.")));
                     theme::mark(ui.ctx(), "terrain_new:partly_empty", r.rect);
                 }
                 ui.horizontal(|ui| {
@@ -599,7 +676,8 @@ pub fn overlay(ctx: &egui::Context, d: &mut TerrainDraw, power: u32, actions: &m
                 theme::mark(ui.ctx(), "terrain_new:estimate", r.rect);
             }
             if let Some(e) = d.last.as_ref().filter(|e| e.parse::<u64>().is_err()) {
-                ui.label(egui::RichText::new(e).color(theme::WARN));
+                let r = ui.add(egui::Label::new(egui::RichText::new(e).color(theme::WARN)).wrap());
+                theme::mark(ui.ctx(), "terrain_new:why", r.rect);
             }
             let b = ui.button("Отмена (Esc)");
             theme::mark(ui.ctx(), "terrain_new:cancel", b.rect);

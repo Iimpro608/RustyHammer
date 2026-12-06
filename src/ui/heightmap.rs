@@ -165,13 +165,14 @@ pub fn system(
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = true;
     let st = &mut *st;
-    egui::Window::new("Рельеф из карты высот")
+    let win = egui::Window::new("Рельеф из карты высот")
         .id(egui::Id::new("heightmap_window"))
         .constrain_to(theme::work_rect())
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0))
+        .default_pos(theme::work_rect().left_top() + vec2(24.0, 24.0));
+    theme::fit_window(&ctx, win, egui::Id::new("heightmap_window"))
         .show(&ctx, |ui| {
             let work_h = theme::work_rect().height();
             let tight = work_h < 720.0;
@@ -253,7 +254,7 @@ pub fn system(
                 }
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     *height_drag = None;
-                    actions.push(Action::Heightmap(HeightmapReq { op: "set".into(), height: Some((v / 16.0).round() * 16.0), ..Default::default() }));
+                    actions.push(Action::Heightmap(HeightmapReq { op: "set".into(), height: Some(v.round()), ..Default::default() }));
                 }
             });
 

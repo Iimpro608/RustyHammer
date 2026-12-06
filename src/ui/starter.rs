@@ -65,12 +65,15 @@ struct TileDef {
     sub: &'static str,
 }
 
+/// The tile row's width the title and both header buttons need side by side (Russian and English alike).
+const HEAD_W: f32 = 420.0;
+
 const TILES: [TileDef; 5] = [
     TileDef { key: "terrain", icon: Icon::ToolTerrain, title: "Слепить рельеф", sub: "холмы, ямы, дороги" },
     TileDef { key: "water", icon: Icon::KindWater, title: "Налить воду", sub: "пруд или озеро" },
-    TileDef { key: "forest", icon: Icon::Scatter, title: "Посадить лес", sub: "кисть «Растения»" },
+    TileDef { key: "forest", icon: Icon::Foliage, title: "Посадить лес", sub: "кисть «Растения»" },
     TileDef { key: "house", icon: Icon::BuildRoom, title: "Построить дом", sub: "стены и комната" },
-    TileDef { key: "sky", icon: Icon::Sky, title: "Настроить небо и туман", sub: "окно «Мир»" },
+    TileDef { key: "sky", icon: Icon::World, title: "Настроить небо и туман", sub: "окно «Мир»" },
 ];
 
 /// Lines centred on the tile.
@@ -104,7 +107,8 @@ pub fn system(
         st.empty = is_empty(&ed.doc);
     }
     let path = ed.doc.path.clone();
-    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || u.extra.tour.is_some() || world.is_some_and(|w| w.open) || crate::bounds::is_open() || crate::leak::shown() || hm.open || lessons.active();
+    // an open tool column needs the height the tiles take: they come back when it closes
+    let busy = !matches!(u.tool, Tool::Move | Tool::Select) || u.tg.open.is_some() || !sel.ids.is_empty() || water.is_some_and(|w| w.armed) || ground.is_some_and(|g| g.armed) || world.is_some_and(|w| w.open) || crate::bounds::is_open() || crate::leak::shown() || hm.open || lessons.active();
     if !st.empty || busy || st.closed.contains(&path) {
         return Ok(());
     }
@@ -114,38 +118,62 @@ pub fn system(
         return Ok(());
     }
     let gap = 10.0;
-    let tw = ((view.width() - 72.0 - gap * 4.0) / 5.0).clamp(96.0, 156.0);
+    // a narrow view (a large interface on a small screen) takes the tiles in two or three rows
+    let fit = |n: f32| (view.width() - 72.0 - gap * (n - 1.0)) / n;
+    let cols = (2..=5).rev().find(|&n| fit(n as f32) >= 96.0).unwrap_or(2);
+    let tw = fit(cols as f32).clamp(96.0, 156.0);
     // the tallest title decides the tiles' height; on narrow tiles the second line stays out
     let with_sub = tw >= 130.0;
     let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
     let mut pick: Option<&'static str> = None;
     let mut close = false;
     let mut learn = false;
-    egui::Area::new(egui::Id::new("starter_tiles"))
+    let id = egui::Id::new("starter_tiles");
+    // a view too short for them (a large interface in a small window) would push them onto the top bar: they
+    // wait for a taller one, «Обучение» stays on the bar meanwhile
+    // the height they had in this many columns, so a wider view with fewer rows brings them back
+    let tall = egui::Id::new("starter_tiles_h");
+    if ctx.data(|d| d.get_temp::<(usize, f32)>(tall)).is_some_and(|(c, h)| c == cols && h > view.height() - 30.0) {
+        return Ok(());
+    }
+    let seen_before = ctx.memory(|m| m.area_rect(id)).is_some();
+    let shown = egui::Area::new(id)
         .order(egui::Order::Middle)
         .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(egui::pos2(view.center().x, view.bottom() - 20.0))
+        .constrain_to(view)
         .show(&ctx, |ui| {
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
-                let row_w = tw * 5.0 + gap * 4.0;
+                let row_w = tw * cols as f32 + gap * (cols - 1) as f32;
                 ui.set_max_width(row_w);
                 let th = 62.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
-                ui.horizontal(|ui| {
-                    ui.set_width(row_w);
+                let buttons = |ui: &mut egui::Ui, close: &mut bool, learn: &mut bool| {
+                    let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
+                    theme::mark(ui.ctx(), "starter:close", r.rect);
+                    *close = r.clicked();
+                    ui.add_space(8.0);
+                    let r = ui.button(egui::RichText::new("Учиться по шагам…").size(13.5)).on_hover_text("Урок на этой карте: дом, блоки, земля, свет и другое");
+                    theme::mark(ui.ctx(), "starter:lessons", r.rect);
+                    *learn = r.clicked();
+                };
+                // two tile columns leave no room for the title and both buttons on one line: the buttons go under it
+                if row_w < HEAD_W {
                     ui.label(egui::RichText::new("С чего начать").size(17.0).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
-                        theme::mark(ui.ctx(), "starter:close", r.rect);
-                        close = r.clicked();
-                        ui.add_space(8.0);
-                        let r = ui.button(egui::RichText::new("Учиться по шагам…").size(13.5)).on_hover_text("Урок на этой карте: дом, мини-замок, сцена на природе или блоки с нуля");
-                        theme::mark(ui.ctx(), "starter:lessons", r.rect);
-                        learn = r.clicked();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.set_width(row_w);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui, &mut close, &mut learn));
                     });
-                });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.set_width(row_w);
+                        ui.label(egui::RichText::new("С чего начать").size(17.0).color(TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui, &mut close, &mut learn));
+                    });
+                }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                     for t in &TILES {
                         let (rect, r) = ui.allocate_exact_size(egui::vec2(tw, th), egui::Sense::click());
                         theme::mark(ui.ctx(), format!("starter:{}", t.key), rect);
@@ -173,6 +201,11 @@ pub fn system(
                 });
             });
         });
+    theme::mark(&ctx, "starter:panel", shown.response.rect);
+    // not from the first frame an area shows: egui lays it out once unseen, at no width
+    if seen_before {
+        ctx.data_mut(|d| d.insert_temp(tall, (cols, shown.response.rect.height())));
+    }
     if close {
         st.closed.insert(path);
     }

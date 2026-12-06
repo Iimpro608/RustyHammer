@@ -817,17 +817,14 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
     if v.faces == 0 {
         return;
     }
-    ui.add_space(8.0);
-    theme::section(ui, "Рельеф");
+    use crate::ui::prop;
+    prop::section(ui, "Рельеф");
     if v.ready > 0 {
-        ui.horizontal(|ui| {
-            ui.label(theme::dim("Густота"));
-            for (p, label, tip) in [(2, "5×5", "Грубо: точка через ¼ стороны"), (3, "9×9", "Средне, как у земли карты"), (4, "17×17", "Мелко: для крутых мест")] {
-                let r = ui.selectable_label(power == p, label).on_hover_text(tip);
-                theme::mark(ui.ctx(), format!("disp:power{p}"), r.rect);
-                if r.clicked() {
-                    actions.push(Action::Disp(DispReq { op: "power".into(), power: Some(p), ..Default::default() }));
-                }
+        prop::row(ui, "Густота", "Сколько точек у рельефа на грани", |ui| {
+            let opts = [(2, "5×5", "Грубо: точка через ¼ стороны"), (3, "9×9", "Средне, как у земли карты"), (4, "17×17", "Мелко: для крутых мест")];
+            let cells: Vec<prop::Cell> = opts.iter().map(|(p, l, t)| prop::Cell::new(*l, format!("disp:power{p}")).tip(*t)).collect();
+            if let Some(k) = prop::choice(ui, "disp_power", &cells, opts.iter().position(|o| o.0 == power)) {
+                actions.push(Action::Disp(DispReq { op: "power".into(), power: Some(opts[k].0), ..Default::default() }));
             }
         });
         let label = if v.tiles > v.ready { format!("Сделать рельефом ({} квадрата по ≤{} ед.)", v.tiles, TILE as i64) } else { "Сделать рельефом".to_string() };
@@ -838,13 +835,13 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
         }
     }
     if v.displaced > 0 {
-        ui.horizontal(|ui| {
+        prop::buttons(ui, |ui| {
             let s = ui.button("Сшить").on_hover_text("Края выбранного рельефа встанут вровень с соседним: щели и ступеньки на стыках закроются");
             theme::mark(ui.ctx(), "disp:sew", s.rect);
             if s.clicked() {
                 actions.push(Action::Disp(DispReq { op: "sew".into(), ..Default::default() }));
             }
-            let r = ui.button("Убрать рельеф").on_hover_text("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт (Ctrl+Z вернёт)");
+            let r = ui.button("Убрать рельеф").on_hover_text(crate::cmds::fill("Грань снова станет плоской стороной блока; вылепленное на ней пропадёт ({key:edit.undo} вернёт)"));
             theme::mark(ui.ctx(), "disp:remove", r.rect);
             if r.clicked() {
                 actions.push(Action::Disp(DispReq { op: "remove".into(), ..Default::default() }));
@@ -852,7 +849,7 @@ pub fn card(ui: &mut egui::Ui, actions: &mut Actions) {
         });
     }
     for why in &v.refusals {
-        ui.label(egui::RichText::new(why).color(theme::WARN));
+        prop::warn(ui, why.as_str());
     }
 }
 

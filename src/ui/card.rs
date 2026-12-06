@@ -7,6 +7,7 @@ use bevy_egui::egui::{self, Color32, Rect, Sense, TextureId, vec2};
 use super::theme::{self, ACCENT, ACCENT_BG, SURFACE, SURFACE_HI, TEXT, TEXT_DIM, WARN};
 use super::{NumEdit, Tab, Tool, UiState, light_reach};
 use crate::actions::{Action, Actions, TfItem};
+use crate::cmds::{self, Cmd};
 use crate::assets::Lib;
 use crate::catalog::Catalog;
 use crate::doc::Ent;
@@ -42,10 +43,12 @@ pub struct CardUi {
     /// Keys over a selection of several: key, the shared value or `None` when they differ, how many have it.
     /// Shared keys of the selection: revision, the ids they were read from, rows.
     multi_kv: Option<(u64, Vec<u64>, Vec<(String, Option<String>, usize)>)>,
-    multi_edit: HashMap<String, String>,
     nudge: [f32; 3],
     turn: f32,
     size: f32,
+    /// «Материалы модели»: a small picture of a material, and whether it was made for brushes.
+    mat_pics: HashMap<String, Option<egui::TextureHandle>>,
+    mat_brush: HashMap<String, bool>,
 }
 
 fn set_kv(actions: &mut Actions, pairs: &[(&str, String)]) {
@@ -58,6 +61,18 @@ fn set_kv(actions: &mut Actions, pairs: &[(&str, String)]) {
 
 fn num(e: &Ent, k: &str) -> Option<f32> {
     e.get(k).and_then(|v| v.trim().parse::<f32>().ok())
+}
+
+/// The keys of thing `id` set, whatever is selected when it runs.
+fn set_for(id: u64, pairs: &[(&str, String)]) -> Action {
+    let kv = pairs.iter().map(|(k, v)| ((*k).to_string(), serde_json::Value::String(v.clone()))).collect();
+    Action::Set { ids: Some(vec![id]), model: None, skin: None, class: None, kv: Some(kv) }
+}
+
+/// A number of thing `id` on the card: dragged as `dv`, or typed into the editor's own text (see `typing`)
+/// and written by `write` whatever comes next. The caller writes a drag when it ends.
+fn typed_num(ui: &mut egui::Ui, id: u64, key: &str, dv: egui::DragValue<'_>, shown: f64, decimals: usize, suffix: &'static str, write: impl FnOnce(f64) -> Option<Action> + Send + 'static) -> super::typing::Typed {
+    super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("card_num", key, id)), dv, || super::typing::comma(shown, decimals, suffix), super::typing::parse_comma(suffix), write)
 }
 
 fn committed(r: &egui::Response) -> bool {
@@ -100,14 +115,27 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
         ui.label(theme::faint("Свойства выбранной вещи — после Esc или в «Выбор»."));
         return;
     }
+    if sel.ids.is_empty() && crate::groundsel::card(ui, &u.icons, actions, &mut u.extra.cmds, c.lib.map(|l| &l.vfs)) {
+        return;
+    }
     if let (true, Some(b)) = (sel.ids.is_empty(), c.brush.filter(|b| b.count > 0)) {
         egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
             theme::mark(ui.ctx(), "card:view", ui.clip_rect());
-            let first = super::mech::brush_first(ui, u, actions, ed, b);
+            // the mechanism card first: its zones switch what they do; the game's own keys of other brush things
+            // go above the block card and leave the mechanism and set blocks under it
+            let first = super::mech::brush_first(ui, u, actions, ed, b) || super::things::brush_first(ui, u, actions, ed, b);
+            if !first {
+                super::things::brush_other(ui, u, actions, ed, b, false);
+            }
             u.brush_card = Some(crate::brushes::card(ui, &u.icons, actions, b, u.simple));
             if !first {
+                super::things::brush_other(ui, u, actions, ed, b, true);
+            }
+            // a road is ground to drive on: doors and invisible walls make no sense for it
+            if !first && b.road.is_none() {
                 super::mech::brush_block(ui, u, actions, ed, b);
             }
+            crate::objhist::card_section(ui, &mut u.hist, &u.icons, actions);
         });
         return;
     }
@@ -117,6 +145,19 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
     }
     egui::ScrollArea::vertical().id_salt("card").auto_shrink([false, false]).show(ui, |ui| {
         theme::mark(ui.ctx(), "card:view", ui.clip_rect());
+        if let Some(r) = crate::rope::selected(&ed.doc, &sel.ids) {
+            super::rope::card(ui, u, actions, &r);
+            return;
+        }
+        if let Some(v) = crate::screen::camera_view(ed, &sel.ids) {
+            crate::screen::camera_card(ui, &u.icons, actions, &v);
+            // «Полный»: the camera's keys of the game too (name, fog…)
+            if let (false, Some(e)) = (u.simple, ed.doc.get(v.camera.id)) {
+                theme::rule(ui);
+                single(ui, u, actions, ed, v.camera.id, e, c);
+            }
+            return;
+        }
         if sel.ids.len() > 1 {
             multi(ui, u, actions, ed, &c);
             return;
@@ -138,9 +179,9 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
         icons::paint(ui.painter(), r, Icon::Select, theme::TEXT_FAINT, &u.icons);
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Ничего не выбрано").color(TEXT_DIM).size(15.0));
-        ui.label(theme::faint("щелчок по вещи или значку на карте"));
+        ui.label(theme::faint(crate::cmds::fill("{mouse:left} по вещи или значку на карте — выбрать")));
         if !clip.ents.is_empty() {
-            ui.label(theme::faint(format!("в буфере {} — Ctrl+V у курсора", clip.ents.len())));
+            ui.label(theme::faint(format!("в буфере {} — {} у курсора", clip.ents.len(), cmds::kt(Cmd::Paste))));
         }
     });
 }
@@ -148,7 +189,7 @@ fn empty(ui: &mut egui::Ui, u: &UiState, clip: &tools::Clip) {
 /// The light tool's settings over the side panel: kind, brightness, warmth, reach.
 pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
     use crate::lamp::{info, warmth_color, KINDS};
-    theme::section(ui, "Новый источник света");
+    super::prop::title(ui, "Новый источник света");
     // two by two, so the longest name fits on one line at any panel width
     let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
     egui::Grid::new("lamp_kinds").spacing(vec2(6.0, 6.0)).show(ui, |ui| {
@@ -167,33 +208,39 @@ pub(super) fn new_light(ui: &mut egui::Ui, u: &mut UiState) {
             let ir = egui::Rect::from_center_size(r.center_top() + vec2(0.0, 24.0), vec2(28.0, 28.0));
             icons::paint(p, ir, k.icon, Color32::from_rgb(col[0], col[1], col[2]), &u.icons);
             p.text(r.center_bottom() - vec2(0.0, 6.0), egui::Align2::CENTER_BOTTOM, k.label, egui::FontId::proportional(12.0), if on { theme::TEXT } else { TEXT_DIM });
-            let resp = resp.on_hover_text(k.hint);
+            let resp = resp.on_hover_text(crate::cmds::fill(k.hint));
             theme::mark(ui.ctx(), format!("lamp:kind:{}", k.key), resp.rect);
             if resp.clicked() {
                 u.lamp.pick(k.kind);
             }
         }
     });
-    ui.label(theme::faint(info(u.lamp.kind).hint));
-    let mut pct = (u.lamp.power * 100.0).round();
-    let r = ui.add(egui::Slider::new(&mut pct, 10.0..=300.0).step_by(5.0).suffix(" %").text("Яркость"));
-    theme::mark(ui.ctx(), "lamp:power", r.rect);
-    u.lamp.power = pct / 100.0;
-    ui.horizontal(|ui| {
-        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false).text("Теплота"));
-        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
-        let c = u.lamp.color();
-        let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
-        ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
-        ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+    super::prop::note(ui, info(u.lamp.kind).hint);
+    super::prop::section(ui, "Свет");
+    super::prop::row(ui, "Яркость", "", |ui| {
+        let mut pct = (u.lamp.power * 100.0).round();
+        super::prop::slider(ui, "lamp:power", &mut pct, 10.0..=300.0, 5.0, " %");
+        u.lamp.power = pct / 100.0;
     });
-    let r = ui.add(egui::Slider::new(&mut u.lamp.reach_m, 2.0..=30.0).step_by(0.5).suffix(" м").text("Дальность"));
-    theme::mark(ui.ctx(), "lamp:reach", r.rect);
-    ui.label(theme::faint(if u.lamp.kind == crate::lamp::Kind::Window {
-        "Щелчок по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
+    super::prop::row(ui, "Теплота", "От холодного лунного до тёплого, как огонь", |ui| {
+        ui.spacing_mut().slider_width = ui.available_width();
+        let r = ui.add(egui::Slider::new(&mut u.lamp.warmth, 0.0..=1.0).show_value(false));
+        theme::mark(ui.ctx(), "lamp:warmth", r.rect);
+        ui.horizontal(|ui| {
+            let c = u.lamp.color();
+            let (sw, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+            ui.painter().rect_filled(sw, 3.0, Color32::from_rgb(c[0], c[1], c[2]));
+            ui.label(theme::faint(if u.lamp.warmth < 0.35 { "холодный, как луна" } else if u.lamp.warmth < 0.65 { "белый" } else { "тёплый, как огонь" }));
+        });
+    });
+    super::prop::row(ui, "Дальность", "Докуда достаёт свет", |ui| {
+        super::prop::slider(ui, "lamp:reach", &mut u.lamp.reach_m, 2.0..=30.0, 0.5, " м");
+    });
+    super::prop::note(ui, if u.lamp.kind == crate::lamp::Kind::Window {
+        "Нажмите {mouse:left} по стене изнутри у окна — свет пойдёт в комнату. Шар у курсора — докуда достанет свет"
     } else {
-        "Щелчок по земле или полу ставит источник. Шар у курсора — докуда достанет свет"
-    }));
+        "Нажмите {mouse:left} по земле или полу — там встанет источник. Шар у курсора — докуда достанет свет"
+    });
 }
 
 /// Action buttons for any selection; rare ones sit under «Ещё».
@@ -204,24 +251,34 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
     let mut replace = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str| {
-            let r = theme::chip(ui, set, Some(icon), text, None, false).on_hover_text(tip);
+        let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, c: Option<Cmd>| {
+            let cap = c.and_then(super::keycap::cap);
+            let r = theme::chip_key(ui, set, Some(icon), text, None, false, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)") {
+        if b(ui, Icon::Focus, "Показать", &cmds::fill("Подлететь камерой ({key:sel.focus})"), Some(Cmd::Focus)) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)") {
+        if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), Some(Cmd::Ground)) {
             actions.push(Action::Ground { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D)") {
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, None) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
+        }
+        if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate})"), Some(Cmd::Duplicate)) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место") {
+        if b(ui, Icon::PrefabSave, "Сохранить как заготовку", "Такую же вещь потом ставят из каталога («Мои заготовки») в любом месте и на другой карте", None) {
+            u.prefab.ask = Some(String::new());
+        }
+        if props && b(ui, Icon::Replace, "Заменить", "Выбрать в каталоге другую модель на это место", None) {
             replace = true;
         }
-        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)") {
+        if b(ui, Icon::Delete, "Удалить", "Удалить (Delete)", Some(Cmd::Delete)) {
             actions.push(Action::Delete { ids: None });
         }
     });
@@ -230,12 +287,30 @@ fn simple_toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: 
     }
 }
 
+/// The command a chip of the card does, for its key cap.
+fn chip_cmd(text: &str) -> Option<Cmd> {
+    Some(match text {
+        "Показать" => Cmd::Focus,
+        "На землю" => Cmd::Ground,
+        "По склону" => Cmd::Align,
+        "Копия" => Cmd::Duplicate,
+        "Скрыть" => Cmd::Hide,
+        "Разгруппировать" => Cmd::Ungroup,
+        "Сгруппировать" => Cmd::Group,
+        "Удалить" => Cmd::Delete,
+        _ => return None,
+    })
+}
+
+const DROP_TIP: &str = "Упасть по физике: вещи ложатся на пол, блоки и друг на друга. Esc во время падения — вернуть как было";
+
 fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCtx) {
     if u.simple {
         simple_toolbar(ui, u, actions, c);
         return;
     }
     let set = &u.icons;
+    let props = c.sel.ids.iter().all(|id| c.ed.and_then(|ed| ed.doc.get(*id)).is_some_and(|e| scene::prop_model(e).is_some()));
     let n = c.sel.ids.len();
     let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id));
     let mut more = u.card.more;
@@ -244,30 +319,41 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         let b = |ui: &mut egui::Ui, icon: Icon, text: &str, tip: &str, on: bool, active: bool| {
             // a scope here would start its own row and stop the wrapping
-            let r = theme::chip(ui, set, Some(icon), text, None, active).on_hover_text(tip);
+            // a chip that does nothing when clicked keeps the room of its cap but shows no key
+            let cap = chip_cmd(text).and_then(super::keycap::cap).map(|c| if on { c } else { super::keycap::Cap { text: None, ..c } });
+            let r = theme::chip_key(ui, set, Some(icon), text, None, active, cap.as_ref()).on_hover_text(tip);
             theme::mark(ui.ctx(), format!("card:{text}"), r.rect);
+            if let Some(k) = cap.as_ref().and_then(|c| c.text.as_deref()) {
+                super::keycap::note(ui.ctx(), format!("card:{text}"), k);
+            }
             on && r.clicked()
         };
-        if b(ui, Icon::Focus, "Показать", "Подлететь камерой (F)", true, false) {
+        if b(ui, Icon::Focus, "Показать", &cmds::fill("Подлететь камерой ({key:sel.focus})"), true, false) {
             actions.push(Action::Focus { ids: None });
         }
-        if b(ui, Icon::Ground, "На землю", "Опустить на землю (End)", true, false) {
+        if b(ui, Icon::Ground, "На землю", &cmds::fill("Опустить на землю ({key:sel.ground})"), true, false) {
             actions.push(Action::Ground { ids: None });
+        }
+        if props && b(ui, Icon::PhysDrop, "Уронить", DROP_TIP, true, false) {
+            actions.push(Action::Drop(crate::drop::DropReq::Start { ids: None }));
         }
         if b(ui, Icon::Align, "По склону", "Встать по наклону земли, поворот вокруг вертикали сохраняется", true, false) {
             actions.push(Action::Align { ids: None });
         }
-        if b(ui, Icon::Copy, "Копия", "Копия рядом (Ctrl+D); Shift при перетаскивании — тоже копия", true, false) {
+        if b(ui, Icon::Copy, "Копия", &cmds::fill("Копия рядом ({key:sel.duplicate}); Shift при перетаскивании — тоже копия"), true, false) {
             actions.push(Action::Duplicate { ids: None, offset: None });
         }
-        if b(ui, Icon::Hide, "Скрыть", super::hidden_ui::HIDE_TIP, true, false) {
+        if b(ui, Icon::PrefabSave, "Сохранить как заготовку", "Такую же вещь потом ставят из каталога («Мои заготовки») в любом месте и на другой карте", true, false) {
+            u.prefab.ask = Some(String::new());
+        }
+        if b(ui, Icon::Hide, "Скрыть", &super::hidden_ui::hide_tip(), true, false) {
             actions.push(Action::Hide { ids: None });
         }
         if grouped {
-            if b(ui, Icon::Ungroup, "Разгруппировать", "Ctrl+Shift+G", true, false) {
+            if b(ui, Icon::Ungroup, "Разгруппировать", &cmds::kt(Cmd::Ungroup), true, false) {
                 actions.push(Action::Group { ids: None, ungroup: true });
             }
-        } else if n > 1 && b(ui, Icon::Group, "Сгруппировать", "Двигаются вместе (Ctrl+G)", true, false) {
+        } else if n > 1 && b(ui, Icon::Group, "Сгруппировать", &cmds::fill("Двигаются вместе ({key:sel.group})"), true, false) {
             actions.push(Action::Group { ids: None, ungroup: false });
         }
         if b(ui, Icon::RandomYaw, "Поворот наугад", "Случайный поворот вокруг вертикали", true, false) {
@@ -300,10 +386,10 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
     }
     egui::Frame::new().fill(Color32::from_rgb(33, 35, 39)).corner_radius(theme::RADIUS).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("Копировать (Ctrl+C)").clicked() {
+            if ui.button(cmds::fill("Копировать ({key:sel.copy})")).clicked() {
                 actions.push(Action::Copy { ids: None });
             }
-            if ui.add_enabled(!c.clip.ents.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.ents.len()))).on_hover_text("Ctrl+V вставляет у курсора").clicked() {
+            if ui.add_enabled(!c.clip.ents.is_empty(), egui::Button::new(format!("Вставить у взгляда ({})", c.clip.ents.len()))).on_hover_text(cmds::fill("{key:edit.paste} вставляет у курсора")).clicked() {
                 actions.push(Action::Paste { pos: None });
             }
         });
@@ -363,6 +449,10 @@ fn header(ui: &mut egui::Ui, u: &UiState, e: &Ent, id: u64, groups: &Groups, cat
             ui.label(theme::dim(tech));
             if let Some(m) = &model {
                 ui.label(theme::faint(m));
+                if let Some(p) = crate::content::library::holder(m) {
+                    let r = ui.label(theme::dim(format!("из набора «{p}»")));
+                    theme::mark(ui.ctx(), "card:pack", r.rect);
+                }
             }
         });
     });
@@ -382,16 +472,30 @@ fn transform(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64,
         };
     }
     theme::section(ui, "Положение");
-    let mut commit = theme::axis_row(ui, "Место", ["X", "Y", "Z"], &mut u.num.origin, 1.0, "");
+    // a typed number is written for this thing with the rest of its place as it is now
+    let (o0, a0, s0) = (u.num.origin, u.num.angles, has_model.then_some(u.num.scale));
+    let tf = move |origin: [f32; 3], angles: [f32; 3], scale: Option<f32>| Some(Action::Transform { items: vec![TfItem { id, origin: Some(origin), angles: Some(angles), scale }], notice: None });
+    let mut commit = theme::axis_row(ui, "Место", ["X", "Y", "Z"], &mut u.num.origin, 1.0, "", id, move |k, x| {
+        let mut o = o0;
+        o[k] = x as f32;
+        tf(o, a0, s0)
+    });
     if !u.simple {
-        commit |= theme::axis_row(ui, "Поворот", ["Н", "П", "К"], &mut u.num.angles, 1.0, "°");
+        commit |= theme::axis_row(ui, "Поворот", ["Н", "П", "К"], &mut u.num.angles, 1.0, "°", id, move |k, x| {
+            let mut a = a0;
+            a[k] = x as f32;
+            tf(o0, a, s0)
+        });
     }
     if has_model && !u.simple {
         ui.horizontal(|ui| {
             ui.add_sized([62.0, 22.0], egui::Label::new(egui::RichText::new("Размер").color(TEXT_DIM).size(12.5)));
             ui.add_space(14.0);
-            let r = ui.add_sized([80.0, 22.0], egui::DragValue::new(&mut u.num.scale).update_while_editing(false).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× "));
-            if committed(&r) {
+            let dv = egui::DragValue::new(&mut u.num.scale).update_while_editing(false).speed(0.01).range(0.05..=20.0).max_decimals(2).prefix("× ");
+            let t = ui.allocate_ui(vec2(80.0, 22.0), |ui| {
+                super::typing::num(ui, super::typing::Owner::Ent(id), egui::Id::new(("scale", id)), dv, || super::typing::comma(s0.unwrap_or(1.0) as f64, 2, ""), |t: &str| super::typing::parse_comma("")(t.trim().trim_start_matches('×')), move |x| tf(o0, a0, Some(x.clamp(0.05, 20.0) as f32)))
+            }).inner;
+            if !t.typing && t.resp.drag_stopped() {
                 commit = true;
             }
         });
@@ -412,6 +516,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     header(ui, u, e, id, c.groups, c.cat.as_deref(), thumb);
     ui.add_space(4.0);
     toolbar(ui, u, actions, &c);
+    crate::repeat::card_ui(ui, &u.icons, actions);
     let info = model.as_ref().and_then(|m| c.lib.and_then(|l| l.models.get(m)).map(|r| r.info.clone()));
     more_block(ui, u, actions, &c, Some(e));
     theme::rule(ui);
@@ -427,10 +532,18 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         theme::rule(ui);
         prop_block(ui, u, actions, m, info, &mut c, skin);
     }
+    if let (Some(info), Some(lib)) = (&info, c.lib) {
+        slots_block(ui, u, actions, id, e, info, lib, skin);
+    }
+    // a house's door keeps its paint when its wall is built again: the one look of it a beginner can change
+    if let (Some(m), Some(info), true, true) = (&model, &info, u.simple, door && e.get(crate::build::leaf::KEY).is_some()) {
+        theme::rule(ui);
+        skin_block(ui, actions, m, info, &mut c, skin);
+    }
     match lc.as_str() {
         "light" | "light_spot" | "light_dynamic" => {
             theme::rule(ui);
-            light_block(ui, u, actions, e, &lc);
+            light_block(ui, u, actions, id, e, &lc);
         }
         "env_fire" => {
             theme::rule(ui);
@@ -457,7 +570,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         }
         "env_sprite" | "env_glow" => {
             theme::rule(ui);
-            sprite_block(ui, u, actions, e, c.lib);
+            sprite_block(ui, u, actions, id, e, c.lib);
         }
         "ambient_generic" | "env_soundscape" | "env_soundscape_triggerable" => {
             theme::rule(ui);
@@ -471,14 +584,23 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
             theme::rule(ui);
             super::things::card_block(ui, u, actions, id, e);
         }
-        _ if model.is_none() && !u.simple => {
+        _ if model.is_none() => {
             theme::rule(ui);
-            theme::section(ui, "Ключи");
-            kv_table(ui, u, actions, e, false);
+            let hand = super::things::game_block(ui, u, actions, ed, id);
+            let made = ed.doc.head(id).is_some_and(|h| super::things::fgd_more(ui, u, actions, id, &h, hand));
+            if !u.simple {
+                if made || hand {
+                    egui::CollapsingHeader::new("Все параметры").id_salt(("all_kv", id)).default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, false));
+                } else {
+                    theme::section(ui, "Ключи");
+                    kv_table(ui, u, actions, e, false);
+                }
+            }
         }
         _ => {}
     }
     super::mech::point_block(ui, u, actions, ed, id);
+    crate::objhist::card_section(ui, &mut u.hist, &u.icons, actions);
 }
 
 fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
@@ -508,6 +630,11 @@ fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str
             u.browser.tag_edit = Some(m.to_string());
         }
     });
+    skin_block(ui, actions, m, info, c, skin);
+}
+
+/// The model's paints, when it has more than one.
+fn skin_block(ui: &mut egui::Ui, actions: &mut Actions, m: &str, info: &crate::scene::ModelInfo, c: &mut CardCtx, skin: usize) {
     if info.skins > 1 {
         theme::section(ui, &format!("Окраска · {}", info.skins));
         ui.horizontal_wrapped(|ui| {
@@ -541,7 +668,115 @@ fn prop_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, m: &str
     }
 }
 
-fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, lc: &str) {
+/// A material's picture for the card, read once (small) and kept.
+fn mat_pic(ctx: &egui::Context, cache: &mut HashMap<String, Option<egui::TextureHandle>>, lib: &Lib, name: &str) -> Option<TextureId> {
+    let got = cache.entry(name.to_string()).or_insert_with(|| {
+        let d = crate::material::resolve(&lib.vfs, name);
+        let (w, h, px, _) = d.base.as_ref().and_then(|p| lib.vfs.read(p)).and_then(|b| crate::texture::load_small_rgba(&b, 64))?;
+        Some(ctx.load_texture(format!("slot:{name}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR))
+    });
+    got.as_ref().map(|t| t.id())
+}
+
+/// «Материалы модели»: one row per material the model shows in its skin, with its picture, «Заменить…» and, on a
+/// swapped one, «Вернуть».
+#[allow(clippy::too_many_arguments)]
+fn slots_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, info: &scene::ModelInfo, lib: &Lib, skin: usize) {
+    if info.textures.is_empty() {
+        return;
+    }
+    let swaps = crate::slots::swaps(e);
+    // the textures the model shows in this skin, in the order of its parts
+    let mut shown: Vec<usize> = Vec::new();
+    for t in &info.part_tex {
+        if let Some(k) = t.get(skin).or_else(|| t.first()) {
+            if !shown.contains(k) && *k < info.textures.len() {
+                shown.push(*k);
+            }
+        }
+    }
+    if shown.is_empty() {
+        return;
+    }
+    theme::rule(ui);
+    theme::section(ui, &format!("Материалы модели · {}", shown.len()));
+    let mut brush_on = false;
+    for k in &shown {
+        let (orig, own) = &info.textures[*k];
+        let sw = swaps.iter().find(|s| s.index == *k && crate::slots::fits(s, &info.textures));
+        let now = sw.map(|s| s.mat.clone()).unwrap_or_else(|| own.clone());
+        let brush = sw.is_some_and(|s| *u.card.mat_brush.entry(s.mat.clone()).or_insert_with(|| crate::material::shader_params(&lib.vfs, &s.mat).is_some_and(|(sh, _)| crate::slots::brush_shader(&sh))));
+        brush_on |= brush;
+        let pic = if now.is_empty() { None } else { mat_pic(ui.ctx(), &mut u.card.mat_pics, lib, &now) };
+        let row = ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            ui.painter().rect_filled(r, theme::RADIUS, SURFACE);
+            if let Some(t) = pic {
+                ui.painter().image(t, r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            if sw.is_some() {
+                ui.painter().rect_stroke(r, theme::RADIUS, egui::Stroke::new(2.0, if brush { WARN } else { ACCENT }), egui::StrokeKind::Inside);
+            }
+            ui.vertical(|ui| {
+                let title = if now.is_empty() { orig.rsplit('/').next().unwrap_or(orig).to_string() } else { super::matrow::short(&now) };
+                ui.add(egui::Label::new(egui::RichText::new(title).color(TEXT)).truncate()).on_hover_text(if now.is_empty() { orig.clone() } else { now.clone() });
+                let sub = match sw {
+                    Some(_) => format!("вместо «{}»", super::matrow::short(if own.is_empty() { orig } else { own })),
+                    None if own.is_empty() => "материал не найден".to_string(),
+                    None => "свой материал модели".to_string(),
+                };
+                ui.add(egui::Label::new(theme::faint(sub)).truncate());
+                ui.horizontal(|ui| {
+                    let b = ui.button("Заменить…").on_hover_text("Выбрать другой материал для этой части модели: в виде он появится сразу, в игре — после сборки");
+                    theme::mark(ui.ctx(), format!("card:slot:{k}:swap"), b.rect);
+                    if b.clicked() {
+                        let index = *k;
+                        super::matrow::ask_model(&format!("card:slot:{k}"), move |n| Action::Slot { ids: Some(vec![id]), index, material: Some(n) });
+                    }
+                    if sw.is_some() {
+                        let b = ui.button("Вернуть свой").on_hover_text("Вернуть этой части модели её собственный материал");
+                        theme::mark(ui.ctx(), format!("card:slot:{k}:back"), b.rect);
+                        if b.clicked() {
+                            actions.push(Action::Slot { ids: Some(vec![id]), index: *k, material: None });
+                        }
+                    }
+                });
+            });
+        });
+        theme::mark(ui.ctx(), format!("card:slot:{k}"), row.response.rect);
+    }
+    // swaps of textures this skin does not show, and of a model that has changed since
+    let mut hidden: Vec<&crate::slots::Swap> = swaps.iter().filter(|s| !shown.contains(&s.index) || !crate::slots::fits(s, &info.textures)).collect();
+    // with swaps that no longer fit, those are what the line is about and what the button takes away
+    let stale = hidden.iter().filter(|s| !crate::slots::fits(s, &info.textures)).count();
+    if stale > 0 {
+        hidden.retain(|s| !crate::slots::fits(s, &info.textures));
+    }
+    if !hidden.is_empty() {
+        let text = if stale > 0 {
+            format!("Замен, которые не подходят к этой модели: {stale}. Модель изменилась — эти замены не видны и в карту не попадут.")
+        } else {
+            format!("Ещё замен в других окрасках: {}", hidden.len())
+        };
+        ui.label(egui::RichText::new(text).size(12.0).color(if stale > 0 { WARN } else { TEXT_DIM }));
+        let b = ui.small_button("Убрать их");
+        theme::mark(ui.ctx(), "card:slot:hidden_back", b.rect);
+        if b.clicked() {
+            for s in &hidden {
+                actions.push(Action::Slot { ids: Some(vec![id]), index: s.index, material: None });
+            }
+        }
+    }
+    if brush_on {
+        let r = ui.label(egui::RichText::new("Материал в жёлтой рамке сделан для стен и пола. Для модели при сборке будет сделан его вариант: рисунок и рельеф останутся, блеск может пропасть.").size(12.0).color(WARN));
+        theme::mark(ui.ctx(), "card:slot:brush_warn", r.rect);
+    }
+    if info.skins > 1 && !swaps.is_empty() {
+        ui.label(theme::faint("Замена привязана к материалу, а не к месту на модели. В другой окраске на этом месте может оказаться другой материал — тогда замена там не видна."));
+    }
+}
+
+fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, lc: &str) {
     theme::section(ui, "Свет");
     let mut apply = false;
     ui.horizontal(|ui| {
@@ -573,14 +808,19 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
     // in metres on the card, in units in the file
     let mut z = num(e, "_zero_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
     let mut f = num(e, "_fifty_percent_distance").unwrap_or(0.0) / UNITS_PER_M;
+    let units = |m: f32| crate::doc::fmt_num((m * UNITS_PER_M).round());
+    let (f0, z0) = (f, z);
     ui.horizontal(|ui| {
         ui.label(theme::dim("Вполсилы до"));
-        let r1 = ui.add(egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
+        let dv = egui::DragValue::new(&mut f).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м");
+        let t1 = typed_num(ui, id, "fifty", dv, f0 as f64, 1, " м", move |x| Some(set_for(id, &[("_fifty_percent_distance", units(x.clamp(0.0, 400.0) as f32))])));
+        theme::mark(ui.ctx(), "card:light:fifty", t1.resp.rect);
         ui.label(theme::dim("гаснет на"));
-        let r2 = ui.add(egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м"));
-        if committed(&r1) || committed(&r2) {
-            let u = |m: f32| crate::doc::fmt_num((m * UNITS_PER_M).round());
-            set_kv(actions, &[("_fifty_percent_distance", u(f)), ("_zero_percent_distance", u(z))]);
+        let dv = egui::DragValue::new(&mut z).update_while_editing(false).range(0.0..=400.0).speed(0.1).max_decimals(1).suffix(" м");
+        let t2 = typed_num(ui, id, "zero", dv, z0 as f64, 1, " м", move |x| Some(set_for(id, &[("_zero_percent_distance", units(x.clamp(0.0, 400.0) as f32))])));
+        theme::mark(ui.ctx(), "card:light:zero", t2.resp.rect);
+        if (!t1.typing && t1.resp.drag_stopped()) || (!t2.typing && t2.resp.drag_stopped()) {
+            actions.push(set_for(id, &[("_fifty_percent_distance", units(f)), ("_zero_percent_distance", units(z))]));
         }
     })
     .response
@@ -590,11 +830,16 @@ fn light_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &En
         let mut cone = num(e, "_cone").unwrap_or(45.0);
         ui.horizontal(|ui| {
             ui.label(theme::dim("Ширина луча"));
-            let r1 = ui.add(egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°"));
+            let (i0, c0) = (inner, cone);
+            let dv = egui::DragValue::new(&mut inner).update_while_editing(false).range(0.0..=89.0).suffix("°");
+            let t1 = typed_num(ui, id, "inner_cone", dv, i0 as f64, 1, "°", move |x| Some(set_for(id, &[("_inner_cone", crate::doc::fmt_num(x.clamp(0.0, 89.0) as f32))])));
+            theme::mark(ui.ctx(), "card:light:inner", t1.resp.rect);
             ui.label("—");
-            let r2 = ui.add(egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°"));
-            if committed(&r1) || committed(&r2) {
-                set_kv(actions, &[("_inner_cone", crate::doc::fmt_num(inner)), ("_cone", crate::doc::fmt_num(cone))]);
+            let dv = egui::DragValue::new(&mut cone).update_while_editing(false).range(1.0..=89.0).suffix("°");
+            let t2 = typed_num(ui, id, "cone", dv, c0 as f64, 1, "°", move |x| Some(set_for(id, &[("_cone", crate::doc::fmt_num(x.clamp(1.0, 89.0) as f32))])));
+            theme::mark(ui.ctx(), "card:light:cone", t2.resp.rect);
+            if (!t1.typing && t1.resp.drag_stopped()) || (!t2.typing && t2.resp.drag_stopped()) {
+                actions.push(set_for(id, &[("_inner_cone", crate::doc::fmt_num(inner)), ("_cone", crate::doc::fmt_num(cone))]));
             }
         });
     }
@@ -615,7 +860,7 @@ fn fire_block(ui: &mut egui::Ui, actions: &mut Actions, e: &Ent) {
     ui.label(theme::faint(format!("пламя около {:.2} м", size / UNITS_PER_M)));
 }
 
-fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, lib: Option<&Lib>) {
+fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u64, e: &Ent, lib: Option<&Lib>) {
     theme::section(ui, "Свечение");
     let mat = e.get("model").unwrap_or("").to_string();
     let rc = rgb_of(e, "rendercolor", [255, 255, 255]);
@@ -651,9 +896,12 @@ fn sprite_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &E
             set_kv(actions, &[("rendercolor", format!("{} {} {}", col[0], col[1], col[2]))]);
         }
         ui.label(theme::dim("Масштаб"));
-        let r = ui.add(egui::DragValue::new(&mut scale).update_while_editing(false).range(0.001..=64.0).speed(0.005).max_decimals(3));
-        if committed(&r) {
-            set_kv(actions, &[("scale", crate::doc::fmt_num(scale))]);
+        let s0 = scale;
+        let dv = egui::DragValue::new(&mut scale).update_while_editing(false).range(0.001..=64.0).speed(0.005).max_decimals(3);
+        let t = typed_num(ui, id, "sprite_scale", dv, s0 as f64, 3, "", move |x| Some(set_for(id, &[("scale", crate::doc::fmt_num(x.clamp(0.001, 64.0) as f32))])));
+        theme::mark(ui.ctx(), "card:sprite:scale", t.resp.rect);
+        if !t.typing && t.resp.drag_stopped() {
+            actions.push(set_for(id, &[("scale", crate::doc::fmt_num(scale))]));
         }
     });
     let r = ui.add(egui::Slider::new(&mut a, 0.0..=255.0).text("непрозрачность"));
@@ -677,9 +925,12 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     let mut radius = num(e, "radius").unwrap_or(if scape { -1.0 } else { 1250.0 });
     ui.horizontal(|ui| {
         ui.label(theme::dim("Радиус"));
-        let r = ui.add(egui::DragValue::new(&mut radius).update_while_editing(false).range(-1.0..=20000.0).speed(4.0).suffix(" ед."));
-        if committed(&r) {
-            set_kv(actions, &[("radius", crate::doc::fmt_num(radius))]);
+        let r0 = radius;
+        let dv = egui::DragValue::new(&mut radius).update_while_editing(false).range(-1.0..=20000.0).speed(4.0).suffix(" ед.");
+        let t = typed_num(ui, id, "sound_radius", dv, r0 as f64, 0, " ед.", move |x| Some(set_for(id, &[("radius", crate::doc::fmt_num(x.clamp(-1.0, 20000.0) as f32))])));
+        theme::mark(ui.ctx(), "card:sound:radius", t.resp.rect);
+        if !t.typing && t.resp.drag_stopped() {
+            actions.push(set_for(id, &[("radius", crate::doc::fmt_num(radius))]));
         }
         ui.label(theme::faint(if radius < 0.0 { "везде".to_string() } else { format!("{:.1} м · сфера на карте", radius / UNITS_PER_M) }));
     });
@@ -729,14 +980,13 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     }
 }
 
-/// Keyvalues with Russian captions; values edit in place and apply on Enter.
+/// Keyvalues with Russian captions; a value edits in place and is written on Enter or whatever comes next.
 fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, all: bool) {
     let id = u.num.id;
     let rev = u.num.rev;
     if !matches!(&u.card.kv, Some((i, r, _)) if *i == id && *r == rev) {
         u.card.kv = Some((id, rev, e.kv.clone()));
     }
-    let mut commit: Option<(String, String)> = None;
     let skip = ["classname", "origin", "angles", "id", "hammerid"];
     let mut remove: Option<String> = None;
     if u.card.kv.as_ref().is_some_and(|(_, _, rows)| rows.iter().all(|(k, _)| skip.contains(&k.as_str()))) {
@@ -752,10 +1002,11 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
                     Some(ru) => ui.label(egui::RichText::new(ru).size(12.5)).on_hover_text(k.as_str()),
                     None => ui.label(theme::dim(k.as_str())),
                 };
-                let r = ui.add(egui::TextEdit::singleline(v).desired_width((ui.available_width() - 24.0).max(80.0)).font(egui::TextStyle::Small));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    commit = Some((k.clone(), v.clone()));
-                }
+                // a grid column is as wide as it was last frame, so the field settles at its floor: in the narrower
+                // panel of a large interface the floor is raised so a colour (four numbers) still fits
+                let floor = if theme::zoom(ui.ctx()) > 1.0 { 120.0 } else { 80.0 };
+                let (key, was, w) = (k.clone(), v.clone(), (ui.available_width() - 24.0).max(floor));
+                super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("kv", id, k.as_str())), v, |t| t.desired_width(w).font(egui::TextStyle::Small), move |t| (t != was).then(|| set_for(id, &[(key.as_str(), t.to_string())])));
                 if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать ключ {k}"), false, true, 16.0).clicked() {
                     remove = Some(k.clone());
                 }
@@ -765,9 +1016,6 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
     }
     if all {
         new_key_row(ui, u, actions);
-    }
-    if let Some((k, v)) = commit {
-        set_kv(actions, &[(k.as_str(), v)]);
     }
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
@@ -792,6 +1040,13 @@ fn new_key_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
     });
 }
 
+/// One key set on all of `ids`: the things the rows were read from, even if the selection moved on meanwhile.
+fn set_many(ids: Vec<u64>, k: &str, v: &str) -> Action {
+    let mut kv = serde_json::Map::new();
+    kv.insert(k.to_string(), serde_json::Value::String(v.to_string()));
+    Action::Set { ids: Some(ids), model: None, skin: None, class: None, kv: Some(kv) }
+}
+
 /// Keys of several selected things side by side; a value typed here goes to all of them.
 fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, sel: &Selection) {
     let rev = ed.revision;
@@ -814,10 +1069,8 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
         }
         let rows = seen.into_iter().map(|(k, (v, n, same))| (k, if same && n == ents.len() { v } else { None }, n)).collect();
         u.card.multi_kv = Some((rev, ids.clone(), rows));
-        u.card.multi_edit.clear();
     }
     let total = sel.ids.len();
-    let mut commit: Option<(String, String)> = None;
     let mut remove: Option<String> = None;
     egui::Grid::new("multi_kv").num_columns(3).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
         let Some((_, _, rows)) = u.card.multi_kv.as_ref() else { return };
@@ -831,11 +1084,11 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
                 None if *n < total => format!("есть у {n} из {total}"),
                 None => "разные".to_string(),
             };
-            let buf = u.card.multi_edit.entry(k.clone()).or_insert_with(|| v.clone().unwrap_or_default());
-            let r = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).desired_width((ui.available_width() - 24.0).max(80.0)).font(egui::TextStyle::Small));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                commit = Some((k.clone(), buf.clone()));
-            }
+            let (key, was, w, all) = (k.clone(), v.clone().unwrap_or_default(), (ui.available_width() - 24.0).max(80.0), ids.clone());
+            let owner = super::typing::Owner::Ent(ids.first().copied().unwrap_or_default());
+            super::typing::text(ui, owner, egui::Id::new(("multi_kv", k.as_str())), &was.clone(), |t| t.hint_text(hint).desired_width(w).font(egui::TextStyle::Small), move |t| {
+                (t != was).then(|| if key == "classname" { Action::Set { ids: Some(all), model: None, skin: None, class: Some(t.to_string()), kv: None } } else { set_many(all, &key, t) })
+            });
             if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать {k} у всех выбранных"), false, true, 16.0).clicked() {
                 remove = Some(k.clone());
             }
@@ -843,16 +1096,6 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
         }
     });
     new_key_row(ui, u, actions);
-    // the edit goes to the things the rows were read from, even if the selection moved on meanwhile
-    if let Some((k, v)) = commit {
-        if k == "classname" {
-            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: Some(v), kv: None });
-        } else {
-            let mut kv = serde_json::Map::new();
-            kv.insert(k, serde_json::Value::String(v));
-            actions.push(Action::Set { ids: Some(ids.clone()), model: None, skin: None, class: None, kv: Some(kv) });
-        }
-    }
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
         kv.insert(k, serde_json::Value::Null);
@@ -922,6 +1165,7 @@ fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor:
     });
     ui.add_space(4.0);
     toolbar(ui, u, actions, c);
+    crate::repeat::card_ui(ui, &u.icons, actions);
     more_block(ui, u, actions, c, None);
     egui::CollapsingHeader::new("Числа для всех").default_open(false).show(ui, |ui| multi_numbers(ui, u, actions));
     egui::CollapsingHeader::new("Ключи выбранных").default_open(false).show(ui, |ui| multi_keys(ui, u, actions, ed, sel));

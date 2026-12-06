@@ -30,13 +30,13 @@ pub fn init() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "panic".into());
-        line(&format!("СБОЙ: {msg} ({loc})"));
+        line(&format!("СБОЙ: {msg} ({loc}); {}", crate::app::version::line()));
         crate::crash_autosave();
         line(&format!("{}", std::backtrace::Backtrace::force_capture()));
         // Bevy stops the schedule after a panic but the window and the port thread stay up
         std::process::exit(101);
     }));
-    line(&format!("запуск {}", crate::doc::chrono_stamp()));
+    line(&format!("запуск {}: {}", crate::doc::chrono_stamp(), crate::app::version::line()));
 }
 
 pub fn line(s: &str) {
@@ -117,7 +117,7 @@ pub fn ru(e: &str) -> String {
         ("select a brush first", "сначала выберите блок"),
         ("no brushes selected", "блоки не выбраны"),
         ("no brush there", "в этой точке нет блока"),
-        ("no faces selected", "грани не выбраны — щёлкните по грани"),
+        ("no faces selected", "грани не выбраны — нажмите {mouse:left} по грани"),
         ("no face there", "в этой точке нет грани"),
         ("nothing to copy", "нечего копировать — сначала выберите вещь"),
         ("nothing to focus on", "не на что смотреть — сначала выберите вещь"),
@@ -155,7 +155,7 @@ pub fn ru(e: &str) -> String {
         ("scale must be", "размер — от 0,01 до 100"),
     ];
     if let Some((_, ru)) = PLAIN.iter().find(|(en, _)| l.contains(en)) {
-        return (*ru).to_string();
+        return crate::cmds::fill(ru);
     }
     e.to_string()
 }
@@ -163,7 +163,8 @@ pub fn ru(e: &str) -> String {
 /// For the status line: `ru`, and when no Russian wording is known the English text stays in the log only.
 pub fn ru_ui(e: &str) -> String {
     let t = ru(e);
-    if t.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')) {
+    // a mapped wording differs from the port's text; in the English interface it comes back already translated
+    if t != e || t.chars().any(|c| matches!(c, 'а'..='я' | 'А'..='Я' | 'ё' | 'Ё')) {
         t
     } else {
         "действие не выполнено, подробности в журнале программы".into()

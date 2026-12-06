@@ -4,7 +4,6 @@ that wall; a free-standing arch; a wedge; a fence round a yard by clicks with a 
 the whole tower (sides, radius, battlements off); undo steps; save and reopen.
 usage: h8_castle.py [scale]; leaves maps/h8_<scale>.vmf for h_vbsp.py"""
 import shutil, sys, time
-sys.path.insert(0, 'C:/rh_sandbox/sbhouse')
 from hlib import *
 from onground import stands
 
@@ -79,6 +78,9 @@ try:
     ed.click('seg:Стена')
     ed.click('build:thick:64')
     ed.click('build:height:176')
+    # the card keeps battlements per kind: the tower's do not carry over to the wall
+    if not info()['card']['crenel']:
+        ed.click('build:crenel')
     drag((80, 0, 0), (480, 0, 0))
     cw = [w for w in of('wall') if w['group'] is None and w['t'] == 64]
     check(len(cw) == 1 and cw[0]['crenel'] == 24 and cw[0]['brushes'] > 2, f'castle wall 64 thick with battlements, started on the tower: {cw}')
@@ -92,7 +94,8 @@ try:
         mid = ((w['a'][0] + w['b'][0]) / 2, (w['a'][1] + w['b'][1]) / 2)
         ed.inp({'move': px((mid[0], mid[1] - 32, w['base'] + 90))[0]}, {'wait': 6}, frames=4)
         ed.inp({'click': 'left'}, frames=10)
-        g = [x for x in of('wall') if x['ent'] != w['ent'] and x['t'] == 64]
+        # the wall drawn again with the gate keeps its entity
+        g = [x for x in of('wall') if x['group'] is None and x['t'] == 64]
         ops = g[0]['ops'] if g else []
         check(len(ops) == 1 and ops[0]['arch'] and ops[0]['w'] == 128, f'gate with a round top: {ops}')
     ed.shot('1_gate')
@@ -103,7 +106,8 @@ try:
     check(info()['kind'] == 'Arch', 'card on «Арка»')
     ed.click('build:thick:16')
     ed.click('build:height:144')
-    ed.click('build:crenel')
+    if info()['card']['crenel']:
+        ed.click('build:crenel')
     check(info()['card']['crenel'] == 0, 'battlements off for the arch')
     ed.click('build:arch_pier:24')
     drag((-64, -480, 0), (96, -480, 0))

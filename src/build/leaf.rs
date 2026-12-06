@@ -114,17 +114,7 @@ pub fn legacy_tag(w: &Wall, o: &Opening) -> String {
 pub fn leaf_ent(vfs: &crate::vfs::Vfs, w: &Wall, o: &Opening) -> Option<Ent> {
     let path = model_for(&o.kind)?;
     let (b, stat) = model_info(vfs, path)?;
-    let d = w.dir();
-    let wall_yaw = d[1].atan2(d[0]).to_degrees();
-    // the model's long horizontal axis goes along the wall
-    let along_x = b.1[0] - b.0[0] >= b.1[1] - b.0[1];
-    let yaw = if along_x { wall_yaw } else { wall_yaw - 90.0 };
-    let c = [(b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0];
-    let (s, k) = yaw.to_radians().sin_cos();
-    let cr = [c[0] * k - c[1] * s, c[0] * s + c[1] * k];
-    let p: V2 = add2(w.a, mul2(d, o.at));
-    let origin = [(p[0] - cr[0]) as f32, (p[1] - cr[1]) as f32, (w.base + o.z0 - b.0[2]) as f32];
-    let yaw = (yaw.rem_euclid(360.0) * 100.0).round() / 100.0;
+    let (origin, yaw) = placement(w, o, &b);
     if o.kind == "door" {
         return Some(door_ent(path, origin, yaw as f32, &tag(w, o)));
     }
@@ -132,6 +122,35 @@ pub fn leaf_ent(vfs: &crate::vfs::Vfs, w: &Wall, o: &Opening) -> Option<Ent> {
     let mut e = crate::editor::new_prop(if stat { "prop_static" } else { "prop_dynamic" }, path, origin, [0.0, yaw as f32, 0.0], 0);
     e.set(KEY, tag(w, o));
     Some(e)
+}
+
+/// The leaf of a hole in a plain block: the same model and keys as a wall's, without the tag that ties it
+/// to a wall of «Строить».
+pub fn plain_leaf(vfs: &crate::vfs::Vfs, kind: &str, origin: [f32; 3], yaw: f64) -> Option<Ent> {
+    let path = model_for(kind)?;
+    let (_, stat) = model_info(vfs, path)?;
+    if kind == "door" {
+        let mut e = door_ent(path, origin, yaw as f32, "");
+        e.remove(KEY);
+        return Some(e);
+    }
+    Some(crate::editor::new_prop(if stat { "prop_static" } else { "prop_dynamic" }, path, origin, [0.0, yaw as f32, 0.0], 0))
+}
+
+/// Origin and yaw of a leaf model with bounds `b` in opening `o`.
+pub(crate) fn placement(w: &Wall, o: &Opening, b: &Box3) -> ([f32; 3], f64) {
+    let d = w.dir();
+    let wall_yaw = d[1].atan2(d[0]).to_degrees();
+    // the model's long horizontal axis goes along the wall
+    let along_x = b.1[0] - b.0[0] >= b.1[1] - b.0[1];
+    // turned round about its middle, the hinge goes to the other side of the opening
+    let yaw = if along_x { wall_yaw } else { wall_yaw - 90.0 } + if o.flip { 180.0 } else { 0.0 };
+    let c = [(b.0[0] + b.1[0]) / 2.0, (b.0[1] + b.1[1]) / 2.0];
+    let (s, k) = yaw.to_radians().sin_cos();
+    let cr = [c[0] * k - c[1] * s, c[0] * s + c[1] * k];
+    let p: V2 = add2(w.a, mul2(d, o.at));
+    let origin = [(p[0] - cr[0]) as f32, (p[1] - cr[1]) as f32, (w.base + o.z0 - b.0[2]) as f32];
+    (origin, (yaw.rem_euclid(360.0) * 100.0).round() / 100.0)
 }
 
 pub fn door_ent(model: &str, origin: [f32; 3], yaw: f32, tag: &str) -> Ent {

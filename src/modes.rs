@@ -4,7 +4,6 @@
 //! and taking one switches to its mode. A new mode is one row in [`MODES`] (and its variant).
 
 use bevy::prelude::*;
-use bevy::input::keyboard::KeyCode;
 
 use crate::cmds::Cmd;
 use crate::doc::{Ent, SolidOwner};
@@ -71,7 +70,7 @@ pub static MODES: &[ModeDef] = &[
         code: "all",
         label: "Всё",
         icon: Icon::TilesLarge,
-        about: "Все инструменты сразу; щелчок выбирает что угодно",
+        about: "Все инструменты сразу; {mouse:left} — выбрать что угодно",
         words: "все обычный общий",
         groups: &[],
         extra: &[],
@@ -83,7 +82,7 @@ pub static MODES: &[ModeDef] = &[
         code: "models",
         label: "Модели",
         icon: Icon::GroupThings,
-        about: "Ставить, двигать и вращать модели; стены и земля щелчком не выбираются",
+        about: "Ставить, двигать и вращать модели; стены и землю нажатием {mouse:left} не выбрать",
         words: "вещи модели пропы предметы деревья props",
         groups: &[Group::Things],
         extra: &[],
@@ -95,7 +94,7 @@ pub static MODES: &[ModeDef] = &[
         code: "blocks",
         label: "Блоки",
         icon: Icon::GroupBuild,
-        about: "Стены, комнаты, блоки и их грани; модели щелчком не выбираются",
+        about: "Стены, комнаты, блоки и их грани; модели нажатием {mouse:left} не выбрать",
         words: "блоки стены дом строить постройка комната браш brush",
         groups: &[Group::Build],
         extra: &["tool.rotate", "tool.measure"],
@@ -142,7 +141,7 @@ pub static MODES: &[ModeDef] = &[
         mode: Mode::Opt,
         code: "opt",
         label: "Оптимизация",
-        icon: Icon::Stats,
+        icon: Icon::Heavy,
         about: "Что нагружает карту, лимиты и как облегчить",
         words: "оптимизация тяжёлое лимиты нагрузка fps optimize",
         groups: &[Group::Opt],
@@ -151,8 +150,6 @@ pub static MODES: &[ModeDef] = &[
         panel: Panel::Opt,
     },
 ];
-
-const DIGITS: [KeyCode; 9] = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3, KeyCode::Digit4, KeyCode::Digit5, KeyCode::Digit6, KeyCode::Digit7, KeyCode::Digit8, KeyCode::Digit9];
 
 impl Mode {
     pub fn def(self) -> &'static ModeDef {
@@ -163,19 +160,14 @@ impl Mode {
         MODES.iter().find(|d| d.code == c).map(|d| d.mode)
     }
 
-    /// Its switch key: Alt and its number in the list.
+    /// Its switch key: Alt and its number in the list, as the key handler reads it.
     pub fn key_text(self) -> String {
-        format!("Alt+{}", MODES.iter().position(|d| d.mode == self).unwrap_or(0) + 1)
+        crate::cmds::mode_key(&crate::cmds::KeyCtx::default(), self).map(|k| crate::cmds::key_name(&k)).unwrap_or_default()
     }
 
     pub fn picks(self, t: Thing) -> bool {
         self.def().picks.contains(&t)
     }
-}
-
-/// The number key pressed this frame, as an index 0–8.
-pub fn digit(keys: &ButtonInput<KeyCode>) -> Option<usize> {
-    DIGITS.iter().position(|k| keys.just_pressed(*k))
 }
 
 /// The mode Alt+digit `i` switches to.
@@ -416,6 +408,7 @@ pub fn brush_ok(world: &World, id: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmds::DIGITS;
 
     #[test]
     fn modes_are_whole() {

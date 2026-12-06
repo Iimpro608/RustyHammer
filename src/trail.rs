@@ -467,53 +467,58 @@ pub fn report(world: &World) -> serde_json::Value {
 
 /// The «Тропа» part of the «Рельеф» card.
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
-    use crate::ui::theme;
+    use crate::ui::{prop, theme};
     let ctx = ui.ctx().clone();
-    ui.horizontal(|ui| {
-        ui.label(theme::dim("Ширина"));
-        let r = ui.add(egui::Slider::new(&mut t.path_width, WIDTH).step_by(8.0).suffix(" ед.")).on_hover_text("Колесо над картой");
-        theme::mark(&ctx, "path:width", r.rect);
+    prop::row(ui, "Ширина", "{mouse:wheel} над картой", |ui| {
+        prop::slider(ui, "path:width", &mut t.path_width, *WIDTH.start()..=*WIDTH.end(), 8.0, " ед.");
     });
-    ui.horizontal(|ui| {
-        ui.label(theme::dim("Покрытие"));
-        let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-        if let Some(id) = t.path_swatch.as_deref().and_then(|x| t.thumbs.get(&ctx, x)) {
-            ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-        } else {
-            ui.painter().rect_filled(r, 4.0, theme::BG);
+    prop::row(ui, "Покрытие", "Текстура тропы", |ui| {
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+        let p = ui.painter();
+        if resp.hovered() || t.path_pick {
+            p.rect_filled(r, 4.0, theme::SURFACE_HI);
         }
-        ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(if t.path_pick { 3.0 } else { 1.0 }, if t.path_pick || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+        let img = egui::Rect::from_min_size(r.min + egui::vec2(2.0, 2.0), egui::vec2(30.0, 30.0));
+        match t.path_swatch.as_deref().and_then(|x| t.thumbs.get(&ctx, x)) {
+            Some(id) => {
+                p.image(id, img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            None => {
+                p.rect_filled(img, 4.0, theme::BG);
+            }
+        }
+        p.rect_stroke(img, 4.0, egui::Stroke::new(if t.path_pick { 2.0 } else { 1.0 }, if t.path_pick || resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
         let name = t.path_swatch.as_ref().and_then(|x| t.swatches.iter().find(|(s, _)| s == x)).map_or("сама подберётся".to_string(), |(_, n)| n.clone());
-        let l = ui.label(name);
-        theme::mark(&ctx, "path:swatch", r.union(l.rect));
-        if resp.on_hover_text("Выбрать текстуру тропы").clicked() || l.clicked() {
+        p.text(egui::pos2(img.right() + 8.0, r.center().y), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), theme::TEXT);
+        theme::mark(&ctx, "path:swatch", r);
+        if resp.on_hover_text("Выбрать текстуру тропы").clicked() {
             t.path_pick = !t.path_pick;
         }
+        if t.path_pick {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(prop::GAP, prop::GAP);
+                for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                    if let Some(id) = t.thumbs.get(&ctx, tex) {
+                        ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    }
+                    ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+                    theme::mark(&ctx, format!("path:choose:{k}"), r);
+                    if resp.on_hover_text(name.as_str()).clicked() {
+                        t.path_swatch = Some(tex.clone());
+                        t.path_pick = false;
+                    }
+                }
+            });
+        }
     });
-    if t.path_pick {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
-            for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-                if let Some(id) = t.thumbs.get(&ctx, tex) {
-                    ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                }
-                ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, if resp.hovered() { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
-                theme::mark(&ctx, format!("path:choose:{k}"), r);
-                if resp.on_hover_text(name.as_str()).clicked() {
-                    t.path_swatch = Some(tex.clone());
-                    t.path_pick = false;
-                }
-            }
-        });
-    }
     let n = t.path_pts.len();
-    ui.label(theme::dim(match n {
-        0 => "Щёлкайте по земле — это точки тропы",
+    prop::note(ui, match n {
+        0 => "Ставьте точки тропы: {mouse:left} по земле",
         1 => "Ещё точку — и тропу можно прокладывать",
         _ => "Точки можно тащить · Enter — проложить · Backspace — убрать точку · Esc — сбросить",
-    }));
-    ui.horizontal(|ui| {
+    });
+    prop::buttons(ui, |ui| {
         let r = ui.add_enabled(n >= 2, egui::Button::new("Проложить тропу"));
         theme::mark(&ctx, "path:apply", r.rect);
         if r.clicked() {
@@ -531,7 +536,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         }
     });
     if let Some(why) = &t.note {
-        ui.label(theme::dim(why));
+        prop::note(ui, why.as_str());
     }
 }
 

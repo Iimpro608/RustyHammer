@@ -105,11 +105,14 @@ pub struct View {
     /// Things drawn last frame, for the `ui` report.
     pub drawn: usize,
     pub dots: usize,
+    /// What the pointer was over last frame: a thing, or a block; for the `ui` report.
+    pub hover: Option<u64>,
+    pub hover_block: Option<u64>,
 }
 
 impl Default for View {
     fn default() -> Self {
-        Self { on: false, center: (0.0, 0.0), scale: 0.06, follow: true, depth: 1500.0, at: 0.0, drag: None, arrange: false, drawn: 0, dots: 0 }
+        Self { on: false, center: (0.0, 0.0), scale: 0.06, follow: true, depth: 1500.0, at: 0.0, drag: None, arrange: false, drawn: 0, dots: 0, hover: None, hover_block: None }
     }
 }
 
@@ -130,6 +133,10 @@ impl Views {
 
     pub fn get(&self, a: Axis) -> &View {
         &self.v[a.index()]
+    }
+
+    pub fn editing(&self) -> bool {
+        self.v.iter().any(|v| matches!(v.drag, Some(Drag::Move { .. } | Drag::Brushes { .. } | Drag::Side { .. })))
     }
 
     /// Forgets a drag in progress in every view: its release then does nothing.
@@ -184,7 +191,7 @@ pub fn windows(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: Option<Ca
         let h = (view_rect.height() * 0.42).clamp(200.0, 420.0);
         let pos = egui::pos2(view_rect.left() + 12.0 + k as f32 * (w + 8.0), view_rect.bottom() - h - 44.0);
         let mut open = true;
-        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size([w, h]).default_pos(pos).collapsible(true);
+        let mut win = egui::Window::new(a.title()).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new(("ortho", a.code()))).open(&mut open).resizable(true).default_size(crate::ui::theme::fit_size([w, h])).default_pos(pos).collapsible(true);
         if std::mem::take(&mut u.extra.ortho.v[a.index()].arrange) {
             win = win.current_pos(pos);
         }
@@ -349,7 +356,7 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     let mut drawn = 0;
     let mut dots = 0;
     let drag_off = match (&v.drag, resp.interact_pointer_pos()) {
-        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false)),
+        (Some(Drag::Move { start, .. }), Some(p)) => Some(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ui.input(|i| i.modifiers.ctrl || i.modifiers.command))),
         _ => None,
     };
     let moving: std::collections::HashSet<u64> = match &v.drag {
@@ -444,7 +451,11 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     painter.text(rect.left_top() + vec2(6.0, 4.0), egui::Align2::LEFT_TOP, tip, egui::FontId::proportional(11.5), theme::TEXT_DIM);
     painter.text(rect.right_top() + vec2(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("сетка {step:.0} · 1 px = {:.0} ед.", 1.0 / s), egui::FontId::proportional(11.0), theme::TEXT_FAINT);
     if a != Axis::Top {
-        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется"), egui::FontId::proportional(10.5), theme::TEXT_FAINT);
+        let font = egui::FontId::proportional(10.5);
+        let long = format!("блоки — рамками, {nb} в виде; земля-дисплейсмент не рисуется");
+        // at 100 % the long one stays, cut by the view as it was
+        let fits = painter.ctx().zoom_factor() <= 1.0 || painter.layout_no_wrap(long.clone(), font.clone(), theme::TEXT_FAINT).size().x + 12.0 <= rect.width();
+        painter.text(rect.left_bottom() + vec2(6.0, -4.0), egui::Align2::LEFT_BOTTOM, if fits { long } else { format!("блоки — рамками, {nb} в виде") }, font, theme::TEXT_FAINT);
     }
     let hovered_id = best.map(|b| b.2);
     // a block of another mode is not there for the pointer, as in the 3D view
@@ -454,13 +465,15 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
     // the selected brushes: drag inside to move them, a side handle of a single one to move that side
     let mut grab: Option<Drag> = None;
     let mut over_brush = false;
+    let ctrl_now = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let mut held_side: Option<egui::Pos2> = None;
     {
         let v = &u.extra.ortho.v[ai];
         let live = match (&v.drag, resp.interact_pointer_pos()) {
-            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true))),
-            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+            (Some(Drag::Brushes { start }), Some(p)) => Some(Live::Move(snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl_now))),
+            (Some(Drag::Side { start, id, k, out, .. }), Some(p)) => {
                 let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
-                Some(Live::Side(*id, *k, *out, snap_to(cx, at + d) - at))
+                Some(Live::Side(*id, *k, *out, snap_to(cx, d, ctrl_now)))
             }
             _ => None,
         };
@@ -476,10 +489,10 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                 }
                 Some(Live::Side(sid, k, out, d)) if sid == *id => {
                     let (l, h) = if k == 0 { (&mut l0, &mut h0) } else { (&mut l1, &mut h1) };
-                    if out > 0.0 {
-                        *h = (*h + d).max(*l + 1.0);
-                    } else {
-                        *l = (*l + d).min(*h - 1.0);
+                    let (nl, nh, held) = side_to(*l, *h, out, d);
+                    (*l, *h) = (nl, nh);
+                    if held {
+                        held_side = resp.interact_pointer_pos();
                     }
                 }
                 _ => {}
@@ -502,6 +515,13 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
                     grab = Some(Drag::Side { start: egui::Pos2::ZERO, id: *id, k, out, at });
                 }
             }
+        }
+        if let Some(p) = held_side {
+            let g = painter.layout(crate::refusal::THIN.to_string(), egui::FontId::proportional(12.0), theme::WARN, (rect.width() - 24.0).clamp(120.0, 300.0));
+            let r = Rect::from_min_size(p + vec2(12.0, 12.0), g.size());
+            let r = r.translate(vec2((rect.right() - 6.0 - r.right()).min(0.0), (rect.bottom() - 6.0 - r.bottom()).min(0.0)));
+            painter.rect_filled(r.expand(4.0), 3.0, Color32::from_black_alpha(210));
+            painter.galley(r.min, g, theme::WARN);
         }
         if matches!(v.drag, Some(Drag::Side { .. })) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -530,10 +550,23 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         };
         u.extra.ortho.v[ai].drag = Some(d);
     }
+    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     if let (Some(Drag::Boxed { start }), Some(p)) = (&u.extra.ortho.v[ai].drag, resp.interact_pointer_pos()) {
         let r = Rect::from_two_pos(*start, p);
-        painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(226, 176, 92, 26));
-        painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+        if a == Axis::Top {
+            // the top view's frame is counted and applied by the world, as the 3D view's is
+            let v = &u.extra.ortho.v[ai];
+            let (w0, w1) = (to_world(v, rect, *start), to_world(v, rect, p));
+            u.frame.top_req = Some((bevy::math::Vec2::new(w0.0, w0.1), bevy::math::Vec2::new(w1.0, w1.1), super::frame::Op::of(shift, ctrl)));
+            if u.frame.over == Some(super::frame::Over::Top) {
+                super::frame::paint(&painter, r, &u.frame);
+            } else {
+                painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+            }
+        } else {
+            painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(226, 176, 92, 26));
+            painter.rect_stroke(r, 0.0, egui::Stroke::new(1.0, ACCENT), egui::StrokeKind::Middle);
+        }
     }
     if resp.drag_stopped() {
         let end = resp.interact_pointer_pos().or(hover);
@@ -541,26 +574,34 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         let v = &u.extra.ortho.v[ai];
         match (v.drag.as_ref(), end) {
             (Some(Drag::Move { start, ids }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, false);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     cx.actions.push(Action::Move { ids: Some(ids.clone()), delta: Some(a.lift(off.0, off.1)), to: None });
                 }
             }
             (Some(Drag::Brushes { start }), Some(p)) => {
-                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, true);
+                let off = snap_off(cx, (p.x - start.x) / s, -(p.y - start.y) / s, ctrl);
                 if off.0.abs() > 0.01 || off.1.abs() > 0.01 {
                     let d = a.lift(off.0, off.1);
                     cx.actions.push(Action::Brush(crate::brushes::BrushReq { op: "move".into(), delta: Some(d.map(|x| x as f64)), ..Default::default() }));
                 }
             }
-            (Some(Drag::Side { start, id, k, out, at }), Some(p)) => {
+            (Some(Drag::Side { start, id, k, out, .. }), Some(p)) => {
                 let d = if *k == 0 { (p.x - start.x) / s } else { -(p.y - start.y) / s };
-                let d = snap_to(cx, at + d) - at;
-                if d.abs() > 0.01 {
+                let d = snap_to(cx, d, ctrl);
+                if held_side.is_some() {
+                    // the preview held the side a unit off the other one: the block would not survive the drop
+                    cx.actions.last_ui = Some(crate::refusal::THIN.to_string());
+                } else if d.abs() > 0.01 {
                     let n = if *k == 0 { a.lift(*out, 0.0) } else { a.lift(0.0, *out) };
                     let req = crate::brushes::BrushReq { op: "face_toward".into(), brush: Some(*id), normal: Some(n.map(|x| x as f64)), dist: Some((d * out) as f64), ..Default::default() };
                     cx.actions.push(Action::Brush(req));
                 }
+            }
+            (Some(Drag::Boxed { start }), Some(p)) if a == Axis::Top => {
+                let (w0, w1) = (to_world(v, rect, *start), to_world(v, rect, p));
+                u.frame.top_req = None;
+                u.frame.top_done = Some((bevy::math::Vec2::new(w0.0, w0.1), bevy::math::Vec2::new(w1.0, w1.1), super::frame::Op::of(shift, ctrl)));
             }
             (Some(Drag::Boxed { start }), Some(p)) => {
                 let r = Rect::from_two_pos(*start, p);
@@ -639,19 +680,21 @@ fn view_ui(ui: &mut egui::Ui, u: &mut UiState, cx: &mut Cx, a: Axis, cam: Option
         }
     }
     if over_grip && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Тяните — сдвинуть эту грань блока по сетке");
+        resp.on_hover_text(crate::cmds::fill("{mouse:drag} — сдвинуть эту грань блока по сетке"));
     } else if over_brush && hovered_id.is_none() && u.extra.ortho.v[ai].drag.is_none() {
-        resp.on_hover_text("Выбранный блок: тяните — сдвинуть его; квадратики по краям — двигать грани");
+        resp.on_hover_text(crate::cmds::fill("Выбранный блок: {mouse:drag} — сдвинуть его; квадратики по краям — двигать грани"));
     } else if let (None, Some(_), true) = (hovered_id, brush_hover, u.extra.ortho.v[ai].drag.is_none()) {
-        resp.on_hover_text("Блок: щелчок — выбрать, Shift+щелчок — добавить; выбранный двигают мышью, грани — за квадратики");
+        resp.on_hover_text(crate::cmds::fill("Блок: {mouse:left} — выбрать, Shift + {mouse:left} — добавить; выбранный двигают мышью, грани — за квадратики"));
     } else if let Some(id) = hovered_id {
         if u.extra.ortho.v[ai].drag.is_none() {
-            resp.on_hover_text(format!("{}\nщелчок — выбрать, тянуть — сдвинуть; колесо — масштаб; средняя или правая кнопка — двигать вид; двойной щелчок — камеру сюда", super::overlay::title(cx.ed, cx.cat, id)));
+            resp.on_hover_text(format!("{}\n{}", super::overlay::title(cx.ed, cx.cat, id), crate::cmds::fill("{mouse:left} — выбрать, {mouse:drag} — сдвинуть; {mouse:wheel} — масштаб; {mouse:middle} или {mouse:rdrag} — двигать вид; {mouse:double} — камеру сюда")));
         }
     }
     let v = &mut u.extra.ortho.v[ai];
     v.drawn = drawn;
     v.dots = dots;
+    v.hover = hovered_id;
+    v.hover_block = brush_under;
 }
 
 /// Drawn and pickable in 2D exactly as in 3D: not hidden, its layer on, the only-mine filter; selected things always.
@@ -669,19 +712,28 @@ enum Live {
     Side(u64, usize, f32, f32),
 }
 
-/// A coordinate on the grid, or on whole units with snapping off.
-fn snap_to(cx: &Cx, x: f32) -> f32 {
-    let g = if cx.view.snap { cx.view.block_grid() } else { 1.0 };
+/// A side's travel by whole steps (whole units with snapping off or Ctrl down): a side off whole units keeps its
+/// offset.
+fn snap_to(cx: &Cx, x: f32, ctrl: bool) -> f32 {
+    let g = cx.view.move_step(ctrl);
     (x / g).round() * g
 }
 
-/// An offset on the grid; blocks keep their own coarser step.
-fn snap_off(cx: &Cx, h: f32, v: f32, blocks: bool) -> (f32, f32) {
-    if cx.view.snap {
-        let g = if blocks { cx.view.block_grid() } else { cx.view.grid.max(1.0) };
-        ((h / g).round() * g, (v / g).round() * g)
+/// An offset by whole steps, or by whole units with snapping off or Ctrl down.
+fn snap_off(cx: &Cx, h: f32, v: f32, ctrl: bool) -> (f32, f32) {
+    let g = cx.view.move_step(ctrl);
+    ((h / g).round() * g, (v / g).round() * g)
+}
+
+/// A side of a block dragged in a 2D view: where it lands, kept at least a unit from the opposite side, and
+/// whether it had to be held there.
+fn side_to(lo: f32, hi: f32, out: f32, d: f32) -> (f32, f32, bool) {
+    if out > 0.0 {
+        let h = hi + d;
+        if h < lo + 1.0 { (lo, lo + 1.0, true) } else { (lo, h, false) }
     } else {
-        (h.round(), v.round())
+        let l = lo + d;
+        if l > hi - 1.0 { (hi - 1.0, hi, true) } else { (l, hi, false) }
     }
 }
 

@@ -341,12 +341,15 @@ try:
         to = to if min(abs(to - x) for x in xs) >= 80 else None
         if check(to is not None, f'room on the wall for the copy: doors at {xs}'):
             u5 = e.status()['undo']
-            n_before = len(solids(e))
+            walls_before = solids(e)
             e.call(cmd='select', ids=[C])
             e.settle(4)
             e.call(cmd='move', ids=[C], delta=[to - src['origin'][0], 0, 0])
             F.until(lambda: e.status()['undo'] > u5 and (hole_of(e, C).get('owned') or {}).get('lo') not in (None, own_d.get('lo')), 8)
             e.settle(6)
+            where = {x['id']: x['origin'] for x in e.call(cmd='list', model=DOOR)['entities']}
+            check(abs(where[C][0] - to) < 0.5 and abs(where[C][1] - src['origin'][1]) < 0.5, f'the copy is where it was moved to: {where[C]} vs x {to}')
+            check(all(abs(a - b) < 0.5 for a, b in zip(where[D], src['origin'])), f'the door has not moved: {where[D]} vs {src["origin"]}')
             od = hole_of(e, D).get('owned') or {}
             check(od.get('lo') == own_d.get('lo') and od.get('hi') == own_d.get('hi'), f'the door left standing keeps its hole: {od} vs {own_d}')
             rc = hole_of(e, C)
@@ -354,19 +357,26 @@ try:
             wc = expected(rc['corners'], bottom)
             gc = (oc.get('lo', [0, 0])[0], oc.get('lo', [0, 0])[1], oc.get('hi', [0, 0])[0], oc.get('hi', [0, 0])[1])
             check(oc and all(abs(a - b) < 1.01 for a, b in zip(wc, gc)), f'the copy moved alone got its own hole where it is now: {gc} vs {wc}')
+            check(oc and abs((gc[0] + gc[2]) / 2 - to) < 1.01, f'that hole is round the place the copy was moved to: {gc} vs x {to}')
             check(e.status()['undo'] == u5 + 1, f'the move and the new hole are one step: {u5} -> {e.status()["undo"]}')
-            check(len(solids(e)) != n_before, 'the wall was cut again for the new hole')
+            check(solids(e) != walls_before, 'the wall was cut again for the new hole')
             print(e.shot('c3_copy_moved'))
             e.inp({'key_down': 'Control'}, {'key': 'Z'}, {'key_up': 'Control'}, frames=10)
             e.settle(6)
             back = hole_of(e, C).get('owned') or {}
-            check(back.get('lo') == own_d.get('lo') and len(solids(e)) == n_before, f'one Ctrl+Z puts the copy back in the shared hole, the new hole gone: {back}')
-        # the copy deleted from the shared hole: nothing to fill, the door still stands in it
-        e.call(cmd='delete', ids=[C])
+            check(back.get('lo') == own_d.get('lo') and solids(e) == walls_before, f'one Ctrl+Z puts the copy back in the shared hole and the wall as it was: {back}')
+        # the copy deleted from the shared hole with the Delete key: nothing to fill, the door still stands in it
+        e.call(cmd='tool', name='select')
+        e.call(cmd='select', ids=[C])
+        e.settle(6)
+        walls_kept = solids(e)
+        e.key('Delete', frames=8)
         e.settle(8)
+        left = doors(e)
+        check(C not in left and D in left, f'Delete took the copy and only it: {left}')
         check(not ui(e).get('model_cut_offer'), f'deleting the copy offers no filling of the hole the door keeps: {ui(e).get("model_cut_offer")}')
         od = hole_of(e, D).get('owned') or {}
-        check(od.get('lo') == own_d.get('lo'), 'the door keeps its hole')
+        check(od.get('lo') == own_d.get('lo') and solids(e) == walls_kept, 'the door keeps its hole, the wall untouched')
         e.key('Escape', frames=4)
 
     # ---------------------------------------------------------------- a pillar narrower than the door

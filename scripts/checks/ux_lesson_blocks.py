@@ -67,6 +67,8 @@ L.done(5, '«Проём…» open on the piece')
 # look at the piece's long side and drag a frame on it
 L.aim([-120, -600, Z + 90], [5, 90])
 L.drag(L.px([-200, -32, Z + 40]), L.px([-80, -32, Z + 140]), frames=16)
+# the frame let go waits on the wall: «Вырезать» beside it cuts it
+L.click('cut:bar:go', frames=10)
 L.done(6, 'a hole through the piece')
 e.check('Проём' in undo_labels(e), 'one step «Проём» in the history')
 e.shot('blocks_hole')

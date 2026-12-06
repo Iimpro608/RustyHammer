@@ -4,8 +4,9 @@ started on A itself says in words that the tabs are in the other window, shows o
 over unsaved work asks the usual question; nothing it does touches the list or A's parked copy. The second
 window quits cleanly, the first is killed: its lock file is left behind. A third window started on the start
 screen takes the lock over and lists the open tabs there, A with its dot; a click on A brings its work back.
-usage: tabs_two.py"""
+usage: tabs_two.py [scale]"""
 import hashlib, os, shutil, sys, time
+SCALE = sys.argv[1] if len(sys.argv) > 1 else '1.0'
 from hlib import *
 
 tag = 'tabs2'
@@ -64,7 +65,7 @@ def click(e, name):
 
 
 def start(sub, *args):
-    return Ed(sub, {'WF_SCALE': '1.0', 'WF_MAPS_DIR': W + '/maps', 'WF_WINDOW': '1280x800', 'WF_CLIPBOARD_TEXT_FILE': f'{W}/{sub}_clip.txt', 'WF_CLIPBOARD_FILE': W + '/no_picture.png'}, args=args)
+    return Ed(sub, {'WF_SCALE': SCALE, 'WF_MAPS_DIR': W + '/maps', 'WF_WINDOW': '1280x800', 'WF_CLIPBOARD_TEXT_FILE': f'{W}/{sub}_clip.txt', 'WF_CLIPBOARD_FILE': W + '/no_picture.png'}, args=args)
 
 
 one = two = three = None

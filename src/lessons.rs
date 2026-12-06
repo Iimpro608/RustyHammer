@@ -2611,7 +2611,7 @@ pub fn system(
                 .into_iter()
                 .chain(u.extra.rects.iter().filter(|(k, _, _)| {
                     let k: &str = k;
-                    k == "shape:card" || k == "water:card" || k == "keys:panel" || k.starts_with("group:row:")
+                    k == "shape:card" || k == "water:card" || k == "keys:panel" || k.starts_with("group:row:") || k.starts_with("daylight:")
                 }).map(|(_, r, _)| *r))
                 .collect();
             let free = free_part(view.shrink(12.0), &over);

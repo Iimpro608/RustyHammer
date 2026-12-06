@@ -414,6 +414,10 @@ class Lesson:
         # a «Показать» may fly the view: points after this are aimed from the check's camera again
         if getattr(self, 'aimed', None):
             self.aim(*self.aimed)
+        # the step it went on to fits the view to its own picture once more: aim through that view
+        if self.lesson():
+            self.e.settle(6)
+            self.picture_clear()
 
     def part(self, k, n, of, name=None):
         """The lesson has come to step k, the first of part n of `of`: the card says which part and that one can stop
@@ -441,6 +445,12 @@ class Lesson:
             framed = bool(self.rects().get('lesson:ghost_at')) and want_ang is not None and abs(ang[0] - want_ang[0]) < 2 and abs((ang[1] - want_ang[1] + 180) % 360 - 180) < 2
             e.check(near or framed, f'part {n}: the view has come to the part\'s place ({[round(x) for x in p[:2]]} vs {want[:2]}{", moved to fit its picture" if framed and not near else ""})')
         card = self.rects().get('lesson:card')
+        rs = self.rects()
+        view, keys = rs.get('view'), rs.get('keys:panel')
+        if card and view:
+            inside = view[0] - 1 <= card[0] and view[1] - 1 <= card[1] and card[2] <= view[2] + 1 and card[3] <= view[3] + 1
+            on_keys = bool(keys) and card[0] < keys[2] and keys[0] < card[2] and card[1] < keys[3] and keys[1] < card[3]
+            e.check(inside and not on_keys, f'part {n}: the card stays in the view under the tabs and off the keys (card {card}, view {view}, keys {keys})')
         cut = [c for c in ((e.ui() or {}).get('texts') or {}).get('cut') or []
                if card and card[0] - 2 <= c['box'][0] and c['box'][2] <= card[2] + 2 and card[1] - 2 <= c['box'][1] and c['box'][3] <= card[3] + 2]
         if self.rects().get('lesson:more'):

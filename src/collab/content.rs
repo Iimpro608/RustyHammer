@@ -756,7 +756,13 @@ fn pump_offers(world: &mut World) {
         let (models, materials, sounds, sky) = {
             let ed = world.resource::<Editor>();
             let r = crate::content::refs(&ed.doc);
-            let materials: Vec<String> = r.materials.keys().filter(|m| !m.is_empty() && !m.starts_with("tools/")).cloned().collect();
+            let mut materials: Vec<String> = r.materials.keys().filter(|m| !m.is_empty() && !m.starts_with("tools/")).cloned().collect();
+            // the ground palette's own tiles: the others need their pictures before anything is painted with them
+            for m in ed.doc.world_key(crate::paint::KEY).unwrap_or_default().split(';').map(|m| m.trim().to_ascii_lowercase()) {
+                if !m.is_empty() && !materials.contains(&m) {
+                    materials.push(m);
+                }
+            }
             (r.models.keys().cloned().collect::<Vec<_>>(), materials, r.sounds.keys().cloned().collect::<Vec<_>>(), ed.doc.world_key("skyname"))
         };
         let mut x = world.resource_mut::<Xfer>();
@@ -834,6 +840,10 @@ fn refresh(world: &mut World) {
     // a sky drawn before its faces came stays blank until built again
     if arrived.iter().any(|f| f.starts_with("materials/skybox/")) {
         crate::env::reload_sky(world);
+    }
+    // blends and palette tiles read the files: a material that came may pair a texture now
+    if arrived.iter().any(|f| f.starts_with("materials/")) && world.contains_resource::<crate::paint::Palette>() {
+        crate::paint::invalidate(world);
     }
     let Some(r) = world.get_resource::<Editor>().map(|e| crate::content::refs(&e.doc)) else { return };
     let pending = pending_paths(world.resource::<Xfer>());

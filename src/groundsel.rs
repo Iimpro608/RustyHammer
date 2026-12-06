@@ -45,18 +45,23 @@ fn ready_alpha(material: &str) -> Option<f64> {
 /// when it has no project; after «Сохранить как» the new place), written there unless that very file is there.
 fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static GroundPreset), String> {
     let g = GROUNDS.iter().find(|g| g.key == key).ok_or_else(|| format!("ground: {} (not {key})", GROUNDS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")))?;
-    if g.own.is_none() {
-        return Ok((g.material.to_string(), g));
-    }
+    let Some(own) = &g.own else { return Ok((g.material.to_string(), g)) };
+    let unsaved = format!("«{}» — это свой материал карты, его файл кладётся в папку рядом с картой. Сохраните карту в файл и выберите снова.", g.label);
+    map_material(world, &format!("ground_{key}"), &own.vmt(), g.label, &unsaved).map(|m| (m, g))
+}
+
+/// A material of the map's own, `<own folder>/<leaf>`, in the resources folder of the map's file as it is now,
+/// written with `text` unless that very file is there. `unsaved` is the refusal for a map not yet in a file.
+pub fn map_material(world: &mut World, leaf: &str, text: &str, title: &str, unsaved: &str) -> Result<String, String> {
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
     let map = world.resource::<Editor>().doc.path.clone();
     let map = std::path::absolute(&map).unwrap_or(map);
     if map.file_stem().is_none_or(|s| s.is_empty()) {
-        return Err(format!("«{}» — это свой материал карты, его файл кладётся в папку рядом с картой. Сохраните карту в файл и выберите снова.", g.label));
+        return Err(unsaved.to_string());
     }
     let l = crate::app::project::locate(&world.resource::<crate::AppPaths>().0, &map);
     let root = l.content_dir();
-    let want = format!("{}/ground_{key}", crate::content::own_name(&l, &map));
+    let want = format!("{}/{leaf}", crate::content::own_name(&l, &map));
     let rel = format!("materials/{want}.vmt");
     // the content in memory still reads the folder of the file the map was opened from
     let moved = vfs.project_root().is_none_or(|r| !same_dir(&r, &root));
@@ -65,7 +70,7 @@ fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static Gro
         vfs.set_project(Some(root.clone()));
     }
     let known = vfs.exists(&rel);
-    let written = crate::app::newmap::ensure_own(&root, &want, g)?;
+    let written = crate::app::newmap::ensure_vmt(&root, &want, text, title)?;
     if written {
         crate::wlog!("земля: свой материал {want} в {}", root.display());
     }
@@ -75,7 +80,7 @@ fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static Gro
     if !known || written {
         crate::brushes::material_arrived(world, &want);
     }
-    Ok((want, g))
+    Ok(want)
 }
 
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {

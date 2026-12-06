@@ -57,6 +57,9 @@ pub struct DispReq {
     pub turn: Option<f64>,
     #[serde(default)]
     pub strength: Option<f64>,
+    /// `paint_add`: the material whose texture joins the «Красить» palette of this map.
+    #[serde(default)]
+    pub material: Option<String>,
 }
 
 /// What the «Рельеф» block of the faces card shows.
@@ -530,7 +533,7 @@ pub fn op(world: &mut World, r: DispReq) -> ActionResult {
     match r.op.as_str() {
         "info" => Ok(info(world, &r)),
         "draw" | "new" | "replace" => crate::disp_new::op(world, &r),
-        "palette" => crate::paint::op(world, &r),
+        "palette" | "paint_add" => crate::paint::op(world, &r),
         "auto" => Ok(crate::autopaint::report(world)),
         "shapes" => Ok(crate::shapes::report(world)),
         "path" => Ok(crate::trail::report(world)),

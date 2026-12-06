@@ -889,7 +889,7 @@ pub fn prism_text(sid: u64, side_ids: &[u64], poly: &[[f64; 2]], z0: f64, z1: f6
 fn bank_swatch(pal: &Palette) -> Option<String> {
     let green = |s: &crate::paint::Swatch| s.rgb[1] - (s.rgb[0] + s.rgb[2]) / 2.0;
     let dark = |s: &crate::paint::Swatch| s.rgb.iter().sum::<f32>();
-    pal.swatches.iter().min_by(|a, b| green(a).total_cmp(&green(b)).then(dark(a).total_cmp(&dark(b)))).map(|s| s.tex.clone())
+    pal.paired().min_by(|a, b| green(a).total_cmp(&green(b)).then(dark(a).total_cmp(&dark(b)))).map(|s| s.tex.clone())
 }
 
 #[derive(Default)]
@@ -2687,7 +2687,7 @@ pub fn overlay_system(mut contexts: EguiContexts, mut d: ResMut<ShapeDraw>, mut 
                 look.1.water = crate::water::material_of(b, ed, first.as_deref());
             }
         }
-        look.1.paints = pal.as_ref().map_or_else(Vec::new, |p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect());
+        look.1.paints = pal.as_ref().map_or_else(Vec::new, |p| p.paired().map(|s| (s.tex.clone(), s.name.clone())).collect());
     }
     let ctx = contexts.ctx_mut()?.clone();
     let vr = u.as_ref().and_then(|u| u.view_rect.map(|v| egui::Rect::from_min_max((v.min.to_vec2() / u.zoom).to_pos2(), (v.max.to_vec2() / u.zoom).to_pos2())));

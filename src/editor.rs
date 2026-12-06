@@ -1236,7 +1236,7 @@ pub fn cast(world: &World, o: Vec3, d: Vec3, skip: &HashSet<u64>, with_entities:
         let p = &ents.pick[&id];
         let hit: Option<Hit> = match &p.model {
             Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(&rt.bvh, &p.world_from_local, o, d, 1e7)),
-            None => Some(Hit { t: t0, normal: -d }),
+            None => Some(Hit { t: t0, normal: -d, along: false }),
         };
         if let Some(h) = hit {
             if best.as_ref().map(|b| h.t < b.t).unwrap_or(true) {

@@ -411,6 +411,8 @@ pub struct Stroke {
     paint_to: HashMap<usize, Option<f64>>,
     /// Blends (kept texture, new texture) that could not be written this stroke: tried again on the next press.
     no_blend: BTreeSet<(String, String)>,
+    /// Own blends already checked for freshness during this stroke.
+    checked_blends: BTreeSet<String>,
     /// The button went down in the view and is still held: the stroke begins as soon as the brush is on the ground,
     /// so a press just off its edge is not lost.
     armed: bool,
@@ -607,6 +609,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.id = Some(crate::tools::seed_now());
         s.paint_to.clear();
         s.no_blend.clear();
+        s.checked_blends.clear();
         // a note belongs to the stroke that left ground unpainted
         world.resource_mut::<UiState>().terrain.note = None;
         let level = world.resource::<UiState>().terrain.level_z;
@@ -709,7 +712,11 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let mut ask_rim: Vec<V3> = Vec::new();
     let mut note: Option<String> = None;
     let mut make: BTreeSet<(String, String)> = BTreeSet::new();
-    let no_blend = world.resource::<Stroke>().no_blend.clone();
+    let mut check_blends: BTreeSet<String> = BTreeSet::new();
+    let (no_blend, checked_blends) = {
+        let st = world.resource::<Stroke>();
+        (st.no_blend.clone(), st.checked_blends.clone())
+    };
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         if t.patches.len() != allow_of {
@@ -825,6 +832,12 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             if paint && to.is_none() {
                 continue;
             }
+            if paint {
+                let m = crate::vfs::normalize(&p.material);
+                if !checked_blends.contains(&m) {
+                    check_blends.insert(m);
+                }
+            }
             for k in 0..p.pos.len() {
                 if !reach[k] {
                     continue;
@@ -934,6 +947,10 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             world.resource_mut::<Stroke>().no_blend.insert((keep, with));
             note = Some(e);
         }
+    }
+    for m in check_blends {
+        world.resource_mut::<Stroke>().checked_blends.insert(m.clone());
+        crate::paint::refresh_blend(world, &m);
     }
     if paint && ui.swatch.is_some() {
         let mut u = world.resource_mut::<UiState>();

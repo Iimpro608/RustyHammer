@@ -1,6 +1,6 @@
 # Ground in «Онлайн» (`terronline`): status
 
-Base: `batch-next2` at fe545b9.
+Base: `batch-next2` at fe545b9 (published build 3291b20; batch-next2 past fe545b9 is long lessons, not yet published, not merged).
 
 ## Why ground did not work in «Онлайн»
 - On joining, the editor put the «Земля» tool down, and every ground action was refused as «Рельеф» («…пока
@@ -53,6 +53,13 @@ Base: `batch-next2` at fe545b9.
   made over (`ground::rebase`); places others wrote meanwhile are left to them and counted in the «не легло» note.
 - Autosave waits for 2 s of quiet at most 30 s past its time, so constant sculpting is still saved.
 
+- Another's whole-brush change, skipped while this editor has ground of its own on the way for that brush, puts
+  the brush in `need_facts`: it is asked once that settles. Before, a change that kept the make-up (owner changed,
+  brush removed and brought back) stayed lost here until a reconnect.
+- A thing whose facts never settle is asked 5 times (every 2 s), then logged and left until the next map.
+- Texture axes are read as the engine reads them: `[x y z shift] scale`, any spaces, finite numbers, no size
+  limit. 366 map files on this machine (36 million axis lines) all have the plain form; none would be refused.
+
 ## Commit 3c3e314
 Its message says «Новый рельеф» and the other ground-making actions are open in «Онлайн». They are not; the
 list above («Still refused…») is what the code does.
@@ -70,9 +77,9 @@ server reads the journal only up to the first ground line and drops everything a
 ## Checks after review (fe545b9 merged, fixes above)
 | what | result |
 |---|---|
-| `cargo test --workspace --release` | 875 passed, 0 failed |
-| new tests with the fixes taken out | 7 of them fail (own cells, held-stroke undo, refused batch, server's before, owner take-back, axis numbers / places twice, autosave) |
-| `collab_ground.py 1.25` | 49 of 49, one pass |
+| `cargo test --workspace --release` | 878 passed, 0 failed (after the second reading: skipped brush, facts tries, axes) |
+| new tests with the fixes taken out | 7 + 3 of them fail (own cells, held-stroke undo, refused batch, server's before, owner take-back, axis numbers / places twice, autosave) |
+| `collab_ground.py 1.25` | 49 of 49, one pass; again 49 of 49 on 88a9482 |
 | `collab_basic.py` | 51 of 51, one pass |
 | frames | held step: B's mound at its place, A's ground flat after A's Ctrl+Z |
 

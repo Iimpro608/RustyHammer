@@ -595,6 +595,11 @@ impl Lessons {
     pub fn active(&self) -> bool {
         self.run.is_some() || self.pending.is_some() || self.picker || self.ended.is_some()
     }
+
+    /// The marks the running step points at.
+    pub fn pointing(&self) -> &[String] {
+        self.run.as_ref().and_then(|r| self.list.get(r.lesson)?.steps.get(r.step)).map_or(&[], |s| &s.point)
+    }
 }
 
 pub struct Run {
@@ -1504,6 +1509,8 @@ fn follow_mode(world: &mut World, at: (usize, usize), d: &Done, point: &[String]
     let row = d.row.as_deref().or_else(|| {
         point.iter().filter_map(|m| m.strip_prefix("tool:")).find_map(|l| crate::ui::toolgroups::TOOLS.iter().find(|t| t.label == l).map(|t| t.id))
     });
+    // a row folded into another entry («Проём» into «Проём / вырез») is on the strip as that entry
+    let row = row.map(crate::ui::toolgroups::merged);
     let fits_row = row.is_none_or(|r| modes::tools(cur, false).iter().any(|t| t.id == r));
     if fits_group && fits_row {
         return;

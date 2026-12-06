@@ -493,7 +493,7 @@ pub fn items() -> Vec<Item> {
     let mut v = vec![Item { id: SELECT, group: None, cmd: Cmd::ToolSelect, icon: Icon::Select, label: "Двигать (Выбор)", mode: None }];
     // «Оптимизация» is not on the strip of «Всё», but its tools are still looked up here
     for g in Group::ALL.into_iter().chain([Group::Opt]) {
-        v.extend(toolgroups::of(g).map(Item::of));
+        v.extend(toolgroups::each(g).map(Item::of));
     }
     // mechanisms are made from the card of selected blocks, not with a tool of their own: «Показать» takes
     // the selecting tool

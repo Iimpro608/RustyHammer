@@ -33,6 +33,9 @@ pub enum Cmd {
     ToolHole,
     ToolCutout,
     ToolShapeCut,
+    ToolModelCut,
+    /// «Проём / вырез»: one entry for every way to make a hole, the variant picked on its card.
+    ToolCut,
     ToolLadder,
     ToolDecal,
     Hollow,
@@ -221,6 +224,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ToolLadder, id: "tool.ladder", label: "Приставная лестница: лезть вверх по стене", words: "лестница приставная лезть залезть подняться крыша стена вверх стремянка ladder climb", icon: Icon::Ladder, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolDecal, id: "tool.decal", label: "Наклейка: картинка на стену, пол или землю", words: "наклейка картинка надпись знак табличка пятно кровь граффити трещина декаль оверлей decal overlay sticker sign picture", icon: Icon::ToolDecal, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolShapeCut, id: "tool.shapecut", label: "Вырезать форму: круглая дыра, по точкам, оставить только форму", words: "вырезать форму круг круглая дыра отверстие дырка люк по точкам контур многоугольник прямоугольник арка оставить только это обрезать shape cut hole circle round outline points", icon: Icon::ShapeCut, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolCut, id: "tool.cut", label: "Проём / вырез: дверь, окно, отверстие, своя форма", words: "проём вырез вырезать дыра отверстие окно дверь арка ворота люк круг квадрат своя форма по точкам насквозь глубина opening hole cut window door arch", icon: Icon::ToolCut, need: Need::Map, keys: &[], hammer: None },
+    Def { cmd: Cmd::ToolModelCut, id: "tool.modelcut", label: "Проём под модель: дверь или окно в стене", words: "проём под модель дверь окно вдвинуть прорезать стену вырез модель door window model opening cut", icon: Icon::ModelCut, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::ToolCutout, id: "tool.cutout", label: "Проём в стене: прямоугольник, арка, круг, овал", words: "проём дыра отверстие окно дверь арка круг круглое овал вырезать прорезать своя форма opening hole window door arch circle oval cut", icon: Icon::Cutout, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::Hollow, id: "brush.hollow", label: "Сделать блок полым", words: "полый пустой стены комната коробка hollow room walls", icon: Icon::Hollow, need: Need::Sel, keys: &[], hammer: None },
     Def { cmd: Cmd::MergeBrushes, id: "brush.merge", label: "Слить блоки в один", words: "слить объединить склеить merge join", icon: Icon::Merge, need: Need::Sel, keys: &[], hammer: None },

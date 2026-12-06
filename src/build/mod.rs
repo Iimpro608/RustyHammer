@@ -4347,7 +4347,11 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
                     format!("длина {} · подъём {} · уклон {deg:.0}°{warn}", fmt_len(l), fmt_len(u.ramp_rise))
                 }
                 Kind::Arch => format!("ширина {} · проход {}", fmt_len(l), fmt_len((l - 2.0 * u.arch_pier).max(0.0))),
-                _ => format!("длина {}", fmt_len(l)),
+                _ => {
+                    let (a, b) = (p.a?, p.b?);
+                    let g = crate::ui::linelabel::angles([a[0], a[1], 0.0], [b[0], b[1], 0.0], None);
+                    format!("длина {} · {}", fmt_len(l), crate::ui::linelabel::plan_words(&g))
+                }
             })
         });
         u.hint = match &draw {
@@ -4732,7 +4736,10 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
             (Some(d), Some(s)) => {
                 let v = sub2(s.p, d.start);
                 let l = len2(v);
-                (l >= 1.0).then(|| format!("{} · {:.0}°", fmt_len(l), v[1].atan2(v[0]).to_degrees().rem_euclid(360.0)))
+                (l >= 1.0).then(|| {
+                    let g = crate::ui::linelabel::angles([d.start[0], d.start[1], 0.0], [s.p[0], s.p[1], 0.0], None);
+                    format!("{} · {}", fmt_len(l), crate::ui::linelabel::plan_words(&g))
+                })
             }
             _ => None,
         };

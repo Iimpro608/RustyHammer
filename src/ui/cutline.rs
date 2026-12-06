@@ -391,9 +391,18 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
     if !matches!(u.tool, Tool::Clip | Tool::Bevel) {
         return;
     }
+    // the cut line's length, slope and direction: to the pointer while its end is chosen, then the line put down
+    let words = {
+        let s = &u.cutl;
+        s.face.as_ref().and_then(|f| {
+            let at = |q: V2| f.plane.at(q, f.plane.w);
+            Some(super::linelabel::words(at(s.a?), at(s.b.or(s.pointer)?), None))
+        })
+    };
     if actions.ui_report.is_object() {
         let s = &u.cutl;
         actions.ui_report["cutline"] = serde_json::json!({
+            "words": words,
             "stage": s.stage(), "brush": s.face.as_ref().map(|f| f.brush), "normal": s.face.as_ref().map(|f| f.plane.n),
             "a": s.ends().map(|e| e.0).or_else(|| s.face.as_ref().zip(s.a).map(|(f, a)| f.plane.at(a, f.plane.w))),
             "b": s.ends().map(|e| e.1), "tilt": s.tilt, "pieces": s.preview.len(), "ids": s.preview.iter().map(|h| h.id).collect::<Vec<_>>(), "missed": s.missed,
@@ -414,20 +423,14 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         let s = &u.cutl;
         let base = match s.stage() {
             0 => "{mouse:left} на грани блока — начало линии".to_string(),
-            1 => {
-                let l = match (s.a, s.pointer) {
-                    (Some(a), Some(p)) => (a[0] - p[0]).hypot(a[1] - p[1]),
-                    _ => 0.0,
-                };
-                format!("{{mouse:left}} — конец линии · {} м ({l:.0} ед.)\nCtrl — без сетки, {{mouse:right}} — заново", metres(l))
-            }
+            1 => format!("{{mouse:left}} — конец линии\n{}\nCtrl — без сетки, {{mouse:right}} — заново", words.clone().unwrap_or_default()),
             _ => {
                 let what = match s.over {
                     Some(true) => "\n{mouse:left} — убрать голубую часть",
                     Some(false) => "\n{mouse:left} — убрать оранжевую часть",
                     None => "\n{mouse:left} по части — убрать её",
                 };
-                format!("Наклон {:.0}° — тяните вверх или вниз, чтобы наклонить{what}\nEnter — разрезать и оставить обе", s.tilt)
+                format!("Линия: {}\nНаклон {:.0}° — тяните вверх или вниз, чтобы наклонить{what}\nEnter — разрезать и оставить обе", words.clone().unwrap_or_default().replace('\n', " · "), s.tilt)
             }
         };
         match s.why.as_ref().or(s.last.as_ref()) {

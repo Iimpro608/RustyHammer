@@ -1,6 +1,6 @@
 # Ground in «Онлайн» (`terronline`): status
 
-Base: `batch-next2` at 7af0f66.
+Base: `batch-next2` at fe545b9.
 
 ## Why ground did not work in «Онлайн»
 - On joining, the editor put the «Земля» tool down, and every ground action was refused as «Рельеф» («…пока
@@ -37,12 +37,50 @@ Base: `batch-next2` at 7af0f66.
 - Old server or old room host (protocol below 5): the connection stops with a clear text that the server must be
   updated; a newer server keeps the old «нужна та же версия» text.
 
+## After review (base now `batch-next2` fe545b9)
+- Others' cells that come in also go into the noted state of the brush (`Doc::apply_net`), so the next own batch
+  does not carry them back as one's own; during a held stroke they also go into that stroke's undo step, so Ctrl+Z
+  does not take them back.
+- The server makes the `before` of ground cells itself from its own text (`own_numbers`); the client's `before` is
+  not written anywhere. A batch with nothing left to change gets an Ack without a history entry. A failed change is
+  taken back by the brush's whole text (`take_back`).
+- Ground checks: axis values must be `[x y z shift] scale` with finite numbers (`numbers_ok` too); empty sides,
+  empty rows and a place twice are refused.
+- An owner's take-back of someone's ground: the brush's own id no longer counts as «taken by something else».
+- A refused ground batch: the brush is asked from the server again once nothing of it is on the way (before, the
+  next accepted batch dropped the request and the sender kept a map nobody else had).
+- After a reconnect with a fresh map, unconfirmed ground cells go again only where the map still has what they were
+  made over (`ground::rebase`); places others wrote meanwhile are left to them and counted in the «не легло» note.
+- Autosave waits for 2 s of quiet at most 30 s past its time, so constant sculpting is still saved.
+
+## Commit 3c3e314
+Its message says «Новый рельеф» and the other ground-making actions are open in «Онлайн». They are not; the
+list above («Still refused…») is what the code does.
+
 ## Map server update
 The protocol changed (4 → 5). Nothing mixes: a new editor stops at an old server (or old room host) with «Сервер
 карт старее вашего редактора… обновить его до версии …», an old editor stops at a new server with the old «нужна
 та же версия» text; no change goes in either way. The rh-server on the VPS (0.9.2) must be updated together with
 the editors. It has to be rebuilt from this branch and put on the server; its saved maps and journals are kept as
 they are (no format change on disk; old journal lines still read).
+
+Rolling the server back to an older build: first save the map in every room (stop or «Сохранить»). An older
+server reads the journal only up to the first ground line and drops everything after it.
+
+## Checks after review (fe545b9 merged, fixes above)
+| what | result |
+|---|---|
+| `cargo test --workspace --release` | 875 passed, 0 failed |
+| new tests with the fixes taken out | 7 of them fail (own cells, held-stroke undo, refused batch, server's before, owner take-back, axis numbers / places twice, autosave) |
+| `collab_ground.py 1.25` | 49 of 49, one pass |
+| `collab_basic.py` | 51 of 51, one pass |
+| frames | held step: B's mound at its place, A's ground flat after A's Ctrl+Z |
+
+New `collab_ground.py` step: A and B hold strokes about 3 s each on overlapping ground at once, then A presses
+Ctrl+Z → same maps in both, A's centre back to the start, B's centre unchanged.
+
+Not covered by a test that failed before: take-back by the brush text on a failed change, and the reconnect replay
+through `ground::rebase` (both have tests, but those were not run against the old code).
 
 ## Checks (after merging batch-next2 3291b20 with `terrpaint`)
 | what | result |

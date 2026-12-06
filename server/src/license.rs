@@ -238,9 +238,10 @@ impl Limiter {
         s.wrong.1 += 1;
     }
 
-    /// Takes back a try counted as wrong before its answer was known.
-    pub fn right(&mut self, ip: IpAddr) {
-        if let Some(s) = self.by.get_mut(&ip) {
+    /// Takes back a try counted as wrong at `taken` before its answer was known; only in the window it was
+    /// counted in, a newer window keeps its own count.
+    pub fn right(&mut self, ip: IpAddr, taken: u64) {
+        if let Some(s) = self.by.get_mut(&ip).filter(|s| s.wrong.0 <= taken && taken < s.wrong.0 + WRONG_WINDOW) {
             s.wrong.1 = s.wrong.1.saturating_sub(1);
         }
     }
@@ -288,7 +289,7 @@ impl Server {
         let d = match self.store.with(|k| decide(k, &ask, now, self.hours)) {
             Ok(d) => d,
             Err(e) => {
-                self.limiter.lock().unwrap().right(ip);
+                self.limiter.lock().unwrap().right(ip, now);
                 self.say(&format!("список ключей не прочитан: {e}"));
                 return Answer { code: Some(code::BAD.into()), now: Some(now), ..Default::default() };
             }
@@ -296,7 +297,7 @@ impl Server {
         let tail = core::normalize(&ask.key).map(|k| core::tail(&k)).unwrap_or_else(|_| "?".into());
         let dev = ask.device.get(..8).unwrap_or("?");
         if !matches!(d, Decision::Refuse { code: code::UNKNOWN | code::BAD, .. }) {
-            self.limiter.lock().unwrap().right(ip);
+            self.limiter.lock().unwrap().right(ip, now);
         }
         match d {
             Decision::Permit(p) => {

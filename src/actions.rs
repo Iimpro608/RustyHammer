@@ -1438,6 +1438,11 @@ fn check_png_path(path: &std::path::Path) -> Result<(), String> {
     if !parent.is_dir() {
         return Err(format!("{}: folder does not exist", parent.display()));
     }
+    // without access a shot is the one file still written: an old name is unlinked first, so a link
+    // standing there cannot carry the picture over a map
+    if !crate::license::ok() && std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(())
 }
 
@@ -1566,6 +1571,7 @@ fn without_access(world: &World, a: &Action) -> bool {
     match a {
         Action::Status | Action::Perf { .. } | Action::Input { .. } | Action::WindowShot { .. } | Action::Ui(_) | Action::Quit | Action::Settings { .. } => true,
         Action::App(crate::app::AppReq::State | crate::app::AppReq::About { .. }) => true,
+        Action::Drop(crate::drop::DropReq::Status) => true,
         Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
         _ => false,
     }
@@ -3022,6 +3028,10 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
 
 /// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
 fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
+    // this path also runs the edits script and writes copies; after access ended only the plain writer saves
+    if !crate::license::ok() {
+        return Err("нет доступа: рабочая копия сборки сохраняется только с ключом".into());
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let python = paths.python.clone();

@@ -56,6 +56,11 @@ pub fn run_headless(args: &[String]) -> i32 {
         return 2;
     };
     let code = code.map(|c| proto::norm_code(&c)).filter(|c| c.len() >= 6).unwrap_or_else(proto::new_code);
+    #[cfg(feature = "licensed")]
+    {
+        let _ = super::server::STILL_OPEN.set(crate::license::ok);
+        crate::license::serve_watch();
+    }
     let backups = crate::app::files::backups_dir(&std::path::absolute(&map).unwrap_or(map.clone()));
     let h = match start(Options { map: map.clone(), bind, port, code: code.clone(), autosave: Duration::from_secs(autosave), backups, keep_backups: crate::app::files::DEFAULT_BACKUPS, any_port, save_every: 0, access: Access::Code, server_name: String::new(), content: Default::default() }) {
         Ok(h) => h,
@@ -67,16 +72,38 @@ pub fn run_headless(args: &[String]) -> i32 {
     eprintln!("код комнаты: {code}");
     eprintln!("Онлайн: слушаю {bind}:{}", h.port);
     // a line `stop` on the input saves and ends; without an input this waits for the process to be killed
-    let mut line = String::new();
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(false);
+                    return;
+                }
+                Ok(_) if line.trim() == "stop" => {
+                    let _ = tx.send(true);
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
     loop {
-        line.clear();
-        match std::io::stdin().read_line(&mut line) {
-            Ok(0) | Err(_) if owned => break,
-            Ok(0) | Err(_) => loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            },
-            Ok(_) if line.trim() == "stop" => break,
-            Ok(_) => {}
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(true) => break,
+            // the input closed: an owned server ends with its editor, a free one waits to be killed
+            Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if owned => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_secs(1)),
+            _ => {}
+        }
+        // the room lives as long as the permit: the core stops taking edits the moment it ends, this saves
+        // what it has and closes the room
+        #[cfg(feature = "licensed")]
+        if !crate::license::ok() {
+            eprintln!("доступ к редактору закончился: комната закрывается, карта сохраняется");
+            break;
         }
     }
     let status = h.status.clone();

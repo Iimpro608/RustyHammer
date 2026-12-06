@@ -164,7 +164,7 @@ fn tries_from_one_address_are_limited() {
     let mut l = Limiter::default();
     for _ in 0..license::WRONG_TRIES * 2 {
         assert_eq!(l.take(ip, T0), None);
-        l.right(ip);
+        l.right(ip, T0);
     }
 }
 

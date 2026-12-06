@@ -12,6 +12,16 @@ path = "src/main.rs"
 # the editor's own sources included here carry tests that need the editor; they run there
 test = false
 
+# the key server: access keys for the editor, signed permits
+[[bin]]
+name = "rh-license"
+path = "src/license_main.rs"
+test = false
+
+[features]
+# commands for the checks only: bind a made-up computer to a key, print a permit for one
+rig = []
+
 [lib]
 name = "rh_server"
 path = "src/lib.rs"

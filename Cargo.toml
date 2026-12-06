@@ -16,6 +16,9 @@ members = [".", "server"]
 trace = ["bevy/trace_chrome"]
 # live heap bytes and asset counts in perf/status, for telling Rust memory from driver memory
 memtrace = []
+# access keys: without a permit from the key server the editor opens no maps (see docs/LICENSE_DESIGN.md);
+# the build takes RH_LICENSE_PUBKEY, RH_LICENSE_SERVER and RH_LICENSE_FP from the environment
+licensed = []
 
 [dependencies]
 bevy = { version = "0.19.1", features = ["wav", "mp3"] }

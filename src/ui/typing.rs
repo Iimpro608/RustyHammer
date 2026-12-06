@@ -222,6 +222,7 @@ mod tests {
         ("packs.rs", "packs:rename_ok", "a content pack's name"),
         ("newmap.rs", "num_focus |=", "the size of a map not made yet: Enter only keeps «Создать» from firing"),
         ("prefabs.rs", "lost_focus() && ui.input", "a prefab's name in the catalogue"),
+        ("gate.rs", "let enter = resp.lost_focus()", "the access key, sent on Enter"),
     ];
 
     #[test]

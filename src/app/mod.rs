@@ -664,6 +664,9 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
             FileDragAndDrop::HoveredFileCanceled { .. } => s.drop_hover = None,
             FileDragAndDrop::DroppedFile { path_buf, .. } => {
                 s.drop_hover = None;
+                if !crate::license::ok() {
+                    continue;
+                }
                 // pictures, models and sounds go into the open map's project; a map file opens
                 let vmf = path_buf.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmf"));
                 // packs and a teammate's map with its packs are taken with no map open too

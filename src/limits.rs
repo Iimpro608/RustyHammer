@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::bsp::Bsp;
 use crate::doc::{Doc, SolidOwner};
 use crate::editor::Editor;
-use crate::ui::theme;
+use crate::ui::{form, theme};
 
 /// Name the test build is written under (edits.py TEST_NAME).
 pub const TEST_NAME: &str = "rp_wf_edit";
@@ -1111,15 +1111,20 @@ fn groups_for<'a>(d: &Def, scan: Option<&'a DocScan>, last: Option<&'a LastBuild
     }
 }
 
-fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut actions: ResMut<crate::actions::Actions>) -> Result {
+fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut actions: ResMut<crate::actions::Actions>, ui_state: Option<Res<crate::ui::UiState>>) -> Result {
     if !st.open {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?.clone();
     let mut open = st.open;
     let rows = rows(st.last.as_deref(), st.scan.as_ref().map(|s| &s.counts), st.base());
+    let icons = ui_state.as_deref().map(|u| &u.icons);
     egui::Window::new("Лимиты движка").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(crate::ui::theme::fit_size([640.0, 560.0])).resizable(true).show(&ctx, |ui| {
         let last = st.last.clone();
+        // where the numbers come from and what changed since: one framed section above the list
+        let outer = ui;
+        let mut about = form::begin(outer, icons, Some(crate::icons::Icon::Stats), "Откуда числа");
+        let ui = &mut about.content_ui;
         ui.horizontal_wrapped(|ui| {
             match last.as_deref() {
                 Some(b) if b.error.is_none() => {
@@ -1175,6 +1180,8 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 ui.colored_label(theme::WARN, n);
             }
         }
+        form::end(about, outer, "limits:about");
+        let ui = outer;
         ui.horizontal(|ui| {
             ui.checkbox(&mut st.only_bad, "только близкие к пределу");
             let r = ui.button("Что тяжёлое…").on_hover_text("Какие постройки и материалы съедают пределы — с показом на карте");
@@ -1183,15 +1190,16 @@ fn window_system(mut contexts: EguiContexts, mut st: ResMut<LimitsState>, mut ac
                 crate::opt::open_window();
             }
         });
-        theme::rule(ui);
         let mut sorted: Vec<&Row> = rows.iter().filter(|r| !st.only_bad || r.level != Level::Ok).collect();
         sorted.sort_by(|a, b| b.level.cmp(&a.level).then(b.pct().unwrap_or(-1.0).total_cmp(&a.pct().unwrap_or(-1.0))));
-        let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for r in sorted {
-                row_ui(ui, &mut st, &mut actions, r);
-            }
+        form::boxed(ui, icons, Some(crate::icons::Icon::Limits), "Пределы карты", "limits:list_box", |ui| {
+            let sa = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for r in sorted {
+                    row_ui(ui, &mut st, &mut actions, r);
+                }
+            });
+            theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
         });
-        theme::mark(ui.ctx(), "limits:scroll", sa.inner_rect);
     });
     st.open = open;
     Ok(())

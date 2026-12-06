@@ -426,11 +426,17 @@ pub enum Action {
         #[serde(default)]
         ungroup: bool,
     },
+    /// The selection (or these things and brushes) to the clipboard, in a form any map and any running editor
+    /// can paste.
     Copy {
         #[serde(default)]
         ids: Option<Vec<u64>>,
+        #[serde(default)]
+        brushes: Option<Vec<u64>>,
     },
-    /// Paste the copied entities with their bottom centre at `pos` (default: where the view centre meets the ground).
+    /// Copy the selection, then delete it.
+    Cut,
+    /// Paste the clipboard with its bottom middle at `pos` (default: where the view centre meets the ground).
     Paste {
         #[serde(default)]
         pos: Option<[f32; 3]>,
@@ -760,6 +766,8 @@ pub enum Action {
     Game(crate::gameobj::GameReq),
     /// «Мои заготовки»: op list, save (name, replace), place (slug, at, yaw), rename, delete, export (path), import (path).
     Prefab(crate::prefab::PrefabReq),
+    /// Tabs of open maps: op state, switch (index or path), next (back), close (index or path, choice).
+    Tabs(crate::tabs::TabsReq),
     /// «Уронить» by physics: op start (ids), scatter (ids, count, radius inches, seed), status, cancel.
     Drop(crate::drop::DropReq),
     /// What a map made elsewhere holds that the editor does not show (kept as is on save); `close` closes the note.
@@ -887,7 +895,7 @@ impl Action {
     pub const NAMES: &[&str] = &[
         "status", "perf", "camera", "shot", "window_shot", "open", "save", "build", "list", "select", "raycast", "move", "rotate", "scale", "set", "transform", "ground", "duplicate", "delete",
         "place", "hide", "show", "undo", "redo", "focus", "teleport", "layers", "scatter", "erase", "randomize", "align", "select_like", "group",
-        "copy", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
+        "copy", "cut", "paste", "measure", "figure", "minimap", "goto", "env", "restore", "crash_test", "view", "catalog", "favorite", "thumbs", "tool", "settings", "tags", "sound", "ui", "quit",
         "run", "where", "stats", "problems", "history", "variant", "bookmark", "kit", "natural", "isolate", "stamp", "brush", "water", "disp", "face", "house", "input", "limits", "compile", "foliage", "populate",
         "app", "save_as", "recent", "project", "save_version", "backups", "export_vmf", "import_vmf", "explain", "new_map", "build_settings", "bounds", "heightmap", "assets", "row", "copy_to", "repeat",
         "visgroups", "foreign", "io", "mech", "game", "prefab", "drop", "leak", "ready", "cubemaps", "send_pack", "decal", "collab", "shape", "objhist",
@@ -906,7 +914,7 @@ impl Action {
                 | Action::CrashTest { .. } | Action::Settings { .. } | Action::Tags { .. } | Action::Sound { entity: None, .. } | Action::Ui(_)
                 | Action::Kit { .. } | Action::Run { name: None } | Action::Limits { .. }
                 | Action::Open { .. } | Action::WindowShot { .. } | Action::App(_) | Action::SaveAs(_) | Action::Recent(_) | Action::Project(_) | Action::NewMap(_) | Action::BuildSettings { .. } | Action::Bounds(_)
-                | Action::Collab(_)
+                | Action::Collab(_) | Action::Tabs(_)
         )
     }
 }
@@ -916,6 +924,8 @@ pub type ActionResult = Result<Value, String>;
 pub struct Pending {
     pub action: Action,
     pub reply: Option<mpsc::Sender<ActionResult>>,
+    /// Queued by the editor's own interface, for the map open at the time; the control port's commands are not.
+    pub from_view: bool,
 }
 
 impl Pending {
@@ -1035,13 +1045,22 @@ impl Actions {
     }
 
     pub fn push(&mut self, action: Action) {
-        self.queue.push_back(Pending { action, reply: None });
+        self.queue.push_back(Pending { action, reply: None, from_view: true });
     }
 
     /// Queued like `push`, but its outcome is not shown in the status line.
     pub fn push_quiet(&mut self, action: Action) {
         let (tx, _) = mpsc::channel();
-        self.queue.push_back(Pending { action, reply: Some(tx) });
+        self.queue.push_back(Pending { action, reply: Some(tx), from_view: true });
+    }
+
+    /// Another map takes the window: what the interface asked of the old map and is still waiting behind the
+    /// load (a confirm pressed while the next map was opening) is dropped, so it cannot act on the new one by the
+    /// same ids. Commands from the control port and requests that need no map (open, tabs, settings) stay.
+    pub fn drop_old_map(&mut self) -> usize {
+        let n = self.queue.len();
+        self.queue.retain(|p| !p.from_view || !p.action.needs_scene());
+        n - self.queue.len()
     }
 
     /// A picture for the start screen, taken when the scene is ready; a newer request replaces an older one.
@@ -1291,6 +1310,10 @@ fn status(world: &mut World) -> Value {
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
+    #[cfg(feature = "licensed")]
+    if world.contains_resource::<crate::license::LicenseUi>() {
+        v["license"] = crate::license::status(world);
+    }
     if let Some(b) = &actions.build {
         let lines = b.proc.lines();
         v["build"] = json!({
@@ -1359,7 +1382,7 @@ fn status(world: &mut World) -> Value {
     if world.contains_resource::<Editor>() {
         v["layers"] = layers_json(world);
         v["groups"] = json!(world.resource::<tools::Groups>().list.len());
-        v["clipboard"] = json!(world.resource::<tools::Clip>().ents.len());
+        v["clipboard"] = json!(world.resource::<tools::Clip>().count());
         v["figures"] = json!(world.resource::<tools::Figures>().0.len());
     }
     v["env"] = world.resource::<crate::env::EnvState>().info.clone();
@@ -1437,6 +1460,11 @@ fn check_png_path(path: &std::path::Path) -> Result<(), String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     if !parent.is_dir() {
         return Err(format!("{}: folder does not exist", parent.display()));
+    }
+    // without access a shot is the one file still written: an old name is unlinked first, so a link
+    // standing there cannot carry the picture over a map
+    if !crate::license::ok() && std::fs::symlink_metadata(path).is_ok() {
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(())
 }
@@ -1552,7 +1580,7 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
 
 /// An action run at once, outside the queue: a typed number written before what comes next sees the map.
 pub fn run_now(world: &mut World, action: Action) {
-    if let Some(job) = execute(world, Pending { action, reply: None }) {
+    if let Some(job) = execute(world, Pending { action, reply: None, from_view: false }) {
         let mut a = world.resource_mut::<Actions>();
         if a.job.is_none() {
             a.job = Some(job);
@@ -1560,8 +1588,24 @@ pub fn run_now(world: &mut World, action: Action) {
     }
 }
 
+/// What still goes through while the editor has no access: looking at the window, its shots and settings,
+/// quitting, and saving a map that was open when access ran out.
+fn without_access(world: &World, a: &Action) -> bool {
+    match a {
+        Action::Status | Action::Perf { .. } | Action::Input { .. } | Action::WindowShot { .. } | Action::Ui(_) | Action::Quit | Action::Settings { .. } => true,
+        Action::App(crate::app::AppReq::State | crate::app::AppReq::About { .. }) => true,
+        Action::Drop(crate::drop::DropReq::Status) => true,
+        Action::Save { path: None } => crate::license::may_save() && crate::app::has_map(world),
+        _ => false,
+    }
+}
+
 fn execute(world: &mut World, p: Pending) -> Option<Job> {
     use crate::collab::client;
+    if !crate::license::ok() && !without_access(world, &p.action) {
+        finish(world, p, Err("нет доступа: ключ не проверен".into()));
+        return None;
+    }
     if client::viewer(world) {
         client::rollback_viewer(world);
         if client::viewer_action(world, &p.action) {
@@ -1737,7 +1781,18 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                 crate::start_reload(world, path);
                 return Some(Job::Reopen { pending: p });
             }
-            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply }),
+            crate::app::AppOut::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
+        },
+        Action::Tabs(req) => match crate::tabs::execute(world, req) {
+            crate::tabs::Out::Done(r) => r,
+            crate::tabs::Out::Load(path) => {
+                let mut s = world.resource_mut::<crate::app::Session>();
+                s.error = None;
+                s.opening = Some(path.clone());
+                crate::start_reload(world, path);
+                return Some(Job::Reopen { pending: p });
+            }
+            crate::tabs::Out::Then(action) => return execute(world, Pending { action, reply: p.reply, from_view: p.from_view }),
         },
         Action::SaveAs(r) => crate::app::save_as(world, &r.path),
         Action::Recent(r) => crate::app::recent_cmd(world, r),
@@ -1776,7 +1831,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     crate::heightmap::open_after_load();
                 }
                 let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
-                return execute(world, Pending { action, reply: p.reply });
+                return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
             }
             Err(e) => {
                 world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
@@ -2525,13 +2580,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let ids = target_ids(world, &ids)?;
             tools::group(world, &ids, ungroup)
         })(),
-        Action::Copy { ids } => (|| {
-            let ids = target_ids(world, &ids)?;
-            tools::copy(world, &ids)
-        })(),
+        Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
+        Action::Cut => match crate::mapclip::cut(world) {
+            Ok((_, delete)) => return execute(world, Pending { action: delete, reply: p.reply, from_view: p.from_view }),
+            Err(e) => Err(e),
+        },
         Action::Paste { pos } => (|| {
             let at = at_or_view(world, pos)?;
-            tools::paste(world, at)
+            crate::mapclip::paste(world, at)
         })(),
         Action::Measure { a, b, ids } => (|| match (a, b, ids) {
             (Some(a), Some(b), _) => Ok(tools::measure(a, b)),
@@ -2596,32 +2652,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             let doc_path = world.resource::<Editor>().doc.path.clone();
             let out = match (r.same, apply) {
                 (true, true) => {
-                    let n = r.count();
-                    let label = "Восстановление несохранённого";
-                    // a material no brush of the saved map has is not loaded: without this the brushes that
-                    // come back have no faces
-                    let mats: std::collections::BTreeSet<String> = r
-                        .solids
-                        .iter()
-                        .filter_map(|(_, t, _)| t.as_deref())
-                        .flat_map(|t| t.lines())
-                        .filter_map(|l| {
-                            let p: Vec<&str> = l.split('"').collect();
-                            (p.len() >= 5 && p[1] == "material").then(|| p[3].to_string())
-                        })
-                        .collect();
-                    for m in &mats {
-                        crate::brushes::ensure_material(world, m);
-                    }
-                    if !r.states.is_empty() || !r.solids.is_empty() {
-                        editor::apply_mixed(world, label, r.states, r.solids)?;
-                    }
-                    if !r.heads.is_empty() {
-                        editor::apply_full(world, label, Vec::new(), r.heads, None)?;
-                    }
-                    for (k, v) in r.world {
-                        editor::apply_world_key(world, label, &k, v)?;
-                    }
+                    let n = crate::lay_back(world, "Восстановление несохранённого", crate::Changes { states: r.states, solids: r.solids, heads: r.heads, world: r.world, cordons: None })?;
                     crate::crashcopy::adopt(&r.file, &doc_path);
                     crate::wlog!("несохранённая работа восстановлена: {} изменений", n);
                     json!({"restored": n})
@@ -2820,7 +2851,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         Ok(json!({"done": n, "ui": true}))
                     } else {
                         match crate::cmds::to_action(world, d.cmd) {
-                            Some(a) => return execute(world, Pending { action: a, reply: p.reply }),
+                            Some(a) => return execute(world, Pending { action: a, reply: p.reply, from_view: p.from_view }),
                             None => Ok(json!({"done": n})),
                         }
                     }
@@ -3025,6 +3056,10 @@ fn tags_cmd(world: &mut World, model: Option<String>, tag: Option<String>, on: b
 
 /// Writes the working copy and starts the edits recording; `None` when a copy was written elsewhere.
 fn save(world: &mut World, path: Option<PathBuf>) -> Result<Option<(Value, Proc, Vec<String>)>, String> {
+    // this path also runs the edits script and writes copies; after access ended only the plain writer saves
+    if !crate::license::ok() {
+        return Err("нет доступа: рабочая копия сборки сохраняется только с ключом".into());
+    }
     let paths = &world.resource::<crate::AppPaths>().0;
     let edit_vmf = paths.edit_vmf();
     let python = paths.python.clone();
@@ -3395,7 +3430,7 @@ pub fn run_actions(world: &mut World) {
     if ready && world.resource::<Actions>().pic.is_none() {
         if let Some(action) = world.resource_mut::<Actions>().pic_req.take() {
             let (tx, _) = mpsc::channel();
-            let job = execute(world, Pending { action, reply: Some(tx) });
+            let job = execute(world, Pending { action, reply: Some(tx), from_view: false });
             world.resource_mut::<Actions>().pic = job;
         }
     }
@@ -3450,5 +3485,24 @@ pub fn run_actions(world: &mut World) {
             world.resource_mut::<Actions>().job = Some(job);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod map_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_confirm_pressed_for_the_old_map_does_not_run_on_the_new_one() {
+        let mut a = Actions::new(Duration::ZERO);
+        // «Удалить» confirmed while the next map was opening: it waits behind the load
+        a.push(Action::Delete { ids: Some(vec![12, 13]) });
+        a.push(Action::Tabs(crate::tabs::TabsReq::LessonOver));
+        let (tx, _rx) = mpsc::channel();
+        a.queue.push_back(Pending { action: Action::Delete { ids: Some(vec![12]) }, reply: Some(tx), from_view: false });
+        assert_eq!(a.drop_old_map(), 1);
+        // the tabs request needs no map, the control port's command is the check's own
+        assert_eq!(a.queue.len(), 2);
+        assert!(a.queue.iter().all(|p| !(p.from_view && matches!(p.action, Action::Delete { .. }))));
     }
 }

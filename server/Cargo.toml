@@ -1,6 +1,6 @@
 [package]
 name = "rh-server"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Rusty Hammer shared-editing server: one map, accounts, TLS; no window and no graphics"
@@ -11,6 +11,16 @@ name = "rh-server"
 path = "src/main.rs"
 # the editor's own sources included here carry tests that need the editor; they run there
 test = false
+
+# the key server: access keys for the editor, signed permits
+[[bin]]
+name = "rh-license"
+path = "src/license_main.rs"
+test = false
+
+[features]
+# commands for the checks only: bind a made-up computer to a key, print a permit for one
+rig = []
 
 [lib]
 name = "rh_server"

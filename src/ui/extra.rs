@@ -767,6 +767,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(req("duplicate", None));
                         close = true;
                     }
+                    for c in [Cmd::Copy, Cmd::Cut] {
+                        close |= cmd_item(ui, icons, c, true, &mut out);
+                    }
                     ui.separator();
                     if item(ui, icons, Some(Icon::Hide), "Скрыть", &keycap::menu(Cmd::Hide), true) {
                         push.push(req("hide", None));
@@ -833,7 +836,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         _ => {}
                     }
                     ui.separator();
-                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
+                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Cut, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
                         let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
                         close |= cmd_item(ui, icons, c, ok, &mut out);
                     }

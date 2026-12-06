@@ -74,6 +74,11 @@ pub struct OutlineUi {
 }
 
 impl OutlineUi {
+    /// The outline being clicked out or edited goes.
+    pub fn drop_held(&mut self) {
+        let last = self.last.take();
+        *self = OutlineUi { last, ..Default::default() };
+    }
     pub fn busy(&self) -> bool {
         !self.pts.is_empty() || self.edit.is_some()
     }

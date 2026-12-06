@@ -463,6 +463,23 @@ pub fn add(app: &mut App) {
         .add_systems(bevy_egui::EguiPrimaryContextPass, (overlay, ask_window).run_if(|s: Res<crate::app::Session>| !s.start));
 }
 
+/// Another map takes the window (a tab switch, an open, a close): its revisions start again from 0, so the found
+/// piece, a drag, a draft or an open question about the old map's ground must not carry over; nor the
+/// «Добавить землю» window with its outline.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut u) = world.get_resource_mut::<SizeUi>() {
+        *u = SizeUi::default();
+    }
+    if let Some(mut a) = world.get_resource_mut::<crate::groundadd::AddUi>() {
+        a.open = false;
+        a.placing = false;
+        a.ghost = None;
+        a.note = None;
+        // a material of the old map's own may be missing from this one
+        a.own = None;
+    }
+}
+
 fn metres(u: f64) -> String {
     crate::app::newmap::metres(u)
 }

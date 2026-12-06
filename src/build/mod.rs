@@ -1024,8 +1024,8 @@ const COVER_IN: f64 = 4.0;
 /// of TOOLS/TOOLSBLOCKLIGHT on the wall top, from its outer face to a little over the ceiling. vrad with -fast
 /// lights the walls' inner faces a luxel past their top edge, in the open sliver over the ceiling, and that
 /// row blends into the wall under it: a bright band, and its bounce lights the whole room. Covered from above it
-/// stays dark. The quick build no longer passes -fast (see plainbuild `args`: under a roof no cover can help);
-/// the covers stay for a vrad that is given it all the same. Blocklight is not drawn and not solid, so nothing
+/// stays dark. A small map with the editor's roofs is lit without -fast (plainbuild `args`: under a roof no cover
+/// can help); every other quick build keeps -fast and these covers. Blocklight is not drawn and not solid, so nothing
 /// changes in the game but the light. Added only to the text the compilers get, so it follows every wall and ceiling as they are at build time, old maps too.
 pub fn light_covers(built: &[Built]) -> Vec<Vec<SideSpec>> {
     let walls: Vec<&Wall> = built.iter().filter_map(|b| if let Part::Wall(w) = &b.part { Some(w) } else { None }).collect();

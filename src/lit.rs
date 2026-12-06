@@ -32,9 +32,9 @@ pub const ATLAS: Handle<Image> = uuid_handle!("2d8e4b90-1c3f-4a77-b6e5-91c0d2f4a
 const HEADER: usize = 32;
 const LIGHT_REC: usize = 20;
 const GRID_CELL: f32 = 512.0;
-/// Sky cover cells: as fine as the cell count allows. At 64 a cell's middle could fall outside a house's wall and
-/// leave its attic floor lit along the eaves.
-const SKY_CELLS: [f32; 2] = [32.0, 64.0];
+/// Sky cover cell. 32 took a big map 0.6-0.75 s to cover instead of 0.1-0.2, and the underside layer already keeps
+/// an attic dark at 64.
+const SKY_CELL: f32 = 64.0;
 const SKY_MAX_CELLS: f32 = 1.0e6;
 /// Air under a cell's top solid that makes it a roof: anything under its underside is covered, however close.
 const UNDER_AIR: f32 = 2.0;
@@ -1057,7 +1057,7 @@ fn poll_jobs(world: &mut World) {
 
 // ------------------------------------------------------------------------------------------ sky cover
 
-/// Highest solid surface over each cell (`SKY_CELLS`): world brushes, and big props (houses) where they have air
+/// Highest solid surface over each cell (`SKY_CELL`): world brushes, and big props (houses) where they have air
 /// under them. A pile, cart or cauldron standing on the ground covers nothing.
 fn start_sky(world: &mut World) {
     let ed = world.resource::<crate::editor::Editor>();
@@ -1075,11 +1075,10 @@ fn start_sky(world: &mut World) {
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || crate::bg::low_pool().install(|| {
         use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
         let count = |c: f32| ((hi.x - lo.x) / c).ceil().max(1.0) * ((hi.z - lo.z) / c).ceil().max(1.0);
-        let cell = SKY_CELLS.into_iter().find(|&c| count(c) <= SKY_MAX_CELLS).unwrap_or_else(|| {
-            // a map too big for the cap even at 64: cells as big as the cap needs
-            ((hi.x - lo.x).max(1.0) * (hi.z - lo.z).max(1.0) / SKY_MAX_CELLS).sqrt().ceil().max(SKY_CELLS[1]) + 1.0
-        });
+        // a map too big for the cap: cells as big as the cap needs
+        let cell = if count(SKY_CELL) <= SKY_MAX_CELLS { SKY_CELL } else { ((hi.x - lo.x).max(1.0) * (hi.z - lo.z).max(1.0) / SKY_MAX_CELLS).sqrt().ceil() + 1.0 };
         let w = ((hi.x - lo.x) / cell).ceil().max(1.0) as usize;
         let h = ((hi.z - lo.z) / cell).ceil().max(1.0) as usize;
         // props by cell column, coarse
@@ -1107,7 +1106,7 @@ fn start_sky(world: &mut World) {
                 if let Some(first) = bvh.ray(o, Vec3::NEG_Y, span) {
                     let mut prev = first;
                     let mut at = first.t;
-                    for _ in 0..16 {
+                    for _ in 0..6 {
                         let Some(h) = bvh.ray(o + Vec3::NEG_Y * (at + 0.01), Vec3::NEG_Y, span - at - 0.01) else { break };
                         let t = at + 0.01 + h.t;
                         if prev.along != first.along && h.along == first.along && t - at >= UNDER_AIR {
@@ -1133,6 +1132,7 @@ fn start_sky(world: &mut World) {
             })
             .collect();
         let (top, under) = cells.into_iter().unzip();
+        crate::wlog!("крыши над землёй: {w}×{h} по {cell}, {:.0} мс", t0.elapsed().as_secs_f32() * 1000.0);
         let _ = tx.send(SkyGrid { cell, x0: lo.x, z0: lo.z, w, h, top, under });
     }));
     let tag = sky_for(world);

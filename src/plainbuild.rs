@@ -53,7 +53,18 @@ pub struct Setup {
     pub tie_key: String,
     /// The stand-in game folder the game's own compilers get instead of `game` (see `gameview`).
     pub view: Option<PathBuf>,
+    /// The map has the editor's roofs and is small enough to light them without -fast (`ATTICS_MAX`).
+    pub attics: bool,
 }
+
+/// A part of the editor's roofs in the map's text, however its key and value are spaced.
+fn has_roof_part(text: &str) -> bool {
+    text.match_indices("\"rh_part\"").any(|(i, k)| text[i + k.len()..].trim_start_matches([' ', '\t']).starts_with("\"roof"))
+}
+
+/// Brushes up to which a quick build with the editor's roofs lights without -fast. That costs vrad some 2.3 times
+/// its -fast time (gm_bigcity, 7300 brushes: 100 s with -fast, 234 s so); here a minute at most.
+const ATTICS_MAX: usize = 2000;
 
 /// tools++ folder: WF_TOOLSPP when set (the checks; "none" builds with the game's own), else shipped beside the editor.
 fn tools_pp() -> Option<PathBuf> {
@@ -257,7 +268,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false })
 }
 
 /// The open map's project and what a build would use.
@@ -283,10 +294,14 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
     }
     match (stage, mode) {
         (1, "draft" | "area") => a.push("-fast".into()),
-        // no -noextra: Garry's Mod's own vrad given -fast together with -noextra leaves the last luxel row and
-        // column of every displacement black, a dark grid along the ground squares in the game. Without it the
-        // light of a medium new map still takes seconds
-        (2, "draft" | "area") => a.extend(["-ldr", "-fast", "-bounce", "2", "-fastambient"].map(String::from)),
+        // no -noextra: Garry's Mod's own vrad without supersampling leaves the last luxel row and column of every
+        // displacement black, a dark grid along the ground squares in the game
+        (2, "draft" | "area") if !setup.attics => a.extend(["-ldr", "-fast", "-bounce", "2", "-fastambient"].map(String::from)),
+        // no -fast under the editor's roofs: -fast lights the luxel row past a face's edge where it stands, and there
+        // that row is out over the slope: a closed attic came out lit along every gable and eave. Patches up to 32
+        // where light is even buy back most of the time (a village of 25 roofed houses: 4 s with -fast, 5-6 s so,
+        // 10 s with the default patches). -chop stays fine: at 16 the inner corner of an L-shaped room took light.
+        (2, "draft" | "area") => a.extend(["-ldr", "-bounce", "2", "-fastambient", "-chop", "4", "-maxchop", "32"].map(String::from)),
         (2, _) => a.extend(["-both", "-final", "-smooth", "45"].map(String::from)),
         _ => {}
     }
@@ -1892,6 +1907,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
+    setup.attics = has_roof_part(&text) && world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) <= ATTICS_MAX;
     let sky_room = crate::sky3d::room_box(world);
     let cut = area.as_ref().map(|(b, spawn)| json!({"box": bound(b), "parts": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
@@ -3905,6 +3921,7 @@ mod tests {
             name: "a".into(),
             tie_key: String::new(),
             view: Some(PathBuf::from("C:/out/.rh_build/1/.rh_game")),
+            attics: false,
         };
         let game_of = |k: usize| {
             let a = args(&setup, k, "draft", Path::new("C:/out/.rh_build/1/a"), false);
@@ -3918,8 +3935,8 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_light_never_pairs_fast_with_noextra() {
-        let setup = Setup {
+    fn a_quick_light_keeps_supersampling_and_skips_fast_only_under_the_editors_roofs() {
+        let mut setup = Setup {
             game: PathBuf::from("C:/game/garrysmod"),
             tools: ["C:/game/bin/vbsp.exe", "C:/game/bin/vvis.exe", "C:/game/bin/vrad.exe"].map(PathBuf::from),
             search: vec![],
@@ -3928,14 +3945,22 @@ mod tests {
             name: "a".into(),
             tie_key: String::new(),
             view: None,
+            attics: false,
         };
+        let fast = |s: &Setup, mode: &str| args(s, 2, mode, Path::new("C:/b"), false).contains(&"-fast".to_string());
+        assert!(fast(&setup, "draft") && fast(&setup, "area") && !fast(&setup, "full"));
+        assert!(has_roof_part("\t\"rh_part\"\t\"roof1 3\"") && has_roof_part("\"rh_part\" \"roof1\"") && !has_roof_part("\"rh_part\" \"wall1\""));
+        setup.attics = true;
         for mode in ["draft", "area", "full"] {
             for gentle in [false, true] {
                 let a = args(&setup, 2, mode, Path::new("C:/b"), gentle);
-                assert!(!(a.contains(&"-fast".to_string()) && a.contains(&"-noextra".to_string())), "{mode}: {a:?}");
+                assert!(!a.contains(&"-noextra".to_string()) && !a.contains(&"-fast".to_string()), "{mode}: {a:?}");
             }
         }
-        assert!(args(&setup, 2, "draft", Path::new("C:/b"), false).contains(&"-fast".to_string()));
+        let a = args(&setup, 2, "draft", Path::new("C:/b"), false);
+        assert!(a.contains(&"-ldr".to_string()) && a.windows(2).any(|w| w[0] == "-bounce" && w[1] == "2") && a.contains(&"-maxchop".to_string()), "{a:?}");
+        // vvis stays quick
+        assert!(args(&setup, 1, "draft", Path::new("C:/b"), false).contains(&"-fast".to_string()));
     }
 
     /// A .gma of version 3 with `files` under the names given.

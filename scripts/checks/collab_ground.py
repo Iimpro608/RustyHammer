@@ -365,8 +365,11 @@ try:
     for ed, p in ((A, U), (B, V)):
         take(ed, 'tool:Лепить')
         ed.click('terrain:brush:raise')
-        look(ed, CAM(U))
-    hold = lambda ed, p: drag(screen(ed, p), 100, 2)[:3] + [s for k in range(100) for s in ({'move': [screen(ed, p)[0] + 2 * (k % 6), screen(ed, p)[1]]}, {'sleep': 30})] + [{'release': 'left'}]  # noqa: E731
+        look(ed, CAM(p))
+        # at 1.25 the weather offer stands where B's stroke goes
+        ed.click('daylight:offer_no') if ed.rect('daylight:offer_no') else None
+        ed.settle(4)
+    hold =lambda ed, p: drag(screen(ed, p), 100, 2)[:3] + [s for k in range(100) for s in ({'move': [screen(ed, p)[0] + 2 * (k % 6), screen(ed, p)[1]]}, {'sleep': 30})] + [{'release': 'left'}]  # noqa: E731
     steps = {A: hold(A, U), B: hold(B, V)}
     runs = [threading.Thread(target=lambda e=e: e.call(cmd='input', steps=steps[e])) for e in (A, B)]
     for t in runs:

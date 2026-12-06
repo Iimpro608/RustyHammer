@@ -80,7 +80,7 @@ fn material(vfs: &Vfs, m: &str, files: &mut BTreeSet<String>, bytes: &mut u64, d
         return;
     }
     let text = vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let (tex, include) = import::vmt_refs(&text);
+    let (tex, include) = import::vmt_refs_with(&text, |r| vfs.exists(r));
     for t in tex {
         add(vfs, &format!("materials/{t}.vtf"), files, bytes);
     }

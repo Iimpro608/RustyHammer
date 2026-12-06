@@ -154,28 +154,64 @@ const TEX_KEYS: &[&str] = &[
     "$fleshinteriornoisetexture", "$fleshbordertexture1d", "$fleshnormaltexture", "$fleshsubsurfacetexture", "$fleshcubetexture",
 ];
 
+fn norm_tex(v: &str) -> String {
+    normalize(v.trim()).trim_start_matches("materials/").trim_end_matches(".vtf").to_string()
+}
+
+/// Values that cannot name a `.vtf` file (numbers, vectors, colour triplets, engine keywords, shader vars).
+fn skip_tex_candidate(v: &str) -> bool {
+    let t = v.trim();
+    if t.is_empty() || t.starts_with('_') || t.eq_ignore_ascii_case("env_cubemap") {
+        return true;
+    }
+    if t.starts_with(['[', '{', '$', '%']) {
+        return true;
+    }
+    if t.parse::<f32>().is_ok() || t.split_whitespace().all(|w| w.parse::<f32>().is_ok()) {
+        return true;
+    }
+    t.to_ascii_lowercase().ends_with(".vmt")
+}
+
 /// Texture paths (under materials/, no extension) a .vmt names, and a material it includes (patch shader).
 pub fn vmt_refs(text: &str) -> (Vec<String>, Option<String>) {
+    vmt_refs_with(text, |_| false)
+}
+
+/// Like [`vmt_refs`], also taking every other key of the material whose value points to an existing
+/// `materials/<value>.vtf` according to `exists` (so textures named by mod shaders such as `$mraotexture` are
+/// packed too, while missing known keys under [`TEX_KEYS`] are still returned).
+pub fn vmt_refs_with(text: &str, mut exists: impl FnMut(&str) -> bool) -> (Vec<String>, Option<String>) {
     let nodes = crate::kv::parse(text);
     let mut tex = Vec::new();
     let mut include = None;
-    fn walk(n: &crate::kv::Node, tex: &mut Vec<String>, include: &mut Option<String>) {
+    fn walk(n: &crate::kv::Node, tex: &mut Vec<String>, include: &mut Option<String>, exists: &mut impl FnMut(&str) -> bool) {
         for c in n.children() {
             if let Some(v) = c.str() {
                 let k = c.key.to_ascii_lowercase();
-                // `$envmap env_cubemap` names no file: the map's reflection points stand in
-                if TEX_KEYS.contains(&k.as_str()) && !v.trim().is_empty() && !v.starts_with('_') && !v.eq_ignore_ascii_case("env_cubemap") {
-                    tex.push(normalize(v).trim_start_matches("materials/").trim_end_matches(".vtf").to_string());
-                } else if k == "include" {
+                if k == "include" {
                     *include = Some(normalize(v).trim_start_matches("materials/").trim_end_matches(".vmt").to_string());
+                } else if TEX_KEYS.contains(&k.as_str()) {
+                    // `$envmap env_cubemap` names no file: the map's reflection points stand in
+                    if !v.trim().is_empty() && !v.trim().starts_with('_') && !v.trim().eq_ignore_ascii_case("env_cubemap") {
+                        let t = norm_tex(v);
+                        if !t.is_empty() && !tex.contains(&t) {
+                            tex.push(t);
+                        }
+                    }
+                } else if !skip_tex_candidate(v) {
+                    let t = norm_tex(v);
+                    if !t.is_empty() && !tex.contains(&t) && exists(&format!("materials/{t}.vtf")) {
+                        tex.push(t);
+                    }
                 }
             } else {
-                walk(c, tex, include);
+                walk(c, tex, include, exists);
             }
         }
     }
     for n in &nodes {
-        walk(n, &mut tex, &mut include);
+        walk(n, &mut tex, &mut include, &mut exists);
     }
     (tex, include)
 }
@@ -287,7 +323,15 @@ pub fn plan(paths: &[PathBuf], vfs: &Vfs, own: &str) -> Plan {
         let Some(src) = src else { return vfs.exists(&vmt_rel).then(Vec::new) };
         let mut out = vec![(src.clone(), vmt_rel)];
         let text = std::fs::read_to_string(&src).unwrap_or_default();
-        for t in vmt_refs(&text).0 {
+        let has_vtf = |rel: &str| {
+            let stem = rel.rsplit('/').next().unwrap_or(rel);
+            in_drop(rel).is_some()
+                || root.is_some_and(|r| r.join(rel).is_file())
+                || src.parent().is_some_and(|d| d.join(stem).is_file())
+                || near.is_some_and(|d| d.join(stem).is_file())
+                || vfs.exists(rel)
+        };
+        for t in vmt_refs_with(&text, has_vtf).0 {
             let rel = format!("materials/{t}.vtf");
             let stem = t.rsplit('/').next().unwrap_or(&t).to_string();
             let found = in_drop(&rel)
@@ -368,7 +412,14 @@ pub fn plan(paths: &[PathBuf], vfs: &Vfs, own: &str) -> Plan {
             }
             "vmt" => {
                 let text = std::fs::read_to_string(f).unwrap_or_default();
-                let (tex, _) = vmt_refs(&text);
+                let has_vtf = |rel: &str| {
+                    let stem = rel.rsplit('/').next().unwrap_or(rel);
+                    in_drop(rel).is_some()
+                        || source_root(f).is_some_and(|r| r.join(rel).is_file())
+                        || f.parent().is_some_and(|d| d.join(stem).is_file())
+                        || vfs.exists(rel)
+                };
+                let (tex, _) = vmt_refs_with(&text, has_vtf);
                 let stem = f.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
                 let rel = game_rel(f).unwrap_or_else(|| {
                     let dir = tex.first().and_then(|t| t.rsplit_once('/')).map(|(d, _)| d.to_string()).unwrap_or_else(|| own.to_string());
@@ -624,6 +675,37 @@ pub enum Second {
     Texture(String),
 }
 
+/// Extra maps of a texture set beside the colour picture (`MaterialJob::image`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TexMaps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ao: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arm: Option<PathBuf>,
+    /// True when the normal map is OpenGL (Y up, green channel flipped to DirectX on encode).
+    #[serde(default)]
+    pub normal_gl: bool,
+}
+
+impl TexMaps {
+    pub fn is_empty(&self) -> bool {
+        self.normal.is_none()
+            && self.roughness.is_none()
+            && self.ao.is_none()
+            && self.height.is_none()
+            && self.metal.is_none()
+            && self.arm.is_none()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MaterialJob {
     pub image: PathBuf,
@@ -649,6 +731,8 @@ pub struct MaterialJob {
     pub anim: Option<Anim>,
     /// A copy of a game material: its material text with this picture in place of its own, and the colour turned.
     pub copy: Option<CopyJob>,
+    /// Extra maps of a texture set (`Use::Wall` only): normal, roughness, AO, height, metalness, ARM.
+    pub set: Option<TexMaps>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -742,6 +826,9 @@ pub struct Look {
     pub copy_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tone: Option<super::recolor::Tone>,
+    /// Wall was made from a texture set whose extra pictures are kept under `sources/<material>.set/`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_set: bool,
 }
 
 /// Folder of a pack that keeps the pictures its textures were made from. Outside materials/: never mounted for the
@@ -769,15 +856,19 @@ pub fn look_of_vmt(text: &str, material: &str) -> Look {
     } else {
         Clear::None
     };
-    let own_b = format!("{}_b", normalize(material));
+    let mat_norm = normalize(material);
+    let own_b = format!("{mat_norm}_b");
+    let own_mrao = format!("{mat_norm}_mrao");
+    let has_set = usage == Use::Wall && get("$mraotexture").is_some_and(|t| normalize(&t) == own_mrao);
+    let mask_shine = has_set && on("$normalmapalphaenvmapmask");
     Look {
         usage,
         surface: get("$surfaceprop").unwrap_or_else(|| "rock".into()).to_ascii_lowercase(),
         clear,
         glow: on("$selfillum"),
         // the strength is not in the material: the middle of the slider
-        relief: get("$bumpmap").map(|_| super::vtf::RELIEF_DEFAULT),
-        shiny: get("$envmap").is_some(),
+        relief: (!has_set).then(|| get("$bumpmap").map(|_| super::vtf::RELIEF_DEFAULT)).flatten(),
+        shiny: !mask_shine && get("$envmap").is_some(),
         grain: get("$detail").is_some(),
         motion: root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"))).and_then(crate::material::parse_motion).map(Motion::of).unwrap_or_default(),
         fps: root.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"))).and_then(crate::material::parse_animation),
@@ -785,7 +876,33 @@ pub fn look_of_vmt(text: &str, material: &str) -> Look {
         second_texture: get("$basetexture2").map(|t| normalize(&t)).filter(|t| *t != own_b),
         copy_of: None,
         tone: None,
+        has_set,
     }
+}
+
+/// Like [`look_of_vmt`], also checking the pack's kept set sources so a material whose `$bumpmap` names
+/// `<material>_normal` alongside kept set files opens back as a texture set.
+pub fn look_of_material(root: &Path, text: &str, material: &str) -> Look {
+    let mut look = look_of_vmt(text, material);
+    if look.usage != Use::Wall {
+        return look;
+    }
+    let Some(kept) = kept_set(root, material) else {
+        return look;
+    };
+    let nodes = crate::kv::parse(text);
+    let top = nodes.iter().find(|n| matches!(n.value, crate::kv::Value::Block(_)));
+    let get = |k: &str| top.and_then(|r| r.children().iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|s| normalize(s.trim())));
+    let mat_norm = normalize(material);
+    let own_normal = format!("{mat_norm}_normal");
+    let own_mrao = format!("{mat_norm}_mrao");
+    if get("$bumpmap").as_deref() == Some(own_normal.as_str()) || get("$mraotexture").as_deref() == Some(own_mrao.as_str()) {
+        look.has_set = true;
+        if kept.normal.is_some() {
+            look.relief = None;
+        }
+    }
+    look
 }
 
 /// Where the picture a texture was made from is kept in its pack.
@@ -813,6 +930,38 @@ pub fn kept_frames(root: &Path, material: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(root.join(frames_rel(material))).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     v.sort();
     v
+}
+
+/// Folder of a pack where the extra maps of a texture set are kept, beside the colour source.
+pub fn set_rel(material: &str) -> String {
+    format!("{SOURCES}/{material}.set")
+}
+
+/// Kept extra maps of a texture set in a pack, if any.
+pub fn kept_set(root: &Path, material: &str) -> Option<TexMaps> {
+    let mut maps = TexMaps::default();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(set_rel(material))).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    files.sort();
+    for p in files {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        match stem.as_str() {
+            "normal_gl" => {
+                maps.normal = Some(p);
+                maps.normal_gl = true;
+            }
+            "normal" => {
+                maps.normal = Some(p);
+                maps.normal_gl = false;
+            }
+            "roughness" => maps.roughness = Some(p),
+            "ao" => maps.ao = Some(p),
+            "height" => maps.height = Some(p),
+            "metal" => maps.metal = Some(p),
+            "arm" => maps.arm = Some(p),
+            _ => {}
+        }
+    }
+    (!maps.is_empty()).then_some(maps)
 }
 
 /// The picture that makes `material` again: the kept one, else the texture itself (made before pictures were kept).
@@ -928,14 +1077,24 @@ pub fn make_material(root: &Path, job: &MaterialJob) -> Result<Vec<String>, Stri
     make_held(root, job)
 }
 
+/// Part file suffixes owned by a material beside `<name>.vtf`.
+const PART_SUFFIXES: [&str; 4] = ["_normal", "_mrao", "_height", "_b"];
+
+/// Soft AO bake into `$basetexture`: VRAD lightmaps already shade macro forms, so 50% AO adds fine crevice
+/// contrast for stock players without crushing shadows or over-darkening when the DX12 mod reads full AO from
+/// `$mraotexture`.
+const AO_BAKE_STRENGTH: f32 = 0.5;
+/// Default roughness (0.8 = matte) packed into `_mrao.vtf` G channel when no roughness or ARM map is supplied.
+const DEFAULT_ROUGHNESS: u8 = 204;
+
 /// [make_material] for a caller that holds the pack already.
 pub fn make_held(root: &Path, job: &MaterialJob) -> Result<Vec<String>, String> {
     // the name was chosen before the lock: another editor on the same library may have taken it meanwhile
     let used = |m: &str| ["vmt", "vtf"].iter().any(|e| root.join(format!("materials/{m}.{e}")).exists());
     // both ways, as when the name was chosen: «kamen_normal» is where «kamen» puts its relief
     let taken = (job.usage == Use::Sky && SKY_SIDES.iter().any(|s| used(&format!("{}{s}", job.material))))
-        || ["", "_normal", "_b"].iter().any(|p| used(&format!("{}{p}", job.material)))
-        || ["_normal", "_b"].iter().any(|p| job.material.strip_suffix(p).is_some_and(|b| used(b)));
+        || std::iter::once("").chain(PART_SUFFIXES).any(|p| used(&format!("{}{p}", job.material)))
+        || PART_SUFFIXES.iter().any(|p| job.material.strip_suffix(p).is_some_and(|b| used(b)));
     if taken {
         return Err("это имя только что заняло другое окно редактора — нажмите «Создать» ещё раз".into());
     }
@@ -980,7 +1139,7 @@ pub fn remake_held(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String
     };
     let vmt = std::fs::read_to_string(stage.join(format!("materials/{}.vmt", job.material))).unwrap_or_default().to_ascii_lowercase();
     // parts of the old look the new one does not name, unless they are textures of their own
-    let stale: Vec<String> = ["_normal", "_b"]
+    let stale: Vec<String> = PART_SUFFIXES
         .iter()
         .map(|p| format!("{}{p}", job.material))
         .filter(|n| !vmt.contains(&format!("\"{n}\"")) && owns(home, &job.material, n))
@@ -1004,6 +1163,15 @@ pub fn remake_held(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String
     }
     // kept frames of the old animation the new one does not have (fewer frames, or none)
     for e in std::fs::read_dir(home.join(frames_rel(&job.material))).into_iter().flatten().flatten() {
+        if let Ok(r) = e.path().strip_prefix(home) {
+            let r = r.to_string_lossy().replace('\\', "/");
+            if e.path().is_file() && !written.contains(&r) {
+                others.push(r);
+            }
+        }
+    }
+    // kept maps of an old texture set the new look no longer has
+    for e in std::fs::read_dir(home.join(set_rel(&job.material))).into_iter().flatten().flatten() {
         if let Ok(r) = e.path().strip_prefix(home) {
             let r = r.to_string_lossy().replace('\\', "/");
             if e.path().is_file() && !written.contains(&r) {
@@ -1047,16 +1215,118 @@ pub fn remake_held(home: &Path, job: &MaterialJob) -> Result<Vec<String>, String
             return Err(format!("{e}; прежние файлы текстуры не вернулись на место и лежат в {}", old.display()));
         }
     }
+    if r.is_ok() {
+        let _ = std::fs::remove_dir(home.join(set_rel(&job.material)));
+        let _ = std::fs::remove_dir(home.join(frames_rel(&job.material)));
+    }
     let _ = std::fs::remove_dir_all(&stage);
     let _ = std::fs::remove_dir(home.join(".remake"));
     r.map(|_| written)
 }
 
-/// The material as it is now names `part` (its relief map or second picture) and no texture of that name exists:
+/// The material as it is now names `part` (its relief, MRAO or second picture) and no texture of that name exists:
 /// the file is this material's to replace or remove.
 fn owns(home: &Path, material: &str, part: &str) -> bool {
-    !home.join(format!("materials/{part}.vmt")).exists()
-        && std::fs::read_to_string(home.join(format!("materials/{material}.vmt"))).is_ok_and(|t| t.to_ascii_lowercase().contains(&format!("\"{}\"", part.to_ascii_lowercase())))
+    if home.join(format!("materials/{part}.vmt")).exists() {
+        return false;
+    }
+    if std::fs::read_to_string(home.join(format!("materials/{material}.vmt")))
+        .is_ok_and(|t| t.to_ascii_lowercase().contains(&format!("\"{}\"", part.to_ascii_lowercase())))
+    {
+        return true;
+    }
+    // Height maps are kept as `<material>_height.vtf` without a VMT key (stock GMod has no parallax);
+    // a kept height source under `sources/<material>.set/` proves this material wrote it.
+    part.eq_ignore_ascii_case(&format!("{material}_height")) && kept_set(home, material).is_some_and(|s| s.height.is_some())
+}
+
+struct SurfaceNames {
+    normal: Option<String>,
+    mrao: Option<String>,
+}
+
+struct SurfaceStats {
+    /// True when the set supplied roughness, metalness or ARM so shine comes from the maps.
+    from_maps: bool,
+    avg_gloss: f32,
+    avg_metal: f32,
+    avg_color: [f32; 3],
+}
+
+fn luma_u8(p: [u8; 4]) -> u8 {
+    (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32).round().clamp(0.0, 255.0) as u8
+}
+
+fn mean_rgb(img: &image::RgbaImage) -> [f32; 3] {
+    let mut s = [0.0f64; 3];
+    let n = (img.width() as f64 * img.height() as f64).max(1.0);
+    for p in img.pixels() {
+        for c in 0..3 {
+            s[c] += p.0[c] as f64 / 255.0;
+        }
+    }
+    [(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32]
+}
+
+/// Multiplies ambient occlusion softly into the RGB channels of `img` in place; alpha stays untouched.
+fn apply_ao(img: &mut image::RgbaImage, ao_src: &image::RgbaImage, from_arm: bool) {
+    let (iw, ih) = img.dimensions();
+    let (aw, ah) = ao_src.dimensions();
+    if iw == 0 || ih == 0 || aw == 0 || ah == 0 {
+        return;
+    }
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let ax = (x as u64 * aw as u64 / iw as u64).min(aw as u64 - 1) as u32;
+        let ay = (y as u64 * ah as u64 / ih as u64).min(ah as u64 - 1) as u32;
+        let ap = ao_src.get_pixel(ax, ay).0;
+        let ao = if from_arm { ap[0] } else { luma_u8(ap) } as f32 / 255.0;
+        let k = 1.0 - AO_BAKE_STRENGTH * (1.0 - ao);
+        for c in 0..3 {
+            p.0[c] = (p.0[c] as f32 * k).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Derives `$envmaptint` from average gloss, metalness and albedo colour.
+/// Dielectric surfaces stay matte at high roughness (~0.06 for stone at gloss 0.15) and reach ~0.50 when polished;
+/// metallic surfaces reflect more strongly (up to ~0.85) and tint reflections by the base colour.
+fn envmap_tint(s: &SurfaceStats) -> [f32; 3] {
+    let gloss = s.avg_gloss.clamp(0.0, 1.0);
+    let metal = s.avg_metal.clamp(0.0, 1.0);
+    let dielectric = 0.04 + 0.46 * gloss.powf(1.5);
+    let metallic = 0.15 + 0.70 * gloss;
+    let strength = dielectric * (1.0 - metal) + metallic * metal;
+    [0, 1, 2].map(|c| {
+        let col = (1.0 - metal) + s.avg_color[c].clamp(0.15, 1.0) * metal;
+        (strength * col).clamp(0.03, 0.90)
+    })
+}
+
+/// Writes all surface keys of a wall material: stock Source keys (`$bumpmap`, `$normalmapalphaenvmapmask`,
+/// `$envmap`, `$envmaptint`), followed by `$mraotexture` for shaderapidx12 on the same stock shader.
+fn surface_keys(job: &MaterialJob, names: &SurfaceNames, stats: Option<&SurfaceStats>) -> String {
+    let mut out = String::new();
+    if let Some(normal) = &names.normal {
+        out += &format!("\t\"$bumpmap\" \"{normal}\"\r\n");
+    }
+    match stats {
+        Some(s) if s.from_maps => {
+            if names.normal.is_some() {
+                out += "\t\"$normalmapalphaenvmapmask\" \"1\"\r\n";
+            }
+            let tint = envmap_tint(s);
+            out += &format!("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$envmaptint\" \"[{:.2} {:.2} {:.2}]\"\r\n", tint[0], tint[1], tint[2]);
+        }
+        _ if job.shiny => {
+            out += &format!("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$envmaptint\" \"{SHINE_TINT}\"\r\n");
+        }
+        _ => {}
+    }
+    // Extra key for shaderapidx12; the stock engine silently skips unknown material variables.
+    if let Some(mrao) = &names.mrao {
+        out += &format!("\t\"$mraotexture\" \"{mrao}\"\r\n");
+    }
+    out
 }
 
 /// Copies the picture a texture is made from into the pack, unless it is already the kept one or the texture itself
@@ -1115,6 +1385,29 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
         keep_source(home, &job.image, &job.material, &mut write)?;
         return write(&format!("materials/{}.vmt", job.material), vmt.as_bytes());
     }
+    let active_set = job.set.as_ref().filter(|s| job.usage == Use::Wall && !s.is_empty());
+    struct LoadedSet {
+        normal: Option<image::RgbaImage>,
+        roughness: Option<image::RgbaImage>,
+        ao: Option<image::RgbaImage>,
+        height: Option<image::RgbaImage>,
+        metal: Option<image::RgbaImage>,
+        arm: Option<image::RgbaImage>,
+        normal_gl: bool,
+    }
+    let loaded_set = match active_set {
+        Some(s) => Some(LoadedSet {
+            normal: s.normal.as_deref().map(load_picture).transpose()?,
+            roughness: s.roughness.as_deref().map(load_picture).transpose()?,
+            ao: s.ao.as_deref().map(load_picture).transpose()?,
+            height: s.height.as_deref().map(load_picture).transpose()?,
+            metal: s.metal.as_deref().map(load_picture).transpose()?,
+            arm: s.arm.as_deref().map(load_picture).transpose()?,
+            normal_gl: s.normal_gl,
+        }),
+        None => None,
+    };
+    let ao_bake: Option<(&image::RgbaImage, bool)> = loaded_set.as_ref().and_then(|s| s.ao.as_ref().map(|i| (i, false)).or_else(|| s.arm.as_ref().map(|i| (i, true))));
     // the ground blends two pictures by painted alpha: it has no frames
     let frames = match job.anim.as_ref().filter(|_| job.usage != Use::Ground) {
         // a GIF of one frame, or «Одна анимация» with nothing after the picture, is a still picture
@@ -1123,15 +1416,25 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
     };
     // the animation as it is written: its pace and the pictures kept after the first
     let anim = job.anim.as_ref().filter(|_| frames.is_some());
-    let (img, a) = match frames {
-        Some(frames) => {
+    let (img, a, avg_color) = match frames {
+        Some(mut frames) => {
+            let avg = mean_rgb(&frames[0]);
+            if let Some((ao_pic, from_arm)) = ao_bake {
+                for f in &mut frames {
+                    apply_ao(f, ao_pic, from_arm);
+                }
+            }
             let a = super::vtf::encode_frames(&frames, job.glow);
-            (frames.into_iter().next().unwrap(), a)
+            (frames.into_iter().next().unwrap(), a, avg)
         }
         None => {
-            let img = load_picture(&job.image)?;
+            let mut img = load_picture(&job.image)?;
+            let avg = mean_rgb(&img);
+            if let Some((ao_pic, from_arm)) = ao_bake {
+                apply_ao(&mut img, ao_pic, from_arm);
+            }
             let a = super::vtf::encode_as(&img, job.glow && job.usage != Use::Ground);
-            (img, a)
+            (img, a, avg)
         }
     };
     let tex_a = job.material.clone();
@@ -1156,20 +1459,135 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
     if let (Use::Ground, Some(Second::Image(p))) = (job.usage, &job.second) {
         keep_source(home, p, &format!("{tex_a}_b"), &mut write)?;
     }
-    // relief and shine are for walls and floors; grain suits the ground too
-    let mut surface_extra = String::new();
+    // relief, shine and texture sets are for walls and floors; grain suits the ground too
+    let mut names = SurfaceNames { normal: None, mrao: None };
+    let mut stats: Option<SurfaceStats> = None;
     if job.usage == Use::Wall {
-        if let Some(s) = job.relief {
+        if let (Some(set_paths), Some(set)) = (active_set, loaded_set) {
+            let (cw, ch) = (a.w, a.h);
+            let has_mrao_maps = set.roughness.is_some() || set.ao.is_some() || set.metal.is_some() || set.arm.is_some();
+            let from_maps = set.roughness.is_some() || set.metal.is_some() || set.arm.is_some();
+            let arm_f = set.arm.as_ref().map(|p| super::vtf::fit_to(p, cw, ch).0);
+            let rough_f = set.roughness.as_ref().map(|p| super::vtf::fit_to(p, cw, ch).0);
+            let ao_f = set.ao.as_ref().map(|p| super::vtf::fit_to(p, cw, ch).0);
+            let metal_f = set.metal.as_ref().map(|p| super::vtf::fit_to(p, cw, ch).0);
+
+            let (mw, mh) = if has_mrao_maps { (cw, ch) } else { (4, 4) };
+            let mut mrao = image::RgbaImage::new(mw, mh);
+            let mut gloss_alpha = if from_maps { Vec::with_capacity((mw * mh) as usize) } else { Vec::new() };
+            let (mut sum_gloss, mut sum_metal) = (0.0f64, 0.0f64);
+            for y in 0..mh {
+                for x in 0..mw {
+                    let arm_px = arm_f.as_ref().map(|i| i.get_pixel(x, y).0);
+                    let m = metal_f.as_ref().map(|i| luma_u8(i.get_pixel(x, y).0)).or_else(|| arm_px.map(|p| p[2])).unwrap_or(0);
+                    let r = rough_f.as_ref().map(|i| luma_u8(i.get_pixel(x, y).0)).or_else(|| arm_px.map(|p| p[1])).unwrap_or(DEFAULT_ROUGHNESS);
+                    let ao = ao_f.as_ref().map(|i| luma_u8(i.get_pixel(x, y).0)).or_else(|| arm_px.map(|p| p[0])).unwrap_or(255);
+                    mrao.put_pixel(x, y, image::Rgba([m, r, ao, 255]));
+                    let g = 255 - r;
+                    sum_gloss += g as f64 / 255.0;
+                    sum_metal += m as f64 / 255.0;
+                    if from_maps {
+                        gloss_alpha.push(g);
+                    }
+                }
+            }
+            let npx = (mw as f64 * mh as f64).max(1.0);
+            stats = Some(SurfaceStats {
+                from_maps,
+                avg_gloss: (sum_gloss / npx) as f32,
+                avg_metal: (sum_metal / npx) as f32,
+                avg_color,
+            });
+
+            let gloss_img = || -> image::RgbaImage {
+                image::RgbaImage::from_fn(mw, mh, |x, y| {
+                    let v = gloss_alpha[(y * mw + x) as usize];
+                    image::Rgba([v, v, v, 255])
+                })
+            };
+            if let Some(nimg) = &set.normal {
+                let nw = cw.min(super::vtf::normal_set_side(nimg.width()));
+                let nh = ch.min(super::vtf::normal_set_side(nimg.height()));
+                let nfit = super::vtf::fit_to(nimg, nw, nh).0;
+                let alpha_buf = if from_maps {
+                    if (nw, nh) == (mw, mh) {
+                        Some(gloss_alpha.clone())
+                    } else {
+                        let resized = super::vtf::fit_to(&gloss_img(), nw, nh).0;
+                        Some(resized.pixels().map(|p| p.0[0]).collect())
+                    }
+                } else {
+                    None
+                };
+                let n = super::vtf::encode_normal_map(&nfit, set.normal_gl, alpha_buf.as_deref());
+                let t = format!("{tex_a}_normal");
+                part_free(&t)?;
+                write(&format!("materials/{t}.vtf"), &n.bytes)?;
+                names.normal = Some(t);
+            } else if let Some(s) = job.relief {
+                let gimg = from_maps.then(gloss_img);
+                let n = super::vtf::encode_normal_with_alpha(&img, s, gimg.as_ref());
+                let t = format!("{tex_a}_normal");
+                part_free(&t)?;
+                write(&format!("materials/{t}.vtf"), &n.bytes)?;
+                names.normal = Some(t);
+            } else if from_maps {
+                // Gloss mask needs a normal map alpha channel for `$normalmapalphaenvmapmask 1`.
+                let flat = image::RgbaImage::from_pixel(mw, mh, image::Rgba([128, 128, 255, 255]));
+                let n = super::vtf::encode_normal_map(&flat, false, Some(&gloss_alpha));
+                let t = format!("{tex_a}_normal");
+                part_free(&t)?;
+                write(&format!("materials/{t}.vtf"), &n.bytes)?;
+                names.normal = Some(t);
+            }
+
+            let mrao_name = format!("{tex_a}_mrao");
+            part_free(&mrao_name)?;
+            let mrao_enc = super::vtf::encode_data(&mrao);
+            write(&format!("materials/{mrao_name}.vtf"), &mrao_enc.bytes)?;
+            names.mrao = Some(mrao_name);
+
+            if let Some(himg) = &set.height {
+                let hfit = super::vtf::fit_to(himg, cw, ch).0;
+                let hgray = image::RgbaImage::from_fn(cw, ch, |x, y| {
+                    let v = luma_u8(hfit.get_pixel(x, y).0);
+                    image::Rgba([v, v, v, 255])
+                });
+                let hname = format!("{tex_a}_height");
+                part_free(&hname)?;
+                let henc = super::vtf::encode_data(&hgray);
+                write(&format!("materials/{hname}.vtf"), &henc.bytes)?;
+            }
+
+            let normal_slot = if set_paths.normal_gl { "normal_gl" } else { "normal" };
+            for (slot, path) in [
+                (normal_slot, &set_paths.normal),
+                ("roughness", &set_paths.roughness),
+                ("ao", &set_paths.ao),
+                ("height", &set_paths.height),
+                ("metal", &set_paths.metal),
+                ("arm", &set_paths.arm),
+            ] {
+                if let Some(p) = path {
+                    let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    let ext = ext_of(p);
+                    let ext = if IMAGE_EXT.contains(&ext.as_str()) || ext == "vtf" { ext } else { "png".to_string() };
+                    write(&format!("{}/{slot}.{ext}", set_rel(&tex_a)), &bytes)?;
+                }
+            }
+        } else if let Some(s) = job.relief {
             let n = super::vtf::encode_normal(&img, s);
             let t = format!("{tex_a}_normal");
             part_free(&t)?;
             write(&format!("materials/{t}.vtf"), &n.bytes)?;
-            surface_extra += &format!("\t\"$bumpmap\" \"{t}\"\r\n");
-        }
-        if job.shiny {
-            surface_extra += &format!("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$envmaptint\" \"{SHINE_TINT}\"\r\n");
+            names.normal = Some(t);
         }
     }
+    let mut surface_extra = if job.usage == Use::Wall {
+        surface_keys(job, &names, stats.as_ref())
+    } else {
+        String::new()
+    };
     if job.grain && job.usage != Use::Sticker {
         surface_extra += &format!("\t\"$detail\" \"{GRAIN_TEXTURE}\"\r\n\t\"$detailscale\" \"6\"\r\n\t\"$detailblendfactor\" \"0.65\"\r\n");
     }
@@ -1208,7 +1626,7 @@ fn write_material(root: &Path, home: &Path, job: &MaterialJob, written: &mut Vec
                 extra += &format!("\t\"$decal\" \"1\"\r\n\t\"$decalscale\" \"{scale:.4}\"\r\n");
             }
             // the ground blends by painted alpha and does not move; walls and stickers may
-            let (vars, mut proxies) = job.motion.vmt(job.usage == Use::Wall && job.relief.is_some());
+            let (vars, mut proxies) = job.motion.vmt(job.usage == Use::Wall && names.normal.is_some());
             extra += &vars;
             if let Some(an) = anim {
                 extra += "\t\"$frame\" \"0\"\r\n";
@@ -1230,7 +1648,7 @@ mod tests {
     fn job(dir: &Path, usage: Use) -> MaterialJob {
         let pic = dir.join("pic.png");
         image::RgbaImage::from_fn(96, 64, |x, y| image::Rgba([(x * 2) as u8, (y * 3) as u8, 60, 255])).save(&pic).unwrap();
-        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, sides: Vec::new(), anim: None, copy: None }
+        MaterialJob { image: pic.clone(), material: "mytex_t/stone".into(), usage, second: Some(Second::Image(pic)), surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, sides: Vec::new(), anim: None, copy: None, set: None }
     }
 
     #[test]
@@ -1474,6 +1892,92 @@ mod tests {
     }
 
     #[test]
+    fn texture_set_writes_stock_and_mrao_maps_flips_gl_and_cleans_up_on_remake() {
+        let dir = std::env::temp_dir().join(format!("rh_import_texset_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let col = dir.join("brick_diff.png");
+        let nor = dir.join("brick_nor_gl.png");
+        let rgh = dir.join("brick_rough.png");
+        let hgt = dir.join("brick_disp.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([180, 100, 80, 255])).save(&col).unwrap();
+        // OpenGL normal tilted upwards (green = 210 -> DirectX green ~ 45)
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([128, 210, 220, 255])).save(&nor).unwrap();
+        // roughness = 180 -> gloss = 75
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([180, 180, 180, 255])).save(&rgh).unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([90, 90, 90, 255])).save(&hgt).unwrap();
+
+        let mut j = job(&dir, Use::Wall);
+        j.image = col;
+        j.material = "mytex_t/brick".into();
+        j.relief = Some(4.0); // set's normal wins over generated relief
+        j.set = Some(TexMaps {
+            normal: Some(nor),
+            roughness: Some(rgh),
+            ao: None,
+            height: Some(hgt),
+            metal: None,
+            arm: None,
+            normal_gl: true,
+        });
+        make_material(&dir, &j).unwrap();
+
+        let vmt = std::fs::read_to_string(dir.join("materials/mytex_t/brick.vmt")).unwrap();
+        assert!(vmt.starts_with("\"LightmappedGeneric\""), "{vmt}");
+        for k in [
+            "\"$basetexture\" \"mytex_t/brick\"",
+            "\"$bumpmap\" \"mytex_t/brick_normal\"",
+            "\"$normalmapalphaenvmapmask\" \"1\"",
+            "\"$envmap\" \"env_cubemap\"",
+            "\"$envmaptint\"",
+            "\"$mraotexture\" \"mytex_t/brick_mrao\"",
+        ] {
+            assert!(vmt.contains(k), "{k} in {vmt}");
+        }
+        assert!(!vmt.contains("$parallax"), "no parallax keys in stock material: {vmt}");
+
+        // normal VTF reads back with flipped green and gloss in alpha
+        let nvtf = std::fs::read(dir.join("materials/mytex_t/brick_normal.vtf")).unwrap();
+        let (nw, nh, npx) = crate::texture::load_rgba(&nvtf).expect("set normal reads back");
+        assert_eq!((nw, nh), (32, 32));
+        assert!(npx[1] < 80, "OpenGL green flipped for DirectX: {:?}", &npx[..4]);
+        assert!((npx[3] as i32 - 75).abs() <= 2, "gloss alpha survived: {:?}", &npx[..4]);
+
+        // MRAO VTF reads back: R ~ 0 (metal), G ~ 180 (roughness), B ~ 255 (default AO)
+        let mvtf = std::fs::read(dir.join("materials/mytex_t/brick_mrao.vtf")).unwrap();
+        let (mw, mh, mpx) = crate::texture::load_rgba(&mvtf).expect("mrao reads back");
+        assert_eq!((mw, mh), (32, 32));
+        assert!(mpx[0] < 16 && (mpx[1] as i32 - 180).abs() < 16 && mpx[2] > 240, "{:?}", &mpx[..4]);
+
+        // height VTF and kept set sources exist
+        assert!(dir.join("materials/mytex_t/brick_height.vtf").is_file());
+        let kept = kept_set(&dir, "mytex_t/brick").expect("set sources kept");
+        assert!(kept.normal.is_some() && kept.normal_gl && kept.roughness.is_some() && kept.height.is_some());
+
+        // look_of_vmt / look_of_material read the set back
+        let look = look_of_material(&dir, &vmt, "mytex_t/brick");
+        assert!(look.has_set && look.relief.is_none() && !look.shiny, "{look:?}");
+
+        // remake without the set removes _normal, _mrao, _height and kept set sources
+        j.image = remake_source(&dir, "mytex_t/brick").unwrap();
+        j.relief = None;
+        j.set = None;
+        remake_material(&dir, &j).unwrap();
+        assert!(!dir.join("materials/mytex_t/brick_normal.vtf").exists());
+        assert!(!dir.join("materials/mytex_t/brick_mrao.vtf").exists());
+        assert!(!dir.join("materials/mytex_t/brick_height.vtf").exists());
+        assert!(kept_set(&dir, "mytex_t/brick").is_none());
+
+        // another texture named <name>_mrao is never overwritten
+        std::fs::write(dir.join("materials/mytex_t/brick_mrao.vtf"), b"other texture").unwrap();
+        j.set = Some(TexMaps { normal: Some(dir.join("brick_nor_gl.png")), ..Default::default() });
+        assert!(remake_material(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/brick_mrao.vtf")).unwrap(), b"other texture");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_texture_is_made_again_under_its_name() {
         let dir = std::env::temp_dir().join(format!("rh_import_remake_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1485,7 +1989,7 @@ mod tests {
         assert_eq!(src, dir.join("sources/mytex_t/stone.png"));
         assert_eq!(std::fs::read(&src).unwrap(), std::fs::read(dir.join("pic.png")).unwrap());
         let plain = std::fs::read_to_string(dir.join("materials/mytex_t/stone.vmt")).unwrap();
-        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, fps: None, more: None, second_texture: None, copy_of: None, tone: None });
+        assert_eq!(look_of_vmt(&plain, &j.material), Look { usage: Use::Wall, surface: "rock".into(), clear: Clear::None, glow: false, relief: None, shiny: false, grain: false, motion: Motion::Still, fps: None, more: None, second_texture: None, copy_of: None, tone: None, has_set: false });
 
         // relief and glow on, from the kept picture
         j.image = src.clone();
@@ -1555,5 +2059,31 @@ mod tests {
         let (t, inc) = vmt_refs("\"LightmappedGeneric\"\n{\n\"$basetexture\" \"Brick\\Wall01\"\n\"$bumpmap\" \"brick/wall01_n.vtf\"\n\"$surfaceprop\" \"stone\"\n}\n");
         assert_eq!(t, vec!["brick/wall01", "brick/wall01_n"]);
         assert!(inc.is_none());
+    }
+
+    #[test]
+    fn vmt_refs_with_finds_existing_textures_under_any_key_and_skips_non_paths() {
+        let vmt = "\"LightmappedGeneric\"\n{\n\
+            \t\"$basetexture\" \"my/rock\"\n\
+            \t\"$mraotexture\" \"materials\\My\\Rock_mrao.vtf\"\n\
+            \t\"$emissiontexture\" \"my/nowhere\"\n\
+            \t\"$envmap\" \"env_cubemap\"\n\
+            \t\"$envmaptint\" \"[0.15 0.15 0.15]\"\n\
+            \t\"$normalmapalphaenvmapmask\" \"1\"\n\
+            \t\"$customvec\" \"0 1 0\"\n\
+            \t\"$rt\" \"_rt_Camera\"\n\
+            \t\">=dx90\"\n\t{\n\t\t\"$custommap\" \"my/dx9_extra\"\n\t}\n\
+            \t\"Proxies\"\n\t{\n\t\t\"TextureScroll\"\n\t\t{\n\t\t\t\"texturescrollvar\" \"$basetexturetransform\"\n\t\t\t\"texturescrollrate\" \"0.5\"\n\t\t}\n\t}\n\
+            }\n";
+        let mut asked = Vec::new();
+        let (tex, inc) = vmt_refs_with(vmt, |rel| {
+            asked.push(rel.to_string());
+            rel == "materials/my/rock_mrao.vtf" || rel == "materials/my/dx9_extra.vtf"
+        });
+        assert!(inc.is_none());
+        // known key `$basetexture` is kept even though the predicate returned false; unknown keys need to exist
+        assert_eq!(tex, vec!["my/rock", "my/rock_mrao", "my/dx9_extra"]);
+        // numbers, vectors, env_cubemap, _rt_* and $vars never even reach the predicate
+        assert!(asked.iter().all(|r| !r.contains("env_cubemap") && !r.contains("[") && !r.contains("_rt_") && !r.contains("$") && !r.contains("0.5") && !r.contains("/1.")), "{asked:?}");
     }
 }

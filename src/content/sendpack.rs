@@ -126,7 +126,7 @@ impl Walk<'_> {
             return;
         }
         let text = self.pak_vmt.get(&rel).cloned().or_else(|| self.vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
-        let (tex, include) = super::import::vmt_refs(&text);
+        let (tex, include) = super::import::vmt_refs_with(&text, |r| self.exists(r));
         let own = format!("текстура материала {m}");
         for t in tex {
             self.file(&format!("materials/{t}.vtf"), &own, true);

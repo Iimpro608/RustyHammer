@@ -57,8 +57,8 @@ fn dark(ed: &Editor) -> bool {
 
 /// Areas over the bottom of the view the switch steps above when they reach under it: the «С чего начать»
 /// tiles of an empty map, the lesson cards, and the keys panel of the other corner once a narrow view (a large
-/// interface) brings the two together.
-const BELOW: [(&str, bevy_egui::egui::Order); 5] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Tooltip), ("lesson_end", bevy_egui::egui::Order::Foreground), ("lesson_offer", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle)];
+/// interface) brings the two together, and the open tool column in a view so narrow that it reaches the corner.
+const BELOW: [(&str, bevy_egui::egui::Order); 6] = [("starter_tiles", bevy_egui::egui::Order::Middle), ("lesson_card", bevy_egui::egui::Order::Tooltip), ("lesson_end", bevy_egui::egui::Order::Foreground), ("lesson_offer", bevy_egui::egui::Order::Foreground), ("keys_now", bevy_egui::egui::Order::Middle), ("tool_group_row", bevy_egui::egui::Order::Middle)];
 
 fn switch(
     mut contexts: bevy_egui::EguiContexts,

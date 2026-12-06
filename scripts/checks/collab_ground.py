@@ -5,6 +5,8 @@ asserted in the data of the other editor's map (heights and texture blend read f
 and at the end in the file the server saved:
 - A raises the ground with «Лепить»; B has the same heights; the stroke went as ground numbers, a few batches;
 - B paints with «Красить»; A has the same blend;
+- A makes an own texture from a picture, adds it to the ground palette and paints with it: B has the same blend
+  material and numbers on every square, and the blend file with the texture in it;
 - A and B sculpt the same piece of ground at once, apart and on the same spot: nothing is refused, both keep their
   work, both maps agree;
 - A's Ctrl+Z takes back A's stroke only, in B too; Ctrl+Y brings it back;
@@ -15,7 +17,7 @@ and at the end in the file the server saved:
 
     python -I scripts/checks/collab_ground.py [scale]     (WF_COLLAB_EXE: the editor, RH_SERVER_EXE: the server)
 """
-import json, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault('WF_WINDOW', '1280x800')
@@ -23,6 +25,7 @@ import collablib as L  # noqa: E402
 from collablib import Ed, check, same, until  # noqa: E402
 import srvlib as S  # noqa: E402
 import terrain_h  # noqa: E402
+from assetslib import brick, png  # noqa: E402
 
 SCALE = float(sys.argv[1]) if len(sys.argv) > 1 else 1.0
 L.CONTROL = range(42700, 42720)
@@ -152,11 +155,45 @@ def seq_of(ed):
     return ed.st()['seq']
 
 
+def card_box(ed):
+    """The tool card's first row while the card is not scrolled: the top of what the card shows."""
+    return ed.rect('terrain:brush:raise')
+
+
+def pick_swatch(ed, pick, top):
+    # the card is a short scroll box (shorter still at 1.25) and a mark keeps its rect when scrolled out of
+    # sight: the pick is brought up to the card's top row and clicked in its upper part
+    r = ed.rect(pick)
+    for _ in range(16):
+        r = ed.rect(pick)
+        if not (r and top) or top[1] - 2 <= r[1] <= top[1] + 30:
+            break
+        ed.inp({'move': [(top[0] + top[2]) / 2, top[3]]}, {'wheel': -1.0 if r[1] > top[1] else 1.0}, frames=4)
+    if not r:
+        raise RuntimeError(f'no rect {pick}')
+    ed.inp({'move': [(r[0] + r[2]) / 2, r[1] + min(18, (r[3] - r[1]) / 2)]}, {'wait': 2}, {'click': 'left'}, frames=6)
+
+def mats(path):
+    """The material of every displaced side, in file order."""
+    text = open(path, encoding='utf-8', errors='replace').read().replace('\r\n', '\n')
+    return [re.search(r'"material" "([^"]+)"', b).group(1).upper() for b in terrain_h._blocks(text)]
+
+
+def made(ed, stem):
+    """The material of an own texture made from a picture, once its files are written."""
+    d = next((p['dir'] for p in ed.call(cmd='assets', op='packs')['packs'] if p['name'] == 'Мои текстуры'), None)
+    for v in sorted(glob.glob((d or '?') + f'/materials/**/{stem}*.vmt', recursive=True)):
+        m = v.replace('\\', '/').split('/materials/', 1)[1][:-4]
+        if not m.endswith(('_beneath', '_normal', '_b')):
+            return m
+    return None
+
 P = (256, 256)        # A's first stroke
 Q = (-768, -768)      # B's paint
 PA, PB = (-40, 768), (560, 768)   # A and B at once, apart, one piece of ground between them
 PS = (1280, -256)     # both at once on the same spot
 R = (-1280, 1280)     # B while cut off
+T = (-1280, -256)     # A's own texture
 CAM = lambda p: ([p[0], p[1] - 700, 650], [40, 90])  # noqa: E731
 
 h0 = {}
@@ -175,7 +212,7 @@ try:
     check(sa and sb and sb.get('role') == 'editor', f'A and B are on the server ({sa and sa.get("role")}, {sb and sb.get("role")})')
     check(same(A, B, timeout=20), 'both start from the same map')
     A.shot('0_joined')
-    pts = [P, Q, PA, PB, PS, R]
+    pts = [P, Q, PA, PB, PS, R, T]
     h0.update(zip(pts, heights(B, pts)))
 
     # ---------------------------------------------------------------- A raises, B sees the same heights
@@ -205,16 +242,9 @@ try:
         # a palette when the game's textures are at hand; without it the card offers the ground's own two
         picks = [f'paint:swatch:{i}' for i in range(4) if B.rect(f'paint:swatch:{i}')] or [m for m in ('terrain:paint:first', 'terrain:paint:second') if B.rect(m)]
         print('paint picks:', picks, (B.call(cmd='ui').get('terrain') or {}).get('pair'))
-        # the card is a short scroll box in a 1280x800 window: a mark keeps its rect when scrolled out of sight,
-        # so a pick is brought between the card's first row and the «Краска» button before it is clicked
-        top, bot = B.rect('terrain:brush:raise'), B.rect('terrain:brush:paint')
+        box = card_box(B)
         for pick in picks:
-            for _ in range(12):
-                r = B.rect(pick)
-                if not (r and top and bot) or (r[1] >= top[1] and r[3] <= bot[3]):
-                    break
-                B.inp({'move': [(top[0] + top[2]) / 2, (top[1] + bot[3]) / 2]}, {'wheel': -1.0 if r[3] > bot[3] else 1.0}, frames=4)
-            B.click(pick)
+            pick_swatch(B, pick, box)
             look(B, CAM(Q))
             n0 = undo_n(B)
             B.inp(*drag(screen(B, Q)), frames=10)
@@ -232,6 +262,48 @@ try:
     check(painted is not None and blend(copy_of(A)) == painted, 'A has exactly B\'s blend')
     look(A, CAM(Q))
     A.shot('2_a_sees_paint')
+
+    # ---------------------------------------------------------------- A paints with an own texture, B gets blend and texture
+    own_tex = own_blend = None
+    pic = f'{L.W}/redtile.png'
+    png(pic, 128, 128, brick)
+    A.inp({'move': view_mid(A)}, {'drag_file': pic}, frames=2)
+    A.inp({'drop': pic}, frames=8)
+    card = until('the card', lambda: (A.call(cmd='assets', op='state').get('cards') or [None])[0], 20)
+    if card:
+        A.call(cmd='assets', op='card', id=card['id'], title='redtile', usage='wall')
+        A.click('card:create', frames=8)
+        own_tex = until('own texture made', lambda: made(A, 'redtile'), 90)
+    check(bool(own_tex), f'A makes an own texture from a picture in «Онлайн»: {own_tex}')
+    A.call(cmd='brush', op='clear')
+    A.call(cmd='face', op='clear')
+    A.key('Escape')
+    if own_tex and take(A, 'tool:Красить'):
+        # the tile the «Другая…» window adds, as one change of the map
+        A.call(cmd='disp', op='paint_add', material=own_tex)
+        check(until('the tile in B', lambda: own_tex.lower() in str(B.call(cmd='disp', op='palette').get('extras') or '').lower(), 20) is not None, 'the new tile of the ground palette reaches B')
+        tiles = [s[0] for s in (A.call(cmd='ui').get('terrain_tool') or {}).get('swatches') or []]
+        i = next((k for k, t in enumerate(tiles) if t.lower() == own_tex.lower()), None)
+        if i is not None:
+            pick_swatch(A, f'paint:swatch:{i}', card_box(A))
+            look(A, CAM(T))
+            n0 = undo_n(A)
+            A.inp(*drag(screen(A, T)), frames=10)
+            until('own paint step', lambda: undo_n(A) == n0 + 1, 10)
+            A.quiet(15)
+            A.shot('2b_a_own_paint')
+            A.key('Escape')
+            A.call(cmd='tool', name='select')
+            ma = mats(copy_of(A))
+            own_blend = next((m for m in ma if m.startswith('RH_')), None)
+    check(bool(own_blend), f'A: a stroke with the own texture lays the map\'s own blend on the ground ({own_blend})')
+    check(A.quiet(15) and same(A, B, timeout=20), 'after A\'s own paint both hold the same map')
+    pb = copy_of(B)
+    check(bool(own_blend) and mats(pb) == mats(copy_of(A)) and blend(pb) == blend(copy_of(A)), 'B has the same materials and blend on every square')
+    knows = own_blend and until('B knows the blend', lambda: any(p[0].upper() == own_blend and p[2].lower() == own_tex.lower() for p in B.call(cmd='disp', op='palette').get('pairs') or []), 60)
+    check(bool(knows), f'B has the blend file and reads the own texture in it ({own_blend} / {own_tex})')
+    look(B, CAM(T))
+    B.shot('2b_b_sees_own_paint')
 
     # ---------------------------------------------------------------- both at once on one piece of ground
     rej = (A.st().get('rejected', 0), B.st().get('rejected', 0))

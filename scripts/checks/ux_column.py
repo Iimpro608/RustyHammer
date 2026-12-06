@@ -1,6 +1,8 @@
 """The tools of an open group as a column beside the strip, and panels that fade while the pointer is away.
 
 By real input on a new map, at the scale the editor was started with (WF_SCALE):
+- every tool of the strip, every group tile and the snap switch has a picture (the editor's `status` → `icons`),
+  also when the exe was copied without its icon folder;
 - every group with more than one tool opens a column by a click on its tile; in «Полный» and in «Простой» with
   «Остальные» open every tool of the group is a line of it, whole inside the window, right of the strip, no two
   lines over each other; a line the column scrolls past is brought into sight by the wheel;
@@ -83,6 +85,10 @@ win = u.get('window_size') or u.get('window')
 groups = u.get('group_tools') or {}
 e.check(bool(win) and bool(groups), f'the report has the window size {win} and the tools of each group ({list(groups)})')
 print(f'scale {SCALE}, window {win}')
+# a tool, group tile or the snap switch without a picture is a blank button or two letters of its meaning
+ic = until(lambda: (lambda i: i if i.get('loaded') else None)(e.call(cmd='status').get('icons') or {}), 10) or {}
+e.check(ic.get('loaded', 0) > 0 and not ic.get('missing_art'),
+        f'the strip, its groups and the snap switch all have their icons ({ic.get("loaded", 0)} loaded, without: {ic.get("missing_art")})')
 
 
 def column(code, mode):

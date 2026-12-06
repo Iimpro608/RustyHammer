@@ -1747,6 +1747,18 @@ fn fit_picture(world: &mut World) {
     let c = screen.center();
     let (want_x, want_y) = ((free.center().x - c.x) * depth / f, (c.y - free.center().y) * depth / f);
     let to = pos - fwd * (depth - d) + right * (rel.dot(right) - want_x) + up * (rel.dot(up) - want_y);
+    // a step aside can put the view behind a block of an earlier part: the picture is then drawn over it but
+    // the click lands on the block. Straight back keeps the sight line the person already had
+    let seen = |world: &World, from: Vec3| {
+        let o = Vec3::from(crate::scene::to_bevy32(from.to_array()));
+        pts.iter().all(|p| {
+            let t = Vec3::from(crate::scene::to_bevy32([p[0] as f32, p[1] as f32, p[2] as f32]));
+            let len = o.distance(t);
+            len < 1.0 || crate::editor::cast(world, o, (t - o) / len, &Default::default(), false).is_none_or(|h| h.t > len - 4.0)
+        })
+    };
+    let back = pos - fwd * (depth - d).max(0.0);
+    let to = if seen(world, to) || !seen(world, back) { to } else { back };
     crate::wlog!("урок: картинка шага не в свободной части вида, вид отодвинут на {:.0}", to.distance(pos));
     world.resource_mut::<Actions>().push(Action::Camera { pos: Some(to.to_array()), ang: Some(ang) });
 }

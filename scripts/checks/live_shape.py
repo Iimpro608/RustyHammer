@@ -203,7 +203,9 @@ def uv_of(made):
     return made.get('c') if made else None
 
 
-exe = F.setup({'ui_scale': 1.0, 'simple': not FULL})  # the scale comes from WF_SCALE alone: the two multiply
+# the scale comes from WF_SCALE alone (the two multiply); the one-time offer of the game light is taken as read:
+# it stands over the middle of a small view, where these checks aim
+exe = F.setup({'ui_scale': 1.0, 'simple': not FULL, 'game_view_hint_seen': True, 'daylight_hint_seen': True})
 e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
 try:
     e.new_map('live', size='small')

@@ -145,7 +145,9 @@ def hole_in(e, wall, centre, reach):
 
 
 # «Простой» as a fresh install has it is the main pass; WF_CUT_MODE=full runs the same in «Полный»
-exe = F.setup({'ui_scale': 1.0, 'simple': not FULL})  # the scale comes from WF_SCALE alone: the two multiply
+# the scale comes from WF_SCALE alone (the two multiply); the one-time offer of the game light is taken as read:
+# it stands over the middle of a small view, where these checks aim
+exe = F.setup({'ui_scale': 1.0, 'simple': not FULL, 'game_view_hint_seen': True, 'daylight_hint_seen': True})
 e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
 try:
     e.new_map('hole', size='small')

@@ -124,7 +124,8 @@ pub fn faint(text: impl Into<String>) -> egui::RichText {
 /// Small capitals over a block of controls.
 pub fn section(ui: &mut Ui, title: &str) {
     ui.add_space(GAP * 0.5);
-    ui.label(egui::RichText::new(title.to_uppercase()).size(11.0).color(TEXT_FAINT).extra_letter_spacing(0.8));
+    // translated before the capitals: the dictionary holds titles as they are written
+    ui.label(egui::RichText::new(crate::lang::tr(title).to_uppercase()).size(11.0).color(TEXT_FAINT).extra_letter_spacing(0.8));
 }
 
 /// Thin line between blocks, with breathing room.
@@ -206,6 +207,8 @@ pub fn fit_scroll<R>(ui: &mut Ui, id: &str, bottom: f32, add: impl FnOnce(&mut U
         // a menu popup offers less height than `room`: without the minimum the list shows shorter than it may
         let out = lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(room).min_scrolled_height(room)).show(ui, add);
         lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
+        // the part on screen: marks inside are not clipped, checks scroll by this one
+        mark(ui.ctx(), format!("scroll:{id}"), out.inner_rect);
         let h = out.content_size.y;
         ui.data_mut(|d| d.insert_temp(key, (h, true)));
         out.inner

@@ -641,6 +641,14 @@ pub struct BuiltCache {
     pub parts: Vec<Found>,
 }
 
+/// The built parts found on the old map: revisions start again at 0 on the next one, so a cache kept by
+/// revision alone could pass for the new map's.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut c) = world.get_resource_mut::<BuiltCache>() {
+        *c = BuiltCache::default();
+    }
+}
+
 #[derive(Component)]
 struct GhostMesh;
 
@@ -1021,11 +1029,12 @@ pub fn plan(parts: &[Found], remove: &[u64], add: Vec<Built>) -> Result<Plan, St
 const COVER_IN: f64 = 4.0;
 
 /// Light covers for the build: a ceiling between walls that rise just past it gets, along each such wall, a strip
-/// of TOOLS/TOOLSBLOCKLIGHT on the wall top, from its outer face to a little over the ceiling. vrad's fast
-/// pass lights the walls' inner faces a luxel past their top edge, in the open sliver over the ceiling, and that
+/// of TOOLS/TOOLSBLOCKLIGHT on the wall top, from its outer face to a little over the ceiling. vrad with -fast
+/// lights the walls' inner faces a luxel past their top edge, in the open sliver over the ceiling, and that
 /// row blends into the wall under it: a bright band, and its bounce lights the whole room. Covered from above it
-/// stays dark. Blocklight is not drawn and not solid, so nothing changes in the game but the light. Added only
-/// to the text the compilers get, so it follows every wall and ceiling as they are at build time, old maps too.
+/// stays dark. A small map with the editor's roofs is lit without -fast (plainbuild `args`: under a roof no cover
+/// can help); every other quick build keeps -fast and these covers. Blocklight is not drawn and not solid, so nothing
+/// changes in the game but the light. Added only to the text the compilers get, so it follows every wall and ceiling as they are at build time, old maps too.
 pub fn light_covers(built: &[Built]) -> Vec<Vec<SideSpec>> {
     let walls: Vec<&Wall> = built.iter().filter_map(|b| if let Part::Wall(w) = &b.part { Some(w) } else { None }).collect();
     let roofs: Vec<&roof::Roof> = built.iter().filter_map(|b| if let Part::Roof(r) = &b.part { Some(r) } else { None }).collect();
@@ -4338,7 +4347,11 @@ fn line_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
                     format!("длина {} · подъём {} · уклон {deg:.0}°{warn}", fmt_len(l), fmt_len(u.ramp_rise))
                 }
                 Kind::Arch => format!("ширина {} · проход {}", fmt_len(l), fmt_len((l - 2.0 * u.arch_pier).max(0.0))),
-                _ => format!("длина {}", fmt_len(l)),
+                _ => {
+                    let (a, b) = (p.a?, p.b?);
+                    let g = crate::ui::linelabel::angles([a[0], a[1], 0.0], [b[0], b[1], 0.0], None);
+                    format!("длина {} · {}", fmt_len(l), crate::ui::linelabel::plan_words(&g))
+                }
             })
         });
         u.hint = match &draw {
@@ -4723,7 +4736,10 @@ fn wall_frame(world: &mut World, f: Frame, draw: Option<Draw>) {
             (Some(d), Some(s)) => {
                 let v = sub2(s.p, d.start);
                 let l = len2(v);
-                (l >= 1.0).then(|| format!("{} · {:.0}°", fmt_len(l), v[1].atan2(v[0]).to_degrees().rem_euclid(360.0)))
+                (l >= 1.0).then(|| {
+                    let g = crate::ui::linelabel::angles([d.start[0], d.start[1], 0.0], [s.p[0], s.p[1], 0.0], None);
+                    format!("{} · {}", fmt_len(l), crate::ui::linelabel::plan_words(&g))
+                })
             }
             _ => None,
         };
@@ -5043,6 +5059,15 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_map_does_not_take_the_old_maps_built_parts() {
+        let mut w = World::new();
+        w.insert_resource(BuiltCache { rev: 1, parts: Vec::new() });
+        map_replaced(&mut w);
+        // revision 1 on the next map must not count as already found
+        assert_eq!(w.resource::<BuiltCache>().rev, 0);
+    }
 
     fn wall(a: &str, b: &str) -> Built {
         parts::parse(&format!("wall1 a={a} b={b} z=16,16,160 t=12 mo=STONE/STONEWALL006A mi=PLASTER/PLASTERWALL003A me=WOOD/WOODBEAM001A g=r1")).unwrap()

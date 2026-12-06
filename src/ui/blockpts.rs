@@ -74,6 +74,11 @@ pub struct OutlineUi {
 }
 
 impl OutlineUi {
+    /// The outline being clicked out or edited goes.
+    pub fn drop_held(&mut self) {
+        let last = self.last.take();
+        *self = OutlineUi { last, ..Default::default() };
+    }
     pub fn busy(&self) -> bool {
         !self.pts.is_empty() || self.edit.is_some()
     }
@@ -541,8 +546,16 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
         return;
     }
     let s = &u.outline;
+    // the side being drawn: its length, slope and turn from the side before
+    // closing on the first corner: the side runs to it, not to the pointer beside it
+    let end = if s.closing || s.armed { s.pts.first().copied().or(s.pointer) } else { s.pointer };
+    let side = match (s.edit.is_none(), s.pts.last(), end) {
+        (true, Some(a), Some(b)) => Some(super::linelabel::words(*a, b, s.pts.len().checked_sub(2).map(|i| s.pts[i]))),
+        _ => None,
+    };
     if actions.ui_report.is_object() {
         actions.ui_report["outline"] = serde_json::json!({
+            "side": side,
             "points": s.pts, "pointer": s.pointer, "closing": s.closing, "armed": s.armed, "why": s.why, "last": s.last, "height": u.block_height,
             "normal": s.plane.map(|f| f.n), "face": s.face.map(|f| f.n),
             "edit": s.edit.as_ref().map(|e| serde_json::json!({"points": e.pts, "z": [e.z0, e.z1], "drag": e.drag.map(|d| d.0), "hover": e.hover, "side": e.side.map(|x| x.0), "normal": e.frame.n})),
@@ -572,6 +585,10 @@ pub fn overlay(mut contexts: EguiContexts, u: Res<UiState>, mut actions: ResMut<
             (_, true, false) => format!("{{mouse:left}} — замкнуть и поставить блок\nAlt + {{mouse:drag}} вверх-вниз — задать {}", if wall { "толщину" } else { "высоту" }),
             (n, false, false) => format!("Углов: {n}. {{mouse:left}} — следующий угол\n{{mouse:left}} по первому углу или Enter — блок встанет"),
         }
+    };
+    let base = match &side {
+        Some(w) => format!("{base}\nэта сторона {w}"),
+        None => base,
     };
     let (text, warn) = match s.why.as_ref().or(s.last.as_ref()) {
         Some(w) => (format!("{base}\n{w}"), s.why.is_some()),

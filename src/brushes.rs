@@ -2558,6 +2558,19 @@ fn moved_states(world: &World, m: &Rigid) -> (Vec<(u64, Option<String>, SolidOwn
     states_of(world, &ids, &s.carried, m)
 }
 
+/// The brushes a copy of the selection takes, as «Копия рядом» does: the picked ones with their mech pairs,
+/// what they carry and the plinths of built walls.
+pub(crate) fn copy_set(world: &World) -> Vec<u64> {
+    let s = world.resource::<BrushSel>();
+    let mut ids = with_pairs(world, s.ids.iter().copied());
+    for id in s.carried_solids.iter().copied().chain(plinths_of_sel(world)) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// Brushes of the plinths the selected built walls and rooms take along, not selected themselves.
 fn plinths_of_sel(world: &World) -> Vec<u64> {
     let s = world.resource::<BrushSel>();
@@ -4112,6 +4125,16 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             let (made, parts) = apply_hand_edit(world, "Размер проёма", changes, &made)?;
             select(world, made.clone(), false, None, None);
             Ok(with_release(info(world)?, parts))
+        }
+        "model_cut" => {
+            // the opening under a model standing in a wall: `ids` [the model], else the one selected
+            let id = r.ids.as_ref().and_then(|v| v.first().copied()).or_else(|| world.resource::<crate::editor::Selection>().ids.iter().next().copied()).ok_or("model_cut: give ids [the model]")?;
+            crate::modelcut::cut_existing(world, id)
+        }
+        "model_hole" => {
+            // where the opening of a model would go and whether it has its hole: for the checks
+            let id = r.ids.as_ref().and_then(|v| v.first().copied()).ok_or("model_hole: give ids [the model]")?;
+            crate::modelcut::report(world, id)
         }
         "cut_add" | "cut_move" | "cut_fill" | "cut_size" => {
             let plan = {

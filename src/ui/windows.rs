@@ -80,6 +80,7 @@ const ITEMS: &[Item] = &[
     it("camera", "move_while_placing", "Двигаться, пока ставишь", "Пока тянете или ставите, {mouse:rdrag} с W A S D поворачивает и ведёт взгляд, {mouse:wheel} — ближе или дальше; {mouse:right} без движения — отмена", "камера полёт перетаскивание ближе"),
     it("work", "block_turn", "Шаг поворота блоков", "Ctrl при повороте — без шага", "угол градусы стены"),
     it("work", "big_stay_closed", "Большой каталог возвращается", "Вещь из большого каталога поставлена — каталог открывается снова", "каталог большой вернуть закрыть"),
+    it("work", "cut_for_models", "Прорезать стену под дверь и окно", "Дверь, окно или другая модель, вдвинутая в стену, получает проём под себя. Shift при установке — в этот раз без проёма", "проём дверь окно модель стена прорезать вырез"),
     it("work", "place_vary", "Разброс при расстановке", "Каждая новая вещь — с небольшим случайным поворотом и размером", "случайно поставить"),
     it("work", "vary_yaw", "Поворот до", "", "разброс случайно угол"),
     it("work", "vary_scale", "Размер ±", "", "разброс случайно размер"),
@@ -279,6 +280,9 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
         }
         "place_vary" => {
             prop::switch(ui, &mark, &mut s.place_vary, "");
+        }
+        "cut_for_models" => {
+            prop::switch(ui, &mark, &mut s.cut_for_models, "");
         }
         "vary_yaw" => {
             let r = ui.add(egui::Slider::new(&mut s.vary_yaw, 0.0..=180.0).suffix("°").max_decimals(0));
@@ -529,6 +533,11 @@ pub fn settings(ctx: &egui::Context, u: &mut UiState, s: &mut Settings) -> bool 
                             theme::mark(ui.ctx(), "settings:nothing", r.rect);
                         }
                     } else {
+                        // the page says which section it is, as a framed section of the other windows does
+                        if let Some((_, name, icon)) = SECS.iter().find(|x| x.0 == sec) {
+                            super::form::title(ui, Some(set), Some(*icon), name, "", "settings:title");
+                            theme::rule(ui);
+                        }
                         if sec == "picture" {
                             prop::row_w(ui, "Скорость сейчас", NAME_W, "", |ui| {
                                 let r = ui.add(egui::Label::new(theme::dim(crate::perf::line())).wrap());

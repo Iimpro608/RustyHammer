@@ -179,19 +179,21 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         Cmd::ToolBevel => u.tool = Tool::Bevel,
         Cmd::ToolHole => {
             u.tg.mode_req = None;
-            u.shape.reset();
-            u.shape.hole = true;
-            if !matches!(u.shape.kind, crate::shapecut::Kind::Circle | crate::shapecut::Kind::Rect | crate::shapecut::Kind::Arch) {
-                u.shape.kind = crate::shapecut::Kind::Circle;
-            }
+            u.shape.take(true);
             u.tool = Tool::ShapeCut;
         }
         Cmd::ToolCutout => u.tool = Tool::Cutout,
+        Cmd::ToolModelCut => u.tool = Tool::ModelCut,
+        Cmd::ToolCut => {
+            let last = u.cut_kind;
+            drop(u);
+            let k = super::cutpick::pick(last, world.get_resource::<crate::lessons::Lessons>().map_or(&[][..], |l| l.pointing()));
+            world.resource_mut::<UiState>().tg.mode_req = k.mode;
+            return ui_command(world, k.cmd);
+        }
         Cmd::ToolShapeCut => {
             u.tg.mode_req = None;
-            // a shape put down in the other mode is not carried over, as «Отверстие» does the other way
-            u.shape.reset();
-            u.shape.hole = false;
+            u.shape.take(false);
             u.tool = Tool::ShapeCut;
         }
         Cmd::ToolLadder => u.tool = Tool::Ladder,
@@ -637,7 +639,7 @@ fn place_here(base_yaw: f32, jitter: (f32, f32), cat: Option<&Catalog>, m: &str,
         map.insert(key.into(), serde_json::Value::String(format!("{:.2}", scale)));
         kv = Some(map);
     }
-    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv }
+    Action::Place { model: Some(m.to_string()), class: None, pos: Some(to_source(p)), angles: Some([0.0, (base_yaw + yaw).rem_euclid(360.0), 0.0]), skin: None, ground: true, color: None, brightness: None, kv, cut: None }
 }
 
 /// Fresh turn and size for the next varied placement.
@@ -770,6 +772,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         push.push(req("duplicate", None));
                         close = true;
                     }
+                    for c in [Cmd::Copy, Cmd::Cut] {
+                        close |= cmd_item(ui, icons, c, true, &mut out);
+                    }
                     ui.separator();
                     if item(ui, icons, Some(Icon::Hide), "Скрыть", &keycap::menu(Cmd::Hide), true) {
                         push.push(req("hide", None));
@@ -836,7 +841,7 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                         _ => {}
                     }
                     ui.separator();
-                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
+                    for c in [Cmd::Duplicate, Cmd::Copy, Cmd::Cut, Cmd::Replace, Cmd::SameModel, Cmd::InRadius] {
                         let ok = cmds::enabled(c, true, n, if matches!(single(cx), Single::Prop(..)) || n > 1 { n } else { 0 });
                         close |= cmd_item(ui, icons, c, ok, &mut out);
                     }

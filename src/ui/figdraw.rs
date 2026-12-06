@@ -45,6 +45,15 @@ impl Default for FigUi {
 }
 
 impl FigUi {
+    /// The figure being dragged out and its preview go; the kind and its numbers stay.
+    pub fn drop_held(&mut self) {
+        self.drag = None;
+        self.shown = None;
+        self.why = None;
+        self.pieces = None;
+        self.face = None;
+        self.checked = None;
+    }
     /// The shape with this card's numbers on a footprint.
     fn dressed(&self, mut f: Fig) -> Fig {
         if let Some((n, a, b)) = self.nums.get(&f.kind) {

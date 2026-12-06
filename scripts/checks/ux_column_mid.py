@@ -42,6 +42,8 @@ for simple in (True, False):
     mid = [(view[0] + view[2]) / 2, (view[1] + view[3]) / 2]
     # 1
     tile = rects().get('group:build')
+    keys_before = rects().get('keys:panel')
+    keys_were_open = bool(keys_before) and keys_before[3] - keys_before[1] > 50
     e.inp({'move': [mid[0], view[3] - 40]}, {'wait': 2}, frames=2)
     e.key('G', frames=8)
     col = until(lambda: rects().get('group:row:build'), 5)
@@ -54,6 +56,7 @@ for simple in (True, False):
         e.inp({'move': centre(tile)}, {'wait': 3}, frames=4)
     open_col = rects().get('group:row:build')
     many = len(lines())
+    e.check(many >= 5, f'{SIZE} {mode}: the pointer on the tile opens the whole group ({many} lines)')
     e.check(open_col and open_col[2] < mid[0], f'{SIZE} {mode}: the open column {open_col} ends left of the middle of the view {mid}')
     free = view[2] - (open_col or view)[2]
     e.check(free >= (view[2] - view[0]) / 2, f'{SIZE} {mode}: the view right of the open column is at least half its width ({free:.0f} of {view[2] - view[0]:.0f})')
@@ -98,5 +101,5 @@ for simple in (True, False):
     # a column that made the keys panel keep to its title line gives it back once it is gone
     e.inp({'move': mid}, {'wait': 4}, frames=4)
     keys = until(lambda: (lambda r: r if r and not rects().get('group:row:build') and r[3] - r[1] > 50 else None)(rects().get('keys:panel')), 3)
-    e.check(bool(keys), f'{SIZE} {mode}: with the column gone the keys panel is open again ({rects().get("keys:panel")})')
+    e.check(not keys_were_open or bool(keys), f'{SIZE} {mode}: with the column gone the keys panel is open again ({rects().get("keys:panel")})')
 sys.exit(1 if e.done() else 0)

@@ -120,8 +120,34 @@ fn build_id() {
     println!("cargo:rustc-env=WF_BUILD_KIND={kind}");
 }
 
+/// A build with access keys gets the key server's public signing key, address and certificate fingerprint
+/// from the environment (printed by `rh-license pubkey`). Without the public key it would accept nothing, so
+/// the build stops instead.
+fn license() {
+    for v in ["RH_LICENSE_PUBKEY", "RH_LICENSE_SERVER", "RH_LICENSE_FP"] {
+        println!("cargo:rerun-if-env-changed={v}");
+    }
+    if std::env::var_os("CARGO_FEATURE_LICENSED").is_none() {
+        return;
+    }
+    let get = |v: &str| std::env::var(v).unwrap_or_default().trim().to_string();
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let key = get("RH_LICENSE_PUBKEY").to_ascii_lowercase();
+    if !hex(&key, 64) {
+        panic!("--features licensed needs RH_LICENSE_PUBKEY: 64 hex digits, as `rh-license pubkey` prints them");
+    }
+    let fp = get("RH_LICENSE_FP").to_ascii_lowercase().replace(' ', "");
+    if !fp.is_empty() && !hex(&fp, 64) {
+        panic!("RH_LICENSE_FP: 64 hex digits, as `rh-license pubkey` prints them");
+    }
+    println!("cargo:rustc-env=RH_LICENSE_PUBKEY={key}");
+    println!("cargo:rustc-env=RH_LICENSE_SERVER={}", get("RH_LICENSE_SERVER"));
+    println!("cargo:rustc-env=RH_LICENSE_FP={fp}");
+}
+
 fn main() {
     build_id();
+    license();
     let ico = PathBuf::from("assets/app/rusty_hammer.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed=build.rs");

@@ -50,7 +50,7 @@ if view:
 # the tiles answer a click and the chosen one is lit
 e.click(centre(rs['build:mode:full']), frames=6)
 e.settle(4)
-e.check(bool(rects().get('build:mode:full')), f'{SIZE}: «Полная» clicked')
+e.check(bool(rects().get('build:mode:full')) and not rects().get('build:around:camera'), f'{SIZE}: «Полная» clicked: the tile stays and the choices of «Область» are not shown')
 e.shot('build_window_full')
 e.click(centre(rects()['build:mode:area']), frames=6)
 until(lambda: rects().get('build:around:camera'), 5)

@@ -614,6 +614,13 @@ fn cancel(world: &mut World) {
 
 /// Takes the copies of a cancelled «Набросать» out by its own undo step, wherever that step now is.
 fn take_back_copies(world: &mut World, made: &[u64], stroke: u64, kept: Option<(Vec<editor::Group>, u64)>) {
+    // without access the map stays as it is, copies included: they were made while it held
+    if !crate::license::ok() {
+        for id in made {
+            editor::sync(world, *id);
+        }
+        return;
+    }
     let at = world.resource::<editor::History>().undo.iter().rposition(|g| g.stroke == Some(stroke));
     let Some(at) = at else { return };
     if at + 1 == world.resource::<editor::History>().undo.len() {
@@ -694,6 +701,10 @@ fn finish(world: &mut World, run: Run) {
     let text = cs.next().map(|c| c.to_uppercase().chain(cs).collect::<String>()).unwrap_or(text);
     if let Err(e) = &res {
         said.push(format!("не записано: {e}"));
+        // the scene shows the map as it is, not the fall that was not written
+        for (id, _) in &shown {
+            editor::sync(world, *id);
+        }
     }
     world.resource_mut::<Actions>().last_ui = Some(text);
     if !run.made.is_empty() {

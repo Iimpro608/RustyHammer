@@ -860,12 +860,11 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                     if why.is_empty() || *id == "area" || b.plain { String::new() } else { why.to_string() }
                 })
                 .collect();
-            let abouts: Vec<String> = MODES.iter().zip(&whys).map(|((_, _, about), why)| if why.is_empty() { about.to_string() } else { format!("{about} {why}") }).collect();
             let list: Vec<form::Tile> = MODES
                 .iter()
-                .zip(&abouts)
+                .zip(&whys)
                 .zip([Icon::BuildDraft, Icon::BuildArea, Icon::BuildFull])
-                .map(|(((id, label, _), about), icon)| form::Tile {
+                .map(|(((id, label, about), why), icon)| form::Tile {
                     icon: Some(icon),
                     title: *label,
                     right: match &plan {
@@ -876,6 +875,7 @@ fn dialog(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: Optio
                         None => "считаю…".into(),
                     },
                     about,
+                    faint: why.clone(),
                     mark: format!("build:mode:{id}"),
                 })
                 .collect();

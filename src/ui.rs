@@ -51,7 +51,7 @@ pub(crate) mod prop;
 pub(crate) mod form;
 pub(crate) mod explain;
 mod files_win;
-mod start;
+pub(crate) mod start;
 mod tabstrip;
 pub(crate) mod terrain;
 pub(crate) mod theme;
@@ -1441,7 +1441,7 @@ fn fresh_over_ui(world: &mut World) {
         ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PRESS_IN_WORLD)));
     }
     let world_drag = down && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false);
-    let over = over && (menu || egui::Popup::is_any_open(&ctx) || !world_drag);
+    let over = over && (menu || egui::Popup::is_any_open(&ctx) || !world_drag) || !crate::license::ok();
     world.resource_mut::<UiState>().over_ui = over;
 }
 
@@ -4484,7 +4484,11 @@ fn ui_system(
         u.extra.bind.stop();
     }
     u.text_typing = ctx.text_edit_focused() && !u.confirm_exit && session.confirm.is_none();
-    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some();
+    // without access the key screen covers the map: no key or click reaches it
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some() || !crate::license::ok();
+    if !crate::license::ok() {
+        u.over_ui = true;
+    }
     // menus, open combo lists and popups only: egui keeps hover hints out of its open-popup memory, so the map's
     // keys still work while a hint is up (ux_tipkeys.py)
     u.popup_open = egui::Popup::is_any_open(&ctx);

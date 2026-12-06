@@ -322,6 +322,9 @@ icon_table! {
     MapCustom "map_custom" 40 "Новая карта: свой размер — ширина и длина";
     Project "app_project" 18 "Проект: игра, контент, инструменты";
     About "app_about" 18 "О программе";
+    LicenseCheck "act_license_check" 18 "Проверить и войти";
+    LicenseChange "act_license_change" 18 "Заменить на другой";
+    AppExit "app_exit" 18 "Выйти из программы";
     Folder "ui_folder" 14 "Папка";
     Game "ui_game" 14 "Игра, найденная в Steam";
     Up "ui_up" 14 "Выше в списке";

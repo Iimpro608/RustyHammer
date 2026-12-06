@@ -49,6 +49,10 @@ const MAX_WAITING_PER_IP: usize = 4;
 /// Ranges of ids one editor session can ask for.
 const MAX_LEASES: usize = 64;
 
+/// Set by a room run under an access permit: once it answers false, nothing more is taken in and the
+/// room saves and stops.
+pub static STILL_OPEN: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
 #[derive(Clone)]
 pub struct Options {
     pub map: PathBuf,
@@ -760,7 +764,11 @@ impl Core {
         let mut last_tick = Instant::now();
         let mut last_ping = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(250)) {
+            let ev = rx.recv_timeout(Duration::from_millis(250));
+            if STILL_OPEN.get().is_some_and(|open| !open()) {
+                break;
+            }
+            match ev {
                 Ok(Ev::Stop) => break,
                 Ok(Ev::New(id, stream, writer, ip, authed, nonce, limit)) => self.on_new(id, stream, writer, ip, authed, nonce, limit, &live),
                 Ok(Ev::Msg(id, m)) => self.on_msg(id, m, None),

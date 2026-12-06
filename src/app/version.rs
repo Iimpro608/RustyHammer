@@ -31,8 +31,14 @@ pub fn build_text() -> String {
 
 /// The one line a tester pastes into a report: name, version, build and its date.
 pub fn line() -> String {
-    format!("{} {}, {}, собрана {}", super::NAME, super::VERSION, build_text(), date())
+    format!("{} {}, {}, собрана {}", super::NAME, super::VERSION, build_text(), date()) + LICENSED
 }
+
+/// A build that asks for an access key says so in its line; the publishing scripts check it.
+#[cfg(feature = "licensed")]
+pub const LICENSED: &str = ", с ключами доступа";
+#[cfg(not(feature = "licensed"))]
+pub const LICENSED: &str = "";
 
 #[cfg(test)]
 mod tests {

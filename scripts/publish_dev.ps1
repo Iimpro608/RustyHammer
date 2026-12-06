@@ -11,14 +11,21 @@ is copied the built exe is asked for its identifier (`rusty-hammer.exe --build-i
 
 -NoBuild takes the exe already in <TargetDir>\release; the folder is then named by what that exe says,
 and it must still name HEAD of this tree.
+
+-Licensed builds with access keys (cargo feature `licensed`), the server's three values read from
+-LicenseConfig (outside git, see license_build.ps1). Off by default; a build is published only as what its
+own version line says it is.
 #>
 param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [string]$DevDir = "C:/Users/user/Desktop/RustyHammer/builds/dev",
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Licensed,
+    [string]$LicenseConfig = "C:/Users/user/Desktop/RustyHammer/license_build.json"
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "license_build.ps1")
 # the exe answers --version in UTF-8
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
 if (-not $TargetDir) { $TargetDir = Join-Path $Source "target" }
@@ -41,11 +48,14 @@ if ($NoBuild) {
     $was = $env:WF_BUILD_ID
     $env:WF_BUILD_ID = $name
     $env:CARGO_TARGET_DIR = $TargetDir
+    $restore = if ($Licensed) { Use-LicenseBuild $LicenseConfig } else { $null }
     try {
-        & cargo build --release --manifest-path (Join-Path $Source "Cargo.toml") --bins
+        $features = if ($Licensed) { @("--features", "licensed") } else { @() }
+        & cargo build --release --manifest-path (Join-Path $Source "Cargo.toml") --bins @features
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     } finally {
         $env:WF_BUILD_ID = $was
+        if ($restore) { & $restore }
     }
 }
 if (-not (Test-Path $exe)) { throw "no build: $exe" }
@@ -57,6 +67,7 @@ if (-not ($sha.StartsWith($Matches[1]) -or $Matches[1].StartsWith($sha))) { thro
 if ($name -and $id -ne $name) { throw "$exe says $id, the folder would be $name" }
 $name = $id
 $line = (& $exe --version | Out-String).Trim()
+Test-LicenseLine $line $Licensed.IsPresent
 
 $D = $DevDir
 if (Test-Path "$D/$name") { throw "already published: $D/$name" }

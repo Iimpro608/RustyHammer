@@ -553,6 +553,10 @@ pub fn viewer_refusal(world: &mut World) {
 }
 
 pub(crate) fn allow_edit(world: &mut World) -> Result<(), String> {
+    // every change of the map passes here, also a background job started before access ended
+    if !crate::license::ok() {
+        return Err("нет доступа: ключ не проверен".into());
+    }
     if viewer(world) {
         viewer_refusal(world);
         return Err(VIEWER_TEXT.into());
@@ -912,6 +916,10 @@ fn edits_shared_map(req: &CollabReq) -> bool {
 
 /// Control-port and UI requests.
 pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
+    // the room dialogs call here directly, past the action queue
+    if !crate::license::ok() && !matches!(req, CollabReq::Leave | CollabReq::Status) {
+        return Err("нет доступа: ключ не проверен".into());
+    }
     if viewer(world) {
         rollback_viewer(world);
         if edits_shared_map(&req) {
@@ -1275,6 +1283,13 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
 }
 
 pub fn pump(world: &mut World) {
+    // without access nothing from a room is taken in, also in the frames before the key screen notices
+    if !crate::license::ok() {
+        if world.get_resource::<Collab>().is_some_and(|c| c.phase != Phase::Off) {
+            let _ = request(world, CollabReq::Leave);
+        }
+        return;
+    }
     let now = active(world);
     let was = SHARED.swap(now, std::sync::atomic::Ordering::Relaxed);
     if now && !was {

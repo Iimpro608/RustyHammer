@@ -53,7 +53,13 @@ pub struct Setup {
     pub tie_key: String,
     /// The stand-in game folder the game's own compilers get instead of `game` (see `gameview`).
     pub view: Option<PathBuf>,
+    /// The map has the editor's roofs and is small enough to light them without -fast (`ATTICS_MAX`).
+    pub attics: bool,
 }
+
+/// Brushes up to which a quick build with the editor's roofs lights without -fast. That costs vrad some 2.3 times
+/// its -fast time (gm_bigcity, 7300 brushes: 100 s with -fast, 234 s so); here a minute at most.
+const ATTICS_MAX: usize = 2000;
 
 /// tools++ folder: WF_TOOLSPP when set (the checks; "none" builds with the game's own), else shipped beside the editor.
 fn tools_pp() -> Option<PathBuf> {
@@ -257,7 +263,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false })
 }
 
 /// The open map's project and what a build would use.
@@ -283,12 +289,13 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
     }
     match (stage, mode) {
         (1, "draft" | "area") => a.push("-fast".into()),
-        // no -fast: vrad's -fast lights the luxel row past a face's edge where it stands, and under a roof that
-        // row is out over the slope: a closed attic came out lit along every gable and eave. Patches up to 32
-        // where light is even buy back most of the time (a village of 25 roofed houses: 4 s with -fast, 5-6 s so,
-        // 10 s with the default patches). -chop stays fine: at 16 the inner corner of an L-shaped room took light.
         // no -noextra: Garry's Mod's own vrad without supersampling leaves the last luxel row and column of every
         // displacement black, a dark grid along the ground squares in the game
+        (2, "draft" | "area") if !setup.attics => a.extend(["-ldr", "-fast", "-bounce", "2", "-fastambient"].map(String::from)),
+        // no -fast under the editor's roofs: -fast lights the luxel row past a face's edge where it stands, and there
+        // that row is out over the slope: a closed attic came out lit along every gable and eave. Patches up to 32
+        // where light is even buy back most of the time (a village of 25 roofed houses: 4 s with -fast, 5-6 s so,
+        // 10 s with the default patches). -chop stays fine: at 16 the inner corner of an L-shaped room took light.
         (2, "draft" | "area") => a.extend(["-ldr", "-bounce", "2", "-fastambient", "-chop", "4", "-maxchop", "32"].map(String::from)),
         (2, _) => a.extend(["-both", "-final", "-smooth", "45"].map(String::from)),
         _ => {}
@@ -1893,6 +1900,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
+    setup.attics = text.contains("\"rh_part\" \"roof") && world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) <= ATTICS_MAX;
     let sky_room = crate::sky3d::room_box(world);
     let cut = area.as_ref().map(|(b, spawn)| json!({"box": bound(b), "parts": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
@@ -2500,7 +2508,7 @@ fn saved_times(out: &Path, mode: &str, stages: &[String]) -> std::collections::H
 pub fn plan(world: &World) -> Value {
     let n = world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) as f64;
     let guess = |mode: &str| -> serde_json::Map<String, Value> {
-        let (b, v, r) = if mode == "full" { (4.0 + n * 0.02, 4.0 + n * 0.05, 12.0 + n * 0.03) } else { (2.0 + n * 0.01, 1.0 + n * 0.002, 4.5 + n * 0.012) };
+        let (b, v, r) = if mode == "full" { (4.0 + n * 0.02, 4.0 + n * 0.05, 12.0 + n * 0.03) } else { (2.0 + n * 0.01, 1.0 + n * 0.002, 3.0 + n * 0.008) };
         [("vbsp", b), ("vvis", v), ("vrad", r)].into_iter().map(|(k, x)| (k.to_string(), json!((x * 10.0_f64).round() / 10.0))).collect()
     };
     let cur = current(world);
@@ -3836,6 +3844,7 @@ mod tests {
             name: "a".into(),
             tie_key: String::new(),
             view: Some(PathBuf::from("C:/out/.rh_build/1/.rh_game")),
+            attics: false,
         };
         let game_of = |k: usize| {
             let a = args(&setup, k, "draft", Path::new("C:/out/.rh_build/1/a"), false);
@@ -3849,8 +3858,8 @@ mod tests {
     }
 
     #[test]
-    fn a_quick_light_keeps_supersampling_and_skips_fast() {
-        let setup = Setup {
+    fn a_quick_light_keeps_supersampling_and_skips_fast_only_under_the_editors_roofs() {
+        let mut setup = Setup {
             game: PathBuf::from("C:/game/garrysmod"),
             tools: ["C:/game/bin/vbsp.exe", "C:/game/bin/vvis.exe", "C:/game/bin/vrad.exe"].map(PathBuf::from),
             search: vec![],
@@ -3859,7 +3868,11 @@ mod tests {
             name: "a".into(),
             tie_key: String::new(),
             view: None,
+            attics: false,
         };
+        let fast = |s: &Setup, mode: &str| args(s, 2, mode, Path::new("C:/b"), false).contains(&"-fast".to_string());
+        assert!(fast(&setup, "draft") && fast(&setup, "area") && !fast(&setup, "full"));
+        setup.attics = true;
         for mode in ["draft", "area", "full"] {
             for gentle in [false, true] {
                 let a = args(&setup, 2, mode, Path::new("C:/b"), gentle);

@@ -2,7 +2,7 @@
 127.0.0.1. A click on the other map's tab is refused and the reason is said in words; the room's map stays.
 «Онлайн» → «Отключиться…» → «Отключиться без копии»; then the same click opens the other map.
 
-    WF_SANDBOX=<scratch> WF_COLLAB_EXE=<editor> python -I scripts/checks/tabs_room.py
+    WF_SANDBOX=<scratch> WF_COLLAB_EXE=<editor> python -I scripts/checks/tabs_room.py [scale]
 """
 import os, shutil, sys, time
 
@@ -30,7 +30,7 @@ def tab_of(e, path):
 srv = C.Server()
 a = None
 try:
-    a = C.Ed('a')
+    a = C.Ed('a', scale=float(sys.argv[1]) if len(sys.argv) > 1 else 1.0)
     C.until('a up', lambda: a.call(cmd='app', op='state') is not None, 120)
     a.call(cmd='app', op='dialog_result', kind='open', path=OWN)
     C.until('own map open', lambda: (lambda s: s.get('loaded') and same(s.get('file'), OWN))(a.call(cmd='status')), 120)
@@ -40,6 +40,13 @@ try:
     i = tab_of(a, OWN)
     C.check(i is not None, f'the own map keeps its tab ({a.call(cmd="tabs", op="state")["tabs"]})')
     a.shot('in_room')
+    j = tab_of(a, room_map)
+    title = a.call(cmd='tabs', op='state')['tabs'][j]['title'] if j is not None else None
+    mname = os.path.splitext(os.path.basename(C.MAP))[0]
+    C.check(title == f'Комната: {mname}', f'the room\'s tab goes by the room\'s map, not its cache file ({title!r})')
+    r = a.rect(f'tab:{j}')
+    # about eight letters and the ellipsis at the least, at any scale
+    C.check(bool(r) and r[2] - r[0] >= 100, f'the room\'s tab is wide enough to read ({r})')
 
     # a click on the own map's tab while in the room
     a.click(f'tab:{i}', frames=10)

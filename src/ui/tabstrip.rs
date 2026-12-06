@@ -13,6 +13,8 @@ use crate::tabs::{self, TabsReq};
 
 pub const HEIGHT: f32 = 30.0;
 const TITLE_MAX: f32 = 190.0;
+/// About eight letters and the ellipsis: a shorter cut says nothing about the map.
+const TITLE_MIN: f32 = 72.0;
 
 /// `opening`: the map being loaded, while it loads — a big map takes a few seconds, and the strip says so.
 #[allow(clippy::too_many_arguments)]
@@ -20,7 +22,7 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
     let list = tabs::list();
     // many tabs narrow down to fit the window, as in a browser; past the narrowest they scroll
     let room = ui.available_width() - 40.0 - if opening.is_some() { 200.0 } else { 0.0 };
-    let title_max = (room / list.len().max(1) as f32 - 46.0).clamp(48.0, TITLE_MAX);
+    let title_max = (room / list.len().max(1) as f32 - 46.0).clamp(TITLE_MIN, TITLE_MAX);
     egui::ScrollArea::horizontal().id_salt("tabs_strip").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -103,7 +105,7 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, tit
     }
     theme::mark(ui.ctx(), format!("tab:{i}"), rect);
     theme::mark(ui.ctx(), format!("tab_close:{i}"), close_rect);
-    let full = path.display().to_string();
+    let full = if title == path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default() { path.display().to_string() } else { format!("{title}\n{}", path.display()) };
     let tip = if unsaved { format!("{full}\nЕсть несохранённые правки") } else { full };
     let close = close.on_hover_text("Закрыть вкладку");
     // by file, not by place: a close that lands after another one must not hit the neighbour; nothing while

@@ -1048,6 +1048,11 @@ impl Actions {
         self.queue.push_back(Pending { action, reply: None, from_view: true });
     }
 
+    #[cfg(test)]
+    pub fn queued(&self) -> Vec<&Action> {
+        self.queue.iter().map(|p| &p.action).collect()
+    }
+
     /// Queued like `push`, but its outcome is not shown in the status line.
     pub fn push_quiet(&mut self, action: Action) {
         let (tx, _) = mpsc::channel();

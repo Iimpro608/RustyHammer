@@ -374,8 +374,8 @@ const PAD: f32 = 3.0;
 const COL_GAP: f32 = 4.0;
 /// The keys panel folded to its title line, in points.
 const KEYS_TITLE_H: f32 = 36.0;
-/// Set while an open column asks the keys panel to keep to its title line (`keypanel::paint` reads it).
-pub const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
+/// The place an open column claims from the keys panel while the whole group does not fit above it.
+const KEYS_GIVE_WAY: &str = "wf_keys_give_way";
 /// Cards of the view's bottom left corner, with their layers: the keys panel, the lesson cards and the chip of
 /// hidden things. The starter tiles of an empty map give way to an open column instead (`starter::system`).
 const CORNER: [(&str, egui::Order); 5] = [
@@ -625,7 +625,8 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // a large interface keeps the column left of the middle, in one column: when the whole group does not fit
     // above the open keys, the keys keep to their title line while the column is open, rather than it scrolling
     let give_way = folded.is_none() && tallest(&columns(&items, fit, lowest), lowest) > room_at(low_with(false));
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new(KEYS_GIVE_WAY), give_way));
+    let need = egui::Rect::from_min_max(egui::pos2(left, work.top()), egui::pos2(left + col_w, work.bottom()));
+    super::keypanel::claim(ctx, KEYS_GIVE_WAY, give_way.then_some(need));
     let low = low_with(give_way);
     let room_h = room_at(low);
     // a long group in one column runs down the whole left of the view, over the work: while more columns fit left of

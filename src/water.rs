@@ -874,12 +874,35 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
     if !d.armed {
         return;
     }
-    let (pos, w) = theme::over_view(view, 420.0);
-    egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+    let (mut pos, mut w) = theme::over_view(view, 420.0);
+    // the open tool column stays usable: the card stands beside it, or below it when the view has no room beside
+    let col_id = egui::Id::new("tool_group_row");
+    let col = ctx.memory(|m| m.area_rect(col_id).filter(|_| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, col_id))));
+    if let (Some(c), Some(v)) = (col, view) {
+        let h = ctx.memory(|m| m.area_rect(egui::Id::new("water_draw"))).map_or(160.0, |r| r.height());
+        let card = egui::Rect::from_min_size(pos, egui::vec2(w + 20.0, h));
+        if card.intersects(c) {
+            let beside = v.right() - 6.0 - (c.right() + 8.0) - 20.0;
+            if beside >= 200.0 {
+                pos.x = c.right() + 8.0;
+                w = w.min(beside);
+            } else {
+                pos.y = c.bottom() + 8.0;
+            }
+        }
+    }
+    // a short view (a large interface) keeps the ground to draw on: one line of how, the rest on hover
+    let roomy = view.is_none_or(|v| v.height() >= 620.0);
+    const HOW: &str = "Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.";
+    let card = egui::Area::new(egui::Id::new("water_draw")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
         egui::Frame::new().fill(theme::OVER_VIEW).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.set_width(w);
             ui.label(egui::RichText::new("Создать воду").strong());
-            ui.label(theme::dim(crate::cmds::fill("Зажмите {mouse:left} и протяните прямоугольник по земле. Уровень — чуть ниже самой низкой точки края: вода заполнит низину и не перельётся. На ровной земле яма под пруд выкопается сама.")));
+            if roomy {
+                ui.label(theme::dim(crate::cmds::fill(HOW)));
+            } else {
+                ui.add(egui::Label::new(theme::dim(crate::cmds::fill("{mouse:drag} по земле — прямоугольник воды"))).truncate()).on_hover_text(crate::cmds::fill(HOW));
+            }
             ui.horizontal(|ui| {
                 ui.label("Глубина");
                 let r = ui.add(egui::DragValue::new(&mut d.depth).range(MIN_DEPTH..=4096.0).speed(4.0).suffix(" ед."));
@@ -903,6 +926,7 @@ pub fn overlay(ctx: &egui::Context, d: &mut WaterDraw, actions: &mut crate::acti
             }
         });
     });
+    theme::mark(ctx, "water:card", card.response.rect);
 }
 
 /// A level or size asked for given water (a number typed on its card, written late) is made only while that

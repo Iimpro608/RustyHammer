@@ -36,6 +36,18 @@ impl Source {
     }
 }
 
+/// The catalogue grid's room in the side panel, as of the last frame: what it showed, one row of it, and what
+/// the folded lines take when they are shown.
+#[derive(Clone, Copy, Default)]
+struct Room {
+    grid_h: f32,
+    row_h: f32,
+    extra_h: f32,
+    folded: bool,
+}
+
+const ROOM: &str = "wf_cat_room";
+
 const OWN_TAB: (Icon, &str, &str) = (Icon::Folder, "Ресурсы", "Свои модели, материалы и звуки проекта: перетащите файлы в окно");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -394,8 +406,20 @@ pub fn panel(
         }
     });
 
+    // a short panel (a large interface) gives the first row of models its room before the lines around it
+    // (objects and own sets, favourites, where models come from, which set): those fold while the grid would
+    // show less than one row, and come back when the room they take is there again. A lesson step pointing
+    // into the catalogue keeps them all.
+    let room = ui.ctx().data(|d| d.get_temp::<Room>(egui::Id::new(ROOM))).unwrap_or_default();
+    let fold = room.row_h > 0.0
+        && !crate::lessons::points_into(ui.ctx(), "cat:")
+        && !crate::lessons::points_into(ui.ctx(), "quick:")
+        && if room.folded { room.grid_h - room.extra_h < room.row_h } else { room.grid_h < room.row_h };
+    let mut extra_h = 0.0;
+
     // what is not a model is there before the models are read
-    if u.browser.source == Source::Catalog {
+    if u.browser.source == Source::Catalog && !fold {
+        let top = ui.cursor().top();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
             let r = theme::chip(ui, set, Some(Icon::GroupObjects), "Объекты игры", None, u.tool == Tool::Thing).on_hover_text("То, что нужно игре и не модель: где появляется игрок, оружие, аптечки, существа, двери и кнопки, зоны, надписи — и любой объект игры");
@@ -410,6 +434,7 @@ pub fn panel(
                 u.tool = Tool::Prefab(String::new());
             }
         });
+        extra_h += ui.cursor().top() - top;
     }
     let Some(cat) = cat else {
         ui.label(theme::dim("Каталог появится после загрузки карты."));
@@ -439,20 +464,26 @@ pub fn panel(
         }
         LoadState::Ready => {
             // where the models come from, in one line; a failed packs export is said here with its «Повторить»
-            if u.browser.source == Source::Catalog || cat.export_error.is_some() {
+            if (u.browser.source == Source::Catalog && !fold) || cat.export_error.is_some() {
                 let line = cat.sources().iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(" · ");
+                let top = ui.cursor().top();
                 ui.horizontal_wrapped(|ui| {
-                    let r = ui
-                        .label(theme::faint(format!("Откуда модели: {line}")))
-                        .on_hover_text("Всё это уже можно ставить на карту, ничего не загружая.\nПакеты проекта — подключённые к проекту папки и mount.cfg.\nАддоны и мастерская — garrysmod/addons и подписки мастерской Steam.\nСтандартные игры — модели Garry's Mod и Half-Life 2, есть у всех.\nСвои — файлы, добавленные во вкладке «Ресурсы».");
-                    theme::mark(ui.ctx(), "browser:sources", r.rect);
+                    if !fold {
+                        let r = ui
+                            .label(theme::faint(format!("Откуда модели: {line}")))
+                            .on_hover_text("Всё это уже можно ставить на карту, ничего не загружая.\nПакеты проекта — подключённые к проекту папки и mount.cfg.\nАддоны и мастерская — garrysmod/addons и подписки мастерской Steam.\nСтандартные игры — модели Garry's Mod и Half-Life 2, есть у всех.\nСвои — файлы, добавленные во вкладке «Ресурсы».");
+                        theme::mark(ui.ctx(), "browser:sources", r.rect);
+                    }
                     if let Some(e) = cat.export_error.clone() {
-                        ui.label(theme::dim("· пакеты проекта не собраны")).on_hover_text(crate::catalog::failure_text(&e));
+                        ui.label(theme::dim(if fold { "Пакеты проекта не собраны" } else { "· пакеты проекта не собраны" })).on_hover_text(crate::catalog::failure_text(&e));
                         let r = ui.small_button("Повторить").on_hover_text("Собрать каталог пакетов ещё раз");
                         theme::mark(ui.ctx(), "browser:retry", r.rect);
                         retry = r.clicked();
                     }
                 });
+                if !fold {
+                    extra_h += ui.cursor().top() - top;
+                }
             }
         }
     }
@@ -465,8 +496,15 @@ pub fn panel(
     }
 
     if u.simple && u.browser.source == Source::Catalog {
-        if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
-            u.browser.quick = q;
+        // «Избранное» or «Недавние» picked keeps its row, as a picked set does
+        if !fold || !u.browser.quick.is_empty() {
+            let top = ui.cursor().top();
+            if let Some(q) = quick_simple(ui, set, &u.browser.quick, cat.kits.keys().next().map(|s| s.as_str())) {
+                u.browser.quick = q;
+            }
+            if !fold {
+                extra_h += ui.cursor().top() - top;
+            }
         }
         if let Some(p) = kinds(ui, set, &u.browser) {
             // a kind replaces the kind only; material and size picked in the full layout stay
@@ -529,6 +567,10 @@ pub fn panel(
             u.browser.search.clear();
             u.browser.quick.clear();
         }
+    }
+    // a set picked keeps its row: what limits the grid stays in sight
+    if u.browser.source == Source::Catalog && (!fold || !u.browser.pack.is_empty()) {
+        let top = ui.cursor().top();
         ui.horizontal(|ui| {
             let cur = if u.browser.pack.is_empty() { "Из всех наборов".to_string() } else { u.browser.pack.clone() };
             let c = egui::ComboBox::from_id_salt("cat_pack").selected_text(cur).width(ui.available_width() - 90.0).show_ui(ui, |ui| {
@@ -570,6 +612,18 @@ pub fn panel(
             if b.clicked() {
                 crate::content::shared().packs_open = true;
             }
+        });
+        if !fold {
+            extra_h += ui.cursor().top() - top;
+        }
+    }
+    if u.browser.source == Source::Catalog {
+        ui.ctx().data_mut(|d| {
+            let r = d.get_temp_mut_or_default::<Room>(egui::Id::new(ROOM));
+            if !fold {
+                r.extra_h = extra_h;
+            }
+            r.folded = fold;
         });
     }
     if u.browser.replace_for {
@@ -955,7 +1009,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     if big && std::mem::take(&mut u.browser.big_top) {
         area = area.vertical_scroll_offset(0.0);
     }
-    area.show_rows(ui, row_h, rows, |ui, range| {
+    let grid = area.show_rows(ui, row_h, rows, |ui, range| {
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         for r in range {
             let idx: Vec<usize> = if shown == View::Rows { vec![r] } else { (r * cols..((r + 1) * cols).min(n)).collect() };
@@ -1045,6 +1099,15 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
             });
         }
     });
+    if !big {
+        theme::mark(ui.ctx(), "cat:view", grid.inner_rect);
+        let h = grid.inner_rect.height();
+        ui.ctx().data_mut(|d| {
+            let r = d.get_temp_mut_or_default::<Room>(egui::Id::new(ROOM));
+            r.grid_h = h;
+            r.row_h = row_h;
+        });
+    }
     for p in want.into_iter().take(64) {
         cat.thumb(&p);
     }

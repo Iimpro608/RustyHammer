@@ -112,6 +112,62 @@ def luxels(path, lo, hi, pad=0.5, tag='ldr'):
     return out
 
 
+def _clip(poly, k, sign, at):
+    """poly (2-D) cut to the side sign*(x[k] - at) <= 0."""
+    out = []
+    for a, b in zip(poly, poly[1:] + poly[:1]):
+        da, db = sign * (a[k] - at), sign * (b[k] - at)
+        if da <= 0:
+            out.append(a)
+        if (da < 0) != (db < 0) and da != db:
+            t = da / (da - db)
+            out.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+    return out
+
+
+def _area(poly):
+    return abs(sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(poly, poly[1:] + poly[:1]))) / 2
+
+
+def seen(path, lo, hi, pad=0.5):
+    """[(world point, brightness, face normal)] of the luxels in lo..hi that tint what is drawn: a luxel is drawn into
+    the face within one luxel of it, so the row just past an edge counts and the rows further out, which the
+    lightmap only pads with, do not."""
+    d = open(path, 'rb').read()
+    fl, ll = lump(d, FACE), lump(d, LDR_LIGHT)
+    planes, ti = lump(d, PLANE), lump(d, TEXINFO)
+    out = []
+    for pts, vals, (tex, plane, mins, (sw, sh)) in _faces(d, fl, ll):
+        flo = [min(p[i] for p in pts) for i in range(3)]
+        fhi = [max(p[i] for p in pts) for i in range(3)]
+        if any(fhi[i] < lo[i] - 16 or flo[i] > hi[i] + 16 for i in range(3)):
+            continue
+        nrm = struct.unpack_from('<3f', planes, plane * 20)
+        dist = struct.unpack_from('<f', planes, plane * 20 + 12)[0]
+        lv = struct.unpack_from('<8f', ti, tex * 72 + 32)
+        uv = [(sum(lv[a] * p[a] for a in range(3)) + lv[3] - mins[0], sum(lv[4 + a] * p[a] for a in range(3)) + lv[7] - mins[1]) for p in pts]
+        for j in range(sh + 1):
+            for i in range(sw + 1):
+                k = j * (sw + 1) + i
+                if k >= len(vals):
+                    continue
+                q = uv
+                for ax, sg, at in ((0, -1, i - 0.999), (0, 1, i + 0.999), (1, -1, j - 0.999), (1, 1, j + 0.999)):
+                    q = _clip(q, ax, sg, at)
+                    if len(q) < 3:
+                        break
+                if len(q) < 3 or _area(q) < 1e-4:
+                    continue
+                # placed where it is drawn: a row centred past the face's edge still tints the face inside the box
+                cr = [(q[m][0] * q[m - 1][1] - q[m - 1][0] * q[m][1], q[m], q[m - 1]) for m in range(len(q))]
+                a6 = 3 * sum(c for c, _, _ in cr)
+                cu, cv = (sum(c * (u[k] + w[k]) for c, u, w in cr) / a6 for k in (0, 1))
+                p = _solve([lv[0:3], lv[4:7], nrm], [mins[0] + cu - lv[3], mins[1] + cv - lv[7], dist])
+                if p and all(lo[a] - pad <= p[a] <= hi[a] + pad for a in range(3)):
+                    out.append((p, vals[k], nrm))
+    return out
+
+
 def summary(path, lo, hi, skip_above=None):
     """{'ldr'|'hdr': {'faces', 'luxels', 'max', 'mean', 'lit'}} where lit counts luxels brighter than 1 (of 255)."""
     r = {}

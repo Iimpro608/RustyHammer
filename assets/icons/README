@@ -41,6 +41,7 @@ act_repeat_ring             18  Копии по кругу
 act_replace_mat             18  Заменить материал везде на карте
 act_clip_copy               18  Копировать в буфер (Ctrl+C)
 act_paste                   18  Вставить у курсора (Ctrl+V)
+act_clip_cut                18  Вырезать в буфер (Ctrl+X)
 act_delete                  18  Удалить
 act_ground_all              18  Выбрать всю землю
 act_ground_material         18  Материал всей земли
@@ -279,12 +280,20 @@ file_close                  18  Закрыть карту
 file_backups                18  Резервные копии и автокопии
 file_export                 18  Выбранное — в отдельный VMF
 file_import                 18  Вставить карту VMF группой
+tab_new                     16  Открыть ещё одну карту во вкладке
+tab_close                   14  Закрыть вкладку
+tab_unsaved                 10  Во вкладке есть несохранённые правки
+tab_next                    18  Следующая вкладка (Ctrl+Tab)
+tab_prev                    18  Предыдущая вкладка (Ctrl+Shift+Tab)
 map_small                   40  Новая карта: малая — деревня или поляна
 map_medium                  40  Новая карта: средняя — несколько мест и дороги
 map_large                   40  Новая карта: большая — целый край
 map_custom                  40  Новая карта: свой размер — ширина и длина
 app_project                 18  Проект: игра, контент, инструменты
 app_about                   18  О программе
+act_license_check           18  Проверить и войти
+act_license_change          18  Заменить на другой
+app_exit                    18  Выйти из программы
 ui_folder                   14  Папка
 ui_game                     14  Игра, найденная в Steam
 ui_up                       14  Выше в списке

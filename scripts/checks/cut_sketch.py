@@ -179,7 +179,7 @@ def unchanged(e, o0, what):
 
 
 # «Простой» as a fresh install has it is the main pass; WF_CUT_MODE=full runs the same in «Полный»
-exe = F.setup({'ui_scale': float(SCALE), 'simple': not FULL})
+exe = F.setup({'ui_scale': 1.0, 'simple': not FULL})  # the scale comes from WF_SCALE alone: the two multiply
 e = F.Ed(exe, TAG, extra_env={'WF_SCALE': SCALE})
 try:
     e.new_map('cut', size='small')

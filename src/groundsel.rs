@@ -354,6 +354,18 @@ pub fn clear(world: &mut World) {
     }
 }
 
+/// Another map goes in: the squares, «Положить землю» and a half double click belonged to the old one.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut g) = world.get_resource_mut::<GroundSel>() {
+        g.ids.clear();
+        g.seed = None;
+        g.ask = false;
+        g.note = None;
+        g.lay = None;
+        g.last_click = None;
+    }
+}
+
 pub fn selected(world: &World) -> bool {
     world.get_resource::<GroundSel>().is_some_and(|g| !g.ids.is_empty())
 }
@@ -1448,5 +1460,22 @@ mod tests {
         assert_eq!(lit_tile("nature/grassfloor002a"), (Some(GROUNDS.len()), Some("nature/grassfloor002a")));
         assert_eq!(lit_tile(""), (None, None));
         assert_eq!(CUSTOM, "custom");
+    }
+
+    #[test]
+    fn the_old_maps_ground_selection_and_lay_panel_do_not_open_on_the_next() {
+        let mut w = World::new();
+        let mut g = GroundSel::default();
+        g.ids.insert(7);
+        g.seed = Some(7);
+        g.lay = Some(2);
+        g.last_click = Some((Instant::now(), 7));
+        w.insert_resource(g);
+        crate::drop::map_replaced(&mut w);
+        let g = w.resource::<GroundSel>();
+        assert!(g.ids.is_empty() && g.seed.is_none());
+        assert!(g.lay.is_none(), "«Положить землю» stayed open with the old map's choice");
+        // square 7 of the next map clicked now is a single click
+        assert!(g.last_click.is_none());
     }
 }

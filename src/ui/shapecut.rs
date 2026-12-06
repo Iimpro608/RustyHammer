@@ -240,6 +240,15 @@ impl ShapeUi {
         self.other = None;
     }
 
+    /// Another map tab taken: whatever was drawn on this one goes, never to be cut into that map; the kind
+    /// and sizes stay.
+    pub fn drop_held(&mut self) {
+        self.forget();
+        self.pointer = None;
+        self.enter = false;
+        self.pop = false;
+    }
+
     /// Takes a variant from a tile, the card or a command. «Отверстие» and «Своя форма» each keep their own
     /// sketch: switching puts this one aside and brings back the other's as it was left.
     pub fn take(&mut self, hole: bool) {

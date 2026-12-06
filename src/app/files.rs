@@ -91,6 +91,9 @@ pub fn backup(path: &Path, dir: &Path, keep: usize) -> Result<Option<PathBuf>, S
 
 /// Writes the open map with a backup. Only an adopted file becomes the new original for edits and undo.
 pub fn write_doc(world: &mut World, target: &Path, keep: usize, adopt: bool) -> Result<Value, String> {
+    if !crate::license::may_write(target) {
+        return Err("нет доступа: ключ не проверен".into());
+    }
     let (text, changed, changed_brushes) = {
         let ed = world.get_resource::<Editor>().ok_or("no map is open")?;
         let _s = bevy::log::info_span!("save_render").entered();

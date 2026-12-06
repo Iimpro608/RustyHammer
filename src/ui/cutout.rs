@@ -75,6 +75,11 @@ impl CutUi {
         };
         Ok(Some(req))
     }
+
+    /// What is being dragged or waits on the wall goes (another map tab taken); its shape and sides stay.
+    pub fn drop_held(&mut self) {
+        self.drop_hole();
+    }
 }
 
 /// The waiting hole cut when asked: tried on the wall first, so a cut the wall refuses (another opening in the

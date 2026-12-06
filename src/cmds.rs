@@ -70,6 +70,7 @@ pub enum Cmd {
     Isolate,
     Duplicate,
     Copy,
+    Cut,
     Paste,
     Delete,
     Group,
@@ -141,6 +142,8 @@ pub enum Cmd {
     FileOpen,
     FileSaveAs,
     FileClose,
+    TabNext,
+    TabPrev,
     FileVersion,
     FileBackups,
     FileExport,
@@ -258,8 +261,9 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::ShowAll, id: "view.show_all", label: "Показать всё скрытое", words: "вернуть unhide", icon: Icon::Show, need: Need::Map, keys: &[alt(K::KeyH)], hammer: Some(&[k(K::KeyU)]) },
     Def { cmd: Cmd::Isolate, id: "sel.isolate", label: "Только выбранное (спрятать остальное)", words: "изолировать одно isolate", icon: Icon::Isolate, need: Need::Map, keys: &[shift(K::KeyH)], hammer: Some(&[ctrl(K::KeyH)]) },
     Def { cmd: Cmd::Duplicate, id: "sel.duplicate", label: "Копия рядом", words: "дублировать клон duplicate", icon: Icon::Copy, need: Need::Sel, keys: &[ctrl(K::KeyD)], hammer: None },
-    Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
-    Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
+    Def { cmd: Cmd::Copy, id: "sel.copy", label: "Копировать", words: "буфер copy другая карта", icon: Icon::ClipCopy, need: Need::Sel, keys: &[ctrl(K::KeyC)], hammer: None },
+    Def { cmd: Cmd::Cut, id: "sel.cut", label: "Вырезать", words: "буфер cut убрать перенести другая карта", icon: Icon::ClipCut, need: Need::Sel, keys: &[ctrl(K::KeyX)], hammer: None },
+    Def { cmd: Cmd::Paste, id: "edit.paste", label: "Вставить у курсора", words: "буфер paste другая карта", icon: Icon::Paste, need: Need::Map, keys: &[ctrl(K::KeyV)], hammer: None },
     Def { cmd: Cmd::Delete, id: "sel.delete", label: "Удалить", words: "убрать стереть delete", icon: Icon::Delete, need: Need::Sel, keys: &[k(K::Delete)], hammer: None },
     Def { cmd: Cmd::Group, id: "sel.group", label: "Сгруппировать", words: "связать group", icon: Icon::Group, need: Need::Sel, keys: &[ctrl(K::KeyG)], hammer: None },
     Def { cmd: Cmd::Ungroup, id: "sel.ungroup", label: "Разгруппировать", words: "развязать ungroup", icon: Icon::Ungroup, need: Need::Sel, keys: &[ctrl_shift(K::KeyG)], hammer: Some(&[ctrl(K::KeyU)]) },
@@ -330,6 +334,8 @@ pub static DEFS: &[Def] = &[
     Def { cmd: Cmd::FileOpen, id: "file.open", label: "Открыть карту…", words: "файл vmf загрузить open", icon: Icon::FileOpen, need: Need::Always, keys: &[ctrl(K::KeyO)], hammer: None },
     Def { cmd: Cmd::FileSaveAs, id: "file.save_as", label: "Сохранить как…", words: "файл копия новое имя save as", icon: Icon::FileSaveAs, need: Need::Map, keys: &[ctrl_alt(K::KeyS)], hammer: None },
     Def { cmd: Cmd::FileClose, id: "file.close", label: "Закрыть карту", words: "файл начальный экран close", icon: Icon::FileClose, need: Need::Map, keys: &[ctrl(K::KeyW)], hammer: None },
+    Def { cmd: Cmd::TabNext, id: "file.tab_next", label: "Следующая вкладка", words: "вкладки карты переключить другая карта tab", icon: Icon::TabNext, need: Need::Map, keys: &[ctrl(K::Tab)], hammer: None },
+    Def { cmd: Cmd::TabPrev, id: "file.tab_prev", label: "Предыдущая вкладка", words: "вкладки карты переключить назад tab", icon: Icon::TabPrev, need: Need::Map, keys: &[ctrl_shift(K::Tab)], hammer: None },
     Def { cmd: Cmd::FileVersion, id: "file.version", label: "Сохранить версию", words: "файл копия номер v012 version", icon: Icon::FileVersion, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::FileBackups, id: "file.backups", label: "Копии карты…", words: "резервные автокопия восстановить откат backup", icon: Icon::FileBackups, need: Need::Map, keys: &[], hammer: None },
     Def { cmd: Cmd::FileExport, id: "file.export", label: "Выбранное в VMF…", words: "экспорт сохранить часть export prefab", icon: Icon::FileExport, need: Need::Map, keys: &[], hammer: None },
@@ -819,7 +825,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         }
         Cmd::ToWorld => Action::Brush(crate::brushes::BrushReq { op: "to_world".into(), ..Default::default() }),
         Cmd::TieEntity => Action::Brush(crate::brushes::BrushReq { op: "tie".into(), ..Default::default() }),
-        Cmd::Copy => Action::Copy { ids: None },
+        Cmd::Copy => Action::Copy { ids: None, brushes: None },
+        Cmd::Cut => Action::Cut,
         Cmd::Delete => Action::Delete { ids: None },
         Cmd::Group => Action::Group { ids: None, ungroup: false },
         Cmd::Ungroup => Action::Group { ids: None, ungroup: true },
@@ -843,8 +850,8 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         }
         Cmd::Paste => {
             // a picture copied after the editor's own last copy is what the hand means: it becomes a texture
-            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.ents.is_empty());
-            if (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
+            let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.is_empty());
+            if !crate::collab::client::shared() && (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() && !crate::mapclip::system_holds_piece() {
                 let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
                 return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
             }
@@ -863,7 +870,9 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Snap => Action::View { foliage: None, foliage_distance: None, snap: Some(!world.resource::<editor::ViewState>().snap), grid: None, angle_snap: None },
         Cmd::FileOpen => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }),
         Cmd::FileSaveAs => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::SaveAs }),
-        Cmd::FileClose => Action::App(crate::app::AppReq::Close { force: false }),
+        Cmd::FileClose => Action::Tabs(crate::tabs::TabsReq::Close { index: None, path: None, choice: None }),
+        Cmd::TabNext => Action::Tabs(crate::tabs::TabsReq::Next { back: false }),
+        Cmd::TabPrev => Action::Tabs(crate::tabs::TabsReq::Next { back: true }),
         Cmd::FileVersion => Action::SaveVersion(crate::app::history::VersionReq {}),
         Cmd::FileBackups => Action::Backups(crate::app::history::BackupsReq::Show { show: Some(true) }),
         Cmd::FileExport => Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Export }),
@@ -892,13 +901,13 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
 
 /// The verbs that also work on a brush selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
 }
 
 /// `counts` for one command: the verbs that also work on brushes count a brush selection.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
-    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect) && crate::groundsel::selected(world) {
+    if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect | Cmd::Copy | Cmd::Cut) && crate::groundsel::selected(world) {
         return (ready, world.resource::<crate::groundsel::GroundSel>().ids.len(), props);
     }
     if sel == 0 && brush_verb(c) {
@@ -938,6 +947,22 @@ mod tests {
                     assert_eq!(reserved(key), None, "{}", d.id);
                 }
             }
+        }
+    }
+
+    /// A command without a row in `DEFS` takes the editor down the first time a menu, the key list or a hint
+    /// looks it up; the enum has no list of its variants, so they are read from this file.
+    #[test]
+    fn every_command_has_a_definition() {
+        let src = include_str!("cmds.rs");
+        let body = src.split("pub enum Cmd {").nth(1).and_then(|s| s.split('}').next()).expect("the enum");
+        let defined: std::collections::HashSet<String> = DEFS.iter().map(|d| format!("{:?}", d.cmd)).collect();
+        let variants: Vec<&str> = body.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#')).collect();
+        assert!(variants.len() > 50, "the enum was not read: {variants:?}");
+        let missing: Vec<&&str> = variants.iter().filter(|v| !defined.contains(**v)).collect();
+        assert!(missing.is_empty(), "commands without a definition: {missing:?}");
+        for d in DEFS {
+            assert!(std::ptr::eq(def(d.cmd), d), "{} is defined twice", d.id);
         }
     }
 

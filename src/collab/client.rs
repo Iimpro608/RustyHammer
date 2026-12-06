@@ -553,6 +553,10 @@ pub fn viewer_refusal(world: &mut World) {
 }
 
 pub(crate) fn allow_edit(world: &mut World) -> Result<(), String> {
+    // every change of the map passes here, also a background job started before access ended
+    if !crate::license::ok() {
+        return Err("нет доступа: ключ не проверен".into());
+    }
     if viewer(world) {
         viewer_refusal(world);
         return Err(VIEWER_TEXT.into());
@@ -596,14 +600,14 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
         Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
         GroundMaterial | GroundDelete | GroundLay | GroundAdd |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
-        Paste | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
+        Paste | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
         FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
         ToolSelect | ToolMeasure | ToolFigure | GroundSelect | Build | Focus | Hide | ShowAll | Isolate | Copy | SameModel | InRadius |
         Where | WhereNext | WherePrev | Deselect | Props | Minimap | Night | TerrainView | Sky | SkyPick | WorldPanel | LitGame |
         GroupThings | GroupBuild | GroupGround | GroupLight | GroupGame | Legend | Settings | Help | Keys | Palette | Stats |
         Heavy | Limits | OptHidden | OptDetail | OptPortal | OptFade | Problems | History | Checkpoint | Bookmark | Search |
         Tour | ViewTop | ViewFront | ViewSide | GridSmaller | GridBigger | Snap | GroundGrid | Markers | Daylight |
-        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About => false,
+        CatalogBig | FileOpen | FileSaveAs | FileClose | FileVersion | FileBackups | FileExport | Project | About | TabNext | TabPrev => false,
     }
 }
 
@@ -619,7 +623,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         Run { name } => name.as_deref().and_then(crate::cmds::by_id).is_some_and(|d| viewer_cmd(world, d.cmd)),
         Move { .. } | Rotate { .. } | Scale { .. } | Set { .. } | Slot { .. } | Transform { .. } | Ground { .. } | Duplicate { .. } |
         CopyTo { .. } | Row { .. } | Delete { .. } | Place { .. } | Scatter { .. } | Erase { .. } | Foliage { .. } |
-        Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) => true,
+        Randomize { .. } | Arrange { .. } | Align { .. } | Group { .. } | Paste { .. } | Natural { .. } | Stamp { .. } | ImportVmf(_) | Cut => true,
         Save { path } => path.is_none(),
         Repeat { info, .. } => !info,
         Restore { apply } => *apply,
@@ -691,7 +695,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         CrashTest { .. } | View { .. } | Catalog { .. } | Favorite { .. } | Thumbs { .. } | Settings { .. } | Tags { .. } |
         Sound { .. } | Where { .. } | Stats { .. } | Limits { .. } | Bookmark { .. } | Kit { .. } | Isolate | Ui(_) |
         Compile(_) | Input { .. } | SaveAs(_) | Recent(_) | Project(_) | SaveVersion(_) | ExportVmf(_) | Explain { .. } |
-        NewMap(_) | BuildSettings { .. } | Visgroups(_) | Foreign { .. } | Leak(_) | Ready(_) | Cubemaps(_) | SendPack(_) | Quit => false,
+        NewMap(_) | BuildSettings { .. } | Visgroups(_) | Foreign { .. } | Leak(_) | Ready(_) | Cubemaps(_) | SendPack(_) | Tabs(_) | Quit => false,
     }
 }
 
@@ -912,6 +916,10 @@ fn edits_shared_map(req: &CollabReq) -> bool {
 
 /// Control-port and UI requests.
 pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
+    // the room dialogs call here directly, past the action queue
+    if !crate::license::ok() && !matches!(req, CollabReq::Leave | CollabReq::Status) {
+        return Err("нет доступа: ключ не проверен".into());
+    }
     if viewer(world) {
         rollback_viewer(world);
         if edits_shared_map(&req) {
@@ -1275,6 +1283,13 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
 }
 
 pub fn pump(world: &mut World) {
+    // without access nothing from a room is taken in, also in the frames before the key screen notices
+    if !crate::license::ok() {
+        if world.get_resource::<Collab>().is_some_and(|c| c.phase != Phase::Off) {
+            let _ = request(world, CollabReq::Leave);
+        }
+        return;
+    }
     let now = active(world);
     let was = SHARED.swap(now, std::sync::atomic::Ordering::Relaxed);
     if now && !was {
@@ -1579,9 +1594,17 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 c.refuse(text.into());
                 return;
             }
-            if build != proto::build() {
-                let place = if mode == Mode::Accounts { "на сервере" } else { "у хозяина" };
-                c.note(format!("{place} другая сборка ({build}, у вас {}): править можно, но лучше одинаковые", proto::build()));
+            // builds of one version differ only in their stamp (a server built on its own machine has none):
+            // a newcomer is told only when the version itself differs
+            let theirs = build.split_whitespace().next().unwrap_or("");
+            let mine = env!("CARGO_PKG_VERSION");
+            if theirs != mine {
+                let text = if mode == Mode::Accounts {
+                    format!("На сервере версия {theirs}, у вас {mine}. Работать вместе можно, но лучше, когда версии одинаковые.")
+                } else {
+                    format!("У хозяина комнаты версия {theirs}, у вас {mine}. Работать вместе можно, но лучше, когда версии одинаковые.")
+                };
+                c.note(text);
             }
             let resume = (c.doc_epoch.is_some() && !c.line.is_empty()).then(|| proto::Resume { line: c.line.clone(), seq: c.seq });
             let proof = if mode == Mode::Code { proto::proof(&nonce, &c.code) } else { String::new() };

@@ -71,7 +71,8 @@ e.check(before and after and abs(after[0] - before[0]) < 0.01 and abs(after[2] -
 L.back_show(2, 'Поворот', test=lambda: abs(((ang() or [0, 0, 0])[1] - before[1] + 180) % 360 - 180) >= 5, what='the turn')
 
 e.inp({'move': [vr[0] + 40, vr[1] + 40]}, frames=4)
-r = L.rects().get('card:scatter') or (e.reach('card:scatter', area='card:view') if hasattr(e, 'reach') else None)
+# marks are not clipped: on a short panel the button is below the fold until the card is scrolled to it
+r = (e.reach('card:scatter', area='card:view') if hasattr(e, 'reach') else None) or L.rects().get('card:scatter')
 L.click('card:scatter', frames=10)
 end = time.time() + 30
 while time.time() < end and (e.call(cmd='drop', op='status') or {}).get('active'):

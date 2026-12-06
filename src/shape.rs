@@ -205,6 +205,18 @@ impl Default for ShapeDraw {
 }
 
 impl ShapeDraw {
+    /// A road, path or river being clicked out, the selected one's points and the ground kept under the old
+    /// map's ones go: they are that map's places and ids. Widths, kinds and materials stay.
+    pub fn drop_held(&mut self) {
+        self.armed = false;
+        self.pts = Points::default();
+        self.cur = None;
+        self.sel = None;
+        self.edit = Points::default();
+        self.sel_key = None;
+        self.originals.clear();
+        self.warn.clear();
+    }
     fn now(&mut self) -> f64 {
         self.clock.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64()
     }

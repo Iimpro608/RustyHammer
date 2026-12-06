@@ -549,6 +549,18 @@ fn offer_cell() -> &'static std::sync::Mutex<Option<Offer>> {
     &C
 }
 
+/// Set when another map (tab) replaces the open one: its undo list is not a step just done here.
+static NEW_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Another map took the place of the open one: the offer named a block of the old map, and the new map's last
+/// step was followed when it was made.
+pub fn map_replaced() {
+    if let Ok(mut o) = offer_cell().lock() {
+        *o = None;
+    }
+    NEW_MAP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 const OWN: [&str; 2] = ["Модель с проёмом", "Проём под модель"];
 
 /// After each new step: a model that owned a hole and moved within its wall takes the hole along in the
@@ -563,6 +575,9 @@ pub fn follow(world: &mut World, mut seen: Local<Option<(u64, usize)>>) {
         (h.branch, h.undo.len(), h.undo.last().map(|g| (g.label.clone(), g.changes.clone())))
     };
     let before = seen.replace((branch, depth));
+    if NEW_MAP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if before == Some((branch, depth)) {
         return;
     }

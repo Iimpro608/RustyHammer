@@ -69,7 +69,7 @@ impl Sampler {
     /// The fast view's light, with the moon and every light traced against world brushes instead of shadow maps.
     fn fast(&self, p: Vec3, n: Vec3) -> Vec3 {
         let ns = Vec3::new(n.x, -n.z, n.y);
-        let open = self.sky.as_ref().map(|s| s.open(p + n * 64.0, n.y)).unwrap_or(1.0);
+        let open = self.sky.as_ref().map(|s| s.open(crate::lit::sky_probe(p, n), n.y)).unwrap_or(1.0);
         let o = p + n;
         let mut light = Vec3::ZERO;
         if let Some(s) = &self.sun {

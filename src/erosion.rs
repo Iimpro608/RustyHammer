@@ -105,6 +105,21 @@ pub fn add(app: &mut App) {
     app.init_resource::<Erosion>().add_systems(Update, poll);
 }
 
+/// A pass still running belongs to the map it was started on: the next one's ground starts again at the same
+/// revision, so its result would be written there. It is stopped and forgotten.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut e) = world.get_resource_mut::<Erosion>() {
+        if let Some(job) = e.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    if let Some(mut u) = world.get_resource_mut::<UiState>() {
+        u.terrain.erode_busy = None;
+        // a Stop pressed for the old pass must not stop the first one on the next map
+        u.terrain.erode_cancel = false;
+    }
+}
+
 /// Border vertices of neighbouring squares share a spot: one height for all of them.
 fn key(v: V3) -> (i64, i64) {
     ((v[0] * 2.0).round() as i64, (v[1] * 2.0).round() as i64)

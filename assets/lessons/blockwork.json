@@ -117,13 +117,15 @@
         {
           "cmd": "brush",
           "op": "select",
-          "at": [-128, 0, 64]
+          "at": [-128, 0, 64],
+          "ground": true
         },
         {
           "cmd": "brush",
           "op": "clip",
           "lo": [64, -200, 96],
-          "hi": [64, 200, 96]
+          "hi": [64, 200, 96],
+          "ground": true
         }
       ]
     },

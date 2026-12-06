@@ -123,7 +123,9 @@ L.done(6, 'a star in the box')
 e.settle(10)
 tops = {(x, y): top_at(x, OY + y) for x in range(-416, -191, 32) for y in range(-384, -159, 32)}
 hit = [k for k, t in tops.items() if t is not None and t > 16]
-e.check(len(hit) >= 6, f'rays down inside the box land on the star ({len(hit)} of {len(tops)})')
+if not e.check(len(hit) >= 6, f'rays down inside the box land on the star ({len(hit)} of {len(tops)})'):
+    e.shot('forms_star')
+    print('star drawn from', a, 'to', b, 'camera', e.call(cmd='camera'), 'brush', (e.call(cmd='brush', op='info') or {}).get('bounds'), flush=True)
 panel('block:shape:text', frames=6)
 panel('block:text_mode:raised', frames=4)
 panel('block:text_mat:cvet_krasnyi', frames=4)

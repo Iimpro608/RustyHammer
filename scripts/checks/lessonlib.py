@@ -331,6 +331,9 @@ class Lesson:
                     break
                 last = p
                 time.sleep(0.25)
+            # points on the map are aimed through the view as it now is, not as the check last set it
+            self.cam = self.e.call(cmd='camera')
+            self.aimed = None
         moved = False
         while True:
             rs = self.rects()

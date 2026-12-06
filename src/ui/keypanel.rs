@@ -56,6 +56,9 @@ const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комн
 const BUILD_WHEEL: (&str, &str) = ("{mouse:wheel}", "ближе или дальше, не отпуская");
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const THING: &[(&str, &str)] = &[("{mouse:left} по земле", "поставить объект"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
+const MIRROR: &[(&str, &str)] = &[("{mouse:left} по стене", "повесить зеркало"), ("Esc", "хватит")];
+const SCREEN: &[(&str, &str)] = &[("{mouse:left} по стене", "повесить экран"), ("Esc", "хватит")];
+const SCREEN_CAMERA: &[(&str, &str)] = &[("{mouse:left} по стене, полу или потолку", "поставить камеру"), ("Esc", "хватит")];
 const PREFAB: &[(&str, &str)] = &[("{mouse:left} по земле или стене", "поставить копию"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
@@ -76,6 +79,9 @@ pub const FIXED: &[(&str, &[(&str, &str)])] = &[
     ("Рисуете блок", BLOCK_DRAG),
     ("Ставите вещь", PLACE),
     ("Ставите игровой объект", THING),
+    ("Вешаете зеркало", MIRROR),
+    ("Вешаете экран", SCREEN),
+    ("Ставите камеру экрана", SCREEN_CAMERA),
     ("Ставите заготовку", PREFAB),
     ("Лепите землю", TERRAIN),
     ("Растения", FOLIAGE),
@@ -173,6 +179,9 @@ pub fn table(world: &World) -> Table {
         Tool::Block => t("block", "Блок", rows(BLOCK)),
         Tool::Place(_) => t("place", "Ставите вещь", rows(PLACE)),
         Tool::Light => t("light", "Ставите свет", rows(LIGHT)),
+        Tool::Thing if u.thing.kind == "mirror" => t("mirror", "Вешаете зеркало", rows(MIRROR)),
+        Tool::Thing if u.thing.camera_step().is_some() => t("screen_camera", "Ставите камеру экрана", rows(SCREEN_CAMERA)),
+        Tool::Thing if u.thing.kind == "camera_screen" => t("screen", "Вешаете экран", rows(SCREEN)),
         Tool::Thing => t("thing", "Ставите игровой объект", rows(THING)),
         Tool::Prefab(s) if !s.is_empty() => t("prefab", "Ставите заготовку", rows(PREFAB)),
         Tool::Terrain => t("terrain", "Лепите землю", rows(TERRAIN)),
@@ -286,7 +295,11 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     if bottom - 26.0 < view.top() + 4.0 {
         return;
     }
-    let open = s.keys_panel && !crowded;
+    // an open tool column that needs the corner to show its whole group
+    // (the flag is left as it was when the column closed: the column itself must still be up)
+    let column = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new("tool_group_row"))));
+    let give_way = column && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(super::toolgroups::KEYS_GIVE_WAY))).unwrap_or(false);
+    let open = s.keys_panel && !crowded && !give_way;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

@@ -342,10 +342,62 @@ BACKOFF_S = int(os.environ.get('WF_GPU_BACKOFF_S') or 300)
 RESTARTS = 3
 
 
+# A check waiting for several slots at once leaves want-<pid>.json: single takes queue behind it, or a stream of
+# one-editor checks would keep it waiting forever. A want of a dead process or older than this does not count,
+# so a hung check cannot hold everyone up.
+WANT_S = int(os.environ.get('WF_GPU_WANT_S') or 2700)
+
+
+def _wants():
+    """Live wants, oldest first: (path, {pid, created, n, tag, at}). Dead or expired ones are removed."""
+    out = []
+    try:
+        names = os.listdir(LOCKS)
+    except OSError:
+        return out
+    for name in names:
+        if not (name.startswith('want-') and name.endswith('.json')):
+            continue
+        p = os.path.join(LOCKS, name)
+        try:
+            with open(p, encoding='utf-8') as f:
+                w = json.load(f)
+            live = _owner_alive(w['pid'], w.get('created')) and time.time() - w['at'] < WANT_S
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            # half-written by a taker this moment, or junk left by a killed one
+            try:
+                live = time.time() - os.stat(p).st_mtime < FRESH_S
+            except OSError:
+                continue
+            w = None
+        if not live:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        elif w:
+            out.append((p, w))
+    return sorted(out, key=lambda x: x[1]['at'])
+
+
+def _want_path():
+    return os.path.join(LOCKS, f'want-{os.getpid()}.json')
+
+
+def _first_want():
+    """The oldest live want of another process, or None."""
+    for _, w in _wants():
+        if w['pid'] != os.getpid():
+            return w
+    return None
+
+
 def reserve(n, tag='', timeout=3 * 3600):
     """Takes n slots in one go under the mutex, or none: a check that runs n editors side by side calls it before
     its first editor. Its editors then start in these slots without waiting; the slots stay this process's
-    between them and are free again when it ends."""
+    between them and are free again when it ends. While it waits, single takes queue behind it (_wants)."""
     global _seq
     if n > MAX:
         raise RuntimeError(f'{n} editors at once, but WF_GPU_MAX is {MAX}')
@@ -353,24 +405,37 @@ def reserve(n, tag='', timeout=3 * 3600):
     me = _me()
     t0 = last = time.time()
     said = False
-    while True:
-        with _Mutex():
-            now = holders()
-            if len(now) + n <= MAX:
-                for _ in range(n):
-                    _seq += 1
-                    p = os.path.join(LOCKS, f'ed-{os.getpid()}-{_seq}.lock')
-                    _write(p, os.getpid(), tag, me)
-                    _pool.append(p)
-                print(f'  reserved {n} GPU slots' + (f' after {int(time.time() - t0)} s' if said else ''), flush=True)
-                return list(_pool)
-        if not said or time.time() - last > 60:
-            print(f'  waiting for {n} GPU slots at once: {len(now)} of {MAX} taken (WF_GPU_MAX), '
-                  f'editors on this machine: {now}', flush=True)
-            said, last = True, time.time()
-        if time.time() - t0 > timeout:
-            raise RuntimeError(f'no {n} GPU slots in {timeout} s')
-        time.sleep(2.0)
+    want = _want_path()
+    try:
+        while True:
+            with _Mutex():
+                now = holders()
+                ahead = _first_want()
+                # an older want goes first, unless both fit
+                if len(now) + n + (ahead['n'] if ahead and ahead['at'] < t0 else 0) <= MAX:
+                    for _ in range(n):
+                        _seq += 1
+                        p = os.path.join(LOCKS, f'ed-{os.getpid()}-{_seq}.lock')
+                        _write(p, os.getpid(), tag, me)
+                        _pool.append(p)
+                    print(f'  reserved {n} GPU slots' + (f' after {int(time.time() - t0)} s' if said else ''), flush=True)
+                    return list(_pool)
+                if not os.path.exists(want):
+                    with open(want + '.tmp', 'w', encoding='utf-8') as f:
+                        json.dump(dict(me, n=n, tag=tag, at=t0), f)
+                    os.replace(want + '.tmp', want)
+            if not said or time.time() - last > 60:
+                print(f'  waiting for {n} GPU slots at once: {len(now)} of {MAX} taken (WF_GPU_MAX), single takes '
+                      f'wait behind this one; editors on this machine: {now}', flush=True)
+                said, last = True, time.time()
+            if time.time() - t0 > timeout:
+                raise RuntimeError(f'no {n} GPU slots in {timeout} s')
+            time.sleep(2.0)
+    finally:
+        try:
+            os.remove(want)
+        except OSError:
+            pass
 
 
 def _reserved_free():
@@ -439,7 +504,8 @@ def take(tag='', timeout=3 * 3600):
     while True:
         with _Mutex():
             now = holders()
-            if len(now) < MAX:
+            ahead = _first_want()
+            if len(now) + 1 + (ahead['n'] if ahead else 0) <= MAX:
                 _seq += 1
                 p = os.path.join(LOCKS, f'ed-{os.getpid()}-{_seq}.lock')
                 _write(p, os.getpid(), tag)
@@ -447,7 +513,8 @@ def take(tag='', timeout=3 * 3600):
                     print(f'  got a GPU slot after {int(time.time() - t0)} s', flush=True)
                 return Slot(p, tag)
         if not said or time.time() - last > 60:
-            print(f'  waiting for a GPU slot: {len(now)} of {MAX} taken (WF_GPU_MAX), '
+            queued = f'; behind a check waiting for {ahead["n"]} at once ({ahead.get("tag", "")})' if ahead else ''
+            print(f'  waiting for a GPU slot: {len(now)} of {MAX} taken (WF_GPU_MAX){queued}, '
                   f'editors on this machine: {now}', flush=True)
             said, last = True, time.time()
         waited = int(time.time() - t0)

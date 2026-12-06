@@ -17,10 +17,16 @@ e.wait_loaded()
 e.settle(20)
 
 import time
-w0 = (e.ui().get('view_rect') or [0, 0, 0, 0])[2]
+# egui::Panel::right("side").default_size in ui.rs
+SIDE_DEFAULT = 372.0
+u0 = e.ui()
+w0 = (u0.get('view_rect') or [0, 0, 0, 0])[2]
+# window_size is in pixels, view_rect in points
+win = (u0.get('window_size') or [0, 0])[0] / (u0.get('zoom') or 1.0)
 time.sleep(3)
 w1 = (e.ui().get('view_rect') or [0, 0, 0, 0])[2]
-e.check(w0 > 0 and abs(w1 - w0) < 1 and w1 >= 1000, f'the side panel keeps its width beside the catalogue: view right edge {w0:.0f} -> {w1:.0f}')
+e.check(w0 > 0 and abs(w1 - w0) < 1 and w1 >= win - SIDE_DEFAULT - 2,
+        f'the side panel keeps its width beside the catalogue: view right edge {w0:.0f} -> {w1:.0f}, window {win:.0f}, default panel {SIDE_DEFAULT:.0f}')
 
 # «Настройки» from the gear
 g = until(lambda: e.mark('top:settings'), 10)

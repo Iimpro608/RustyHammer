@@ -315,11 +315,22 @@ class Lesson:
         self.click('lesson:skip', frames=10)
         return False
 
-    def picture_clear(self, secs=6.0):
+    def picture_clear(self, secs=8.0):
         """The step's picture (the frame to draw, the ring or arrow to follow) lies whole in the view, clear of the
         lesson card, the keys, the tool column and the cards over the view. Asked on every step that draws one,
         with the view the step was reached with; the card and the keys step aside within a frame or two, the view moves to the picture once the step has stood for 0,8 s, and glides there."""
         end = time.time() + secs
+        # the lesson settles the view for the step first (`framed`); a person looks before reaching for the map
+        if self.rects().get('lesson:ghost_at'):
+            while time.time() < end and not self.lesson().get('framed'):
+                time.sleep(0.15)
+            last = None
+            while time.time() < end:
+                p = (self.e.call(cmd='camera') or {}).get('pos')
+                if p == last:
+                    break
+                last = p
+                time.sleep(0.25)
         moved = False
         while True:
             rs = self.rects()

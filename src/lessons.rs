@@ -565,6 +565,8 @@ pub struct Lessons {
     fitted: Option<(usize, usize)>,
     /// The step on the card and since when: its own camera (a part's `begin`) comes in first.
     shown_since: Option<((usize, usize), std::time::Instant)>,
+    /// The mouse was pressed over the view since the step came up: the person has begun, the view stays put.
+    begun: bool,
     /// Undo depth of the map when each step of the running lesson began: a step whose work was undone is
     /// found by it, and «Назад» and «Начать шаг заново» undo back to it.
     depth: Vec<Option<usize>>,
@@ -2536,16 +2538,26 @@ pub fn system(
     // camera is moved once to bring it there, whatever the window's size
     if l.shown_since.is_none_or(|(at, _)| at != (li, si)) {
         l.shown_since = Some(((li, si), std::time::Instant::now()));
+        l.begun = false;
+    }
+    // moving the view under a drag already started would put the work somewhere else than aimed
+    let (pressed, down, at) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_down(), i.pointer.press_origin()));
+    if pressed && at.is_some_and(|p| view.contains(p) && !r.response.rect.contains(p)) {
+        l.begun = true;
     }
     // the step's own camera, a stroke or a hand being played moves the view first
-    let settled = l.shown_since.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.8) && l.hand.is_none() && l.stroke.is_none();
+    let settled = l.shown_since.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > 0.8) && l.hand.is_none() && l.stroke.is_none() && !l.begun && !down;
     if l.fitted != Some((li, si)) && settled {
         if let Some(g) = ghost_at(&ctx) {
             let c = r.response.rect;
             // the card, the tool cards over the view («Дорога по точкам», «Создать воду»), the keys and the open
             // tool column (it stays up while the step names one of its tools) are taken out of the view; the
-            // largest part left is where the picture goes
-            let over: Vec<egui::Rect> = std::iter::once(c)
+            // largest part left is where the picture goes. The card's own corner counts as taken too: a card
+            // moved aside for the picture comes back once the picture is clear of its corner, and would then
+            // stand on a picture fitted only around where it was
+            let home = egui::Rect::from_min_size(egui::pos2(view.left() + 12.0, view.bottom() - 12.0 - c.height()), c.size());
+            let over: Vec<egui::Rect> = [c, home]
+                .into_iter()
                 .chain(u.extra.rects.iter().filter(|(k, _, _)| {
                     let k: &str = k;
                     k == "shape:card" || k == "water:card" || k == "keys:panel" || k.starts_with("group:row:")

@@ -15,34 +15,11 @@ fn push(actions: &mut Actions, v: &serde_json::Value) {
     }
 }
 
-/// One row: a dot (red stops the build or breaks the game, yellow spoils it), the fact, why, and its button.
-/// True when clicked.
+/// One row as a warning box: red stops the build or breaks the game, yellow spoils it; the fact, why, and its
+/// button. The whole box is the button. True when clicked.
 pub fn row(ui: &mut egui::Ui, r: &Row, mark: &str) -> bool {
-    let col = if r.stop { theme::ERROR } else { theme::WARN };
-    let resp = egui::Frame::new()
-        .fill(theme::SURFACE)
-        .corner_radius(theme::RADIUS)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.5, col);
-                ui.add(egui::Label::new(egui::RichText::new(&r.text).size(13.5).color(theme::TEXT)).wrap());
-            });
-            ui.add(egui::Label::new(egui::RichText::new(&r.why).size(12.0).color(theme::TEXT_DIM)).wrap());
-            if !r.button.is_empty() {
-                ui.label(egui::RichText::new(format!("{} →", r.button)).size(12.5).color(theme::ACCENT));
-            }
-        })
-        .response;
-    let resp = if r.go.is_empty() { resp } else { resp.interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand) };
-    // only the part a hand can reach: a row scrolled out of the list is not clickable
-    let seen = resp.rect.intersect(ui.clip_rect());
-    if seen.height() > 8.0 {
-        theme::mark(ui.ctx(), mark.to_string(), seen);
-    }
-    resp.clicked() && !r.go.is_empty()
+    let (_, hit) = super::form::warning(ui, None, None, r.stop, &r.text, &r.why, &r.button, mark, !r.go.is_empty());
+    hit && !r.go.is_empty()
 }
 
 pub fn run(actions: &mut Actions, r: &Row) {
@@ -102,7 +79,6 @@ pub fn system(mut contexts: EguiContexts, mut actions: ResMut<Actions>, s: Res<c
                     if row(ui, r, &format!("ready:row:{}", r.key)) {
                         go = Some(r.clone());
                     }
-                    ui.add_space(4.0);
                 }
             });
             theme::mark(ui.ctx(), "ready:list", list.inner_rect);

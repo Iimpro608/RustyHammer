@@ -35,6 +35,13 @@ pub struct DecalUi {
     pub shelf: bool,
 }
 
+impl DecalUi {
+    /// A picture being laid or sized under the left button, or turned by its knob.
+    pub fn held(&self) -> bool {
+        self.drag.is_some() || self.turn.is_some()
+    }
+}
+
 #[derive(Clone)]
 struct Drag {
     from: V3,
@@ -166,7 +173,7 @@ fn press(world: &mut World, o: V3, d: V3) {
 
 pub fn viewport(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: &ButtonInput<MouseButton>, ctrl: bool) {
     refresh_sel(world);
-    if buttons.just_pressed(MouseButton::Right) {
+    if super::flyhold::cancels(world) {
         let mut u = world.resource_mut::<UiState>();
         if u.decal.drag.is_some() || u.decal.turn.is_some() {
             u.decal.drag = None;

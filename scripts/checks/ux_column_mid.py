@@ -55,6 +55,13 @@ for simple in (True, False):
     open_col = rects().get('group:row:build')
     many = len(lines())
     e.check(open_col and open_col[2] < mid[0], f'{SIZE} {mode}: the open column {open_col} ends left of the middle of the view {mid}')
+    free = view[2] - (open_col or view)[2]
+    e.check(free >= (view[2] - view[0]) / 2, f'{SIZE} {mode}: the view right of the open column is at least half its width ({free:.0f} of {view[2] - view[0]:.0f})')
+    # at 1.0 two columns fit left of the middle: the group spreads into them and keeps to the upper part of the
+    # view; at 1.25 only one fits, and it may run the whole height with the keys panel folded under it
+    if float(os.environ.get('WF_SCALE', '1.0')) < 1.1:
+        tall = (open_col or view)[3] - (open_col or view)[1]
+        e.check(tall <= 0.65 * (view[3] - view[1]), f'{SIZE} {mode}: the open column keeps to the upper part of the view ({tall:.0f} of {view[3] - view[1]:.0f} high)')
     e.shot(f'mid_{mode}_open')
     # 2
     e.inp({'move': mid}, {'wait': 4}, frames=4)
@@ -88,4 +95,8 @@ for simple in (True, False):
         e.shot(f'mid_{mode}_again')
     e.reset_input()
     e.key('Escape', frames=4)
+    # a column that made the keys panel keep to its title line gives it back once it is gone
+    e.inp({'move': mid}, {'wait': 4}, frames=4)
+    keys = until(lambda: (lambda r: r if r and not rects().get('group:row:build') and r[3] - r[1] > 50 else None)(rects().get('keys:panel')), 3)
+    e.check(bool(keys), f'{SIZE} {mode}: with the column gone the keys panel is open again ({rects().get("keys:panel")})')
 sys.exit(1 if e.done() else 0)

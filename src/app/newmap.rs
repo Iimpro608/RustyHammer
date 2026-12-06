@@ -529,6 +529,12 @@ fn write_own(folder: &Path, spec: &Spec) -> Result<(), String> {
 /// A file already there is kept as it is. True when it was written now.
 pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool, String> {
     let Some(own) = &g.own else { return Ok(false) };
+    ensure_vmt(root, material, &own.vmt(), g.label)
+}
+
+/// `text` as `materials/<material>.vmt` in the content folder `root`, titled `title`. A file already there is kept
+/// as it is. True when it was written now.
+pub fn ensure_vmt(root: &Path, material: &str, text: &str, title: &str) -> Result<bool, String> {
     let rel = format!("materials/{material}.vmt");
     let file = root.join(&rel);
     if file.exists() {
@@ -544,12 +550,12 @@ pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool,
         Err(e) => return Err(format!("не записать {}: {e}", file.display())),
     };
     use std::io::Write;
-    if let Err(e) = f.write_all(own.vmt().as_bytes()).and_then(|_| f.sync_all()) {
+    if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
         drop(f);
         let _ = std::fs::remove_file(&file);
         return Err(format!("не записать {}: {e}", file.display()));
     }
-    crate::content::set_title(root, &rel, g.label);
+    crate::content::set_title(root, &rel, title);
     Ok(true)
 }
 

@@ -679,7 +679,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                                 ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
                             }
                         }
-                        let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
+                        let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.paired().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
                         if !swatches.is_empty() {
                             let cur = match &edit.second {
                                 Some(Second::Texture(t)) => swatches.iter().find(|s| &s.0 == t).map(|s| s.1.clone()).unwrap_or_default(),

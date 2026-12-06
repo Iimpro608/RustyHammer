@@ -1922,6 +1922,10 @@ pub fn system(
     cam: Query<(&Camera, &GlobalTransform), With<crate::MainCam>>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
+    // the key screen covers everything; a lesson card over it would still take clicks
+    if !crate::license::ok() {
+        return Ok(());
+    }
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("wf_open_lessons"))).unwrap_or(false) {
         l.picker = true;
         l.ended = None;

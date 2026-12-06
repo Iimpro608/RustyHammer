@@ -107,7 +107,7 @@ fn handle(line: &str, tx: &mpsc::Sender<Pending>) -> Value {
         }
     };
     let (rtx, rrx) = mpsc::channel();
-    if tx.send(Pending { action, reply: Some(rtx) }).is_err() {
+    if tx.send(Pending { action, reply: Some(rtx), from_view: false }).is_err() {
         return json!({"id": id, "ok": false, "error": "editor is shutting down"});
     }
     crate::idle::wake();

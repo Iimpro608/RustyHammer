@@ -45,6 +45,14 @@ impl Default for TextUi {
 }
 
 impl TextUi {
+    /// The text placed but not made yet goes; what it says and how it looks stay.
+    pub fn drop_held(&mut self) {
+        self.shown = None;
+        self.host = None;
+        self.why = None;
+        self.pieces = None;
+        self.checked = None;
+    }
     /// The text in hand at `frame`, its letters in `mat`.
     fn text(&self, frame: Frame, mat: String) -> Text {
         let plated = self.mode == Mode::Raised && self.back.is_some();

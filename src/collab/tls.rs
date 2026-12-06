@@ -46,6 +46,11 @@ pub fn grouped(fp: &str) -> String {
 }
 
 pub fn server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Arc<rustls::ServerConfig>, String> {
+    server_config_as(cert_der, key_der, ALPN)
+}
+
+/// [`server_config`] for another protocol on the same kind of connection (the key server).
+pub fn server_config_as(cert_der: Vec<u8>, key_der: Vec<u8>, alpn: &[u8]) -> Result<Arc<rustls::ServerConfig>, String> {
     let key = PrivateKeyDer::try_from(key_der).map_err(|e| format!("ключ сервера: {e}"))?;
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -53,7 +58,7 @@ pub fn server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Arc<rustls::
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(cert_der)], key)
         .map_err(|e| format!("сертификат сервера: {e}"))?;
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![alpn.to_vec()];
     // the map goes in one frame: rustls takes all of it and the pump writes it out
     cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))
@@ -117,6 +122,11 @@ pub struct Stream {
 /// in the result also when it was not known before: the caller decides whether to trust it before it
 /// sends anything.
 pub fn connect(sock: TcpStream, known: Option<&str>, read_timeout: Duration) -> Result<Stream, ConnectError> {
+    connect_as(sock, known, read_timeout, ALPN)
+}
+
+/// [`connect`] naming another protocol.
+pub fn connect_as(sock: TcpStream, known: Option<&str>, read_timeout: Duration, alpn: &[u8]) -> Result<Stream, ConnectError> {
     let prov = provider();
     let verifier = Arc::new(Pinned { known: known.map(str::to_string), seen: Default::default(), algs: prov.signature_verification_algorithms });
     let mut cfg = rustls::ClientConfig::builder_with_provider(prov)
@@ -125,7 +135,7 @@ pub fn connect(sock: TcpStream, known: Option<&str>, read_timeout: Duration) -> 
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![ALPN.to_vec()];
+    cfg.alpn_protocols = vec![alpn.to_vec()];
     cfg.resumption = rustls::client::Resumption::disabled();
     // the address is typed as ip:port; the name inside the certificate is not what is checked
     let name = ServerName::try_from("rusty-hammer.server").map_err(|e| ConnectError::NotTls(e.to_string()))?;
@@ -141,7 +151,7 @@ pub fn connect(sock: TcpStream, known: Option<&str>, read_timeout: Duration) -> 
         return Err(if seen.is_none() { ConnectError::NotTls(e) } else { ConnectError::Net(e) });
     }
     let fp = seen.ok_or_else(|| ConnectError::NotTls("сервер не показал сертификат".into()))?;
-    if conn.alpn_protocol() != Some(ALPN) {
+    if conn.alpn_protocol() != Some(alpn) {
         return Err(ConnectError::NotTls("это не сервер Rusty Hammer".into()));
     }
     start(s, conn, fp, read_timeout).map_err(ConnectError::Net)
@@ -149,11 +159,12 @@ pub fn connect(sock: TcpStream, known: Option<&str>, read_timeout: Duration) -> 
 
 /// Server side: the handshake of one accepted connection; run it off the accept loop.
 pub fn accept(sock: TcpStream, cfg: Arc<rustls::ServerConfig>, read_timeout: Duration) -> Result<Stream, String> {
+    let offered = cfg.alpn_protocols.clone();
     let conn = rustls::ServerConnection::new(cfg).map_err(|e| e.to_string())?;
     let mut conn = rustls::Connection::Server(conn);
     let mut s = sock;
     handshake(&mut conn, &mut s)?;
-    if conn.alpn_protocol() != Some(ALPN) {
+    if !conn.alpn_protocol().is_some_and(|p| offered.iter().any(|a| a == p)) {
         return Err("клиент не назвал протокол".into());
     }
     start(s, conn, String::new(), read_timeout)

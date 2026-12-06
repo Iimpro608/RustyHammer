@@ -163,6 +163,10 @@ pub fn system(
     let tw = fit(cols as f32).clamp(96.0, 156.0);
     // the tallest title decides the tiles' height; on narrow tiles the second line stays out
     let with_sub = tw >= 130.0;
+    // a short view (a large interface under the tab strip) gets lower tiles: the keys panel and the light switch
+    // stand above them in the same corner
+    let short = view.height() < 500.0;
+    let (icon_y, icon_s, title_y) = if short { (22.0, 24.0, 40.0) } else { (30.0, 30.0, 54.0) };
     let text_h = |ui: &egui::Ui, t: &TileDef| centred(ui, t.title, 15.0, TEXT, tw - 12.0).size().y + if with_sub { centred(ui, t.sub, 12.0, TEXT_DIM, tw - 12.0).size().y + 2.0 } else { 0.0 };
     let mut pick: Option<&'static str> = None;
     let mut close = false;
@@ -185,7 +189,7 @@ pub fn system(
             egui::Frame::new().fill(theme::PANEL).stroke(egui::Stroke::new(1.0, theme::LINE)).corner_radius(12).inner_margin(14).show(ui, |ui| {
                 let row_w = tw * cols as f32 + gap * (cols - 1) as f32;
                 ui.set_max_width(row_w);
-                let th = 62.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
+                let th = title_y + 8.0 + TILES.iter().map(|t| text_h(ui, t)).fold(0f32, f32::max);
                 let buttons = |ui: &mut egui::Ui, close: &mut bool, learn: &mut bool| {
                     let r = ui.add(egui::Button::new(egui::RichText::new("Убрать").size(13.0)).frame(false)).on_hover_text("Подсказки вернутся, когда карта откроется снова пустой");
                     theme::mark(ui.ctx(), "starter:close", r.rect);
@@ -225,9 +229,9 @@ pub fn system(
                             egui::Stroke::new(1.0, if hov { ACCENT } else { theme::LINE }),
                             egui::StrokeKind::Inside,
                         );
-                        icons::paint(p, egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 30.0), egui::vec2(30.0, 30.0)), t.icon, if hov { ACCENT } else { TEXT }, &u.icons);
+                        icons::paint(p, egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + icon_y), egui::vec2(icon_s, icon_s)), t.icon, if hov { ACCENT } else { TEXT }, &u.icons);
                         let title = centred(ui, t.title, 15.0, TEXT, tw - 12.0);
-                        let ty = rect.top() + 54.0;
+                        let ty = rect.top() + title_y;
                         let below = ty + title.size().y + 2.0;
                         p.galley(egui::pos2(rect.center().x, ty), title, TEXT);
                         if with_sub {

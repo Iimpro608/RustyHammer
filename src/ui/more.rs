@@ -87,6 +87,7 @@ pub fn tool_of(c: Cmd) -> Option<Tool> {
         Cmd::ToolClip => Tool::Clip,
         Cmd::ToolBevel => Tool::Bevel,
         Cmd::ToolCutout => Tool::Cutout,
+        Cmd::ToolModelCut => Tool::ModelCut,
         Cmd::ToolShapeCut | Cmd::ToolHole => Tool::ShapeCut,
         Cmd::ToolLadder => Tool::Ladder,
         Cmd::ToolDecal => Tool::Decal,

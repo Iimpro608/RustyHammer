@@ -20,6 +20,8 @@ The version folder is named <version>-<build>, both read from the exe itself (`-
 installed copy, install.json and the program's «О программе» name the same build. A plain cargo build
 (dev-<hash>) is refused unless -AllowDev.
 -DesktopDir / -StartMenuDir point the shortcuts elsewhere (tests use a sandbox folder); an empty one makes none there.
+-Licensed installs a build with access keys (with -Build it is built so, the three values read from
+-LicenseConfig, see license_build.ps1); without it a build that asks for a key is refused. Off by default.
 #>
 param(
     [string]$Source = (Split-Path -Parent $PSScriptRoot),
@@ -30,9 +32,12 @@ param(
     [string]$StartMenuDir = [Environment]::GetFolderPath("Programs"),
     [switch]$Build,
     [switch]$AllowDev,
-    [switch]$NoShortcuts
+    [switch]$NoShortcuts,
+    [switch]$Licensed,
+    [string]$LicenseConfig = "C:/Users/user/Desktop/RustyHammer/license_build.json"
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "license_build.ps1")
 # the exe answers --version in UTF-8
 try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
 
@@ -54,11 +59,14 @@ if ($FromDev) {
         $was = $env:WF_BUILD_ID
         if (-not $dirty) { $env:WF_BUILD_ID = (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + (git -C $Source rev-parse --short=7 HEAD).Trim() }
         $env:CARGO_TARGET_DIR = $BuildDir
+        $restore = if ($Licensed) { Use-LicenseBuild $LicenseConfig } else { $null }
         try {
-            & cargo build --release --manifest-path (Join-Path $Source "Cargo.toml") --bins
+            $features = if ($Licensed) { @("--features", "licensed") } else { @() }
+            & cargo build --release --manifest-path (Join-Path $Source "Cargo.toml") --bins @features
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
         } finally {
             $env:WF_BUILD_ID = $was
+            if ($restore) { & $restore }
         }
     }
     $exe = Join-Path $rel "rusty-hammer.exe"
@@ -72,6 +80,7 @@ foreach ($f in @($exe, $launcher)) {
 # the exe has no console; its answer comes through the redirected stdout
 $buildId = (& $exe --build-id | Out-String).Trim()
 $line = (& $exe --version | Out-String).Trim()
+Test-LicenseLine $line $Licensed.IsPresent
 if ($buildId -notmatch '^\d{8}-\d{6}-[0-9a-f]{7,}$') {
     if (-not $AllowDev) { throw "$exe is a developer build ('$buildId'), not a published one; install a builds\dev folder with -FromDev, or pass -AllowDev" }
     if ($buildId -notmatch '^dev-[0-9a-z-]+$') { throw "$exe did not name its build (answered '$buildId')" }
@@ -113,6 +122,9 @@ if (Test-Path (Join-Path $verDir "rusty-hammer.exe")) {
     [IO.File]::WriteAllText((Join-Path $part "version.txt"), "$line`r`n", (New-Object Text.UTF8Encoding $false))
     Rename-Item $part (Split-Path -Leaf $verDir)
 }
+
+# the folder name does not say whether the build asks for a key: the exe about to be started is asked itself
+Test-LicenseLine ((& (Join-Path $verDir "rusty-hammer.exe") --version | Out-String).Trim()) $Licensed.IsPresent
 
 # 2. the launcher; it only runs for a moment, but if it is busy right now the old one is just as good
 $stable = Join-Path $TargetDir "RustyHammer.exe"

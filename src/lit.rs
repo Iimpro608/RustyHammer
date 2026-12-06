@@ -32,7 +32,12 @@ pub const ATLAS: Handle<Image> = uuid_handle!("2d8e4b90-1c3f-4a77-b6e5-91c0d2f4a
 const HEADER: usize = 32;
 const LIGHT_REC: usize = 20;
 const GRID_CELL: f32 = 512.0;
+/// Sky cover cell. 32 took a big map 0.6-0.75 s to cover instead of 0.1-0.2, and the underside layer already keeps
+/// an attic dark at 64.
 const SKY_CELL: f32 = 64.0;
+const SKY_MAX_CELLS: f32 = 1.0e6;
+/// Air under a cell's top solid that makes it a roof: anything under its underside is covered, however close.
+const UNDER_AIR: f32 = 2.0;
 /// A world part is cut along the build's faces once its mesh has held still this long.
 const FRESH: Duration = Duration::from_millis(300);
 
@@ -65,32 +70,43 @@ impl Mode {
 pub const QUALITY: [(&str, usize, bool); 4] = [("без теней", 0, false), ("низкое", 0, true), ("среднее", 4, true), ("высокое", 12, true)];
 
 pub struct SkyGrid {
+    cell: f32,
     x0: f32,
     z0: f32,
     w: usize,
     h: usize,
     top: Vec<f32>,
+    /// The underside of the cell's top solid when there is air under it (a roof, a ceiling), else -inf.
+    under: Vec<f32>,
 }
 
 impl SkyGrid {
     /// 0 under a roof or overhang, 1 under open sky; wf.wgsl `sky_open`. `up` is the surface normal's up part:
     /// see `sky_slack`.
     pub fn open(&self, p: Vec3, up: f32) -> f32 {
-        let gx = ((p.x - self.x0) / SKY_CELL).floor();
-        let gz = ((p.z - self.z0) / SKY_CELL).floor();
+        let gx = ((p.x - self.x0) / self.cell).floor();
+        let gz = ((p.z - self.z0) / self.cell).floor();
         if gx < 0.0 || gz < 0.0 || gx >= self.w as f32 || gz >= self.h as f32 {
             return 1.0;
         }
-        if p.y < self.top[gz as usize * self.w + gx as usize] - sky_slack(up) { 0.0 } else { 1.0 }
+        let i = gz as usize * self.w + gx as usize;
+        if p.y < self.top[i] - sky_slack(up) || p.y < self.under[i] { 0.0 } else { 1.0 }
     }
 }
 
 /// How far under a cell's highest surface a point must be to count as covered. Ground and floors need room for
 /// the bumps of the cell they lie in. A wall must not get that much: a built ceiling's top is one unit under the
 /// wall tops and its underside nine, and 24 would light a band of every inner wall right under the ceiling.
-/// Kept in step with wf.wgsl `sky_open`.
+/// Under a roof the cell's underside decides instead (`SkyGrid::under`). Kept in step with wf.wgsl `sky_open`.
 pub fn sky_slack(up: f32) -> f32 {
     4.0 + 20.0 * up.abs().min(1.0)
+}
+
+/// Where the fast view asks whether a surface sees the sky: a little way out from it sideways, so a wall under the
+/// eaves still faces the open sky. Not upwards: a floor under a low roof (an attic by its eaves) would come out
+/// over the roof. Kept in step with wf.wgsl `fast_light`.
+pub fn sky_probe(p: Vec3, n: Vec3) -> Vec3 {
+    p + Vec3::new(n.x, 0.0, n.z) * 64.0
 }
 
 #[derive(Default, Clone)]
@@ -1053,7 +1069,7 @@ fn poll_jobs(world: &mut World) {
 
 // ------------------------------------------------------------------------------------------ sky cover
 
-/// Highest solid surface over each 64-unit cell: world brushes, and big props (houses) where they have air
+/// Highest solid surface over each cell (`SKY_CELL`): world brushes, and big props (houses) where they have air
 /// under them. A pile, cart or cauldron standing on the ground covers nothing.
 fn start_sky(world: &mut World) {
     let ed = world.resource::<crate::editor::Editor>();
@@ -1071,8 +1087,15 @@ fn start_sky(world: &mut World) {
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || crate::bg::low_pool().install(|| {
         use rayon::prelude::*;
-        let w = ((hi.x - lo.x) / SKY_CELL).ceil().max(1.0) as usize;
-        let h = ((hi.z - lo.z) / SKY_CELL).ceil().max(1.0) as usize;
+        let t0 = std::time::Instant::now();
+        let count = |c: f32| ((hi.x - lo.x) / c).ceil().max(1.0) * ((hi.z - lo.z) / c).ceil().max(1.0);
+        // a map too big for the cap: cells doubled until it fits
+        let mut cell = SKY_CELL;
+        while count(cell) > SKY_MAX_CELLS {
+            cell *= 2.0;
+        }
+        let w = ((hi.x - lo.x) / cell).ceil().max(1.0) as usize;
+        let h = ((hi.z - lo.z) / cell).ceil().max(1.0) as usize;
         // props by cell column, coarse
         let mut by_col: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, r) in roofs.iter().enumerate() {
@@ -1082,15 +1105,33 @@ fn start_sky(world: &mut World) {
                 }
             }
         }
-        let top: Vec<f32> = (0..w * h)
+        let cells: Vec<(f32, f32)> = (0..w * h)
             .into_par_iter()
             .map(|i| {
-                let x = lo.x + (i % w) as f32 * SKY_CELL + SKY_CELL * 0.5;
-                let z = lo.z + (i / w) as f32 * SKY_CELL + SKY_CELL * 0.5;
+                let x = lo.x + (i % w) as f32 * cell + cell * 0.5;
+                let z = lo.z + (i / w) as f32 * cell + cell * 0.5;
                 let o = Vec3::new(x, hi.y + 64.0, z);
                 let span = hi.y - lo.y + 128.0;
                 let ground = bvh.ray(o, Vec3::NEG_Y, span).map(|h| h.t);
                 let mut best = ground.map(|t| o.y - t).unwrap_or(f32::MIN);
+                // the first underside with air and then a top under it: a roof or a ceiling over a room. Which way
+                // a face is wound tells a top from an underside, the first hit being a top; counting hits would not:
+                // a kerb on the ground meets it face to face and the ray sees one of the two faces
+                let mut under = f32::NEG_INFINITY;
+                if let Some(first) = bvh.ray(o, Vec3::NEG_Y, span) {
+                    let mut prev = first;
+                    let mut at = first.t;
+                    for _ in 0..8 {
+                        let Some(h) = bvh.ray(o + Vec3::NEG_Y * (at + 0.01), Vec3::NEG_Y, span - at - 0.01) else { break };
+                        let t = at + 0.01 + h.t;
+                        if prev.along != first.along && h.along == first.along && t - at >= UNDER_AIR {
+                            under = o.y - at;
+                            break;
+                        }
+                        prev = h;
+                        at = t;
+                    }
+                }
                 let ground_t = ground.unwrap_or(span);
                 let key = (((x - lo.x) / 512.0).floor() as i32, ((z - lo.z) / 512.0).floor() as i32);
                 for &k in by_col.get(&key).into_iter().flatten() {
@@ -1102,10 +1143,12 @@ fn start_sky(world: &mut World) {
                         best = best.max(o.y - t);
                     }
                 }
-                best
+                (best, under)
             })
             .collect();
-        let _ = tx.send(SkyGrid { x0: lo.x, z0: lo.z, w, h, top });
+        let (top, under) = cells.into_iter().unzip();
+        crate::wlog!("крыши над землёй: {w}×{h} по {cell}, {:.0} мс", t0.elapsed().as_secs_f32() * 1000.0);
+        let _ = tx.send(SkyGrid { cell, x0: lo.x, z0: lo.z, w, h, top, under });
     }));
     let tag = sky_for(world);
     crate::wlog!("крыши над землёй: пересчёт");
@@ -1220,7 +1263,11 @@ fn rebuild_buffer(world: &mut World) {
     let sky_off = buf.len();
     if let Some(s) = &sky {
         buf.extend_from_slice(&s.top);
+        // -inf does not survive every path to the GPU: far under the map instead
+        buf.extend(s.under.iter().map(|u| u.max(-1.0e9)));
     }
+    // the shader sees the buffer as vec4s: a tail short of four floats would be read past the end
+    buf.resize(buf.len().next_multiple_of(4), 0.0);
     let moon_shadow = world.resource::<Lit>().moon_shadow();
     let farz = map_farz(&world.resource::<crate::editor::Editor>().doc);
     world.resource_mut::<Lit>().map_farz = farz;
@@ -1248,7 +1295,7 @@ fn rebuild_buffer(world: &mut World) {
     }
     if let Some(s) = &sky {
         h[19] = sky_off as f32;
-        h[23] = SKY_CELL;
+        h[23] = s.cell;
         h[24] = s.x0;
         h[25] = s.z0;
         h[26] = s.w as f32;

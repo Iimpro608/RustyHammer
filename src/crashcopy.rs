@@ -678,6 +678,42 @@ pub fn adopt(file: &Path, doc_path: &Path) {
         st.own = Some(own);
     }
 }
+/// The folder the copies live in; other kept work of this editor goes beside it.
+pub fn data_dir() -> PathBuf {
+    dir()
+}
+
+/// A file name for `doc_path` that two maps of the same name in different folders do not share.
+pub fn key_of(doc_path: &Path) -> String {
+    key(doc_path)
+}
+
+/// The whole map with its unsaved changes, in the copy's format: [`load`] reads it back against the map's
+/// file, and only while that file is still the one the changes were made against.
+pub fn park(d: &doc::Doc, to: &Path) -> Result<(), String> {
+    let nl = d.line_break();
+    let snap = Snapshot {
+        seq: 1,
+        taken: Instant::now(),
+        doc_path: d.path.clone(),
+        disk: d.disk,
+        file: to.to_path_buf(),
+        changes: d.changed_ids().into_iter().map(|id| (id, None)).collect(),
+        solids: Vec::new(),
+        world: d.world_changes(),
+    };
+    let text = with_ident(d.render(), &snap, d.base_hash(), nl);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = to.with_extension("tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, to).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", to.display())
+    })
+}
+
 /// A free name beside the map for a copy opened as a map of its own.
 pub fn separate_name(doc_path: &Path) -> PathBuf {
     let stem = doc_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());

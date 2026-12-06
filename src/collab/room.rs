@@ -152,6 +152,13 @@ pub struct Room {
 }
 
 impl Room {
+    /// Ends a room this editor runs: its server saves the map and stops. True when there was one.
+    #[allow(dead_code)]
+    pub fn end_hosting(&mut self) -> bool {
+        self.dlg = None;
+        self.host.take().is_some()
+    }
+
     /// The window is being closed: a room this editor runs is asked about first. True when it was.
     pub fn close_requested(&mut self) -> bool {
         let Some(h) = &mut self.host else { return false };
@@ -1184,13 +1191,15 @@ fn banner(world: &mut World, ctx: &egui::Context) {
     let mut reconnect = false;
     let width = (ctx.content_rect().width() - 48.0).min(460.0);
     let at = area(ctx).center_top() + egui::vec2(-width / 2.0, 8.0);
-    egui::Area::new(egui::Id::new("together_banner")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+    // a short loss is worked through: without buttons the line lets a press reach what it covers in the view
+    let buttons = phase != Phase::Lost || lost_for.is_some_and(|s| s >= 10);
+    egui::Area::new(egui::Id::new("together_banner")).order(egui::Order::Foreground).interactable(buttons).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::new().fill(egui::Color32::from_rgb(70, 46, 30)).corner_radius(6).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.set_max_width(width);
             let r = ui.label(egui::RichText::new(&text).color(egui::Color32::WHITE));
             theme::mark(ui.ctx(), "together:banner", r.rect);
             // a server that went down for good looks the same as a slow network: after a while the copy is offered
-            if phase != Phase::Lost || lost_for.is_some_and(|s| s >= 10) {
+            if buttons {
                 ui.horizontal_wrapped(|ui| {
                     if changed {
                         let b = ui.button("Подключиться заново…");

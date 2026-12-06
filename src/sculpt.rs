@@ -459,6 +459,13 @@ fn note_seams(before: &mut HashMap<usize, Vec<V3>>, snap: HashMap<usize, Vec<V3>
     }
 }
 
+/// A stroke held over a map change belongs to the old ground: its record names that ground's patches.
+pub fn map_replaced(world: &mut World) {
+    if let Some(mut s) = world.get_resource_mut::<Stroke>() {
+        *s = Stroke::default();
+    }
+}
+
 pub fn add(app: &mut App) {
     // the bright line is biased nearer than its dark band so it always lies on top of it
     app.insert_gizmo_config(BrushRing, GizmoConfig { depth_bias: -0.002, line: GizmoLineConfig { width: RING_W, joints: GizmoLineJoint::Round(3), ..default() }, ..default() });
@@ -1166,7 +1173,8 @@ pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>,
         let ed = world.resource::<Editor>();
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for &pi in before.keys() {
-            let p = &t.patches[pi];
+            // a record from other ground names patches this one may not have
+            let Some(p) = t.patches.get(pi) else { continue };
             for k in 0..2 {
                 lo[k] = lo[k].min(p.lo[k]);
                 hi[k] = hi[k].max(p.hi[k]);
@@ -1185,7 +1193,7 @@ pub(crate) fn follow_ground(world: &mut World, before: &HashMap<usize, Vec<V3>>,
             let foot = pk.lo.y as f64;
             let mut best: Option<(f64, f64)> = None;
             for (&pi, old) in before {
-                let p = &t.patches[pi];
+                let Some(p) = t.patches.get(pi) else { continue };
                 if x < p.lo[0] - 0.01 || x > p.hi[0] + 0.01 || y < p.lo[1] - 0.01 || y > p.hi[1] + 0.01 {
                     continue;
                 }
@@ -1345,6 +1353,38 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stroke_held_over_a_map_change_is_forgotten() {
+        let mut w = World::new();
+        let mut s = Stroke::default();
+        s.id = Some(3);
+        s.before.insert(5, Vec::new());
+        s.map = 1;
+        w.insert_resource(s);
+        map_replaced(&mut w);
+        let s = w.resource::<Stroke>();
+        assert!(s.id.is_none() && s.before.is_empty() && s.allow.is_empty());
+    }
+
+    #[test]
+    fn the_old_grounds_patch_numbers_are_not_read_on_new_ground() {
+        let mut w = World::new();
+        // the new map has no ground; the record names patch 5 of the old one
+        w.init_resource::<Terrain>();
+        w.init_resource::<Ents>();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        let doc = crate::doc::Doc::from_text("m.vmf".into(), "world\n{\n\t\"id\" \"1\"\n}\n".into()).unwrap();
+        w.insert_resource(Editor {
+            doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0,
+            touched: Default::default(), found: Default::default(), unrecorded: None, forget: Vec::new(),
+            recorded: Default::default(), opened_recorded: None,
+        });
+        let before: HashMap<usize, Vec<V3>> = [(5, vec![[0.0; 3]])].into_iter().collect();
+        follow_ground(&mut w, &before, Some(1), "Рельеф");
+    }
+
     #[test]
     fn blur_keeps_broad_forms() {
         // a ridge 24 vertices across with small bumps on it

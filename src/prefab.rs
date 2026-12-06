@@ -145,14 +145,14 @@ fn solid_box(text: &str) -> Option<(V3, V3)> {
 /// Point entities, brushes (with the brush entity they belong to, by its id in the source) and those
 /// brush entities' own keys and outputs.
 #[derive(Clone, Default)]
-struct Parts {
-    points: Vec<(u64, Ent)>,
-    solids: Vec<(String, Option<u64>)>,
-    owners: BTreeMap<u64, Head>,
+pub(crate) struct Parts {
+    pub points: Vec<(u64, Ent)>,
+    pub solids: Vec<(String, Option<u64>)>,
+    pub owners: BTreeMap<u64, Head>,
 }
 
 impl Parts {
-    fn of(doc: &Doc, ids: &[u64], brushes: &[u64]) -> Parts {
+    pub(crate) fn of(doc: &Doc, ids: &[u64], brushes: &[u64]) -> Parts {
         let mut p = Parts::default();
         for id in ids {
             // a decal lies on faces by their ids: it cannot be carried to another place on its own
@@ -181,17 +181,17 @@ impl Parts {
         p
     }
 
-    fn whole(doc: &Doc) -> Parts {
+    pub(crate) fn whole(doc: &Doc) -> Parts {
         let ids: Vec<u64> = doc.points().map(|(id, _)| id).collect();
         let brushes: Vec<u64> = doc.solids().map(|(id, _)| id).collect();
         Parts::of(doc, &ids, &brushes)
     }
 
-    fn things(&self) -> usize {
+    pub(crate) fn things(&self) -> usize {
         self.points.len() + self.owners.len()
     }
 
-    fn bounds(&self) -> (V3, V3) {
+    pub(crate) fn bounds(&self) -> (V3, V3) {
         let mut lo = [f64::MAX; 3];
         let mut hi = [f64::MIN; 3];
         let mut add = |p: V3| {
@@ -219,7 +219,7 @@ impl Parts {
 
     /// Everything moved and turned rigidly, as a move of the selection does it; the recipes of built parts
     /// with it. groups: the rooms get groups of their own (a copy), else they keep theirs.
-    fn moved(&self, m: &Rigid, mut groups: Option<(&mut HashMap<String, String>, &mut u64)>) -> Parts {
+    pub(crate) fn moved(&self, m: &Rigid, mut groups: Option<(&mut HashMap<String, String>, &mut u64)>) -> Parts {
         let q = crate::brushes::src_m3_to_bevy_quat(&m.r);
         let mut tags: HashMap<String, String> = HashMap::new();
         let owners: BTreeMap<u64, Head> = self
@@ -265,11 +265,11 @@ impl Parts {
                 (*id, e)
             })
             .collect();
-        let solids = self.solids.iter().map(|(t, o)| (brushedit::transform(t, m), *o)).collect();
+        let solids = self.solids.iter().map(|(t, o)| (move_start(&brushedit::transform(t, m), m), *o)).collect();
         Parts { points, solids, owners }
     }
 
-    fn text(&self, nl: &str) -> String {
+    pub(crate) fn text(&self, nl: &str) -> String {
         let mut s = String::new();
         let kv = |s: &mut String, ind: &str, k: &str, v: &str| s.push_str(&format!("{ind}\"{k}\" \"{v}\"{nl}"));
         s.push_str(&format!("versioninfo{nl}{{{nl}"));
@@ -386,7 +386,7 @@ fn slug_for(name: &str) -> String {
 }
 
 /// What is chosen: the selected things, the selected blocks and what stands on them when they carry it.
-fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
+pub(crate) fn chosen(world: &World) -> (Vec<u64>, Vec<u64>) {
     let ed = world.resource::<Editor>();
     let mut ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().filter(|id| ed.doc.is_point(*id)).collect();
     let bs = world.resource::<crate::brushes::BrushSel>();
@@ -489,144 +489,209 @@ fn place(world: &mut World, slug: &str, at: [f64; 3], yaw: f64) -> ActionResult 
     let name = items().iter().find(|i| i.slug == slug).map_or_else(|| slug.to_string(), |i| i.name.clone());
     let at = [at[0].round(), at[1].round(), at[2].round()];
     let m = Rigid { r: Rigid::rot_z(yaw, [0.0; 3]).r, t: at, lock: true };
+    let next = crate::build::follow::free_group(world);
+    let placed = plan(&mut world.resource_mut::<Editor>().doc, &src, &m, next, false);
+    if placed.ents.is_empty() && placed.solids.is_empty() {
+        return Err("Заготовка пустая".into());
+    }
+    let notice = placed.notice();
+    let Placed { ents, solids, new_points, new_solids, missing, .. } = placed;
+    editor::apply_mixed(world, &format!("Заготовка «{name}»"), ents, solids)?;
+    select_placed(world, &new_points, &new_solids);
+    let mut v = json!({"slug": slug, "things": new_points, "brushes": new_solids, "at": at, "yaw": yaw});
+    if let Some(n) = notice {
+        v["notice"] = json!(n);
+    }
+    v["missing"] = json!(missing);
+    Ok(v)
+}
+
+/// What putting a piece down makes: the states of one undo step and what to tell about it.
+#[derive(Clone, Default)]
+pub(crate) struct Placed {
+    pub ents: Vec<(u64, Option<Ent>)>,
+    pub solids: Vec<(u64, Option<String>, SolidOwner)>,
+    pub new_points: Vec<u64>,
+    pub new_solids: Vec<u64>,
+    /// Id in the piece → id of its copy, for point things and brush entities.
+    pub ids: HashMap<u64, u64>,
+    /// A wire inside the copy now aimed at the copy: the words of its two ends.
+    pub inner: Option<(&'static str, &'static str)>,
+    /// Names the copy's wires point at that neither the copy nor this map has.
+    pub missing: Vec<String>,
+}
+
+impl Placed {
+    pub fn notice(&self) -> Option<String> {
+        let mut said: Vec<String> = Vec::new();
+        if let Some((from, to)) = self.inner {
+            said.push(match (from, to) {
+                ("Кнопка", "Дверь") => "Кнопка в копии открывает дверь в копии, а не в оригинале".to_string(),
+                (f, _) => format!("{f} в копии управляет частями копии, а не оригиналом"),
+            });
+        }
+        if !self.missing.is_empty() {
+            let list = self.missing.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ");
+            said.push(format!("Связь копии с {list} пустая: на этой карте такого нет"));
+        }
+        (!said.is_empty()).then(|| said.join(". "))
+    }
+}
+
+/// A ground tile keeps the corner its rows start from in `startposition`; left behind, the engine picks
+/// another corner and the relief comes out turned.
+fn move_start(t: &str, m: &Rigid) -> String {
+    if !t.contains("\"startposition\"") {
+        return t.to_string();
+    }
+    t.split_inclusive('\n')
+        .map(|l| {
+            let Some(i) = l.find("\"startposition\" \"[") else { return l.to_string() };
+            let a = i + "\"startposition\" \"[".len();
+            let Some(b) = l[a..].find(']').map(|b| a + b) else { return l.to_string() };
+            let v: Vec<f64> = l[a..b].split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() != 3 {
+                return l.to_string();
+            }
+            let p = m.point([v[0], v[1], v[2]]);
+            format!("{}{}{}", &l[..a], p.iter().map(|x| brushedit::fmt(*x, 2)).collect::<Vec<_>>().join(" "), &l[b..])
+        })
+        .collect()
+}
+/// Selects what was put down: its blocks (with the building they make) and its things.
+pub(crate) fn select_placed(world: &mut World, points: &[u64], solids: &[u64]) {
+    if !solids.is_empty() {
+        crate::brushes::select(world, solids.to_vec(), false, solids.first().copied(), None);
+    }
+    world.resource_mut::<Selection>().ids = points.iter().copied().collect();
+}
+
+/// The whole of `src` moved by `m` as new things of `doc`: ids from `doc`, names of their own (or, with
+/// `keep_names`, the piece's own where `doc` has no such name), wires between the copies aimed at the copies,
+/// room groups numbered from `next_group`. `doc` only hands out ids here.
+pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_names: bool) -> Placed {
     let mut groups = HashMap::new();
-    let mut next = crate::build::follow::free_group(world);
-    let mut parts = Parts::whole(&src).moved(&m, Some((&mut groups, &mut next)));
+    let mut next = next_group;
+    let mut parts = Parts::whole(src).moved(m, Some((&mut groups, &mut next)));
 
     let mut ents: Vec<(u64, Option<Ent>)> = Vec::new();
     let mut solids: Vec<(u64, Option<String>, SolidOwner)> = Vec::new();
     let mut new_points = Vec::new();
     let mut new_solids = Vec::new();
-    // a wire inside the copy now aimed at the copy: the words of its two ends
     let mut inner: Option<(&'static str, &'static str)> = None;
     let mut missing: Vec<String> = Vec::new();
-    {
-        let mut ed = world.resource_mut::<Editor>();
-        // names of their own, shared where the originals shared one, and the wiring between the copies
-        let mut names = crate::mech::Names::of(&ed.doc);
-        let mut shared: HashMap<String, (String, Option<String>)> = HashMap::new();
-        let mut rename = |h: &mut Head| {
-            let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { return };
-            if let Some((t, plain)) = shared.get(&old) {
-                h.set("targetname", t.clone());
-                if let Some(p) = plain {
-                    h.set(crate::mech::NAME_KEY, p.clone());
-                }
-                return;
+    let mut ids: HashMap<u64, u64> = HashMap::new();
+    // names of their own, shared where the originals shared one, and the wiring between the copies
+    let mut names = crate::mech::Names::of(doc);
+    let mut shared: HashMap<String, (String, Option<String>)> = HashMap::new();
+    // the names that stay are taken first: a copy renamed early must not take a name another one keeps
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if keep_names {
+        let mut tried: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let heads = parts.points.iter().map(|(_, e)| e).filter(|e| !crate::rope::is_node(e)).map(|e| Head { kv: e.kv.clone(), conn: String::new() }).chain(parts.owners.values().cloned());
+        for h in heads {
+            let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { continue };
+            if tried.insert(old.clone()) && names.keep(&h) {
+                kept.insert(old);
             }
+        }
+    }
+    let mut rename = |h: &mut Head| {
+        let Some(old) = h.get("targetname").filter(|n| !n.is_empty()).map(str::to_ascii_lowercase) else { return };
+        if let Some((t, plain)) = shared.get(&old) {
+            h.set("targetname", t.clone());
+            if let Some(p) = plain {
+                h.set(crate::mech::NAME_KEY, p.clone());
+            }
+            return;
+        }
+        if !kept.contains(&old) {
             names.fresh_copy(h);
-            shared.insert(old, (h.get("targetname").unwrap_or("").to_string(), h.get(crate::mech::NAME_KEY).map(str::to_string)));
+        }
+        shared.insert(old, (h.get("targetname").unwrap_or("").to_string(), h.get(crate::mech::NAME_KEY).map(str::to_string)));
+    };
+    let mut heads: Vec<(u64, Head)> = Vec::new();
+    for (src_id, e) in parts.points.iter_mut() {
+        let node = crate::rope::is_node(e);
+        let mut h = Head { kv: std::mem::take(&mut e.kv), conn: e.conn() };
+        // rope nodes are named below, with the links between them
+        if !node {
+            rename(&mut h);
+        }
+        e.kv = h.kv.clone();
+        heads.push((*src_id, h));
+    }
+    for (src_id, h) in parts.owners.iter_mut() {
+        rename(h);
+        heads.push((*src_id, h.clone()));
+    }
+    let map = crate::mech::copied_names(src, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
+    let (nl, sep) = (doc.line_break().to_string(), doc.output_sep());
+    let word_of_name = |n: &str| heads.iter().find(|(_, h)| h.get("targetname").is_some_and(|t| t.eq_ignore_ascii_case(n))).map(|(_, h)| crate::mech::word_of(h));
+    let mut note = |from: &'static str, conn: &str| {
+        if inner.is_none() {
+            inner = crate::outputs::rows(conn).iter().find_map(|r| map.values().any(|v| v.eq_ignore_ascii_case(&r.target)).then(|| word_of_name(&r.target)).flatten()).map(|to| (from, to));
+        }
+    };
+    for (_, e) in parts.points.iter_mut() {
+        let conn = e.conn();
+        if !conn.is_empty() && !map.is_empty() {
+            let now = crate::mech::retarget(&conn, &map, &nl, sep);
+            note(crate::mech::word_of(&Head { kv: e.kv.clone(), conn: String::new() }), &now);
+            e.set_conn(&now);
+        }
+        crate::mech::retarget_keys(&mut e.kv, &map);
+    }
+    for h in parts.owners.values_mut() {
+        if !h.conn.is_empty() && !map.is_empty() {
+            h.conn = crate::mech::retarget(&h.conn, &map, &nl, sep);
+            note(crate::mech::word_of(h), &h.conn);
+        }
+        crate::mech::retarget_keys(&mut h.kv, &map);
+    }
+    let inside = own_names(&parts);
+    let present: std::collections::HashSet<String> = doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(str::to_ascii_lowercase)).collect();
+    for h in heads_of(&parts) {
+        for n in aims(&h).into_iter().filter(|n| !n.contains('*')) {
+            let l = n.to_ascii_lowercase();
+            if !inside.contains(&l) && !present.contains(&l) && !missing.iter().any(|m: &String| m.eq_ignore_ascii_case(&n)) {
+                missing.push(n);
+            }
+        }
+    }
+    let mut things: HashMap<u64, crate::rope::Copied> = HashMap::new();
+    let was = |src_id: u64| src.head(src_id).and_then(|h| h.get("targetname").map(str::to_string));
+    for (src_id, e) in &parts.points {
+        let id = doc.alloc_id();
+        let mut e = editor::clone_for_copy(e);
+        e.set("id", id.to_string());
+        if !crate::rope::is_node(&e) {
+            things.insert(*src_id, crate::rope::Copied { id, was: was(*src_id), name: e.get("targetname").map(str::to_string) });
+        }
+        ids.insert(*src_id, id);
+        ents.push((id, Some(e)));
+        new_points.push(id);
+    }
+    for (src_id, h) in &parts.owners {
+        let id = *ids.entry(*src_id).or_insert_with(|| doc.alloc_id());
+        things.insert(*src_id, crate::rope::Copied { id, was: was(*src_id), name: h.get("targetname").map(str::to_string) });
+    }
+    // ends on things of the piece go on their copies, the rest hang free
+    crate::rope::copied_with(&mut names, &mut ents, &things);
+    for (t, o) in &parts.solids {
+        let (fresh, first) = brushedit::renumber(t, || doc.alloc_id());
+        let owner = match o {
+            None => SolidOwner::World,
+            Some(src_id) => {
+                let id = *ids.entry(*src_id).or_insert_with(|| doc.alloc_id());
+                let h = &parts.owners[src_id];
+                SolidOwner::New { id, kv: h.kv.clone(), conn: h.conn.clone() }
+            }
         };
-        let mut heads: Vec<(u64, Head)> = Vec::new();
-        for (src_id, e) in parts.points.iter_mut() {
-            let node = crate::rope::is_node(e);
-            let mut h = Head { kv: std::mem::take(&mut e.kv), conn: e.conn() };
-            // rope nodes are named below, with the links between them
-            if !node {
-                rename(&mut h);
-            }
-            e.kv = h.kv.clone();
-            heads.push((*src_id, h));
-        }
-        for (src_id, h) in parts.owners.iter_mut() {
-            rename(h);
-            heads.push((*src_id, h.clone()));
-        }
-        let map = crate::mech::copied_names(&src, &heads.iter().map(|(s, h)| (*s, h)).collect::<Vec<_>>());
-        let (nl, sep) = (ed.doc.line_break().to_string(), ed.doc.output_sep());
-        let word_of_name = |n: &str| heads.iter().find(|(_, h)| h.get("targetname").is_some_and(|t| t.eq_ignore_ascii_case(n))).map(|(_, h)| crate::mech::word_of(h));
-        let mut note = |from: &'static str, conn: &str| {
-            if inner.is_none() {
-                inner = crate::outputs::rows(conn).iter().find_map(|r| map.values().any(|v| v.eq_ignore_ascii_case(&r.target)).then(|| word_of_name(&r.target)).flatten()).map(|to| (from, to));
-            }
-        };
-        for (_, e) in parts.points.iter_mut() {
-            let conn = e.conn();
-            if !conn.is_empty() && !map.is_empty() {
-                let now = crate::mech::retarget(&conn, &map, &nl, sep);
-                note(crate::mech::word_of(&Head { kv: e.kv.clone(), conn: String::new() }), &now);
-                e.set_conn(&now);
-            }
-            crate::mech::retarget_keys(&mut e.kv, &map);
-        }
-        for h in parts.owners.values_mut() {
-            if !h.conn.is_empty() && !map.is_empty() {
-                h.conn = crate::mech::retarget(&h.conn, &map, &nl, sep);
-                note(crate::mech::word_of(h), &h.conn);
-            }
-            crate::mech::retarget_keys(&mut h.kv, &map);
-        }
-        let inside = own_names(&parts);
-        let present: std::collections::HashSet<String> = ed.doc.heads().iter().filter_map(|(_, h)| h.get("targetname").map(str::to_ascii_lowercase)).collect();
-        for h in heads_of(&parts) {
-            for n in aims(&h).into_iter().filter(|n| !n.contains('*')) {
-                let l = n.to_ascii_lowercase();
-                if !inside.contains(&l) && !present.contains(&l) && !missing.iter().any(|m: &String| m.eq_ignore_ascii_case(&n)) {
-                    missing.push(n);
-                }
-            }
-        }
-        let mut owner_ids: HashMap<u64, u64> = HashMap::new();
-        let mut things: HashMap<u64, crate::rope::Copied> = HashMap::new();
-        let was = |src_id: u64| src.head(src_id).and_then(|h| h.get("targetname").map(str::to_string));
-        for (src_id, e) in &parts.points {
-            let id = ed.doc.alloc_id();
-            let mut e = editor::clone_for_copy(e);
-            e.set("id", id.to_string());
-            if !crate::rope::is_node(&e) {
-                things.insert(*src_id, crate::rope::Copied { id, was: was(*src_id), name: e.get("targetname").map(str::to_string) });
-            }
-            ents.push((id, Some(e)));
-            new_points.push(id);
-        }
-        for (src_id, h) in &parts.owners {
-            let id = *owner_ids.entry(*src_id).or_insert_with(|| ed.doc.alloc_id());
-            things.insert(*src_id, crate::rope::Copied { id, was: was(*src_id), name: h.get("targetname").map(str::to_string) });
-        }
-        // ends on things of the piece go on their copies, the rest hang free
-        crate::rope::copied_with(&mut names, &mut ents, &things);
-        for (t, o) in &parts.solids {
-            let (fresh, first) = brushedit::renumber(t, || ed.doc.alloc_id());
-            let owner = match o {
-                None => SolidOwner::World,
-                Some(src_id) => {
-                    let id = *owner_ids.entry(*src_id).or_insert_with(|| ed.doc.alloc_id());
-                    let h = &parts.owners[src_id];
-                    SolidOwner::New { id, kv: h.kv.clone(), conn: h.conn.clone() }
-                }
-            };
-            solids.push((first, Some(fresh), owner));
-            new_solids.push(first);
-        }
+        solids.push((first, Some(fresh), owner));
+        new_solids.push(first);
     }
-    if ents.is_empty() && solids.is_empty() {
-        return Err("Заготовка пустая".into());
-    }
-    editor::apply_mixed(world, &format!("Заготовка «{name}»"), ents, solids)?;
-    if new_solids.is_empty() {
-        world.resource_mut::<Selection>().ids = new_points.iter().copied().collect();
-    } else {
-        let first = new_solids.first().copied();
-        crate::brushes::select(world, new_solids.clone(), false, first, None);
-        world.resource_mut::<Selection>().ids = new_points.iter().copied().collect();
-    }
-    let mut v = json!({"slug": slug, "things": new_points, "brushes": new_solids, "at": at, "yaw": yaw});
-    let mut said: Vec<String> = Vec::new();
-    if let Some((from, to)) = inner {
-        said.push(match (from, to) {
-            ("Кнопка", "Дверь") => "Кнопка в копии открывает дверь в копии, а не в оригинале".to_string(),
-            (f, _) => format!("{f} в копии управляет частями копии, а не оригиналом"),
-        });
-    }
-    if !missing.is_empty() {
-        let list = missing.iter().map(|n| format!("«{n}»")).collect::<Vec<_>>().join(", ");
-        said.push(format!("Связь копии с {list} пустая: на этой карте такого нет"));
-    }
-    if !said.is_empty() {
-        v["notice"] = json!(said.join(". "));
-    }
-    v["missing"] = json!(missing);
-    Ok(v)
+    Placed { ents, solids, new_points, new_solids, ids, inner, missing }
 }
 
 /// A wire from the piece to a thing on the map the piece does not take along.

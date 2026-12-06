@@ -165,7 +165,7 @@ impl Lamp {
                 }
             }
         }
-        Action::Place { model: None, class: Some(class), pos, angles: None, skin: None, ground: false, color: None, brightness: None, kv: Some(kv) }
+        Action::Place { model: None, class: Some(class), pos, angles: None, skin: None, ground: false, color: None, brightness: None, kv: Some(kv), cut: None }
     }
 }
 

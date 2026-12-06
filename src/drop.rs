@@ -167,6 +167,18 @@ pub fn on_exit(world: &mut World) {
 /// The open map is about to be replaced or closed: a fall still running is dropped without writing anything.
 pub fn map_replaced(world: &mut World) {
     MAP.fetch_add(1, Ordering::Relaxed);
+    crate::groundsize::map_replaced(world);
+    crate::build::map_replaced(world);
+    crate::ui::map_replaced(world);
+    crate::erosion::map_replaced(world);
+    crate::sculpt::map_replaced(world);
+    crate::groundsel::map_replaced(world);
+    if let Some(mut a) = world.get_resource_mut::<crate::actions::Actions>() {
+        let n = a.drop_old_map();
+        if n > 0 {
+            crate::wlog!("смена карты: отброшено действий прежней карты: {n}");
+        }
+    }
     if let Some(mut d) = world.get_resource_mut::<Dropping>() {
         if d.run.take().is_some() {
             d.last = Some(json!({"cancelled": true, "map_closed": true}));
@@ -602,6 +614,13 @@ fn cancel(world: &mut World) {
 
 /// Takes the copies of a cancelled «Набросать» out by its own undo step, wherever that step now is.
 fn take_back_copies(world: &mut World, made: &[u64], stroke: u64, kept: Option<(Vec<editor::Group>, u64)>) {
+    // without access the map stays as it is, copies included: they were made while it held
+    if !crate::license::ok() {
+        for id in made {
+            editor::sync(world, *id);
+        }
+        return;
+    }
     let at = world.resource::<editor::History>().undo.iter().rposition(|g| g.stroke == Some(stroke));
     let Some(at) = at else { return };
     if at + 1 == world.resource::<editor::History>().undo.len() {
@@ -682,6 +701,10 @@ fn finish(world: &mut World, run: Run) {
     let text = cs.next().map(|c| c.to_uppercase().chain(cs).collect::<String>()).unwrap_or(text);
     if let Err(e) = &res {
         said.push(format!("не записано: {e}"));
+        // the scene shows the map as it is, not the fall that was not written
+        for (id, _) in &shown {
+            editor::sync(world, *id);
+        }
     }
     world.resource_mut::<Actions>().last_ui = Some(text);
     if !run.made.is_empty() {

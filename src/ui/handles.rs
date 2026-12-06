@@ -86,6 +86,14 @@ fn axis(i: usize) -> Vec3 {
     [Vec3::X, Vec3::NEG_Z, Vec3::Y][i]
 }
 
+impl Handles {
+    /// Lets go of a drag or a press without doing anything.
+    pub fn drop_held(&mut self) {
+        self.drag = None;
+        self.press = None;
+    }
+}
+
 #[derive(Default)]
 pub struct Handles {
     pub shape: Option<Shape>,

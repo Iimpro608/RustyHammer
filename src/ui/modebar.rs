@@ -88,7 +88,7 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
         return;
     }
     for (i, d) in shown.iter().enumerate() {
-        let on = row == Some(d.id);
+        let on = row.is_some_and(|r| super::toolgroups::merged(r) == d.id);
         let cap = keycap::mode_tool(i);
         let key = if i < 9 { format!(" ({})", i + 1) } else { String::new() };
         let tip = crate::cmds::fill(&format!("{}{key}\n{}", d.label, d.hint));
@@ -100,8 +100,12 @@ pub fn strip(ui: &mut egui::Ui, set: &IconSet, mode: Mode, simple: bool, more: &
         let mark = format!("mode:tool:{}", d.id);
         let rect = egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h));
         theme::mark(ui.ctx(), mark.clone(), rect);
+        for a in super::toolgroups::alias_marks(d.id) {
+            theme::mark(ui.ctx(), a, rect);
+        }
         // a lesson step pointing at a tile below the column's fold brings it into sight
-        if !ui.clip_rect().contains_rect(rect) && crate::lessons::points_at(ui.ctx(), &format!("tool:{}", d.label)) {
+        let pointed = std::iter::once(format!("tool:{}", d.label)).chain(super::toolgroups::alias_marks(d.id)).any(|m| crate::lessons::points_at(ui.ctx(), &m));
+        if !ui.clip_rect().contains_rect(rect) && pointed {
             ui.scroll_to_rect(rect, None);
         }
         if let Some(k) = cap.as_deref().filter(|_| keycap::drawn(ui.ctx(), &format!("tool:{}", d.label))) {

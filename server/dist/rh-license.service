@@ -1,0 +1,25 @@
+# Служба systemd для сервера ключей Rusty Hammer.
+# Поправьте User и пути (/home/rhuser/rh-license) под себя, затем:
+#   sudo cp rh-license.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now rh-license
+[Unit]
+Description=Rusty Hammer key server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rhuser
+WorkingDirectory=/home/rhuser/rh-license
+ExecStart=/home/rhuser/rh-license/rh-license
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/home/rhuser/rh-license
+
+[Install]
+WantedBy=multi-user.target

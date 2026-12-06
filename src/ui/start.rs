@@ -728,6 +728,7 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     }
     // the corner line may reach under this side: then this side ends above it
     let low = if gr.right() > right.left() { (vy - 18.0).min(right.bottom()) } else { right.bottom() };
+    let top = top + open_tabs(ui, actions, egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low)), busy || loading);
     let right = egui::Rect::from_min_max(egui::pos2(right.left(), top), egui::pos2(right.right(), low));
     if s.recent.is_empty() {
         first_steps(ui, right);
@@ -737,6 +738,58 @@ fn screen(ctx: &egui::Context, u: &mut UiState, st: &mut StartUi, s: &mut Sessio
     if loading {
         loading_panel(ui, st, loader, s, full);
     }
+    // closing a tab with parked work asks here too: no map is open to ask over
+    crate::ui::tabstrip::ask_close(ctx, actions);
+}
+
+/// The tabs left open last time, before any map is opened: parked work is seen at once. Returns the height
+/// taken.
+fn open_tabs(ui: &mut egui::Ui, actions: &mut Actions, area: egui::Rect, busy: bool) -> f32 {
+    if !crate::tabs::keeper() {
+        let r = ui.painter().text(area.min, egui::Align2::LEFT_TOP, "Вкладки открыты в другом окне редактора — здесь можно открыть одну карту", egui::FontId::proportional(13.0), TEXT_FAINT);
+        theme::mark(ui.ctx(), "start:tabs:other_window", r);
+        return r.height() + 18.0;
+    }
+    let tabs = crate::tabs::list();
+    if tabs.is_empty() {
+        return 0.0;
+    }
+    let r = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Открытые вкладки:").color(TEXT_FAINT).size(13.0));
+                for (i, t) in tabs.iter().enumerate() {
+                    // room on the left for the unsaved dot, painted as on the strip (the fonts have no dot glyph)
+                    let title = if t.parked { format!("    {}", t.title()) } else { t.title() };
+                    let tip = if t.parked { "Здесь несохранённые правки: откройте вкладку, они вернутся" } else { "Открыть эту вкладку" };
+                    let b = ui.add_enabled(!busy, egui::Button::new(egui::RichText::new(title).size(13.0).color(TEXT))).on_hover_text(format!("{tip}\n{}\nСредняя кнопка мыши или правая — закрыть", t.path.display()));
+                    let close = Action::Tabs(crate::tabs::TabsReq::Close { index: None, path: Some(t.path.clone()), choice: None });
+                    if b.middle_clicked() {
+                        actions.push(close.clone());
+                    }
+                    b.context_menu(|ui| {
+                        let c = ui.button("Закрыть вкладку");
+                        theme::mark(ui.ctx(), format!("start:tab:{i}:close"), c.rect);
+                        if c.clicked() {
+                            actions.push(close.clone());
+                            ui.close();
+                        }
+                    });
+                    if t.parked {
+                        let c = egui::pos2(b.rect.left() + 12.0, b.rect.center().y);
+                        ui.painter().circle_filled(c, 3.5, theme::ACCENT);
+                    }
+                    theme::mark(ui.ctx(), format!("start:tab:{i}"), b.rect);
+                    if b.clicked() {
+                        actions.push(Action::Tabs(crate::tabs::TabsReq::Switch { index: None, path: Some(t.path.clone()) }));
+                    }
+                }
+            });
+        })
+        .response
+        .rect;
+    theme::mark(ui.ctx(), "start:tabs", r);
+    r.height() + 18.0
 }
 
 fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Session, actions: &mut Actions, area: egui::Rect, busy: bool, loading: bool) {
@@ -920,7 +973,7 @@ const MAIN_PARTS: &[(&str, &str, &str)] = &[
     ("serde, serde_json, rayon, anyhow, texture2ddecoder", "служебные", "MIT / Apache-2.0"),
 ];
 
-fn about(ctx: &egui::Context, s: &mut Session) {
+fn about(ctx: &egui::Context, s: &mut Session, _icons: &icons::IconSet) {
     if !s.about {
         s.about_shown = None;
         return;
@@ -956,6 +1009,13 @@ fn about(ctx: &egui::Context, s: &mut Session) {
         });
         ui.add_space(8.0);
         ui.label(theme::dim("Редактор карт для движка Source (Garry's Mod): открывает и сохраняет VMF без потерь."));
+        #[cfg(feature = "licensed")]
+        {
+            ui.add_space(6.0);
+            if crate::license::about_rows(ui, _icons) {
+                close = true;
+            }
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let b = ui.button(if copied { "Скопировано" } else { "Скопировать" }).on_hover_text("Скопировать строку с версией и сборкой — вставьте её в сообщение о проблеме");
@@ -1051,11 +1111,15 @@ pub fn system(
         let rects = theme::take_marks(&ctx);
         // no top bar or status line here: windows opened from this screen keep to the whole window
         theme::set_work_rect(ctx.content_rect());
-        screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        // without access the key screen stands in for this one (license::draw)
+        let gated = !crate::license::ok();
+        if !gated {
+            screen(&ctx, u, &mut st, &mut s, &mut actions, &loader, &loaded, &settings, &paths);
+        }
         u.over_ui = true;
         u.typing = ctx.egui_wants_keyboard_input();
         actions.ui_report = serde_json::json!({
-            "screen": "start",
+            "screen": if gated { "license" } else { "start" },
             "recent": s.recent.len(),
             "selected": st.sel,
             "error": s.error,
@@ -1075,9 +1139,13 @@ pub fn system(
             crate::ui::check_strip(&ctx, egui::Rect::from_min_max(egui::pos2(c.right() - 320.0, c.top()), c.max));
         }
     }
+    if !crate::license::ok() {
+        s.about = false;
+        return Ok(());
+    }
     let map = ed.as_ref().and_then(|e| e.doc.path.file_name().map(|n| n.to_string_lossy().to_string()));
     confirm(&ctx, &s, &mut actions, map.as_deref());
-    about(&ctx, &mut s);
+    about(&ctx, &mut s, &u.icons);
     drop_overlay(&ctx, &s);
     Ok(())
 }

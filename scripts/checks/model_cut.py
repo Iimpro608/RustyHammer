@@ -357,7 +357,9 @@ try:
             wc = expected(rc['corners'], bottom)
             gc = (oc.get('lo', [0, 0])[0], oc.get('lo', [0, 0])[1], oc.get('hi', [0, 0])[0], oc.get('hi', [0, 0])[1])
             check(oc and all(abs(a - b) < 1.01 for a, b in zip(wc, gc)), f'the copy moved alone got its own hole where it is now: {gc} vs {wc}')
-            check(oc and abs((gc[0] + gc[2]) / 2 - to) < 1.01, f'that hole is round the place the copy was moved to: {gc} vs x {to}')
+            # the same door, so its hole sits the same way to its origin (the hinge) as the door's own hole does
+            off = own_d['lo'][0] - src['origin'][0]
+            check(oc and abs(gc[0] - (to + off)) < 1.01 and abs((gc[2] - gc[0]) - (own_d['hi'][0] - own_d['lo'][0])) < 1.01, f'that hole is at the place the copy was moved to, as wide as the door\'s: {gc}, want from x {to + off}')
             check(e.status()['undo'] == u5 + 1, f'the move and the new hole are one step: {u5} -> {e.status()["undo"]}')
             check(solids(e) != walls_before, 'the wall was cut again for the new hole')
             print(e.shot('c3_copy_moved'))

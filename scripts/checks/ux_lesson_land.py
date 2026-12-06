@@ -220,7 +220,10 @@ e.check(not level(), f'the hill of part 2 is still there ({[a.get("ground") for 
 ground_tool('Дорога')
 L.click('shape:edge:2', frames=6)
 L.done(17, '«Дорога» in hand, «обочина» chosen')
-L.aim([-64, -1450, Z + 800], [42, 90])
+# at a large interface the road's card takes most of the view and the lesson has stepped back to fit the three
+# points beside it: they are clicked in that view, as a person would
+if not L.rects().get('lesson:ghost_at'):
+    L.aim([-64, -1450, Z + 800], [42, 90])
 taps([(-480, -670), (-96, -606), (256, -734)])
 L.done(18, 'a road through the three points')
 sel = shape_info().get('sel') or {}

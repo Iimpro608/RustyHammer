@@ -2397,6 +2397,7 @@ pub fn system(
             })
         })
     }).and_then(|l| ctx.memory(|m| m.area_rect(l.id))).map(|r| r.expand(12.0));
+    let blocks_panels = modal.is_some();
     let modal = modal.or(pointed_win);
     // the step's picture (the frame to draw, the ring to press) under the card in its corner: the card takes the
     // other bottom corner of the view when the picture is clear of it there
@@ -2420,10 +2421,12 @@ pub fn system(
         // where the card stands when nothing is in the way, not where it stood last frame: else it would flicker
         if m.intersects(home_of(c)) {
             compact |= small;
-            // the side panels are blocked by the dialog anyway: at a large interface scale the view alone leaves
-            // no room beside it
-            room = screen;
-            let (left, right) = (m.left() - room.left() - 12.0 - 36.0 - 8.0, room.right() - m.right() - 12.0 - 36.0 - 8.0);
+            // the side panels are blocked by a dialog anyway: at a large interface scale the view alone leaves
+            // no room beside it. Beside a window the step works in, the panels stay usable and the card keeps to
+            // the view while it fits there
+            let beside = |room: egui::Rect| (m.left() - room.left() - 12.0 - 36.0 - 8.0, room.right() - m.right() - 12.0 - 36.0 - 8.0);
+            room = if !blocks_panels && { let (l, r) = beside(view); l.max(r) >= 160.0 } { view } else { screen };
+            let (left, right) = beside(room);
             let (below, above) = (screen.bottom() - m.bottom() - 8.0, m.top() - screen.top() - 8.0);
             if right > left && right >= 160.0 {
                 w = w.min(right);

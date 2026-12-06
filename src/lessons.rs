@@ -2542,13 +2542,13 @@ pub fn system(
     if l.fitted != Some((li, si)) && settled {
         if let Some(g) = ghost_at(&ctx) {
             let c = r.response.rect;
-            // the card and the tool cards over the view («Дорога по точкам», «Создать воду») are taken out of it;
-            // the largest part left is where the picture goes
-            // and the open tool column, which stays up while the step names one of its tools
+            // the card, the tool cards over the view («Дорога по точкам», «Создать воду»), the keys and the open
+            // tool column (it stays up while the step names one of its tools) are taken out of the view; the
+            // largest part left is where the picture goes
             let over: Vec<egui::Rect> = std::iter::once(c)
                 .chain(u.extra.rects.iter().filter(|(k, _, _)| {
                     let k: &str = k;
-                    k == "shape:card" || k == "water:card" || k.starts_with("group:row:")
+                    k == "shape:card" || k == "water:card" || k == "keys:panel" || k.starts_with("group:row:")
                 }).map(|(_, r, _)| *r))
                 .collect();
             let free = free_part(view.shrink(12.0), &over);

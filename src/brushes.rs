@@ -4126,6 +4126,16 @@ pub fn op(world: &mut World, r: BrushReq) -> ActionResult {
             select(world, made.clone(), false, None, None);
             Ok(with_release(info(world)?, parts))
         }
+        "model_cut" => {
+            // the opening under a model standing in a wall: `ids` [the model], else the one selected
+            let id = r.ids.as_ref().and_then(|v| v.first().copied()).or_else(|| world.resource::<crate::editor::Selection>().ids.iter().next().copied()).ok_or("model_cut: give ids [the model]")?;
+            crate::modelcut::cut_existing(world, id)
+        }
+        "model_hole" => {
+            // where the opening of a model would go and whether it has its hole: for the checks
+            let id = r.ids.as_ref().and_then(|v| v.first().copied()).ok_or("model_hole: give ids [the model]")?;
+            crate::modelcut::report(world, id)
+        }
         "cut_add" | "cut_move" | "cut_fill" | "cut_size" => {
             let plan = {
                 let (b, ed) = (world.resource::<Brushes>(), world.resource::<Editor>());

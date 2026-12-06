@@ -194,7 +194,12 @@ pub fn allows_cmd(m: Mode, c: Cmd) -> bool {
     if m == Mode::All || !toolgroups::TOOLS.iter().any(|d| d.cmd == c && d.group != Group::Opt) {
         return true;
     }
-    tools(m, false).iter().any(|d| d.cmd == c)
+    tools(m, false).iter().any(|d| has_cmd(d, c))
+}
+
+/// The row takes command `c`, itself or through a row folded into it.
+fn has_cmd(d: &ToolDef, c: Cmd) -> bool {
+    d.cmd == c || toolgroups::folded_into(d.id).any(|f| f.cmd == c)
 }
 
 /// The mode a command's tool lives in, when it is not the current one: where taking it from the command
@@ -203,7 +208,7 @@ pub fn home_of_cmd(cur: Mode, c: Cmd) -> Option<Mode> {
     if allows_cmd(cur, c) {
         return None;
     }
-    MODES.iter().find(|d| d.mode != Mode::All && tools(d.mode, false).iter().any(|t| t.cmd == c)).map(|d| d.mode)
+    MODES.iter().find(|d| d.mode != Mode::All && tools(d.mode, false).iter().any(|t| has_cmd(t, c))).map(|d| d.mode)
 }
 
 /// Whether the tool in hand belongs to the mode (`row` is the tool row it is held as, see
@@ -213,7 +218,7 @@ pub fn holds_tool(m: Mode, tool: &Tool, row: Option<&str>) -> bool {
         return true;
     }
     match row {
-        Some(id) => tools(m, false).iter().any(|t| t.id == id),
+        Some(id) => tools(m, false).iter().any(|t| t.id == toolgroups::merged(id)),
         // the cut-out tool has no row of its own: it is a block tool
         None => !matches!(tool, Tool::Cutout) || m == Mode::Blocks,
     }
@@ -222,6 +227,7 @@ pub fn holds_tool(m: Mode, tool: &Tool, row: Option<&str>) -> bool {
 /// The mode a held tool belongs to.
 pub fn home_of_tool(tool: &Tool, row: Option<&str>) -> Option<Mode> {
     if let Some(id) = row {
+        let id = toolgroups::merged(id);
         return MODES.iter().find(|d| d.mode != Mode::All && tools(d.mode, false).iter().any(|t| t.id == id)).map(|d| d.mode);
     }
     matches!(tool, Tool::Cutout).then_some(Mode::Blocks)

@@ -73,6 +73,8 @@ pub struct Settings {
     pub lesson_offers: Option<bool>,
     /// Tool rows whose lesson was offered already.
     pub lessons_offered: Vec<String>,
+    /// A door, a window or any model pushed into a wall gets its opening as it goes in (Shift: not this time).
+    pub cut_for_models: bool,
     /// Each placed copy gets its own turn and size.
     pub place_vary: bool,
     /// Up to this many degrees either way.
@@ -171,6 +173,7 @@ impl Default for Settings {
             lessons: Default::default(),
             lesson_offers: None,
             lessons_offered: Vec::new(),
+            cut_for_models: true,
             place_vary: false,
             vary_yaw: 180.0,
             vary_scale: 0.1,

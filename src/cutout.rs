@@ -177,7 +177,7 @@ fn strictly_convex(p: &[V2]) -> bool {
     (0..n).all(|i| cross2(sub2(p[(i + 1) % n], p[i]), sub2(p[(i + 2) % n], p[(i + 1) % n])) > 1e-6)
 }
 
-fn bbox2(p: &[V2]) -> (V2, V2) {
+pub fn bbox2(p: &[V2]) -> (V2, V2) {
     let lo = [p.iter().map(|q| q[0]).fold(f64::MAX, f64::min), p.iter().map(|q| q[1]).fold(f64::MAX, f64::min)];
     let hi = [p.iter().map(|q| q[0]).fold(f64::MIN, f64::max), p.iter().map(|q| q[1]).fold(f64::MIN, f64::max)];
     (lo, hi)
@@ -350,6 +350,22 @@ pub fn frame_of(text: &str, n: V3) -> Option<Frame> {
     let back = dot(f.n, back.verts[0]);
     let front = dot(f.n, front.verts[0]);
     (front - back >= 1.0).then_some(Frame { front, back, ..f })
+}
+
+/// Wall frames of a brush: one per pair of opposite upright faces, thinnest first.
+pub fn frames(text: &str) -> Vec<Frame> {
+    let Some((fs, _)) = faces(text) else { return Vec::new() };
+    let mut out: Vec<Frame> = Vec::new();
+    for f in fs.iter().filter(|f| f.normal[2].abs() <= 1e-4) {
+        if out.iter().any(|g| dot(g.n, f.normal).abs() > 0.9999) {
+            continue;
+        }
+        if let Some(g) = frame_of(text, f.normal) {
+            out.push(g);
+        }
+    }
+    out.sort_by(|a, b| a.thick().total_cmp(&b.thick()));
+    out
 }
 
 /// Whether the brush lies in the frame's slab with a face on each of its planes.
@@ -1138,18 +1154,49 @@ pub fn plan_edit(b: &Brushes, ed: &Editor, id: u64, k: usize, edit: Edit) -> Res
             "Размер проёма"
         }
     };
-    if !matches!(edit, Edit::Fill) {
-        holes[k] = w.frame.fit(&holes[k]).ok_or(ANGLED)?;
+    let changed: &[usize] = if matches!(edit, Edit::Fill) { &[] } else { &[k] };
+    recut_with(&w, holes, changed, label)
+}
+
+/// Holes of the wall `id` belongs to, each `(Some(k), hole)` taking the new outline (u, v on the same wall)
+/// whatever its shape was, each `(None, hole)` a new one. The wall is cut once for all of them, so a hole may
+/// take the place another is leaving.
+pub fn plan_replace_all(b: &Brushes, ed: &Editor, id: u64, moved: Vec<(Option<usize>, Vec<V2>)>, label: &'static str) -> Result<Plan, String> {
+    let w = wall_of(b, ed, id).ok_or("У этого блока нет проёмов, которые можно править")?;
+    if w.frame.shift() >= 0.5 {
+        return Err(SKEW.into());
     }
-    if let Some(h) = holes.get(k).filter(|_| !matches!(edit, Edit::Fill)) {
-        fits(&w.outline, w.bottom, h)?;
+    let mut holes = w.holes.clone();
+    let mut changed = Vec::with_capacity(moved.len());
+    for (k, hole) in moved {
+        match k {
+            Some(k) => {
+                *holes.get_mut(k).ok_or(format!("нет проёма {}", k + 1))? = hole;
+                changed.push(k);
+            }
+            None => {
+                holes.push(hole);
+                changed.push(holes.len() - 1);
+            }
+        }
+    }
+    recut_with(&w, holes, &changed, label)
+}
+
+/// The wall cut again with `holes`; `changed` are the ones just made or moved, checked to fit first.
+fn recut_with(w: &CutWall, mut holes: Vec<Vec<V2>>, changed: &[usize], label: &'static str) -> Result<Plan, String> {
+    for &k in changed {
+        holes[k] = w.frame.fit(&holes[k]).ok_or(ANGLED)?;
+        fits(&w.outline, w.bottom, &holes[k])?;
+    }
+    for &k in changed {
         for (j, g) in holes.iter().enumerate() {
-            if j != k && apart(h, g) < 2.0 {
+            if j != k && apart(&holes[k], g) < 2.0 {
                 return Err("Проёмы сошлись бы вплотную — оставьте между ними хоть немного сплошного".into());
             }
         }
     }
-    recut(&w, &holes, label)
+    recut(w, &holes, label)
 }
 
 /// The wall cut again from its whole with `holes`, each piece's faces taking the look of the old faces on

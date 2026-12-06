@@ -20,8 +20,11 @@ W = EXE = SHOTS = MAP = None
 FAILS = []
 
 
-def init(name, mapname='together'):
+def init(name, mapname='together', editors=2):
+    """editors: the most this check runs side by side; their GPU slots are taken together before the first."""
     global W, EXE, SHOTS, MAP
+    if editors:
+        ownport.reserve(editors, f'collab {name}')
     W = f'{SB}/{name}'
     EXE = W + '/bin/wfcollab.exe'
     SHOTS = W + '/shots'
@@ -150,7 +153,7 @@ class Ed:
         self.who = who
         e = env(who)
         e['WF_SCALE'] = str(scale)
-        json.dump({'ui_scale': scale, 'tour_done': True}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
+        json.dump({'ui_scale': scale, 'tour_done': True, 'simple': os.environ.get('RH_LAYOUT', '').lower() != 'full'}, open(e['WF_SETTINGS'], 'w', encoding='utf-8'))
         err = f'{W}/{who}_{int(time.time() * 1000)}.err'
 
         def spawn(port):

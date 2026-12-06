@@ -4,9 +4,12 @@
 
 pub mod addonpack;
 pub mod clip;
+pub mod glow;
 pub mod import;
 pub mod library;
+pub mod ownwater;
 pub mod pak;
+pub mod recolor;
 pub mod sendpack;
 pub mod share;
 pub mod vtf;
@@ -123,11 +126,105 @@ pub struct Card {
     pub fit: bool,
     pub clear: Clear,
     pub glow: bool,
+    /// «Объёмная поверхность» and its depth (the relief strength of the normal map).
+    pub relief: bool,
+    pub depth: f32,
+    pub shiny: bool,
+    pub grain: bool,
+    pub motion: import::Motion,
     /// Picture size, read when the card opens: the card says what size the game gets.
     pub size: Option<(u32, u32)>,
     /// The picture has transparent parts.
     pub alpha: bool,
     pub error: Option<String>,
+    /// The own texture this card makes again under its name («Изменить»), not a new one.
+    pub editing: Option<String>,
+    /// A recoloured copy of this game material («Сделать свою копию»): only the colour is chosen.
+    pub copy_of: Option<String>,
+    pub tone: recolor::Tone,
+    /// Said on the card in warning colour: where a copied picture comes from when not every player has it.
+    pub note: Option<String>,
+    pub anim: CardAnim,
+    /// «Небо» from six pictures dropped together, in [`import::SKY_SIDES`] order; empty: the picture is a panorama.
+    pub sides: Vec<PathBuf>,
+}
+
+/// A picture that looks like a panorama shot all round: twice as wide as high, and big enough to be one.
+pub fn is_panorama(size: Option<(u32, u32)>) -> bool {
+    size.is_some_and(|(w, h)| w >= 1024 && h > 0 && (w as f32 / h as f32 - 2.0).abs() < 0.1)
+}
+
+/// «Одна анимация» of a card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CardAnim {
+    /// Pictures dropped together with this one, in name order: the frames after it.
+    pub frames: Vec<PathBuf>,
+    /// Their own cards while they wait as pictures of their own.
+    pub group: Vec<u64>,
+    /// Frames inside the picture itself (a GIF), known once the card has read it.
+    pub in_file: u32,
+    pub on: bool,
+    pub fps: f32,
+}
+
+/// Pace of a new animation, frames a second, and the range the card offers.
+pub const ANIM_FPS: f32 = 10.0;
+pub const ANIM_FPS_RANGE: (f32, f32) = (1.0, 30.0);
+
+impl CardAnim {
+    /// The card can be an animation: several pictures or a picture with frames.
+    pub fn offered(&self) -> bool {
+        !self.frames.is_empty() || self.in_file > 1
+    }
+
+    /// Frames the texture gets.
+    pub fn count(&self) -> usize {
+        if self.on {
+            self.in_file.max(1) as usize + self.frames.len()
+        } else {
+            1
+        }
+    }
+
+    /// What goes to the material: None for a still picture. On with one frame (a GIF not read yet) the material
+    /// learns the frames from the file itself.
+    pub fn job(&self) -> Option<import::Anim> {
+        self.on.then(|| import::Anim { fps: self.fps, frames: self.frames.clone() })
+    }
+}
+
+/// Turns «Одна анимация» of a card on or off. The pictures it takes as frames leave the list of cards waiting,
+/// and come back as cards of their own when it is turned off.
+pub fn set_anim(id: u64, on: bool) {
+    let frames = {
+        let mut s = shared();
+        let Some(c) = s.cards.iter_mut().find(|c| c.id == id) else { return };
+        if c.anim.on == on {
+            return;
+        }
+        c.anim.on = on;
+        let frames = c.anim.frames.clone();
+        if on {
+            let group = std::mem::take(&mut c.anim.group);
+            s.cards.retain(|o| !group.contains(&o.id));
+            drop(s);
+            // the first picture may be opaque and a later one not: the card offers its holes then
+            crate::bg::spawn(move || {
+                let alpha = frames.iter().any(|p| import::load_picture(p).is_ok_and(|x| x.pixels().any(|q| q.0[3] < 250)));
+                send_done(Done::FramesAlpha { id, alpha });
+            });
+            return;
+        }
+        // a remade animation's frames are its kept pictures, not cards to come back
+        if c.editing.is_some() {
+            return;
+        }
+        frames
+    };
+    let group: Vec<u64> = frames.into_iter().map(new_card).collect();
+    if let Some(c) = shared().cards.iter_mut().find(|c| c.id == id) {
+        c.anim.group = group;
+    }
 }
 
 /// Something the map uses that is nowhere: neither in the project folder nor in the game.
@@ -253,8 +350,10 @@ static DONE_TX: std::sync::LazyLock<Mutex<Option<mpsc::Sender<Done>>>> = std::sy
 static PICKED: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 
 enum Done {
-    Material { card: Card, pack: String, result: Result<Vec<String>, String>, material: String, epoch: Option<u64> },
-    CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool },
+    /// `replaces`: in «Онлайн» an own texture already sent is changed under a new name, and this old one gives way.
+    Material { card: Card, result: Result<Vec<String>, String>, noted: Result<(), String>, material: String, epoch: Option<u64>, replaces: Option<String> },
+    CardInfo { id: u64, size: Option<(u32, u32)>, alpha: bool, frames: u32, fps: Option<f32> },
+    FramesAlpha { id: u64, alpha: bool },
     Added { from: PathBuf, result: Result<library::Added, String>, last: bool },
     Exported { name: String, to: PathBuf, result: Result<u64, String> },
     Shared { name: String, to: PathBuf, result: Result<u64, String>, notes: Vec<String> },
@@ -472,6 +571,12 @@ pub fn refs(doc: &crate::doc::Doc) -> Refs {
     if let Some(d) = doc.world_key("detailmaterial").filter(|d| !d.trim().is_empty()) {
         r.materials.entry(normalize(&d)).or_default();
     }
+    // the sky's six faces go with the map when they are the editor's to pack
+    if let Some(sky) = doc.world_key("skyname").filter(|s| !s.trim().is_empty()) {
+        for suf in import::SKY_SIDES {
+            r.materials.entry(normalize(&format!("skybox/{}{suf}", sky.trim()))).or_default();
+        }
+    }
     r
 }
 
@@ -503,6 +608,9 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     }
     if let Some(i) = include {
         material_files(vfs, &i, out, depth + 1);
+    }
+    for m in import::vmt_materials(&text) {
+        material_files(vfs, &m, out, depth + 1);
     }
 }
 
@@ -702,7 +810,41 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     for (n, why) in &plan.refused {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
-    let cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
+    let mut cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
+    // six pictures named by the sides of a sky are one sky: one card for them all
+    let sides: Vec<Option<usize>> = plan.images.iter().map(|p| p.file_stem().and_then(|s| import::side_of(&s.to_string_lossy()))).collect();
+    let sky = plan.images.len() == 6 && (0..6).all(|k| sides.iter().filter(|s| **s == Some(k)).count() == 1);
+    if sky {
+        let mut ordered = vec![PathBuf::new(); 6];
+        for (p, s) in plan.images.iter().zip(&sides) {
+            ordered[s.unwrap()] = p.clone();
+        }
+        let mut s = shared();
+        let keep = s.cards.iter().find(|c| c.image == ordered[1] && cards.contains(&c.id)).map(|c| c.id);
+        s.cards.retain(|c| !cards.contains(&c.id) || Some(c.id) == keep);
+        if let Some(c) = s.cards.iter_mut().find(|c| Some(c.id) == keep) {
+            c.usage = Use::Sky;
+            c.sides = ordered;
+            // «nebo ft» is named after the sky, not its side
+            let t = c.title.clone();
+            c.title = t.rsplit_once(' ').map(|(a, _)| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(t);
+        }
+        cards.retain(|id| Some(*id) == keep);
+    }
+    // several pictures at once may be the frames of one animation: the first card offers it, in name order
+    if !sky && (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
+        let mut all = plan.images.clone();
+        all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        let mut s = shared();
+        let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
+        let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
+        if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
+            c.anim.frames = all[1..].to_vec();
+            c.anim.group = group;
+            // several pictures are several textures until asked otherwise, a GIF among them too
+            c.anim.on = false;
+        }
+    }
     if !added.is_empty() {
         crate::wlog!("ресурсы: добавлено {} файлов в {}", added.len(), root.display());
         rescan(world);
@@ -720,35 +862,291 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     Ok(json!({"added": added, "refused": plan.refused, "cards": cards}))
 }
 
+/// What a card learns from reading its picture whole.
+fn card_info(id: u64, image: &Path) -> Done {
+    match import::load_frames(image) {
+        Ok(f) => {
+            let alpha = f.frames.iter().any(|x| x.pixels().any(|p| p.0[3] < 250));
+            Done::CardInfo { id, size: Some(f.size), alpha, frames: f.frames.len() as u32, fps: f.fps }
+        }
+        Err(_) => Done::CardInfo { id, size: None, alpha: false, frames: 1, fps: None },
+    }
+}
+
 fn new_card(image: PathBuf) -> u64 {
     let stem = image.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let title = stem.replace(['_', '-'], " ").trim().to_string();
     let mut s = shared();
     s.next_card += 1;
     let id = s.next_card;
+    // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
+    // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
+    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
+    let lower = title.to_lowercase();
     let usage = if s.sticker_next {
         Use::Sticker
+    } else if is_panorama(size) || ["небо", "sky", "панорам", "panorama"].iter().any(|w| lower.contains(w)) {
+        Use::Sky
     } else if import::guess_surface(&title, Use::Wall) == "grass" {
         Use::Ground
     } else {
         Use::Wall
     };
     let surface = import::guess_surface(&title, usage).to_string();
-    // the size from the file's header at once; transparency needs every pixel, so a big photo is decoded on a
-    // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
-    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, size, alpha: false, error: None });
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new() });
     crate::bg::spawn(move || {
-        let pic = import::load_picture(&image).ok();
-        let size = pic.as_ref().map(|p| p.dimensions());
-        let alpha = pic.as_ref().is_some_and(|p| p.pixels().any(|x| x.0[3] < 250));
-        send_done(Done::CardInfo { id, size, alpha });
+        send_done(card_info(id, &image));
     });
     id
 }
 
+/// The own texture `material` is, when it can be made again: a material of «Мои текстуры».
+pub fn editable(material: &str) -> Option<library::Pack> {
+    let m = normalize(material);
+    let m = m.trim_start_matches("materials/");
+    // the name comes from a map or the control port: it must stay inside the pack
+    if m.is_empty() || m.contains(':') || m.starts_with('/') || m.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
+    library::get(library::MINE).filter(|p| p.dir.join(format!("materials/{m}.vmt")).is_file() && import::remake_source(&p.dir, &m).is_some())
+}
+
+/// [`editable`] for a button drawn every frame: the disk is looked at once per material and library state.
+pub fn can_edit(material: &str) -> bool {
+    static LAST: Mutex<Option<(String, u64, bool)>> = Mutex::new(None);
+    let rev = library::rev();
+    let mut last = LAST.lock().unwrap();
+    if let Some((m, r, yes)) = last.as_ref() {
+        if m == material && *r == rev {
+            return *yes;
+        }
+    }
+    let yes = editable(material).is_some();
+    *last = Some((material.to_string(), rev, yes));
+    yes
+}
+
+/// Opens the card of an own texture again, set as it was made.
+fn edit_own(material: &str) -> Result<Value, String> {
+    let m = normalize(material).trim_start_matches("materials/").to_string();
+    let pack = editable(&m).ok_or("Это не своя текстура: изменить можно только сделанную из картинки")?;
+    if m.starts_with("skybox/") {
+        return Err("Небо меняется целиком: перетащите картинку в окно ещё раз и выберите «Небо»".into());
+    }
+    if MAKING.lock().unwrap().contains(&m) {
+        return Err("Эта текстура ещё делается".into());
+    }
+    let note = pack.m.textures.get(&m).cloned().unwrap_or_default();
+    let look = match note.look.clone() {
+        Some(l) => l,
+        None => {
+            let vmt = std::fs::read_to_string(pack.dir.join(format!("materials/{m}.vmt"))).map_err(|e| e.to_string())?;
+            import::look_of_vmt(&vmt, &m)
+        }
+    };
+    let image = import::remake_source(&pack.dir, &m).ok_or("картинки этой текстуры нет")?;
+    let second = match look.usage {
+        Use::Ground => look.second_texture.clone().map(Second::Texture).or_else(|| import::remake_source(&pack.dir, &format!("{m}_b")).map(Second::Image)),
+        _ => None,
+    };
+    // a copy whose game picture did not come with the pack starts from its own, already turned colour
+    let from_own = look.copy_of.is_some() && import::kept_source(&pack.dir, &m).is_none();
+    let kept = import::kept_frames(&pack.dir, &m);
+    let lost = look.more.map(|n| (kept.len() as u32, n)).filter(|(k, n)| k < n);
+    let title = Some(note.title.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(&m).to_string());
+    let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
+    let id = {
+        let mut s = shared();
+        // one card per texture: asking again brings the open one forward
+        s.cards.retain(|c| c.editing.as_deref() != Some(m.as_str()));
+        s.next_card += 1;
+        let id = s.next_card;
+        s.cards.push_front(Card {
+            id,
+            image: image.clone(),
+            title,
+            usage: look.usage,
+            second,
+            surface: look.surface.clone(),
+            fit: note.fit,
+            clear: look.clear,
+            glow: look.glow,
+            relief: look.relief.is_some(),
+            depth: look.relief.unwrap_or(vtf::RELIEF_DEFAULT).clamp(*vtf::RELIEF_RANGE.start(), *vtf::RELIEF_RANGE.end()),
+            shiny: look.shiny,
+            grain: look.grain,
+            motion: look.motion,
+            size,
+            alpha: false,
+            error: None,
+            editing: Some(m.clone()),
+            copy_of: look.copy_of.clone(),
+            tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
+            sides: Vec::new(),
+            anim: CardAnim { frames: kept.clone(), group: Vec::new(), in_file: 1, on: look.fps.is_some(), fps: look.fps.unwrap_or(ANIM_FPS) },
+            note: if from_own {
+                Some("Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string())
+            } else {
+                lost.map(|(k, n)| format!("Из {n} кадров анимации после первого в наборе осталось {k}: «Сохранить» сделает её из оставшихся"))
+            },
+        });
+        id
+    };
+    crate::bg::spawn(move || {
+        send_done(card_info(id, &image));
+    });
+    Ok(json!({"card": id, "material": m}))
+}
+
+/// What a card was set to, kept with the texture.
+fn look_of_card(card: &Card) -> import::Look {
+    import::Look {
+        usage: card.usage,
+        surface: card.surface.clone(),
+        clear: card.clear,
+        glow: card.glow,
+        relief: card.relief.then_some(card.depth),
+        shiny: card.shiny,
+        grain: card.grain,
+        motion: card.motion,
+        fps: card.anim.job().map(|a| a.fps),
+        more: card.anim.job().map(|a| a.frames.len() as u32),
+        second_texture: match &card.second {
+            Some(Second::Texture(t)) => Some(t.clone()),
+            _ => None,
+        },
+        copy_of: card.copy_of.clone(),
+        tone: card.copy_of.as_ref().map(|_| card.tone),
+    }
+}
+
+/// «Сделать свою копию»: a card for a game material, its picture taken out of the game files.
+fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
+    let m = normalize(material).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    if m.is_empty() || m.split('/').any(|c| c.is_empty() || c == "..") {
+        return Err("нет такой текстуры".into());
+    }
+    if editable(&m).is_some() {
+        return Err("Это уже своя текстура — её можно изменить".into());
+    }
+    let (_, params) = crate::material::expanded(&vfs, &m).ok_or("Такой текстуры нет ни в игре, ни в карте")?;
+    let get = |k: &str| params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|s| s.trim().to_string());
+    let base = get("$basetexture").filter(|b| !b.is_empty()).ok_or("У этой текстуры нет картинки, которую можно перекрасить")?;
+    let vtf_rel = crate::material::vtf_path(&base);
+    let bytes = vfs.read(&vtf_rel).ok_or("картинки этой текстуры нет в файлах игры")?;
+    // a folder per card: «a/b_c» and «a_b/c» never share a file, and the card shows the plain name
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let all = std::env::temp_dir().join(format!("rh_copies_{}", std::process::id()));
+    // pictures of copy cards closed or made since: nothing reads them any more (while a texture is being made its
+    // card is off the list, so nothing goes then)
+    {
+        let s = shared();
+        let busy = !MAKING.lock().unwrap().is_empty();
+        for e in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            if !busy && !s.cards.iter().any(|c| c.image.starts_with(e.path())) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let dir = all.join(nanos.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let image = dir.join(format!("{}.vtf", m.rsplit('/').next().unwrap_or(&m)));
+    std::fs::write(&image, &bytes).map_err(|e| format!("{}: {e}", image.display()))?;
+    // a game not every Garry's Mod player owns: the map carries the copy, but the picture is that game's
+    let note = match vfs.source_of(&vtf_rel) {
+        Some(crate::vfs::Origin::Own { from, .. }) => Some(format!("Картинка взята из «{from}»: у игроков без этого её нет, копия упакуется в карту. Она принадлежит авторам «{from}» — для своей карты на сервере это обычно не мешает.")),
+        _ => None,
+    };
+    let short = m.rsplit('/').next().unwrap_or(&m).to_string();
+    let size = crate::texture::vtf_size(&bytes);
+    let id = {
+        let mut s = shared();
+        s.cards.retain(|c| c.copy_of.as_deref() != Some(m.as_str()) || c.editing.is_some());
+        s.next_card += 1;
+        let id = s.next_card;
+        s.cards.push_front(Card {
+            id,
+            image: image.clone(),
+            title: format!("{short} своя"),
+            usage: Use::Wall,
+            second: None,
+            surface: get("$surfaceprop").unwrap_or_else(|| "rock".into()).to_ascii_lowercase(),
+            fit: false,
+            clear: Clear::None,
+            glow: false,
+            relief: false,
+            depth: vtf::RELIEF_DEFAULT,
+            shiny: false,
+            grain: false,
+            motion: import::Motion::Still,
+            size,
+            alpha: false,
+            error: None,
+            editing: None,
+            copy_of: Some(m.clone()),
+            tone: recolor::Tone::default(),
+            note,
+            anim: CardAnim::default(),
+            sides: Vec::new(),
+        });
+        id
+    };
+    Ok(json!({"card": id, "copy_of": m}))
+}
+
+/// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
+fn redraw_material(world: &mut World, m: &str) {
+    use crate::render::WfMaterial;
+    let copy_key = format!("{m}{}", crate::assets::MODEL_COPY);
+    let (old, old_copy) = {
+        let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
+        let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
+        lib.tex.retain(|k, _| !own.iter().any(|o| crate::scene::tex_file(k) == o));
+        (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
+    };
+    if old.is_none() || world.get_resource::<crate::brushes::Brushes>().is_none() {
+        return;
+    }
+    // blocks first: they know which chunks show it
+    crate::brushes::material_arrived(world, m);
+    // everything else drawn with the old look (stickers, model parts) takes the new one
+    let new = world.resource::<crate::assets::Lib>().mats.get(m).cloned();
+    let new_copy = old_copy.map(|_| world.resource_scope(|w, mut mats: Mut<Assets<WfMaterial>>| w.resource_mut::<crate::assets::Lib>().model_mat(m, &mut mats)));
+    // models placed later take their skins from the cache
+    if let (Some(old_copy), Some(n)) = (old_copy, &new_copy) {
+        for rt in world.resource_mut::<crate::assets::Lib>().models.values_mut() {
+            for h in rt.parts.iter_mut().flat_map(|p| p.2.iter_mut()) {
+                if h.id() == old_copy {
+                    *h = n.clone();
+                }
+            }
+        }
+    }
+    let mut q = world.query::<&mut MeshMaterial3d<WfMaterial>>();
+    for mut h in q.iter_mut(world) {
+        if Some(h.0.id()) == old {
+            if let Some(n) = &new {
+                h.0 = n.clone();
+            }
+        } else if old_copy.is_some() && Some(h.0.id()) == old_copy {
+            if let Some(n) = &new_copy {
+                h.0 = n.clone();
+            }
+        }
+    }
+}
+
 /// Materials whose files a worker is writing now.
 static MAKING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The sky last asked for and the map's sky at that moment. A sky that finishes later than a newer one, or after the
+/// sky was changed by hand, is made but not put on the map.
+static SKY_ASKED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+
+fn map_sky(world: &World) -> Option<String> {
+    world.get_resource::<Editor>().and_then(|ed| ed.doc.world_key("skyname").map(|s| s.to_string()))
+}
 
 /// A material name not taken yet in the project, the library, the game, the pack folder itself (it may be switched
 /// off) or by a card still being made.
@@ -757,15 +1155,127 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let mut m = base.clone();
     let mut k = 2;
     let making = MAKING.lock().unwrap();
-    let taken = |m: &str| {
+    // a material also writes its relief map and the ground's second picture beside it: «kamen» must not
+    // overwrite a texture named «kamen_normal», nor «kamen_b» the second picture of «kamen»
+    const PARTS: [&str; 3] = ["", "_normal", "_b"];
+    let used = |m: &str| {
         let (vmt, vtf) = (format!("materials/{m}.vmt"), format!("materials/{m}.vtf"));
-        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists() || making.contains(m)
+        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists()
+    };
+    let taken = |m: &str| {
+        PARTS.iter().any(|p| used(&format!("{m}{p}")))
+            // and the other way: «kamen_normal» is where «kamen» puts its relief once it gets one
+            || PARTS[1..].iter().any(|p| m.strip_suffix(p).is_some_and(|b| used(b)))
+            || making.iter().any(|x| PARTS.iter().any(|p| *x == format!("{m}{p}") || m == format!("{x}{p}")))
     };
     while taken(&m) {
         m = format!("{base}_{k}");
         k += 1;
     }
     m
+}
+
+/// A sky name not taken yet: the engine reads `skybox/<name>ft` and the other five, flat in that folder.
+fn free_sky(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
+    let base = format!("skybox/{}_{}", own.replace('/', "_"), import::slug(title));
+    let making = MAKING.lock().unwrap();
+    let taken = |m: &str| {
+        making.contains(m)
+            || import::SKY_SIDES.iter().any(|s| {
+                ["vmt", "vtf"].iter().any(|e| {
+                    let f = format!("materials/{m}{s}.{e}");
+                    vfs.exists(&f) || dir.join(&f).exists()
+                })
+            })
+    };
+    let mut m = base.clone();
+    let mut k = 2;
+    while taken(&m) {
+        m = format!("{base}_{k}");
+        k += 1;
+    }
+    m
+}
+
+/// Writes an own water into «Мои текстуры»: a new one, or `editing` again in place. `picture` is a new ripple
+/// picture; without one an own water keeps the ripples it has. Returns the surface material.
+pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option<&Path>, editing: Option<&str>) -> Result<String, String> {
+    let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
+    let (shader, top) = crate::material::as_written(&vfs, &look.from).ok_or_else(|| format!("нет воды {} в файлах игры", look.from))?;
+    if !shader.eq_ignore_ascii_case("water") {
+        return Err(format!("{} — не вода игры", look.from));
+    }
+    let bottom_name = top.iter().rev().find(|n| n.key.eq_ignore_ascii_case("$bottommaterial")).and_then(|n| n.str()).map(|s| s.trim().to_string()).ok_or("у этой воды игры нет вида снизу")?;
+    let (bshader, bottom) = crate::material::as_written(&vfs, &bottom_name).ok_or_else(|| format!("нет {bottom_name} в файлах игры"))?;
+    // what vbsp and the shader need of the two: without them the water is no water, or shows its top from below
+    let flag = |p: &[crate::kv::Node], k: &str| p.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str()).map(|v| v.trim().to_string());
+    if flag(&top, "%compilewater").as_deref() != Some("1") || flag(&top, "$abovewater").as_deref() != Some("1") || flag(&bottom, "$abovewater").as_deref() != Some("0") || !bshader.eq_ignore_ascii_case("water") {
+        return Err(format!("из воды {} своя не делается: выберите другой вид воды игры", look.from));
+    }
+    let (pack, folder) = library::ensure_mine()?;
+    if !pack.m.on {
+        return Err("набор «Мои текстуры» выключен — включите его в «Ресурсы»".into());
+    }
+    // working together, a water already sent is made anew under a free name: the server keeps a path for good
+    let (editing, was) = if crate::collab::client::shared() { (None, editing) } else { (editing, None) };
+    // the old ripples as mounted: a water that came from the server has them in that pack, not in «Мои текстуры»
+    let old_normal = was.and_then(|w| vfs.read(&format!("materials/{}.vtf", ownwater::Names::of(w).normal)));
+    // the name is chosen under the pack's hold: two windows never take the same new water
+    let held = library::lock(&pack.dir)?;
+    let top_name = match editing.filter(|m| pack.dir.join(format!("materials/{m}.vmt")).is_file()) {
+        Some(m) => m.to_string(),
+        None => {
+            let used = |m: &str| ["", "_beneath", "_normal"].iter().any(|p| ["vmt", "vtf"].iter().any(|e| {
+                let f = format!("materials/{m}{p}.{e}");
+                vfs.exists(&f) || pack.dir.join(&f).exists()
+            }));
+            let base = format!("{folder}/water_svoya");
+            let mut m = base.clone();
+            let mut k = 2;
+            while used(&m) {
+                m = format!("{base}_{k}");
+                k += 1;
+            }
+            m
+        }
+    };
+    let names = ownwater::Names::of(&top_name);
+    let normal_rel = format!("materials/{}.vtf", names.normal);
+    if look.picture && picture.is_none() && !pack.dir.join(&normal_rel).is_file() && old_normal.is_none() {
+        return Err("выберите картинку ряби".into());
+    }
+    let normal = match picture.filter(|_| look.picture) {
+        Some(p) => Some((vtf::encode_normal(&import::load_picture(p)?, vtf::RELIEF_DEFAULT).bytes, std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?, import::source_rel(&names.normal, p))),
+        None => None,
+    };
+    let (top_text, bottom_text) = ownwater::make((&shader, &top), (&bshader, &bottom), look, &names);
+    {
+        let write = |rel: &str, bytes: &[u8]| {
+            let p = pack.dir.join(rel);
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::write(&p, bytes).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        if let Some((nbytes, src, src_rel)) = &normal {
+            write(&normal_rel, nbytes)?;
+            write(src_rel, src)?;
+        } else if let (true, Some(old)) = (look.picture, &old_normal) {
+            write(&normal_rel, old)?;
+        } else if !look.picture {
+            // back to the game's ripples: the own picture is no longer named by the water
+            let _ = std::fs::remove_file(pack.dir.join(&normal_rel));
+        }
+        write(&format!("materials/{}.vmt", names.bottom), bottom_text.as_bytes())?;
+        write(&format!("materials/{top_name}.vmt"), top_text.as_bytes())?;
+        library::note_held(&pack.dir, &top_name, library::TexNote { title: "Своя вода".into(), ..Default::default() })?;
+    }
+    drop(held);
+    remount(world);
+    for m in [&names.top, &names.bottom] {
+        redraw_material(world, m);
+    }
+    Ok(top_name)
 }
 
 /// Makes the material of the first card on a worker thread.
@@ -786,6 +1296,10 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
             s.cards[k].error = Some("Для земли выберите вторую картинку — с ней первая будет смешиваться".into());
             return Err("для земли нужна вторая картинка".into());
         }
+        if c.editing.as_ref().is_some_and(|m| MAKING.lock().unwrap().contains(m)) {
+            s.cards[k].error = Some("Эта текстура ещё делается".into());
+            return Err("эта текстура ещё делается".into());
+        }
         s.cards.remove(k);
         s.busy += 1;
         c
@@ -802,16 +1316,68 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         }
     };
     let own = if card.usage == Use::Sticker { format!("overlays/{folder}") } else { folder };
-    let material = free_material(&vfs, &pack.dir, &own, &card.title);
+    // the server keeps a file under one path for good: an own texture changed while working together is made
+    // anew under a free name, and the map takes it in place of the old one
+    let mut card = card;
+    let replaces = if crate::collab::client::shared() { card.editing.take() } else { None };
+    let material = match &card.editing {
+        Some(m) => m.clone(),
+        None if card.usage == Use::Sky => free_sky(&vfs, &pack.dir, &own, &card.title),
+        None => free_material(&vfs, &pack.dir, &own, &card.title),
+    };
     MAKING.lock().unwrap().insert(material.clone());
+    if card.usage == Use::Sky {
+        *SKY_ASKED.lock().unwrap() = Some((material.clone(), map_sky(world)));
+    }
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow };
+    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, sides: card.sides.clone(), anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)), copy: None };
+    let mut job = job;
+    if card.copy_of.is_some() && card.editing.is_some() {
+        // a copy made before keeps its own material text: the game it came from may be switched off since
+        job.copy = Some(import::CopyJob { vmt: None, tone: card.tone });
+    } else if let Some(was) = replaces.as_ref().filter(|_| card.copy_of.is_some()) {
+        // the same, under its new name: the copy's text with the new picture
+        let Some((shader, params)) = crate::material::as_written(&vfs, was) else {
+            MAKING.lock().unwrap().remove(&material);
+            let mut s = shared();
+            s.busy -= 1;
+            let e = format!("нет текстуры {was}");
+            s.cards.push_front(Card { error: Some(e.clone()), editing: replaces.clone(), ..card });
+            return Err(e);
+        };
+        job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
+    } else if let Some(stock) = &card.copy_of {
+        // the original as the game reads it now, every line but its picture kept
+        let Some((shader, params)) = crate::material::as_written(&vfs, stock) else {
+            MAKING.lock().unwrap().remove(&material);
+            let mut s = shared();
+            s.busy -= 1;
+            let e = format!("текстуры {stock} больше нет в игре");
+            s.cards.push_front(Card { error: Some(e.clone()), ..card });
+            return Err(e);
+        };
+        job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
+    }
     let root = pack.dir.clone();
-    let id = pack.id.clone();
+    let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
     crate::bg::spawn(move || {
-        let result = import::make_material(&root, &job);
-        send_done(Done::Material { card, pack: id, result, material: job.material, epoch });
+        // files and their note in pack.json under one hold: two editors saving the same texture never mix them
+        let (result, noted) = match library::lock(&root) {
+            Ok(_held) => {
+                let result = if card.editing.is_some() { import::remake_held(&root, &job) } else { import::make_held(&root, &job) };
+                let noted = match &result {
+                    Ok(files) => {
+                        let m = if job.usage == Use::Sky { job.material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
+                        library::note_held(&root, &m, note)
+                    }
+                    Err(_) => Ok(()),
+                };
+                (result, noted)
+            }
+            Err(e) => (Err(e), Ok(())),
+        };
+        send_done(Done::Material { card, result, noted, material: job.material, epoch, replaces });
     });
     Ok(json!({"material": material, "busy": true}))
 }
@@ -829,18 +1395,42 @@ fn finished(world: &mut World) {
     let got: Vec<Done> = DONE.lock().unwrap().as_ref().map(|r| r.try_iter().collect()).unwrap_or_default();
     for d in got {
         match d {
-            Done::Material { card, pack, result, material, epoch } => {
+            Done::Material { card, result, noted, material, epoch, replaces } => {
                 shared().busy -= 1;
                 MAKING.lock().unwrap().remove(&material);
                 match result {
                     Ok(files) => {
-                        let m = files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string();
+                        // a sky is six materials named after it
+                        let m = if card.usage == Use::Sky { material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
-                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall };
-                        if let Err(e) = library::set_texture(&pack, &m, note).and_then(|_| library::recount(&pack).map(|_| ())) {
+                        if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
                         }
                         remount(world);
+                        let files: Vec<String> = files.into_iter().filter(|f| f.starts_with("materials/")).collect();
+                        if let Some(old) = &replaces {
+                            let same_map = crate::collab::client::active(world) && world.get_resource::<Editor>().map(|e| e.doc.epoch) == epoch;
+                            let swapped = if same_map { swap_material(world, old, &m, card.usage == Use::Sky) } else { Ok(0) };
+                            let said = match swapped {
+                                Ok(_) if !same_map => "карта с тех пор сменилась, на ней ничего не тронуто".to_string(),
+                                Ok(0) => "на этой карте её нигде нет".to_string(),
+                                Ok(n) => format!("на карте заменена в {n} местах (отменить — {})", crate::cmds::fill("{key:edit.undo}")),
+                                Err(e) => format!("на карте не заменилась: {e}"),
+                            };
+                            shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
+                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена и, раз карта общая, сохранена под новым именем: {said}", card.title));
+                            continue;
+                        }
+                        if card.editing.is_some() {
+                            redraw_material(world, &m);
+                            shared().last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» изменена", card.title)] });
+                            let tail = match noted {
+                                Ok(()) => "везде, где она лежит".to_string(),
+                                Err(e) => format!("но её настройки не записались ({e}): в следующий раз карточка откроется по самой текстуре"),
+                            };
+                            world.resource_mut::<Actions>().last_ui = Some(format!("Текстура «{}» изменена — {tail}", card.title));
+                            continue;
+                        }
                         let mut s = shared();
                         s.last = Some(Outcome { added: files, refused: vec![], notes: vec![format!("Текстура «{}» готова", card.title)] });
                         drop(s);
@@ -851,7 +1441,9 @@ fn finished(world: &mut World) {
                     Err(e) => {
                         crate::wlog!("ресурсы: материал из {} не сделан: {e}", card.image.display());
                         let mut s = shared();
-                        s.cards.push_front(Card { error: Some(e), ..card });
+                        // tried again, it is still an edit of the old one
+                        let editing = replaces.or(card.editing.clone());
+                        s.cards.push_front(Card { error: Some(e), editing, ..card });
                     }
                 }
             }
@@ -904,12 +1496,27 @@ fn finished(world: &mut World) {
                 });
                 shared().lib_last = Some(text);
             }
-            Done::CardInfo { id, size, alpha } => {
+            Done::FramesAlpha { id, alpha } => {
+                let mut s = shared();
+                if let Some(c) = s.cards.iter_mut().find(|c| c.id == id && c.anim.on) {
+                    c.alpha |= alpha;
+                    if alpha && c.clear == Clear::None && c.editing.is_none() {
+                        c.clear = Clear::Cut;
+                    }
+                }
+            }
+            Done::CardInfo { id, size, alpha, frames, fps } => {
                 let mut s = shared();
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                     c.size = size.or(c.size);
                     c.alpha = alpha;
-                    if alpha && c.clear == Clear::None {
+                    c.anim.in_file = frames;
+                    // a GIF plays at its own pace; a card opened again keeps what was chosen
+                    if let (Some(f), None) = (fps, &c.editing) {
+                        c.anim.fps = f;
+                    }
+                    // a card opened again keeps what was chosen, «Не нужны» too
+                    if alpha && c.clear == Clear::None && c.editing.is_none() {
                         c.clear = Clear::Cut;
                     }
                 }
@@ -1187,10 +1794,112 @@ fn used_packs(packs: &[library::Pack], u: &Usage, named: &BTreeSet<String>, old:
     used
 }
 
+/// A material name as `refs` keys it: `materials/x.vmt`, `X` and `x` are one.
+fn material_key(v: &str) -> String {
+    normalize(v).trim_start_matches("materials/").trim_end_matches(".vmt").to_string()
+}
+
+/// `"key" "value"` of one VMF line, spacing and a trailing comment allowed.
+fn vmf_pair(l: &str) -> Option<(&str, &str)> {
+    let l = l.trim().strip_prefix('"')?;
+    let (k, rest) = l.split_once('"')?;
+    let rest = rest.trim_start().strip_prefix('"')?;
+    let (v, tail) = rest.split_once('"')?;
+    let tail = tail.trim();
+    (tail.is_empty() || tail.starts_with("//")).then_some((k, v))
+}
+
+/// A solid's text with every face painted `old` (a [`material_key`]) painted `new`; None when no face is. Only the
+/// value changes: indentation, what follows it and each line's own ending stay as written.
+fn swap_in_solid(text: &str, old: &str, new: &str) -> Option<String> {
+    let mut any = false;
+    let out = text
+        .split_inclusive('\n')
+        .map(|l| {
+            let Some((k, v)) = vmf_pair(l).filter(|(k, v)| k.eq_ignore_ascii_case("material") && material_key(v) == old) else { return l.to_string() };
+            // the value is the second quoted string, after the key
+            let key = l.find(&format!("\"{k}\"")).map(|i| i + k.len() + 2);
+            let Some(at) = key.and_then(|s| l[s..].find(&format!("\"{v}\"")).map(|i| s + i)) else { return l.to_string() };
+            any = true;
+            format!("{}\"{new}\"{}", &l[..at], &l[at + v.len() + 2..])
+        })
+        .collect();
+    any.then_some(out)
+}
+
+/// Every face, overlay, decal and model part of the open map painted with `old` takes `new`, as one step that
+/// undoes; for a sky, the map's sky name. Returns how many brushes, entities and skies changed.
+fn swap_material(world: &mut World, old: &str, new: &str, sky: bool) -> Result<usize, String> {
+    if sky {
+        let (old, new) = (old.trim_start_matches("skybox/"), new.trim_start_matches("skybox/"));
+        if !world.get_resource::<Editor>().and_then(|e| e.doc.world_key("skyname")).is_some_and(|s| s.trim().eq_ignore_ascii_case(old)) {
+            return Ok(0);
+        }
+        return crate::editor::apply_world_key(world, "Своё небо", "skyname", new.to_string()).map(|_| 1);
+    }
+    let Some(ed) = world.get_resource::<Editor>() else { return Ok(0) };
+    let old = material_key(old);
+    let mut solids = Vec::new();
+    for (id, owner) in ed.doc.solids() {
+        let Some(text) = ed.doc.solid(id) else { continue };
+        if let Some(swapped) = swap_in_solid(text, &old, new) {
+            solids.push((id, Some(swapped), owner.clone()));
+        }
+    }
+    let mut ents: Vec<(u64, Option<crate::doc::Ent>)> = Vec::new();
+    for (id, e) in ed.doc.points() {
+        let mut changed = e.clone();
+        let mut any = false;
+        for (k, v) in changed.kv.iter_mut() {
+            let lk = k.to_ascii_lowercase();
+            if ["texture", "material", "detailmaterial"].contains(&lk.as_str()) && material_key(v) == old {
+                *v = new.to_string();
+                any = true;
+            } else if lk.starts_with("rh_mat") {
+                // a model part's swap: "<the model's material>><the one put on it>"
+                if let Some((from, to)) = v.split_once('>') {
+                    if material_key(to.trim()) == old {
+                        *v = format!("{from}>{new}");
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            ents.push((id, Some(changed)));
+        }
+    }
+    let n = solids.len() + ents.len();
+    if n > 0 {
+        crate::editor::apply_mixed_stroke(world, "Своя текстура", ents, solids, None)?;
+    }
+    Ok(n)
+}
+
 /// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
 fn after_made(world: &mut World, card: &Card, material: &str) -> String {
     match card.usage {
         Use::Ground => "она в «Красить» у земли".into(),
+        Use::Sky => {
+            let name = material.trim_start_matches("skybox/").to_string();
+            if let Some(mut w) = world.get_resource_mut::<crate::world::WorldUi>() {
+                w.skies = None;
+            }
+            let latest = SKY_ASKED.lock().unwrap().as_ref().is_some_and(|(m, was)| m == material && *was == map_sky(world));
+            if !latest {
+                return "небо карты не менялось: выбрать его — «Мир» → «Сменить небо…»".to_string();
+            }
+            if !library::get(library::MINE).is_some_and(|p| p.m.on) {
+                return "набор «Мои текстуры» выключен — включите его в «Ресурсы», тогда небо можно выбрать в «Мир»".to_string();
+            }
+            // seen at once, as a sky picked in «Мир», even where the flat view had the sky off
+            crate::env::show_weather(world);
+            match crate::editor::apply_world_key(world, "Своё небо", "skyname", name) {
+                Ok(_) => crate::cmds::fill("это теперь небо карты, в игре — после сборки (отменить — {key:edit.undo})"),
+                Err(e) => format!("небо карты не сменилось: {e}"),
+            }
+        }
+        Use::Sticker if crate::collab::client::shared() => "она в «Мои текстуры»; наклейки при совместной работе не кладутся — положите её, когда карта будет только у вас".into(),
         Use::Sticker => {
             if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
                 u.decal.material = material.to_string();
@@ -1267,7 +1976,10 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
             start_add(packs);
             shared().packs_open = true;
         }
-        if !rest.is_empty() {
+        // pictures become the map's own textures: not a viewer's to make
+        if !rest.is_empty() && crate::collab::client::viewer(world) {
+            crate::collab::client::viewer_refusal(world);
+        } else if !rest.is_empty() {
             if let Err(e) = import(world, rest) {
                 world.resource_mut::<Actions>().last_ui = Some(e);
             }
@@ -1318,7 +2030,10 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
         s.needs_for = map_key;
     }
     if let Some(p) = PICKED.lock().unwrap().take() {
-        if !p.is_empty() {
+        // the dialog may outlive the right to change the map: made a viewer meanwhile
+        if !p.is_empty() && crate::collab::client::viewer(world) {
+            crate::collab::client::viewer_refusal(world);
+        } else if !p.is_empty() {
             if let Err(e) = import(world, p) {
                 world.resource_mut::<Actions>().last_ui = Some(e);
             }
@@ -1402,6 +2117,23 @@ pub enum AssetsReq {
         clear: Option<Clear>,
         #[serde(default)]
         glow: Option<bool>,
+        #[serde(default)]
+        relief: Option<bool>,
+        #[serde(default)]
+        depth: Option<f32>,
+        #[serde(default)]
+        shiny: Option<bool>,
+        #[serde(default)]
+        grain: Option<bool>,
+        #[serde(default)]
+        motion: Option<import::Motion>,
+        #[serde(default)]
+        tone: Option<recolor::Tone>,
+        /// «Одна анимация»
+        #[serde(default)]
+        anim: Option<bool>,
+        #[serde(default)]
+        fps: Option<f32>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -1484,6 +2216,11 @@ pub enum AssetsReq {
         #[serde(default)]
         id: Option<u64>,
     },
+    /// The card of an own texture of «Мои текстуры» opened again, set as it was made; «Сохранить» makes it anew
+    /// under the same name.
+    EditOwn { material: String },
+    /// «Сделать свою копию» of a game material.
+    CopyStock { material: String },
     Cancel {
         #[serde(default)]
         id: Option<u64>,
@@ -1517,7 +2254,7 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "size": c.size, "alpha": c.alpha, "error": c.error})
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
         })
         .collect();
     json!({
@@ -1552,7 +2289,16 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps } => {
+            if let Some(on) = anim {
+                let k = match id {
+                    Some(id) => Some(id),
+                    None => shared().cards.front().map(|c| c.id),
+                };
+                if let Some(k) = k {
+                    set_anim(k, on);
+                }
+            }
             let mut s = shared();
             let c = match id {
                 Some(id) => s.cards.iter_mut().find(|c| c.id == id),
@@ -1562,7 +2308,8 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(t) = title {
                 c.title = t;
             }
-            if let Some(u) = usage {
+            // what a made texture is for stays: a wall becoming a sticker is a new texture
+            if let (Some(u), None) = (usage, &c.editing) {
                 c.usage = u;
             }
             if let Some(x) = surface {
@@ -1586,11 +2333,34 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(g) = glow {
                 c.glow = g;
             }
+            if let Some(r) = relief {
+                c.relief = r;
+            }
+            if let Some(d) = depth {
+                c.depth = d.clamp(*vtf::RELIEF_RANGE.start(), *vtf::RELIEF_RANGE.end());
+            }
+            if let Some(x) = shiny {
+                c.shiny = x;
+            }
+            if let Some(x) = grain {
+                c.grain = x;
+            }
+            if let Some(x) = motion {
+                c.motion = x;
+            }
+            if let Some(x) = tone {
+                c.tone = x;
+            }
+            if let Some(x) = fps {
+                c.anim.fps = x.clamp(ANIM_FPS_RANGE.0, ANIM_FPS_RANGE.1);
+            }
             c.error = None;
             drop(s);
             Ok(state_json())
         }
         AssetsReq::Create { id } => create(world, id),
+        AssetsReq::EditOwn { material } => edit_own(&material),
+        AssetsReq::CopyStock { material } => copy_stock(world, &material),
         AssetsReq::PackWorkshop { on } => {
             let label = if on { "Вложить модели мастерской" } else { "Не вкладывать модели мастерской" };
             crate::editor::apply_world_key_stroke(world, label, workshop::KEY, (!on).then(|| "0".to_string()), None)?;
@@ -1834,7 +2604,7 @@ pub fn starter_windows(world: &mut World) -> Result<Vec<(String, &'static str, b
     let fresh = made.iter().any(|(m, k)| library::note_of(m).is_none_or(|n| n.title != k.title));
     if fresh {
         for (m, k) in &made {
-            library::set_texture(&pack.id, m, library::TexNote { title: k.title.into(), fit: false })?;
+            library::set_texture(&pack.id, m, library::TexNote { title: k.title.into(), fit: false, ..Default::default() })?;
         }
         library::recount(&pack.id)?;
         remount(world);
@@ -1849,7 +2619,7 @@ pub fn starter_colors(world: &mut World) -> Result<Vec<(String, &'static str)>, 
     let fresh = made.iter().any(|(m, p)| library::note_of(m).is_none_or(|n| n.title != p.title));
     if fresh {
         for (m, p) in &made {
-            library::set_texture(&pack.id, m, library::TexNote { title: p.title.into(), fit: false })?;
+            library::set_texture(&pack.id, m, library::TexNote { title: p.title.into(), fit: false, ..Default::default() })?;
         }
         library::recount(&pack.id)?;
         remount(world);
@@ -1863,7 +2633,7 @@ pub fn own_color(world: &mut World, rgb: [u8; 3]) -> Result<String, String> {
     let m = colors::ensure_own(&pack.dir, &folder, rgb)?;
     if library::note_of(&m).is_none() {
         let title = format!("Цвет #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-        library::set_texture(&pack.id, &m, library::TexNote { title, fit: false })?;
+        library::set_texture(&pack.id, &m, library::TexNote { title, fit: false, ..Default::default() })?;
         library::recount(&pack.id)?;
         remount(world);
     }
@@ -1894,6 +2664,23 @@ pub fn packs_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_line_is_read_whatever_its_spacing_and_case() {
+        assert_eq!(vmf_pair("\t\t\t\"material\" \"MyTex/Plain\""), Some(("material", "MyTex/Plain")));
+        assert_eq!(vmf_pair("\"Material\"\t\"a/b\"  // note"), Some(("Material", "a/b")));
+        assert_eq!(vmf_pair("\"material\" \"a/b\" extra"), None);
+        assert_eq!(vmf_pair("material a/b"), None);
+        assert_eq!(material_key("materials/MyTex/Plain.vmt"), material_key("mytex/plain"));
+    }
+
+    #[test]
+    fn a_swap_changes_only_the_faces_of_that_material_and_keeps_the_text_around() {
+        let solid = "solid\r\n{\r\n\tside\r\n\t{\r\n\t\t\"material\" \"MYTEX/PLAIN\"\r\n\t}\n\tside\n\t{\n\t\t\"Material\"  \"mytex/plain\" // top\n\t\t\"material2\" \"mytex/plain\"\n\t}\n\tside\n\t{\n\t\t\"material\" \"mytex/plain_2b\"\n\t}\n}\n";
+        let out = swap_in_solid(solid, &material_key("mytex/plain"), "mytex/plain_2").unwrap();
+        assert_eq!(out, solid.replacen("\"MYTEX/PLAIN\"", "\"mytex/plain_2\"", 1).replacen("\"Material\"  \"mytex/plain\" // top", "\"Material\"  \"mytex/plain_2\" // top", 1));
+        assert!(swap_in_solid(solid, &material_key("other/x"), "y").is_none());
+    }
 
     #[test]
     fn a_material_put_on_a_model_part_is_named_by_the_map() {

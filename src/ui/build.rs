@@ -328,7 +328,7 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, b: &mut BuildUi, f: &mut FaceUi, v
         ui.set_width(ui.available_width());
         prop::title(ui, "Строить");
         let kinds = [
-            (Icon::BuildRoom, Kind::House.name(), "Готовый дом: размер и комнаты на выбор, потом всё правится"),
+            (Icon::BuildHouse, Kind::House.name(), "Готовый дом: размер и комнаты на выбор, потом всё правится"),
             (Icon::BuildWall, Kind::Wall.name(), "{mouse:drag} по земле — стена; {mouse:left} по точкам — цепочка стен"),
             (Icon::BuildRoom, Kind::Room.name(), "Зажмите {mouse:left} и протяните прямоугольник — появятся четыре стены, пол и потолок"),
             (Icon::BuildFloor, Kind::Floor.name(), "{mouse:left} внутри стен — пол на всю комнату; {mouse:drag} — прямоугольник"),

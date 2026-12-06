@@ -32,7 +32,7 @@ def blob(head, n, seed):
     return head + hashlib.shake_256(seed.encode()).digest(n)
 
 
-L.init('content_fit')
+L.init('content_fit', editors=1)
 S.SB = L.W
 F = S.Folder('server', S.vmf([S.lamp(10, '0 0 64', 'fonar')]), map_name='dvor', content={'file': 8})
 F.start()

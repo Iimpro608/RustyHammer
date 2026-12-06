@@ -287,6 +287,34 @@ def new_map(e, name):
     return (s and s.get('file')), None
 
 
+def drop_map():
+    """A floor and one oil drum high above it."""
+    from assetslib import box, WALL
+    d = f'{W}/maps/drop_{TAG}'
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    vmf = ('versioninfo\n{\n\t"editorversion" "400"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
+           'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
+           + box(-512, -512, -16, 1024, 1024, 0, WALL, 2) + '}\n'
+           'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 0 0"\n\t"origin" "0 0 8"\n}\n'
+           'entity\n{\n\t"id" "900"\n\t"classname" "prop_physics"\n\t"model" "models/props_c17/oildrum001.mdl"\n\t"angles" "0 0 0"\n'
+           '\t"spawnflags" "0"\n\t"origin" "256 256 4000"\n}\n')
+    p = f'{d}/drop.vmf'
+    open(p, 'w', newline='\r\n').write(vmf)
+    return p
+
+
+def vmf_origins(path):
+    """id -> origin of every entity in a VMF file."""
+    import re
+    out = {}
+    for m in re.finditer(r'entity\s*\{\s*"id"\s*"(\d+)"(.*?)\n\}', open(path, encoding='utf-8').read(), re.S):
+        o = re.search(r'"origin"\s*"([^"]*)"', m.group(2))
+        if o:
+            out[int(m.group(1))] = o.group(1)
+    return out
+
+
 FIT = []
 
 
@@ -432,7 +460,8 @@ def main():
         check(bool(f), f'a map is opened ({err})')
         check(until(lambda: 'license:warn' in e.rects(), 10), 'the quiet note about the internet shows near the end')
         fit(e, 'warn')
-        l = until(lambda: (lambda l: l if not l.get('open') else None)(e.lic()), 220) or {}
+        # `open` goes out the second the permit ends; the key screen takes over on the next frame
+        l = until(lambda: (lambda l: l if not l.get('open') and l.get('why') else None)(e.lic()), 220) or {}
         check(l.get('lapsed') is True and l.get('why') == 'expired', f'the permit ran out with the map open ({l.get("why")}, lapsed {l.get("lapsed")})')
         st = e.call(cmd='status')
         check(bool(st.get('file')) and on_screen(e)[1].get('license:save'), 'the map stays open and «Сохранить карту» is offered')
@@ -459,6 +488,36 @@ def main():
         l = until(lambda: (lambda l: l if l.get('open') else None)(e.lic()), 30) or {}
         check(l.get('open') is True and bool(e.call(cmd='status').get('file')), 'the key checked again: work goes on with the same map')
         e.quit()
+
+        # 6b. things falling when access ends: the fall is not written into the map
+        keys.stop()
+        vmf = drop_map()
+        permit = json.loads(keys.cmd('key', 'permit', key, me, '90'))
+        json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
+        e = Ed(pc, [vmf])
+        loaded = until(lambda: (lambda s: s if s.get('loaded') and s.get('file') else None)(e.call(cmd='status')), 120)
+        lic = e.lic()
+        check(bool(loaded) and lic.get('open') is True, 'a map with a drum high up is open on a short permit')
+        if loaded and lic.get('until'):
+            # start the fall a moment before the permit ends; the copies are made while access holds
+            while time.time() < lic['until'] - 1.5:
+                time.sleep(0.1)
+            r = e.try_call(cmd='drop', op='scatter', ids=[900], count=20, radius=60.0, seed=3)
+            check(r.get('started') is True, f'the pile starts falling just before the end ({str(r)[:120]})')
+            l = until(lambda: (lambda l: l if l.get('lapsed') else None)(e.lic()), 30) or {}
+            falling = e.call(cmd='drop', op='status').get('active')
+            check(l.get('lapsed') is True and falling is True, f'access ends while the pile still falls (falling: {falling})')
+            last = until(lambda: (lambda s: s.get('last') if not s.get('active') and s.get('last') else None)(e.call(cmd='drop', op='status')), 60) or {}
+            check('доступ' in str(last.get('error') or ''), f'the fall is refused, not written ({str(last.get("error"))[:80]})')
+            t0 = os.path.getmtime(vmf)
+            time.sleep(1.1)
+            e.click('license:save')
+            until(lambda: os.path.getmtime(vmf) > t0, 20)
+            props = {i: o for i, o in vmf_origins(vmf).items() if i != 100}
+            low = [i for i, o in props.items() if float(o.split()[2]) < 3000]
+            check(len(props) > 1 and not low, f'the saved map has the drum and its {len(props) - 1} copies up where they were when access ended (fallen: {low[:5]})')
+        e.quit()
+        keys.start()
 
         # 7. revoked: the renewal at the next start takes access away
         keys.cmd('key', 'revoke', key)
@@ -519,6 +578,38 @@ def main():
             e.click('license:check')
             check(until(lambda: os.path.basename(e.call(cmd='status').get('file') or '') == os.path.basename(maps[0]), 120), 'and opens once the key is checked')
             e.quit()
+
+        # 11. a shared-editing room run without a window closes, with the map saved, when the permit ends
+        keys.stop()
+        serve_map = drop_map()
+        permit = json.loads(keys.cmd('key', 'permit', spare, me, '45'))
+        json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
+        env = dict(os.environ)
+        env.pop('WF_DATA_DIR', None)
+        env.update({'LOCALAPPDATA': pc + '/lad', 'WF_BACKUP_DIR': pc + '/backups'})
+        err = f'{pc}/serve.err'
+        t0 = os.path.getmtime(serve_map)
+        sp = subprocess.Popen([pc + '/program/rusty-hammer.exe', '--serve', serve_map, '--port', str(free(range(42460, 42480))), '--bind', '127.0.0.1',
+                               '--code', 'KQ7M3X', '--autosave', '600'], env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=open(err, 'w', encoding='utf-8'), creationflags=0x4000)
+        try:
+            up = until(lambda: 'слушаю' in open(err, encoding='utf-8', errors='replace').read() or sp.poll() is not None, 60)
+            check(bool(up) and sp.poll() is None, 'a room starts on a valid permit')
+            code = None
+            try:
+                code = sp.wait(120)
+            except subprocess.TimeoutExpired:
+                pass
+            text = open(err, encoding='utf-8', errors='replace').read()
+            check(code is not None and 'доступ к редактору закончился' in text, f'when the permit ends the room closes by itself (exit {code})')
+            check(code == 0 and 'не сохранена' not in text, f'and its map is saved as it closes (file rewritten: {os.path.getmtime(serve_map) > t0})')
+        finally:
+            if sp.poll() is None:
+                sp.kill()
+                sp.wait(30)
+        sp2 = subprocess.run([pc + '/program/rusty-hammer.exe', '--serve', serve_map, '--port', '42479', '--bind', '127.0.0.1'], env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        check(sp2.returncode != 0 and 'нет доступа' in sp2.stderr.decode('utf-8', 'replace'), 'and a new room does not start once it has ended')
     finally:
         keys.stop()
     print('FAILS:', len(FAILS))

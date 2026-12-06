@@ -904,7 +904,13 @@ fn poll_loader(world: &mut World) {
         (l.started, l.first)
     };
     let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
-    // access may have ended while the map was loading
+    // access may have ended while the map was loading; the map still open stays the one that can be saved
+    if !license::ok() && world.get_resource::<editor::Editor>().is_some() {
+        wlog!("загрузка отброшена: нет доступа");
+        loaded.error = None;
+        *world.resource_mut::<Loaded>() = loaded;
+        return;
+    }
     let r = if license::ok() { r } else { Err(anyhow::anyhow!("нет доступа: ключ не проверен")) };
     let scene = match r {
         Ok(s) => s,

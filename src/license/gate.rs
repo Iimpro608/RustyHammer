@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -48,9 +48,26 @@ static CHANGE: AtomicBool = AtomicBool::new(false);
 static ABOUT: Mutex<Option<(String, u64)>> = Mutex::new(None);
 static PENDING: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// The end of the permit in force: past it nothing more is done, before the frame that notices it.
+static UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The same end on the process's own steady clock (ms from [`START`]): turning the computer's clock back
+/// while the editor runs does not stretch it.
+static STEADY_UNTIL: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<Instant> = OnceLock::new();
+
+fn steady_ms() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 pub fn ok() -> bool {
     // the unit tests drive the editor's systems without a key server; a test binary is never shipped
-    cfg!(test) || OPEN.load(Ordering::Relaxed)
+    cfg!(test)
+        || (OPEN.load(Ordering::Relaxed) && now() < UNTIL.load(Ordering::Relaxed) && steady_ms() < STEADY_UNTIL.load(Ordering::Relaxed))
+}
+
+/// Access has not been taken away yet, though its time may just have run out.
+fn held() -> bool {
+    OPEN.load(Ordering::Relaxed)
 }
 
 pub fn may_save() -> bool {
@@ -245,6 +262,9 @@ fn evaluate(st: &Stored, now: u64) -> Result<core::Permit, Why> {
 }
 
 fn set_open(p: Option<&core::Permit>, key: &str) {
+    let until = p.map_or(0, |p| p.until.min(p.key_until.unwrap_or(u64::MAX)));
+    UNTIL.store(until, Ordering::Relaxed);
+    STEADY_UNTIL.store(steady_ms().saturating_add(until.saturating_sub(now()).saturating_mul(1000)), Ordering::Relaxed);
     OPEN.store(p.is_some(), Ordering::Relaxed);
     if p.is_some() {
         LAPSED.store(false, Ordering::Relaxed);
@@ -268,6 +288,55 @@ pub fn require_cli(what: &str) {
         let text = if why == Why::Fresh { "Ключ доступа не введён: запустите редактор с окном и введите ключ.".to_string() } else { why_text(&why) };
         eprintln!("{what}: нет доступа. {text}");
         std::process::exit(3);
+    }
+}
+
+/// For a shared-editing server run without a window (`--serve`): [`ok`] follows the permit from here on.
+/// A thread renews it on the editor's schedule (at once, then every 3 h), so a room left running keeps the
+/// same 32 hours as an editor would, and a revoked key closes it at the next renewal.
+pub fn serve_watch() {
+    std::thread::spawn(|| {
+        loop {
+            let wait = match serve_renew() {
+                Some(true) => RENEW_EVERY,
+                Some(false) => return,
+                None => RETRY,
+            };
+            std::thread::sleep(wait);
+        }
+    });
+}
+
+/// One renewal for `--serve`: Some(true) renewed, Some(false) refused for good, None no answer.
+fn serve_renew() -> Option<bool> {
+    let st = Stored::load();
+    let dev = device()?;
+    if st.key.is_empty() {
+        return Some(false);
+    }
+    let a = talk(&st.server(), &st.fp(), &Ask { key: st.key.clone(), device: dev.to_string(), version: version() }).ok()?;
+    let t = now();
+    // read again: the editor may have changed the file while the server was asked
+    let mut st = Stored::load();
+    if a.ok {
+        let (text, sig) = (a.permit?, a.sig?);
+        let p = core::check(&public(), &text, &sig, dev, t, st.seen).ok()?;
+        st.permit = text;
+        st.sig = sig;
+        st.checked = t;
+        st.seen = st.seen.max(t);
+        st.save();
+        set_open(Some(&p), &st.key);
+        Some(true)
+    } else if matches!(a.code.as_deref(), Some(core::code::UNKNOWN | core::code::REVOKED | core::code::EXPIRED | core::code::DEVICES)) {
+        st.permit.clear();
+        st.sig.clear();
+        st.checked = t;
+        st.save();
+        set_open(None, &st.key);
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -433,7 +502,7 @@ impl LicenseUi {
 
 /// Access ends: with a map open it may still be saved, nothing else; without one only this screen is left.
 fn lose(world: &mut World, why: Why) {
-    let had = ok();
+    let had = held();
     let map = crate::app::has_map(world);
     OPEN.store(false, Ordering::Relaxed);
     if had {
@@ -441,7 +510,7 @@ fn lose(world: &mut World, why: Why) {
     }
     LAPSED.store(map && LAPSED_MAP.lock().unwrap().is_some(), Ordering::Relaxed);
     // a shared room goes on without this editor: its edits and saves are not this map's any more
-    if had && crate::collab::client::active(world) {
+    if had && world.contains_resource::<crate::collab::client::Collab>() {
         let _ = crate::collab::client::request(world, crate::collab::client::CollabReq::Leave);
     }
     if had && world.get_resource_mut::<crate::collab::room::Room>().is_some_and(|mut r| r.end_hosting()) {
@@ -468,7 +537,7 @@ fn take(world: &mut World, a: &Answer, key: &str) -> Result<(), Why> {
     let seen = world.resource::<LicenseUi>().st.seen;
     match core::check(&public(), text, sig, dev, t, seen) {
         Ok(p) => {
-            let was_down = !ok();
+            let was_down = !held();
             let mut g = world.resource_mut::<LicenseUi>();
             g.st.key = key.to_string();
             g.st.permit = text.clone();
@@ -539,7 +608,7 @@ fn tick(world: &mut World) {
                 match r {
                     Ok(a) if a.ok => {
                         if let Err(w) = take(world, &a, &key) {
-                            if ok() {
+                            if held() {
                                 lose(world, w);
                             } else {
                                 world.resource_mut::<LicenseUi>().why = Some(w);
@@ -556,7 +625,7 @@ fn tick(world: &mut World) {
                             g.st.checked = now();
                             g.st.save();
                         }
-                        if ok() || !LAPSED.load(Ordering::Relaxed) {
+                        if held() || !LAPSED.load(Ordering::Relaxed) {
                             lose(world, why);
                         } else {
                             world.resource_mut::<LicenseUi>().why = Some(why);
@@ -573,11 +642,13 @@ fn tick(world: &mut World) {
     }
     let (due_check, due_renew, has_key, busy) = {
         let g = world.resource::<LicenseUi>();
-        (g.last_check.elapsed() >= RECHECK, Instant::now() >= g.next_renew, !g.st.key.is_empty(), g.busy.is_some())
+        // the permit's end is watched every frame: nothing gets done in the seconds after it
+        let ended = held() && ABOUT.lock().unwrap().as_ref().is_some_and(|a| now() >= a.1);
+        (ended || g.last_check.elapsed() >= RECHECK, Instant::now() >= g.next_renew, !g.st.key.is_empty(), g.busy.is_some())
     };
     if due_check {
         world.resource_mut::<LicenseUi>().last_check = Instant::now();
-        if ok() {
+        if held() {
             let t = now();
             let st = world.resource::<LicenseUi>().st.clone();
             match evaluate(&st, t) {
@@ -594,7 +665,7 @@ fn tick(world: &mut World) {
     // renewal: while working, and on a closed screen for a stored key whose permit only ran out in time
     let quiet = {
         let g = world.resource::<LicenseUi>();
-        ok() || matches!(g.why, Some(Why::Lapse(Lapse::Expired | Lapse::ClockBack)))
+        held() || matches!(g.why, Some(Why::Lapse(Lapse::Expired | Lapse::ClockBack)))
     };
     if due_renew && has_key && !busy && quiet && device().is_some() {
         let mut g = world.resource_mut::<LicenseUi>();

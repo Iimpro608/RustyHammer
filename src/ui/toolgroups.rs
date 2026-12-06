@@ -554,8 +554,9 @@ pub fn row(ctx: &egui::Context, g: &mut Groups, set: &IconSet, tool: &Tool, mode
     // the pointer on the tile opens it already: a press there has to know it folds when the pointer goes
     g.folded = folds.map(|_| open);
     let folded = folds.filter(|_| !peek);
+    // folded to the line the held tool went into: «Своя форма» shows as «Проём / вырез», lit
     let shown: Vec<&ToolDef> = match folded {
-        Some(h) => vec![h],
+        Some(h) => vec![def(merged(h.id)).unwrap_or(h)],
         None => shown,
     };
     let mut items: Vec<Item> = Vec::new();

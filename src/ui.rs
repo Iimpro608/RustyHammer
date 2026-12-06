@@ -1231,9 +1231,10 @@ fn kept_keys(u: &UiState) -> Vec<KeyCode> {
     if u.tool == Tool::Terrain && u.terrain.brush == crate::sculpt::Brush::Trail && !u.terrain.path_pts.is_empty() {
         v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
     }
-    // the outline being clicked takes Enter (close it) and Backspace (take the last point back)
+    // the outline being clicked takes Enter (close it), Backspace and Delete (take the last point back, never the
+    // block or the thing picked before)
     if u.tool == Tool::ShapeCut && !u.shape.points.is_empty() {
-        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace]);
+        v.extend([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Backspace, KeyCode::Delete]);
     }
     // a sketch put down: Enter cuts it; Delete and Backspace take the point under the mouse, never the block
     if u.tool == Tool::ShapeCut && u.shape.placed() {
@@ -1288,7 +1289,7 @@ fn keep_key(u: &mut UiState, code: KeyCode, shift: bool, view: &ViewState) {
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::ShapeCut => u.shape.enter = true,
         KeyCode::Enter | KeyCode::NumpadEnter if u.tool == Tool::Cutout => u.cut.enter = true,
         KeyCode::Backspace if u.tool == Tool::ShapeCut => u.shape.pop = true,
-        KeyCode::Delete if u.tool == Tool::ShapeCut && u.shape.placed() => u.shape.pop = true,
+        KeyCode::Delete if u.tool == Tool::ShapeCut && (u.shape.placed() || !u.shape.points.is_empty()) => u.shape.pop = true,
         KeyCode::Enter | KeyCode::NumpadEnter if rope::placing(u) => u.rope.enter = true,
         KeyCode::Backspace if rope::placing(u) => u.rope.pop = true,
         KeyCode::Delete if matches!(u.area_tool, Some(Some(_))) => u.area_delete = true,
@@ -3751,13 +3752,19 @@ fn ui_system(
         let room = ui.available_height();
         // the plants card scrolls by itself
         let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
-        // under «Свойства» only the selection's short card follows, and it keeps much less; with nothing picked
-        // the options (the ruler's measurements, a cut's buttons) get the whole panel
+        // room is kept for what follows the options: the catalogue under «Вещи», the world's settings under «Мир»,
+        // the selection's short card under «Свойства»; with nothing picked there the options (the ruler's
+        // measurements, a cut's buttons) get the whole panel
         let card_under = has_sel || brush_view.is_some_and(|v| v.count > 0);
-        let below = if u.tab == Tab::Browser { 400.0 } else if card_under { 160.0 } else { 0.0 };
-        // with nothing under them the options still scroll once they are taller than the panel
-        let open_end = u.tab == Tab::Browser || card_under;
-        let bottom = if short { ui.cursor().top() + (room - below).max(120.0) } else if open_end { f32::INFINITY } else { ui.max_rect().bottom() };
+        let below = match u.tab {
+            Tab::Browser => 400.0,
+            Tab::World => 160.0,
+            _ if card_under => 160.0,
+            _ => 0.0,
+        };
+        // a tall window lays a selection's card out as it always was; otherwise the options scroll once they reach
+        // the room kept below them
+        let bottom = if !short && card_under { f32::INFINITY } else { ui.cursor().top() + (room - below).max(120.0) };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();

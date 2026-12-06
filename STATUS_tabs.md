@@ -227,7 +227,13 @@ Open (known, not fixed here):
       looked at; `tabs_room` (8) and `tabs_two` (19) ALL OK both modes; `tabs_start_fit` Russian / English 1.0 / 1.25
       ALL OK. `text_fit` Russian and English 1.0 / 1.25 ALL OK on acfb2c6 (the build before the two map-change lines).
       No lost video device. Logs and frames: `scratchpad/tabs/keep/r6`.
-- Seen, not tabs: at 1.25 in «Простой» the weather offer still stands at the view's right edge half way down, not
+- [x] round 7 (06.12): merged `batch-next2` 004b526 (0.9.2, lesson «Назад» fix a2912a5, access keys behind
+      `licensed`) — 9446413, one conflict in `ui.rs` (`pub(crate) mod start` with `mod tabstrip`).
+      `cargo test --workspace --release` 857 ok / 0 failed. On 9446413, 1280×800, scale from WF_SCALE only (the
+      settings keep ui_scale 1.0): «Простой» 1.25 and «Полный» 1.0 — `tabs_gestures` (24), `tabs_drag` (9),
+      `tabs_state` (20), `tabs_column` (9) ALL OK; `tabs_room` (8), `tabs_two` (19) ALL OK; `tabs_start_fit` Russian /
+      English 1.25 ALL OK; `text_fit` Russian / English 1.0 / 1.25 ALL OK; `ux_lesson_back` 1.25 «Простой» ALL OK (37).
+      No lost video device. Logs: `scratchpad/tabs/keep/r7`.- Seen, not tabs: at 1.25 in «Простой» the weather offer still stands at the view's right edge half way down, not
   top right, and the road panel covers its switch row (`keep/r6/offer_125_s_road.png`, `offer_125_s_start.png`;
   rects in `offer_125_s.txt`), on ce54d5d with e461aca.
 Next, in order:

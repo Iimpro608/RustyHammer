@@ -1594,9 +1594,17 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 c.refuse(text.into());
                 return;
             }
-            if build != proto::build() {
-                let place = if mode == Mode::Accounts { "на сервере" } else { "у хозяина" };
-                c.note(format!("{place} другая сборка ({build}, у вас {}): править можно, но лучше одинаковые", proto::build()));
+            // builds of one version differ only in their stamp (a server built on its own machine has none):
+            // a newcomer is told only when the version itself differs
+            let theirs = build.split_whitespace().next().unwrap_or("");
+            let mine = env!("CARGO_PKG_VERSION");
+            if theirs != mine {
+                let text = if mode == Mode::Accounts {
+                    format!("На сервере версия {theirs}, у вас {mine}. Работать вместе можно, но лучше, когда версии одинаковые.")
+                } else {
+                    format!("У хозяина комнаты версия {theirs}, у вас {mine}. Работать вместе можно, но лучше, когда версии одинаковые.")
+                };
+                c.note(text);
             }
             let resume = (c.doc_epoch.is_some() && !c.line.is_empty()).then(|| proto::Resume { line: c.line.clone(), seq: c.seq });
             let proof = if mode == Mode::Code { proto::proof(&nonce, &c.code) } else { String::new() };

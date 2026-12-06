@@ -1611,7 +1611,9 @@ pub fn forget_material(world: &mut World, material: &str) {
 /// False when the game has no such material.
 pub fn ensure_material(world: &mut World, material: &str) -> bool {
     let n = crate::vfs::normalize(material);
-    if world.resource::<Brushes>().ctx.known.contains(&n) {
+    // no brushes drawn yet (a map still opening): nothing to make usable
+    let Some(b) = world.get_resource::<Brushes>() else { return false };
+    if b.ctx.known.contains(&n) {
         return true;
     }
     let (vfs, have_m, have_t) = {

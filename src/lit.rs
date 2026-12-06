@@ -1089,8 +1089,11 @@ fn start_sky(world: &mut World) {
         use rayon::prelude::*;
         let t0 = std::time::Instant::now();
         let count = |c: f32| ((hi.x - lo.x) / c).ceil().max(1.0) * ((hi.z - lo.z) / c).ceil().max(1.0);
-        // a map too big for the cap: cells as big as the cap needs
-        let cell = if count(SKY_CELL) <= SKY_MAX_CELLS { SKY_CELL } else { ((hi.x - lo.x).max(1.0) * (hi.z - lo.z).max(1.0) / SKY_MAX_CELLS).sqrt().ceil() + 1.0 };
+        // a map too big for the cap: cells doubled until it fits
+        let mut cell = SKY_CELL;
+        while count(cell) > SKY_MAX_CELLS {
+            cell *= 2.0;
+        }
         let w = ((hi.x - lo.x) / cell).ceil().max(1.0) as usize;
         let h = ((hi.z - lo.z) / cell).ceil().max(1.0) as usize;
         // props by cell column, coarse
@@ -1118,7 +1121,7 @@ fn start_sky(world: &mut World) {
                 if let Some(first) = bvh.ray(o, Vec3::NEG_Y, span) {
                     let mut prev = first;
                     let mut at = first.t;
-                    for _ in 0..6 {
+                    for _ in 0..8 {
                         let Some(h) = bvh.ray(o + Vec3::NEG_Y * (at + 0.01), Vec3::NEG_Y, span - at - 0.01) else { break };
                         let t = at + 0.01 + h.t;
                         if prev.along != first.along && h.along == first.along && t - at >= UNDER_AIR {

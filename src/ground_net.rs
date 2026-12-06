@@ -389,10 +389,14 @@ pub fn check(c: &Cells) -> Result<(), String> {
             }
         }
     }
-    // "[x y z shift] scale": five finite numbers
+    // "[x y z shift] scale", any spaces around the numbers, as the engine reads it
     let axis = |v: &str| {
-        let n: Vec<Option<f64>> = v.replace(['[', ']'], " ").split_whitespace().map(|x| x.parse::<f64>().ok().filter(|f| f.is_finite() && f.abs() <= 1.0e6)).collect();
-        v.trim_start().starts_with('[') && n.len() == 5 && n.iter().all(Option::is_some)
+        let finite = |s: &str, n: usize| {
+            let w: Vec<&str> = s.split_whitespace().collect();
+            w.len() == n && w.iter().all(|x| x.parse::<f64>().is_ok_and(f64::is_finite))
+        };
+        let Some(rest) = v.trim_start().strip_prefix('[') else { return false };
+        rest.split_once(']').is_some_and(|(inner, scale)| finite(inner, 4) && finite(scale, 1))
     };
     for s in &c.sides {
         if s.material.as_deref().is_some_and(|m| !plain(m)) || s.axes.iter().any(|(k, v)| !matches!(k.as_str(), "uaxis" | "vaxis") || !plain(v) || !axis(v)) {
@@ -479,6 +483,22 @@ mod tests {
         assert!(diff(plain, plain).is_none());
         let mine: BTreeSet<Spot> = a.spots();
         assert!(a.without(&mine).is_empty());
+    }
+
+    #[test]
+    fn texture_axes_are_read_as_the_engine_reads_them() {
+        let before = DISP.replace("\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n", "\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n");
+        let at = |v: &str| {
+            let (_, mut a) = diff(&before, &before.replace("[1 0 0 0] 0.25", "[1 0 0 0] 0.5")).unwrap();
+            a.sides[0].axes.insert("uaxis".into(), v.into());
+            check(&a)
+        };
+        for ok in ["[1 0 0 0] 0.25", "[ 1 0 0 0 ] 0.25", "[1  0\t0 -0]   0.25 ", "[0.956305 0.292372 0 -0.888] 0.25", "[1 0 0 1e-005] 0.25", "[0 1 0 4096000] 4"] {
+            assert!(at(ok).is_ok(), "{ok}");
+        }
+        for bad in ["[nan 0 0 0] 1e400", "[1 0 0] 0.25", "1 0 0 0 0.25", "[1 0 0 0]", "[1 0 0 0] 0.25 2", "[1 0 0 0 0.25"] {
+            assert!(at(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -30,6 +30,42 @@ pub enum GameReq {
         #[serde(default)]
         text: Option<String>,
     },
+    /// A mirror hung on the wall at `at`, facing `normal` (Source); `w` × `h` units, else the usual size.
+    Mirror {
+        at: [f64; 3],
+        normal: [f64; 3],
+        #[serde(default)]
+        w: Option<f64>,
+        #[serde(default)]
+        h: Option<f64>,
+    },
+    /// The mirror of `brush` made `w` × `h`, its middle where it was.
+    MirrorSize { brush: u64, w: f64, h: f64 },
+    /// Every mirror on the map and what its card warns of.
+    Mirrors,
+    /// A screen hung on the wall at `at`, facing `normal`; `w` units wide, else the usual size.
+    Screen {
+        at: [f64; 3],
+        normal: [f64; 3],
+        #[serde(default)]
+        w: Option<f64>,
+    },
+    /// The camera of `brush`'s screen where a click on a surface at `at` with outward `normal` puts it.
+    ScreenCamera { brush: u64, at: [f64; 3], normal: [f64; 3] },
+    /// The camera moved to the view.
+    CameraHere { camera: u64 },
+    /// The view moved to the camera.
+    CameraLook { camera: u64 },
+    /// The tool waits for a click where the camera of `brush`'s screen goes.
+    ScreenAskCamera { brush: u64 },
+    CameraFov { camera: u64, fov: f64 },
+    ScreenSize { brush: u64, w: f64 },
+    ScreenMaterial { brush: u64, material: String },
+    /// Every other screen shows the camera of `brush`'s screen.
+    ScreenOneCamera { brush: u64 },
+    ScreenSelect { brush: u64 },
+    /// Every screen and camera, and what the screen cards warn of.
+    Screens,
     /// The game's descriptions of a class (keys, choices, flags) or, with `query`, the classes found.
     Fgd {
         #[serde(default)]
@@ -42,6 +78,20 @@ pub enum GameReq {
 pub fn action(world: &mut World, r: GameReq) -> ActionResult {
     match r {
         GameReq::Zone { kind, class, lo, hi, yaw, text } => zone(world, kind.as_deref(), class.as_deref(), lo, hi, yaw.unwrap_or(0.0), text),
+        GameReq::Mirror { at, normal, w, h } => crate::mirror::place(world, at, normal, w, h),
+        GameReq::MirrorSize { brush, w, h } => crate::mirror::resize(world, brush, w, h),
+        GameReq::Mirrors => Ok(crate::mirror::info(world)),
+        GameReq::Screen { at, normal, w } => crate::screen::place(world, at, normal, w),
+        GameReq::ScreenCamera { brush, at, normal } => crate::screen::place_camera(world, brush, at, normal),
+        GameReq::CameraHere { camera } => crate::screen::camera_here(world, camera),
+        GameReq::CameraLook { camera } => crate::screen::look(world, camera),
+        GameReq::ScreenAskCamera { brush } => crate::screen::ask_camera(world, brush),
+        GameReq::CameraFov { camera, fov } => crate::screen::fov(world, camera, fov),
+        GameReq::ScreenSize { brush, w } => crate::screen::resize(world, brush, w),
+        GameReq::ScreenMaterial { brush, material } => crate::screen::set_look(world, brush, &material),
+        GameReq::ScreenOneCamera { brush } => crate::screen::one_camera(world, brush),
+        GameReq::ScreenSelect { brush } => crate::screen::select_screen(world, brush),
+        GameReq::Screens => Ok(crate::screen::info(world)),
         GameReq::Fgd { class, query } => {
             let f = crate::fgd::current().ok_or("описания игровых объектов не прочитаны: нет папки игры")?;
             if let Some(c) = class {

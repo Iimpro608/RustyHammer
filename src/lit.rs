@@ -510,6 +510,18 @@ fn bar(
         (Some(prev), Some(row)) if short && at.x + prev.width() > room.max.x => egui::pos2(row.min.x.max(room.min.x + 4.0), row.max.y + 4.0),
         _ => at,
     };
+    // beside or under a row low in a small view it would cover the middle of the view, where the work is aimed
+    // and clicked: it stands above the row, or in the top right corner of the view when there is no room above
+    let at = match (prev, row) {
+        (Some(prev), Some(row)) if egui::Rect::from_min_size(at, prev.size()).contains(room.center()) => {
+            if row.min.y - 4.0 - prev.height() >= room.min.y + 4.0 {
+                egui::pos2(at.x, row.min.y - 4.0 - prev.height())
+            } else {
+                egui::pos2(room.max.x - 4.0 - prev.width(), room.min.y + 4.0)
+            }
+        }
+        _ => at,
+    };
     // a bar wider than the view starts at its left edge, not past it
     let at = egui::pos2(at.x.max(room.min.x + 4.0), at.y);
     egui::Area::new(bar_id)

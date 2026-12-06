@@ -93,6 +93,9 @@ def shot(name):
 
 def tap(name, frames=6):
     r = until(lambda: e.mark(name), 4)
+    # marks are not clipped: a row under «ещё ниже» has a rect, and a click on it lands on the fold
+    if r is not None and e.mark('build:view'):
+        r = e.reach(name) or r
     if e.check(r is not None, f'{name} is on the screen'):
         e.click(centre(r), frames=frames)
     return r

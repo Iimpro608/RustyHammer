@@ -10,6 +10,7 @@ and at the end in the file the server saved:
 - A and B sculpt the same piece of ground at once, apart and on the same spot: nothing is refused, both keep their
   work, both maps agree;
 - A's Ctrl+Z takes back A's stroke only, in B too; Ctrl+Y brings it back;
+- A and B hold strokes on overlapping ground for seconds at once, then A undoes: same maps, B's stroke whole;
 - B made a viewer cannot sculpt: nothing reaches A, B's own map stays as the server's;
 - B loses the link, sculpts meanwhile, comes back: A has B's stroke;
 - the server is killed and started again: the ground is as before in both;
@@ -17,7 +18,7 @@ and at the end in the file the server saved:
 
     python -I scripts/checks/collab_ground.py [scale]     (WF_COLLAB_EXE: the editor, RH_SERVER_EXE: the server)
 """
-import glob, json, os, re, subprocess, sys, time
+import glob, json, os, re, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault('WF_WINDOW', '1280x800')
@@ -194,6 +195,7 @@ PA, PB = (-40, 768), (560, 768)   # A and B at once, apart, one piece of ground 
 PS = (1280, -256)     # both at once on the same spot
 R = (-1280, 1280)     # B while cut off
 T = (-1280, -256)     # A's own texture
+U, V = (256, -1280), (676, -1280)   # held together: brushes of 256 overlap, each centre outside the other
 CAM = lambda p: ([p[0], p[1] - 700, 650], [40, 90])  # noqa: E731
 
 h0 = {}
@@ -212,7 +214,7 @@ try:
     check(sa and sb and sb.get('role') == 'editor', f'A and B are on the server ({sa and sa.get("role")}, {sb and sb.get("role")})')
     check(same(A, B, timeout=20), 'both start from the same map')
     A.shot('0_joined')
-    pts = [P, Q, PA, PB, PS, R, T]
+    pts = [P, Q, PA, PB, PS, R, T, U, V]
     h0.update(zip(pts, heights(B, pts)))
 
     # ---------------------------------------------------------------- A raises, B sees the same heights
@@ -356,6 +358,39 @@ try:
     check(until('A\'s stroke again in B', lambda: heights(B, [PA])[0] > h0[PA] + 4, 15) is not None, 'Ctrl+Y in A raises it in B again')
     A.ctrl('Y')
     check(A.quiet(10) and same(A, B), 'after the redo both maps agree')
+
+    # ---------------------------------------------------------------- held together for seconds, then A's undo
+    # A and B raise overlapping ground at the same time, each stroke held about three seconds (several batches
+    # each); then A takes its stroke back: both maps agree, B's stroke is whole, A's centre is back
+    for ed, p in ((A, U), (B, V)):
+        take(ed, 'tool:Лепить')
+        ed.click('terrain:brush:raise')
+        look(ed, CAM(U))
+    hold = lambda ed, p: drag(screen(ed, p), 100, 2)[:3] + [s for k in range(100) for s in ({'move': [screen(ed, p)[0] + 2 * (k % 6), screen(ed, p)[1]]}, {'sleep': 30})] + [{'release': 'left'}]  # noqa: E731
+    steps = {A: hold(A, U), B: hold(B, V)}
+    runs = [threading.Thread(target=lambda e=e: e.call(cmd='input', steps=steps[e])) for e in (A, B)]
+    for t in runs:
+        t.start()
+    for t in runs:
+        t.join()
+    A.settle(10)
+    B.settle(10)
+    check(A.quiet(15) and B.quiet(15) and same(A, B, timeout=20), 'held together on overlapping ground: both maps agree')
+    held = heights(B, [U, V])
+    check(held[0] > h0[U] + 4 and held[1] > h0[V] + 4, f'both strokes are in ({h0[U]} -> {held[0]}, {h0[V]} -> {held[1]})')
+    for ed in (A, B):
+        ed.key('Escape')
+        ed.call(cmd='tool', name='select')
+        ed.settle(4)
+    A.inp({'move': view_mid(A)}, frames=2)
+    A.ctrl('Z')
+    back = until('A\'s held stroke undone in B', lambda: (lambda h: abs(h[0] - h0[U]) < 0.5 and h)(heights(B, [U, V])), 15)
+    check(bool(back), f'A\'s Ctrl+Z takes its held stroke back in B ({back})')
+    check(A.quiet(10) and same(A, B, timeout=20), 'after that undo both maps agree')
+    hv = heights(A, [V])[0]
+    check(abs(hv - held[1]) < 0.01, f'B\'s stroke is whole ({held[1]} -> {hv})')
+    A.shot('4b_a_undo_after_held')
+    B.shot('4b_b_after_a_undo')
 
     # ---------------------------------------------------------------- a viewer cannot sculpt
     r = adm.admin({'a': 'set_role', 'user': 'Боря', 'role': 'viewer'})

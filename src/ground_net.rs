@@ -340,6 +340,30 @@ pub fn holds(text: &str, c: &Cells) -> bool {
     apply(text, c).is_ok_and(|t| t == text)
 }
 
+/// The places of `before` where `text` holds another value: what has changed there since.
+fn moved_from(text: &str, c: &Cells) -> Result<BTreeSet<Spot>, String> {
+    let put = apply(text, c)?;
+    Ok(diff(text, &put).map(|(_, a)| a.spots()).unwrap_or_default())
+}
+
+/// A change made over an older text of the brush, laid on `text` as it is now: only the places that still hold
+/// the change's `before` value go in. Returns those cells and how many places someone else changed meanwhile
+/// (neither the `before` nor the `after` value there); a brush of another make-up gives nothing and every place.
+pub fn rebase(text: &str, before: &Cells, after: &Cells) -> (Cells, usize) {
+    let (Ok(not_before), Ok(not_after)) = (moved_from(text, before), moved_from(text, after)) else {
+        return (Cells { frame: after.frame.clone(), sides: Vec::new() }, after.count());
+    };
+    let lost = not_before.intersection(&not_after).count();
+    (after.without(&not_before), lost)
+}
+
+/// The cells of `after` as a change of `text`: what `text` has at those places before, what goes there after,
+/// both left out where the value is already there.
+pub fn against(text: &str, after: &Cells) -> Result<(Cells, Cells), String> {
+    let put = apply(text, after)?;
+    Ok(diff(text, &put).unwrap_or_else(|| (Cells { frame: after.frame.clone(), sides: Vec::new() }, Cells { frame: after.frame.clone(), sides: Vec::new() })))
+}
+
 /// Numbers that can be written into a map: finite, not absurd; names and materials one plain word.
 pub fn check(c: &Cells) -> Result<(), String> {
     let plain = |s: &str| !s.is_empty() && s.len() <= 256 && !s.contains(['"', '\n', '\r', '\0', '{', '}']);
@@ -349,8 +373,29 @@ pub fn check(c: &Cells) -> Result<(), String> {
     if c.sides.len() > 1024 || c.count() > MAX_CELLS {
         return Err("рельеф: слишком большое изменение".into());
     }
+    // every side and block once, every number once, nothing empty: one change has one value per place
+    let mut sides = BTreeSet::new();
+    if c.sides.is_empty() {
+        return Err("рельеф: составлен с ошибкой".into());
+    }
     for s in &c.sides {
-        if s.material.as_deref().is_some_and(|m| !plain(m)) || s.axes.iter().any(|(k, v)| !matches!(k.as_str(), "uaxis" | "vaxis") || !plain(v)) {
+        if !sides.insert(s.side) || (s.material.is_none() && s.axes.is_empty() && s.rows.is_empty()) || s.rows.values().any(Vec::is_empty) {
+            return Err("рельеф: составлен с ошибкой".into());
+        }
+        for cells in s.rows.values() {
+            let mut at = BTreeSet::new();
+            if !cells.iter().all(|(r, k, _)| at.insert((*r, *k))) {
+                return Err("рельеф: составлен с ошибкой".into());
+            }
+        }
+    }
+    // "[x y z shift] scale": five finite numbers
+    let axis = |v: &str| {
+        let n: Vec<Option<f64>> = v.replace(['[', ']'], " ").split_whitespace().map(|x| x.parse::<f64>().ok().filter(|f| f.is_finite() && f.abs() <= 1.0e6)).collect();
+        v.trim_start().starts_with('[') && n.len() == 5 && n.iter().all(Option::is_some)
+    };
+    for s in &c.sides {
+        if s.material.as_deref().is_some_and(|m| !plain(m)) || s.axes.iter().any(|(k, v)| !matches!(k.as_str(), "uaxis" | "vaxis") || !plain(v) || !axis(v)) {
             return Err("рельеф: материал составлен с ошибкой".into());
         }
         for (b, cells) in &s.rows {
@@ -434,6 +479,28 @@ mod tests {
         assert!(diff(plain, plain).is_none());
         let mine: BTreeSet<Spot> = a.spots();
         assert!(a.without(&mine).is_empty());
+    }
+
+    #[test]
+    fn a_change_sent_again_goes_only_where_the_map_still_has_its_before() {
+        let mine = DISP.replace("\"row1\" \"0 1 2 3 4\"", "\"row1\" \"7 1 2 3 8\"");
+        let (b, a) = diff(DISP, &mine).unwrap();
+        // not taken yet: all of it
+        assert_eq!(rebase(DISP, &b, &a), (a.clone(), 0));
+        // taken before the link broke: nothing again
+        let (rest, lost) = rebase(&mine, &b, &a);
+        assert!(rest.is_empty() && lost == 0);
+        // taken, then someone else wrote over both places: nothing goes, both are counted as lost
+        let later = mine.replace("\"row1\" \"7 1 2 3 8\"", "\"row1\" \"9 1 2 3 0\"");
+        let (rest, lost) = rebase(&later, &b, &a);
+        assert!(rest.is_empty() && lost == 2);
+        // not taken, someone else wrote one of the places: the other one goes
+        let half = DISP.replace("\"row1\" \"0 1 2 3 4\"", "\"row1\" \"9 1 2 3 4\"");
+        let (rest, lost) = rebase(&half, &b, &a);
+        assert_eq!((rest.spots(), lost), ([(0, "distances".to_string(), 1, 4)].into_iter().collect(), 1));
+        // a brush moved meanwhile takes none of it
+        let moved = DISP.replace("(0 0 0) (0 64 0)", "(8 0 0) (8 64 0)");
+        assert_eq!(rebase(&moved, &b, &a).1, 2);
     }
 
     #[test]

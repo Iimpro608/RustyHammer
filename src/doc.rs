@@ -977,8 +977,17 @@ impl Doc {
     /// Puts one thing into `state` without noting it as a change of this editor. Returns the brushes whose
     /// drawing it touched (a brush itself, or the brushes of a brush entity whose keys changed).
     pub fn apply_net(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
-        let saved = self.net.take();
+        let mut saved = self.net.take();
         let r = self.apply_net_inner(key, state);
+        // others' ground numbers go into the noted state of the brush too, or this editor's next change of it
+        // would carry them as its own
+        if let (Ok(_), NetKey::Ground(id), NetState::Ground(Some(c)), Some(m)) = (&r, key, state, saved.as_mut()) {
+            if let Some(NetState::Solid(Some(t), _)) = m.get_mut(&NetKey::Solid(*id)) {
+                if let Ok(n) = ground::apply(t, c) {
+                    *t = n;
+                }
+            }
+        }
         self.net = saved;
         r
     }

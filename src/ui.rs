@@ -4394,6 +4394,27 @@ fn ui_system(
                     u.block_pick = false;
                 }
             }
+            match u.terrain.pick_other {
+                Some(false) => {
+                    // the window serves one asker at a time: a pick for blocks still open gives way
+                    u.block_pick = false;
+                    face_ui.picked = None;
+                    face_ui.replace_pick = false;
+                    face_ui.for_model = false;
+                    face_ui.target = true;
+                    face_ui.browser = true;
+                    u.terrain.pick_other = Some(true);
+                }
+                Some(true) => {
+                    if let Some(n) = face_ui.picked.take() {
+                        cx.actions.push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "paint_add".into(), material: Some(n), ..Default::default() }));
+                        u.terrain.pick_other = None;
+                    } else if !face_ui.browser {
+                        u.terrain.pick_other = None;
+                    }
+                }
+                None => {}
+            }
             build::take_pick(&mut build_ui, &mut face_ui);
         }
         extra::history_window(&ctx, u, &mut cx);

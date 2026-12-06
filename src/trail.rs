@@ -195,7 +195,7 @@ pub fn default_swatch(pal: &Palette, under: &[(String, Vec<f64>, Vec<f64>)]) -> 
             .sum()
     };
     let green = |s: &crate::paint::Swatch| s.rgb[1] - (s.rgb[0] + s.rgb[2]) / 2.0;
-    pal.swatches.iter().max_by(|a, b| score(a).total_cmp(&score(b)).then(green(b).total_cmp(&green(a)))).map(|s| s.tex.clone())
+    pal.paired().max_by(|a, b| score(a).total_cmp(&score(b)).then(green(b).total_cmp(&green(a)))).map(|s| s.tex.clone())
 }
 
 /// What clicking `pts` on the ground with «Тропа» and pressing «Проложить тропу» does, with the card's width set to
@@ -497,7 +497,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
         if t.path_pick {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(prop::GAP, prop::GAP);
-                for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                for (k, (tex, name)) in t.paired.clone().iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                     if let Some(id) = t.thumbs.get(&ctx, tex) {
                         ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);

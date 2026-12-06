@@ -40,6 +40,31 @@ pub struct Palette {
     pub(crate) seen: HashMap<String, (Option<&'static str>, [f32; 3])>,
     /// The terrain materials pairs were found for.
     pub(crate) pairs_for: Vec<String>,
+    /// Textures added with «Другая…» (texture, the material it was picked as), newest first, and the world key
+    /// value they were read from.
+    pub extras: Vec<(String, String)>,
+    pub(crate) extras_key: String,
+}
+
+impl Palette {
+    /// The swatches some blend of the map has: the ones tools other than «Красить» can lay, as they make no blends.
+    pub fn paired(&self) -> impl Iterator<Item = &Swatch> {
+        self.swatches.iter().filter(|s| self.pairs.iter().any(|p| p.a == s.tex || p.b == s.tex))
+    }
+}
+
+/// World key of the textures added to the palette: their materials, newest first, separated by ';'. Kept in the
+/// map so the palette of this map comes back on open.
+pub const KEY: &str = "rh_ground_paints";
+
+/// How many added textures the palette keeps.
+const EXTRAS: usize = 12;
+
+/// The palette is read again on the next build: a blend material was just written.
+pub fn invalidate(world: &mut World) {
+    let mut p = world.resource_mut::<Palette>();
+    p.built = false;
+    p.pairs_for.clear();
 }
 
 /// The terrain's materials with which of their two textures show somewhere ("MAT|ab", "MAT|a-", …), sorted, when
@@ -207,15 +232,28 @@ fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
 
 /// The palette for the ground as it is now; built again when its materials or the textures that show change.
 pub fn build(world: &mut World) {
+    if !world.contains_resource::<crate::terrain::Terrain>() {
+        return;
+    }
+    let extras_now = world.get_resource::<crate::editor::Editor>().and_then(|e| e.doc.world_key(KEY)).unwrap_or_default();
     let tick = world.resource::<Palette>().tick;
-    let Some((key, now)) = terrain_key(world, tick) else { return };
+    let fresh = terrain_key(world, tick);
     {
         let mut p = world.resource_mut::<Palette>();
-        p.tick = Some(now);
-        if p.built && p.key == key {
+        let same_extras = p.extras_key == extras_now;
+        let key = match fresh {
+            Some((key, now)) => {
+                p.tick = Some(now);
+                key
+            }
+            None if p.built && same_extras => return,
+            None => p.key.clone(),
+        };
+        if p.built && p.key == key && same_extras {
             return;
         }
         p.key = key;
+        p.extras_key = extras_now.clone();
     }
     let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
     let used: Vec<String> = world.get_resource::<crate::terrain::Terrain>().map_or(vec![], |t| {
@@ -265,6 +303,13 @@ pub fn build(world: &mut World) {
             }
         }
     }
+    // the textures added by hand come first, newest first, whether or not a blend has them yet
+    let extras = extras_of(&vfs, &extras_now);
+    swatches.retain(|s| !extras.iter().any(|(t, _)| *t == s.tex));
+    for (i, (t, m)) in extras.iter().enumerate() {
+        swatches.insert(i, Swatch { tex: t.clone(), name: extra_name(t, m), rgb: [0.5; 3] });
+    }
+    world.resource_mut::<Palette>().extras = extras;
     // texture file names are often generic or wrong («grass» that is leaf litter): textures sharing a name are told
     // apart by their colour, and a numeral is the last resort
     let mut tones: Vec<Option<&str>> = Vec::new();
@@ -340,16 +385,8 @@ pub fn plan(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(String,
     if s == p.b {
         return Plan::Alpha(255.0);
     }
-    let shows_a = alpha.iter().any(|&x| x < 255.0 - SHOWS);
-    let shows_b = alpha.iter().any(|&x| x > SHOWS);
-    let may = |t: &str| allow.iter().any(|(w, r)| w == s && r == t);
-    // the texture that stays
-    let keep = match (shows_a, shows_b) {
-        (true, false) => &p.a,
-        (false, true) => &p.b,
-        _ if may(&p.b) => &p.a,
-        _ if may(&p.a) => &p.b,
-        _ => return Plan::Ask { a: p.a.clone(), b: p.b.clone() },
+    let Some(keep) = keep_of(p, alpha, s, allow) else {
+        return Plan::Ask { a: p.a.clone(), b: p.b.clone() };
     };
     let Some(q) = pairs.iter().find(|q| (q.a == *keep && q.b == s) || (q.b == *keep && q.a == s)) else {
         // texture paths: the card shows them by their swatch names
@@ -358,6 +395,160 @@ pub fn plan(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(String,
     let was_first = *keep == p.a;
     let now_first = q.a == *keep;
     Plan::Swap { mat: q.mat.clone(), flip: was_first != now_first, to: if q.a == s { 0.0 } else { 255.0 } }
+}
+
+/// The texture of blend `p` that stays when swatch `s` goes on: the one that shows alone, or the one the owner
+/// keeps; None when both show and nothing was chosen.
+fn keep_of<'a>(p: &'a Pair, alpha: &[f64], s: &str, allow: &[(String, String)]) -> Option<&'a String> {
+    let shows_a = alpha.iter().any(|&x| x < 255.0 - SHOWS);
+    let shows_b = alpha.iter().any(|&x| x > SHOWS);
+    let may = |t: &str| allow.iter().any(|(w, r)| w == s && r == t);
+    match (shows_a, shows_b) {
+        (true, false) => Some(&p.a),
+        (false, true) => Some(&p.b),
+        _ if may(&p.b) => Some(&p.a),
+        _ if may(&p.a) => Some(&p.b),
+        _ => None,
+    }
+}
+
+/// The texture to pair with swatch `s` in a new blend, when only a missing blend stops it going onto this face.
+pub fn needs_blend(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(String, String)]) -> Option<String> {
+    let p = pair_of(pairs, mat)?;
+    if s == p.a || s == p.b {
+        return None;
+    }
+    let keep = keep_of(p, alpha, s, allow)?;
+    (!pairs.iter().any(|q| (q.a == *keep && q.b == s) || (q.b == *keep && q.a == s))).then(|| keep.clone())
+}
+
+/// The world key value as (texture, material) pairs, unreadable materials left out.
+fn extras_of(vfs: &crate::vfs::Vfs, key: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for m in key.split(';').map(str::trim).filter(|m| !m.is_empty()) {
+        if let Some(t) = texture_of(vfs, m) {
+            if !out.iter().any(|(x, _)| *x == t) {
+                out.push((t, m.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The picture a material shows, as a swatch texture: its first texture, a blend's included.
+pub fn texture_of(vfs: &crate::vfs::Vfs, mat: &str) -> Option<String> {
+    let d = crate::material::resolve(vfs, &crate::vfs::normalize(mat));
+    d.base.as_deref().map(tex_of).filter(|t| vfs.exists(&format!("materials/{t}.vtf")))
+}
+
+/// An added texture's name: the owner's title of its material, a word from its file name, or the file name.
+fn extra_name(tex: &str, mat: &str) -> String {
+    if let Some(t) = crate::content::material_title(mat).filter(|t| !t.trim().is_empty()) {
+        return t.trim().to_string();
+    }
+    let n = name_of(tex);
+    if n != "покрытие" {
+        return n;
+    }
+    tex.rsplit('/').next().unwrap_or(tex).replace('_', " ")
+}
+
+/// The blend material file for `a` ($basetexture) and `b` ($basetexture2), each with its surface.
+pub fn blend_vmt(a: &str, sa: &str, b: &str, sb: &str) -> String {
+    format!("\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{a}\"\r\n\t\"$surfaceprop\" \"{sa}\"\r\n\t\"$basetexture2\" \"{b}\"\r\n\t\"$surfaceprop2\" \"{sb}\"\r\n}}\r\n")
+}
+
+/// The file name of the map's blend of `a` and `b`: readable, and told apart by a hash of the two paths and their
+/// tilings (`salt`) when two textures share a file name.
+pub fn blend_leaf(a: &str, b: &str, salt: &str) -> String {
+    let stem = |t: &str| crate::content::import::slug(t.rsplit('/').next().unwrap_or(t));
+    let h = format!("{a}|{b}|{salt}").bytes().fold(2166136261u32, |h, c| (h ^ c as u32).wrapping_mul(16777619));
+    format!("blend_{}_{}_{:06x}", stem(a), stem(b), h & 0xff_ffff)
+}
+
+/// Writes the map's own blend of `keep` and `with` beside the map (the build packs it with the map) and reads the
+/// palette again. The material's name.
+pub fn make_blend(world: &mut World, keep: &str, with: &str) -> Result<String, String> {
+    let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
+    let (pairs, extras) = {
+        let p = world.resource::<Palette>();
+        (p.pairs.clone(), p.extras.clone())
+    };
+    let surface = |t: &str| -> String {
+        let of_pair = pairs.iter().find_map(|p| {
+            let k = if p.a == t { "$surfaceprop" } else if p.b == t { "$surfaceprop2" } else { return None };
+            crate::material::param(&vfs, &p.mat, k)
+        });
+        of_pair
+            .or_else(|| extras.iter().find(|(x, _)| x == t).and_then(|(_, m)| crate::material::param(&vfs, m, "$surfaceprop")))
+            .filter(|s| !s.trim().is_empty() && !s.contains('"'))
+            .unwrap_or_else(|| "dirt".into())
+    };
+    // each texture keeps the tiling its own material gives it, so the kept one does not shift on the square
+    let transform = |t: &str| -> Option<String> {
+        let of_pair = pairs.iter().find_map(|p| {
+            let k = if p.a == t { "$basetexturetransform" } else if p.b == t { "$basetexturetransform2" } else { return None };
+            Some(crate::material::param(&vfs, &p.mat, k))
+        });
+        let v = match of_pair {
+            Some(v) => v,
+            None => extras.iter().find(|(x, _)| x == t).and_then(|(_, m)| crate::material::param(&vfs, m, "$basetexturetransform")),
+        };
+        v.filter(|s| !s.trim().is_empty() && !s.contains('"'))
+    };
+    let (xa, xb) = (transform(keep), transform(with));
+    let mut text = blend_vmt(keep, &surface(keep), with, &surface(with));
+    let extra: String = [("$basetexturetransform", &xa), ("$basetexturetransform2", &xb)]
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("\t\"{k}\" \"{v}\"\r\n")))
+        .collect();
+    if !extra.is_empty() {
+        text = text.trim_end().trim_end_matches('}').to_string() + &extra + "}\r\n";
+    }
+    let leaf = blend_leaf(keep, with, &format!("{}|{}", xa.as_deref().unwrap_or(""), xb.as_deref().unwrap_or("")));
+    let names = world.resource::<crate::ui::UiState>().terrain.swatches.clone();
+    let name = |t: &str| names.iter().find(|(x, _)| x == t).map_or_else(|| name_of(t), |(_, n)| n.clone());
+    let title = format!("Смесь: {} и {}", name(keep), name(with));
+    let unsaved = "Своя текстура ложится на землю через материал этой карты, его файл кладётся рядом с картой. Сохраните карту в файл и покрасьте снова.";
+    let m = crate::groundsel::map_material(world, &leaf, &text, &title, unsaved)?;
+    invalidate(world);
+    build(world);
+    if pair_of(&world.resource::<Palette>().pairs, &m).is_none() {
+        return Err(format!("Материал смеси {m} записан, но редактор его не видит — откройте карту заново"));
+    }
+    crate::wlog!("краска: смесь {keep} + {with} — {m}");
+    Ok(m)
+}
+
+/// «Другая…»: the texture of `mat` joins the palette of this map, first, and goes into the hand.
+fn add_extra(world: &mut World, mat: &str) -> crate::actions::ActionResult {
+    let mat = crate::vfs::normalize(mat.trim()).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    if mat.is_empty() || mat.contains(['"', ';']) {
+        return Err("material".into());
+    }
+    let (Some(vfs), true) = (world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()), world.contains_resource::<crate::editor::Editor>()) else {
+        return Err("карта ещё не открыта".into());
+    };
+    let Some(tex) = texture_of(&vfs, &mat) else {
+        return Err(format!("У материала «{mat}» нет картинки, которой можно красить землю — выберите другой"));
+    };
+    let was = world.resource::<crate::editor::Editor>().doc.world_key(KEY).unwrap_or_default();
+    let mut list: Vec<String> = vec![mat.clone()];
+    for m in was.split(';').map(str::trim).filter(|m| !m.is_empty()) {
+        if !m.eq_ignore_ascii_case(&mat) && texture_of(&vfs, m).is_none_or(|t| t != tex) && list.len() < EXTRAS {
+            list.push(m.to_string());
+        }
+    }
+    let now = list.join(";");
+    if now != was {
+        crate::editor::apply_world_key_stroke(world, "Текстура в палитре земли", KEY, Some(now), None)?;
+    }
+    share(world);
+    let mut u = world.resource_mut::<crate::ui::UiState>();
+    u.terrain.swatch = Some(tex.clone());
+    u.terrain.ask = None;
+    u.terrain.note = None;
+    Ok(json!({"texture": tex, "material": mat}))
 }
 
 /// The texture showing most at the vertex of patch `p` nearest to (x, y): the eyedropper.
@@ -512,31 +703,34 @@ impl Thumbs {
 /// lacks is put down, and the «Авто-краска» roles are chosen again.
 pub fn share(world: &mut World) {
     build(world);
-    let same = {
+    let (sw, paired): (Vec<(String, String)>, Vec<(String, String)>) = {
         let p = world.resource::<Palette>();
-        let u = &world.resource::<crate::ui::UiState>().terrain.swatches;
-        u.len() == p.swatches.len() && u.iter().zip(&p.swatches).all(|(a, b)| a.0 == b.tex && a.1 == b.name)
+        (p.swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect(), p.paired().map(|s| (s.tex.clone(), s.name.clone())).collect())
     };
-    if same {
-        return;
+    {
+        let t = &world.resource::<crate::ui::UiState>().terrain;
+        if t.swatches == sw && t.paired == paired {
+            return;
+        }
     }
-    let sw: Vec<(String, String)> = world.resource::<Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
     let vfs = world.resource::<crate::assets::Lib>().vfs.clone();
     let mut u = world.resource_mut::<crate::ui::UiState>();
     let t = &mut u.terrain;
     t.thumbs.set_vfs(vfs);
     let has = |x: &Option<String>| x.as_ref().is_none_or(|x| sw.iter().any(|(s, _)| s == x));
+    let has_paired = |x: &Option<String>| x.as_ref().is_none_or(|x| paired.iter().any(|(s, _)| s == x));
     if !has(&t.swatch) {
         t.swatch = None;
     }
-    if !has(&t.path_swatch) {
+    if !has_paired(&t.path_swatch) {
         t.path_swatch = None;
     }
-    if t.auto_roles.iter().any(|r| !has(r)) || sw.is_empty() {
+    if t.auto_roles.iter().any(|r| !has_paired(r)) || paired.is_empty() {
         t.auto_roles = [None, None, None, None];
     }
     t.ask = None;
     t.swatches = sw;
+    t.paired = paired;
 }
 
 /// The «Красить» part of the tool card: big swatches, soft or hard edge, and the question when a face already
@@ -574,10 +768,21 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
                 t.note = None;
             }
         }
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(side, side + 34.0), egui::Sense::click());
+        let img = egui::Rect::from_min_size(r.min, egui::vec2(side, side));
+        let hot = resp.hovered() || t.pick_other.is_some();
+        ui.painter().rect_filled(img, 4.0, theme::BG);
+        ui.painter().rect_stroke(img, 4.0, egui::Stroke::new(1.0, if hot { theme::ACCENT } else { theme::LINE }), egui::StrokeKind::Inside);
+        ui.painter().text(img.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(side * 0.45), if hot { theme::ACCENT } else { theme::TEXT });
+        ui.painter().text(egui::pos2(r.center().x, img.bottom() + 3.0), egui::Align2::CENTER_TOP, "Другая…", egui::FontId::proportional(12.5), if hot { theme::ACCENT } else { theme::TEXT });
+        theme::mark(&ctx, "paint:other", r);
+        if resp.on_hover_text("Красить любой текстурой: из игры или своей").clicked() {
+            t.pick_other = Some(false);
+        }
     });
     if let (Some((a, b)), Some(s)) = (t.ask.clone(), t.swatch.clone()) {
         let (na, nb, ns) = (name_of_in(t, &a), name_of_in(t, &b), name_of_in(t, &s));
-        prop::warn_plain(ui, format!("Здесь уже две текстуры: {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате земли."));
+        prop::warn_plain(ui, format!("На одном квадрате земли бывает только две текстуры, а здесь уже {na} и {nb}. Какую заменить на «{ns}»? Замена — на всём квадрате. Чтобы сохранить обе, красьте «{ns}» на соседнем квадрате."));
         prop::buttons(ui, |ui| {
             for (tex, label, mark) in [(&a, format!("Вместо «{na}»"), "paint:replace:a"), (&b, format!("Вместо «{nb}»"), "paint:replace:b")] {
                 let r = ui.button(label);
@@ -613,6 +818,7 @@ pub fn report(world: &World) -> Value {
     json!({
         "pairs": p.pairs.iter().map(|x| json!([x.mat, x.a, x.b])).collect::<Vec<_>>(),
         "swatches": p.swatches.iter().map(|s| json!([s.tex, s.name])).collect::<Vec<_>>(),
+        "extras": p.extras.iter().map(|x| json!([x.0, x.1])).collect::<Vec<_>>(),
         "rgb": p.swatches.iter().map(|s| (s.tex.clone(), s.rgb)).collect::<std::collections::BTreeMap<_, _>>(),
     })
 }
@@ -623,6 +829,7 @@ pub fn op(world: &mut World, r: &crate::disp_make::DispReq) -> crate::actions::A
             build(world);
             Ok(report(world))
         }
+        "paint_add" => add_extra(world, r.material.as_deref().ok_or("material")?),
         o => Err(format!("unknown paint op {o}")),
     }
 }
@@ -648,6 +855,35 @@ mod tests {
         assert_eq!(plan(&ps, "FIELD_G", &[0.0, 255.0], "rock", &[]), Plan::Ask { a: "dirt".into(), b: "ground".into() });
         assert_eq!(plan(&ps, "FIELD_G", &[0.0, 255.0], "rock", &[("rock".into(), "dirt".into())]), Plan::Swap { mat: "ROCK_G".into(), flip: false, to: 0.0 });
         assert!(matches!(plan(&ps, "NOPE", &[0.0], "rock", &[]), Plan::No(_)));
+    }
+
+    #[test]
+    fn a_texture_without_a_blend_asks_for_one_with_the_texture_that_stays() {
+        let ps = pairs();
+        // only the dirt shows: a blend of dirt and grass is wanted
+        assert_eq!(needs_blend(&ps, "FIELD_G", &[0.0, 3.0], "grass", &[]), Some("dirt".into()));
+        // a texture of the face itself, or a blend already there: nothing to make
+        assert_eq!(needs_blend(&ps, "FIELD_G", &[0.0, 3.0], "dirt", &[]), None);
+        assert_eq!(needs_blend(&ps, "FIELD_G", &[255.0, 250.0], "grass", &[]), None);
+        // both show and the owner has not said which goes: the question comes first
+        assert_eq!(needs_blend(&ps, "FIELD_G", &[0.0, 255.0], "mine/red", &[]), None);
+        assert_eq!(needs_blend(&ps, "FIELD_G", &[0.0, 255.0], "mine/red", &[("mine/red".into(), "dirt".into())]), Some("ground".into()));
+        // with the new blend the face swaps to it
+        let mut more = ps.clone();
+        more.push(Pair { mat: "RH_X/BLEND".into(), a: "dirt".into(), b: "mine/red".into() });
+        assert_eq!(plan(&more, "FIELD_G", &[0.0, 3.0], "mine/red", &[]), Plan::Swap { mat: "RH_X/BLEND".into(), flip: false, to: 255.0 });
+    }
+
+    #[test]
+    fn a_blend_file_names_both_textures() {
+        let v = blend_vmt("nature/grass", "grass", "mytex_1/red", "brick");
+        assert!(v.starts_with("\"WorldVertexTransition\"") && v.contains("\"$basetexture\" \"nature/grass\"") && v.contains("\"$basetexture2\" \"mytex_1/red\""));
+        let a = blend_leaf("nature/grass", "mytex_1/red", "|");
+        assert!(a.starts_with("blend_grass_red_"), "{a}");
+        // same file names from other folders, or another tiling, get another file
+        assert_ne!(a, blend_leaf("other/grass", "mytex_1/red", "|"));
+        assert_ne!(a, blend_leaf("nature/grass", "mytex_1/red", "scale 2 2|"));
+        assert_eq!(a, blend_leaf("nature/grass", "mytex_1/red", "|"));
     }
 
     #[test]

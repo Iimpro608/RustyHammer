@@ -2153,7 +2153,7 @@ fn refresh_view(world: &mut World) {
         }
         // a bank takes one of the ground's own paints
         if v.water.as_ref().is_some_and(|w| w.shape.is_some()) {
-            let paints = world.resource::<crate::paint::Palette>().swatches.iter().map(|s| (s.tex.clone(), s.name.clone())).collect();
+            let paints = world.resource::<crate::paint::Palette>().paired().map(|s| (s.tex.clone(), s.name.clone())).collect();
             if let Some(w) = v.water.as_mut() {
                 w.paints = paints;
             }

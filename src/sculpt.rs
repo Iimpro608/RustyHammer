@@ -273,6 +273,8 @@ pub struct SculptUi {
     pub hard: bool,
     /// The palette: (texture, name), filled when the paint brush is first used.
     pub swatches: Vec<(String, String)>,
+    /// Those of them some blend of the map has: what «Авто-краска» and «Тропа» offer, as they make no blends.
+    pub paired: Vec<(String, String)>,
     /// Both textures of a face show and the swatch is neither: (first, second), until the owner answers.
     pub ask: Option<(String, String)>,
     /// The edge of the square of ground the question is about, drawn while it is up: the answer changes all of it.
@@ -281,6 +283,8 @@ pub struct SculptUi {
     pub allow: Vec<(String, String)>,
     /// Why the last stroke left some ground as it was.
     pub note: Option<String>,
+    /// «Другая…»: Some(false) asks for the material browser, Some(true) while it is open for the palette.
+    pub pick_other: Option<bool>,
     pub thumbs: crate::paint::Thumbs,
     /// «Авто-краска»: the texture of each role (steep, flat, by the water), the role whose texture is being chosen,
     /// the card's requests, and (faces planned, plan is for the selection) for the card.
@@ -335,10 +339,12 @@ impl Default for SculptUi {
             swatch: None,
             hard: false,
             swatches: Vec::new(),
+            paired: Vec::new(),
             ask: None,
             ask_rim: Vec::new(),
             allow: Vec::new(),
             note: None,
+            pick_other: None,
             thumbs: Default::default(),
             auto_roles: [None, None, None, None],
             auto_rules: Default::default(),
@@ -403,6 +409,8 @@ pub struct Stroke {
     /// «Красить» with a swatch: per patch, the alpha it is painted toward (None: left as it is), decided once per
     /// stroke so a face swapped to another blend is not swapped again.
     paint_to: HashMap<usize, Option<f64>>,
+    /// Blends (kept texture, new texture) that could not be written this stroke: tried again on the next press.
+    no_blend: BTreeSet<(String, String)>,
     /// The button went down in the view and is still held: the stroke begins as soon as the brush is on the ground,
     /// so a press just off its edge is not lost.
     armed: bool,
@@ -598,6 +606,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         let mut s = world.resource_mut::<Stroke>();
         s.id = Some(crate::tools::seed_now());
         s.paint_to.clear();
+        s.no_blend.clear();
         // a note belongs to the stroke that left ground unpainted
         world.resource_mut::<UiState>().terrain.note = None;
         let level = world.resource::<UiState>().terrain.level_z;
@@ -699,6 +708,8 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let mut ask: Option<(String, String)> = None;
     let mut ask_rim: Vec<V3> = Vec::new();
     let mut note: Option<String> = None;
+    let mut make: BTreeSet<(String, String)> = BTreeSet::new();
+    let no_blend = world.resource::<Stroke>().no_blend.clone();
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         if t.patches.len() != allow_of {
@@ -767,29 +778,48 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             } else {
                 Vec::new()
             };
+            // a square found by its box but out of the brush's reach is not planned: a swap would recolour all of it
+            if paint && !reach.iter().any(|&x| x) {
+                continue;
+            }
             let to = match (&ui.swatch, paint) {
-                (Some(sw), true) => *paint_to.entry(pi).or_insert_with(|| match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
-                    crate::paint::Plan::Alpha(to) => Some(to),
-                    crate::paint::Plan::Swap { mat, flip, to } => {
-                        p.material = mat;
-                        if flip {
-                            p.alpha.iter_mut().for_each(|a| *a = 255.0 - *a);
-                        }
-                        any = true;
-                        Some(to)
+                (Some(sw), true) => match paint_to.get(&pi) {
+                    Some(to) => *to,
+                    None => {
+                        let to = match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
+                            crate::paint::Plan::Alpha(to) => Some(to),
+                            crate::paint::Plan::Swap { mat, flip, to } => {
+                                p.material = mat;
+                                if flip {
+                                    p.alpha.iter_mut().for_each(|a| *a = 255.0 - *a);
+                                }
+                                any = true;
+                                Some(to)
+                            }
+                            crate::paint::Plan::Ask { a, b } => {
+                                if ask.is_none() {
+                                    ask_rim = rim(p);
+                                }
+                                ask.get_or_insert((a, b));
+                                None
+                            }
+                            crate::paint::Plan::No(why) => match crate::paint::needs_blend(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
+                                // the blend is made after this dab; the face is planned again on the next one
+                                Some(keep) if !no_blend.contains(&(keep.clone(), sw.clone())) => {
+                                    make.insert((keep, sw.clone()));
+                                    continue;
+                                }
+                                Some(_) => None,
+                                None => {
+                                    note.get_or_insert(why);
+                                    None
+                                }
+                            },
+                        };
+                        paint_to.insert(pi, to);
+                        to
                     }
-                    crate::paint::Plan::Ask { a, b } => {
-                        if ask.is_none() {
-                            ask_rim = rim(p);
-                        }
-                        ask.get_or_insert((a, b));
-                        None
-                    }
-                    crate::paint::Plan::No(why) => {
-                        note.get_or_insert(why);
-                        None
-                    }
-                }),
+                },
                 _ => Some(if ui.paint_second { 255.0 } else { 0.0 }),
             };
             if paint && to.is_none() {
@@ -898,6 +928,12 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             _ => "продолжить",
         };
         world.resource_mut::<UiState>().terrain.wheel_said = Some((format!("Здесь предел одного нажатия. Отпустите кнопку и нажмите снова, чтобы {more}"), Instant::now()));
+    }
+    for (keep, with) in make {
+        if let Err(e) = crate::paint::make_blend(world, &keep, &with) {
+            world.resource_mut::<Stroke>().no_blend.insert((keep, with));
+            note = Some(e);
+        }
     }
     if paint && ui.swatch.is_some() {
         let mut u = world.resource_mut::<UiState>();

@@ -9275,6 +9275,19 @@
 "Полная сборка: настоящий свет и тени, можно отдавать": "Full build: real light and shadows, ready to give away",
 "После сборки: карта в игру": "After the build: the map into the game",
 "Красить землю: второй слой текстуры кистью": "Paint the ground: a second texture layer with a brush",
-"Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms"
+"Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms",
+"Выбрать карту поверхности": "Choose surface map",
+"Карты поверхности": "Surface maps",
+"Неровности": "Surface bumps",
+"Шероховатость": "Roughness",
+"Затенение в щелях": "Crevice shadow",
+"{} (общая)": "{} (shared)",
+"Общая карта (затенение, шероховатость, металл)": "Shared map (crevice shadow, roughness, metal)",
+"Свет сверху (OpenGL)": "Light from above (OpenGL)",
+"Как у карт с пометкой GL / OpenGL: редактор сам перевернёт зелёный канал для игры": "As in maps marked GL / OpenGL: the editor flips the green channel for the game",
+"Свет снизу (DirectX)": "Light from below (DirectX)",
+"Как у карт с пометкой DX / DirectX: родной формат игры, без переворота": "As in maps marked DX / DirectX: the game’s native format, no flip",
+"Размеры карт разные или некратные — редактор сам приведёт их к одному размеру": "Map sizes differ or are not powers of two — the editor will match them automatically",
+"Используется карта неровностей из набора": "Using the surface bump map from the set"
 }
 }

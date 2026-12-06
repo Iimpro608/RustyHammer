@@ -874,6 +874,7 @@ impl FaceUi {
                 .into_iter()
                 .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
                 .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
+                .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
                 .collect();
         }
         &self.all

@@ -404,6 +404,8 @@ mod tests {
         let t = "\"Water\"\n{\n\t\"$bottommaterial\" \"nature/water_bottom\"\n\t\"$underwateroverlay\" \"effects/water_warp\"\n\t\"$normalmap\" \"nature/water_normal\"\n}\n";
         let k = material_keys(t);
         assert_eq!(k, vec![("дно", "nature/water_bottom".to_string()), ("вид из-под воды", "effects/water_warp".to_string())]);
+        let dx12 = "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"my/brick\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\r\n\t}\r\n}\r\n";
+        assert_eq!(material_keys(dx12), vec![("запасной материал", "my/brick_pbr".to_string())]);
     }
 
     #[test]

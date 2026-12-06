@@ -416,8 +416,16 @@ pub fn recount(id: &str) -> Result<Pack, String> {
 }
 
 fn count_into(m: &mut Manifest, files: &[(String, PathBuf)]) {
+    let by: std::collections::HashMap<&str, &PathBuf> = files.iter().map(|(r, p)| (r.as_str(), p)).collect();
     m.models = files.iter().filter(|(r, _)| r.starts_with("models/") && r.ends_with(".mdl")).count();
-    m.materials = files.iter().filter(|(r, _)| r.starts_with("materials/") && r.ends_with(".vmt")).count();
+    m.materials = files
+        .iter()
+        .filter(|(r, _)| r.starts_with("materials/") && r.ends_with(".vmt"))
+        .filter(|(r, _)| {
+            let name = r.trim_start_matches("materials/").trim_end_matches(".vmt");
+            !super::import::is_pbr_part(name, |base| by.get(format!("materials/{base}.vmt").as_str()).and_then(|p| std::fs::read_to_string(p).ok()))
+        })
+        .count();
     m.sounds = files.iter().filter(|(r, _)| r.starts_with("sound/")).count();
     m.bytes = files.iter().map(|(_, p)| std::fs::metadata(p).map(|x| x.len()).unwrap_or(0)).sum();
 }

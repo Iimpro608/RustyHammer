@@ -500,7 +500,7 @@ fn slide_frame(world: &mut World, f: &Frame) {
         world.resource_mut::<BuildUi>().plain.slide = None;
         return;
     };
-    if world.resource::<ButtonInput<MouseButton>>().just_pressed(MouseButton::Right) {
+    if crate::ui::flyhold::cancels(world) {
         let mut u = world.resource_mut::<BuildUi>();
         u.plain.slide = None;
         u.ghost_key.clear();

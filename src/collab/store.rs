@@ -364,8 +364,9 @@ impl Store {
                 continue;
             }
             if let Some(i) = self.incoming.get(&h) {
-                // already coming, from this editor or another: the path waits for it
-                if i.conn == conn && i.bytes == f.bytes {
+                // already coming, from this editor or another: the path waits for it. Asked once per offer: the
+                // same bytes under several paths (a sky's matching sides) are sent once
+                if i.conn == conn && i.bytes == f.bytes && !want.iter().any(|w: &Want| w.hash == f.hash) {
                     want.push(Want { hash: f.hash.clone(), from: i.have });
                 }
                 if i.bytes == f.bytes && self.wait_for(h, &path, user, now) {
@@ -649,6 +650,22 @@ mod tests {
         assert!(!d.join("content/blobs/ab").join("ab".repeat(32)).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn the_same_bytes_under_several_paths_are_asked_for_once() {
+        let d = temp("same");
+        let mut s = Store::open(&d, Limits { file: 1 << 20, total: 1 << 24, hour: 1 << 30 }).unwrap();
+        let side = [b"VTF\0".to_vec(), vec![7u8; 300]].concat();
+        let sides: Vec<FileOffer> = ["ft", "bk", "lf", "rt"].iter().map(|s| offer(&format!("materials/skybox/x{s}.vtf"), &side)).collect();
+        let (want, no, added) = s.offer(1, "a", sides, vec![], 0);
+        assert_eq!(want.len(), 1);
+        assert!(no.is_empty());
+        assert_eq!(added.len(), 4);
+        let part = proto::encode_part(&sha256(&side), 0, &side);
+        assert!(s.part(1, &part[5..]).is_ok());
+        assert_eq!(s.manifest.entries.values().filter(|e| !e.coming && e.refused.is_none()).count(), 4);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn paths_are_plain_names_inside_the_shared_folders() {
         assert_eq!(clean_path("Models/Props/Crate.MDL").unwrap(), "models/props/crate.mdl");

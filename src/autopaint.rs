@@ -560,7 +560,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
         return;
     }
     if t.auto_roles.iter().all(|r| r.is_none()) {
-        t.auto_roles = default_roles(&t.swatches);
+        t.auto_roles = default_roles(&t.paired);
     }
     let ctx = ui.ctx().clone();
     for (i, role) in ROLES.iter().enumerate() {
@@ -599,7 +599,7 @@ pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi, planned: (usize,
                             t.auto_pick = None;
                         }
                     }
-                    for (k, (tex, name)) in t.swatches.clone().iter().enumerate() {
+                    for (k, (tex, name)) in t.paired.clone().iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                         if let Some(id) = t.thumbs.get(&ctx, tex) {
                             ui.painter().image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);

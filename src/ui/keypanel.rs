@@ -49,11 +49,16 @@ const BEVEL: &[(&str, &str)] = &[("{mouse:drag} от ребра", "на скол
 const HOLE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер отверстия"), ("{mouse:drag} внутри или за край", "двигать или менять размер"), ("Enter", "вырезать"), ("{mouse:right} или Esc", "убрать отверстие")];
 const SHAPE: &[(&str, &str)] = &[("{mouse:drag} от середины", "размер формы"), ("{mouse:left} по углам", "форма «По точкам»"), ("{mouse:drag} внутри или за край", "поправить набросок"), ("Delete", "убрать точку под мышью"), ("Enter", "замкнуть или вырезать"), ("{mouse:right} или Esc", "убрать набросок")];
 const CUTOUT: &[(&str, &str)] = &[("{mouse:drag} по стене", "проём"), ("{mouse:drag} внутри или за край", "поправить проём"), ("Enter", "вырезать"), ("Ctrl", "без сетки"), ("{mouse:right} или Esc", "убрать проём")];
-const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
-const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("Alt + мышь вверх-вниз", "высота стен"), ("{mouse:right}", "отменить начатое"), ("Esc", "хватит")];
+const BUILD: &[(&str, &str)] = &[("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("R", "повернуть"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
+const BUILD_WALL: &[(&str, &str)] = &[("{mouse:drag} по земле", "стена"), ("{mouse:left} … {mouse:left}", "стена от точки до точки"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стены"), ("Ctrl", "без привязки"), ("Esc", "хватит")];
+const BUILD_ROOM: &[(&str, &str)] = &[("{mouse:drag} по земле", "комната"), ("{mouse:rdrag} + W A S D", "оглядеться и лететь, начатое останется"), ("{mouse:right}", "шаг назад, ещё раз — хватит"), ("Alt + мышь вверх-вниз", "высота стен"), ("Esc", "хватит")];
+/// While a wall or a room is being pulled the wheel moves the view instead of the flying speed.
+const BUILD_WHEEL: (&str, &str) = ("{mouse:wheel}", "ближе или дальше, не отпуская");
 const BUILD_ALT: &[(&str, &str)] = &[("Alt + мышь вверх-вниз", "высота: низ стоит, верх идёт за мышью"), ("Ctrl с Alt", "высота без шага сетки"), ("отпустить Alt", "высота останется"), ("Esc", "вернуть прежнюю высоту")];
 const THING: &[(&str, &str)] = &[("{mouse:left} по земле", "поставить объект"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
+const MIRROR: &[(&str, &str)] = &[("{mouse:left} по стене", "повесить зеркало"), ("Esc", "хватит")];
+const SCREEN: &[(&str, &str)] = &[("{mouse:left} по стене", "повесить экран"), ("Esc", "хватит")];
+const SCREEN_CAMERA: &[(&str, &str)] = &[("{mouse:left} по стене, полу или потолку", "поставить камеру"), ("Esc", "хватит")];
 const PREFAB: &[(&str, &str)] = &[("{mouse:left} по земле или стене", "поставить копию"), ("R", "повернуть на четверть (Shift+R — на восьмую)"), ("{mouse:wheel} или Z / X", "повернуть понемногу"), ("Esc", "хватит")];
 const OTHER: &[(&str, &str)] = &[("Esc", "хватит")];
 const AREA: &[(&str, &str)] = &[("{mouse:drag} по земле", "новая область"), ("{mouse:drag} за метку", "размер или место области")];
@@ -74,6 +79,9 @@ pub const FIXED: &[(&str, &[(&str, &str)])] = &[
     ("Рисуете блок", BLOCK_DRAG),
     ("Ставите вещь", PLACE),
     ("Ставите игровой объект", THING),
+    ("Вешаете зеркало", MIRROR),
+    ("Вешаете экран", SCREEN),
+    ("Ставите камеру экрана", SCREEN_CAMERA),
     ("Ставите заготовку", PREFAB),
     ("Лепите землю", TERRAIN),
     ("Растения", FOLIAGE),
@@ -171,6 +179,9 @@ pub fn table(world: &World) -> Table {
         Tool::Block => t("block", "Блок", rows(BLOCK)),
         Tool::Place(_) => t("place", "Ставите вещь", rows(PLACE)),
         Tool::Light => t("light", "Ставите свет", rows(LIGHT)),
+        Tool::Thing if u.thing.kind == "mirror" => t("mirror", "Вешаете зеркало", rows(MIRROR)),
+        Tool::Thing if u.thing.camera_step().is_some() => t("screen_camera", "Ставите камеру экрана", rows(SCREEN_CAMERA)),
+        Tool::Thing if u.thing.kind == "camera_screen" => t("screen", "Вешаете экран", rows(SCREEN)),
         Tool::Thing => t("thing", "Ставите игровой объект", rows(THING)),
         Tool::Prefab(s) if !s.is_empty() => t("prefab", "Ставите заготовку", rows(PREFAB)),
         Tool::Terrain => t("terrain", "Лепите землю", rows(TERRAIN)),
@@ -186,11 +197,17 @@ pub fn table(world: &World) -> Table {
         Tool::ShapeCut => t("shapecut", "Вырезать форму", rows(SHAPE)),
         Tool::Build => {
             let b = world.get_resource::<crate::build::BuildUi>();
+            let wheel = |mut r: Vec<Row>| {
+                if b.is_some_and(|b| b.held()) && super::flyhold::on(world) {
+                    r.insert(2.min(r.len()), rows(&[BUILD_WHEEL]).remove(0));
+                }
+                r
+            };
             match b.map(|b| (b.kind, b.alt_hold.is_some())) {
                 Some((crate::build::Kind::Wall | crate::build::Kind::Room, true)) => t("build_alt", "Высота стен", rows(BUILD_ALT)),
-                Some((crate::build::Kind::Wall, false)) => t("build_wall", "Стена", rows(BUILD_WALL)),
-                Some((crate::build::Kind::Room, false)) => t("build_room", "Комната", rows(BUILD_ROOM)),
-                _ => t("build", "Строить", rows(BUILD)),
+                Some((crate::build::Kind::Wall, false)) => t("build_wall", "Стена", wheel(rows(BUILD_WALL))),
+                Some((crate::build::Kind::Room, false)) => t("build_room", "Комната", wheel(rows(BUILD_ROOM))),
+                _ => t("build", "Строить", wheel(rows(BUILD))),
             }
         }
         Tool::Select | Tool::Move | Tool::Rotate if things > 0 => {
@@ -250,19 +267,6 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // a lesson card takes the same corner: the panel stands on top of it (its rect is a frame old)
     let card = u.extra.rects.iter().rev().find(|(n, _, _)| n == "lesson:card" || n == "lesson:end").map(|(_, r, _)| *r).filter(|r| r.intersects(view));
     let mut bottom = card.map_or(view.bottom() - 10.0, |c| c.top() - 8.0);
-    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
-    let starter = egui::Id::new("starter_tiles");
-    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
-    if let (true, Some(tiles)) = (shown, tiles) {
-        let w = mine.map_or(316.0, |r| r.width());
-        if tiles.left() < view.left() + 10.0 + w {
-            bottom = bottom.min(tiles.top() - 8.0);
-        }
-    }
-    // a narrow view (a large interface) has no room for the light switch beside the panel: it stands above
-    // it, and when it cannot fit there either the panel keeps to its title line for now
-    let day = egui::Id::new("daylight");
-    let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
     // the height it had open in a view this wide: its rows grow with the interface and wrap in a narrow view, and a
     // switch pushed above a panel taller than guessed is held down by the view's top, onto the panel
     let open_h = egui::Id::new("keys_now_open_h");
@@ -273,8 +277,29 @@ pub fn paint(ctx: &egui::Context, u: &UiState, s: &mut Settings, view: egui::Rec
     // judged by its open width whether it is folded now or not: by the folded one the two would have two ways
     // to stand, and which one showed would depend on how the editor got there
     let w = seen.map_or(316.0, |s| s.x);
-    let crowded = day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
-    let open = s.keys_panel && !crowded;
+    // «С чего начать» sits centred at the bottom; when it reaches this corner the panel stands on top of it
+    let starter = egui::Id::new("starter_tiles");
+    let (shown, tiles, mine) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, starter)), m.area_rect(starter), m.area_rect(id)));
+    if let (true, Some(tiles)) = (shown, tiles) {
+        if tiles.left() < view.left() + 10.0 + w {
+            bottom = bottom.min(tiles.top() - 8.0);
+        }
+    }
+    // a narrow view (a large interface) has no room for the light switch beside the panel: it stands above
+    // it, and when it cannot fit there either the panel keeps to its title line for now
+    let day = egui::Id::new("daylight");
+    let (day_shown, day_r) = ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, day)), m.area_rect(day)));
+    // and above tall «С чего начать» tiles the open panel itself may not fit: the view's top would hold it over them
+    let crowded = bottom - full_h < view.top() + 4.0 || day_shown && day_r.is_some_and(|d| d.left() < view.left() + 10.0 + w && bottom - full_h - 8.0 - d.height() < view.top() + 4.0);
+    // not even the title line fits above them: the tiles come first, the keys come back once they are put away
+    if bottom - 26.0 < view.top() + 4.0 {
+        return;
+    }
+    // an open tool column that needs the corner to show its whole group
+    // (the flag is left as it was when the column closed: the column itself must still be up)
+    let column = ctx.memory(|m| m.areas().visible_last_frame(&egui::LayerId::new(egui::Order::Middle, egui::Id::new("tool_group_row"))));
+    let give_way = column && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(super::toolgroups::KEYS_GIVE_WAY))).unwrap_or(false);
+    let open = s.keys_panel && !crowded && !give_way;
     let r = egui::Area::new(id).order(egui::Order::Middle).pivot(egui::Align2::LEFT_BOTTOM).fixed_pos(egui::pos2(view.left() + 10.0, bottom)).constrain_to(view).show(ctx, |ui| {
         theme::over_view_frame().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.set_max_width(300.0);

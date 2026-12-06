@@ -1291,6 +1291,25 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                     actions.push(a);
                 }
             }
+            // the picked face wears a texture made from a picture: its card opens again
+            if let Some(m) = v.material.as_ref().filter(|m| crate::content::can_edit(m)) {
+                let b = ui.button("Изменить свою текстуру…").on_hover_text("Открыть карточку текстуры выбранной грани: рельеф, блеск, свечение, звук шагов. Текстура поменяется везде, где лежит.");
+                theme::mark(ui.ctx(), "mat:edit_own", b.rect);
+                if b.clicked() {
+                    if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "edit_own", "material": m})) {
+                        actions.push(a);
+                    }
+                }
+            } else if let Some(m) = v.material.as_ref().filter(|m| !m.to_ascii_lowercase().starts_with("tools/")) {
+                // a game texture: a copy of its own in another colour, the game's relief and shine kept
+                let b = ui.button("Сделать свою копию…").on_hover_text("Своя текстура из текстуры выбранной грани, другого цвета: оттенок, насыщенность, светлее или темнее. Рельеф, блеск и звук шагов останутся как у текстуры игры.");
+                theme::mark(ui.ctx(), "mat:copy_stock", b.rect);
+                if b.clicked() {
+                    if let Ok(a) = serde_json::from_value::<Action>(json!({"cmd": "assets", "op": "copy_stock", "material": m})) {
+                        actions.push(a);
+                    }
+                }
+            }
         });
         let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
         let pack = f.pack.clone();

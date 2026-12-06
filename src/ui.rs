@@ -33,7 +33,7 @@ pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
-mod flyhold;
+pub(crate) mod flyhold;
 mod grips;
 mod nudge;
 pub mod guide;
@@ -50,6 +50,7 @@ pub(crate) mod kitbar;
 mod hidden_ui;
 pub(crate) mod keycap;
 pub(crate) mod prop;
+pub(crate) mod form;
 pub(crate) mod explain;
 mod files_win;
 mod start;
@@ -666,6 +667,10 @@ pub fn ent_matches(id: u64, e: &Ent, q: &str) -> bool {
 // ------------------------------------------------------------------------------------------ input
 
 fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
+    // Esc or another tool: the screen stays without a camera, and the next screen starts afresh
+    if ui.tool != Tool::Thing && ui.thing.camera_for.is_some() {
+        ui.thing.camera_for = None;
+    }
     if std::mem::take(&mut actions.replace_done) {
         ui.browser.replace_for = false;
     }
@@ -862,13 +867,14 @@ pub(crate) fn cam_control(
     pointer: Res<crate::input::Pointer>,
     mut cam: Query<&mut Transform, With<MainCam>>,
     mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    build: Option<Res<crate::build::BuildUi>>,
 ) {
     let Ok(mut tf) = cam.single_mut() else { return };
     let looking = buttons.pressed(MouseButton::Right);
     // a right click that does not turn the view opens the context menu
     // a right press that cancels a drag is only that
     // in the build tool a right click steps back instead
-    let holding = ui.drag.is_some() || ui.hd.drag.is_some() || ui.grips.busy() || ui.block.is_some() || ui.cutl.held() || ui.shape.centre.is_some();
+    let holding = ui.drag.is_some() || ui.hd.drag.is_some() || ui.grips.busy() || ui.block.is_some() || ui.cutl.held() || ui.shape.centre.is_some() || (ui.tool == Tool::Build && build.is_some_and(|b| b.held())) || ui.decal.held();
     let held_right = holding && set.move_while_placing;
     if buttons.just_pressed(MouseButton::Right) && !ui.over_ui && !held_right && !matches!(ui.tool, Tool::Build | Tool::Cutout | Tool::ShapeCut | Tool::Clip | Tool::Bevel | Tool::Ladder | Tool::Decal) {
         ui.extra.rpress = pointer.pos.or(ui.cursor).map(|c| extra::RightPress { at: c, raw: 0.0, px: 0.0, t: std::time::Instant::now(), frames: 0 });
@@ -1390,7 +1396,24 @@ fn fresh_over_ui(world: &mut World) {
                 || ctx.layer_id_at(e).is_some_and(|l| l.order != egui::Order::Background)
         }
     };
+    let b = world.resource::<ButtonInput<MouseButton>>();
+    let (pressed, down) = (b.get_just_pressed().next().is_some(), b.get_pressed().next().is_some());
+    if pressed {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(PRESS_IN_WORLD), !over));
+    } else if !down {
+        ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(PRESS_IN_WORLD)));
+    }
+    let world_drag = down && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false);
+    let over = over && (menu || egui::Popup::is_any_open(&ctx) || !world_drag);
     world.resource_mut::<UiState>().over_ui = over;
+}
+
+const PRESS_IN_WORLD: &str = "wf_press_in_world";
+
+/// A button held since a press over the world: the drag stays the world's when it passes over a panel, a faded
+/// one included, and the panel does not take its release.
+fn held_from_world(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.any_down()) && ctx.data(|d| d.get_temp::<bool>(egui::Id::new(PRESS_IN_WORLD))).unwrap_or(false)
 }
 
 fn cursor_ray(world: &mut World) -> Option<(Vec2, Ray3d)> {
@@ -1652,19 +1675,42 @@ const TOAST_AVOIDS: [(&str, egui::Order); 8] = [
     ("lesson_end", egui::Order::Foreground),
 ];
 
-/// Where the toast stands, as its bottom centre: near the bottom of the view, raised above every such panel
-/// it would lie over (sizes from the frame before). When the panels stand so tall that no gap is left under
-/// them in the middle (a large interface stacks the keys, the light switch and a lesson card), it moves
-/// sideways to the nearest place that is free from top to bottom.
-fn toast_at(ctx: &egui::Context, view: egui::Rect) -> egui::Pos2 {
-    let size = ctx.memory(|m| m.area_rect(egui::Id::new("toast"))).map_or(egui::vec2(420.0, 34.0), |r| r.size());
-    let panels: Vec<egui::Rect> = TOAST_AVOIDS
+/// Inner margin of the toast's frame, and the width it keeps at least while the view allows: a message wrapped
+/// narrower than this breaks inside words.
+const TOAST_MARGIN: egui::Vec2 = egui::vec2(14.0, 8.0);
+const TOAST_MIN_W: f32 = 300.0;
+const TOAST_ROWS: usize = 3;
+
+/// The toast's text laid out before it is placed, so its place is found for the size it will have: whole words
+/// only, a short message on one line, a long one about a third of its length wide, at most three lines (the
+/// status line keeps the whole of it).
+fn toast_galley(ctx: &egui::Context, text: &str, view: egui::Rect, color: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(14.0);
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let natural = painter.layout_no_wrap(text.to_string(), font.clone(), color).size().x;
+    let most = (view.width() - 2.0 * TOAST_MARGIN.x - 32.0).clamp(160.0, 560.0);
+    let w = natural.min((natural / TOAST_ROWS as f32 + 24.0).max(TOAST_MIN_W)).min(most);
+    let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, w);
+    job.wrap.max_rows = TOAST_ROWS;
+    job.wrap.break_anywhere = false;
+    painter.layout_job(job)
+}
+
+/// Where the toast of `size` stands, as its bottom centre: near the bottom of the view, raised above every such
+/// panel it would lie over (sizes from the frame before), clear of the pointer, where the action goes on. When
+/// the panels stand so tall that no gap is left under them in the middle, it moves sideways to the nearest place
+/// that is free from top to bottom.
+fn toast_at(ctx: &egui::Context, view: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    let mut panels: Vec<egui::Rect> = TOAST_AVOIDS
         .iter()
         .filter_map(|(id, order)| {
             let id = egui::Id::new(*id);
             ctx.memory(|m| (m.areas().visible_last_frame(&egui::LayerId::new(*order, id)), m.area_rect(id))).0.then(|| ctx.memory(|m| m.area_rect(id))).flatten()
         })
         .collect();
+    if let Some(p) = ctx.pointer_latest_pos().filter(|p| view.contains(*p)) {
+        panels.push(egui::Rect::from_center_size(p, egui::vec2(48.0, 48.0)));
+    }
     let lowest = view.bottom() - 18.0;
     let highest = view.top() + size.y + 8.0;
     // the bottom under which it lies clear at `x`, raised past each panel in its way; None when it runs out of view
@@ -2732,6 +2778,26 @@ pub fn draw_selection(mut gizmos: Gizmos, sel: Res<Selection>, ents: Res<Ents>, 
             let mount = ui.thing.mount();
             let other = ui.thing.kind == crate::things::OTHER;
             match k.key {
+                _ if ui.thing.camera_step().is_some() => {
+                    // where the camera will stand; on a floor or a ceiling it looks the way the view does
+                    let (p, ang) = crate::screen::camera_spot(to_source(o).map(f64::from), to_source(n).map(f64::from), 0.0);
+                    let p = Vec3::from_array(scene::to_bevy32(p.map(|v| v as f32)));
+                    gizmos.sphere(Isometry3d::from_translation(p), 8.0, c);
+                    gizmos.line(o, p, c.with_alpha(0.6));
+                    if n.y.abs() < 0.7 {
+                        gizmos.arrow(p, p + scene::view_dir(ang[0] as f32, ang[1] as f32) * 32.0, c);
+                    }
+                }
+                _ if matches!(mount, crate::things::Mount::Wall(_)) => {
+                    let crate::things::Mount::Wall(s) = mount else { unreachable!() };
+                    // the panel flat on the wall, a hair out so it is not lost in it
+                    let (up, side) = (Vec3::Y, n.cross(Vec3::Y).normalize_or(Vec3::X));
+                    let c0 = o + n * 1.5;
+                    let (hw, hh) = (side * s[0] * 0.5, up * s[1] * 0.5);
+                    gizmos.linestrip([c0 - hw - hh, c0 + hw - hh, c0 + hw + hh, c0 - hw + hh, c0 - hw - hh], c);
+                    gizmos.line(c0 - hw * 0.5 + hh * 0.1, c0 - hw * 0.1 + hh * 0.5, c);
+                    gizmos.arrow(c0, c0 + n * 24.0, c.with_alpha(0.6));
+                }
                 _ if matches!(mount, crate::things::Mount::Zone(_)) => {
                     let crate::things::Mount::Zone(s) = mount else { unreachable!() };
                     let s = if !other && crate::things::mech_of(k).is_some() { crate::things::turned(s, a[1]) } else { s };
@@ -3684,12 +3750,14 @@ fn ui_system(
         // for its header and a row of models; above 640 points the cards are laid out as they always were
         let room = ui.available_height();
         // the plants card scrolls by itself
-        // room is kept for the selection's card only when there is one: with nothing picked the options (the
-        // ruler's measurements, a cut's buttons) get the whole panel
+        let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage;
+        // under «Свойства» only the selection's short card follows, and it keeps much less; with nothing picked
+        // the options (the ruler's measurements, a cut's buttons) get the whole panel
         let card_under = has_sel || brush_view.is_some_and(|v| v.count > 0);
-        let short = ui.ctx().content_rect().height() <= 640.0 && u.tool != Tool::Foliage && card_under;
+        let below = if u.tab == Tab::Browser { 400.0 } else if card_under { 160.0 } else { 0.0 };
         // with nothing under them the options still scroll once they are taller than the panel
-        let bottom = if short { ui.cursor().top() + (room - 400.0).max(120.0) } else if card_under { f32::INFINITY } else { ui.max_rect().bottom() };
+        let open_end = u.tab == Tab::Browser || card_under;
+        let bottom = if short { ui.cursor().top() + (room - below).max(120.0) } else if open_end { f32::INFINITY } else { ui.max_rect().bottom() };
         theme::fit_scroll(ui, "tool_options", bottom, |ui| tool_options(ui, u, &figs, &mut actions, catalog.as_deref_mut(), &tex));
         if let (Tool::Thing, Some(lib)) = (&u.tool, lib.as_deref()) {
             let frame = prop::frame();
@@ -3711,12 +3779,15 @@ fn ui_system(
             // room for the selection's card under it
             let card_below = has_sel || brush_view.is_some_and(|v| v.count > 0);
             let h = (ui.available_height() * if card_below { 0.62 } else { 1.0 }).max(220.0);
-            let out = egui::ScrollArea::vertical().id_salt("block_panel").max_height(h).show(ui, |ui| {
+            let key = egui::Id::new("block_panel");
+            let from = theme::marks_made(ui.ctx());
+            let out = theme::lesson_offset(ui.ctx(), key, egui::ScrollArea::vertical().id_salt(key).max_height(h)).show(ui, |ui| {
                 prop::frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     block_panel(ui, u, &mut face_ui, lib.as_deref().map(|l| &l.vfs));
                 })
             });
+            theme::lesson_sight(ui.ctx(), key, from, out.inner_rect, out.state.offset.y, out.content_size.y);
             theme::mark(ui.ctx(), "block:panel", out.inner_rect);
             ui.add_space(6.0);
         }
@@ -3787,13 +3858,18 @@ fn ui_system(
         } else {
             ctx.request_repaint();
             let alpha = ((4.0 - age) / 0.5).clamp(0.0, 1.0);
-            let at = toast_at(&ctx, view_rect);
+            let galley = toast_galley(&ctx, m, view_rect, theme::TEXT.gamma_multiply(alpha));
+            let rows = galley.rows.len();
+            let at = toast_at(&ctx, view_rect, galley.size() + 2.0 * TOAST_MARGIN + egui::vec2(2.0, 2.0));
             egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).interactable(false).pivot(egui::Align2::CENTER_BOTTOM).fixed_pos(at).show(&ctx, |ui| {
-                egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                    let r = ui.label(egui::RichText::new(m.as_str()).size(14.0).color(theme::TEXT.gamma_multiply(alpha)));
+                let margin = egui::Margin::symmetric(TOAST_MARGIN.x as i8, TOAST_MARGIN.y as i8);
+                let f = egui::Frame::new().fill(theme::OVER_VIEW.gamma_multiply(alpha)).stroke(egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(alpha))).corner_radius(6).inner_margin(margin).show(ui, |ui| {
+                    let r = ui.add(egui::Label::new(galley).wrap_mode(egui::TextWrapMode::Extend));
                     theme::mark(ui.ctx(), "toast", r.rect);
                 });
+                theme::mark(ui.ctx(), "toast:frame", f.response.rect);
             });
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("toast_rows"), rows));
         }
     }
     modebar::note(&ctx, u, view_rect);
@@ -4343,10 +4419,12 @@ fn ui_system(
             "hint": extra::hint(u, sel.ids.len(), finder.active(), &settings, view.mode),
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
+        actions.ui_report["simple"] = serde_json::json!(u.simple);
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));
         actions.ui_report["typing"] = serde_json::json!(u.typing);
+        actions.ui_report["toast_rows"] = serde_json::json!(u.toast.as_ref().and_then(|_| ctx.data(|d| d.get_temp::<usize>(egui::Id::new("toast_rows")))));
         // what egui takes the window for, and whether a text field holds the caret
         actions.ui_report["egui_focused"] = serde_json::json!(ctx.input(|i| i.focused));
         actions.ui_report["caret"] = serde_json::json!(ctx.text_edit_focused());
@@ -4394,12 +4472,13 @@ fn ui_system(
     let pos = ctx.input(|i| i.pointer.hover_pos());
     u.over_ui = u.browser.big
         || ctx.egui_is_using_pointer()
-        || pos
-            .map(|p| {
-                !view_rect.contains(p)
-                    || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
-            })
-            .unwrap_or(false);
+        || !held_from_world(&ctx)
+            && pos
+                .map(|p| {
+                    !view_rect.contains(p)
+                        || ctx.layer_id_at(p).map(|l| l.order != egui::Order::Background).unwrap_or(false)
+                })
+                .unwrap_or(false);
     // A clicked button or list row keeps egui's keyboard focus: Tab, Space and Enter would then go to it
     // and every shortcut would stay off. Only a text field holds the keyboard.
     typing::end_pass(&ctx);

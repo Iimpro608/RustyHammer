@@ -123,6 +123,7 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
         return None;
     }
     if crate::actions::replaces_map(a) || matches!(a, A::Quit) {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
         return None;
     }
@@ -161,6 +162,7 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
 pub fn on_close(world: &mut World, mut seen: Local<bevy::ecs::message::MessageCursor<bevy::window::WindowCloseRequested>>) {
     let asked = world.get_resource::<Messages<bevy::window::WindowCloseRequested>>().is_some_and(|m| seen.read(m).count() > 0);
     if asked && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
     }
 }
@@ -169,6 +171,7 @@ pub fn on_close(world: &mut World, mut seen: Local<bevy::ecs::message::MessageCu
 pub fn on_exit(world: &mut World) {
     let exiting = world.get_resource::<Messages<bevy::app::AppExit>>().is_some_and(|m| !m.is_empty());
     if exiting && world.get_resource::<Dropping>().is_some_and(|d| d.active()) {
+        world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
     }
 }

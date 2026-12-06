@@ -149,7 +149,16 @@ L.fit([[192, OY + 160, Z + 96]])
 p = L.px([192, OY + 160, Z + 96])
 L.free(p)
 e.inp({'move': [p[0] + 5, p[1] + 3]}, {'wait': 3}, {'move': p}, {'sleep': 500}, {'click': 'left'}, frames=10)
-L.done(9, 'the cut word in the wall')
+if not L.wait_step(lambda ls: (ls.get('step') or 0) > 9, 6):
+    e.shot('forms_cut_hover')
+    print('cut word hover:', (e.ui() or {}).get('text'), 'camera', e.call(cmd='camera'), flush=True)
+if not L.done(9, 'the cut word in the wall'):
+    cam = e.call(cmd='camera') or {}
+    c = cam.get('pos') or [0, 0, 0]
+    to = [192, OY + 160, Z + 96]
+    d = [to[i] - c[i] for i in range(3)]
+    n = sum(x * x for x in d) ** 0.5 or 1
+    print('cut word missed: aimed', [round(x) for x in p], 'camera', cam, 'sight to the spot', e.call(cmd='raycast', **{'from': c, 'dir': [x / n for x in d]}), flush=True)
 deep = [front(x, z) for x in range(120, 270, 6) for z in range(72, 124, 6)]
 e.check(max([y for y in deep if y is not None] or [0]) > 161, 'somewhere in the word a ray goes into the wall past its face')
 e.shot('forms_words')

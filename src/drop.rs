@@ -172,6 +172,7 @@ pub fn map_replaced(world: &mut World) {
     crate::ui::map_replaced(world);
     crate::erosion::map_replaced(world);
     crate::sculpt::map_replaced(world);
+    crate::groundsel::map_replaced(world);
     if let Some(mut a) = world.get_resource_mut::<crate::actions::Actions>() {
         let n = a.drop_old_map();
         if n > 0 {

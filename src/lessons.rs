@@ -1358,14 +1358,22 @@ fn resolve(world: &mut World, mut v: Value) -> Value {
         }
         return v;
     }
-    // a block asked for `ground`: its box heights count from the ground under its middle (a hill, a plateau)
+    // a block asked for `ground`: its box heights count from the ground under its middle (a hill, a plateau);
+    // so does the point a block is picked by (`at`) and the line of a cut
     if v.get("cmd").and_then(|c| c.as_str()) == Some("brush") && v.get("ground").and_then(|g| g.as_bool()) == Some(true) {
         let get = |k: &str| v.get(k).and_then(|x| serde_json::from_value::<[f64; 3]>(x.clone()).ok());
-        if let (Some(lo), Some(hi)) = (get("lo"), get("hi")) {
+        let (lo, hi, at) = (get("lo"), get("hi"), get("at"));
+        if let (Some(lo), Some(hi)) = (lo, hi) {
             let z = ground_at(world, (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0).unwrap_or(0.0).round();
             if let Some(o) = v.as_object_mut() {
                 o.insert("lo".into(), serde_json::json!([lo[0], lo[1], lo[2] + z]));
                 o.insert("hi".into(), serde_json::json!([hi[0], hi[1], hi[2] + z]));
+            }
+        }
+        if let Some(at) = at {
+            let z = ground_at(world, at[0], at[1]).unwrap_or(0.0).round();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("at".into(), serde_json::json!([at[0], at[1], at[2] + z]));
             }
         }
         if let Some(o) = v.as_object_mut() {

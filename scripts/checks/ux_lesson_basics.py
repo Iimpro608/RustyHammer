@@ -236,8 +236,19 @@ while time.time() < end and (e.call(cmd='drop', op='status') or {}).get('active'
     time.sleep(0.5)
 L.done(19, 'a pile of crates')
 cs = crates()
-low = [c for c in cs if -4 < c['origin'][2] - L.ground(c['origin'][0], c['origin'][1]) < 84]
-e.check(len(cs) >= 4 and len(low) == len(cs), f'the copies lie on the ground or on each other round the crate ({len(low)} of {len(cs)})')
+
+
+def rests(c):
+    """On the ground, or on another crate right under it: a pile may stand three high, none hangs in the air."""
+    x, y, z = c['origin']
+    if -4 < z - L.ground(x, y) < 48:
+        return True
+    return any(d is not c and math.hypot(d['origin'][0] - x, d['origin'][1] - y) < 48 and 8 < z - d['origin'][2] < 60 for d in cs)
+
+
+low = [c for c in cs if rests(c)]
+tall = max([c['origin'][2] - L.ground(c['origin'][0], c['origin'][1]) for c in cs] or [0])
+e.check(len(cs) >= 4 and len(low) == len(cs), f'the copies lie on the ground or on each other round the crate ({len(low)} of {len(cs)}, highest {tall:.0f})')
 e.shot('basics_pile')
 
 L.end_card(nxt='home', guide=['tool.select', 'tool.place', 'tool.light', 'tool.rotate'])

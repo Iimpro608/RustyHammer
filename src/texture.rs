@@ -42,6 +42,11 @@ pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
+    load_max(bytes, MAX_DIM)
+}
+
+/// Decodes a VTF skipping mip levels larger than `max_dim` without reading or decoding them.
+pub fn load_max(bytes: &[u8], max_dim: u32) -> Result<TexData, TexError> {
     let vtf = Vtf::from_bytes(bytes).map_err(|e| TexError::Parse(e.to_string()))?;
     let h = &vtf.header;
     let fmt = h.image_format;
@@ -58,10 +63,11 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
         _ => None,
     };
 
+    let limit = max_dim.max(1);
     let mut first = 0u8;
     while first + 1 < mip_count {
         let (w, hh, _) = h.mip_dimensions(first);
-        if (w as u32) <= MAX_DIM && (hh as u32) <= MAX_DIM {
+        if (w as u32) <= limit && (hh as u32) <= limit {
             break;
         }
         first += 1;

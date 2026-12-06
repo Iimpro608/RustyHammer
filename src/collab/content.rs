@@ -983,7 +983,7 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
     };
     let mut batch = crate::scene::AssetBatch { models: vec![(m.to_string(), crate::scene::ModelEntry { parts: vec![(mesh, vec![LOADING_MAT.to_string()])], info, bvh })], ..Default::default() };
     if !world.resource::<Lib>().mats.contains_key(LOADING_MAT) {
-        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
+        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {

@@ -1358,6 +1358,7 @@ fn status(world: &mut World) -> Value {
         v["selection_count"] = json!(sel.ids.len());
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
+        v["material_relief"] = json!(lib.relief_applied);
         v["counts"] = json!({
             "point_entities": ed.doc.points().count(),
             "props": world.resource::<Ents>().pick.values().filter(|p| p.model.is_some()).count(),
@@ -2823,6 +2824,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         let v = n.json();
                         match n.save() {
                             Ok(()) => {
+                                crate::settings::set_material_relief(n.material_relief);
                                 *world.resource_mut::<crate::settings::Settings>() = n;
                                 Ok(json!({"settings": v, "file": crate::settings::file()}))
                             }

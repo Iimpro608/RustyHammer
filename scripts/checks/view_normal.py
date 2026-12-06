@@ -1,0 +1,434 @@
+"""Viewport relief and shine check: two side-by-side blocks lit from the side by one light, one with a stock
+LightmappedGeneric material that has $bumpmap (and no $ssbump) and one with a plain material without $bumpmap or
+$envmap. Toggles `material_relief` through the control port, waits by editor state, checks `material_info`, and
+compares the on/off window shots inside each block's screen region.
+
+    python -I scripts/checks/view_normal.py   (WF_EXE, RH_ASSETS_SB, WF_SCALE, RH_LAYOUT=full)"""
+import json, math, os, re, shutil, sys, time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from assetslib import *  # noqa
+
+scale = float(os.environ.get('WF_SCALE') or 1.0)
+tag = f'vn{int(scale * 100)}{"f" if not SIMPLE else "s"}'
+install_copy()
+for d in ('/out', '/autosave', '/maps', '/lad'):
+    shutil.rmtree(W + d, ignore_errors=True)
+os.makedirs(MAPS, exist_ok=True)
+
+
+# ------------------------------------------------------------------------------------------ VPK material discovery
+
+BUMP_CANDIDATES = [
+    'brick/brickwall001a',
+    'brick/brickwall003a',
+    'concrete/concretefloor001a',
+    'tile/tilefloor001a',
+    'metal/metalwall001a',
+    'stone/stonewall006a',
+    'brick/brickwall005a',
+    'brick/brickwall014a',
+    'brick/brickwall026b',
+    'concrete/concretewall001a',
+    'stone/stonewall005a',
+]
+
+PLAIN_CANDIDATES = [
+    'dev/dev_measuregeneric01',
+    'dev/dev_measuregeneric01b',
+    'dev/dev_measurewall01a',
+    'dev/dev_measurewall01b',
+    'dev/reflectivity_50',
+    'dev/reflectivity_30',
+    'concrete/concretewall011a',
+    'plaster/plasterwall001a',
+]
+
+
+def open_vpks():
+    out = []
+    gmod_root = os.path.dirname(HL2)
+    paths = [
+        f'{HL2}/hl2_misc_dir.vpk',
+        f'{HL2}/hl2_textures_dir.vpk',
+        f'{gmod_root}/garrysmod/garrysmod_dir.vpk',
+    ]
+    for p in paths:
+        if os.path.isfile(p):
+            out.append(Vpk(p))
+    return out
+
+
+def vpk_read(vpks, rel):
+    key = rel.replace('\\', '/').lstrip('/').lower()
+    for v in vpks:
+        if key in v.files:
+            return v.read(key)
+    return None
+
+
+def vpk_exists(vpks, rel):
+    key = rel.replace('\\', '/').lstrip('/').lower()
+    return any(key in v.files for v in vpks)
+
+
+def tokenize_vmt(text):
+    text = re.sub(r'//[^\r\n]*', '', text)
+    return [m.group(1) if m.group(1) is not None else m.group(0)
+            for m in re.finditer(r'"([^"]*)"|[{}]|[^\s{}"]+', text)]
+
+
+def parse_block(toks, i):
+    items = []
+    while i < len(toks):
+        t = toks[i]
+        if t == '}':
+            return items, i + 1
+        i += 1
+        if i >= len(toks):
+            break
+        if toks[i] == '{':
+            sub, i = parse_block(toks, i + 1)
+            items.append((t.lower(), sub))
+        else:
+            items.append((t.lower(), toks[i]))
+            i += 1
+    return items, i
+
+
+def load_vmt(vpks, mat_name, depth=0):
+    if depth > 6:
+        return None, {}
+    path = mat_name.replace('\\', '/').lstrip('/').lower()
+    if not path.startswith('materials/'):
+        path = 'materials/' + path
+    if not path.endswith('.vmt'):
+        path += '.vmt'
+    raw = vpk_read(vpks, path)
+    if raw is None:
+        return None, {}
+    toks = tokenize_vmt(raw.decode('latin1', errors='replace'))
+    if len(toks) < 2 or toks[1] != '{':
+        return None, {}
+    shader = toks[0].lower()
+    items, _ = parse_block(toks, 2)
+    if shader == 'patch':
+        inc = next((v for k, v in items if k == 'include' and isinstance(v, str)), None)
+        if not inc:
+            return None, {}
+        shader, params = load_vmt(vpks, inc, depth + 1)
+        if shader is None:
+            return None, {}
+        for k, v in items:
+            if k in ('insert', 'replace') and isinstance(v, list):
+                for pk, pv in v:
+                    if isinstance(pv, str) and (k == 'insert' or pk in params):
+                        params[pk] = pv
+        return shader, params
+    params = {}
+    for k, v in items:
+        if isinstance(v, str):
+            params[k] = v
+        elif isinstance(v, list) and k in ('>=dx90', '>=dx90_20b', 'dx95', '>=dx95'):
+            for sk, sv in v:
+                if isinstance(sv, str):
+                    params[sk] = sv
+    return shader, params
+
+
+def is_true(val):
+    if val is None:
+        return False
+    s = val.strip().lower()
+    if s in ('1', 'true'):
+        return True
+    try:
+        return float(s) != 0.0
+    except ValueError:
+        return False
+
+
+def vtf_rel(name):
+    p = name.replace('\\', '/').lstrip('/').lower()
+    if not p.startswith('materials/'):
+        p = 'materials/' + p
+    if not p.endswith('.vtf'):
+        p += '.vtf'
+    return p
+
+
+def pick_materials(vpks):
+    bump_mat = None
+    bump_vtf = None
+    for cand in BUMP_CANDIDATES:
+        shader, params = load_vmt(vpks, cand)
+        if shader != 'lightmappedgeneric':
+            continue
+        if is_true(params.get('$ssbump')):
+            continue
+        b = (params.get('$bumpmap') or params.get('$normalmap') or '').strip()
+        if not b:
+            continue
+        bv = vtf_rel(b)
+        if vpk_exists(vpks, bv):
+            bump_mat, bump_vtf = cand, bv
+            break
+
+    plain_mat = None
+    for cand in PLAIN_CANDIDATES:
+        shader, params = load_vmt(vpks, cand)
+        if shader != 'lightmappedgeneric':
+            continue
+        if (params.get('$bumpmap') or params.get('$normalmap') or '').strip():
+            continue
+        if (params.get('$envmap') or '').strip():
+            continue
+        base = (params.get('$basetexture') or '').strip()
+        if base and vpk_exists(vpks, vtf_rel(base)):
+            plain_mat = cand
+            break
+
+    return bump_mat, bump_vtf, plain_mat
+
+
+# ------------------------------------------------------------------------------------------ geometry and image diff
+
+def make_test_map(name, bump_mat, plain_mat):
+    d = f'{MAPS}/{name}'
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    solids = [
+        # Floor
+        box(-512, -256, -16, 512, 512, 0, plain_mat, 2),
+        # Left wall block: bump material (front face at y = 256, x = -240..-16, z = 0..240)
+        box(-240, 256, 0, -16, 320, 240, bump_mat, 3),
+        # Right wall block: plain material (front face at y = 256, x = 16..240, z = 0..240)
+        box(16, 256, 0, 240, 320, 240, plain_mat, 4),
+    ]
+    vmf = (
+        'versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
+        'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
+        + ''.join(solids) + '}\n'
+        'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 90 0"\n\t"origin" "0 0 8"\n}\n'
+        # One side light close to the wall plane so light hits both blocks at a grazing angle
+        'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 245 230 1200"\n\t"origin" "-340 160 140"\n}\n'
+    )
+    path = f'{d}/{name}.vmf'
+    open(path, 'w', newline='\r\n').write(vmf)
+    json.dump({'format': 1, 'name': name, 'game_content': True, 'mounts': [], 'output': 'out'},
+              open(f'{d}/{name}.rhproj', 'w'), indent=1)
+    return path
+
+
+def project(pt, cam_pos, pitch_deg, yaw_deg, fov_deg, win_w, win_h):
+    p = math.radians(pitch_deg)
+    y = math.radians(yaw_deg)
+    f = (math.cos(p) * math.cos(y), math.cos(p) * math.sin(y), -math.sin(p))
+    r = (math.sin(y), -math.cos(y), 0.0)
+    u = (r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0])
+    q = (pt[0] - cam_pos[0], pt[1] - cam_pos[1], pt[2] - cam_pos[2])
+    z = q[0] * f[0] + q[1] * f[1] + q[2] * f[2]
+    x = q[0] * r[0] + q[1] * r[1] + q[2] * r[2]
+    yv = q[0] * u[0] + q[1] * u[1] + q[2] * u[2]
+    ty = math.tan(math.radians(fov_deg) / 2.0)
+    tx = ty * win_w / max(win_h, 1.0)
+    ndc_x = x / (z * tx)
+    ndc_y = yv / (z * ty)
+    return (ndc_x + 1.0) * 0.5 * win_w, (1.0 - ndc_y) * 0.5 * win_h, z
+
+
+def face_screen_rect(x0, x1, y_plane, z0, z1, cam_pos, ang, fov, win_w, win_h, view_rect):
+    """Conservative axis-aligned box strictly inside a vertical wall face's screen projection and `view_rect`."""
+    corners = [
+        project((x0, y_plane, z0), cam_pos, ang[0], ang[1], fov, win_w, win_h),
+        project((x1, y_plane, z0), cam_pos, ang[0], ang[1], fov, win_w, win_h),
+        project((x0, y_plane, z1), cam_pos, ang[0], ang[1], fov, win_w, win_h),
+        project((x1, y_plane, z1), cam_pos, ang[0], ang[1], fov, win_w, win_h),
+    ]
+    assert all(c[2] > 10.0 for c in corners), f'face behind camera: {corners}'
+    # Inner rectangle of the perspective quad: inner x bounds and inner y bounds
+    left = max(corners[0][0], corners[2][0])
+    right = min(corners[1][0], corners[3][0])
+    top = max(corners[2][1], corners[3][1])
+    bot = min(corners[0][1], corners[1][1])
+    # Clamp inside the unobstructed middle of the 3D view (avoiding top mode bar and bottom key hints)
+    vx0, vy0, vx1, vy1 = view_rect
+    vh = vy1 - vy0
+    left = max(left, vx0 + 16)
+    right = min(right, vx1 - 16)
+    top = max(top, vy0 + vh * 0.16)
+    bot = min(bot, vy1 - vh * 0.22)
+    return (left, top, right, bot)
+
+
+def mad_rgb(p_a, p_b, logical_box, win_w, win_h):
+    """Mean absolute RGB difference per channel between two PNGs inside a logical-pixel rectangle."""
+    wa, bppa, la = png_lines(p_a)
+    wb, bppb, lb = png_lines(p_b)
+    assert (wa, len(la)) == (wb, len(lb)), f'shot size mismatch: {(wa, len(la))} vs {(wb, len(lb))}'
+    ha = len(la)
+    sx, sy = wa / max(win_w, 1.0), ha / max(win_h, 1.0)
+    x0 = max(0, int(round(logical_box[0] * sx)))
+    y0 = max(0, int(round(logical_box[1] * sy)))
+    x1 = min(wa, int(round(logical_box[2] * sx)))
+    y1 = min(ha, int(round(logical_box[3] * sy)))
+    total, n = 0.0, 0
+    for y in range(y0, y1):
+        ra, rb = la[y], lb[y]
+        for x in range(x0, x1):
+            oa, ob = x * bppa, x * bppb
+            total += abs(ra[oa] - rb[ob]) + abs(ra[oa + 1] - rb[ob + 1]) + abs(ra[oa + 2] - rb[ob + 2])
+            n += 3
+    return total / max(n, 1), (x1 - x0) * (y1 - y0)
+
+
+def rect_mean_rgb(path, logical_box, win_w, win_h):
+    """Mean RGB colour inside a logical-pixel rectangle of a PNG."""
+    w, bpp, lines = png_lines(path)
+    h = len(lines)
+    sx, sy = w / max(win_w, 1.0), h / max(win_h, 1.0)
+    x0 = max(0, int(round(logical_box[0] * sx)))
+    y0 = max(0, int(round(logical_box[1] * sy)))
+    x1 = min(w, int(round(logical_box[2] * sx)))
+    y1 = min(h, int(round(logical_box[3] * sy)))
+    sr = sg = sb = 0.0
+    n = 0
+    for y in range(y0, y1):
+        r = lines[y]
+        for x in range(x0, x1):
+            o = x * bpp
+            sr += r[o]
+            sg += r[o + 1]
+            sb += r[o + 2]
+            n += 1
+    n = max(n, 1)
+    return (sr / n, sg / n, sb / n)
+
+
+def fmt_rgb(c):
+    return f'({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f})'
+
+
+def until(what, pred, timeout=30):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        v = pred()
+        if v:
+            return v
+        time.sleep(0.15)
+    check(False, f'timed out: {what}')
+    return None
+
+
+# ------------------------------------------------------------------------------------------ run check
+
+vpks = open_vpks()
+check(len(vpks) > 0, f'game VPKs opened: {len(vpks)}')
+bump_mat, bump_vtf, plain_mat = pick_materials(vpks)
+check(bool(bump_mat), f'stock bump material picked: {bump_mat} ({bump_vtf})')
+check(bool(plain_mat), f'stock plain material picked: {plain_mat}')
+if not bump_mat or not plain_mat:
+    finish()
+
+vmf = make_test_map('viewnormal', bump_mat, plain_mat)
+ed = Ed(tag, args=[vmf], scale=scale)
+try:
+    st = ed.wait_loaded()
+    ed.settle(8)
+
+    # Ensure starting state has relief enabled
+    cur_set = ed.call(cmd='settings')['settings']
+    if not cur_set.get('material_relief', True):
+        ed.call(cmd='settings', set={'material_relief': True})
+        until('material_relief applied true', lambda: ed.call(cmd='status').get('material_relief') is True, 30)
+        until('light settled after initial switch', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+
+    # Switch to fast game light so the side light entity illuminates the blocks
+    ed.call(cmd='run', name='view.lit_game')
+    until('fast game light active', lambda: 'быстро' in ((ed.call(cmd='status').get('light') or {}).get('mode') or '').lower(), 15)
+    until('fast light settled', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+
+    # Position camera at a grazing angle looking at both side-by-side blocks, offset so both sit inside view_rect
+    st = ed.call(cmd='status')
+    cv = st['camera_view']
+    win_w, win_h = cv['size']
+    fov = cv['fov'] or 62.0
+    v = ed.view()
+    # Aim so the midpoint between the two blocks lands near the horizontal center of view_rect
+    cam_pos = [320.0, -90.0, 128.0]
+    target = [20.0, 256.0, 120.0]
+    dx, dy, dz = target[0] - cam_pos[0], target[1] - cam_pos[1], target[2] - cam_pos[2]
+    base_yaw = math.degrees(math.atan2(dy, dx))
+    base_pitch = math.degrees(math.atan2(-dz, math.hypot(dx, dy)))
+    # Shift yaw slightly so midpoint lands at the centre of view_rect instead of full window centre
+    vcx = (v[0] + v[2]) * 0.5
+    ndc_shift = (vcx / max(win_w, 1.0)) * 2.0 - 1.0
+    tx = math.tan(math.radians(fov) / 2.0) * win_w / max(win_h, 1.0)
+    yaw = base_yaw + math.degrees(math.atan(ndc_shift * tx))
+    ang = [base_pitch, yaw]
+
+    ed.call(cmd='camera', pos=cam_pos, ang=ang)
+    ed.settle(15)
+
+    # Move pointer to the corner of the view so no hover highlight sits on either block
+    ed.inp({'move': [v[0] + 6, v[1] + 6]}, frames=6)
+    ed.settle(8)
+
+    # Check material info via control port with setting ON
+    st_on = ed.call(cmd='status')
+    check(st_on.get('material_relief') is True, f'status reports material_relief=True: {st_on.get("material_relief")}')
+    mi_bump_on = ed.call(cmd='face', op='material_info', material=bump_mat)
+    mi_plain_on = ed.call(cmd='face', op='material_info', material=plain_mat)
+    check(mi_bump_on.get('loaded') and mi_bump_on.get('relief') is True,
+          f'bump material has relief ON: {mi_bump_on}')
+    check(mi_plain_on.get('loaded') and mi_plain_on.get('relief') is False,
+          f'plain material has relief OFF: {mi_plain_on}')
+
+    shot_on = ed.shot('on')
+
+    # Turn material_relief OFF through control port and wait by editor state (not frame count)
+    ed.call(cmd='settings', set={'material_relief': False})
+    until('material_relief applied false', lambda: ed.call(cmd='status').get('material_relief') is False, 30)
+    until('fast light settled after off', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+    mi_bump_off = ed.call(cmd='face', op='material_info', material=bump_mat)
+    check(mi_bump_off.get('loaded') and mi_bump_off.get('relief') is False,
+          f'bump material reloads to relief OFF: {mi_bump_off}')
+    ed.settle(6)
+    shot_off = ed.shot('off')
+
+    # Turn material_relief back ON, confirm normal maps reload cleanly, and take a third shot
+    ed.call(cmd='settings', set={'material_relief': True})
+    until('material_relief restored true', lambda: ed.call(cmd='status').get('material_relief') is True, 30)
+    until('fast light settled after on-again', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+    mi_bump_back = ed.call(cmd='face', op='material_info', material=bump_mat)
+    check(mi_bump_back.get('relief') is True, f'bump material reloads back to relief ON: {mi_bump_back}')
+    ed.settle(6)
+    shot_on2 = ed.shot('on2')
+
+    # Compare pixel regions inside each block's front face across all three shots
+    bump_rect = face_screen_rect(-220, -36, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    plain_rect = face_screen_rect(36, 220, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    bump_m_on = rect_mean_rgb(shot_on, bump_rect, win_w, win_h)
+    bump_m_off = rect_mean_rgb(shot_off, bump_rect, win_w, win_h)
+    bump_m_on2 = rect_mean_rgb(shot_on2, bump_rect, win_w, win_h)
+    plain_m_on = rect_mean_rgb(shot_on, plain_rect, win_w, win_h)
+    plain_m_off = rect_mean_rgb(shot_off, plain_rect, win_w, win_h)
+    plain_m_on2 = rect_mean_rgb(shot_on2, plain_rect, win_w, win_h)
+    print(f'   bump  mean RGB: on={fmt_rgb(bump_m_on)} off={fmt_rgb(bump_m_off)} on2={fmt_rgb(bump_m_on2)}', flush=True)
+    print(f'   plain mean RGB: on={fmt_rgb(plain_m_on)} off={fmt_rgb(plain_m_off)} on2={fmt_rgb(plain_m_on2)}', flush=True)
+
+    bump_diff, bump_px = mad_rgb(shot_on, shot_off, bump_rect, win_w, win_h)
+    plain_diff, plain_px = mad_rgb(shot_on, shot_off, plain_rect, win_w, win_h)
+    bump_sym, _ = mad_rgb(shot_on, shot_on2, bump_rect, win_w, win_h)
+    plain_sym, _ = mad_rgb(shot_on, shot_on2, plain_rect, win_w, win_h)
+    print(f'   bump  rect {[round(x) for x in bump_rect]} ({bump_px} px): on/off MAD = {bump_diff:.2f}, on/on2 MAD = {bump_sym:.2f}', flush=True)
+    print(f'   plain rect {[round(x) for x in plain_rect]} ({plain_px} px): on/off MAD = {plain_diff:.2f}, on/on2 MAD = {plain_sym:.2f}', flush=True)
+    check(bump_px >= 400 and plain_px >= 400, f'both blocks cover enough screen pixels: bump={bump_px}, plain={plain_px}')
+    check(bump_diff >= 2.0, f'bump block visibly changes between ON and OFF: MAD {bump_diff:.2f} >= 2.0')
+    check(plain_diff <= 0.5, f'plain block stays unchanged between ON and OFF: MAD {plain_diff:.2f} <= 0.5')
+    check(bump_sym <= 0.5, f'bump block matches between ON and ON-again: MAD {bump_sym:.2f} <= 0.5')
+    check(plain_sym <= 0.5, f'plain block matches between ON and ON-again: MAD {plain_sym:.2f} <= 0.5')
+finally:
+    ed.stop()
+
+finish()

@@ -9275,6 +9275,9 @@
 "Полная сборка: настоящий свет и тени, можно отдавать": "Full build: real light and shadows, ready to give away",
 "После сборки: карта в игру": "After the build: the map into the game",
 "Красить землю: второй слой текстуры кистью": "Paint the ground: a second texture layer with a brush",
-"Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms"
+"Готовый дом: размер и комнаты на выбор": "A ready house: pick its size and rooms",
+"Показывать рельеф и блеск материалов": "Show material relief and shine",
+"Неровности и блеск поверхностей видны как в игре. Выключите, если редактор работает медленно": "Surface bumps and shine look like in the game. Turn off if the editor runs slowly",
+"рельеф блеск неровности отражения материалы скорость": "relief bump shine reflections materials speed"
 }
 }

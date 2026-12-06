@@ -170,6 +170,10 @@ try:
     A.click('together:trust:yes')
     s = live(A)
     check(bool(s) and s.get('role') == 'owner', f'A is in as Хозяин: {s and s.get("role")}')
+    tab = until('the server\'s map on a tab', lambda: next((t for t in A.call(cmd='tabs', op='state')['tabs'] if t['active']), None), 60) or {}
+    # the tab goes by the server's name; the map's file name is only in the hover
+    check(tab.get('title') == 'Проверка', f'the server\'s map tab is called by the server\'s name ({tab.get("title")!r})')
+    A.shot(f'{TAG}_tab')
     saved = A.call(cmd='settings').get('servers') if isinstance(A.call(cmd='settings'), dict) else None
     st = A.st()
     check(any(x.get('addr', '').endswith(str(F.port)) for x in st.get('saved_servers') or st.get('servers') or []), 'the server is remembered')

@@ -30,10 +30,10 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
                 let on = current.is_some_and(|c| same_path(c, &t.path));
                 let unsaved = if on { dirty } else { t.parked };
                 let busy = opening.is_some_and(|o| same_path(o, &t.path));
-                tab(ui, set, i, &t.title(), &t.path, title_max, on, unsaved, busy, loading, actions);
+                tab(ui, set, i, &t.title(), &t.tip(), &t.path, title_max, on, unsaved, busy, loading, actions);
             }
             ui.add_space(4.0);
-            let r = theme::icon_button_sized(ui, set, Icon::TabNew, "Открыть ещё одну карту в новой вкладке", false, !loading, 24.0);
+            let r = new_tab_button(ui, set, !loading);
             theme::mark(ui.ctx(), "tab:new", r.rect);
             if r.clicked() {
                 actions.push(Action::App(crate::app::AppReq::Dialog { kind: crate::app::DialogKind::Open }));
@@ -59,7 +59,7 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, title_max: f32, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
+fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, full: &str, path: &Path, title_max: f32, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
     let font = FontId::proportional(13.0);
     let color = if on { TEXT } else { TEXT_DIM };
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, color);
@@ -105,8 +105,7 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, path: &Path, tit
     }
     theme::mark(ui.ctx(), format!("tab:{i}"), rect);
     theme::mark(ui.ctx(), format!("tab_close:{i}"), close_rect);
-    let full = if title == path.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default() { path.display().to_string() } else { format!("{title}\n{}", path.display()) };
-    let tip = if unsaved { format!("{full}\nЕсть несохранённые правки") } else { full };
+    let tip = if unsaved { format!("{full}\nЕсть несохранённые правки") } else { full.to_string() };
     let close = close.on_hover_text("Закрыть вкладку");
     // by file, not by place: a close that lands after another one must not hit the neighbour; nothing while
     // a map is loading
@@ -147,4 +146,23 @@ pub fn ask_close(ctx: &egui::Context, actions: &mut Actions) {
             }
         });
     });
+}
+
+/// «+» for one more tab; without the icon file a plus is drawn, not the first letters of its meaning.
+fn new_tab_button(ui: &mut egui::Ui, set: &IconSet, enabled: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+    let hovered = resp.hovered() && enabled;
+    if hovered {
+        ui.painter().rect_filled(rect, 4, SURFACE_HI);
+    }
+    let fg = if !enabled { TEXT_DIM.gamma_multiply(0.6) } else if hovered { TEXT } else { egui::Color32::from_gray(190) };
+    let ir = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
+    if !icons::paint(ui.painter(), ir, Icon::TabNew, fg, set) {
+        let s = egui::Stroke::new(1.75, fg);
+        let (c, h) = (rect.center(), 6.0);
+        ui.painter().line_segment([c - vec2(h, 0.0), c + vec2(h, 0.0)], s);
+        ui.painter().line_segment([c - vec2(0.0, h), c + vec2(0.0, h)], s);
+    }
+    let tip = "Открыть ещё одну карту в новой вкладке";
+    if enabled { resp.on_hover_text(tip) } else { resp.on_disabled_hover_text(tip) }
 }

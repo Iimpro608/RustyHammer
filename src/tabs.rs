@@ -48,6 +48,9 @@ pub struct Tab {
     /// The name a map from a server or a room goes by: its file here is a cache with a made-up name.
     #[serde(default)]
     pub label: Option<String>,
+    /// That map's file name on the server, for the hover.
+    #[serde(default)]
+    pub shared_map: Option<String>,
 }
 
 impl Tab {
@@ -57,20 +60,30 @@ impl Tab {
         }
         self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "карта".into())
     }
-}
 
-/// What the tab of a shared map is called: the map's name as the server knows it, the room's for a room.
-pub fn shared_label(room: bool, map_name: &str) -> String {
-    let name = map_name.trim();
-    let name = name.strip_suffix(".vmf").unwrap_or(name);
-    match (room, name.is_empty()) {
-        (true, false) => format!("Комната: {name}"),
-        (true, true) => "Комната".into(),
-        (false, false) => name.to_string(),
-        (false, true) => "Карта с сервера".into(),
+    /// What the hover says: the whole name and where the map is.
+    pub fn tip(&self) -> String {
+        match &self.shared_map {
+            Some(m) if !m.is_empty() => format!("{}\nкарта на сервере: {m}", self.title()),
+            _ if self.label.is_some() => self.title(),
+            _ => self.path.display().to_string(),
+        }
     }
 }
 
+/// What the tab of a shared map is called: a server by the name its owner gave it, a room by its map. The
+/// file name stays for the hover: it is how the server stores the map, not what people call it.
+pub fn shared_label(room: bool, server_name: &str, map_name: &str) -> String {
+    let name = map_name.trim();
+    let name = name.strip_suffix(".vmf").unwrap_or(name);
+    let server = server_name.trim();
+    match (room, name.is_empty()) {
+        (true, false) => format!("Комната: {name}"),
+        (true, true) => "Комната".into(),
+        (false, _) if !server.is_empty() => server.to_string(),
+        (false, _) => "Карта с сервера".into(),
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
     tabs: Vec<Tab>,
@@ -409,8 +422,8 @@ pub fn leaving(world: &mut World, next: &Path) {
     });
     with(|st| {
         let lesson = find(st, &path).is_some_and(|i| st.saved.tabs[i].lesson);
-        let label = find(st, &path).and_then(|i| st.saved.tabs[i].label.clone());
-        let tab = Tab { path: norm(&path), parked, cam, points, solids, seed, reach, lesson, label };
+        let (label, shared_map) = find(st, &path).map(|i| (st.saved.tabs[i].label.clone(), st.saved.tabs[i].shared_map.clone())).unwrap_or_default();
+        let tab = Tab { path: norm(&path), parked, cam, points, solids, seed, reach, lesson, label, shared_map };
         match find(st, &path) {
             Some(i) => st.saved.tabs[i] = tab,
             None => st.saved.tabs.push(tab),
@@ -435,28 +448,31 @@ pub fn arrived(world: &mut World) {
         with(|st| st.single = Some(norm(&path)));
         return;
     }
-    let label = world.get_resource::<crate::collab::client::Collab>().filter(|_| crate::collab::active(world)).map(|c| shared_label(c.mode == crate::collab::proto::Mode::Code, &c.map_name));
+    let shared = world.get_resource::<crate::collab::client::Collab>().filter(|_| crate::collab::active(world));
+    let label = shared.map(|c| shared_label(c.mode == crate::collab::proto::Mode::Code, &c.server_name, &c.map_name));
+    let shared_map = shared.map(|c| c.map_name.clone());
     let (tab, kept, started) = with(|st| {
         // a lesson's map left behind with nothing unsaved is done with
         let before = st.saved.tabs.len();
         st.saved.tabs.retain(|t| !t.lesson || t.parked || same_path(&t.path, &path));
         // the same shared map comes back under a new cache name after a rejoin or a restart: one tab for it
         if label.is_some() {
-            st.saved.tabs.retain(|t| t.parked || same_path(&t.path, &path) || t.label != label);
+            st.saved.tabs.retain(|t| t.parked || same_path(&t.path, &path) || t.label != label || t.shared_map != shared_map);
         }
         if st.saved.tabs.len() != before {
             store(st);
         }
         let tab = match find(st, &path) {
             Some(i) => {
-                if label.is_some() && st.saved.tabs[i].label != label {
+                if label.is_some() && (st.saved.tabs[i].label != label || st.saved.tabs[i].shared_map != shared_map) {
                     st.saved.tabs[i].label = label.clone();
+                    st.saved.tabs[i].shared_map = shared_map.clone();
                     store(st);
                 }
                 st.saved.tabs[i].clone()
             }
             None => {
-                let t = Tab { path: norm(&path), label: label.clone(), ..Default::default() };
+                let t = Tab { path: norm(&path), label: label.clone(), shared_map: shared_map.clone(), ..Default::default() };
                 st.saved.tabs.push(t.clone());
                 store(st);
                 t
@@ -908,11 +924,13 @@ mod tests {
 
     #[test]
     fn a_shared_map_tab_goes_by_the_maps_name_not_its_cache_file() {
-        assert_eq!(shared_label(false, "Деревня у реки.vmf"), "Деревня у реки");
-        assert_eq!(shared_label(false, " "), "Карта с сервера");
-        assert_eq!(shared_label(true, "together"), "Комната: together");
-        let t = Tab { path: PathBuf::from("C:/x/data/together/ab/shared-dcb142d2.vmf"), label: Some(shared_label(false, "Мельница")), ..Default::default() };
+        assert_eq!(shared_label(false, "Сервер карт", "obschaya_karta"), "Сервер карт");
+        assert_eq!(shared_label(false, " ", "obschaya_karta.vmf"), "Карта с сервера");
+        assert_eq!(shared_label(true, "", "together"), "Комната: together");
+        let t = Tab { path: PathBuf::from("C:/x/data/together/ab/shared-dcb142d2.vmf"), label: Some(shared_label(false, "Мельница", "m1")), shared_map: Some("m1".into()), ..Default::default() };
         assert_eq!(t.title(), "Мельница");
+        // the file name only in the hover
+        assert_eq!(t.tip(), "Мельница\nкарта на сервере: m1");
         // a tab list written before labels reads as before
         let old: Tab = serde_json::from_str(r#"{"path":"C:/maps/a.vmf"}"#).unwrap();
         assert_eq!(old.title(), "a");
@@ -938,7 +956,7 @@ mod tests {
     }
     #[test]
     fn a_tab_list_reads_back() {
-        let s = Saved { tabs: vec![Tab { path: "C:/maps/a.vmf".into(), parked: true, cam: Some(Cam { pos: [1.0, 2.0, 3.0], yaw: 0.5, pitch: -0.2 }), points: vec![4], solids: vec![9, 10], seed: Some(9), reach: Some(2), lesson: true, label: None }], told_undo: true, back_to: Some("C:/maps/b.vmf".into()) };
+        let s = Saved { tabs: vec![Tab { path: "C:/maps/a.vmf".into(), parked: true, cam: Some(Cam { pos: [1.0, 2.0, 3.0], yaw: 0.5, pitch: -0.2 }), points: vec![4], solids: vec![9, 10], seed: Some(9), reach: Some(2), lesson: true, label: None, shared_map: None }], told_undo: true, back_to: Some("C:/maps/b.vmf".into()) };
         assert!(serde_json::to_string(&s).unwrap().contains("back_to"));
         let back: Saved = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.tabs.len(), 1);

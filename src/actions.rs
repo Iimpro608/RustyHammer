@@ -1306,6 +1306,10 @@ fn status(world: &mut World) -> Value {
         v["mode"] = json!(s.mode.map(|m| m.code()));
         v["asking"] = json!(s.confirm.is_some());
     }
+    if let Some(u) = world.get_resource::<crate::ui::UiState>() {
+        // empty before the first frame has loaded the set: checks read it once the editor is drawing
+        v["icons"] = json!({"loaded": u.icons.tex.len(), "missing_art": crate::icons::missing_art(&u.icons)});
+    }
     #[cfg(feature = "licensed")]
     if world.contains_resource::<crate::license::LicenseUi>() {
         v["license"] = crate::license::status(world);

@@ -145,9 +145,30 @@ fn license() {
     println!("cargo:rustc-env=RH_LICENSE_FP={fp}");
 }
 
+/// `icons_embedded.rs`: a table of (id, bytes) of every `assets/icons/<id>.svg`, built into the program as the
+/// fallback for a missing icon folder (see `icons::EMBEDDED`).
+fn embed_icons() {
+    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("assets/icons");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    files.retain(|p| p.extension().is_some_and(|x| x == "svg") && !p.file_name().unwrap().to_string_lossy().starts_with('_'));
+    files.sort();
+    let mut out = String::from("&[\n");
+    for p in &files {
+        let id = p.file_stem().unwrap().to_string_lossy();
+        println!("cargo:rerun-if-changed={}", p.display());
+        out.push_str(&format!("    ({id:?}, include_bytes!({:?}) as &[u8]),\n", p.display().to_string()));
+    }
+    out.push(']');
+    std::fs::write(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("icons_embedded.rs"), out).unwrap();
+}
+
 fn main() {
     build_id();
     license();
+    embed_icons();
     let ico = PathBuf::from("assets/app/rusty_hammer.ico");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!("cargo:rerun-if-changed=build.rs");

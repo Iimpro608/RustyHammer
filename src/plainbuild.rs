@@ -57,6 +57,11 @@ pub struct Setup {
     pub attics: bool,
 }
 
+/// A part of the editor's roofs in the map's text, however its key and value are spaced.
+fn has_roof_part(text: &str) -> bool {
+    text.match_indices("\"rh_part\"").any(|(i, k)| text[i + k.len()..].trim_start_matches([' ', '\t']).starts_with("\"roof"))
+}
+
 /// Brushes up to which a quick build with the editor's roofs lights without -fast. That costs vrad some 2.3 times
 /// its -fast time (gm_bigcity, 7300 brushes: 100 s with -fast, 234 s so); here a minute at most.
 const ATTICS_MAX: usize = 2000;
@@ -1902,7 +1907,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     }
     // the floor search and the cut read the whole map: done in the build's thread, the window opens at once
     let text = world.resource::<Editor>().doc.render();
-    setup.attics = text.contains("\"rh_part\" \"roof") && world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) <= ATTICS_MAX;
+    setup.attics = has_roof_part(&text) && world.get_resource::<crate::brushes::Brushes>().map_or(0, |b| b.info.len()) <= ATTICS_MAX;
     let sky_room = crate::sky3d::room_box(world);
     let cut = area.as_ref().map(|(b, spawn)| json!({"box": bound(b), "parts": b, "spawn": spawn}));
     let game_root = setup.game.parent().map(Path::to_path_buf);
@@ -3944,6 +3949,7 @@ mod tests {
         };
         let fast = |s: &Setup, mode: &str| args(s, 2, mode, Path::new("C:/b"), false).contains(&"-fast".to_string());
         assert!(fast(&setup, "draft") && fast(&setup, "area") && !fast(&setup, "full"));
+        assert!(has_roof_part("\t\"rh_part\"\t\"roof1 3\"") && has_roof_part("\"rh_part\" \"roof1\"") && !has_roof_part("\"rh_part\" \"wall1\""));
         setup.attics = true;
         for mode in ["draft", "area", "full"] {
             for gentle in [false, true] {

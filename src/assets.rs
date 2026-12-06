@@ -32,6 +32,8 @@ pub struct Lib {
     /// once nothing else holds them.
     loose_tex: HashSet<String>,
     loose_mats: HashSet<String>,
+    /// Value of `settings::material_relief()` last applied to loaded materials.
+    pub relief_applied: bool,
 }
 
 fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
@@ -61,7 +63,16 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
         }),
         extra: Vec4::new(if m.bump.is_some() { 1.0 } else { 0.0 }, m.detail.as_ref().map_or(0.0, |d| d.1), m.detail.as_ref().map_or(0.0, |d| d.2), m.shine),
         motion: Vec4::new(m.motion[0], m.motion[1], m.motion[2], 0.0),
-        anim: Vec4::new(m.anim[0].max(1.0), m.anim[1], 0.0, 0.0),
+        anim: Vec4::new(
+            m.anim[0].max(1.0),
+            m.anim[1],
+            match m.shine_mask {
+                crate::material::ShineMask::None => 0.0,
+                crate::material::ShineMask::BumpAlpha => 1.0,
+                crate::material::ShineMask::BaseAlpha => 2.0,
+            },
+            0.0,
+        ),
     };
     (p, mode)
 }
@@ -93,14 +104,28 @@ impl Lib {
             stats: scene::Stats::default(),
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
+            relief_applied: crate::settings::material_relief(),
         };
-        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
+        let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
         lib.mats.insert(scene::MISSING_MODEL_MAT.to_string(), h);
         lib
     }
 
-    fn make_mat(&self, name: &str, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+    fn relief_fields(&self, m: &MatCpu) -> (Handle<Image>, f32, f32, f32) {
+        let tex3 = m.bump.as_ref().and_then(|p| self.tex.get(p).cloned());
+        let has_bump = tex3.is_some();
+        let extra_x = if has_bump { 1.0 } else { 0.0 };
+        let anim_z = match m.shine_mask {
+            crate::material::ShineMask::None => 0.0,
+            crate::material::ShineMask::BumpAlpha if has_bump => 1.0,
+            crate::material::ShineMask::BumpAlpha => 0.0,
+            crate::material::ShineMask::BaseAlpha => 2.0,
+        };
+        (tex3.unwrap_or_else(|| self.white.clone()), extra_x, m.shine, anim_z)
+    }
+
+    fn build_wf_mat(&self, name: &str, m: &MatCpu) -> WfMaterial {
         let (tex1, textured) = match &m.tex1 {
             TexRef::Path(p) => (self.tex.get(p).cloned().unwrap_or_else(|| self.checker.clone()), true),
             TexRef::Checker => (self.checker.clone(), true),
@@ -112,25 +137,29 @@ impl Lib {
         if name == scene::MISSING_MODEL_MAT || name.starts_with("models/") {
             p.xf1a.w = 1.0;
         }
-        let tex3 = m.bump.as_ref().and_then(|p| self.tex.get(p).cloned());
+        let (tex3, extra_x, extra_w, anim_z) = self.relief_fields(m);
+        p.extra.x = extra_x;
+        p.extra.w = extra_w;
+        p.anim.z = anim_z;
         let tex4 = m.detail.as_ref().and_then(|d| self.tex.get(&d.0).cloned());
-        if tex3.is_none() {
-            p.extra.x = 0.0;
-        }
         if tex4.is_none() {
             p.extra.y = 0.0;
         }
-        mats.add(WfMaterial {
+        WfMaterial {
             params: p,
             tex1,
             tex2: tex2.unwrap_or_else(|| self.white.clone()),
             lit: crate::lit::BUFFER,
             lightmap: crate::lit::ATLAS,
             dim: crate::cordon::DIM,
-            tex3: tex3.unwrap_or_else(|| self.white.clone()),
+            tex3,
             tex4: tex4.unwrap_or_else(|| self.white.clone()),
             mode,
-        })
+        }
+    }
+
+    fn make_mat(&self, name: &str, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
+        mats.add(self.build_wf_mat(name, m))
     }
 
     /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe
@@ -233,6 +262,73 @@ impl Lib {
         }
         self.model_mat(name, mats)
     }
+
+    /// Re-resolves loaded materials in place when the relief/shine setting changes.
+    /// Existing handles stay valid so chunks, live brushes, models and decals update at once.
+    pub fn reload_materials(&mut self, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>, relief: bool) {
+        crate::settings::set_material_relief(relief);
+        let names: Vec<String> = self
+            .mats
+            .keys()
+            .filter(|k| !k.starts_with("__") && !k.ends_with(MODEL_COPY))
+            .cloned()
+            .collect();
+        if !names.is_empty() {
+            let mut st = scene::Stats::default();
+            let batch = scene::build_assets(&self.vfs, &[], &names, &HashSet::new(), &self.have_tex(), None, &mut st);
+            for (p, t) in batch.textures {
+                let h = images.add(render::make_image(t));
+                self.tex.insert(p, h);
+            }
+            for (name, m) in &batch.materials {
+                let (tex3, extra_x, extra_w, anim_z) = self.relief_fields(m);
+                let copy_key = format!("{name}{MODEL_COPY}");
+                for key in [name.as_str(), copy_key.as_str()] {
+                    let Some(h) = self.mats.get(key) else { continue };
+                    let changed = mats.get(h).is_some_and(|cur| {
+                        cur.tex3.id() != tex3.id()
+                            || cur.params.extra.x != extra_x
+                            || cur.params.extra.w != extra_w
+                            || cur.params.anim.z != anim_z
+                    });
+                    if changed {
+                        if let Some(mut dst) = mats.get_mut(h) {
+                            dst.tex3 = tex3.clone();
+                            dst.params.extra.x = extra_x;
+                            dst.params.extra.w = extra_w;
+                            dst.params.anim.z = anim_z;
+                        }
+                    }
+                }
+            }
+        }
+        if !relief {
+            let drop_keys: Vec<String> = self
+                .tex
+                .iter()
+                .filter(|(k, h)| k.ends_with(scene::LINEAR) && matches!(h, Handle::Strong(a) if Arc::strong_count(a) == 1))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in drop_keys {
+                self.tex.remove(&k);
+                self.loose_tex.remove(&k);
+            }
+        }
+        self.relief_applied = relief;
+    }
+}
+
+/// Reloads materials of the open map as soon as `settings.material_relief` changes.
+pub fn reload_materials_on_setting(
+    set: Res<crate::settings::Settings>,
+    mut lib: Option<ResMut<Lib>>,
+    mut images: ResMut<Assets<Image>>,
+    mut mats: ResMut<Assets<WfMaterial>>,
+) {
+    let Some(lib) = lib.as_mut() else { return };
+    if lib.relief_applied != set.material_relief {
+        lib.reload_materials(&mut images, &mut mats, set.material_relief);
+    }
 }
 
 #[cfg(test)]
@@ -244,7 +340,7 @@ mod tests {
         let vfs = Arc::new(Vfs::new(&[], std::path::Path::new("no_such_game")));
         let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
         let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
-        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
+        let m = || MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0; 4], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
         let batch = AssetBatch { materials: vec![("props/crate".into(), m()), ("models/barrel".into(), m())], ..Default::default() };
         lib.upload(batch, &mut images, &mut meshes, &mut mats);
         let mark = |h: &Handle<WfMaterial>, mats: &Assets<WfMaterial>| mats.get(h).unwrap().params.xf1a.w;
@@ -256,5 +352,87 @@ mod tests {
         let barrel = lib.mats["models/barrel"].clone();
         assert_eq!(lib.model_mat("models/barrel", &mut mats).id(), barrel.id());
         assert_eq!(mark(&barrel, &mats), 1.0);
+    }
+
+    #[test]
+    fn reloading_materials_only_changes_relief_fields_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("rh_assets_reload_{}", std::process::id()));
+        let mats_dir = dir.join("materials/test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&mats_dir).unwrap();
+        let vtf_bytes = crate::content::vtf::encode(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]))).bytes;
+        std::fs::write(mats_dir.join("plain.vtf"), &vtf_bytes).unwrap();
+        std::fs::write(mats_dir.join("plain.vmt"), "\"LightmappedGeneric\" { \"$basetexture\" \"test/plain\" }\n").unwrap();
+        std::fs::write(mats_dir.join("bumped.vtf"), &vtf_bytes).unwrap();
+        std::fs::write(mats_dir.join("bumped_n.vtf"), &vtf_bytes).unwrap();
+        std::fs::write(
+            mats_dir.join("bumped.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/bumped\" \"$bumpmap\" \"test/bumped_n\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[.5 .5 .5]\" \"$normalmapalphaenvmapmask\" \"1\" }\n",
+        )
+        .unwrap();
+
+        let prev_relief = crate::settings::material_relief();
+        crate::settings::set_material_relief(true);
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &["test/plain".into(), "test/bumped".into()], &HashSet::new(), &HashSet::new(), None, &mut st);
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        let plain_h = lib.mats["test/plain"].clone();
+        let bump_h = lib.mats["test/bumped"].clone();
+        let bump_model_h = lib.model_mat("test/bumped", &mut mats);
+        // Simulate a non-relief field set on a live material after creation; reload must preserve it
+        let custom_tint = Vec4::new(0.25, 0.5, 0.75, 1.0);
+        mats.get_mut(&bump_h).unwrap().params.tint = custom_tint;
+
+        let plain_before = mats.get(&plain_h).unwrap().params;
+        let plain_tex1 = mats.get(&plain_h).unwrap().tex1.id();
+        let plain_tex3 = mats.get(&plain_h).unwrap().tex3.id();
+        let bump_before = mats.get(&bump_h).unwrap().params;
+        let bump_tex1 = mats.get(&bump_h).unwrap().tex1.id();
+        let bump_model_before = mats.get(&bump_model_h).unwrap().params;
+        assert_eq!(plain_before.extra.x, 0.0);
+        assert_eq!(bump_before.extra.x, 1.0);
+        assert!(bump_before.extra.w > 0.4);
+        assert_eq!(bump_before.anim.z, 1.0);
+        assert_eq!(bump_model_before.xf1a.w, 1.0);
+
+        // Reload with relief OFF: plain material stays untouched; bumped loses relief/shine only
+        lib.reload_materials(&mut images, &mut mats, false);
+        let plain_off = mats.get(&plain_h).unwrap();
+        assert_eq!(plain_off.params, plain_before);
+        assert_eq!(plain_off.tex1.id(), plain_tex1);
+        assert_eq!(plain_off.tex3.id(), plain_tex3);
+        assert_eq!(plain_off.lit.id(), crate::lit::BUFFER.id());
+        assert_eq!(plain_off.lightmap.id(), crate::lit::ATLAS.id());
+        assert_eq!(plain_off.dim.id(), crate::cordon::DIM.id());
+
+        let bump_off = mats.get(&bump_h).unwrap();
+        let bump_model_off = mats.get(&bump_model_h).unwrap();
+        assert_eq!(bump_off.params.extra.x, 0.0);
+        assert_eq!(bump_off.params.extra.w, 0.0);
+        assert_eq!(bump_off.params.anim.z, 0.0);
+        assert_eq!(bump_off.tex3.id(), lib.white.id());
+        assert_eq!(bump_off.params.tint, custom_tint);
+        assert_eq!(bump_off.tex1.id(), bump_tex1);
+        assert_eq!(bump_model_off.params.xf1a.w, 1.0);
+        assert!(!lib.tex.keys().any(|k| k.ends_with(scene::LINEAR)));
+
+        // Reload back ON: WfParams match the initial ON state for both materials and the model copy
+        lib.reload_materials(&mut images, &mut mats, true);
+        let plain_back = mats.get(&plain_h).unwrap();
+        let bump_back = mats.get(&bump_h).unwrap();
+        let bump_model_back = mats.get(&bump_model_h).unwrap();
+        assert_eq!(plain_back.params, plain_before);
+        assert_eq!(bump_back.params, bump_before);
+        assert_eq!(bump_model_back.params, bump_model_before);
+        assert_ne!(bump_back.tex3.id(), lib.white.id());
+        assert_eq!(bump_back.tex3.id(), bump_model_back.tex3.id());
+
+        crate::settings::set_material_relief(prev_relief);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

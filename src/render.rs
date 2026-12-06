@@ -16,7 +16,7 @@ use bevy::shader::ShaderRef;
 use crate::scene::MeshCpu;
 use crate::texture::{GpuFormat, TexData};
 
-#[derive(ShaderType, Clone, Copy, Debug, Default)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
 pub struct WfParams {
     pub tint: Vec4,
     pub xf1a: Vec4,
@@ -30,7 +30,8 @@ pub struct WfParams {
     /// x, y: the base picture scrolls this many widths a second along u and v; z: turns this many degrees a
     /// second about its middle (own materials' Proxies)
     pub motion: Vec4,
-    /// x: frames stacked in the base texture (1 = still), y: frames a second
+    /// x: frames stacked in the base texture (1 = still), y: frames a second,
+    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha)
     pub anim: Vec4,
 }
 

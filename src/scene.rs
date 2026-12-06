@@ -131,6 +131,8 @@ pub struct MatCpu {
     pub detail: Option<(String, f32, f32)>,
     /// Reflection strength, 0 = matte.
     pub shine: f32,
+    /// Where per-texel reflection masking is sampled from.
+    pub shine_mask: material::ShineMask,
     /// `$selfillum`: lit by itself.
     pub glow: bool,
     /// Picture widths a second along u and v and degrees a second about its middle; zero = still.
@@ -141,17 +143,26 @@ pub struct MatCpu {
 
 /// Marks a texture key whose data is not colour: the same file is uploaded without the sRGB curve.
 pub const LINEAR: &str = "\u{1}lin";
+/// Marks a stock/addon normal-map key uploaded at reduced mip size (`GAME_BUMP_MAX_DIM`).
+pub const SMALL: &str = "\u{1}sm";
 /// Marks a texture key loaded with all its frames stacked (an animated own picture).
 pub const STRIP: &str = "\u{1}strip";
+
+/// Max mip side for stock/addon normal maps so big maps stay fast to load and light in VRAM; own materials keep full size.
+const GAME_BUMP_MAX_DIM: u32 = 256;
 
 /// The texture key of a material's picture: an animated one loads with its frames stacked.
 fn base_key(d: &material::MatDesc) -> Option<String> {
     d.base.as_ref().map(|b| if d.anim_fps.is_some() { format!("{b}{STRIP}") } else { b.clone() })
 }
 
+fn bump_key(path: &str, own: bool) -> String {
+    if own { format!("{path}{LINEAR}") } else { format!("{path}{SMALL}{LINEAR}") }
+}
+
 /// The file a texture key reads.
 pub fn tex_file(key: &str) -> &str {
-    key.trim_end_matches(LINEAR).trim_end_matches(STRIP)
+    key.trim_end_matches(LINEAR).trim_end_matches(SMALL).trim_end_matches(STRIP)
 }
 
 pub struct MeshCpu {
@@ -567,6 +578,8 @@ pub struct Scene {
     /// Source-space box of every solid brush except displacements and tool-only ones, for the flat views.
     pub brush_boxes: Vec<([f32; 3], [f32; 3])>,
     pub brushes: BrushSet,
+    /// Value of `settings::material_relief()` used while building this scene's materials.
+    pub relief: bool,
 }
 
 pub struct LoadArgs {
@@ -687,6 +700,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let mut brush_mats: Vec<String> = brush_mats.into_iter().collect();
     brush_mats.sort();
 
+    let relief = crate::settings::material_relief();
     let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), p, &mut st);
     for (path, m) in &batch.models {
         if m.info.ok && !m.info.static_prop && static_users.contains(path) {
@@ -810,7 +824,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
         .collect();
     let brushes = BrushSet { ctx, pieces, static_tris, geo };
     let terrain = crate::terrain::Terrain::build(&doc);
-    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes })
+    Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes, relief })
 }
 
 /// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is
@@ -863,32 +877,37 @@ pub fn build_assets(
     mat_names.sort();
     set_stage(prog, "Материалы", mat_names.len());
     let t = Instant::now();
-    let descs: Vec<(String, MatDesc)> = mat_names
+    let relief_on = crate::settings::material_relief();
+    let descs: Vec<(String, MatDesc, bool)> = mat_names
         .par_iter()
         .map(|n| {
+            let own = material::is_own(vfs, n);
             let mut d = material::resolve(vfs, n);
-            // relief, detail and shine only on the person's own materials: on every game material they would
-            // double the textures a big map loads, and the stock look is what the view was tuned to
-            if !material::is_own(vfs, n) {
+            if !relief_on {
                 d.bump = None;
-                d.detail = None;
                 d.shine = 0.0;
+                d.shine_mask = material::ShineMask::None;
+            }
+            if !own {
+                // Keep bump (capped at GAME_BUMP_MAX_DIM) and shine on stock/addon materials when relief is on;
+                // drop detail, selfillum and animated/scrolling proxies so stock materials stay light and static.
+                d.detail = None;
                 d.selfillum = false;
                 // a moving stock material (water, conveyors) would keep the view drawing every frame
                 d.motion = None;
                 d.anim_fps = None;
             }
             tick(prog, 1);
-            (n.clone(), d)
+            (n.clone(), d, own)
         })
         .collect();
     st.materials_s += t.elapsed().as_secs_f32();
     st.materials_unique += descs.len();
 
     let mut tex_paths: HashSet<String> = HashSet::new();
-    for (_, d) in &descs {
+    for (_, d, own) in &descs {
         // the game reads relief and detail without the sRGB curve: both are data, not colour
-        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}"));
+        let bump = d.bump.as_ref().map(|b| bump_key(b, *own));
         let detail = d.detail.as_ref().map(|x| format!("{}{LINEAR}", x.0));
         let base = base_key(d);
         for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), detail.as_ref()].into_iter().flatten() {
@@ -911,17 +930,21 @@ pub fn build_assets(
         .par_iter()
         .map(|p| {
             let linear = p.ends_with(LINEAR);
+            let small = p.trim_end_matches(LINEAR).ends_with(SMALL);
             let r = match vfs.read(tex_file(p)) {
                 None => TexRes::Missing,
                 Some(b) if p.ends_with(STRIP) && texture::frame_count(&b) > 1 => match texture::load_strip(&b) {
                     Some((t, n)) => TexRes::Ok(t, n),
                     None => TexRes::Bad("кадры анимации не читаются".into()),
                 },
-                Some(b) => match texture::load(&b) {
-                    Ok(t) => TexRes::Ok(texture::TexData { linear, ..t }, 1),
-                    Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
-                    Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
-                },
+                Some(b) => {
+                    let loaded = if small { texture::load_max(&b, GAME_BUMP_MAX_DIM) } else { texture::load(&b) };
+                    match loaded {
+                        Ok(t) => TexRes::Ok(texture::TexData { linear, ..t }, 1),
+                        Err(texture::TexError::Unsupported(f)) => TexRes::Bad(format!("{f:?}")),
+                        Err(texture::TexError::Parse(e)) => TexRes::Bad(e),
+                    }
+                }
             };
             tick(prog, 1);
             (p.clone(), r)
@@ -960,7 +983,7 @@ pub fn build_assets(
         log(prog, format!("Текстуры: {} из {} загружены, {:.1} с, {} МБ", st.textures_ok, st.textures_unique, st.textures_s, st.texture_bytes / 1_048_576));
     }
 
-    for (name, d) in &descs {
+    for (name, d, own) in &descs {
         if !d.found {
             st.materials_missing.push(name.clone());
         }
@@ -980,7 +1003,12 @@ pub fn build_assets(
             _ => TexRef::Checker,
         };
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
-        let bump = d.bump.as_ref().map(|b| format!("{b}{LINEAR}")).filter(|b| tex_ok.contains(b));
+        let bump = d.bump.as_ref().map(|b| bump_key(b, *own)).filter(|b| tex_ok.contains(b));
+        let shine_mask = if bump.is_none() && d.shine_mask == material::ShineMask::BumpAlpha {
+            material::ShineMask::None
+        } else {
+            d.shine_mask
+        };
         let detail = d.detail.clone().map(|(p, s, f)| (format!("{p}{LINEAR}"), s, f)).filter(|x| tex_ok.contains(&x.0));
         out.materials.push((
             name.clone(),
@@ -997,6 +1025,7 @@ pub fn build_assets(
                 bump,
                 detail,
                 shine: d.shine,
+                shine_mask,
                 glow: d.selfillum,
                 motion: d.motion.unwrap_or_default(),
                 anim: match (&base, d.anim_fps) {

@@ -583,6 +583,27 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             let m = crate::vfs::normalize(&r.material.clone().ok_or("count: give material")?);
             Ok(json!({"faces": faces_with(world, &m).len()}))
         }
+        "material_info" => {
+            let m = crate::vfs::normalize(&r.material.clone().ok_or("material_info: give material")?);
+            let lib = world.get_resource::<crate::assets::Lib>().ok_or("content is still loading")?;
+            let mats = world.resource::<Assets<crate::render::WfMaterial>>();
+            let wf = lib.mats.get(&m).and_then(|h| mats.get(h));
+            let mask = |v: f32| match v.round() as i32 {
+                1 => "bump_alpha",
+                2 => "base_alpha",
+                _ => "none",
+            };
+            Ok(match wf {
+                Some(wf) => json!({
+                    "material": m,
+                    "loaded": true,
+                    "relief": wf.params.extra.x > 0.5,
+                    "shine": wf.params.extra.w,
+                    "shine_mask": mask(wf.params.anim.z),
+                }),
+                None => json!({"material": m, "loaded": false, "relief": false, "shine": 0.0, "shine_mask": "none"}),
+            })
+        }
         "replace_from" => {
             world.resource_mut::<FaceUi>().replace_from = r.material.clone().map(|m| crate::vfs::normalize(&m));
             world.resource_mut::<FaceSel>().rev += 1;

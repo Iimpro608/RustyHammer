@@ -520,6 +520,8 @@ fn main() {
         }
         empty = true;
     }
+    lang::install();
+    let initial_settings = settings::Settings::load();
     app::project::set_cli(cli_mount, cli_gmod);
     let mut projects = app::project::ProjectState::default();
     let loader = if empty {
@@ -671,10 +673,7 @@ fn main() {
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
-        .insert_resource({
-            lang::install();
-            settings::Settings::load()
-        })
+        .insert_resource(initial_settings)
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
         .init_resource::<drop::Dropping>()
@@ -697,6 +696,7 @@ fn main() {
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, assets::reload_materials_on_setting.after(settings::apply).after(actions::run_actions))
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
@@ -943,7 +943,7 @@ fn poll_loader(world: &mut World) {
             em.despawn();
         }
     }
-    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set, relief } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes, Vec::new()));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
@@ -964,6 +964,7 @@ fn poll_loader(world: &mut World) {
             })
         });
         lib.stats = stats;
+        lib.relief_applied = relief;
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
         let _s = info_span!("load_world_parts").entered();
         for (m, key) in parts {

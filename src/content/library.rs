@@ -276,8 +276,8 @@ fn keep_sources(old: &Path, dst: &Path) -> bool {
                 continue;
             }
             let Ok(rel) = p.strip_prefix(old) else { continue };
-            // the frames after an animation's first picture lie in «<texture>.frames/» and go with that texture
-            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames")) {
+            // the frames after an animation's first picture and extra maps of a set go with that texture
+            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames" || e == "set")) {
                 Some(d) => d.with_extension(""),
                 None => p.with_extension(""),
             };

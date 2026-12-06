@@ -438,4 +438,35 @@ mod tests {
         assert!(left["materials/rh/nowhere.vmt"].see.contains("шахматку"));
         assert!(seen_instead("sound/a.wav").contains("тишину"));
     }
+
+    #[test]
+    fn packing_and_closure_take_textures_under_unknown_keys_when_they_exist() {
+        let r = rig("anykey");
+        let proj = r.root.join("project");
+        put(
+            &proj,
+            "materials/rh/pbr.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"rh/pbr\"\n\t\"$bumpmap\" \"rh/pbr_normal\"\n\t\"$mraotexture\" \"rh/pbr_mrao\"\n\t\"$unknown_missing\" \"rh/no_such_vtf\"\n}\n",
+        );
+        put(&proj, "materials/rh/pbr.vtf", b"pbr");
+        put(&proj, "materials/rh/pbr_normal.vtf", b"pbrn");
+        put(&proj, "materials/rh/pbr_mrao.vtf", b"pbrmrao");
+        r.vfs.set_project(Some(proj));
+
+        bsp(&r.bsp, &["rh/pbr"], "{\n\"classname\" \"worldspawn\"\n}\n");
+        let p = crate::content::sendpack::plan(&r.vfs, &r.bsp, "m").unwrap();
+        let items: BTreeSet<String> = p.items.iter().map(|i| i.rel.clone()).collect();
+        for f in ["materials/rh/pbr.vmt", "materials/rh/pbr.vtf", "materials/rh/pbr_normal.vtf", "materials/rh/pbr_mrao.vtf"] {
+            assert!(items.contains(f), "{f} in {items:?}");
+        }
+        assert!(p.missing.is_empty(), "an unknown key pointing nowhere is not reported missing: {:?}", p.missing);
+
+        let (c_items, c_gaps) = crate::content::sendpack::closure(&r.vfs, &[], &["rh/pbr".to_string()], &[], None);
+        assert!(c_items.iter().any(|i| i.rel == "materials/rh/pbr_mrao.vtf"));
+        assert!(c_gaps.is_empty(), "{c_gaps:?}");
+
+        let mut own = BTreeSet::new();
+        crate::content::material_files(&r.vfs, "rh/pbr", &mut own, 0);
+        assert!(own.contains("materials/rh/pbr_mrao.vtf"), "{own:?}");
+    }
 }

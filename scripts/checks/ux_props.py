@@ -94,8 +94,11 @@ def shot(name):
 def tap(name, frames=6):
     r = until(lambda: e.mark(name), 4)
     # marks are not clipped: a row under «ещё ниже» has a rect, and a click on it lands on the fold
-    if r is not None and e.mark('build:view'):
-        r = e.reach(name) or r
+    if r is not None:
+        # the block card scrolls by itself; any other tool's settings scroll in fit_scroll's area
+        area = next((a for a in ('build:view', 'scroll:tool_options') if e.mark(a)), None)
+        if area:
+            r = e.reach(name, area) or r
     if e.check(r is not None, f'{name} is on the screen'):
         e.click(centre(r), frames=frames)
     return r

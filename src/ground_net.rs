@@ -1,7 +1,7 @@
 //! Ground strokes in shared editing. A stroke changes numbers inside the displacement blocks of a few brushes
-//! (heights, normals, the blend of the two textures) and maybe the material of a side; only those numbers
-//! travel. Two people working the same piece of ground both keep their work: for each number the change the
-//! server takes last wins. The numbers fit only a brush of the same make-up (sides, sizes, everything but these
+//! (heights, normals, the blend of the two textures) and maybe the material of a side and where its texture lies;
+//! only those numbers travel. Two people working the same piece of ground both keep their work: for each number
+//! the change the server takes last wins. The numbers fit only a brush of the same make-up (sides, sizes, everything but these
 //! numbers), which `frame` names; a brush moved or rebuilt meanwhile refuses them.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct Cells {
-    /// Fingerprint of the brush text without its displacement rows and side materials.
+    /// Fingerprint of the brush text without its displacement rows and side materials and their placement.
     pub frame: String,
     pub sides: Vec<Side>,
 }
@@ -21,22 +21,25 @@ pub struct Side {
     pub side: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    /// The texture's placement (`uaxis`, `vaxis`), which a change of material may bring along.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axes: BTreeMap<String, String>,
     /// By dispinfo block (distances, normals, alphas, and any other block of `rowN` lines): row, place in the
     /// row, the number as written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rows: BTreeMap<String, Vec<(u32, u32, String)>>,
 }
 
-/// One number of one side, or a side's material (`block` empty).
+/// One number of one side, a side's material (`block` empty) or texture placement (`block` `#` and its key).
 pub type Spot = (u32, String, u32, u32);
 
 impl Cells {
     pub fn is_empty(&self) -> bool {
-        self.sides.iter().all(|s| s.material.is_none() && s.rows.values().all(Vec::is_empty))
+        self.sides.iter().all(|s| s.material.is_none() && s.axes.is_empty() && s.rows.values().all(Vec::is_empty))
     }
 
     pub fn count(&self) -> usize {
-        self.sides.iter().map(|s| s.material.is_some() as usize + s.rows.values().map(Vec::len).sum::<usize>()).sum()
+        self.sides.iter().map(|s| s.material.is_some() as usize + s.axes.len() + s.rows.values().map(Vec::len).sum::<usize>()).sum()
     }
 
     pub fn spots(&self) -> BTreeSet<Spot> {
@@ -44,6 +47,9 @@ impl Cells {
         for s in &self.sides {
             if s.material.is_some() {
                 out.insert((s.side, String::new(), 0, 0));
+            }
+            for k in s.axes.keys() {
+                out.insert((s.side, format!("#{k}"), 0, 0));
             }
             for (b, cells) in &s.rows {
                 for (r, k, _) in cells {
@@ -62,6 +68,7 @@ impl Cells {
             .map(|s| Side {
                 side: s.side,
                 material: s.material.clone().filter(|_| !skip.contains(&(s.side, String::new(), 0, 0))),
+                axes: s.axes.iter().filter(|(k, _)| !skip.contains(&(s.side, format!("#{k}"), 0, 0))).map(|(k, v)| (k.clone(), v.clone())).collect(),
                 rows: s
                     .rows
                     .iter()
@@ -69,7 +76,7 @@ impl Cells {
                     .filter(|(_, v)| !v.is_empty())
                     .collect(),
             })
-            .filter(|s| s.material.is_some() || !s.rows.is_empty())
+            .filter(|s| s.material.is_some() || !s.axes.is_empty() || !s.rows.is_empty())
             .collect();
         Cells { frame: self.frame.clone(), sides }
     }
@@ -83,6 +90,7 @@ impl Cells {
 enum Kind {
     Plain,
     Material(u32),
+    Axis(u32),
     Row(u32, u32),
 }
 
@@ -126,6 +134,9 @@ impl Walk {
         if self.stack.len() == 2 && self.stack[1] == "side" && kv.1.eq_ignore_ascii_case("material") {
             return (Kind::Material(side), Some(kv));
         }
+        if self.stack.len() == 2 && self.stack[1] == "side" && (kv.1.eq_ignore_ascii_case("uaxis") || kv.1.eq_ignore_ascii_case("vaxis")) {
+            return (Kind::Axis(side), Some(kv));
+        }
         if self.stack.len() == 4 && self.stack[1] == "side" && self.stack[2] == "dispinfo" {
             if let Some(r) = kv.1.strip_prefix("row").and_then(|x| x.parse::<u32>().ok()) {
                 return (Kind::Row(side, r), Some(kv));
@@ -156,6 +167,7 @@ fn kv(line: &str) -> Option<(usize, &str, &str, &str)> {
 fn frame_line(h: &mut crate::collab::sha::Sha256, kind: Kind, line: &str, kvp: Option<(usize, &str, &str, &str)>) {
     match (kind, kvp) {
         (Kind::Material(_), _) => h.update(b"\"material\""),
+        (Kind::Axis(_), Some((_, k, _, _))) => h.update(k.to_ascii_lowercase().as_bytes()),
         (Kind::Row(..), Some((_, k, v, _))) => {
             h.update(k.as_bytes());
             h.update(format!("#{}", v.split_whitespace().count()).as_bytes());
@@ -169,7 +181,7 @@ fn finish(h: crate::collab::sha::Sha256) -> String {
     h.hex()[..16].to_string()
 }
 
-/// The fingerprint of `text` without its displacement rows and side materials.
+/// The fingerprint of `text` without its displacement rows and side materials and their placement.
 pub fn frame(text: &str) -> String {
     let mut h = crate::collab::sha::Sha256::new();
     let mut w = Walk::new();
@@ -223,6 +235,17 @@ pub fn diff(before: &str, after: &str) -> Option<(Cells, Cells)> {
                     ca.entry(s).or_insert_with(|| Side { side: s, ..Default::default() }).material = Some(va.to_string());
                 }
             }
+            Kind::Axis(s) => {
+                let (kb2, ka2) = (kvb?, kva?);
+                if !kb2.1.eq_ignore_ascii_case(ka2.1) {
+                    return None;
+                }
+                if kb2.2 != ka2.2 {
+                    let key = kb2.1.to_ascii_lowercase();
+                    cb.entry(s).or_insert_with(|| Side { side: s, ..Default::default() }).axes.insert(key.clone(), kb2.2.to_string());
+                    ca.entry(s).or_insert_with(|| Side { side: s, ..Default::default() }).axes.insert(key, ka2.2.to_string());
+                }
+            }
             Kind::Row(s, r) => {
                 let (kb2, ka2) = (kvb?, kva?);
                 if kb2.1 != ka2.1 || wb.block() != wa.block() {
@@ -252,9 +275,13 @@ pub fn diff(before: &str, after: &str) -> Option<(Cells, Cells)> {
 pub fn apply(text: &str, c: &Cells) -> Result<String, String> {
     let mut want: BTreeMap<(u32, &str, u32), Vec<(u32, &str)>> = BTreeMap::new();
     let mut mats: BTreeMap<u32, &str> = BTreeMap::new();
+    let mut axes: BTreeMap<(u32, &str), &str> = BTreeMap::new();
     for s in &c.sides {
         if let Some(m) = &s.material {
             mats.insert(s.side, m);
+        }
+        for (k, v) in &s.axes {
+            axes.insert((s.side, k.as_str()), v.as_str());
         }
         for (b, cells) in &s.rows {
             for (r, k, v) in cells {
@@ -274,6 +301,11 @@ pub fn apply(text: &str, c: &Cells) -> Result<String, String> {
             (Kind::Material(s), Some((ind, k, _, tail))) if mats.contains_key(&s) => {
                 out.push_str(&line[..ind]);
                 out.push_str(&format!("\"{k}\" \"{}\"{tail}", mats[&s]));
+                put += 1;
+            }
+            (Kind::Axis(s), Some((ind, k, _, tail))) if axes.contains_key(&(s, k.to_ascii_lowercase().as_str())) => {
+                out.push_str(&line[..ind]);
+                out.push_str(&format!("\"{k}\" \"{}\"{tail}", axes[&(s, k.to_ascii_lowercase().as_str())]));
                 put += 1;
             }
             (Kind::Row(s, r), Some((ind, k, v, tail))) => match want.get(&(s, w.block(), r)) {
@@ -318,7 +350,7 @@ pub fn check(c: &Cells) -> Result<(), String> {
         return Err("рельеф: слишком большое изменение".into());
     }
     for s in &c.sides {
-        if s.material.as_deref().is_some_and(|m| !plain(m)) {
+        if s.material.as_deref().is_some_and(|m| !plain(m)) || s.axes.iter().any(|(k, v)| !matches!(k.as_str(), "uaxis" | "vaxis") || !plain(v)) {
             return Err("рельеф: материал составлен с ошибкой".into());
         }
         for (b, cells) in &s.rows {
@@ -367,6 +399,14 @@ mod tests {
         let (_, m) = diff(DISP, &painted).unwrap();
         assert_eq!(m.sides[0].material.as_deref(), Some("NATURE/BLENDSANDSAND008A"));
         assert_eq!(apply(DISP, &m).unwrap(), painted);
+        // another blend may lay its texture otherwise: the placement goes with it
+        let laid = DISP.replace("\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n", "\t\t\"material\" \"RH_KARTA/BLEND_1\"\n\t\t\"uaxis\" \"[1 0 0 0] 0.5\"\n");
+        let laid_before = DISP.replace("\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n", "\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n");
+        let (lb, la) = diff(&laid_before, &laid).unwrap();
+        assert_eq!(la.sides[0].axes["uaxis"], "[1 0 0 0] 0.5");
+        assert_eq!(apply(&laid_before, &la).unwrap(), laid);
+        assert_eq!(apply(&laid, &lb).unwrap(), laid_before);
+        check(&la).unwrap();
         assert!(diff(DISP, DISP).unwrap().1.is_empty());
         check(&a).unwrap();
     }

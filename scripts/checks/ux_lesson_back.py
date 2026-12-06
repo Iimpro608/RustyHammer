@@ -104,7 +104,7 @@ e.check(ls.get('step') == 4 and ls.get('part') == 1 and ls.get('part_at') == 0, 
 e.check(L.labels('Разрезать блок') == cuts - 1, f'and the cut is taken back ({cuts} -> {L.labels("Разрезать блок")})')
 e.shot('back_part_border')
 L.click('lesson:show', frames=20)
-e.check(wait_step(L, 5, 15) and L.lesson().get('part') == 2, f'«Показать» cuts again and the lesson is in part 2 ({L.lesson().get("step")})')
+e.check(wait_step(L, 5, 15) and L.lesson().get('part') == 2, f'«Показать» cuts again and the lesson is in part 2 ({L.lesson().get("step")})') or e.shot('back_part_border_show')
 
 # «Дом»
 e.inp({'key': 'Escape'}, {'key': 'Escape'}, frames=4)

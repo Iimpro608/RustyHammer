@@ -499,23 +499,26 @@ pub(crate) fn load_png(bytes: &[u8]) -> Result<egui::ColorImage, String> {
 pub fn load(ctx: &egui::Context) -> IconSet {
     let mut set = IconSet { dir: icon_dir(), ppp: ctx.pixels_per_point(), ..Default::default() };
     let side = raster_for(set.ppp);
-    let Some(dir) = set.dir.clone() else { return set };
+    let dir = set.dir.clone();
+    let mut built_in = 0;
     for icon in Icon::ALL {
         let id = icon.id();
-        let svg = dir.join(format!("{id}.svg"));
-        let png = dir.join(format!("{id}.png"));
-        let r = if svg.is_file() {
-            std::fs::read(&svg)
-                .map_err(|e| e.to_string())
-                .and_then(|b| parse_svg(&b))
-                .and_then(|t| {
-                    let img = render_svg(&t, side)?;
-                    set.svg.insert(id, std::sync::Arc::new(t));
-                    Ok(img)
-                })
-                .map_err(|e| format!("{}: {e}", svg.display()))
-        } else if png.is_file() {
+        let svg = dir.as_ref().map(|d| d.join(format!("{id}.svg"))).filter(|p| p.is_file());
+        let png = dir.as_ref().map(|d| d.join(format!("{id}.png"))).filter(|p| p.is_file());
+        let mut from_svg = |b: &[u8]| {
+            parse_svg(b).and_then(|t| {
+                let img = render_svg(&t, side)?;
+                set.svg.insert(id, std::sync::Arc::new(t));
+                Ok(img)
+            })
+        };
+        let r = if let Some(svg) = svg {
+            std::fs::read(&svg).map_err(|e| e.to_string()).and_then(|b| from_svg(&b)).map_err(|e| format!("{}: {e}", svg.display()))
+        } else if let Some(png) = png {
             std::fs::read(&png).map_err(|e| e.to_string()).and_then(|b| load_png(&b)).map_err(|e| format!("{}: {e}", png.display()))
+        } else if let Some((_, b)) = EMBEDDED.iter().find(|(e, _)| *e == id) {
+            built_in += 1;
+            from_svg(b).map_err(|e| format!("{id}.svg (в программе): {e}"))
         } else {
             continue;
         };
@@ -531,9 +534,25 @@ pub fn load(ctx: &egui::Context) -> IconSet {
         }
     }
     if !set.tex.is_empty() {
-        crate::wlog!("значки из {}: {}", dir.display(), set.tex.len());
+        let from = dir.map_or_else(|| "программы".to_string(), |d| d.display().to_string());
+        crate::wlog!("значки из {from}: {}, из них встроенных {built_in}", set.tex.len());
     }
     set
+}
+
+/// The drawings of `assets/icons` built into the program: a copy of the exe without its folder (a test rig, a
+/// shortcut target moved elsewhere) still draws every icon instead of blank buttons. A file in the folder wins.
+static EMBEDDED: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/icons_embedded.rs"));
+
+/// Icons of the tool strip, its groups and the top bar that would be drawn without a picture: blank buttons or
+/// two letters of their meaning. Reported on the control port for the checks.
+pub fn missing_art(set: &IconSet) -> Vec<&'static str> {
+    use crate::ui::toolgroups::{Group, TOOLS};
+    let mut v: Vec<Icon> = TOOLS.iter().map(|t| t.icon).chain(Group::ALL.into_iter().map(|g| g.icon())).collect();
+    v.push(Icon::Snap);
+    v.sort_by_key(|i| i.id());
+    v.dedup();
+    v.into_iter().filter(|i| !has_art(*i, set)).map(|i| i.id()).collect()
 }
 
 /// Draws the icon; false when there is neither a file nor a line drawing for it.
@@ -1489,6 +1508,17 @@ mod tests {
             }
         }
         assert!(same.is_empty(), "icon files that are the same picture: {same:?}");
+    }
+
+    /// The program draws its tool strip without the icon folder beside it: every id has a built-in drawing that renders.
+    #[test]
+    fn every_icon_built_in() {
+        let lacking: Vec<&str> = super::Icon::ALL
+            .iter()
+            .map(|i| i.id())
+            .filter(|id| !super::EMBEDDED.iter().any(|(e, b)| e == id && super::load_svg(b, 24).is_ok()))
+            .collect();
+        assert!(lacking.is_empty(), "icons without a built-in drawing: {lacking:?}");
     }
 
     #[test]

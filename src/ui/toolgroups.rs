@@ -401,8 +401,9 @@ impl Item {
 }
 
 /// Line heights tried in turn when the columns that fit across are still too tall: a choice must not need
-/// scrolling while any of them fits.
-const LINE_HS: [f32; 3] = [LINE_H, 24.0, 21.0];
+/// scrolling while any of them fits. The last one keeps «Строить» whole in one column at 1280×800 and 125 % under
+/// the tab strip.
+const LINE_HS: [f32; 4] = [LINE_H, 24.0, 21.0, 20.0];
 /// How far left of the middle of the view the open column ends at most: past that it sets its lines lower, then
 /// scrolls.
 const MID_CLEAR: f32 = 24.0;

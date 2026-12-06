@@ -40,6 +40,19 @@ fn ready_alpha(material: &str) -> Option<f64> {
     crate::app::newmap::preset_of(material).map(|g| g.alpha)
 }
 
+/// The map's own content root and its `rh_<map>` material folder. `unsaved` is the refusal for an unsaved map.
+pub fn map_own_dir(world: &World, unsaved: &str) -> Result<(std::path::PathBuf, String), String> {
+    let map = world.get_resource::<Editor>().ok_or("карта ещё не открыта")?.doc.path.clone();
+    let map = std::path::absolute(&map).unwrap_or(map);
+    if map.file_stem().is_none_or(|s| s.is_empty()) {
+        return Err(unsaved.to_string());
+    }
+    let l = crate::app::project::locate(&world.resource::<crate::AppPaths>().0, &map);
+    let root = l.content_dir();
+    let own = crate::content::own_name(&l, &map);
+    Ok((root, own))
+}
+
 /// The material of ready ground `key` for the open map. Sand and snow are the map's own blends, as «Новая карта»
 /// makes them: `<own folder>/ground_<key>` in the resources folder of the map's file as it is now (beside the map
 /// when it has no project; after «Сохранить как» the new place), written there unless that very file is there.
@@ -47,21 +60,27 @@ fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static Gro
     let g = GROUNDS.iter().find(|g| g.key == key).ok_or_else(|| format!("ground: {} (not {key})", GROUNDS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")))?;
     let Some(own) = &g.own else { return Ok((g.material.to_string(), g)) };
     let unsaved = format!("«{}» — это свой материал карты, его файл кладётся в папку рядом с картой. Сохраните карту в файл и выберите снова.", g.label);
-    map_material(world, &format!("ground_{key}"), &own.vmt(), g.label, &unsaved).map(|m| (m, g))
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
+    let (_, own_dir) = map_own_dir(world, &unsaved)?;
+    let flat = format!("{own_dir}/flat_normal");
+    let out = own.vmt_in(Some(&vfs), Some(&flat));
+    let m = map_blend(world, &format!("ground_{key}"), &out, g.label, &unsaved)?;
+    crate::paint::refresh_blend(world, &m);
+    Ok((m, g))
 }
 
 /// A material of the map's own, `<own folder>/<leaf>`, in the resources folder of the map's file as it is now,
 /// written with `text` unless that very file is there. `unsaved` is the refusal for a map not yet in a file.
 pub fn map_material(world: &mut World, leaf: &str, text: &str, title: &str, unsaved: &str) -> Result<String, String> {
+    let out = crate::paint::BlendVmt { text: text.to_string(), uses_flat: false };
+    map_blend(world, leaf, &out, title, unsaved)
+}
+
+/// Like [`map_material`], also writing the map's shared `flat_normal.vtf` when `out.uses_flat` is set.
+pub fn map_blend(world: &mut World, leaf: &str, out: &crate::paint::BlendVmt, title: &str, unsaved: &str) -> Result<String, String> {
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
-    let map = world.resource::<Editor>().doc.path.clone();
-    let map = std::path::absolute(&map).unwrap_or(map);
-    if map.file_stem().is_none_or(|s| s.is_empty()) {
-        return Err(unsaved.to_string());
-    }
-    let l = crate::app::project::locate(&world.resource::<crate::AppPaths>().0, &map);
-    let root = l.content_dir();
-    let want = format!("{}/{leaf}", crate::content::own_name(&l, &map));
+    let (root, own_dir) = map_own_dir(world, unsaved)?;
+    let want = format!("{own_dir}/{leaf}");
     let rel = format!("materials/{want}.vmt");
     // the content in memory still reads the folder of the file the map was opened from
     let moved = vfs.project_root().is_none_or(|r| !same_dir(&r, &root));
@@ -70,11 +89,16 @@ pub fn map_material(world: &mut World, leaf: &str, text: &str, title: &str, unsa
         vfs.set_project(Some(root.clone()));
     }
     let known = vfs.exists(&rel);
-    let written = crate::app::newmap::ensure_vmt(&root, &want, text, title)?;
+    let flat_written = if out.uses_flat && !root.join(&rel).exists() {
+        crate::paint::ensure_flat_normal(&root, &format!("{own_dir}/flat_normal"))?
+    } else {
+        false
+    };
+    let written = crate::app::newmap::ensure_vmt(&root, &want, &out.text, title)?;
     if written {
         crate::wlog!("земля: свой материал {want} в {}", root.display());
     }
-    if moved || written || root.join(&rel).is_file() != vfs.is_project(&rel) {
+    if moved || written || flat_written || root.join(&rel).is_file() != vfs.is_project(&rel) {
         crate::content::rescan(world);
     }
     if !known || written {

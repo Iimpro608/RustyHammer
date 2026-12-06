@@ -113,10 +113,18 @@ pub struct OwnBlend {
 
 impl OwnBlend {
     pub fn vmt(&self) -> String {
-        format!(
-            "\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n\t\"$basetexture2\" \"{}\"\r\n\t\"$surfaceprop2\" \"{}\"\r\n}}\r\n",
-            self.path, self.path_surface, self.ground, self.surface
-        )
+        crate::paint::blend_vmt(self.path, self.path_surface, self.ground, self.surface)
+    }
+
+    /// Blend text using any normal, shine and MRAO keys the two game materials carry in `vfs`.
+    pub fn vmt_in(&self, vfs: Option<&crate::vfs::Vfs>, flat_normal: Option<&str>) -> crate::paint::BlendVmt {
+        let layer = |mat: &str, surf: &str| {
+            let mut l = vfs.and_then(|v| crate::paint::read_layer(v, mat)).unwrap_or_else(|| crate::paint::BlendLayer::plain(mat, surf));
+            l.tex = mat.to_string();
+            l.surface = surf.to_string();
+            l
+        };
+        crate::paint::blend_vmt_of(&layer(self.path, self.path_surface), &layer(self.ground, self.surface), flat_normal)
     }
 }
 
@@ -521,15 +529,34 @@ fn project_text(name: &str) -> Result<String, String> {
 /// The ground's own blend into the project's content folder (as content_dir() finds it for a project with no
 /// `content` set), named by the ground's label.
 fn write_own(folder: &Path, spec: &Spec) -> Result<(), String> {
+    write_own_in(folder, spec, None)
+}
+
+fn write_own_in(folder: &Path, spec: &Spec, vfs: Option<&crate::vfs::Vfs>) -> Result<(), String> {
     let Some(g) = spec.ground.filter(|g| g.own.is_some()) else { return Ok(()) };
-    ensure_own(&folder.join("content"), &spec.material, g).map(|_| ())
+    ensure_own_in(&folder.join("content"), &spec.material, g, vfs).map(|_| ())
 }
 
 /// A ground's own blend as `materials/<material>.vmt` in the content folder `root`, named by the ground's label.
 /// A file already there is kept as it is. True when it was written now.
 pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool, String> {
+    ensure_own_in(root, material, g, None)
+}
+
+/// Like [`ensure_own`], reading normal, shine and MRAO keys of the base materials from `vfs` when present.
+pub fn ensure_own_in(root: &Path, material: &str, g: &GroundPreset, vfs: Option<&crate::vfs::Vfs>) -> Result<bool, String> {
     let Some(own) = &g.own else { return Ok(false) };
-    ensure_vmt(root, material, &own.vmt(), g.label)
+    if root.join(format!("materials/{material}.vmt")).exists() {
+        return Ok(false);
+    }
+    let flat = material.rsplit_once('/').map(|(d, _)| format!("{d}/flat_normal"));
+    let out = own.vmt_in(vfs, flat.as_deref());
+    if out.uses_flat {
+        if let Some(f) = &flat {
+            crate::paint::ensure_flat_normal(root, f)?;
+        }
+    }
+    ensure_vmt(root, material, &out.text, g.label)
 }
 
 /// `text` as `materials/<material>.vmt` in the content folder `root`, titled `title`. A file already there is kept
@@ -570,6 +597,11 @@ pub fn preset_of(material: &str) -> Option<&'static GroundPreset> {
 
 /// Writes the map and its project; the caller opens it.
 pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
+    make_with(r, None)
+}
+
+/// Like [`make`], reusing an already loaded `vfs` for ready ground blends.
+pub fn make_with(r: &NewMapReq, vfs: Option<&crate::vfs::Vfs>) -> Result<(PathBuf, Value), String> {
     let spec = Spec::of(r)?;
     let dir = r.dir.clone().unwrap_or_else(maps_dir);
     let name = spec.name.clone();
@@ -588,7 +620,16 @@ pub fn make(r: &NewMapReq) -> Result<(PathBuf, Value), String> {
     crate::doc::write_atomic(&path, &text, None)?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     crate::doc::write_atomic(&folder.join(format!("{stem}.{}", super::project::EXT)), &project_text(&name)?, None)?;
-    write_own(folder, &spec)?;
+    let loaded_vfs;
+    let vfs = match vfs {
+        Some(v) => Some(v),
+        None if spec.ground.is_some_and(|g| g.own.is_some()) => {
+            loaded_vfs = content_vfs().ok();
+            loaded_vfs.as_ref()
+        }
+        None => None,
+    };
+    write_own_in(folder, &spec, vfs)?;
     // the first view: from above a corner, the whole ground in sight
     let (lo, hi) = spec.span();
     let (hx, hy) = (spec.width / 2.0, spec.length / 2.0);
@@ -824,6 +865,38 @@ mod tests {
             assert_eq!(fog.get("fogend").and_then(|v| v.parse::<f32>().ok()), Some(w.fog_end));
             assert_eq!(of("shadow_control").get("color"), Some(w.shadow));
         }
+    }
+
+    #[test]
+    fn own_blend_picks_up_normals_from_game_materials() {
+        let g = GROUNDS.iter().find(|g| g.key == "sand").unwrap();
+        let own = g.own.as_ref().unwrap();
+        let dir = std::env::temp_dir().join(format!("nm_own_bump_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let root = dir.join("content");
+        let write = |p: PathBuf, b: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        let vtf = crate::paint::flat_normal_vtf();
+        write(game.join("materials/nature/sand_n.vtf"), &vtf);
+        write(
+            game.join(format!("materials/{}.vmt", own.ground)),
+            format!("\"LightmappedGeneric\"\n{{\n\t\"$basetexture\" \"{}\"\n\t\"$bumpmap\" \"nature/sand_n\"\n}}\n", own.ground).as_bytes(),
+        );
+        write(
+            game.join(format!("materials/{}.vmt", own.path)),
+            format!("\"LightmappedGeneric\"\n{{\n\t\"$basetexture\" \"{}\"\n}}\n", own.path).as_bytes(),
+        );
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game)]);
+        let m = own_material("Пляж", "sand");
+        assert!(ensure_own_in(&root, &m, g, Some(&vfs)).unwrap());
+        let text = std::fs::read_to_string(root.join(format!("materials/{m}.vmt"))).unwrap();
+        assert!(text.contains("\"$bumpmap\" \"rh_plyazh/flat_normal\"\r\n"), "{text}");
+        assert!(text.contains("\"$bumpmap2\" \"nature/sand_n\"\r\n"), "{text}");
+        assert!(root.join("materials/rh_plyazh/flat_normal.vtf").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

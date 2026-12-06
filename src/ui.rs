@@ -216,6 +216,8 @@ pub fn map_replaced(world: &mut World) {
         u.decal.drop_held();
         u.mech.drop_held();
         u.populate = None;
+        // another project may have its own picture under the same material name
+        u.card.forget_pictures();
     }
     if let Some(mut s) = world.get_resource_mut::<crate::shape::ShapeDraw>() {
         s.drop_held();

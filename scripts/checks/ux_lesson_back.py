@@ -119,30 +119,33 @@ L2.click('top:lessons', frames=10)
 picked = L2.click('lesson:pick:home', frames=10) if L2.wait_mark('lesson:pick:home', tries=20) else False
 if picked:
     L2.wait_running('home')
-    Z = L2.ground(-176, -160)
-    L2.aim([-50, -1250, Z + 1250], [55, 90])
+    # a lesson picked on the learning map works at a place of its own: the points below are from it
+    OX, OY = (L2.lesson().get('at') or [0, 0])[:2]
+    print('home at', OX, OY, flush=True)
+    Z = L2.ground(OX - 176, OY - 160)
+    L2.aim([OX - 50, OY - 1250, Z + 1250], [55, 90])
     L2.click('group:build')
     L2.done(0, '«Строить» open')
     L2.click('tool:Стена')
-    L2.drag_w([-320, -520, Z], [320, -520, Z])
+    L2.drag_w([OX - 320, OY - 520, Z], [OX + 320, OY - 520, Z])
     L2.done(1, 'a wall')
     e.inp({'key': 'Escape'}, frames=4)
     L2.click('tool:Комната')
-    L2.drag_w([-320, -160, Z], [-32, 128, Z])
+    L2.drag_w([OX - 320, OY - 160, Z], [OX - 32, OY + 128, Z])
     L2.done(2, 'a room')
     undo(e)
     e.check(wait_step(L2, 2), f'room undone: back on the room step ({L2.lesson().get("step")})')
     undo(e)
     e.check(wait_step(L2, 1), f'wall undone too: back on the wall step ({L2.lesson().get("step")})')
     # the ready house of the lesson's part 4 stands to the east from the start
-    walls = [p for p in (e.call(cmd='house', op='info') or {}).get('parts', []) if p.get('kind') == 'wall' and max(p['a'][0], p['b'][0]) < 500]
+    walls = [p for p in (e.call(cmd='house', op='info') or {}).get('parts', []) if p.get('kind') == 'wall' and max(p['a'][0], p['b'][0]) < OX + 500 and min(p['a'][1], p['b'][1]) > OY - 1000 and max(p['a'][1], p['b'][1]) < OY + 1000]
     e.check(not walls, f'no walls left on the map ({len(walls)})')
     e.check(L2.wait_mark('lesson:ghost', tries=20) is not None, 'the wall step draws the wall and the drag')
     e.shot('back_build')
     # a wall drawn away from the picture does not count, and the card says where it belongs
     L2.click('tool:Стена')
     # well below the tool row over the top of the view, which the tab strip moved down
-    L2.drag_w([-320, 150, Z], [320, 150, Z])
+    L2.drag_w([OX - 320, OY + 150, Z], [OX + 320, OY + 150, Z])
     time.sleep(2)
     e.check(L2.lesson().get('step') == 1, f'a wall away from the picture does not pass the step ({L2.lesson().get("step")})')
     e.check(L2.wait_mark('lesson:why', tries=20) is not None, 'the card says it is not where shown')

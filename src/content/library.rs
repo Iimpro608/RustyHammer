@@ -26,6 +26,9 @@ pub struct TexNote {
     /// The picture is stretched once over a whole face when it is put on one.
     #[serde(default)]
     pub fit: bool,
+    /// How its card was set, to open the card again the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<super::import::Look>,
 }
 
 fn yes() -> bool {
@@ -201,11 +204,125 @@ pub fn note_of(material: &str) -> Option<TexNote> {
 
 fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
     let t = serde_json::to_string_pretty(m).map_err(|e| e.to_string())? + "\n";
-    std::fs::write(dir.join(MANIFEST), t).map_err(|e| format!("{}: {e}", dir.display()))
+    // whole or not at all: a reader never meets half a file
+    let part = dir.join(format!("{MANIFEST}.{}.part", std::process::id()));
+    std::fs::write(&part, t).and_then(|_| std::fs::rename(&part, dir.join(MANIFEST))).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        format!("{}: {e}", dir.display())
+    })
+}
+
+/// Holds a pack folder for one change across editors: own textures being made, pack.json being written, the folder
+/// replaced or removed. The system lock goes with the process, so an editor that died lets go at once.
+pub struct PackLock(#[allow(dead_code)] std::fs::File);
+
+/// The lock file of a pack: beside the folder, not in it, so the folder can be renamed or removed while held.
+fn lock_path(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    dir.parent().unwrap_or(dir).join(".locks").join(format!("{name}.lock"))
+}
+
+/// Waits up to `wait` for the pack folder to be free.
+pub fn lock_for(dir: &Path, wait: std::time::Duration) -> Result<PackLock, String> {
+    let p = lock_path(dir);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let t0 = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(PackLock(f)),
+            Err(std::fs::TryLockError::WouldBlock) if t0.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err("набор занят другим окном редактора — попробуйте ещё раз".into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+}
+
+/// For work on a worker thread: waits as long as another editor may take to make a texture.
+pub fn lock(dir: &Path) -> Result<PackLock, String> {
+    lock_for(dir, std::time::Duration::from_secs(30))
+}
+
+/// For a change made while the window waits (a note in pack.json): a short wait, then a word to try again.
+fn lock_now(dir: &Path) -> Result<PackLock, String> {
+    lock_for(dir, std::time::Duration::from_secs(2))
+}
+
+/// Moves the kept pictures of `old` into the pack now at `dst` where the texture made from each is the same file
+/// in both. False when one that belongs could not be moved or could not be told apart (a file that did not read).
+fn keep_sources(old: &Path, dst: &Path) -> bool {
+    use super::import::SOURCES;
+    let mut ok = true;
+    let mut stack = vec![old.join(SOURCES)];
+    while let Some(d) = stack.pop() {
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                ok = false;
+                continue;
+            }
+        };
+        for e in entries {
+            let Ok(e) = e else {
+                ok = false;
+                continue;
+            };
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(old) else { continue };
+            // the frames after an animation's first picture lie in «<texture>.frames/» and go with that texture
+            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames")) {
+                Some(d) => d.with_extension(""),
+                None => p.with_extension(""),
+            };
+            let Ok(m) = of.strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
+            // a texture gone from either side is no match; one that would not read keeps the old folder
+            let vtf = |root: &Path| match std::fs::read(root.join("materials").join(&m).with_extension("vtf")) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+            let (Ok(a), Ok(b)) = (vtf(old), vtf(dst)) else {
+                ok = false;
+                continue;
+            };
+            let to = dst.join(rel);
+            if a.is_none() || a != b || to.exists() {
+                continue;
+            }
+            if let Some(parent) = to.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            ok &= std::fs::rename(&p, &to).is_ok();
+        }
+    }
+    ok
 }
 
 fn edit(id: &str, f: impl FnOnce(&mut Manifest)) -> Result<Pack, String> {
-    let mut p = get(id).ok_or("такого набора нет")?;
+    let p = get(id).ok_or("такого набора нет")?;
+    let _lock = lock_now(&p.dir)?;
+    edit_held(p, f)
+}
+
+/// The pack.json of a pack read from disk now, under a lock the caller holds: another editor on the same library
+/// may have written it since this one read it, or put another pack in its folder.
+fn current(p: &Pack) -> Result<Manifest, String> {
+    let m = std::fs::read_to_string(p.dir.join(MANIFEST)).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok()).ok_or("набор изменился в другом окне редактора — откройте список наборов заново")?;
+    if m.uid != p.m.uid {
+        return Err("набор изменился в другом окне редактора — откройте список наборов заново".into());
+    }
+    Ok(m)
+}
+
+fn edit_held(mut p: Pack, f: impl FnOnce(&mut Manifest)) -> Result<Pack, String> {
+    p.m = current(&p)?;
     f(&mut p.m);
     save_manifest(&p.dir, &p.m)?;
     reload();
@@ -226,6 +343,8 @@ pub fn rename(id: &str, name: &str) -> Result<Pack, String> {
 
 pub fn remove(id: &str) -> Result<(), String> {
     let p = get(id).ok_or("такого набора нет")?;
+    let _lock = lock_now(&p.dir)?;
+    current(&p)?;
     std::fs::remove_dir_all(&p.dir).map_err(|e| format!("{}: {e}", p.dir.display()))?;
     reload();
     Ok(())
@@ -236,6 +355,18 @@ pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String
         m.textures.insert(normalize(material), note);
         m.changed = now();
     })?;
+    Ok(())
+}
+
+/// A texture just made, by the worker that made it and still holds the pack at `dir`: its note and the pack's counts.
+pub fn note_held(dir: &Path, material: &str, note: TexNote) -> Result<(), String> {
+    let p = dir.join(MANIFEST);
+    let mut m = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok()).ok_or_else(|| format!("{}: не читается", p.display()))?;
+    m.textures.insert(normalize(material), note);
+    m.changed = now();
+    count_into(&mut m, &files_of(dir));
+    save_manifest(dir, &m)?;
+    reload();
     Ok(())
 }
 
@@ -258,9 +389,17 @@ pub fn ensure_mine() -> Result<(Pack, String), String> {
         Some(p) => p,
         None => {
             let dir = root().join(MINE);
+            // another editor may have made it since this one looked: its pack.json stays
+            let _lock = lock_now(&dir)?;
             std::fs::create_dir_all(dir.join("materials")).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let m = Manifest { name: MINE_NAME.into(), uid: new_uid(), source: "картинки, сделанные текстурами".into(), added: now(), changed: now(), on: true, ..Default::default() };
-            save_manifest(&dir, &m)?;
+            match std::fs::read_to_string(dir.join(MANIFEST)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let m = Manifest { name: MINE_NAME.into(), uid: new_uid(), source: "картинки, сделанные текстурами".into(), added: now(), changed: now(), on: true, ..Default::default() };
+                    save_manifest(&dir, &m)?;
+                }
+                Err(e) => return Err(format!("{}: {e}", dir.join(MANIFEST).display())),
+            }
             reload();
             get(MINE).ok_or("набор «Мои текстуры» не создался")?
         }
@@ -599,14 +738,29 @@ fn install(root: &Path, stage: &Path, mut m: Manifest, unnamed: &str, mine_as: &
     let res = (|| -> Result<(), String> {
         save_manifest(&stage, &m)?;
         let dst = root.join(&id);
+        // an editor making a texture in this pack finishes before the folder changes under it
+        let _lock = lock(&dst)?;
+        // what the folder holds now, not what this window saw: the same pack still, or still nothing
+        let there = std::fs::read_to_string(dst.join(MANIFEST)).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok());
+        if (replaced && there.as_ref().map(|t| &t.uid) != Some(&m.uid)) || (!replaced && dst.exists()) {
+            return Err("наборы изменились в другом окне редактора — добавьте набор ещё раз".into());
+        }
         if replaced {
             let old = root.join(format!(".old_{}", new_uid()));
             std::fs::rename(&dst, &old).map_err(|e| format!("{}: {e}", dst.display()))?;
             if let Err(e) = std::fs::rename(&stage, &dst) {
-                let _ = std::fs::rename(&old, &dst);
+                if std::fs::rename(&old, &dst).is_err() {
+                    return Err(format!("{}: {e}; прежний набор лежит в {}", dst.display(), old.display()));
+                }
                 return Err(format!("{}: {e}", dst.display()));
             }
-            let _ = std::fs::remove_dir_all(&old);
+            // the pictures own textures were made from never travel with a pack: the copy here keeps them, for the
+            // textures the archive brought unchanged (a picture beside another version would make the old one again)
+            if keep_sources(&old, &dst) {
+                let _ = std::fs::remove_dir_all(&old);
+            } else {
+                crate::wlog!("библиотека: исходные картинки не все перенесены, прежний набор оставлен в {}", old.display());
+            }
         } else {
             std::fs::rename(&stage, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
@@ -676,6 +830,10 @@ pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, 
         let n = a.pack.m.models + a.pack.m.materials + a.pack.m.sounds;
         return Ok(Merged { name: a.pack.m.name, new: true, added: n, ..Default::default() });
     };
+    // which side is newer, the files and pack.json: all under one hold, against the pack as it is on disk
+    let _held = lock(&p.dir)?;
+    let mut p = p;
+    p.m = current(&p)?;
     // a tie is no proof the incoming copy is newer (two packs from before the mark have 0): ours stay
     let theirs_newer = carried.changed > p.m.changed;
     let mut out = Merged { name: p.m.name.clone(), switched_on: !p.m.on, ..Default::default() };
@@ -695,7 +853,7 @@ pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, 
     }
     let _ = std::fs::remove_dir_all(stage);
     let all = files_of(&p.dir);
-    edit(&p.id, |m| {
+    edit_held(p, |m| {
         for (k, v) in carried.textures {
             if theirs_newer {
                 m.textures.insert(k, v);
@@ -1040,6 +1198,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn kept_pictures_follow_only_unchanged_textures() {
+        let (old, new) = (tmp("keep_old"), tmp("keep_new"));
+        for (root, a, b) in [(&old, "A", "B1"), (&new, "A", "B2")] {
+            std::fs::create_dir_all(root.join("materials/m")).unwrap();
+            std::fs::write(root.join("materials/m/a.vtf"), a).unwrap();
+            std::fs::write(root.join("materials/m/b.vtf"), b).unwrap();
+        }
+        std::fs::create_dir_all(old.join("sources/m")).unwrap();
+        std::fs::write(old.join("sources/m/a.png"), "pa").unwrap();
+        std::fs::write(old.join("sources/m/b.png"), "pb").unwrap();
+        // the frames of an animation go with their texture
+        std::fs::create_dir_all(old.join("sources/m/a.frames")).unwrap();
+        std::fs::write(old.join("sources/m/a.frames/000.png"), "fa").unwrap();
+        std::fs::create_dir_all(old.join("sources/m/b.frames")).unwrap();
+        std::fs::write(old.join("sources/m/b.frames/000.png"), "fb").unwrap();
+        assert!(keep_sources(&old, &new));
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/a.png")).unwrap(), "pa");
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/a.frames/000.png")).unwrap(), "fa");
+        // b came back from the archive as another picture: its old source would make the old one again
+        assert!(!new.join("sources/m/b.png").exists());
+        assert!(!new.join("sources/m/b.frames/000.png").exists());
+        let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(new));
+    }
+
+    #[test]
+    fn a_pack_is_held_by_one_editor_at_a_time() {
+        let d = tmp("lock");
+        let first = lock(&d).unwrap();
+        let t0 = std::time::Instant::now();
+        let waiter = {
+            let d = d.clone();
+            std::thread::spawn(move || lock(&d).map(|_| t0.elapsed()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        drop(first);
+        assert!(waiter.join().unwrap().unwrap() >= std::time::Duration::from_millis(250));
+        // nothing of the lock inside the pack: the folder can be replaced while it is held
+        let held = lock(&d).unwrap();
+        assert!(std::fs::read_dir(&d).map(|r| r.count()).unwrap_or(0) == 0);
+        assert!(lock_for(&d, std::time::Duration::from_millis(100)).is_err());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_file(lock_path(&d));
     }
 
     #[test]

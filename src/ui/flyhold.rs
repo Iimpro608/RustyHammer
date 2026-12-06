@@ -63,6 +63,11 @@ pub fn on(world: &World) -> bool {
     world.get_resource::<Settings>().is_none_or(|s| s.move_while_placing)
 }
 
+/// The right button came up this frame after a plain click, whatever the setting.
+pub fn clicked() -> bool {
+    HOLD.lock().unwrap().clicked
+}
+
 /// Whether the right button drops the drag in progress this frame: at its press when moving the view
 /// during a drag is off, at the release of a plain click when it is on.
 pub fn cancels(world: &World) -> bool {

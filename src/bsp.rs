@@ -67,7 +67,8 @@ impl Bsp {
             let len = i32_at(&data, o + 4).unwrap_or(0).max(0) as usize;
             let ver = i32_at(&data, o + 8).unwrap_or(0);
             let raw = i32_at(&data, o + 12).unwrap_or(0).max(0) as usize;
-            let len = if off + len <= data.len() { len } else { 0 };
+            // a lump past the end of the file reads as empty
+            let (off, len) = if off.checked_add(len).is_some_and(|e| e <= data.len()) { (off, len) } else { (0, 0) };
             *l = Lump { off, len, ver, raw_len: raw };
         }
         Ok(Bsp { data, lumps })
@@ -87,6 +88,62 @@ impl Bsp {
         // leaf version 0 carries the ambient cube inline
         let stride = if self.lumps[10].ver == 0 { 56 } else { 32 };
         self.count(10, stride)
+    }
+
+    /// Boxes of the water brushes no leaf of water holds: the compilers found them outside the sealed map (under its
+    /// floor, past its walls), so the game makes no water there and nothing floats in it. None: lumps it cannot read.
+    pub fn dry_water(&self) -> Option<Vec<([f32; 3], [f32; 3])>> {
+        const WATER: i32 = 0x20;
+        if ![1, 10, 17, 18, 19].iter().all(|&i| self.lumps[i].plain()) {
+            return None;
+        }
+        // leaf versions 0 (ambient cube inline) and 1; leaf brushes are u16, so no brush past 65535 is ever held
+        let stride = match self.lumps[10].ver {
+            0 => 56,
+            1 => 32,
+            _ => return None,
+        };
+        let (leaves, held, brushes, sides, planes) = (self.bytes(10), self.bytes(17), self.bytes(18), self.bytes(19), self.bytes(1));
+        // a lump cut short by the file's end reads as empty: then nothing is known, not «all of it dry»
+        if [leaves, held, brushes, sides, planes].iter().any(|l| l.is_empty()) || leaves.len() % stride != 0 || held.len() % 2 != 0 || brushes.len() % 12 != 0 || sides.len() % 8 != 0 || planes.len() % 20 != 0 || brushes.len() / 12 > 1 << 16 {
+            return None;
+        }
+        let mut wet = std::collections::HashSet::new();
+        for o in (0..leaves.len() / stride).map(|k| k * stride) {
+            if i32_at(leaves, o)? & WATER == 0 {
+                continue;
+            }
+            let (first, n) = (u16_at(leaves, o + 24)? as usize, u16_at(leaves, o + 26)? as usize);
+            for k in first..first + n {
+                wet.insert(u16_at(held, k * 2)? as usize);
+            }
+        }
+        let mut out = Vec::new();
+        for b in 0..brushes.len() / 12 {
+            let o = b * 12;
+            if i32_at(brushes, o + 8)? & WATER == 0 || wet.contains(&b) {
+                continue;
+            }
+            let (first, n) = (usize::try_from(i32_at(brushes, o)?).ok()?, usize::try_from(i32_at(brushes, o + 4)?).ok()?);
+            let (mut lo, mut hi) = ([f32::MIN; 3], [f32::MAX; 3]);
+            for s in first..first + n {
+                let p = u16_at(sides, s * 8)? as usize * 20;
+                let (nrm, d) = ([f32_at(planes, p)?, f32_at(planes, p + 4)?, f32_at(planes, p + 8)?], f32_at(planes, p + 12)?);
+                // the compilers add every axial bevel, written exactly: those six bound the brush
+                for ax in 0..3 {
+                    let axial = (0..3).all(|o| o == ax || nrm[o] == 0.0);
+                    if axial && nrm[ax] == 1.0 {
+                        hi[ax] = hi[ax].min(d);
+                    } else if axial && nrm[ax] == -1.0 {
+                        lo[ax] = lo[ax].max(-d);
+                    }
+                }
+            }
+            if (0..3).all(|ax| lo[ax] > f32::MIN && hi[ax] < f32::MAX && lo[ax].is_finite() && hi[ax].is_finite() && lo[ax] <= hi[ax]) {
+                out.push((lo, hi));
+            }
+        }
+        Some(out)
     }
 
     pub fn entity_text(&self) -> Option<String> {

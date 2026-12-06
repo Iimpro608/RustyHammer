@@ -377,6 +377,13 @@ pub fn lost_of(bsp: &std::path::Path) -> Vec<String> {
     crate::bsp::Bsp::read(bsp).map(|b| lost_models(bsp, &placed_models(bsp, &b))).unwrap_or_default()
 }
 
+/// Water of the finished build at `bsp` that the game will not treat as water (`Bsp::dry_water`); the plain copy
+/// one folder up when the packed one has its lumps compressed. Read off the main thread.
+pub fn dry_water_of(bsp: &std::path::Path) -> Vec<([f32; 3], [f32; 3])> {
+    let raw = bsp.parent().filter(|d| d.ends_with("final")).and_then(|d| Some(d.parent()?.join(bsp.file_name()?)));
+    std::iter::once(bsp.to_path_buf()).chain(raw).find_map(|p| crate::bsp::Bsp::read(&p).ok().and_then(|b| b.dry_water())).unwrap_or_default()
+}
+
 /// Models the build that wrote `bsp` could not load: vbsp drops their static copies and still finishes. Only the
 /// run that made this map counts, and only models the map really lacks (`placed` is its static prop list).
 fn lost_models(bsp: &std::path::Path, placed: &[String]) -> Vec<String> {

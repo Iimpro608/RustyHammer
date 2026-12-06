@@ -839,7 +839,7 @@ pub fn to_action(world: &mut World, c: Cmd) -> Option<Action> {
         Cmd::Paste => {
             // a picture copied after the editor's own last copy is what the hand means: it becomes a texture
             let own = world.get_resource::<crate::tools::Clip>().is_some_and(|c| !c.ents.is_empty());
-            if !crate::collab::client::shared() && (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
+            if (!own || crate::content::clip::newer_than_copy()) && crate::content::clip::may_hold_picture() {
                 let sticker = world.get_resource::<crate::ui::UiState>().is_some_and(|u| matches!(u.tool, crate::ui::Tool::Decal));
                 return Some(Action::Assets(crate::content::AssetsReq::PastePicture { png: None, sticker, or_paste: own }));
             }

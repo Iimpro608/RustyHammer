@@ -85,6 +85,8 @@ pub struct Settings {
     pub problem_marks: bool,
     /// Where NavGen.exe is; empty — its usual place.
     pub navgen_exe: String,
+    /// «Собрать навигацию» in «Собрать карту»: NavGen makes the .nav after each good build.
+    pub build_nav: bool,
     /// A moved or copied building takes the things inside and on it along.
     pub take_along: bool,
     /// Degrees per step when blocks are turned by the ring; Ctrl turns them freely.
@@ -175,6 +177,7 @@ impl Default for Settings {
             surface_snap: false,
             problem_marks: true,
             navgen_exe: String::new(),
+            build_nav: false,
             take_along: true,
             block_turn: 15.0,
             simple: true,

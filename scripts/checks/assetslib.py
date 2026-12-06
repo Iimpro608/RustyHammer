@@ -17,6 +17,10 @@ FILES = W + '/files'
 BUILT = os.environ.get('WF_EXE') or SB + '/assetstarget/release/rusty-hammer.exe'
 EXE = W + '/bin/wfassets.exe'
 PORTS = range(27980, 28000)
+# the layout a check runs in (RH_LAYOUT=full: «Полный») and the larger interface scales it also tries
+SIMPLE = os.environ.get('RH_LAYOUT', '').lower() != 'full'
+LAYOUT = 'Простой' if SIMPLE else 'Полный'
+SCALES = (1.25,)
 
 
 def env(extra=None):
@@ -209,6 +213,7 @@ class Ed:
             s = json.load(open(p, encoding='utf-8'))
         s['ui_scale'] = scale or 1.0
         s['tour_done'] = True
+        s['simple'] = SIMPLE
         json.dump(s, open(p, 'w', encoding='utf-8'))
         ex = dict(extra_env or {})
         if size:
@@ -595,3 +600,55 @@ def hold_and_put(ed, screen, slug, x, y, turns):
     ed.inp({'click': 'left'}, frames=10)
     return rep
 
+
+def png_lines(p):
+    """Unfiltered rows of an 8-bit RGB or RGBA PNG: (width, bytes per pixel, rows)."""
+    import zlib
+    data = open(p, 'rb').read()
+    w, h = struct.unpack_from('>II', data, 16)
+    bpp = 4 if data[25] == 6 else 3
+    idat, i = b'', 8
+    while i < len(data):
+        ln, typ = struct.unpack_from('>I4s', data, i)
+        if typ == b'IDAT':
+            idat += data[i + 8:i + 8 + ln]
+        i += 12 + ln
+    raw, stride = zlib.decompress(idat), w * bpp
+    out, prev, o = [], bytearray(stride), 0
+    for _ in range(h):
+        f = raw[o]
+        line = bytearray(raw[o + 1:o + 1 + stride])
+        o += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x - bpp] if x >= bpp else 0
+            if f == 1: line[x] = (line[x] + a) & 255
+            elif f == 2: line[x] = (line[x] + b) & 255
+            elif f == 3: line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        out.append(line)
+        prev = line
+    return w, bpp, out
+
+
+def png_rows(p):
+    """Luminance rows of an editor frame (8-bit RGB or RGBA PNG)."""
+    w, bpp, lines = png_lines(p)
+    return [[l[x * bpp] * 0.3 + l[x * bpp + 1] * 0.59 + l[x * bpp + 2] * 0.11 for x in range(w)] for l in lines]
+
+
+def mean_rgb(p, box, step=3):
+    """Mean colour of a box of a frame."""
+    w, bpp, lines = png_lines(p)
+    x0, y0, x1, y1 = [int(v) for v in box]
+    s, n = [0, 0, 0], 0
+    for y in range(y0, y1, step):
+        for x in range(x0, x1, step):
+            for k in range(3):
+                s[k] += lines[y][x * bpp + k]
+            n += 1
+    return [v / max(n, 1) for v in s]

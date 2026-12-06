@@ -215,10 +215,23 @@ Open (known, not fixed here):
       ALL OK (8), `tabs_two` ALL OK (19); «Полный» — `tabs_state` 1.25 ALL OK (20), `tabs_drag` 1.0 / 1.25 ALL OK,
       `tabs_gestures` 1.0 / 1.25 ALL OK; English `text_fit` 1.25 ALL OK (11). No lost video device this time.
       `cargo test --workspace` 799 ok / 0 failed on bafcfda. Logs and frames: `scratchpad/tabs/keep`.
-- Seen, not tabs: at 1.25 with a column and the road panel open the weather offer still stands in the middle
-  of the view (frame `keep/tabsgest_125_s_road_points_on_a.png`, on bafcfda with 38e1d38).
+- [x] round 6 (06.12): merged `probe-1206` e461aca (1ce89d7; conflicts in `cmds.rs` — Paste keeps the shared-editing
+      and piece-in-clipboard checks — and `ui/decal.rs` — `drop_held` and the new `held` side by side). Tab and cut
+      icons redrawn in the set's style, the main shape tinted under its outline (acfb2c6); icon README brought up to
+      the table (5b28767). Low review points a person sees: on a map change «Положить землю» closes and the ground
+      selection goes (`groundsel::map_replaced`), the card's model-material pictures and brush marks are read again
+      (`CardUi::forget_pictures`) — ce54d5d, with tests. The see-through context menu was already fixed in probe
+      (7a2ba4e). `cargo test --workspace` 849 ok / 0 failed (ce54d5d).
+      On ce54d5d, 1280×800, «Простой» then «Полный», 1.0 and 1.25: `tabs_column` (9), `tabs_gestures` (24),
+      `tabs_drag` (9), `tabs_state` (20) ALL OK in all eight; `tabs_clip` 1.0 ALL OK (21) both modes, 1.25 menu frame
+      looked at; `tabs_room` (8) and `tabs_two` (19) ALL OK both modes; `tabs_start_fit` Russian / English 1.0 / 1.25
+      ALL OK. `text_fit` Russian and English 1.0 / 1.25 ALL OK on acfb2c6 (the build before the two map-change lines).
+      No lost video device. Logs and frames: `scratchpad/tabs/keep/r6`.
+- Seen, not tabs: at 1.25 in «Простой» the weather offer still stands at the view's right edge half way down, not
+  top right, and the road panel covers its switch row (`keep/r6/offer_125_s_road.png`, `offer_125_s_start.png`;
+  rects in `offer_125_s.txt`), on ce54d5d with e461aca.
 Next, in order:
-1. Merge 652457c when it reaches batch-next2; run `tabs_column` and `tabs_gestures` at 1.0 / 1.25 again.
+1. Done in round 6 (652457c came with probe-1206).
 2. The second review's points are fixed by one rule (unit tests; proved with the editor by `tabs_drag` and `tabs_gestures`, round 5):
    when another map is put in place (`drop::map_replaced`, from the loader before the new document goes in, and
    on close), everything the old map holds or has waiting ends without doing anything —
@@ -242,11 +255,8 @@ Next, in order:
   has no video memory figures (only the adapter: RTX 5070 Ti, driver 621.01, Vulkan). Editors on the machine
   just before the slot was given: three (a `ux_column` 1.25 of this branch, a `lessons3` lesson check, a
   `wfcollab` editor), one of them leaving to free the slot; other executors' runs were starting and stopping
-  around it. If it happens again after the pause, it is a finding of its own.3. Open, low:
-   - the context menu over a card shows the card through it (from the panels merge, not tabs);
-   - the model material card's picture and shader note are cached by material name across projects;
-     `groundsel` keeps `lay` and `last_click` across maps; a viewer's dry ground preview may write a project
-     material file (not the shared map).
+  around it. If it happens again after the pause, it is a finding of its own.
+3. Open, low: a viewer's dry ground preview may write a project material file (not the shared map).
 - Known, not fixed here: `doc::peek_id` gives the same id again once a shared-editing lease runs out
   with no next range (any big operation, not only paste); wildcard wires and rope names in a copied piece
   behave as in Ctrl+D and «Мои заготовки»; groups made by a paste are not part of its undo step.

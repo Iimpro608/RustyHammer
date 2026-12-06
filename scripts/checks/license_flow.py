@@ -492,7 +492,8 @@ def main():
         # 6b. things falling when access ends: the fall is not written into the map
         keys.stop()
         vmf = drop_map()
-        permit = json.loads(keys.cmd('key', 'permit', key, me, '90'))
+        # long enough to outlast a wait for a free GPU slot
+        permit = json.loads(keys.cmd('key', 'permit', key, me, '240'))
         json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
         e = Ed(pc, [vmf])
         loaded = until(lambda: (lambda s: s if s.get('loaded') and s.get('file') else None)(e.call(cmd='status')), 120)

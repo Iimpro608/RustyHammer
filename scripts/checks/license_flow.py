@@ -164,7 +164,7 @@ def data_dir(base):
 
 
 class Ed:
-    def __init__(self, base, args=()):
+    def __init__(self, base, args=(), prep=None):
         e = dict(os.environ)
         e.pop('WF_DATA_DIR', None)
         e.update({'LOCALAPPDATA': base + '/lad', 'WF_SETTINGS': base + '/settings.json', 'WF_PREFS': base + '/prefs.json',
@@ -175,6 +175,9 @@ class Ed:
         exe = base + '/program/rusty-hammer.exe'
 
         def spawn(port):
+            # called once a GPU slot is ours: a short permit made here is not spent waiting for one
+            if prep:
+                prep()
             return subprocess.Popen([exe, '--control', str(port), '--hidden', '--start', *args], env=e, stdout=subprocess.DEVNULL,
                                     stderr=open(err, 'w'), creationflags=0x4000)
 
@@ -285,6 +288,12 @@ def new_map(e, name):
         return None, r['error']
     s = until(lambda: (lambda s: s if s.get('loaded') or s.get('state') == 'ready' else None)(e.call(cmd='status')), 300)
     return (s and s.get('file')), None
+
+
+def give_permit(keys, key, device, pc, secs):
+    """A permit of `secs` seconds from now, written where the editor reads it."""
+    permit = json.loads(keys.cmd('key', 'permit', key, device, str(secs)))
+    json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
 
 
 def drop_map():
@@ -451,9 +460,7 @@ def main():
 
         # 6. a permit running out with a map open
         keys.stop()
-        permit = json.loads(keys.cmd('key', 'permit', key, me, '150'))
-        json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
-        e = Ed(pc)
+        e = Ed(pc, prep=lambda: give_permit(keys, key, me, pc, 150))
         l = until(lambda: (lambda l: l if l.get('open') and l.get('renew_failed') else None)(e.lic()), 30) or {}
         check(l.get('open') is True, 'a short permit opens the editor while the server is away')
         f, err = new_map(e, 'lapse')
@@ -492,10 +499,7 @@ def main():
         # 6b. things falling when access ends: the fall is not written into the map
         keys.stop()
         vmf = drop_map()
-        # long enough to outlast a wait for a free GPU slot
-        permit = json.loads(keys.cmd('key', 'permit', key, me, '240'))
-        json.dump(permit, open(data_dir(pc) + '/license.json', 'w', encoding='utf-8'))
-        e = Ed(pc, [vmf])
+        e = Ed(pc, [vmf], prep=lambda: give_permit(keys, key, me, pc, 90))
         loaded = until(lambda: (lambda s: s if s.get('loaded') and s.get('file') else None)(e.call(cmd='status')), 120)
         lic = e.lic()
         check(bool(loaded) and lic.get('open') is True, 'a map with a drum high up is open on a short permit')

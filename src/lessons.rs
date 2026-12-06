@@ -2249,7 +2249,7 @@ pub fn system(
                     })
                     .collect();
                 serde_json::json!({"id": x.id, "step": r.step, "of": x.steps.len(), "moved": l.moved, "probes": l.probes, "ghost": l.ghost.len(), "say": x.steps.get(r.step).map(|s| crate::cmds::fill(&s.say)),
-                    "point": point, "lead": lead(&ctx), "part": ch.map(|c| c.0), "parts": ch.map(|c| c.1), "part_name": ch.map(|c| c.2.to_string()), "part_at": ch.map(|c| c.3)})
+                    "point": point, "lead": lead(&ctx), "part": ch.map(|c| c.0), "parts": ch.map(|c| c.1), "part_name": ch.map(|c| c.2.to_string()), "part_at": ch.map(|c| c.3), "framed": l.fitted == Some((r.lesson, r.step))})
             })
         });
         actions.ui_report["lesson"] = st.unwrap_or(Value::Null);

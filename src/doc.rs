@@ -838,7 +838,10 @@ impl Doc {
     }
 
     pub fn world_key_file(&self, key: &str) -> Option<String> {
-        let start = self.text.find("\nworld")?;
+        if let Some(r) = self.world_value_range(key) {
+            return Some(self.text[r].to_string());
+        }
+        let start = if self.text.starts_with("world") { 0 } else { self.text.find("\nworld")? };
         let end = self.text[start..].find("\n\tsolid").map(|e| start + e).unwrap_or(self.text.len().min(start + 8192));
         let pat = format!("\"{key}\" \"");
         let i = self.text[start..end].find(&pat)? + start + pat.len();

@@ -17,6 +17,7 @@ struct WfParams {
     extra: vec4<f32>,
     // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
     motion: vec4<f32>,
+    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5)
     anim: vec4<f32>,
 };
 
@@ -29,6 +30,8 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(10) var s3: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(11) var t4: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(12) var s4: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(13) var t5: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(14) var s5: sampler;
 // light data shared by every map material, laid out by lit.rs (flat f32 addressing)
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
@@ -120,11 +123,11 @@ fn sky_open(wp: vec3<f32>, up: f32) -> f32 {
     return select(1.0, 0.0, wp.y < top - (4.0 + 20.0 * min(abs(up), 1.0)) || wp.y < under);
 }
 
-fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
+fn fast_light(wp: vec3<f32>, n: vec3<f32>, n_geo: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_z: f32) -> vec3<f32> {
     var light = vec3<f32>(0.0);
     // a wall under the eaves still faces open sky: look a little way out from the surface
     // sideways only (lit.rs `sky_probe`): straight up, a floor under a low roof would look out over it
-    let open = sky_open(wp + vec3<f32>(n.x, 0.0, n.z) * 64.0, n.y);
+    let open = sky_open(wp + vec3<f32>(n_geo.x, 0.0, n_geo.z) * 64.0, n_geo.y);
     // sky ambient: the upper half of the cube sees the sky, sides half of it
     let amb = rd3(20u);
     let up = max(ns.z, 0.0);
@@ -135,7 +138,7 @@ fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_
         if (ndl > 0.0) {
             var sh = 1.0;
             if (rd(28u) > 0.5 && lights.n_directional_lights > 0u) {
-                sh = shadows::fetch_directional_shadow(0u, vec4<f32>(wp, 1.0), n, view_z, frag.xy);
+                sh = shadows::fetch_directional_shadow(0u, vec4<f32>(wp, 1.0), n_geo, view_z, frag.xy);
             }
             light += rd3(16u) * ndl * sh * open;
         }
@@ -173,9 +176,9 @@ fn fast_light(wp: vec3<f32>, n: vec3<f32>, ns: vec3<f32>, frag: vec4<f32>, view_
         }
         var vis = 1.0;
         if (i < r.first_spot_light_index_offset) {
-            vis = shadows::fetch_point_shadow(id, vec4<f32>(wp, 1.0), n, frag.xy);
+            vis = shadows::fetch_point_shadow(id, vec4<f32>(wp, 1.0), n_geo, frag.xy);
         } else {
-            vis = shadows::fetch_spot_shadow(id, vec4<f32>(wp, 1.0), n, (*cl).shadow_map_near_z, frag.xy);
+            vis = shadows::fetch_spot_shadow(id, vec4<f32>(wp, 1.0), n_geo, (*cl).shadow_map_near_z, frag.xy);
         }
         light -= contrib * (1.0 - vis);
     }
@@ -264,9 +267,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
     let n1 = max(p.anim.x, 1.0);
     var c = textureSampleGrad(t1, s1, framed(uv1, p.anim, globals.time), dpdx(uv1) * vec2<f32>(1.0, 1.0 / n1), dpdy(uv1) * vec2<f32>(1.0, 1.0 / n1));
+    let base_a = select(1.0, c.a, p.flags.y >= 0.5);
     let c2 = textureSample(t2, s2, uv2);
     // every sample and derivative before the first discard: they need all four pixels of a quad
-    let relief = textureSample(t3, s3, uv1).rgb * 2.0 - vec3<f32>(1.0);
+    let relief_s = textureSample(t3, s3, uv1);
+    let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
+    let relief_a = relief_s.a;
     let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
     let dp1 = dpdx(in.world_position.xyz);
     let dp2 = dpdy(in.world_position.xyz);
@@ -355,7 +361,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             }
         }
         if (!baked) {
-            light = fast_light(wp, n, ns, in.position, view_z);
+            light = fast_light(wp, n, n_geo, ns, in.position, view_z);
         }
         // a map without a single world light: the engine sets mat_fullbright 1 (lit.rs header 30). The flag is
         // the editor's map; the baked view shows the last build, which may still have had its lights
@@ -407,14 +413,24 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         out = vec4<f32>(mix(out.rgb, c.rgb, clamp(c.a, 0.0, 1.0) * p.xf1b.w), out.a);
     }
     if (p.extra.w > 0.0 && !game_overlay) {
-        // $envmap: the game adds what the nearest reflection point saw; here the sky above and the ground below,
-        // as bright as the light on the surface, stronger at a grazing look
+        // $envmap / model $phong: the game adds what the nearest reflection point saw; here the sky above and
+        // the ground below, as bright as the light on the surface, stronger at a grazing look
+        var smask = vec3<f32>(1.0);
+        if (p.anim.z > 3.5) {
+            smask = textureSampleGrad(t5, s5, uv1, duv1, duv2).rgb;
+        } else if (p.anim.z > 2.5) {
+            smask = vec3<f32>(1.0 - base_a);
+        } else if (p.anim.z > 1.5) {
+            smask = vec3<f32>(base_a);
+        } else if (p.anim.z > 0.5) {
+            smask = vec3<f32>(relief_a);
+        }
         let eye = normalize(view.world_position - in.world_position.xyz);
         let r = reflect(-eye, n);
         let fres = 0.2 + 0.8 * pow(1.0 - max(dot(n, eye), 0.0), 4.0);
         let around = mix(vec3<f32>(0.30, 0.28, 0.25), vec3<f32>(0.75, 0.82, 0.92), clamp(0.5 + 0.5 * r.y, 0.0, 1.0));
         let level = min(dot(light, vec3<f32>(0.3333)), 2.0);
-        out = vec4<f32>(out.rgb + around * level * p.extra.w * fres, out.a);
+        out = vec4<f32>(out.rgb + around * level * p.extra.w * smask * fres, out.a);
     }
     // the fog binding exists only for views with DistanceFog
 #ifdef DISTANCE_FOG
@@ -447,6 +463,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.x < -1.5) {
         // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
         out = vec4<f32>(out.rgb, 0.0);
+    } else if (p.flags.x == 0.0) {
+        // opaque materials never let base alpha drive framebuffer opacity (e.g. $basealphaenvmapmask)
+        out = vec4<f32>(out.rgb, 1.0);
     }
     return out;
 }

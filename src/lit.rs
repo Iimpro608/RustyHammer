@@ -263,6 +263,8 @@ pub struct Lit {
     exposure_base: (f32, f32),
     /// No lamp and no light_environment: the engine finds no world lights and draws the map fullbright.
     pub unlit: bool,
+    /// Editor-only material preview look (ordinary stock Source vs DX12-mod PBR approximation).
+    pub material_preview: crate::material::MaterialPreview,
 }
 
 impl Default for Lit {
@@ -327,6 +329,7 @@ impl Default for Lit {
             map_farz: None,
             exposure_base: TONEMAP_DEFAULT,
             unlit: false,
+            material_preview: crate::material::MaterialPreview::Ordinary,
         }
     }
 }
@@ -467,16 +470,22 @@ fn bar(
     mut actions: ResMut<crate::actions::Actions>,
     mut fog_seen: Local<Option<((Option<Instant>, u64), (bool, bool))>>,
     loaded: Res<crate::Loaded>,
+    lib: Option<Res<Lib>>,
 ) -> Result {
     use crate::icons::Icon;
+    use crate::material::MaterialPreview;
     use crate::ui::theme;
     use bevy_egui::egui;
     if ed.is_none() {
         return Ok(());
     }
-    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light, the
-    // player's eyes or listening is on, so there is always a way back
-    let pin = lit.mode != Mode::Flat || lit.want.is_some() || eyes.on || listen.open;
+    // the bar lives in the «Свет» row of the tool strip, and that row stays open while game light,
+    // DX12 material preview, the player's eyes or listening is on, so there is always a way back
+    let pin = lit.mode != Mode::Flat
+        || lit.want.is_some()
+        || lit.material_preview != MaterialPreview::Ordinary
+        || eyes.on
+        || listen.open;
     let Some((at, row, float)) = uis.as_mut().and_then(|u| {
         u.tg.light_pin = pin;
         match u.tg.light_at {
@@ -617,7 +626,14 @@ fn bar(
                     }
                     (None, _) => (false, false),
                 };
-                ui.horizontal(|ui| atmosphere(ui, &mut lit, &mut env, &mut actions, fog));
+                ui.scope(|ui| {
+                    let row2_w = line.response.rect.width().max(320.0).min((room.width() - 20.0).max(200.0));
+                    ui.set_max_width(row2_w);
+                    ui.horizontal_wrapped(|ui| {
+                        material_preview_row(ui, &mut lit, lib.as_deref(), settings.material_relief);
+                        atmosphere(ui, &mut lit, &mut env, &mut actions, fog);
+                    });
+                });
                 let st = status(&lit);
                 if !st.is_empty() {
                     // one line at most: on a narrow view the bar already covers part of the map
@@ -641,6 +657,82 @@ fn bar(
         theme::mark(&ctx, "light:bar", r);
     }
     Ok(())
+}
+
+/// Compact «Материалы» (`Обычные` / `DX12-мод`) editor preview selector beside the light controls.
+fn material_preview_row(
+    ui: &mut bevy_egui::egui::Ui,
+    lit: &mut Lit,
+    lib: Option<&Lib>,
+    relief_on: bool,
+) {
+    use crate::material::MaterialPreview;
+    use crate::ui::theme;
+    use bevy_egui::egui::{self, Color32, FontId, Rect, Sense, Stroke, vec2};
+
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new("Материалы").size(12.5).color(theme::TEXT_DIM))
+            .on_hover_text("Предпросмотр материалов в окне редактора: не меняет файлы карты, сборку и рендер игры");
+        let dx12_tip = if relief_on {
+            "Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120 (цвет, неровности, металл/шероховатость/AO). Только вид в редакторе, без параллакса и отражений окружения"
+        } else {
+            "Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120. Сейчас в настройках выключен «Показывать рельеф и блеск материалов»: видны цвет и затенение (AO), но неровности и блеск отключены"
+        };
+        let choices = [
+            (
+                MaterialPreview::Ordinary,
+                "Обычные",
+                "light:materials:ordinary",
+                "Обычные материалы Source (как в базовой игре): только предпросмотр в редакторе, файлы карты не меняются",
+            ),
+            (
+                MaterialPreview::Dx12,
+                "DX12-мод",
+                "light:materials:dx12",
+                dx12_tip,
+            ),
+        ];
+        let h = 24.0;
+        let font = FontId::proportional(12.5);
+        let widths: [f32; 2] = [
+            ui.painter().layout_no_wrap(choices[0].1.to_string(), font.clone(), theme::TEXT).size().x + 16.0,
+            ui.painter().layout_no_wrap(choices[1].1.to_string(), font.clone(), theme::TEXT).size().x + 16.0,
+        ];
+        let (rect, _) = ui.allocate_exact_size(vec2(widths[0] + widths[1], h), Sense::hover());
+        ui.painter().rect(rect, theme::RADIUS, theme::SURFACE, Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+        let mut x = rect.left();
+        for (k, (mode, text, mark_name, tip)) in choices.into_iter().enumerate() {
+            let r = Rect::from_min_size(egui::pos2(x, rect.top()), vec2(widths[k], h));
+            let resp = ui.interact(r, ui.id().with(("mat_preview", k)), Sense::click()).on_hover_text(tip);
+            theme::mark(ui.ctx(), mark_name, r);
+            let on = lit.material_preview == mode;
+            if on {
+                ui.painter().rect_filled(r.shrink(2.0), theme::RADIUS - 1, theme::ACCENT_BG);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r.shrink(2.0), theme::RADIUS - 1, theme::SURFACE_HI);
+            }
+            let fg = if on { theme::TEXT } else { Color32::from_gray(190) };
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, font.clone(), fg);
+            if resp.clicked() {
+                lit.material_preview = mode;
+            }
+            x += widths[k];
+        }
+        let busy = lib.is_some_and(|l| l.preview_busy() || l.preview_applied != lit.material_preview);
+        if busy {
+            let st = ui
+                .label(egui::RichText::new("обновляю…").size(12.0).color(theme::ACCENT))
+                .on_hover_text("Загружаются карты материалов для предпросмотра DX12-мода");
+            theme::mark(ui.ctx(), "light:materials:status", st.rect);
+        } else if lit.material_preview == MaterialPreview::Dx12 && !relief_on {
+            let st = ui
+                .label(egui::RichText::new("без рельефа и блеска").size(12.0).color(theme::WARN))
+                .on_hover_text("В настройках выключен показ рельефа и блеска материалов: в DX12-моде видны цвет и затенение (AO), а неровности и блеск отключены");
+            theme::mark(ui.ctx(), "light:materials:status", st.rect);
+        }
+    });
+    theme::mark(ui.ctx(), "light:materials", row.response.rect);
 }
 
 /// «Время суток» of the light bar: weather presets of the «Мир» tab, by the names a mapper looks for.
@@ -2067,5 +2159,20 @@ mod tests {
         // Source (x, y, z) -> Bevy (x, z, -y)
         assert_eq!(illum_position(&b), Some(Vec3::new(1.5, 3.25, 2.0)));
         assert_eq!(illum_position(b"MDLX"), None);
+    }
+
+    #[test]
+    fn material_preview_defaults_to_ordinary_and_stays_independent_of_light_mode() {
+        let mut world = World::new();
+        world.insert_resource(Lit::default());
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Ordinary);
+        world.resource_mut::<Lit>().material_preview = crate::material::MaterialPreview::Dx12;
+        set_mode(&mut world, Mode::Fast);
+        assert_eq!(world.resource::<Lit>().mode, Mode::Fast);
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Dx12);
+        set_mode(&mut world, Mode::Flat);
+        assert_eq!(world.resource::<Lit>().mode, Mode::Flat);
+        assert_eq!(world.resource::<Lit>().material_preview, crate::material::MaterialPreview::Dx12);
+        assert_eq!(status(world.resource::<Lit>()), "");
     }
 }

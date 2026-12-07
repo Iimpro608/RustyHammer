@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 
+use crate::material::{Dx12MatDesc, MaterialPreview};
 use crate::pick::Bvh;
 use crate::render::{self, WfMaterial, WfParams};
 use crate::scene::{self, AssetBatch, MatCpu, Mode, ModelInfo, ReliefSpec, TexRef};
@@ -21,6 +22,102 @@ pub struct ModelRt {
 
 /// Max relief/mask images uploaded to `Assets<Image>` per frame when applying a background relief load.
 const RELIEF_UPLOAD_BUDGET: usize = 8;
+/// Max DX12 companion images uploaded to `Assets<Image>` per frame when switching to DX12 preview.
+const PREVIEW_UPLOAD_BUDGET: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+struct Dx12Spec {
+    base: String,
+    base2: Option<String>,
+    xf1: [f32; 6],
+    xf2: [f32; 6],
+    alphatest: Option<f32>,
+    translucent: bool,
+    nofog: bool,
+    tint: [f32; 3],
+    alpha: f32,
+    bump: Option<String>,
+    bump2: Option<String>,
+    mrao: Option<String>,
+    mrao2: Option<String>,
+}
+
+impl Dx12Spec {
+    fn from_desc(d: Dx12MatDesc, own: bool) -> Self {
+        Self {
+            base: d.base,
+            base2: d.base2,
+            xf1: d.xf1.unwrap_or(scene::IDENT),
+            xf2: d.xf2.unwrap_or(scene::IDENT),
+            alphatest: d.alphatest,
+            translucent: d.translucent,
+            nofog: d.nofog,
+            tint: d.tint,
+            alpha: d.alpha,
+            bump: d.bump.map(|p| scene::data_key(&p, own)),
+            bump2: d.bump2.map(|p| scene::data_key(&p, own)),
+            mrao: d.mrao.map(|p| scene::data_key(&p, own)),
+            mrao2: d.mrao2.map(|p| scene::data_key(&p, own)),
+        }
+    }
+
+    fn required_keys(&self, with_relief: bool) -> Vec<&str> {
+        let mut out = Vec::with_capacity(6);
+        out.push(self.base.as_str());
+        if let Some(p) = self.base2.as_deref() {
+            out.push(p);
+        }
+        if let Some(p) = self.mrao.as_deref() {
+            out.push(p);
+        }
+        if let Some(p) = self.mrao2.as_deref() {
+            out.push(p);
+        }
+        if with_relief {
+            if let Some(p) = self.bump.as_deref() {
+                out.push(p);
+            }
+            if let Some(p) = self.bump2.as_deref() {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    fn all_keys(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.base.as_str()),
+            self.base2.as_deref(),
+            self.bump.as_deref(),
+            self.bump2.as_deref(),
+            self.mrao.as_deref(),
+            self.mrao2.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+struct PreviewJobDone {
+    specs: Vec<(String, Option<Dx12Spec>)>,
+    textures: Vec<(String, Option<crate::texture::TexData>)>,
+}
+
+struct PreviewJob {
+    rx: Mutex<mpsc::Receiver<PreviewJobDone>>,
+    inspect_names: Vec<String>,
+    tex_keys: Vec<String>,
+    started_gen: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PendingPreview {
+    key: String,
+    data: Option<crate::texture::TexData>,
+    loose: bool,
+    is_bump: bool,
+    started_gen: u64,
+}
 
 struct ReliefJob {
     rx: Mutex<mpsc::Receiver<Vec<(String, Option<crate::texture::TexData>)>>>,
@@ -47,6 +144,8 @@ pub struct Lib {
     pub models: HashMap<String, ModelRt>,
     pub checker: Handle<Image>,
     pub white: Handle<Image>,
+    /// 1x1 linear neutral MRAO placeholder (metal=0, roughness=0.8, ao=1) for DX12 preview layers without MRAO.
+    pub default_mrao: Handle<Image>,
     /// Plain colour materials for entity markers, by RGB.
     pub stats: scene::Stats,
     /// Textures and materials first loaded for catalogue thumbnails; [`Lib::drop_loose`] lets them go
@@ -60,10 +159,12 @@ pub struct Lib {
     missing_relief_tex: HashSet<String>,
     /// Relief texture keys whose worker disconnected/panicked during this session; skipped until invalidated.
     failed_relief_tex: HashSet<String>,
-    /// Monotonic invalidation counter bumped whenever texture files are invalidated.
+    /// Monotonic invalidation counter bumped whenever texture files or materials are invalidated.
     inv_gen: u64,
     /// Normalized `.vtf` file path -> invalidation generation when it was last invalidated.
     file_inv_gen: HashMap<String, u64>,
+    /// Canonical material name -> invalidation generation when it was last uploaded/reloaded.
+    mat_inv_gen: HashMap<String, u64>,
     /// Background job loading normal/mask textures when relief is enabled.
     relief_job: Option<ReliefJob>,
     /// Decoded relief textures waiting for the per-frame upload budget.
@@ -72,6 +173,24 @@ pub struct Lib {
     relief_activating: bool,
     /// Value of `settings::material_relief()` last applied to loaded materials.
     pub relief_applied: bool,
+    /// Cached DX12 preview lookup per loaded canonical material (`None` = ordinary only, no supported companion).
+    dx12_specs: HashMap<String, Option<Dx12Spec>>,
+    /// Saved canonical ordinary `WfMaterial` only for materials currently overridden by DX12 preview.
+    ordinary_backup: HashMap<String, WfMaterial>,
+    /// Preview texture keys that failed decode or worker execution; skipped until invalidated.
+    failed_preview_tex: HashSet<String>,
+    /// Canonical material names whose preview inspection worker disconnected; skipped until reloaded.
+    failed_preview_mats: HashSet<String>,
+    /// Background job inspecting uncached materials and decoding only needed DX12 companion textures.
+    preview_job: Option<PreviewJob>,
+    /// Decoded DX12 companion textures waiting for the per-frame upload budget.
+    pending_preview: VecDeque<PendingPreview>,
+    /// True while switching to DX12 preview (or refreshing DX12 materials) is in progress.
+    preview_activating: bool,
+    /// Editor material preview mode last settled on loaded materials.
+    pub preview_applied: MaterialPreview,
+    /// Value of `material_relief` last applied to active DX12 preview materials.
+    preview_relief_applied: bool,
 }
 
 fn tex_sig(t: &crate::texture::TexData) -> u64 {
@@ -150,8 +269,22 @@ fn params(m: &MatCpu, textured: bool, two: bool) -> (WfParams, AlphaMode) {
             },
             0.0,
         ),
+        pbr: Vec4::ZERO,
     };
     (p, mode)
+}
+
+fn wf_mat_same(a: &WfMaterial, b: &WfMaterial) -> bool {
+    a.params == b.params
+        && a.mode == b.mode
+        && a.tex1.id() == b.tex1.id()
+        && a.tex2.id() == b.tex2.id()
+        && a.tex3.id() == b.tex3.id()
+        && a.tex4.id() == b.tex4.id()
+        && a.tex5.id() == b.tex5.id()
+        && a.tex6.id() == b.tex6.id()
+        && a.tex7.id() == b.tex7.id()
+        && a.tex8.id() == b.tex8.id()
 }
 
 /// Key suffix of a model's copy of a material blocks may use too (see [`Lib::model_mat`]).
@@ -171,6 +304,18 @@ impl Lib {
             i
         });
         let checker = images.add(render::make_image(scene::checker()));
+        let default_mrao = images.add({
+            let mut i = Image::new(
+                bevy::render::render_resource::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                bevy::render::render_resource::TextureDimension::D2,
+                vec![0, 204, 255, 255],
+                bevy::render::render_resource::TextureFormat::Rgba8Unorm,
+                bevy::asset::RenderAssetUsages::RENDER_WORLD,
+            );
+            i.sampler = render::sampler();
+            i
+        });
+        let relief_on = crate::settings::material_relief();
         let mut lib = Lib {
             vfs,
             tex: HashMap::new(),
@@ -179,6 +324,7 @@ impl Lib {
             models: HashMap::new(),
             checker,
             white,
+            default_mrao,
             stats: scene::Stats::default(),
             loose_tex: HashSet::new(),
             loose_mats: HashSet::new(),
@@ -187,10 +333,20 @@ impl Lib {
             failed_relief_tex: HashSet::new(),
             inv_gen: 0,
             file_inv_gen: HashMap::new(),
+            mat_inv_gen: HashMap::new(),
             relief_job: None,
             pending_relief: VecDeque::new(),
             relief_activating: false,
-            relief_applied: crate::settings::material_relief(),
+            relief_applied: relief_on,
+            dx12_specs: HashMap::new(),
+            ordinary_backup: HashMap::new(),
+            failed_preview_tex: HashSet::new(),
+            failed_preview_mats: HashSet::new(),
+            preview_job: None,
+            pending_preview: VecDeque::new(),
+            preview_activating: false,
+            preview_applied: MaterialPreview::Ordinary,
+            preview_relief_applied: relief_on,
         };
         let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
         let h = lib.make_mat(scene::MISSING_MODEL_MAT, &missing, mats);
@@ -211,8 +367,26 @@ impl Lib {
         self.relief_job.is_some() || !self.pending_relief.is_empty()
     }
 
+    pub fn preview_busy(&self) -> bool {
+        self.preview_job.is_some() || !self.pending_preview.is_empty()
+    }
+
+    /// Number of cached materials that resolved a supported DX12 preview companion.
+    pub fn supported_dx12_count(&self) -> usize {
+        self.dx12_specs.values().filter(|s| s.is_some()).count()
+    }
+
+    /// Number of cached materials currently rendered with an active DX12 preview override.
+    pub fn active_dx12_count(&self) -> usize {
+        self.ordinary_backup.len()
+    }
+
     fn is_stale_since(&self, key: &str, started_gen: u64) -> bool {
         self.file_inv_gen.get(scene::tex_file(key)).is_some_and(|&g| g > started_gen)
+    }
+
+    fn is_mat_stale_since(&self, name: &str, started_gen: u64) -> bool {
+        self.mat_inv_gen.get(name).is_some_and(|&g| g > started_gen)
     }
 
     fn tex_settled(&self, key: &str) -> bool {
@@ -221,12 +395,24 @@ impl Lib {
             || self.failed_relief_tex.contains(key)
     }
 
+    fn preview_tex_settled(&self, key: &str) -> bool {
+        self.tex.contains_key(key) || self.failed_preview_tex.contains(key)
+    }
+
+    fn dx12_spec_settled(&self, spec: &Dx12Spec, with_relief: bool) -> bool {
+        spec.required_keys(with_relief).into_iter().all(|k| self.preview_tex_settled(k))
+    }
+
+    fn dx12_spec_failed(&self, spec: &Dx12Spec, with_relief: bool) -> bool {
+        spec.required_keys(with_relief).into_iter().any(|k| self.failed_preview_tex.contains(k))
+    }
+
     fn material_relief_ready(&self, spec: &ReliefSpec) -> bool {
         spec.bump.as_deref().is_none_or(|k| self.tex_settled(k))
             && spec.envmap_mask.as_deref().is_none_or(|k| self.tex_settled(k))
     }
 
-    /// Drops cached textures and pending relief data for the given `.vtf` paths and stamps them so
+    /// Drops cached textures and pending relief/preview data for the given `.vtf` paths and stamps them so
     /// in-flight background reads started before this call cannot reinstall stale pixels or missing markers.
     pub fn invalidate_tex_files<I, S>(&mut self, files: I)
     where
@@ -249,24 +435,35 @@ impl Lib {
         self.missing_relief_tex.retain(|k| !hit(k));
         self.failed_relief_tex.retain(|k| !hit(k));
         self.pending_relief.retain(|item| !hit(&item.key));
+        self.failed_preview_tex.retain(|k| !hit(k));
+        self.pending_preview.retain(|item| !hit(&item.key));
     }
 
     fn prune_relief_markers(&mut self) {
-        if self.missing_relief_tex.is_empty() && self.failed_relief_tex.is_empty() {
-            return;
+        if !self.missing_relief_tex.is_empty() || !self.failed_relief_tex.is_empty() {
+            let live: HashSet<&str> = self
+                .relief_specs
+                .values()
+                .flat_map(|s| s.bump.as_deref().into_iter().chain(s.envmap_mask.as_deref()))
+                .collect();
+            self.missing_relief_tex.retain(|k| live.contains(k.as_str()));
+            self.failed_relief_tex.retain(|k| live.contains(k.as_str()));
         }
-        let live: HashSet<&str> = self
-            .relief_specs
-            .values()
-            .flat_map(|s| s.bump.as_deref().into_iter().chain(s.envmap_mask.as_deref()))
-            .collect();
-        self.missing_relief_tex.retain(|k| live.contains(k.as_str()));
-        self.failed_relief_tex.retain(|k| live.contains(k.as_str()));
+        if !self.failed_preview_tex.is_empty() {
+            let live_dx12: HashSet<&str> = self
+                .dx12_specs
+                .values()
+                .flatten()
+                .flat_map(Dx12Spec::all_keys)
+                .collect();
+            self.failed_preview_tex.retain(|k| live_dx12.contains(k.as_str()));
+        }
     }
 
     fn install_tex(&mut self, p: String, t: crate::texture::TexData, sig: u64, loose: bool, images: &mut Assets<Image>) {
         self.missing_relief_tex.remove(&p);
         self.failed_relief_tex.remove(&p);
+        self.failed_preview_tex.remove(&p);
         if let Some(h) = self.tex.get(&p).cloned() {
             if self.tex_sig.get(&p) != Some(&sig) {
                 if let Some(mut dst) = images.get_mut(&h) {
@@ -295,6 +492,13 @@ impl Lib {
             job.cancel.store(true, Ordering::Relaxed);
         }
         self.pending_relief.clear();
+    }
+
+    fn cancel_preview_job(&mut self) {
+        if let Some(job) = self.preview_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_preview.clear();
     }
 
     fn relief_fields(&self, spec: Option<&ReliefSpec>, apply: bool) -> (Handle<Image>, Handle<Image>, f32, f32, f32) {
@@ -357,8 +561,81 @@ impl Lib {
             tex3,
             tex4: tex4.unwrap_or_else(|| self.white.clone()),
             tex5,
+            tex6: self.white.clone(),
+            tex7: self.white.clone(),
+            tex8: self.white.clone(),
             mode,
         }
+    }
+
+    fn build_dx12_wf_mat(&self, name: &str, spec: &Dx12Spec, apply_relief: bool) -> Option<WfMaterial> {
+        let tex1 = self.tex.get(&spec.base)?.clone();
+        let tex2 = match &spec.base2 {
+            Some(p) => Some(self.tex.get(p)?.clone()),
+            None => None,
+        };
+        let mrao1 = match &spec.mrao {
+            Some(p) => self.tex.get(p)?.clone(),
+            None => self.default_mrao.clone(),
+        };
+        let mrao2 = match &spec.mrao2 {
+            Some(p) => self.tex.get(p)?.clone(),
+            None => self.default_mrao.clone(),
+        };
+        let (tex3, has_bump1, tex7, has_bump2) = if apply_relief {
+            let b1 = match &spec.bump {
+                Some(p) => Some(self.tex.get(p)?.clone()),
+                None => None,
+            };
+            let b2 = match &spec.bump2 {
+                Some(p) => Some(self.tex.get(p)?.clone()),
+                None => None,
+            };
+            (
+                b1.clone().unwrap_or_else(|| self.white.clone()),
+                b1.is_some(),
+                b2.clone().unwrap_or_else(|| self.white.clone()),
+                b2.is_some(),
+            )
+        } else {
+            (self.white.clone(), false, self.white.clone(), false)
+        };
+        let (mode, cutoff) = if let Some(r) = spec.alphatest {
+            (AlphaMode::Mask(r), r)
+        } else if spec.translucent {
+            (AlphaMode::Blend, -0.5)
+        } else {
+            (AlphaMode::Opaque, 0.0)
+        };
+        let lin = |c: f32| c.max(0.0).powf(2.2);
+        let is_model = name == scene::MISSING_MODEL_MAT || name.starts_with("models/");
+        let p = WfParams {
+            tint: Vec4::new(lin(spec.tint[0]), lin(spec.tint[1]), lin(spec.tint[2]), spec.alpha),
+            xf1a: Vec4::new(spec.xf1[0], spec.xf1[1], spec.xf1[2], if is_model { 1.0 } else { 0.0 }),
+            xf1b: Vec4::new(spec.xf1[3], spec.xf1[4], spec.xf1[5], 0.0),
+            xf2a: Vec4::new(spec.xf2[0], spec.xf2[1], spec.xf2[2], 0.0),
+            xf2b: Vec4::new(spec.xf2[3], spec.xf2[4], spec.xf2[5], 0.0),
+            flags: Vec4::new(cutoff, 1.0, if tex2.is_some() { 1.0 } else { 0.0 }, if spec.nofog { -1.0 } else { 0.0 }),
+            extra: Vec4::new(if has_bump1 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
+            motion: Vec4::ZERO,
+            anim: Vec4::new(1.0, 0.0, 0.0, 0.0),
+            pbr: Vec4::new(1.0, if apply_relief { 1.0 } else { 0.0 }, if has_bump2 { 1.0 } else { 0.0 }, 0.0),
+        };
+        Some(WfMaterial {
+            params: p,
+            tex1,
+            tex2: tex2.unwrap_or_else(|| self.white.clone()),
+            lit: crate::lit::BUFFER,
+            lightmap: crate::lit::ATLAS,
+            dim: crate::cordon::DIM,
+            tex3,
+            tex4: self.white.clone(),
+            tex5: self.white.clone(),
+            tex6: mrao1,
+            tex7,
+            tex8: mrao2,
+            mode,
+        })
     }
 
     fn make_mat(&self, name: &str, m: &MatCpu, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
@@ -414,6 +691,9 @@ impl Lib {
             let copy_key = format!("{base}{MODEL_COPY}");
             if !self.mats.contains_key(base) && !self.mats.contains_key(&copy_key) {
                 self.relief_specs.remove(base);
+                self.dx12_specs.remove(base);
+                self.ordinary_backup.remove(base);
+                self.failed_preview_mats.remove(base);
             }
         }
         if !mats.is_empty() {
@@ -435,12 +715,22 @@ impl Lib {
     fn upload_inner(&mut self, batch: AssetBatch, loose: bool, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {
         let started_gen = batch.tex_gen;
         let want_relief = self.relief_applied || self.relief_activating;
+        let want_dx12 = self.preview_applied == MaterialPreview::Dx12 || self.preview_activating;
         let mut stale_seen = false;
         let mut arriving_specs: Vec<String> = Vec::new();
+        let mut mat_touched = false;
         for (name, m) in &batch.materials {
             if loose && self.mats.contains_key(name) {
                 continue;
             }
+            if !mat_touched {
+                self.inv_gen = self.inv_gen.wrapping_add(1);
+                mat_touched = true;
+            }
+            self.mat_inv_gen.insert(name.clone(), self.inv_gen);
+            self.dx12_specs.remove(name);
+            self.ordinary_backup.remove(name);
+            self.failed_preview_mats.remove(name);
             match spec_from_mat(m) {
                 Some(spec) => {
                     self.relief_specs.insert(name.clone(), spec);
@@ -587,6 +877,14 @@ impl Lib {
                 self.spawn_relief_job(need, loose_keys);
             }
         }
+        // Newly arrived or reloaded materials follow active DX12 preview off the main thread.
+        if want_dx12 && !self.preview_busy() {
+            let (inspect, need_tex) = self.collect_preview_work(want_relief);
+            if !inspect.is_empty() || !need_tex.is_empty() {
+                self.preview_activating = true;
+                self.spawn_preview_job(inspect, need_tex, want_relief);
+            }
+        }
     }
 
     /// Loads models that are not in the library yet, on the calling thread.
@@ -623,6 +921,9 @@ impl Lib {
         let mut ref_by_perm: HashSet<&str> = HashSet::new();
         let mut ref_by_any: HashSet<&str> = HashSet::new();
         for (name, spec) in &self.relief_specs {
+            if self.ordinary_backup.contains_key(name) {
+                continue;
+            }
             let copy_key = format!("{name}{MODEL_COPY}");
             let has_base = self.mats.contains_key(name);
             let has_copy = self.mats.contains_key(&copy_key);
@@ -648,6 +949,9 @@ impl Lib {
     /// Switches on relief/shine for every material whose required normal/mask images are already in (or settled).
     fn apply_ready_relief(&mut self, mats: &mut Assets<WfMaterial>) {
         for (name, spec) in &self.relief_specs {
+            if self.ordinary_backup.contains_key(name) {
+                continue;
+            }
             if !self.material_relief_ready(spec) {
                 continue;
             }
@@ -679,6 +983,9 @@ impl Lib {
         self.cancel_relief_job();
         self.relief_activating = false;
         for name in self.relief_specs.keys() {
+            if self.ordinary_backup.contains_key(name) {
+                continue;
+            }
             let copy_key = format!("{name}{MODEL_COPY}");
             for key in [name.as_str(), copy_key.as_str()] {
                 let Some(h) = self.mats.get(key) else { continue };
@@ -700,6 +1007,32 @@ impl Lib {
                 }
             }
         }
+        // Active DX12 preview materials keep companion color and MRAO ambient occlusion, skipping bump and shine.
+        for name in self.ordinary_backup.keys() {
+            let copy_key = format!("{name}{MODEL_COPY}");
+            for key in [name.as_str(), copy_key.as_str()] {
+                let Some(h) = self.mats.get(key) else { continue };
+                let changed = mats.get(h).is_some_and(|cur| {
+                    cur.params.pbr.x > 0.5
+                        && (cur.tex3.id() != self.white.id()
+                            || cur.tex7.id() != self.white.id()
+                            || cur.params.extra.x != 0.0
+                            || cur.params.pbr.y != 0.0
+                            || cur.params.pbr.z != 0.0)
+                });
+                if changed {
+                    if let Some(mut dst) = mats.get_mut(h) {
+                        dst.tex3 = self.white.clone();
+                        dst.tex7 = self.white.clone();
+                        dst.params.extra.x = 0.0;
+                        dst.params.pbr.y = 0.0;
+                        dst.params.pbr.z = 0.0;
+                    }
+                }
+            }
+        }
+        self.pending_preview.retain(|item| !item.is_bump);
+        self.preview_relief_applied = false;
         let drop_keys: Vec<String> = self
             .tex
             .iter()
@@ -826,25 +1159,445 @@ impl Lib {
             }
         }
     }
+
+    fn canonical_mat_names(&self) -> Vec<String> {
+        let mut names: HashSet<&str> = HashSet::new();
+        for key in self.mats.keys() {
+            let base = key.strip_suffix(MODEL_COPY).unwrap_or(key.as_str());
+            if base != scene::MISSING_MODEL_MAT {
+                names.insert(base);
+            }
+        }
+        let mut out: Vec<String> = names.into_iter().map(str::to_string).collect();
+        out.sort();
+        out
+    }
+
+    fn is_mat_perm(&self, name: &str) -> bool {
+        let copy_key = format!("{name}{MODEL_COPY}");
+        (self.mats.contains_key(name) && !self.loose_mats.contains(name))
+            || (self.mats.contains_key(&copy_key) && !self.loose_mats.contains(&copy_key))
+    }
+
+    fn is_preview_tex_loose(&self, key: &str) -> bool {
+        let mut any = false;
+        for (name, spec) in &self.dx12_specs {
+            let Some(spec) = spec else { continue };
+            if !spec.all_keys().any(|k| k == key) {
+                continue;
+            }
+            let copy_key = format!("{name}{MODEL_COPY}");
+            if !self.mats.contains_key(name) && !self.mats.contains_key(&copy_key) {
+                continue;
+            }
+            any = true;
+            if self.is_mat_perm(name) {
+                return false;
+            }
+        }
+        any
+    }
+
+    fn is_preview_tex_bump_only(&self, key: &str) -> bool {
+        let mut seen_bump = false;
+        for spec in self.dx12_specs.values().flatten() {
+            if spec.base == key
+                || spec.base2.as_deref() == Some(key)
+                || spec.mrao.as_deref() == Some(key)
+                || spec.mrao2.as_deref() == Some(key)
+            {
+                return false;
+            }
+            if spec.bump.as_deref() == Some(key) || spec.bump2.as_deref() == Some(key) {
+                seen_bump = true;
+            }
+        }
+        seen_bump
+    }
+
+    fn collect_preview_work(&self, with_relief: bool) -> (Vec<String>, Vec<String>) {
+        let to_inspect: Vec<String> = self
+            .canonical_mat_names()
+            .into_iter()
+            .filter(|n| !self.dx12_specs.contains_key(n) && !self.failed_preview_mats.contains(n))
+            .collect();
+        let mut need_set: HashSet<&str> = HashSet::new();
+        for (name, spec) in &self.dx12_specs {
+            let Some(spec) = spec else { continue };
+            let copy_key = format!("{name}{MODEL_COPY}");
+            if !self.mats.contains_key(name) && !self.mats.contains_key(&copy_key) {
+                continue;
+            }
+            for k in spec.required_keys(with_relief) {
+                if !self.preview_tex_settled(k) {
+                    need_set.insert(k);
+                }
+            }
+        }
+        let mut need_tex: Vec<String> = need_set.into_iter().map(str::to_string).collect();
+        need_tex.sort();
+        (to_inspect, need_tex)
+    }
+
+    fn restore_one_ordinary(&mut self, name: &str, mats: &mut Assets<WfMaterial>) {
+        let Some(mut base_wf) = self.ordinary_backup.remove(name) else { return };
+        let want_relief = self.relief_applied || self.relief_activating;
+        let spec = self.relief_specs.get(name);
+        let ready = want_relief && spec.is_none_or(|s| self.material_relief_ready(s));
+        let (tex3, tex5, extra_x, extra_w, anim_z) = self.relief_fields(spec, ready);
+        base_wf.tex3 = tex3;
+        base_wf.tex5 = tex5;
+        base_wf.params.extra.x = extra_x;
+        base_wf.params.extra.w = extra_w;
+        base_wf.params.anim.z = anim_z;
+        base_wf.tex6 = self.white.clone();
+        base_wf.tex7 = self.white.clone();
+        base_wf.tex8 = self.white.clone();
+        base_wf.params.pbr = Vec4::ZERO;
+        if let Some(h) = self.mats.get(name) {
+            if let Some(mut dst) = mats.get_mut(h) {
+                *dst = base_wf.clone();
+            }
+        }
+        let copy_key = format!("{name}{MODEL_COPY}");
+        if let Some(h) = self.mats.get(&copy_key) {
+            if let Some(mut dst) = mats.get_mut(h) {
+                let mut c = base_wf;
+                c.params.xf1a.w = 1.0;
+                *dst = c;
+            }
+        }
+    }
+
+    fn apply_ready_dx12(&mut self, mats: &mut Assets<WfMaterial>) {
+        let apply_relief = self.relief_applied || self.relief_activating;
+        let names: Vec<String> = self
+            .dx12_specs
+            .iter()
+            .filter_map(|(k, v)| v.is_some().then(|| k.clone()))
+            .collect();
+        for name in names {
+            let Some(spec) = self.dx12_specs.get(&name).and_then(|s| s.as_ref()).cloned() else {
+                continue;
+            };
+            let copy_key = format!("{name}{MODEL_COPY}");
+            if !self.mats.contains_key(&name) && !self.mats.contains_key(&copy_key) {
+                continue;
+            }
+            if self.dx12_spec_failed(&spec, apply_relief) {
+                self.restore_one_ordinary(&name, mats);
+                continue;
+            }
+            if !self.dx12_spec_settled(&spec, apply_relief) {
+                continue;
+            }
+            let Some(dx_wf) = self.build_dx12_wf_mat(&name, &spec, apply_relief) else {
+                self.restore_one_ordinary(&name, mats);
+                continue;
+            };
+            if !self.ordinary_backup.contains_key(&name) {
+                let snap = self
+                    .mats
+                    .get(&name)
+                    .and_then(|h| mats.get(h).cloned())
+                    .or_else(|| {
+                        self.mats.get(&copy_key).and_then(|h| mats.get(h).cloned()).map(|mut c| {
+                            c.params.xf1a.w = if name.starts_with("models/") { 1.0 } else { 0.0 };
+                            c
+                        })
+                    });
+                if let Some(s) = snap {
+                    self.ordinary_backup.insert(name.clone(), s);
+                }
+            }
+            if let Some(h) = self.mats.get(&name) {
+                let changed = mats.get(h).is_none_or(|cur| !wf_mat_same(cur, &dx_wf));
+                if changed {
+                    if let Some(mut dst) = mats.get_mut(h) {
+                        *dst = dx_wf.clone();
+                    }
+                }
+            }
+            if let Some(h) = self.mats.get(&copy_key) {
+                let mut copy_wf = dx_wf;
+                copy_wf.params.xf1a.w = 1.0;
+                let changed = mats.get(h).is_none_or(|cur| !wf_mat_same(cur, &copy_wf));
+                if changed {
+                    if let Some(mut dst) = mats.get_mut(h) {
+                        *dst = copy_wf;
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_dx12_now(&mut self, mats: &mut Assets<WfMaterial>) {
+        self.cancel_preview_job();
+        self.preview_activating = false;
+        let names: Vec<String> = self.ordinary_backup.keys().cloned().collect();
+        for name in names {
+            self.restore_one_ordinary(&name, mats);
+        }
+        self.preview_applied = MaterialPreview::Ordinary;
+        self.preview_relief_applied = self.relief_applied;
+        if !self.relief_applied {
+            let drop_keys: Vec<String> = self
+                .tex
+                .iter()
+                .filter(|(k, h)| k.ends_with(scene::LINEAR) && matches!(h, Handle::Strong(a) if Arc::strong_count(a) == 1))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in drop_keys {
+                self.tex.remove(&k);
+                self.tex_sig.remove(&k);
+                self.loose_tex.remove(&k);
+            }
+        }
+    }
+
+    fn spawn_preview_job(&mut self, to_inspect: Vec<String>, need_tex: Vec<String>, with_relief: bool) {
+        let vfs = self.vfs.clone();
+        let have_tex: HashSet<String> = self
+            .tex
+            .keys()
+            .chain(self.failed_preview_tex.iter())
+            .cloned()
+            .collect();
+        let inspect_names = to_inspect.clone();
+        let tex_keys = need_tex.clone();
+        let started_gen = self.inv_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        crate::bg::spawn_waited(move || {
+            use rayon::prelude::*;
+            let specs: Vec<(String, Option<Dx12Spec>)> = to_inspect
+                .par_iter()
+                .filter_map(|name| {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let own = crate::material::is_own(&vfs, name);
+                    let spec = crate::material::resolve_dx12(&vfs, name).map(|d| Dx12Spec::from_desc(d, own));
+                    Some((name.clone(), spec))
+                })
+                .collect();
+            if worker_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut all_need: HashSet<String> = need_tex.into_iter().collect();
+            for (_, spec) in &specs {
+                if let Some(spec) = spec {
+                    for k in spec.required_keys(with_relief) {
+                        if !have_tex.contains(k) {
+                            all_need.insert(k.to_string());
+                        }
+                    }
+                }
+            }
+            let mut sorted: Vec<String> = all_need.into_iter().collect();
+            sorted.sort();
+            let textures = if sorted.is_empty() {
+                Vec::new()
+            } else {
+                scene::load_relief_textures_cancelable(&vfs, &sorted, Some(&worker_cancel))
+            };
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(PreviewJobDone { specs, textures });
+                crate::idle::wake();
+            }
+        });
+        self.preview_job = Some(PreviewJob {
+            rx: Mutex::new(rx),
+            inspect_names,
+            tex_keys,
+            started_gen,
+            cancel,
+        });
+    }
+
+    fn start_dx12_reload(&mut self, mats: &mut Assets<WfMaterial>) {
+        let want_relief = self.relief_applied || self.relief_activating;
+        let (to_inspect, need_tex) = self.collect_preview_work(want_relief);
+        if to_inspect.is_empty() && need_tex.is_empty() {
+            self.apply_ready_dx12(mats);
+            self.preview_activating = false;
+            self.preview_applied = MaterialPreview::Dx12;
+            self.preview_relief_applied = want_relief;
+        } else {
+            self.preview_activating = true;
+            self.apply_ready_dx12(mats);
+            self.spawn_preview_job(to_inspect, need_tex, want_relief);
+        }
+    }
+
+    fn ensure_dx12_up_to_date(&mut self, mats: &mut Assets<WfMaterial>) {
+        let want_relief = self.relief_applied || self.relief_activating;
+        let (to_inspect, need_tex) = self.collect_preview_work(want_relief);
+        if !to_inspect.is_empty() || !need_tex.is_empty() {
+            self.preview_activating = true;
+            self.spawn_preview_job(to_inspect, need_tex, want_relief);
+        } else if self.preview_relief_applied != want_relief {
+            self.apply_ready_dx12(mats);
+            self.preview_relief_applied = want_relief;
+        }
+    }
+
+    fn poll_preview_reload(&mut self, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>) {
+        let want_relief = self.relief_applied || self.relief_activating;
+        let mut job_finished = false;
+        if let Some(job) = self.preview_job.as_ref() {
+            let poll = match job.rx.lock() {
+                Ok(rx) => rx.try_recv(),
+                Err(_) => Err(mpsc::TryRecvError::Disconnected),
+            };
+            match poll {
+                Ok(done) => {
+                    let job = self.preview_job.take().unwrap();
+                    job_finished = true;
+                    for (name, spec) in done.specs {
+                        if self.is_mat_stale_since(&name, job.started_gen) {
+                            continue;
+                        }
+                        let copy_key = format!("{name}{MODEL_COPY}");
+                        if self.mats.contains_key(&name) || self.mats.contains_key(&copy_key) {
+                            self.failed_preview_mats.remove(&name);
+                            self.dx12_specs.insert(name, spec);
+                        }
+                    }
+                    for (key, data) in done.textures {
+                        if self.is_stale_since(&key, job.started_gen) {
+                            continue;
+                        }
+                        let is_bump = self.is_preview_tex_bump_only(&key);
+                        if is_bump && !want_relief {
+                            continue;
+                        }
+                        let loose = self.is_preview_tex_loose(&key);
+                        self.pending_preview.push_back(PendingPreview {
+                            key,
+                            data,
+                            loose,
+                            is_bump,
+                            started_gen: job.started_gen,
+                        });
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let job = self.preview_job.take().unwrap();
+                    job_finished = true;
+                    for name in job.inspect_names {
+                        if !self.is_mat_stale_since(&name, job.started_gen) && !self.dx12_specs.contains_key(&name) {
+                            self.failed_preview_mats.insert(name);
+                        }
+                    }
+                    for key in job.tex_keys {
+                        if !self.is_stale_since(&key, job.started_gen) && !self.tex.contains_key(&key) {
+                            self.failed_preview_tex.insert(key);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut uploaded = 0usize;
+        let mut touched = job_finished;
+        while let Some(front) = self.pending_preview.front() {
+            if front.data.is_some() && uploaded >= PREVIEW_UPLOAD_BUDGET {
+                break;
+            }
+            let item = self.pending_preview.pop_front().unwrap();
+            if item.is_bump && !want_relief {
+                continue;
+            }
+            if self.is_stale_since(&item.key, item.started_gen) {
+                touched = true;
+                continue;
+            }
+            match item.data {
+                Some(t) => {
+                    let sig = tex_sig(&t);
+                    let unchanged = self.tex.contains_key(&item.key) && self.tex_sig.get(&item.key) == Some(&sig);
+                    if !unchanged {
+                        self.install_tex(item.key, t, sig, item.loose, images);
+                        uploaded += 1;
+                    } else if !item.loose {
+                        self.loose_tex.remove(&item.key);
+                    }
+                    touched = true;
+                }
+                None => {
+                    self.failed_preview_tex.insert(item.key);
+                    touched = true;
+                }
+            }
+        }
+
+        if self.preview_applied != MaterialPreview::Dx12 && !self.preview_activating {
+            return;
+        }
+        if touched {
+            self.apply_ready_dx12(mats);
+        }
+        if self.preview_job.is_none() && self.pending_preview.is_empty() {
+            let (more_inspect, more_tex) = self.collect_preview_work(want_relief);
+            if more_inspect.is_empty() && more_tex.is_empty() {
+                self.apply_ready_dx12(mats);
+                self.preview_activating = false;
+                self.preview_applied = MaterialPreview::Dx12;
+                self.preview_relief_applied = want_relief;
+            } else {
+                self.spawn_preview_job(more_inspect, more_tex, want_relief);
+            }
+        }
+    }
 }
 
-/// Applies `settings.material_relief` changes to loaded materials without stalling the main thread.
+/// Applies `settings.material_relief` and `lit.material_preview` changes to loaded materials without stalling the main thread.
 pub fn reload_materials_on_setting(
     set: Res<crate::settings::Settings>,
+    lit: Option<Res<crate::lit::Lit>>,
     mut lib: Option<ResMut<Lib>>,
     mut images: ResMut<Assets<Image>>,
     mut mats: ResMut<Assets<WfMaterial>>,
 ) {
     let Some(lib) = lib.as_mut() else { return };
+    let want_preview = lit.map_or(MaterialPreview::Ordinary, |l| l.material_preview);
+
     if !set.material_relief && (lib.relief_applied || lib.relief_activating || lib.relief_busy()) {
         crate::settings::set_material_relief(false);
         lib.clear_relief_now(&mut mats);
-        return;
+    } else {
+        lib.poll_relief_reload(&mut images, &mut mats);
+        if set.material_relief && !lib.relief_applied && !lib.relief_activating && !lib.relief_busy() {
+            crate::settings::set_material_relief(true);
+            lib.start_relief_reload(&mut mats);
+        }
     }
-    lib.poll_relief_reload(&mut images, &mut mats);
-    if set.material_relief && !lib.relief_applied && !lib.relief_activating && !lib.relief_busy() {
-        crate::settings::set_material_relief(true);
-        lib.start_relief_reload(&mut mats);
+
+    match want_preview {
+        MaterialPreview::Ordinary => {
+            if lib.preview_applied != MaterialPreview::Ordinary || lib.preview_activating || lib.preview_busy() {
+                lib.clear_dx12_now(&mut mats);
+                if set.material_relief && !lib.relief_busy() {
+                    let (need, loose) = lib.collect_relief_needed();
+                    if !need.is_empty() {
+                        lib.relief_activating = true;
+                        lib.relief_applied = false;
+                        lib.spawn_relief_job(need, loose);
+                    }
+                }
+            }
+        }
+        MaterialPreview::Dx12 => {
+            lib.poll_preview_reload(&mut images, &mut mats);
+            if lib.preview_applied != MaterialPreview::Dx12 && !lib.preview_activating && !lib.preview_busy() {
+                lib.start_dx12_reload(&mut mats);
+            } else if lib.preview_applied == MaterialPreview::Dx12 && !lib.preview_busy() {
+                lib.ensure_dx12_up_to_date(&mut mats);
+            }
+        }
     }
 }
 
@@ -1469,6 +2222,242 @@ mod tests {
         // Polling again does not restart any job.
         lib.poll_relief_reload(&mut images, &mut mats);
         assert!(!lib.relief_busy());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn drain_preview_jobs(lib: &mut Lib, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lib.preview_busy() || lib.preview_activating {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for preview job");
+            lib.poll_preview_reload(images, mats);
+            if lib.preview_busy() || lib.preview_activating {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn set_preview(lib: &mut Lib, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>, mode: MaterialPreview) {
+        match mode {
+            MaterialPreview::Ordinary => lib.clear_dx12_now(mats),
+            MaterialPreview::Dx12 => {
+                lib.start_dx12_reload(mats);
+                drain_preview_jobs(lib, images, mats);
+            }
+        }
+    }
+
+    fn vtf_data(rgb: [u8; 3]) -> Vec<u8> {
+        crate::content::vtf::encode_data(&image::RgbaImage::from_pixel(4, 4, image::Rgba([rgb[0], rgb[1], rgb[2], 255]))).bytes
+    }
+
+    #[test]
+    fn dx12_preview_applies_wall_ground_model_copy_and_restores_ordinary_reversibly() {
+        let dir = test_dir("dx12_roundtrip");
+        let mats_dir = dir.join("materials/test");
+
+        // Wall with distinct companion base, normalh and MRAO
+        std::fs::write(mats_dir.join("wall.vtf"), vtf_solid([120, 120, 120, 255])).unwrap();
+        std::fs::write(mats_dir.join("wall_dx.vtf"), vtf_solid([200, 80, 60, 255])).unwrap();
+        std::fs::write(mats_dir.join("wall_n.vtf"), vtf_solid([128, 128, 255, 255])).unwrap();
+        std::fs::write(mats_dir.join("wall_nh.vtf"), vtf_solid([140, 120, 255, 180])).unwrap();
+        std::fs::write(mats_dir.join("wall_mrao.vtf"), vtf_data([220, 64, 180])).unwrap();
+        std::fs::write(
+            mats_dir.join("wall.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"test/wall\"\n\t\"$bumpmap\" \"test/wall_n\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"test/wall_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("wall_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"test/wall_dx\"\n\t\"$bumpmap\" \"test/wall_nh\"\n\t\"$mraotexture\" \"test/wall_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n}\n",
+        )
+        .unwrap();
+
+        // 2-layer ground blend with layer 2 transform, bump2, layer 1 MRAO, layer 2 dev/default_mrao
+        std::fs::write(mats_dir.join("dirt.vtf"), vtf_solid([90, 70, 50, 255])).unwrap();
+        std::fs::write(mats_dir.join("grass.vtf"), vtf_solid([50, 140, 60, 255])).unwrap();
+        std::fs::write(mats_dir.join("dirt_n.vtf"), vtf_solid([128, 128, 255, 255])).unwrap();
+        std::fs::write(mats_dir.join("grass_n.vtf"), vtf_solid([132, 124, 255, 255])).unwrap();
+        std::fs::write(mats_dir.join("dirt_mrao.vtf"), vtf_data([10, 210, 200])).unwrap();
+        std::fs::write(
+            mats_dir.join("ground.vmt"),
+            "\"WorldVertexTransition\"\n{\n\t\"$basetexture\" \"test/dirt\"\n\t\"$basetexture2\" \"test/grass\"\n\t\"$bumpmap\" \"test/dirt_n\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"test/ground_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("ground_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"test/dirt\"\n\t\"$basetexture2\" \"test/grass\"\n\t\"$basetexturetransform2\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\n\t\"$bumpmap\" \"test/dirt_n\"\n\t\"$bumpmap2\" \"test/grass_n\"\n\t\"$mraotexture\" \"test/dirt_mrao\"\n\t\"$mraotexture2\" \"dev/default_mrao\"\n}\n",
+        )
+        .unwrap();
+
+        // Ordinary control without any DX12 companion
+        std::fs::write(mats_dir.join("plain.vtf"), vtf_solid([180, 180, 180, 255])).unwrap();
+        std::fs::write(mats_dir.join("plain.vmt"), "\"LightmappedGeneric\" { \"$basetexture\" \"test/plain\" }\n").unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(
+            &lib.vfs,
+            &[],
+            &["test/wall".into(), "test/ground".into(), "test/plain".into()],
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            None,
+            &mut st,
+        );
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        let wall_h = lib.mats["test/wall"].clone();
+        let wall_model_h = lib.model_mat("test/wall", &mut mats);
+        let ground_h = lib.mats["test/ground"].clone();
+        let plain_h = lib.mats["test/plain"].clone();
+
+        let wall_ord = mats.get(&wall_h).unwrap().clone();
+        let wall_model_ord = mats.get(&wall_model_h).unwrap().clone();
+        let ground_ord = mats.get(&ground_h).unwrap().clone();
+        let plain_ord = mats.get(&plain_h).unwrap().clone();
+
+        // Switch to DX12 preview: handles remain stable, wall/ground/model_copy switch, plain control stays untouched.
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Dx12);
+        assert_eq!(lib.preview_applied, MaterialPreview::Dx12);
+        assert_eq!(lib.supported_dx12_count(), 2);
+        assert_eq!(lib.active_dx12_count(), 2);
+        assert_eq!(lib.mats["test/wall"].id(), wall_h.id());
+        assert_eq!(lib.mats[&format!("test/wall{MODEL_COPY}")].id(), wall_model_h.id());
+
+        let wall_dx = mats.get(&wall_h).unwrap();
+        assert_eq!(wall_dx.params.pbr.x, 1.0);
+        assert_eq!(wall_dx.params.pbr.y, 1.0);
+        assert_eq!(wall_dx.params.extra.x, 1.0);
+        assert_ne!(wall_dx.tex1.id(), wall_ord.tex1.id(), "companion base texture must be bound");
+        assert_ne!(wall_dx.tex3.id(), wall_ord.tex3.id(), "companion normalh must replace stock bump");
+        assert_ne!(wall_dx.tex6.id(), lib.default_mrao.id(), "real MRAO must be bound in tex6");
+        assert_ne!(wall_dx.tex6.id(), lib.white.id());
+
+        let wall_model_dx = mats.get(&wall_model_h).unwrap();
+        assert_eq!(wall_model_dx.params.xf1a.w, 1.0);
+        assert_eq!(wall_model_dx.params.pbr.x, 1.0);
+        assert_eq!(wall_model_dx.tex6.id(), wall_dx.tex6.id());
+
+        let ground_dx = mats.get(&ground_h).unwrap();
+        assert_eq!(ground_dx.params.pbr.x, 1.0);
+        assert_eq!(ground_dx.params.pbr.y, 1.0);
+        assert_eq!(ground_dx.params.pbr.z, 1.0, "layer 2 bump must be active");
+        assert_eq!(ground_dx.params.flags.z, 1.0, "2-layer WVT blend flag must stay active");
+        assert!((ground_dx.params.xf2a.x - 2.0).abs() < 1e-5, "layer 2 UV transform must be applied");
+        assert_ne!(ground_dx.tex6.id(), lib.default_mrao.id(), "layer 1 MRAO must be bound");
+        assert_ne!(ground_dx.tex7.id(), lib.white.id(), "layer 2 bump must be bound");
+        assert_eq!(ground_dx.tex8.id(), lib.default_mrao.id(), "dev/default_mrao binds neutral default");
+
+        let plain_dx = mats.get(&plain_h).unwrap();
+        assert!(wf_mat_same(plain_dx, &plain_ord), "ordinary control must remain completely unchanged");
+
+        // Turn material_relief OFF while in DX12 preview: companion base + MRAO stay, bump + shine turn off.
+        set_relief(&mut lib, &mut images, &mut mats, false);
+        let wall_no_rel = mats.get(&wall_h).unwrap();
+        assert_eq!(wall_no_rel.params.pbr.x, 1.0);
+        assert_eq!(wall_no_rel.params.pbr.y, 0.0);
+        assert_eq!(wall_no_rel.params.extra.x, 0.0);
+        assert_eq!(wall_no_rel.tex3.id(), lib.white.id());
+        assert_ne!(wall_no_rel.tex1.id(), wall_ord.tex1.id(), "companion color stays with relief off");
+        assert_ne!(wall_no_rel.tex6.id(), lib.default_mrao.id(), "MRAO stays bound for AO with relief off");
+        let ground_no_rel = mats.get(&ground_h).unwrap();
+        assert_eq!(ground_no_rel.params.pbr.y, 0.0);
+        assert_eq!(ground_no_rel.params.pbr.z, 0.0);
+        assert_eq!(ground_no_rel.tex7.id(), lib.white.id());
+
+        // Turn material_relief back ON while in DX12 preview: bumps reload and re-enable.
+        set_relief(&mut lib, &mut images, &mut mats, true);
+        lib.ensure_dx12_up_to_date(&mut mats);
+        drain_preview_jobs(&mut lib, &mut images, &mut mats);
+        assert_eq!(mats.get(&wall_h).unwrap().params.pbr.y, 1.0);
+        assert_eq!(mats.get(&wall_h).unwrap().params.extra.x, 1.0);
+        assert_eq!(mats.get(&ground_h).unwrap().params.pbr.z, 1.0);
+
+        // Switch back to Ordinary: exact restoration even if companion VMTs are gone from disk.
+        std::fs::remove_file(mats_dir.join("wall_pbr.vmt")).unwrap();
+        std::fs::remove_file(mats_dir.join("ground_pbr.vmt")).unwrap();
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Ordinary);
+        assert_eq!(lib.preview_applied, MaterialPreview::Ordinary);
+        assert_eq!(lib.active_dx12_count(), 0);
+        assert!(wf_mat_same(mats.get(&wall_h).unwrap(), &wall_ord));
+        assert!(wf_mat_same(mats.get(&wall_model_h).unwrap(), &wall_model_ord));
+        assert!(wf_mat_same(mats.get(&ground_h).unwrap(), &ground_ord));
+        assert!(wf_mat_same(mats.get(&plain_h).unwrap(), &plain_ord));
+
+        // Repeated toggle back to DX12 still works from cached specs without re-reading removed VMTs.
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Dx12);
+        assert_eq!(mats.get(&wall_h).unwrap().params.pbr.x, 1.0);
+        assert_eq!(mats.get(&ground_h).unwrap().params.pbr.x, 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx12_preview_fails_closed_on_corrupt_companion_vtf_and_converges_late_loose_batches() {
+        let dir = test_dir("dx12_corrupt_and_late");
+        let mats_dir = dir.join("materials/test");
+
+        std::fs::write(mats_dir.join("bad.vtf"), vtf_solid([100, 150, 200, 255])).unwrap();
+        std::fs::write(mats_dir.join("bad_mrao.vtf"), b"NOT_A_VTF").unwrap();
+        std::fs::write(
+            mats_dir.join("bad.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/bad\" \">=DX120\" { \"$fallbackmaterial\" \"test/bad_pbr\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("bad_pbr.vmt"),
+            "\"PBR_Brush\" { \"$basetexture\" \"test/bad\" \"$mraotexture\" \"test/bad_mrao\" }\n",
+        )
+        .unwrap();
+
+        std::fs::write(mats_dir.join("late.vtf"), vtf_solid([80, 120, 160, 255])).unwrap();
+        std::fs::write(mats_dir.join("late_mrao.vtf"), vtf_data([180, 90, 220])).unwrap();
+        std::fs::write(
+            mats_dir.join("late.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/late\" \">=DX120\" { \"$fallbackmaterial\" \"test/late_pbr\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("late_pbr.vmt"),
+            "\"PBR_Brush\" { \"$basetexture\" \"test/late\" \"$mraotexture\" \"test/late_mrao\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let b1 = scene::build_assets(&lib.vfs, &[], &["test/bad".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        lib.upload(b1, &mut images, &mut meshes, &mut mats);
+
+        let bad_h = lib.mats["test/bad"].clone();
+        let bad_ord = mats.get(&bad_h).unwrap().clone();
+
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Dx12);
+        assert!(wf_mat_same(mats.get(&bad_h).unwrap(), &bad_ord), "corrupt companion MRAO must fail closed to ordinary");
+        assert_ne!(mats.get(&bad_h).unwrap().tex1.id(), lib.checker.id());
+        assert_eq!(lib.active_dx12_count(), 0);
+
+        // Late loose batch arriving while DX12 preview is active automatically upgrades to DX12.
+        let b_late = scene::build_assets(&lib.vfs, &[], &["test/late".into()], &lib.have_mats(), &lib.have_tex(), true, None, &mut st);
+        lib.upload_loose(b_late, &mut images, &mut meshes, &mut mats);
+        assert!(lib.preview_busy());
+        drain_preview_jobs(&mut lib, &mut images, &mut mats);
+        let late_h = lib.mats["test/late"].clone();
+        assert_eq!(mats.get(&late_h).unwrap().params.pbr.x, 1.0);
+        assert_ne!(mats.get(&late_h).unwrap().tex6.id(), lib.default_mrao.id());
+
+        // Dropping the last handle and running drop_loose cleans up loose preview cache entries too.
+        drop(late_h);
+        lib.drop_loose();
+        assert!(!lib.dx12_specs.contains_key("test/late"));
+        assert!(!lib.ordinary_backup.contains_key("test/late"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

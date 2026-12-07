@@ -180,6 +180,11 @@ fn bump_key(path: &str, own: bool) -> String {
     if own { format!("{path}{LINEAR}") } else { format!("{path}{SMALL}{LINEAR}") }
 }
 
+/// Texture key for linear data maps (normals, MRAO, masks): full resolution for own materials, capped for stock/addon.
+pub(crate) fn data_key(path: &str, own: bool) -> String {
+    bump_key(path, own)
+}
+
 /// The file a texture key reads.
 pub fn tex_file(key: &str) -> &str {
     key.trim_end_matches(LINEAR).trim_end_matches(SMALL).trim_end_matches(STRIP)

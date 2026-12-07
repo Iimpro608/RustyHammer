@@ -9290,6 +9290,9 @@
 "рельеф: составлен с ошибкой": "terrain: the change is malformed",
 "рельеф: слишком большое изменение": "terrain: the change is too large",
 "рельеф: материал составлен с ошибкой": "terrain: the material is malformed",
-"рельеф: число без значения ({})": "terrain: a number with no value ({0})"
+"рельеф: число без значения ({})": "terrain: a number with no value ({0})",
+"В карте есть статические модели (prop_static) с изменённым масштабом, но стандартный vbsp не сохраняет их размер — в игре они будут в масштабе 100 %. Укажите vbsp++ в «Настройки сборки».": "The map has scaled static props (prop_static), but stock vbsp does not save their size — in the game they will appear at 100% scale. Select vbsp++ in “Build settings”.",
+"Программа сборки геометрии не поддерживает флаг -staticpropformat 11, который нужен для сохранения масштаба статических моделей (prop_static). Укажите актуальный vbsp++ в «Настройки сборки» или верните статическим моделям масштаб 100 %.": "The geometry compiler does not support the -staticpropformat 11 flag needed to keep scaled static props (prop_static). Select an up-to-date vbsp++ in “Build settings” or reset static props to 100% scale.",
+"Программа сборки геометрии не сохранила масштаб статических моделей (prop_static): записан формат версии {} вместо 11. Укажите актуальный vbsp++ в «Настройки сборки» или верните статическим моделям масштаб 100 %.": "The geometry compiler did not save the scale of static props (prop_static): wrote format version {0} instead of 11. Select an up-to-date vbsp++ in “Build settings” or reset static props to 100% scale."
 }
 }

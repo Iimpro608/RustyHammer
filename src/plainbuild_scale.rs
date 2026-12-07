@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,18 @@ const MAX_LOG_STREAM_BYTES: usize = 2 * 1024 * 1024;
 const STUDIOMDL_TIMEOUT: Duration = Duration::from_secs(60);
 
 const STAGED_MODELS_DIR: &str = ".rh_scaled_props";
-const COMPILER_WORK_DIR: &str = ".rh_studiomdl";
+const TEMP_PARENT: &str = "rh_smdl";
+const TEMP_MARK: &str = ".rh_smdl_run";
+const TEMP_NAME_TRIES: usize = 64;
+/// Legacy Win32 `MAX_PATH` (260) minus NUL terminator, with a small margin for internal
+/// separator normalization in 32-bit `studiomdl++.exe`.
+const LEGACY_WIN_MAX_FILE_PATH: usize = 255;
+/// Legacy Win32 directory path limit (`MAX_PATH - 12`, minus NUL terminator).
+const LEGACY_WIN_MAX_DIR_PATH: usize = 247;
 const SCALED_PREFIX: &str = "models/rh_scaled/";
 const SLOTS_PREFIX: &str = "models/rh_slots/";
+
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const MISSING_COMPILER_NOTE: &str = "Не найден studiomdl++.exe: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
 const MISSING_VFS_NOTE: &str = "Нет доступа к файлам контента: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
@@ -446,6 +455,89 @@ fn verify_model_material_closure(
     Ok(())
 }
 
+fn is_reparse(m: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+fn is_verbatim_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim()
+    )
+}
+
+fn native_path_len(path: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = path.as_os_str().encode_wide().count();
+        let bytes = path.to_string_lossy().len();
+        wide.max(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        path.as_os_str().len()
+    }
+}
+
+/// Matches only per-invocation StudioMDL temp directories (`s<pid>-<seq>`).
+fn is_our_temp_name(name: &str) -> bool {
+    let Some((pid, seq)) = name.strip_prefix('s').and_then(|r| r.split_once('-')) else {
+        return false;
+    };
+    crate::gameview::field(pid, u32::MAX.into()) && crate::gameview::field(seq, u64::MAX.into())
+}
+
+fn ensure_plain_subdir(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+    if !crate::gameview::plain_dir(root) {
+        return Err(format!("{}: не обычная папка", root.display()));
+    }
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(format!("{}: {e}", cur.display())),
+                }
+                if !crate::gameview::plain_dir(&cur) {
+                    return Err(format!("{}: не обычная папка", cur.display()));
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("недопустимый относительный путь {}", rel.display())),
+        }
+    }
+    Ok(cur)
+}
+
+fn write_new_plain_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err(format!("{}: нет родительской папки", path.display()));
+    };
+    if !crate::gameview::plain_dir(parent) {
+        return Err(format!("{}: не обычная папка", parent.display()));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -460,9 +552,21 @@ fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_bounded_disk(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lm = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !lm.is_file() || is_reparse(&lm) {
+        return Err(format!("некорректный файл {}", path.display()));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() || meta.len() == 0 {
+    if !meta.is_file() || is_reparse(&meta) || meta.len() == 0 {
         return Err(format!("отсутствует или пуст файл {}", path.display()));
     }
     if meta.len() > max_bytes {
@@ -511,64 +615,273 @@ enum VariantBuildOutcome {
     Cancelled,
 }
 
-/// Runs `studiomdl++.exe` in an isolated work directory with local-only `gameinfo.txt`,
-/// checks exit status and diagnostics, reads all four compiled companions, and verifies them
-/// strictly against `prepared`.
-fn compile_variant_isolated(
-    st: &Arc<Mutex<JobState>>,
-    studiomdl_exe: &Path,
-    work: &Path,
-    job_idx: usize,
-    gentle: bool,
-    prepared: &PreparedVariantSource,
-) -> VariantBuildOutcome {
-    let job_dir = work.join(COMPILER_WORK_DIR).join(format!("v{job_idx}"));
-    let game_dir = job_dir.join("game");
-    let src_dir = job_dir.join("src");
-    let out_mdl_rel = normalize(&prepared.out_name.game_path);
-    let Some(out_stem_rel) = out_mdl_rel.strip_suffix(".mdl") else {
-        return VariantBuildOutcome::Fallback("некорректное имя выходной модели".into());
+struct StudioMdlPaths {
+    game_dir: PathBuf,
+    gameinfo_path: PathBuf,
+    qc_path: PathBuf,
+    ref_path: PathBuf,
+    phys_path: PathBuf,
+}
+
+fn check_studiomdl_paths(
+    job_dir: &Path,
+    out_stem_rel: &str,
+    qc_filename: &str,
+    ref_smd_filename: &str,
+    phys_smd_filename: &str,
+) -> Result<StudioMdlPaths, String> {
+    if !job_dir.is_absolute() || is_verbatim_path(job_dir) || job_dir.to_str().is_none() {
+        return Err("временная папка системы недоступна для компиляции модели".into());
+    }
+    for name in [qc_filename, ref_smd_filename, phys_smd_filename] {
+        let single_normal = matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        );
+        if name.is_empty() || name.contains(['/', '\\', '\0']) || !single_normal {
+            return Err("некорректное имя временного файла модели".into());
+        }
+    }
+
+    let game_dir = job_dir.join("g");
+    let src_dir = job_dir.join("s");
+    let gameinfo_path = game_dir.join("gameinfo.txt");
+    let qc_path = src_dir.join(qc_filename);
+    let ref_path = src_dir.join(ref_smd_filename);
+    let phys_path = src_dir.join(phys_smd_filename);
+    let out_mdl_path = game_dir.join(format!("{out_stem_rel}.mdl"));
+    let Some(model_parent) = out_mdl_path.parent().map(Path::to_path_buf) else {
+        return Err("некорректное имя выходной модели".into());
     };
-    if !out_mdl_rel.starts_with(SCALED_PREFIX) || !safe_rel(&out_mdl_rel) {
-        return VariantBuildOutcome::Fallback("небезопасный путь выходной модели".into());
+
+    for dir in [job_dir, &game_dir, &src_dir, &model_parent] {
+        if dir.to_str().is_none() || native_path_len(dir) > LEGACY_WIN_MAX_DIR_PATH {
+            return Err("слишком длинный путь во временной папке для studiomdl++.exe".into());
+        }
+    }
+
+    // Check every native path StudioMDL++ reads or writes, including the longest model
+    // companions (.dx90.vtx / .dx80.vtx), against legacy Windows MAX_PATH.
+    let companion_paths = [
+        out_mdl_path,
+        game_dir.join(format!("{out_stem_rel}.vvd")),
+        game_dir.join(format!("{out_stem_rel}.dx90.vtx")),
+        game_dir.join(format!("{out_stem_rel}.dx80.vtx")),
+        game_dir.join(format!("{out_stem_rel}.sw.vtx")),
+        game_dir.join(format!("{out_stem_rel}.phy")),
+    ];
+    for file in [&gameinfo_path, &qc_path, &ref_path, &phys_path]
+        .into_iter()
+        .chain(companion_paths.iter())
+    {
+        if file.to_str().is_none() || native_path_len(file) > LEGACY_WIN_MAX_FILE_PATH {
+            return Err("слишком длинный путь во временной папке для studiomdl++.exe".into());
+        }
+    }
+
+    Ok(StudioMdlPaths {
+        game_dir,
+        gameinfo_path,
+        qc_path,
+        ref_path,
+        phys_path,
+    })
+}
+
+fn create_studiomdl_temp_dir(
+    temp_base: &Path,
+    out_stem_rel: &str,
+    qc_filename: &str,
+    ref_smd_filename: &str,
+    phys_smd_filename: &str,
+) -> Result<(crate::gameview::Owned, StudioMdlPaths), String> {
+    let temp_base: PathBuf = temp_base.components().collect();
+    if !temp_base.is_absolute()
+        || is_verbatim_path(&temp_base)
+        || temp_base
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || temp_base.to_str().is_none()
+        || !crate::gameview::plain_dir(&temp_base)
+    {
+        crate::wlog!("scaled prop temp base unusable: {}", temp_base.display());
+        return Err("временная папка системы недоступна для компиляции модели".into());
+    }
+
+    let parent = temp_base.join(TEMP_PARENT);
+    let pid = std::process::id();
+    let probe_seq = NEXT_TEMP_SEQ.load(Ordering::Relaxed);
+    let probe_job = parent.join(format!("s{pid}-{probe_seq}"));
+    // Reject overly long temporary paths before creating anything on disk.
+    check_studiomdl_paths(
+        &probe_job,
+        out_stem_rel,
+        qc_filename,
+        ref_smd_filename,
+        phys_smd_filename,
+    )?;
+
+    match std::fs::create_dir(&parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            crate::wlog!("scaled prop temp parent {}: {e}", parent.display());
+            return Err("временная папка недоступна для записи".into());
+        }
+    }
+    if !crate::gameview::plain_dir(&parent) {
+        crate::wlog!(
+            "scaled prop temp parent is not a plain dir: {}",
+            parent.display()
+        );
+        return Err("временная папка недоступна для записи".into());
+    }
+
+    // Sweep only stale directories created by our own StudioMDL invocations.
+    crate::gameview::sweep_named(&parent, TEMP_MARK, is_our_temp_name);
+
+    for _ in 0..TEMP_NAME_TRIES {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("s{pid}-{seq}");
+        let candidate = parent.join(&name);
+        let paths = check_studiomdl_paths(
+            &candidate,
+            out_stem_rel,
+            qc_filename,
+            ref_smd_filename,
+            phys_smd_filename,
+        )?;
+        match crate::gameview::Owned::create(&parent, &name, TEMP_MARK) {
+            Ok(owned) => {
+                if !crate::gameview::plain_dir(owned.path()) {
+                    crate::wlog!(
+                        "scaled prop temp job dir is not a plain dir: {}",
+                        owned.path().display()
+                    );
+                    return Err("не удалось создать временную папку компиляции".into());
+                }
+                return Ok((owned, paths));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                crate::wlog!("scaled prop temp job dir {}: {e}", candidate.display());
+                return Err("не удалось создать временную папку компиляции".into());
+            }
+        }
+    }
+
+    Err("не удалось создать временную папку компиляции".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_studiomdl_workspace(
+    temp_base: &Path,
+    out_mdl_rel: &str,
+    qc_filename: &str,
+    ref_smd_filename: &str,
+    phys_smd_filename: &str,
+    ref_smd: &str,
+    phys_smd: &str,
+    qc_text: &str,
+) -> Result<(crate::gameview::Owned, StudioMdlPaths, String), String> {
+    let norm_out_mdl = normalize(out_mdl_rel);
+    let Some(out_stem_rel) = norm_out_mdl.strip_suffix(".mdl") else {
+        return Err("некорректное имя выходной модели".into());
+    };
+    if !norm_out_mdl.starts_with(SCALED_PREFIX) || !safe_rel(&norm_out_mdl) {
+        return Err("небезопасный путь выходной модели".into());
+    }
+
+    let (job_owned, paths) = create_studiomdl_temp_dir(
+        temp_base,
+        out_stem_rel,
+        qc_filename,
+        ref_smd_filename,
+        phys_smd_filename,
+    )?;
+
+    if let Err(e) = ensure_plain_subdir(job_owned.path(), Path::new("g"))
+        .and_then(|_| ensure_plain_subdir(job_owned.path(), Path::new("s")))
+    {
+        crate::wlog!("scaled prop temp dirs: {e}");
+        return Err("не удалось подготовить рабочую папку компиляции".into());
     }
 
     let gameinfo = "\"GameInfo\"\n{\n\tgame\t\"RustyHammerScaledProp\"\n\tFileSystem\n\t{\n\t\tSteamAppId\t4000\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t|gameinfo_path|.\n\t\t}\n\t}\n}\n";
-    if let Err(e) = write_new_bytes(&game_dir.join("gameinfo.txt"), gameinfo.as_bytes()) {
+    if let Err(e) = write_new_plain_file(&paths.gameinfo_path, gameinfo.as_bytes()) {
         crate::wlog!("scaled prop gameinfo: {e}");
-        return VariantBuildOutcome::Fallback("не удалось подготовить рабочую папку компиляции".into());
+        return Err("не удалось подготовить рабочую папку компиляции".into());
     }
-    if let Some(model_parent) = game_dir.join(&out_mdl_rel).parent() {
-        if let Err(e) = std::fs::create_dir_all(model_parent) {
+    if let Some(model_rel_parent) = Path::new(&norm_out_mdl).parent() {
+        if let Err(e) = ensure_plain_subdir(&paths.game_dir, model_rel_parent) {
             crate::wlog!("scaled prop models dir: {e}");
-            return VariantBuildOutcome::Fallback("не удалось подготовить папку модели".into());
+            return Err("не удалось подготовить папку модели".into());
         }
     }
 
-    let qc_path = src_dir.join(&prepared.qc_filename);
-    let ref_path = src_dir.join(&prepared.ref_smd_filename);
-    let phys_path = src_dir.join(&prepared.phys_smd_filename);
     for (p, text) in [
-        (&ref_path, &prepared.ref_smd),
-        (&phys_path, &prepared.phys_smd),
-        (&qc_path, &prepared.qc_text),
+        (&paths.ref_path, ref_smd),
+        (&paths.phys_path, phys_smd),
+        (&paths.qc_path, qc_text),
     ] {
-        if let Err(e) = write_new_bytes(p, text.as_bytes()) {
+        if let Err(e) = write_new_plain_file(p, text.as_bytes()) {
             crate::wlog!("scaled prop write {}: {e}", p.display());
-            return VariantBuildOutcome::Fallback("не удалось записать исходники модели".into());
+            return Err("не удалось записать исходники модели".into());
         }
     }
 
+    Ok((job_owned, paths, out_stem_rel.to_string()))
+}
+
+/// Runs `studiomdl++.exe` in a short, uniquely owned temporary directory under
+/// `std::env::temp_dir()` with local-only `gameinfo.txt`, checks exit status and diagnostics,
+/// reads all four compiled companions, and verifies them strictly against `prepared`.
+fn compile_variant_isolated(
+    st: &Arc<Mutex<JobState>>,
+    studiomdl_exe: &Path,
+    gentle: bool,
+    prepared: &PreparedVariantSource,
+) -> VariantBuildOutcome {
+    let temp_base = std::env::temp_dir();
+    compile_variant_isolated_in(st, studiomdl_exe, &temp_base, gentle, prepared)
+}
+
+fn compile_variant_isolated_in(
+    st: &Arc<Mutex<JobState>>,
+    studiomdl_exe: &Path,
+    temp_base: &Path,
+    gentle: bool,
+    prepared: &PreparedVariantSource,
+) -> VariantBuildOutcome {
+    let out_mdl_rel = normalize(&prepared.out_name.game_path);
+    let (_job_owned, paths, out_stem_rel) = match prepare_studiomdl_workspace(
+        temp_base,
+        &out_mdl_rel,
+        &prepared.qc_filename,
+        &prepared.ref_smd_filename,
+        &prepared.phys_smd_filename,
+        &prepared.ref_smd,
+        &prepared.phys_smd,
+        &prepared.qc_text,
+    ) {
+        Ok(v) => v,
+        Err(why) => return VariantBuildOutcome::Fallback(why),
+    };
+
+    if st.lock().unwrap().cancelled {
+        return VariantBuildOutcome::Cancelled;
+    }
+
+    let (Some(game_arg), Some(qc_arg)) = (paths.game_dir.to_str(), paths.qc_path.to_str()) else {
+        return VariantBuildOutcome::Fallback(
+            "временная папка системы недоступна для компиляции модели".into(),
+        );
+    };
     let mut cmd = Command::new(studiomdl_exe);
-    cmd.args([
-        "-game",
-        &game_dir.display().to_string(),
-        "-nop4",
-        &qc_path.display().to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(["-game", game_arg, "-nop4", qc_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     if let Some(d) = studiomdl_exe.parent() {
         cmd.current_dir(d);
     }
@@ -632,14 +945,6 @@ fn compile_variant_isolated(
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
 
-    let mut combined_log = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len() + 32);
-    combined_log.extend_from_slice(&stdout_bytes);
-    if !stderr_bytes.is_empty() {
-        combined_log.extend_from_slice(b"\n--- stderr ---\n");
-        combined_log.extend_from_slice(&stderr_bytes);
-    }
-    let _ = std::fs::write(job_dir.join("studiomdl.log"), &combined_log);
-
     let lines: Vec<String> = String::from_utf8_lossy(&stdout_bytes)
         .lines()
         .chain(String::from_utf8_lossy(&stderr_bytes).lines())
@@ -667,7 +972,7 @@ fn compile_variant_isolated(
     ];
     let mut comp_bytes = Vec::with_capacity(4);
     for (rel, limit) in &comp_rels {
-        match read_bounded_disk(&game_dir.join(rel), *limit) {
+        match read_bounded_disk(&paths.game_dir.join(rel), *limit) {
             Ok(b) => comp_bytes.push((rel.clone(), b)),
             Err(e) => {
                 crate::wlog!("studiomdl++ missing companion {rel}: {e}");
@@ -705,7 +1010,6 @@ fn build_verified_variant(
     st: &Arc<Mutex<JobState>>,
     studiomdl_exe: &Path,
     work: &Path,
-    job_idx: usize,
     gentle: bool,
     frozen: &mut FrozenSource<'_>,
     packed_keys: &BTreeSet<String>,
@@ -768,7 +1072,7 @@ fn build_verified_variant(
         }
     }
 
-    compile_variant_isolated(st, studiomdl_exe, work, job_idx, gentle, &prepared)
+    compile_variant_isolated(st, studiomdl_exe, gentle, &prepared)
 }
 
 fn stage_variant_files(stage_root: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
@@ -1050,13 +1354,12 @@ pub(super) fn preflight_scaled_static_props(
         held,
         packed_extra,
         has_compiler,
-        |job_idx, frozen, packed_keys, norm_model, scale| {
+        |_job_idx, frozen, packed_keys, norm_model, scale| {
             let exe = studiomdl.as_deref().unwrap();
             build_verified_variant(
                 st,
                 exe,
                 work,
-                job_idx,
                 gentle,
                 frozen,
                 packed_keys,

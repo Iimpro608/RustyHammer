@@ -186,17 +186,21 @@ fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
 
 /// The shader block with patches applied, DirectX blocks still as written.
 fn load_raw(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read(p), path, depth)
+}
+
+fn load_raw_with(read: &impl Fn(&str) -> Option<Vec<u8>>, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     if depth > 8 {
         return None;
     }
-    let bytes = vfs.read(path)?;
+    let bytes = read(path)?;
     let text = String::from_utf8_lossy(&bytes);
     let nodes = kv::parse(&text);
     let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
     let shader = root.key.to_ascii_lowercase();
     if shader == "patch" {
         let inc = root.get("include")?;
-        let (sh, mut params) = load_raw(vfs, &vmt_path(inc), depth + 1)?;
+        let (sh, mut params) = load_raw_with(read, &vmt_path(inc), depth + 1)?;
         apply_patch(&mut params, &root);
         return Some((sh, params));
     }
@@ -298,9 +302,19 @@ pub fn expanded(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
     load_vmt(vfs, &vmt_path(name), 0)
 }
 
+/// Like [`expanded`], skipping the project's own overlay.
+pub fn expanded_without_project(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read_without_project(p), &vmt_path(name), 0).map(|(s, p)| (s, for_this_hardware(p)))
+}
+
 /// A material with its patches applied and its blocks for other DirectX levels kept: to be written out again.
 pub fn as_written(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
     load_raw(vfs, &vmt_path(name), 0)
+}
+
+/// Like [`as_written`], skipping the project's own overlay.
+pub fn as_written_without_project(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read_without_project(p), &vmt_path(name), 0)
 }
 
 /// One parameter of a material, as written (patches and includes followed).
@@ -566,5 +580,64 @@ mod tests {
         assert_eq!(value(&p, "$fallbackmaterial"), None);
         assert_eq!((dx_test("==DX120"), dx_test(">=DX120"), dx_test(">=DX110")), (Some(false), Some(false), Some(false)));
         assert!(p.iter().all(|n| dx_test(&n.key).is_none()));
+    }
+
+    #[test]
+    fn patch_load_raw_with_uses_closure_and_vmt_path_for_includes() {
+        let base_vmt = "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"test/base\"\n\t\">=dx90\"\n\t{\n\t\t\"$envmap\" \"env_cubemap\"\n\t}\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"test/base_pbr\"\n\t}\n}\n";
+        let patch_vmt = "\"Patch\"\n{\n\t\"include\" \"test/base\"\n\t\"insert\"\n\t{\n\t\t\"$surfaceprop\" \"brick\"\n\t}\n\t\"replace\"\n\t{\n\t\t\">=dx90\"\n\t\t{\n\t\t\t\"$envmap\" \"maps/m/c\"\n\t\t}\n\t}\n}\n";
+        let (sh, raw) = load_raw_with(
+            &|p| match p {
+                "materials/test/child.vmt" => Some(patch_vmt.as_bytes().to_vec()),
+                "materials/test/base.vmt" => Some(base_vmt.as_bytes().to_vec()),
+                _ => None,
+            },
+            "materials/test/child.vmt",
+            0,
+        )
+        .expect("patch include must resolve via vmt_path through the same read closure");
+        assert_eq!(sh, "lightmappedgeneric");
+        assert_eq!(value(&raw, "$basetexture").as_deref(), Some("test/base"));
+        assert_eq!(value(&raw, "$surfaceprop").as_deref(), Some("brick"));
+        let dx90 = raw.iter().find(|n| n.key.eq_ignore_ascii_case(">=dx90")).unwrap();
+        assert_eq!(dx90.get("$envmap"), Some("maps/m/c"));
+        let dx120 = raw.iter().find(|n| n.key.eq_ignore_ascii_case(">=dx120")).unwrap();
+        assert_eq!(dx120.get("$fallbackmaterial"), Some("test/base_pbr"));
+
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("wf_mat_patch_noproj_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let game = dir.join("game");
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(game.join("materials/test")).unwrap();
+        std::fs::create_dir_all(proj.join("materials/test")).unwrap();
+        std::fs::write(game.join("materials/test/base.vmt"), base_vmt).unwrap();
+        std::fs::write(game.join("materials/test/child.vmt"), patch_vmt).unwrap();
+        std::fs::write(
+            proj.join("materials/test/base.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"proj/override\"\n}\n",
+        )
+        .unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(game)]);
+        vfs.set_project(Some(proj));
+
+        let (_, with_proj) = as_written(&vfs, "test/child").unwrap();
+        assert_eq!(value(&with_proj, "$basetexture").as_deref(), Some("proj/override"));
+
+        let (_, without_proj) = as_written_without_project(&vfs, "test/child").unwrap();
+        assert_eq!(value(&without_proj, "$basetexture").as_deref(), Some("test/base"));
+        assert_eq!(value(&without_proj, "$surfaceprop").as_deref(), Some("brick"));
+        assert_eq!(
+            without_proj.iter().find(|n| n.key.eq_ignore_ascii_case(">=dx120")).and_then(|n| n.get("$fallbackmaterial")),
+            Some("test/base_pbr")
+        );
+
+        let (_, exp_without_proj) = expanded_without_project(&vfs, "test/child").unwrap();
+        assert_eq!(value(&exp_without_proj, "$basetexture").as_deref(), Some("test/base"));
+        assert_eq!(value(&exp_without_proj, "$envmap").as_deref(), Some("maps/m/c"));
+        assert!(exp_without_proj.iter().all(|n| dx_test(&n.key).is_none()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

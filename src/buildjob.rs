@@ -508,6 +508,8 @@ fn start(world: &mut World, mut req: CompileReq) -> Result<Value, String> {
         let b = p.iter().skip(1).fold(p[0], |a, x| [a[0].min(x[0]), a[1].min(x[1]), a[2].min(x[2]), a[3].max(x[3]), a[4].max(x[4]), a[5].max(x[5])]);
         req.area = Some(b);
     }
+    // ensure files referenced by the map's ground blends (flat normal, companions) exist before packing
+    crate::paint::ensure_map_blend_files(world);
     if crate::app::is_plain(world) {
         let area = if mode == "area" { Some(area_box(world, &req)?) } else { None };
         let parts = req.areas.clone().filter(|p| !p.is_empty());

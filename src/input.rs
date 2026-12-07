@@ -74,6 +74,8 @@ pub enum Step {
     DropCancel,
     /// The window's close button, as the system sends it.
     CloseWindow,
+    /// The window to this size in logical pixels, as a person dragging its edge would leave it.
+    Resize([f32; 2]),
 }
 
 #[derive(Resource, Default)]
@@ -350,7 +352,7 @@ fn key(s: &str) -> Option<(KeyCode, Key, Option<String>)> {
 fn feed(
     mut s: ResMut<Script>,
     mut p: Local<Option<Vec2>>,
-    win: Query<Entity, With<PrimaryWindow>>,
+    mut win: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     mut ev: MessageWriter<WindowEvent>,
     mut moved: MessageWriter<CursorMoved>,
     mut motion: MessageWriter<MouseMotion>,
@@ -371,8 +373,13 @@ fn feed(
         }
         s.until = None;
     }
-    let Ok(window) = win.single() else { return };
+    let Ok((window, mut wnd)) = win.single_mut() else { return };
     let Some(step) = s.steps.pop_front() else { return };
+    if let Step::Resize([w, h]) = step {
+        s.sent += 1;
+        wnd.resolution.set(w, h);
+        return;
+    }
     s.sent += 1;
     let mut mv = |to: Vec2, p: &mut Option<Vec2>, ev: &mut MessageWriter<WindowEvent>| {
         let m = CursorMoved { window, position: to, delta: p.map(|a| to - a) };
@@ -492,6 +499,7 @@ fn feed(
             close.write(WindowCloseRequested { window });
             PORT_CLOSES.fetch_add(1, Ordering::Relaxed);
         }
+        Step::Resize(_) => {}
     }
 }
 

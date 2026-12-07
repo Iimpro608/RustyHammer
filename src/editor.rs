@@ -1071,8 +1071,16 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             }
             let order: Box<dyn Iterator<Item = &SolidChange>> = if redo { Box::new(g.solids.iter()) } else { Box::new(g.solids.iter().rev()) };
             for c in order {
-                let state = if redo { c.after.clone() } else { c.before.clone() };
+                let mut state = if redo { c.after.clone() } else { c.before.clone() };
                 let prev = ed.doc.solid(c.id).map(str::to_string);
+                // in shared editing others may have worked the same ground since: a stroke puts back its own numbers
+                if crate::collab::client::shared() {
+                    if let Some(t) = prev.as_deref().filter(|p| Some(*p) != (if redo { c.before.as_deref() } else { c.after.as_deref() })) {
+                        if let Some(merged) = crate::collab::client::ground_step(t, c.before.as_deref(), c.after.as_deref(), redo) {
+                            state = Some(merged);
+                        }
+                    }
+                }
                 if let Some(now) = ed.doc.solid_owner(c.id) {
                     // a brush moved under another entity since: its old text does not belong there
                     if now.entity() != c.owner.entity() {

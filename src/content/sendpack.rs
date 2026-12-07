@@ -126,7 +126,7 @@ impl Walk<'_> {
             return;
         }
         let text = self.pak_vmt.get(&rel).cloned().or_else(|| self.vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
-        let (tex, include) = super::import::vmt_refs(&text);
+        let (tex, include) = super::import::vmt_refs_with(&text, |r| self.exists(r));
         let own = format!("текстура материала {m}");
         for t in tex {
             self.file(&format!("materials/{t}.vtf"), &own, true);
@@ -215,18 +215,34 @@ impl Walk<'_> {
 }
 
 fn material_keys(text: &str) -> Vec<(&'static str, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        let low = l.to_ascii_lowercase();
-        for (k, word) in [("$bottommaterial", "дно"), ("$underwateroverlay", "вид из-под воды"), ("$crackmaterial", "трещины"), ("$fallbackmaterial", "запасной материал")] {
-            if low.starts_with(&format!("\"{k}\"")) || low.starts_with(&format!("{k} ")) || low.starts_with(&format!("{k}\t")) {
-                let v: Vec<&str> = l.split('"').filter(|s| !s.trim().is_empty()).collect();
-                if let Some(val) = v.last().filter(|v| !v.to_ascii_lowercase().contains(k)) {
-                    out.push((word, val.trim().to_string()));
+    const KEYS: [(&str, &str); 4] = [
+        ("$bottommaterial", "дно"),
+        ("$underwateroverlay", "вид из-под воды"),
+        ("$crackmaterial", "трещины"),
+        ("$fallbackmaterial", "запасной материал"),
+    ];
+    fn walk(n: &crate::kv::Node, out: &mut Vec<(&'static str, String)>) {
+        for c in n.children() {
+            match c.str() {
+                Some(v) => {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        if let Some((_, word)) = KEYS.iter().find(|(k, _)| c.key.eq_ignore_ascii_case(k)) {
+                            let val = v.to_string();
+                            if !out.iter().any(|(w, x)| *w == *word && x.eq_ignore_ascii_case(&val)) {
+                                out.push((*word, val));
+                            }
+                        }
+                    }
                 }
+                None if !c.key.eq_ignore_ascii_case("proxies") => walk(c, out),
+                None => {}
             }
         }
+    }
+    let mut out = Vec::new();
+    for n in &crate::kv::parse(text) {
+        walk(n, &mut out);
     }
     out
 }
@@ -404,6 +420,17 @@ mod tests {
         let t = "\"Water\"\n{\n\t\"$bottommaterial\" \"nature/water_bottom\"\n\t\"$underwateroverlay\" \"effects/water_warp\"\n\t\"$normalmap\" \"nature/water_normal\"\n}\n";
         let k = material_keys(t);
         assert_eq!(k, vec![("дно", "nature/water_bottom".to_string()), ("вид из-под воды", "effects/water_warp".to_string())]);
+        let dx12 = "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"my/brick\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\r\n\t}\r\n}\r\n";
+        assert_eq!(material_keys(dx12), vec![("запасной материал", "my/brick_pbr".to_string())]);
+        // One-line block, key not at start of line, trailing comment with quotes, commented-out key
+        let tricky = "\"LightmappedGeneric\" { \"$basetexture\" \"a\" >=DX120 { $fallbackmaterial \"my/one_line\" // note \"ignored\" \n } // \"$fallbackmaterial\" \"fake\"\n \"$crackmaterial\" \"my/crack\" // \"quoted\"\n }";
+        assert_eq!(
+            material_keys(tricky),
+            vec![
+                ("запасной материал", "my/one_line".to_string()),
+                ("трещины", "my/crack".to_string()),
+            ]
+        );
     }
 
     #[test]

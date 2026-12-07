@@ -844,6 +844,9 @@ pub struct FaceUi {
     pub bare: bool,
     /// The pick goes on a model: materials made for models are offered too.
     pub for_model: bool,
+    /// Materials shown by the browser right now (capped) and total count before capping.
+    pub shown: Vec<String>,
+    pub shown_total: usize,
 }
 
 /// Folders of materials that never go on a brush.
@@ -874,6 +877,7 @@ impl FaceUi {
                 .into_iter()
                 .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
                 .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
+                .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
                 .collect();
         }
         &self.all
@@ -1192,6 +1196,8 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
 /// The material browser window: this map's materials first, then everything the game has.
 pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) {
     if !f.browser {
+        f.shown.clear();
+        f.shown_total = 0;
         return;
     }
     let mut open = true;
@@ -1345,6 +1351,8 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
             let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
             list.extend(all);
         }
+        f.shown_total = list.len();
+        f.shown = list.iter().take(64).cloned().collect();
         let n_own = own.iter().filter(|n| hit(n)).count();
         let lead = if n_own > 0 { format!("{n_own} своих · ") } else { String::new() };
         if f.bare {
@@ -1437,5 +1445,42 @@ mod tests {
         assert!(dot(r.u, n).abs() < 1e-9 && (dot(r.u, m.u)).abs() < 1e-6, "{r:?}");
         let (u, v) = face_axes([0.0, -0.6, 0.8]);
         assert!(dot(u, [0.0, -0.6, 0.8]).abs() < 1e-9 && dot(v, [0.0, -0.6, 0.8]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn browser_list_hides_own_pbr_companion_but_keeps_handwritten_pbr() {
+        let dir = std::env::temp_dir().join(format!("wf_faces_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mats = dir.join("materials/own");
+        std::fs::create_dir_all(&mats).unwrap();
+        std::fs::write(
+            mats.join("brick.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"own/brick\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"own/brick_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("brick_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/brick\"\n\t\"$mraotexture\" \"own/brick_mrao\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("hand.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"own/hand\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"own/hand_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("hand_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/hand\"\n\t\"$emissiontexture\" \"own/hand_emit\"\n}\n",
+        )
+        .unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+        let mut ui = FaceUi::default();
+        let list = ui.list(&vfs).to_vec();
+        assert!(list.iter().any(|n| n == "own/brick"), "{list:?}");
+        assert!(!list.iter().any(|n| n == "own/brick_pbr"), "own companion must be hidden: {list:?}");
+        assert!(list.iter().any(|n| n == "own/hand"), "{list:?}");
+        assert!(list.iter().any(|n| n == "own/hand_pbr"), "hand-written _pbr must stay visible: {list:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

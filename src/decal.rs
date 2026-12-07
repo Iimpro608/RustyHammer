@@ -384,6 +384,7 @@ pub fn materials(vfs: &crate::vfs::Vfs) -> Vec<String> {
         .into_iter()
         .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
         .filter(|n| n.starts_with("decals/") || n.starts_with("overlays/"))
+        .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
         .collect();
     v.sort();
     v.dedup();

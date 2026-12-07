@@ -12,6 +12,7 @@ pub mod pak;
 pub mod recolor;
 pub mod sendpack;
 pub mod share;
+pub mod texset;
 pub mod vtf;
 pub mod windows;
 pub mod colors;
@@ -147,6 +148,46 @@ pub struct Card {
     pub anim: CardAnim,
     /// «Небо» from six pictures dropped together, in [`import::SKY_SIDES`] order; empty: the picture is a panorama.
     pub sides: Vec<PathBuf>,
+    /// Extra maps of a texture set for a wall material.
+    pub set: Option<import::TexMaps>,
+    /// True when any map in the set differs in size from the colour picture or is not a power of two.
+    pub set_size_note: bool,
+    /// True when editing a set material whose `sources/<m>.set/` pictures are not on this computer:
+    /// surface maps, block and companion are preserved as they are and cannot be edited here.
+    pub set_locked: bool,
+}
+
+impl Card {
+    pub fn refresh_set_note(&mut self) {
+        self.set_size_note = set_needs_resize(self.size, &self.image, self.set.as_ref());
+    }
+}
+
+fn image_dims(p: &Path) -> Option<(u32, u32)> {
+    if import::ext_of(p) == "vtf" {
+        return std::fs::read(p).ok().and_then(|b| crate::texture::vtf_size(&b));
+    }
+    image::ImageReader::open(p).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+fn set_needs_resize(color_size: Option<(u32, u32)>, image: &Path, set: Option<&import::TexMaps>) -> bool {
+    let Some(s) = set.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut dims: Vec<(u32, u32)> = Vec::new();
+    if let Some(d) = color_size.or_else(|| image_dims(image)) {
+        dims.push(d);
+    }
+    for p in [&s.normal, &s.roughness, &s.ao, &s.height, &s.metal, &s.arm].into_iter().flatten() {
+        if let Some(d) = image_dims(p) {
+            dims.push(d);
+        }
+    }
+    if dims.is_empty() {
+        return false;
+    }
+    let first = dims[0];
+    dims.iter().any(|&(w, h)| !w.is_power_of_two() || !h.is_power_of_two() || (w, h) != first)
 }
 
 /// A picture that looks like a panorama shot all round: twice as wide as high, and big enough to be one.
@@ -364,6 +405,23 @@ enum Done {
 static PICKED_PACKS: Mutex<Option<Vec<PathBuf>>> = Mutex::new(None);
 static PICKED_EXPORT: Mutex<Option<(String, Option<PathBuf>)>> = Mutex::new(None);
 static PICKED_SHARE: Mutex<Option<(bool, Option<PathBuf>)>> = Mutex::new(None);
+static PICKED_MAP: Mutex<Option<(u64, String, Option<PathBuf>)>> = Mutex::new(None);
+
+/// Opens a file dialog to choose one surface map for a waiting texture card.
+pub fn pick_set_map(card_id: u64, slot: &str) {
+    if shared().dialog_open {
+        return;
+    }
+    shared().dialog_open = true;
+    let slot = slot.to_string();
+    crate::bg::spawn(move || {
+        let r = rfd::FileDialog::new()
+            .set_title(crate::lang::tr("Выбрать карту поверхности"))
+            .add_filter(crate::lang::tr("Картинки"), &["png", "jpg", "jpeg", "tga", "bmp"])
+            .pick_file();
+        *PICKED_MAP.lock().unwrap() = Some((card_id, slot, r));
+    });
+}
 
 pub fn shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -418,12 +476,33 @@ fn group(files: &[(String, PathBuf)]) -> Vec<Entry> {
             claimed.extend(fs.iter().cloned());
             out.push(Entry { rel: rel.clone(), kind: Kind::Model, files: fs, bytes, name: rel.clone(), title: None });
         } else if let Some(m) = rel.strip_suffix(".vmt").and_then(|r| r.strip_prefix("materials/")) {
+            let read_vmt = |name: &str| by.get(format!("materials/{name}.vmt").as_str()).and_then(|f| std::fs::read_to_string(f).ok());
+            if import::is_pbr_part(m, |name| read_vmt(name)) {
+                continue;
+            }
             let text = std::fs::read_to_string(p).unwrap_or_default();
             let mut fs = vec![rel.clone()];
             for t in import::vmt_refs(&text).0 {
                 let r = format!("materials/{t}.vtf");
                 if by.contains_key(r.as_str()) && !fs.contains(&r) {
                     fs.push(r);
+                }
+            }
+            for fb in import::vmt_dx_fallbacks(&text) {
+                if import::is_pbr_part(&fb, |name| read_vmt(name)) {
+                    let fb_rel = format!("materials/{fb}.vmt");
+                    if let Some(fb_p) = by.get(fb_rel.as_str()) {
+                        if !fs.contains(&fb_rel) {
+                            fs.push(fb_rel);
+                        }
+                        let fb_text = std::fs::read_to_string(fb_p).unwrap_or_default();
+                        for t in import::vmt_own_tex_refs(&fb_text, true) {
+                            let r = format!("materials/{t}.vtf");
+                            if by.contains_key(r.as_str()) && !fs.contains(&r) {
+                                fs.push(r);
+                            }
+                        }
+                    }
                 }
             }
             let bytes = fs.iter().filter_map(|f| by.get(f.as_str())).map(|p| size(p)).sum();
@@ -599,14 +678,14 @@ fn material_files(vfs: &Vfs, m: &str, out: &mut BTreeSet<String>, depth: u32) {
     // over it names files no one needs
     let bytes = if vfs.source_of(&rel) == Some(crate::vfs::Origin::Base) { vfs.read_stock(&rel) } else { vfs.read(&rel) };
     let text = bytes.map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let (tex, include) = import::vmt_refs(&text);
-    for t in tex {
+    let refs = import::vmt_pack_refs(&text, |r| vfs.exists(r), |r| own(vfs, r));
+    for t in refs.all_tex() {
         let r = format!("materials/{t}.vtf");
         if own(vfs, &r) {
             out.insert(r);
         }
     }
-    if let Some(i) = include {
+    if let Some(i) = refs.include {
         material_files(vfs, &i, out, depth + 1);
     }
     for m in import::vmt_materials(&text) {
@@ -810,39 +889,50 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
     for (n, why) in &plan.refused {
         crate::wlog!("ресурсы: {n} не взят: {why}");
     }
-    let mut cards: Vec<u64> = plan.images.iter().map(|p| new_card(p.clone())).collect();
     // six pictures named by the sides of a sky are one sky: one card for them all
     let sides: Vec<Option<usize>> = plan.images.iter().map(|p| p.file_stem().and_then(|s| import::side_of(&s.to_string_lossy()))).collect();
     let sky = plan.images.len() == 6 && (0..6).all(|k| sides.iter().filter(|s| **s == Some(k)).count() == 1);
+    let mut cards: Vec<u64> = Vec::new();
     if sky {
         let mut ordered = vec![PathBuf::new(); 6];
         for (p, s) in plan.images.iter().zip(&sides) {
             ordered[s.unwrap()] = p.clone();
         }
-        let mut s = shared();
-        let keep = s.cards.iter().find(|c| c.image == ordered[1] && cards.contains(&c.id)).map(|c| c.id);
-        s.cards.retain(|c| !cards.contains(&c.id) || Some(c.id) == keep);
-        if let Some(c) = s.cards.iter_mut().find(|c| Some(c.id) == keep) {
+        let id = new_card_with(ordered[1].clone(), None, None);
+        if let Some(c) = shared().cards.iter_mut().find(|c| c.id == id) {
             c.usage = Use::Sky;
             c.sides = ordered;
             // «nebo ft» is named after the sky, not its side
             let t = c.title.clone();
             c.title = t.rsplit_once(' ').map(|(a, _)| a.trim().to_string()).filter(|a| !a.is_empty()).unwrap_or(t);
         }
-        cards.retain(|id| Some(*id) == keep);
-    }
-    // several pictures at once may be the frames of one animation: the first card offers it, in name order
-    if !sky && (2..=vtf::MAX_FRAMES).contains(&plan.images.len()) {
-        let mut all = plan.images.clone();
-        all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        let mut s = shared();
-        let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
-        let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
-        if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
-            c.anim.frames = all[1..].to_vec();
-            c.anim.group = group;
-            // several pictures are several textures until asked otherwise, a GIF among them too
-            c.anim.on = false;
+        cards.push(id);
+    } else {
+        let tagged: Vec<(PathBuf, bool)> = plan
+            .images
+            .iter()
+            .map(|img| (img.clone(), paths.iter().any(|root| root.is_dir() && img.starts_with(root))))
+            .collect();
+        let grouped = texset::collect_cards(&tagged);
+        let any_set = grouped.iter().any(|(_, set, _)| set.is_some());
+        let mut card_images: Vec<PathBuf> = Vec::with_capacity(grouped.len());
+        for (img, set, base_title) in grouped {
+            card_images.push(img.clone());
+            cards.push(new_card_with(img, set, base_title));
+        }
+        // several pictures at once may be the frames of one animation: the first card offers it, in name order
+        if !any_set && (2..=vtf::MAX_FRAMES).contains(&card_images.len()) {
+            let mut all = card_images;
+            all.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+            let mut s = shared();
+            let ids: Vec<(PathBuf, u64)> = s.cards.iter().filter(|c| cards.contains(&c.id)).map(|c| (c.image.clone(), c.id)).collect();
+            let group: Vec<u64> = all[1..].iter().filter_map(|p| ids.iter().find(|x| &x.0 == p).map(|x| x.1)).collect();
+            if let Some(c) = s.cards.iter_mut().find(|c| c.image == all[0] && cards.contains(&c.id)) {
+                c.anim.frames = all[1..].to_vec();
+                c.anim.group = group;
+                // several pictures are several textures until asked otherwise, a GIF among them too
+                c.anim.on = false;
+            }
         }
     }
     if !added.is_empty() {
@@ -859,7 +949,7 @@ pub fn import(world: &mut World, paths: Vec<PathBuf>) -> Result<Value, String> {
             (n, k) => format!("Добавлено {n}, не взято {k} — причина в «Ресурсах»"),
         });
     }
-    Ok(json!({"added": added, "refused": plan.refused, "cards": cards}))
+    Ok(json!({"added": added, "refused": plan.refused, "notes": plan.notes, "cards": cards}))
 }
 
 /// What a card learns from reading its picture whole.
@@ -874,8 +964,14 @@ fn card_info(id: u64, image: &Path) -> Done {
 }
 
 fn new_card(image: PathBuf) -> u64 {
+    let found = texset::discover(&image);
+    let title = (found.has_extra() && !found.base.is_empty()).then(|| found.base.replace('_', " "));
+    new_card_with(image, found.to_maps(), title)
+}
+
+fn new_card_with(image: PathBuf, set: Option<import::TexMaps>, base_title: Option<String>) -> u64 {
     let stem = image.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let title = stem.replace(['_', '-'], " ").trim().to_string();
+    let title = base_title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| stem.replace(['_', '-'], " ").trim().to_string());
     let mut s = shared();
     s.next_card += 1;
     let id = s.next_card;
@@ -883,17 +979,19 @@ fn new_card(image: PathBuf) -> u64 {
     // worker and the card learns it a moment later. A picture that does not open says so on «Создать».
     let size = image::ImageReader::open(&image).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok());
     let lower = title.to_lowercase();
+    let has_set = set.as_ref().is_some_and(|m| !m.is_empty());
     let usage = if s.sticker_next {
         Use::Sticker
     } else if is_panorama(size) || ["небо", "sky", "панорам", "panorama"].iter().any(|w| lower.contains(w)) {
         Use::Sky
-    } else if import::guess_surface(&title, Use::Wall) == "grass" {
+    } else if !has_set && import::guess_surface(&title, Use::Wall) == "grass" {
         Use::Ground
     } else {
         Use::Wall
     };
     let surface = import::guess_surface(&title, usage).to_string();
-    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new() });
+    let set_size_note = set_needs_resize(size, &image, set.as_ref());
+    s.cards.push_back(Card { id, image: image.clone(), title, usage, second: None, surface, fit: false, clear: Clear::None, glow: false, relief: false, depth: vtf::RELIEF_DEFAULT, shiny: false, grain: false, motion: import::Motion::Still, size, alpha: false, error: None, editing: None, copy_of: None, tone: recolor::Tone::default(), note: None, anim: CardAnim { fps: ANIM_FPS, on: import::ext_of(&image) == "gif", ..Default::default() }, sides: Vec::new(), set, set_size_note, set_locked: false });
     crate::bg::spawn(move || {
         send_done(card_info(id, &image));
     });
@@ -908,7 +1006,11 @@ pub fn editable(material: &str) -> Option<library::Pack> {
     if m.is_empty() || m.contains(':') || m.starts_with('/') || m.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
         return None;
     }
-    library::get(library::MINE).filter(|p| p.dir.join(format!("materials/{m}.vmt")).is_file() && import::remake_source(&p.dir, &m).is_some())
+    library::get(library::MINE).filter(|p| {
+        p.dir.join(format!("materials/{m}.vmt")).is_file()
+            && import::remake_source(&p.dir, &m).is_some()
+            && !import::has_handwritten_companion(&p.dir, &m)
+    })
 }
 
 /// [`editable`] for a button drawn every frame: the disk is looked at once per material and library state.
@@ -929,6 +1031,9 @@ pub fn can_edit(material: &str) -> bool {
 /// Opens the card of an own texture again, set as it was made.
 fn edit_own(material: &str) -> Result<Value, String> {
     let m = normalize(material).trim_start_matches("materials/").to_string();
+    if library::get(library::MINE).is_some_and(|p| import::has_handwritten_companion(&p.dir, &m)) {
+        return Err("У этой текстуры есть дополнительный файл, написанный вручную — её нельзя менять из карточки".into());
+    }
     let pack = editable(&m).ok_or("Это не своя текстура: изменить можно только сделанную из картинки")?;
     if m.starts_with("skybox/") {
         return Err("Небо меняется целиком: перетащите картинку в окно ещё раз и выберите «Небо»".into());
@@ -941,9 +1046,11 @@ fn edit_own(material: &str) -> Result<Value, String> {
         Some(l) => l,
         None => {
             let vmt = std::fs::read_to_string(pack.dir.join(format!("materials/{m}.vmt"))).map_err(|e| e.to_string())?;
-            import::look_of_vmt(&vmt, &m)
+            import::look_of_material(&pack.dir, &vmt, &m)
         }
     };
+    let set_locked = look.usage == Use::Wall && import::set_sources_missing(&pack.dir, &m);
+    let set = if look.has_set && !set_locked { import::kept_set(&pack.dir, &m) } else { None };
     let image = import::remake_source(&pack.dir, &m).ok_or("картинки этой текстуры нет")?;
     let second = match look.usage {
         Use::Ground => look.second_texture.clone().map(Second::Texture).or_else(|| import::remake_source(&pack.dir, &format!("{m}_b")).map(Second::Image)),
@@ -983,6 +1090,9 @@ fn edit_own(material: &str) -> Result<Value, String> {
             copy_of: look.copy_of.clone(),
             tone: if from_own { recolor::Tone::default() } else { look.tone.unwrap_or_default() },
             sides: Vec::new(),
+            set_size_note: set_needs_resize(size, &image, set.as_ref()),
+            set_locked,
+            set,
             anim: CardAnim { frames: kept.clone(), group: Vec::new(), in_file: 1, on: look.fps.is_some(), fps: look.fps.unwrap_or(ANIM_FPS) },
             note: if from_own {
                 Some("Картинки из игры у этой копии нет (набор пришёл от другого компьютера): цвет меняется от нынешнего".to_string())
@@ -1017,6 +1127,7 @@ fn look_of_card(card: &Card) -> import::Look {
         },
         copy_of: card.copy_of.clone(),
         tone: card.copy_of.as_ref().map(|_| card.tone),
+        has_set: card.usage == Use::Wall && (card.set_locked || card.set.as_ref().is_some_and(|s| !s.is_empty())),
     }
 }
 
@@ -1089,6 +1200,9 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
             note,
             anim: CardAnim::default(),
             sides: Vec::new(),
+            set: None,
+            set_size_note: false,
+            set_locked: false,
         });
         id
     };
@@ -1101,7 +1215,7 @@ fn redraw_material(world: &mut World, m: &str) {
     let copy_key = format!("{m}{}", crate::assets::MODEL_COPY);
     let (old, old_copy) = {
         let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
-        let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
+        let own: Vec<String> = ["", "_normal", "_normalh", "_mrao", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
         lib.tex.retain(|k, _| !own.iter().any(|o| crate::scene::tex_file(k) == o));
         (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
     };
@@ -1157,10 +1271,14 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let making = MAKING.lock().unwrap();
     // a material also writes its relief map and the ground's second picture beside it: «kamen» must not
     // overwrite a texture named «kamen_normal», nor «kamen_b» the second picture of «kamen»
-    const PARTS: [&str; 3] = ["", "_normal", "_b"];
+    const PARTS: [&str; 6] = ["", "_normal", "_normalh", "_mrao", "_pbr", "_b"];
     let used = |m: &str| {
         let (vmt, vtf) = (format!("materials/{m}.vmt"), format!("materials/{m}.vtf"));
-        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists()
+        vfs.exists(&vmt)
+            || vfs.exists(&vtf)
+            || dir.join(&vmt).exists()
+            || dir.join(&vtf).exists()
+            || import::has_kept_sources(dir, m)
     };
     let taken = |m: &str| {
         PARTS.iter().any(|p| used(&format!("{m}{p}")))
@@ -1181,6 +1299,7 @@ fn free_sky(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let making = MAKING.lock().unwrap();
     let taken = |m: &str| {
         making.contains(m)
+            || import::has_kept_sources(dir, m)
             || import::SKY_SIDES.iter().any(|s| {
                 ["vmt", "vtf"].iter().any(|e| {
                     let f = format!("materials/{m}{s}.{e}");
@@ -1278,6 +1397,39 @@ pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option
     Ok(top_name)
 }
 
+/// Recomputes whether an edited texture set is locked from the pack on disk right before saving, overriding
+/// any stale unlocked state cached when the card was opened (both offline and in a shared room).
+fn refresh_save_lock(root: &Path, card: &mut Card, replaces: Option<&str>, job: &mut MaterialJob) {
+    if job.usage != Use::Wall || job.copy.is_some() {
+        return;
+    }
+    let Some(origin) = replaces.or(card.editing.as_deref()) else {
+        return;
+    };
+    if import::set_sources_missing(root, origin) || (card.set_locked && import::has_own_set_files(root, origin)) {
+        card.set_locked = true;
+        card.set = None;
+        job.set = None;
+        job.preserve_from = Some(origin.to_string());
+    }
+}
+
+/// Runs the material save under the pack lock after recomputing the set lock from disk.
+fn save_material_held(
+    root: &Path,
+    extra_roots: &[PathBuf],
+    card: &mut Card,
+    replaces: Option<&str>,
+    job: &mut MaterialJob,
+) -> Result<Vec<String>, String> {
+    refresh_save_lock(root, card, replaces, job);
+    if card.editing.is_some() {
+        import::remake_held_with(root, extra_roots, job)
+    } else {
+        import::make_held(root, job)
+    }
+}
+
 /// Makes the material of the first card on a worker thread.
 fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
@@ -1331,7 +1483,24 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     }
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob { image: card.image.clone(), material: material.clone(), usage: card.usage, second: card.second.clone(), surface: card.surface.clone(), clear: card.clear, glow: card.glow, relief: card.relief.then_some(card.depth), shiny: card.shiny, grain: card.grain, motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion }, sides: card.sides.clone(), anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)), copy: None };
+    let job = MaterialJob {
+        image: card.image.clone(),
+        material: material.clone(),
+        usage: card.usage,
+        second: card.second.clone(),
+        surface: card.surface.clone(),
+        clear: card.clear,
+        glow: card.glow,
+        relief: card.relief.then_some(card.depth),
+        shiny: card.shiny,
+        grain: card.grain,
+        motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion },
+        sides: card.sides.clone(),
+        anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)),
+        copy: None,
+        set: card.set.clone().filter(|s| card.usage == Use::Wall && !s.is_empty()),
+        preserve_from: None,
+    };
     let mut job = job;
     if card.copy_of.is_some() && card.editing.is_some() {
         // a copy made before keeps its own material text: the game it came from may be switched off since
@@ -1360,16 +1529,19 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
     }
     let root = pack.dir.clone();
-    let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
+    let mut extra_roots: Vec<PathBuf> = library::mounted().into_iter().map(|(_, _, d)| d).collect();
+    if let Some(proj) = shared().root.clone() {
+        extra_roots.push(proj);
+    }
     crate::bg::spawn(move || {
         // files and their note in pack.json under one hold: two editors saving the same texture never mix them
         let (result, noted) = match library::lock(&root) {
             Ok(_held) => {
-                let result = if card.editing.is_some() { import::remake_held(&root, &job) } else { import::make_held(&root, &job) };
+                let result = save_material_held(&root, &extra_roots, &mut card, replaces.as_deref(), &mut job);
                 let noted = match &result {
-                    Ok(files) => {
-                        let m = if job.usage == Use::Sky { job.material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
-                        library::note_held(&root, &m, note)
+                    Ok(_) => {
+                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
+                        library::note_held(&root, &job.material, note)
                     }
                     Err(_) => Ok(()),
                 };
@@ -1401,7 +1573,7 @@ fn finished(world: &mut World) {
                 match result {
                     Ok(files) => {
                         // a sky is six materials named after it
-                        let m = if card.usage == Use::Sky { material.clone() } else { files.iter().find_map(|f| f.strip_suffix(".vmt")).unwrap_or("").trim_start_matches("materials/").to_string() };
+                        let m = material.clone();
                         crate::wlog!("ресурсы: материал {m} из {}", card.image.display());
                         if let Err(e) = &noted {
                             crate::wlog!("ресурсы: {e}");
@@ -1509,6 +1681,7 @@ fn finished(world: &mut World) {
                 let mut s = shared();
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == id) {
                     c.size = size.or(c.size);
+                    c.refresh_set_note();
                     c.alpha = alpha;
                     c.anim.in_file = frames;
                     // a GIF plays at its own pace; a card opened again keeps what was chosen
@@ -2005,6 +2178,27 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
             start_export(&id, to);
         }
     }
+    if let Some((card_id, slot, path)) = PICKED_MAP.lock().unwrap().take() {
+        let mut s = shared();
+        s.dialog_open = false;
+        if let (Some(p), Some(c)) = (path, s.cards.iter_mut().find(|c| c.id == card_id)) {
+            let set = c.set.get_or_insert_with(Default::default);
+            match slot.as_str() {
+                "normal" => {
+                    set.normal_gl = texset::is_normal_gl(&p);
+                    set.normal = Some(p);
+                }
+                "roughness" => set.roughness = Some(p),
+                "ao" => set.ao = Some(p),
+                "height" => set.height = Some(p),
+                "metal" => set.metal = Some(p),
+                "arm" => set.arm = Some(p),
+                _ => {}
+            }
+            c.refresh_set_note();
+            c.error = None;
+        }
+    }
     // the catalogue takes the library's models whenever the library, the project folder or the content changes
     if let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) {
         let key = (library::rev(), shared().rev, std::sync::Arc::as_ptr(&vfs) as usize);
@@ -2087,6 +2281,13 @@ fn reveal(world: &mut World, p: &Path) {
 
 // ------------------------------------------------------------------------------------------ control
 
+/// Deserializes an optional path field where absence means "leave unchanged" (`None`), `null` or `""` means
+/// "clear" (`Some(None)`), and a non-empty path means "set" (`Some(Some(path))`).
+fn opt_path<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<PathBuf>>, D::Error> {
+    let v: Option<PathBuf> = Option::deserialize(d)?;
+    Ok(Some(v.filter(|p| !p.as_os_str().is_empty())))
+}
+
 #[derive(Deserialize, Debug, Clone)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AssetsReq {
@@ -2134,6 +2335,21 @@ pub enum AssetsReq {
         anim: Option<bool>,
         #[serde(default)]
         fps: Option<f32>,
+        /// Texture-set maps: omitted leaves untouched, null or "" clears, a path sets.
+        #[serde(default, deserialize_with = "opt_path")]
+        normal: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        roughness: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        ao: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        height: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        metal: Option<Option<PathBuf>>,
+        #[serde(default, deserialize_with = "opt_path")]
+        arm: Option<Option<PathBuf>>,
+        #[serde(default)]
+        normal_gl: Option<bool>,
     },
     /// The library: its folder, packs with counts, what the open map takes from them and lacks.
     Packs,
@@ -2254,7 +2470,19 @@ pub fn state_json() -> Value {
                 Some(Second::Texture(t)) => json!({"texture": t}),
                 None => Value::Null,
             };
-            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
+            let path_str = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+            let set = json!({
+                "normal": c.set.as_ref().and_then(|m| path_str(&m.normal)),
+                "roughness": c.set.as_ref().and_then(|m| path_str(&m.roughness)),
+                "ao": c.set.as_ref().and_then(|m| path_str(&m.ao)),
+                "height": c.set.as_ref().and_then(|m| path_str(&m.height)),
+                "metal": c.set.as_ref().and_then(|m| path_str(&m.metal)),
+                "arm": c.set.as_ref().and_then(|m| path_str(&m.arm)),
+                "normal_gl": c.set.as_ref().is_some_and(|m| m.normal_gl),
+                "size_note": c.set_size_note,
+                "locked": c.set_locked,
+            });
+            json!({"id": c.id, "image": c.image.display().to_string(), "title": c.title, "usage": c.usage, "surface": c.surface, "second": second, "fit": c.fit, "clear": c.clear, "glow": c.glow, "relief": c.relief, "depth": c.depth, "shiny": c.shiny, "grain": c.grain, "motion": c.motion, "size": c.size, "alpha": c.alpha, "error": c.error, "editing": c.editing, "copy_of": c.copy_of, "tone": c.tone, "note": c.note, "sides": c.sides.len(), "set": set, "anim": {"offered": c.anim.offered(), "on": c.anim.on, "frames": c.anim.count(), "fps": c.anim.fps, "more": c.anim.frames.len(), "in_file": c.anim.in_file}})
         })
         .collect();
     json!({
@@ -2289,7 +2517,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             Ok(state_json())
         }
         AssetsReq::Import { paths } => import(world, paths),
-        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps } => {
+        AssetsReq::Card { id, title, usage, surface, second_image, second_texture, fit, clear, glow, relief, depth, shiny, grain, motion, tone, anim, fps, normal, roughness, ao, height, metal, arm, normal_gl } => {
             if let Some(on) = anim {
                 let k = match id {
                     Some(id) => Some(id),
@@ -2354,6 +2582,37 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(x) = fps {
                 c.anim.fps = x.clamp(ANIM_FPS_RANGE.0, ANIM_FPS_RANGE.1);
             }
+            if !c.set_locked && (normal.is_some() || roughness.is_some() || ao.is_some() || height.is_some() || metal.is_some() || arm.is_some() || normal_gl.is_some()) {
+                let set = c.set.get_or_insert_with(Default::default);
+                if let Some(p) = normal {
+                    if let (Some(path), None) = (&p, normal_gl) {
+                        set.normal_gl = texset::is_normal_gl(path);
+                    }
+                    set.normal = p;
+                }
+                if let Some(p) = roughness {
+                    set.roughness = p;
+                }
+                if let Some(p) = ao {
+                    set.ao = p;
+                }
+                if let Some(p) = height {
+                    set.height = p;
+                }
+                if let Some(p) = metal {
+                    set.metal = p;
+                }
+                if let Some(p) = arm {
+                    set.arm = p;
+                }
+                if let Some(gl) = normal_gl {
+                    set.normal_gl = gl;
+                }
+                if c.set.as_ref().is_some_and(|m| m.is_empty()) {
+                    c.set = None;
+                }
+                c.refresh_set_note();
+            }
             c.error = None;
             drop(s);
             Ok(state_json())
@@ -2388,8 +2647,9 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if used {
                 return Err("Этот ресурс стоит на карте — сначала уберите его оттуда".into());
             }
-            // textures shared with another material of the folder stay
-            let keep: BTreeSet<String> = shared().entries.iter().filter(|o| o.rel != e.rel).flat_map(|o| o.files.clone()).collect();
+            let entries = shared().entries.clone();
+            let extra_roots: Vec<PathBuf> = library::packs().into_iter().map(|p| p.dir).collect();
+            let keep = keep_on_remove(&root, &extra_roots, &entries, &e);
             for f in e.files.iter().filter(|f| !keep.contains(*f)) {
                 let p = root.join(f);
                 std::fs::remove_file(&p).map_err(|er| format!("{}: {er}", p.display()))?;
@@ -2661,6 +2921,90 @@ pub fn packs_json() -> Value {
     })
 }
 
+/// Files of `removing` that must stay on disk because another resource or material (in `root` or any
+/// library pack in `extra_roots`, under any key, inside `Proxies`, or inside a hidden companion `.vmt`)
+/// still references them.
+fn keep_on_remove(root: &Path, extra_roots: &[PathBuf], entries: &[Entry], removing: &Entry) -> BTreeSet<String> {
+    fn walk_vmts(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if p.is_dir() {
+                walk_vmts(&p, out);
+            } else if import::ext_of(&p) == "vmt" {
+                out.push(p);
+            }
+        }
+    }
+
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    for o in entries.iter().filter(|o| o.rel != removing.rel) {
+        keep.extend(o.files.iter().cloned());
+    }
+
+    let mut roots: Vec<(bool, PathBuf)> = Vec::new();
+    let mut seen_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |is_root: bool, r: PathBuf| {
+        let key = std::fs::canonicalize(&r).unwrap_or_else(|_| r.clone());
+        if !seen_roots.contains(&key) {
+            seen_roots.push(key);
+            roots.push((is_root, r));
+        }
+    };
+    push_root(true, root.to_path_buf());
+    for r in extra_roots {
+        push_root(false, r.clone());
+    }
+
+    let mut vmts: Vec<(bool, PathBuf, String, String)> = Vec::new();
+    for (is_root, r_root) in &roots {
+        let mat_dir = r_root.join("materials");
+        if !mat_dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        walk_vmts(&mat_dir, &mut files);
+        for f in files {
+            let Ok(sub) = f.strip_prefix(&mat_dir) else { continue };
+            let rel = format!("materials/{}", normalize(&sub.to_string_lossy()));
+            if let Ok(text) = std::fs::read_to_string(&f) {
+                vmts.push((*is_root, r_root.clone(), rel, text));
+            }
+        }
+    }
+
+    let removing_set: BTreeSet<&str> = removing.files.iter().map(String::as_str).collect();
+    for (is_root, _, rel, text) in &vmts {
+        if *is_root && removing_set.contains(rel.as_str()) {
+            continue;
+        }
+        for m in import::vmt_materials(text) {
+            let m_rel = format!("materials/{m}.vmt");
+            if removing_set.contains(m_rel.as_str()) {
+                keep.insert(m_rel);
+            }
+        }
+        if let Some(inc) = import::vmt_pack_refs(text, |_| false, |_| false).include {
+            let m_rel = format!("materials/{inc}.vmt");
+            if removing_set.contains(m_rel.as_str()) {
+                keep.insert(m_rel);
+            }
+        }
+    }
+
+    for (is_root, r_root, rel, text) in &vmts {
+        if *is_root && removing_set.contains(rel.as_str()) && !keep.contains(rel) {
+            continue;
+        }
+        let has = |r: &str| r_root.join(r).is_file() || root.join(r).is_file();
+        for t in import::vmt_pack_refs(text, has, has).all_tex() {
+            keep.insert(format!("materials/{t}.vtf"));
+        }
+    }
+    keep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2725,5 +3069,322 @@ mod tests {
         let got: Vec<(&str, Vec<&str>)> = used.iter().map(|x| (x.uid.as_str(), x.paths.iter().map(String::as_str).collect())).collect();
         assert_eq!(got, vec![("ua", vec!["materials/a/old.vmt", "models/a/x.mdl"]), ("ub", vec!["models/b/gone.mdl"]), ("ud", vec![])]);
         assert_eq!(used[0].things, 2);
+    }
+
+    #[test]
+    fn card_request_distinguishes_omitted_clear_and_set_for_maps() {
+        let req: AssetsReq = serde_json::from_str(r#"{"op":"card","normal":"a/n_gl.png","roughness":null,"ao":""}"#).unwrap();
+        let AssetsReq::Card { normal, roughness, ao, height, normal_gl, .. } = req else { panic!("expected Card") };
+        assert_eq!(normal, Some(Some(PathBuf::from("a/n_gl.png"))));
+        assert_eq!(roughness, Some(None));
+        assert_eq!(ao, Some(None));
+        assert_eq!(height, None);
+        assert_eq!(normal_gl, None);
+    }
+
+    #[test]
+    fn group_hides_pbr_companion_vmt_and_attaches_its_textures_to_base_material() {
+        let dir = std::env::temp_dir().join(format!("rh_group_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/rh")).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, text).unwrap();
+            (rel.to_string(), p)
+        };
+        let files = vec![
+            write("materials/rh/wall.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/wall\"\r\n\t\"$bumpmap\" \"rh/wall_normal\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh/wall_pbr\"\r\n\t}\r\n}\r\n"),
+            write("materials/rh/wall_pbr.vmt", "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"rh/wall\"\r\n\t\"$bumpmap\" \"rh/wall_normalh\"\r\n\t\"$mraotexture\" \"rh/wall_mrao\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n\t\"$surfaceprop\" \"rock\"\r\n\t\"$parallax\" \"1\"\r\n\t\"$parallaxdepth\" \"0.03\"\r\n\t\"$parallaxcenter\" \"0.5\"\r\n}\r\n"),
+            write("materials/rh/wall.vtf", "c"),
+            write("materials/rh/wall_normal.vtf", "n"),
+            write("materials/rh/wall_normalh.vtf", "nh"),
+            write("materials/rh/wall_mrao.vtf", "m"),
+        ];
+        let entries = group(&files);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].name, "rh/wall");
+        for f in ["materials/rh/wall.vmt", "materials/rh/wall.vtf", "materials/rh/wall_normal.vtf", "materials/rh/wall_pbr.vmt", "materials/rh/wall_normalh.vtf", "materials/rh/wall_mrao.vtf"] {
+            assert!(entries[0].files.contains(&f.to_string()), "{f} in {:?}", entries[0].files);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_keeps_handwritten_pbr_visible_and_does_not_claim_loose_anykey_textures() {
+        let dir = std::env::temp_dir().join(format!("rh_group_hand_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/rh")).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, text).unwrap();
+            (rel.to_string(), p)
+        };
+        let files = vec![
+            // hand-written companion with an extra key ($emissiontexture): must stay visible and separate
+            write("materials/rh/hand.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/hand\"\r\n\t\"$weirdkey\" \"rh/loose\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh/hand_pbr\"\r\n\t}\r\n}\r\n"),
+            write("materials/rh/hand_pbr.vmt", "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"rh/hand\"\r\n\t\"$mraotexture\" \"rh/hand_mrao\"\r\n\t\"$emissiontexture\" \"rh/hand_emit\"\r\n}\r\n"),
+            // top-level $fallbackmaterial (not inside a DX block): companion must stay visible
+            write("materials/rh/top.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/hand\"\r\n\t\"$fallbackmaterial\" \"rh/top_pbr\"\r\n}\r\n"),
+            write("materials/rh/top_pbr.vmt", "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"rh/hand\"\r\n\t\"$mraotexture\" \"rh/hand_mrao\"\r\n}\r\n"),
+            write("materials/rh/hand.vtf", "c"),
+            write("materials/rh/hand_mrao.vtf", "m"),
+            write("materials/rh/hand_emit.vtf", "e"),
+            write("materials/rh/loose.vtf", "l"),
+        ];
+        let entries = group(&files);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"rh/hand") && names.contains(&"rh/hand_pbr"), "hand-written _pbr stays visible: {names:?}");
+        assert!(names.contains(&"rh/top") && names.contains(&"rh/top_pbr"), "non-DX fallback _pbr stays visible: {names:?}");
+        let hand = entries.iter().find(|e| e.name == "rh/hand").unwrap();
+        assert!(!hand.files.contains(&"materials/rh/hand_pbr.vmt".to_string()), "not grouped for removal: {:?}", hand.files);
+        assert!(!hand.files.contains(&"materials/rh/loose.vtf".to_string()), "loose any-key texture not claimed for removal: {:?}", hand.files);
+        assert!(entries.iter().any(|e| e.kind == Kind::Texture && e.name == "rh/loose"), "loose texture remains its own entry: {entries:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn group_does_not_claim_unknown_key_with_mrao_suffix_and_material_files_packs_proxy_vtf() {
+        let dir = std::env::temp_dir().join(format!("rh_group_proxy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/rh")).unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.join(rel);
+            std::fs::write(&p, text).unwrap();
+            (rel.to_string(), p)
+        };
+        let files = vec![
+            write(
+                "materials/rh/wall.vmt",
+                "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"rh/wall\"\r\n\t\"$shaderlabel\" \"rh/wall_mrao\"\r\n\t\"Proxies\"\r\n\t{\r\n\t\t\"CustomProxy\"\r\n\t\t{\r\n\t\t\t\"tex\" \"rh/proxy_tex\"\r\n\t\t}\r\n\t}\r\n}\r\n",
+            ),
+            write("materials/rh/wall.vtf", "c"),
+            write("materials/rh/wall_mrao.vtf", "foreign"),
+            write("materials/rh/proxy_tex.vtf", "proxy"),
+        ];
+        let entries = group(&files);
+        let wall = entries.iter().find(|e| e.name == "rh/wall").unwrap();
+        assert!(!wall.files.contains(&"materials/rh/wall_mrao.vtf".to_string()), "unknown key must not claim _mrao: {:?}", wall.files);
+        assert!(entries.iter().any(|e| e.kind == Kind::Texture && e.name == "rh/wall_mrao"));
+
+        let vfs = Vfs::build(&[]);
+        vfs.set_project(Some(dir.clone()));
+        let mut packed = BTreeSet::new();
+        material_files(&vfs, "rh/wall", &mut packed, 0);
+        assert!(packed.contains("materials/rh/proxy_tex.vtf"), "own proxy .vtf must be packed: {packed:?}");
+        assert!(packed.contains("materials/rh/wall_mrao.vtf"), "any-key existing .vtf still packed: {packed:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remove_keeps_vtf_referenced_by_hidden_companion_of_another_material() {
+        let dir = std::env::temp_dir().join(format!("rh_remove_hidden_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        let pack = dir.join("pack");
+        std::fs::create_dir_all(proj.join("materials/walls")).unwrap();
+        std::fs::create_dir_all(pack.join("materials/walls")).unwrap();
+        let write = |base: &Path, rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::write(&p, text).unwrap();
+            (rel.to_string(), p)
+        };
+        // Project has unused A referencing walls/b_mrao and walls/proxy_shared; unused B in project references
+        // walls/proxy_shared only inside Proxies (not in B's grouped files); Pack has B2 with a hidden own
+        // companion referencing walls/b_mrao.
+        let files = vec![
+            write(&proj, "materials/walls/a.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"walls/b_mrao\"\r\n\t\"$bumpmap\" \"walls/proxy_shared\"\r\n}\r\n"),
+            write(
+                &proj,
+                "materials/walls/b.vmt",
+                "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"walls/b\"\r\n\t\"Proxies\"\r\n\t{\r\n\t\t\"CustomProxy\"\r\n\t\t{\r\n\t\t\t\"mask\" \"walls/proxy_shared\"\r\n\t\t}\r\n\t}\r\n}\r\n",
+            ),
+            write(&proj, "materials/walls/b.vtf", "b"),
+            write(&proj, "materials/walls/b_mrao.vtf", "shared_mrao"),
+            write(&proj, "materials/walls/proxy_shared.vtf", "shared_proxy"),
+        ];
+        write(
+            &pack,
+            "materials/walls/b.vmt",
+            "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"walls/b\"\r\n\t\"$bumpmap\" \"walls/b_normal\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"walls/b_pbr\"\r\n\t}\r\n}\r\n",
+        );
+        write(
+            &pack,
+            "materials/walls/b_pbr.vmt",
+            "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"walls/b\"\r\n\t\"$bumpmap\" \"walls/b_normal\"\r\n\t\"$mraotexture\" \"walls/b_mrao\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n\t\"$surfaceprop\" \"rock\"\r\n}\r\n",
+        );
+        let entries = group(&files);
+        let a = entries.iter().find(|e| e.name == "walls/a").unwrap().clone();
+        assert!(a.files.contains(&"materials/walls/b_mrao.vtf".to_string()));
+        assert!(a.files.contains(&"materials/walls/proxy_shared.vtf".to_string()));
+        let keep = keep_on_remove(&proj, &[pack], &entries, &a);
+        assert!(keep.contains("materials/walls/b_mrao.vtf"), "VTF used by hidden companion in another pack stays: {keep:?}");
+        assert!(keep.contains("materials/walls/proxy_shared.vtf"), "VTF used inside Proxies stays: {keep:?}");
+        for f in a.files.iter().filter(|f| !keep.contains(*f)) {
+            std::fs::remove_file(proj.join(f)).unwrap();
+        }
+        assert!(!proj.join("materials/walls/a.vmt").exists());
+        assert_eq!(std::fs::read(proj.join("materials/walls/b_mrao.vtf")).unwrap(), b"shared_mrao");
+        assert_eq!(std::fs::read(proj.join("materials/walls/proxy_shared.vtf")).unwrap(), b"shared_proxy");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_recomputes_lock_from_disk_when_slots_txt_removed_after_card_opened() {
+        let dir = std::env::temp_dir().join(format!("rh_live_lock_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let col = dir.join("col.png");
+        let nor = dir.join("nor.png");
+        let hgt = dir.join("hgt.png");
+        let ao = dir.join("ao.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 180, 160, 255])).save(&col).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 255, 255])).save(&nor).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([100, 100, 100, 255])).save(&hgt).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 20, 20, 255])).save(&ao).unwrap();
+
+        let init = MaterialJob {
+            image: col,
+            material: "mytex_t/live_lock".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "rock".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: Some(crate::content::import::TexMaps {
+                normal: Some(nor),
+                height: Some(hgt),
+                ao: Some(ao),
+                ..Default::default()
+            }),
+            preserve_from: None,
+        };
+        crate::content::import::make_material(&dir, &init).unwrap();
+        assert!(!crate::content::import::set_sources_missing(&dir, "mytex_t/live_lock"));
+
+        // Card opened while set was unlocked: caches set_locked = false and the old source map paths
+        let open_image = crate::content::import::remake_source(&dir, "mytex_t/live_lock").unwrap();
+        let open_set = crate::content::import::kept_set(&dir, "mytex_t/live_lock");
+        let make_card = |editing: Option<String>| Card {
+            id: 1,
+            image: open_image.clone(),
+            title: "live lock".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "brick".into(),
+            fit: false,
+            clear: Clear::None,
+            glow: false,
+            relief: false,
+            depth: crate::content::vtf::RELIEF_DEFAULT,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            size: Some((16, 16)),
+            alpha: false,
+            error: None,
+            editing,
+            copy_of: None,
+            tone: crate::content::recolor::Tone::default(),
+            note: None,
+            anim: CardAnim::default(),
+            sides: Vec::new(),
+            set: open_set.clone(),
+            set_size_note: false,
+            set_locked: false,
+        };
+        let make_job = |material: &str| MaterialJob {
+            image: open_image.clone(),
+            material: material.into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "brick".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: open_set.clone(),
+            preserve_from: None,
+        };
+
+        // Meanwhile another editor merged a newer height normal and removed slots.txt
+        let before_base = std::fs::read(dir.join("materials/mytex_t/live_lock.vtf")).unwrap();
+        let merged_nh = b"merged normalh vtf bytes from newer pack";
+        std::fs::write(dir.join("materials/mytex_t/live_lock_normalh.vtf"), merged_nh).unwrap();
+        std::fs::remove_file(dir.join(crate::content::import::set_rel("mytex_t/live_lock")).join("slots.txt")).unwrap();
+
+        // Shared room save: card says unlocked, but save recomputes lock and carries merged bytes
+        let mut room_card = make_card(None);
+        let mut room_job = make_job("mytex_t/live_lock_2");
+        save_material_held(&dir, &[], &mut room_card, Some("mytex_t/live_lock"), &mut room_job).unwrap();
+        assert!(room_card.set_locked, "room save must mark card locked");
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_2.vtf")).unwrap(), before_base);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_2_normalh.vtf")).unwrap(), merged_nh);
+        assert!(std::fs::read_to_string(dir.join("materials/mytex_t/live_lock_2_pbr.vmt")).unwrap().contains("\"$surfaceprop\" \"brick\""));
+
+        // Offline save: card says unlocked, but save recomputes lock and keeps merged bytes
+        let mut off_card = make_card(Some("mytex_t/live_lock".into()));
+        let mut off_job = make_job("mytex_t/live_lock");
+        save_material_held(&dir, &[], &mut off_card, None, &mut off_job).unwrap();
+        assert!(off_card.set_locked, "offline save must mark card locked");
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock.vtf")).unwrap(), before_base);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_normalh.vtf")).unwrap(), merged_nh);
+        assert!(std::fs::read_to_string(dir.join("materials/mytex_t/live_lock_pbr.vmt")).unwrap().contains("\"$surfaceprop\" \"brick\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn free_material_skips_names_with_kept_sources_even_without_compiled_files() {
+        let dir = std::env::temp_dir().join(format!("rh_free_name_sources_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/mytex_t")).unwrap();
+        std::fs::create_dir_all(dir.join("sources/mytex_t/wall_2.set")).unwrap();
+        std::fs::create_dir_all(dir.join("sources/mytex_t/wall_4.frames")).unwrap();
+
+        // wall has compiled files; wall_2..wall_4 have only kept sources (compiled files gone)
+        std::fs::write(dir.join("materials/mytex_t/wall.vmt"), "\"LightmappedGeneric\"\n{\n}\n").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_2.set/normal.png"), b"kept set normal").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_3.png"), b"kept colour").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_4.frames/000.png"), b"kept frame").unwrap();
+
+        let vfs = Vfs::build(&[]);
+        assert_eq!(free_material(&vfs, &dir, "mytex_t", "wall"), "mytex_t/wall_5");
+
+        // Direct make_held also refuses to overwrite a name whose kept .set folder exists
+        let pic = dir.join("pic.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([120, 120, 120, 255])).save(&pic).unwrap();
+        let j = MaterialJob {
+            image: pic,
+            material: "mytex_t/wall_2".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "rock".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: None,
+            preserve_from: None,
+        };
+        assert!(crate::content::import::make_held(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("sources/mytex_t/wall_2.set/normal.png")).unwrap(), b"kept set normal");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

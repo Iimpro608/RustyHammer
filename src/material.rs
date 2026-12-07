@@ -238,7 +238,7 @@ const DX_LEVEL: u32 = 95;
 /// Whether a block like `">=dx90_20b"` or `"<dx90"` applies at [`DX_LEVEL`]; None when the key is no such test.
 fn dx_test(key: &str) -> Option<bool> {
     let k = key.trim().to_ascii_lowercase();
-    let (op, rest) = ["<=", ">=", "<", ">"].iter().find_map(|o| k.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("==", k.as_str()));
+    let (op, rest) = ["<=", ">=", "==", "<", ">"].iter().find_map(|o| k.strip_prefix(o).map(|r| (*o, r))).unwrap_or(("==", k.as_str()));
     let digits = rest.strip_prefix("dx")?;
     let (num, b20) = match digits.strip_suffix("_20b") {
         Some(n) => (n, true),
@@ -548,5 +548,23 @@ mod tests {
         assert_eq!(d_wvt.seamless_scale, Some(0.005));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx110_and_dx120_mod_blocks_are_ignored_as_in_stock_game() {
+        let p = read(
+            "\"LightmappedGeneric\"\n{\n\
+            \t\"$basetexture\" \"my/brick\"\n\
+            \t\"$bumpmap\" \"my/brick_normal\"\n\
+            \t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\n\t\t\"$basetexture\" \"my/wrong\"\n\t}\n\
+            \t\"==DX120\"\n\t{\n\t\t\"$basetexture\" \"my/wrong2\"\n\t}\n\
+            \t\">=DX110\"\n\t{\n\t\t\"$basetexture\" \"my/wrong3\"\n\t}\n\
+            }\n",
+        );
+        assert_eq!(value(&p, "$basetexture").as_deref(), Some("my/brick"));
+        assert_eq!(value(&p, "$bumpmap").as_deref(), Some("my/brick_normal"));
+        assert_eq!(value(&p, "$fallbackmaterial"), None);
+        assert_eq!((dx_test("==DX120"), dx_test(">=DX120"), dx_test(">=DX110")), (Some(false), Some(false), Some(false)));
+        assert!(p.iter().all(|n| dx_test(&n.key).is_none()));
     }
 }

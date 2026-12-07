@@ -4621,6 +4621,7 @@ fn ui_system(
         actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
         actions.ui_report["faces"] = serde_json::json!({"count": face_view.count, "polys": face_view.polys.len(), "hover": face_view.hover.is_some(), "eyedrop": face_view.eyedrop, "paint": face_view.paint.is_some()});
         actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
+        actions.ui_report["mat_browser"] = serde_json::json!({"open": face_ui.browser, "query": face_ui.query, "total": face_ui.shown_total, "items": face_ui.shown});
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());

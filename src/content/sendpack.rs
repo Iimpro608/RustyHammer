@@ -119,6 +119,11 @@ impl Walk<'_> {
         self.pak.contains(&r) || self.vfs.exists(&r)
     }
 
+    fn is_own(&self, rel: &str) -> bool {
+        let r = normalize(rel);
+        self.pak.contains(&r) || matches!(self.vfs.source_of(&r), Some(Origin::Own { .. }))
+    }
+
     fn material(&mut self, m: &str, why: &str, depth: u32) {
         let m = normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
         let rel = format!("materials/{m}.vmt");
@@ -126,12 +131,12 @@ impl Walk<'_> {
             return;
         }
         let text = self.pak_vmt.get(&rel).cloned().or_else(|| self.vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
-        let (tex, include) = super::import::vmt_refs(&text);
+        let refs = super::import::vmt_pack_refs(&text, |r| self.exists(r), |r| self.is_own(r));
         let own = format!("текстура материала {m}");
-        for t in tex {
+        for t in refs.all_tex() {
             self.file(&format!("materials/{t}.vtf"), &own, true);
         }
-        if let Some(i) = include {
+        if let Some(i) = refs.include {
             self.material(&i, why, depth + 1);
         }
         // water and glass name other materials, not textures
@@ -215,18 +220,34 @@ impl Walk<'_> {
 }
 
 fn material_keys(text: &str) -> Vec<(&'static str, String)> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let l = line.trim();
-        let low = l.to_ascii_lowercase();
-        for (k, word) in [("$bottommaterial", "дно"), ("$underwateroverlay", "вид из-под воды"), ("$crackmaterial", "трещины"), ("$fallbackmaterial", "запасной материал")] {
-            if low.starts_with(&format!("\"{k}\"")) || low.starts_with(&format!("{k} ")) || low.starts_with(&format!("{k}\t")) {
-                let v: Vec<&str> = l.split('"').filter(|s| !s.trim().is_empty()).collect();
-                if let Some(val) = v.last().filter(|v| !v.to_ascii_lowercase().contains(k)) {
-                    out.push((word, val.trim().to_string()));
+    const KEYS: [(&str, &str); 4] = [
+        ("$bottommaterial", "дно"),
+        ("$underwateroverlay", "вид из-под воды"),
+        ("$crackmaterial", "трещины"),
+        ("$fallbackmaterial", "запасной материал"),
+    ];
+    fn walk(n: &crate::kv::Node, out: &mut Vec<(&'static str, String)>) {
+        for c in n.children() {
+            match c.str() {
+                Some(v) => {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        if let Some((_, word)) = KEYS.iter().find(|(k, _)| c.key.eq_ignore_ascii_case(k)) {
+                            let val = v.to_string();
+                            if !out.iter().any(|(w, x)| *w == *word && x.eq_ignore_ascii_case(&val)) {
+                                out.push((*word, val));
+                            }
+                        }
+                    }
                 }
+                None if !c.key.eq_ignore_ascii_case("proxies") => walk(c, out),
+                None => {}
             }
         }
+    }
+    let mut out = Vec::new();
+    for n in &crate::kv::parse(text) {
+        walk(n, &mut out);
     }
     out
 }
@@ -404,6 +425,17 @@ mod tests {
         let t = "\"Water\"\n{\n\t\"$bottommaterial\" \"nature/water_bottom\"\n\t\"$underwateroverlay\" \"effects/water_warp\"\n\t\"$normalmap\" \"nature/water_normal\"\n}\n";
         let k = material_keys(t);
         assert_eq!(k, vec![("дно", "nature/water_bottom".to_string()), ("вид из-под воды", "effects/water_warp".to_string())]);
+        let dx12 = "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"my/brick\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\r\n\t}\r\n}\r\n";
+        assert_eq!(material_keys(dx12), vec![("запасной материал", "my/brick_pbr".to_string())]);
+        // One-line block, key not at start of line, trailing comment with quotes, commented-out key
+        let tricky = "\"LightmappedGeneric\" { \"$basetexture\" \"a\" >=DX120 { $fallbackmaterial \"my/one_line\" // note \"ignored\" \n } // \"$fallbackmaterial\" \"fake\"\n \"$crackmaterial\" \"my/crack\" // \"quoted\"\n }";
+        assert_eq!(
+            material_keys(tricky),
+            vec![
+                ("запасной материал", "my/one_line".to_string()),
+                ("трещины", "my/crack".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -421,6 +453,37 @@ mod tests {
         assert!(holds_name(data, "my_fire"));
         assert!(holds_name(data, "my_fire_smoke"));
         assert!(!holds_name(data, "my_fir"));
+    }
+
+    #[test]
+    fn walk_material_packs_own_vtf_referenced_inside_proxies() {
+        let dir = std::env::temp_dir().join(format!("rh_sendpack_proxy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/my")).unwrap();
+        std::fs::write(
+            dir.join("materials/my/wall.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/wall\"\n\t\"Proxies\"\n\t{\n\t\t\"CustomProxy\"\n\t\t{\n\t\t\t\"tex\" \"my/proxy_mask\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("materials/my/wall.vtf"), b"base").unwrap();
+        std::fs::write(dir.join("materials/my/proxy_mask.vtf"), b"mask").unwrap();
+
+        let vfs = Vfs::build(&[]);
+        vfs.set_project(Some(dir.clone()));
+        let mut w = Walk {
+            vfs: &vfs,
+            pak: HashSet::new(),
+            pak_vmt: BTreeMap::new(),
+            pak_mdl: BTreeMap::new(),
+            seen: HashSet::new(),
+            plan: Plan::default(),
+        };
+        w.material("my/wall", "test", 0);
+        let packed: Vec<&str> = w.plan.items.iter().map(|i| i.rel.as_str()).collect();
+        assert!(packed.contains(&"materials/my/wall.vmt"), "{packed:?}");
+        assert!(packed.contains(&"materials/my/wall.vtf"), "{packed:?}");
+        assert!(packed.contains(&"materials/my/proxy_mask.vtf"), "own proxy .vtf must be packed: {packed:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

@@ -9281,7 +9281,7 @@
 "Неровности": "Surface bumps",
 "Шероховатость": "Roughness",
 "Затенение в щелях": "Crevice shadow",
-"{} (общая)": "{} (shared)",
+"{} (общая)": "{0} (shared)",
 "Общая карта (затенение, шероховатость, металл)": "Shared map (crevice shadow, roughness, metal)",
 "Свет сверху (OpenGL)": "Light from above (OpenGL)",
 "Как у карт с пометкой GL / OpenGL: редактор сам перевернёт зелёный канал для игры": "As in maps marked GL / OpenGL: the editor flips the green channel for the game",
@@ -9310,6 +9310,14 @@
 "рельеф: составлен с ошибкой": "terrain: the change is malformed",
 "рельеф: слишком большое изменение": "terrain: the change is too large",
 "рельеф: материал составлен с ошибкой": "terrain: the material is malformed",
-"рельеф: число без значения ({})": "terrain: a number with no value ({0})"
+"рельеф: число без значения ({})": "terrain: a number with no value ({0})",
+"путь {} выходит за пределы папки проекта": "path {0} goes outside the project folder",
+"материал {}: не найдена дополнительная текстура {}.vtf — добавлен обычный вид": "material {0}: extra texture {1}.vtf not found — added the standard look",
+"у этой текстуры есть дополнительный файл, написанный вручную — её нельзя перезаписать из карточки": "this texture has a hand-written extra file — it can’t be overwritten from the card",
+"У этой текстуры есть дополнительный файл, написанный вручную — её нельзя менять из карточки": "This texture has a hand-written extra file — it can’t be edited from the card",
+"не удалось сохранить карты текстуры под новым именем: часть файлов набора отсутствует": "could not save the texture’s surface maps under a new name: some files of the set are missing",
+"не удалось сохранить карты текстуры: часть файлов набора отсутствует": "could not save the texture’s surface maps: some files of the set are missing",
+"файл materials/{}.vmt используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vmt is used by another material ({1}) — save cancelled",
+"файл materials/{}.vtf используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vtf is used by another material ({1}) — save cancelled"
 }
 }

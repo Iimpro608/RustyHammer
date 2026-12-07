@@ -569,8 +569,8 @@ mod tests {
             built: true,
             pairs: vec![crate::paint::Pair { mat: "F".into(), a: "dirt".into(), b: "grass".into() }],
             swatches: vec![
-                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2] },
-                crate::paint::Swatch { tex: "grass".into(), name: "трава".into(), rgb: [0.2, 0.5, 0.2] },
+                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2], mat: None },
+                crate::paint::Swatch { tex: "grass".into(), name: "трава".into(), rgb: [0.2, 0.5, 0.2], mat: None },
             ],
             ..Default::default()
         };
@@ -587,9 +587,9 @@ mod tests {
                 crate::paint::Pair { mat: "G".into(), a: "dirt".into(), b: "gravel".into() },
             ],
             swatches: vec![
-                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2] },
-                crate::paint::Swatch { tex: "dirt2".into(), name: "земля 2".into(), rgb: [0.42, 0.31, 0.2] },
-                crate::paint::Swatch { tex: "gravel".into(), name: "гравий".into(), rgb: [0.6, 0.6, 0.6] },
+                crate::paint::Swatch { tex: "dirt".into(), name: "земля".into(), rgb: [0.4, 0.3, 0.2], mat: None },
+                crate::paint::Swatch { tex: "dirt2".into(), name: "земля 2".into(), rgb: [0.42, 0.31, 0.2], mat: None },
+                crate::paint::Swatch { tex: "gravel".into(), name: "гравий".into(), rgb: [0.6, 0.6, 0.6], mat: None },
             ],
             ..Default::default()
         };

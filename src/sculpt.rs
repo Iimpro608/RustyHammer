@@ -269,10 +269,14 @@ pub struct SculptUi {
     pub pair: Option<(String, String, Option<String>)>,
     /// «Красить»: the texture of the palette in hand (path under materials/); None paints with the two chips.
     pub swatch: Option<String>,
+    /// Specific source material of the swatch in hand when chosen from «Другая…» (disambiguates shared albedos).
+    pub swatch_mat: Option<String>,
     /// Hard edge: full strength up to the rim instead of fading out.
     pub hard: bool,
     /// The palette: (texture, name), filled when the paint brush is first used.
     pub swatches: Vec<(String, String)>,
+    /// Source material parallel to `swatches` (`Some` for entries added via «Другая…»).
+    pub swatch_mats: Vec<Option<String>>,
     /// Those of them some blend of the map has: what «Авто-краска» and «Тропа» offer, as they make no blends.
     pub paired: Vec<(String, String)>,
     /// Both textures of a face show and the swatch is neither: (first, second), until the owner answers.
@@ -337,8 +341,10 @@ impl Default for SculptUi {
             paint_second: true,
             pair: None,
             swatch: None,
+            swatch_mat: None,
             hard: false,
             swatches: Vec::new(),
+            swatch_mats: Vec::new(),
             paired: Vec::new(),
             ask: None,
             ask_rim: Vec::new(),
@@ -661,6 +667,7 @@ fn eyedrop(world: &mut World, i: usize, c: V3) {
     let mut u = world.resource_mut::<UiState>();
     if let Some(t) = tex {
         u.terrain.swatch = Some(t);
+        u.terrain.swatch_mat = None;
         u.terrain.ask = None;
     }
 }
@@ -701,11 +708,21 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         (amount, tint, std::mem::take(&mut st.allow), st.allow_of)
     };
     let mut stopped = false;
-    let pairs: Vec<crate::paint::Pair> = if paint {
+    let (pairs, extras, vfs, own_dir) = if paint {
         crate::paint::build(world);
-        world.resource::<crate::paint::Palette>().pairs.clone()
+        let p = world.resource::<crate::paint::Palette>();
+        let (pairs, extras) = (p.pairs.clone(), p.extras.clone());
+        let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+        let own_dir = crate::groundsel::map_own_dir(world, "").ok().map(|(_, d)| d);
+        (pairs, extras, vfs, own_dir)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new(), None, None)
+    };
+    let same_slot = |pair: &crate::paint::Pair, second: bool| -> bool {
+        match (ui.swatch_mat.as_deref(), vfs.as_deref()) {
+            (Some(sm), Some(v)) => crate::paint::slot_matches_material(v, pair, second, sm, &pairs, &extras, own_dir.as_deref()),
+            _ => true,
+        }
     };
     let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
     let mut ask: Option<(String, String)> = None;
@@ -793,7 +810,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 (Some(sw), true) => match paint_to.get(&pi) {
                     Some(to) => *to,
                     None => {
-                        let to = match crate::paint::plan(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
+                        let to = match crate::paint::plan_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
                             crate::paint::Plan::Alpha(to) => Some(to),
                             crate::paint::Plan::Swap { mat, flip, to } => {
                                 p.material = mat;
@@ -810,7 +827,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                                 ask.get_or_insert((a, b));
                                 None
                             }
-                            crate::paint::Plan::No(why) => match crate::paint::needs_blend(&pairs, &p.material, &p.alpha, sw, &ui.allow) {
+                            crate::paint::Plan::No(why) => match crate::paint::needs_blend_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
                                 // the blend is made after this dab; the face is planned again on the next one
                                 Some(keep) if !no_blend.contains(&(keep.clone(), sw.clone())) => {
                                     make.insert((keep, sw.clone()));
@@ -943,14 +960,17 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         world.resource_mut::<UiState>().terrain.wheel_said = Some((format!("Здесь предел одного нажатия. Отпустите кнопку и нажмите снова, чтобы {more}"), Instant::now()));
     }
     for (keep, with) in make {
-        if let Err(e) = crate::paint::make_blend(world, &keep, &with) {
+        if let Err(e) = crate::paint::make_blend_from(world, &keep, None, &with, ui.swatch_mat.as_deref()) {
             world.resource_mut::<Stroke>().no_blend.insert((keep, with));
             note = Some(e);
         }
     }
+    let stroke_id = world.resource::<Stroke>().id;
     for m in check_blends {
         world.resource_mut::<Stroke>().checked_blends.insert(m.clone());
-        crate::paint::refresh_blend(world, &m);
+        if let Some(new_m) = crate::paint::refresh_blend_with_stroke(world, &m, stroke_id, "Рельеф") {
+            world.resource_mut::<Stroke>().checked_blends.insert(crate::vfs::normalize(&new_m));
+        }
     }
     if paint && ui.swatch.is_some() {
         let mut u = world.resource_mut::<UiState>();

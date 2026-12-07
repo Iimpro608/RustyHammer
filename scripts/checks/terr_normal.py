@@ -5,7 +5,7 @@ blend, the colour texture, its normal map and the flat map (if used) into the BS
 colour-only text is brought up to date on the next paint stroke and before a build.
 
     python -I scripts/checks/terr_normal.py   (WF_EXE, RH_ASSETS_SB, WF_SCALE, RH_LAYOUT=full)"""
-import glob, os, re, shutil, sys, time
+import glob, math, os, re, shutil, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from assetslib import *  # noqa
@@ -18,6 +18,54 @@ for d in ('/packs', '/out', '/autosave', '/maps', '/lad', '/files'):
     shutil.rmtree(W + d, ignore_errors=True)
 os.makedirs(MAPS, exist_ok=True)
 pic = png(f'{FILES}/redtile.png', 128, 128, brick)
+
+
+def height_pattern(x, y):
+    """Smooth repeating wave + brick ridge pattern in 0..255 with clear slopes in X and Y."""
+    v = 0.5 + 0.35 * math.sin(2.0 * math.pi * y / 64.0) + 0.15 * math.cos(2.0 * math.pi * x / 64.0)
+    return max(0, min(255, round(v * 255.0)))
+
+
+def normal_from_height(x, y, w, h, opengl, strength=2.4):
+    """Tangent-space normal from height_pattern: for OpenGL (+Y up), green > 128 where the surface faces up."""
+    hx0 = height_pattern((x - 1) % w, y) / 255.0
+    hx1 = height_pattern((x + 1) % w, y) / 255.0
+    hy0 = height_pattern(x, (y - 1) % h) / 255.0
+    hy1 = height_pattern(x, (y + 1) % h) / 255.0
+    dhdx = (hx1 - hx0) * 0.5 * strength
+    dhdy = (hy1 - hy0) * 0.5 * strength
+    nx = -dhdx
+    ny = dhdy if opengl else -dhdy
+    nz = 1.0
+    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+    enc = lambda c: max(0, min(255, round((c / ln * 0.5 + 0.5) * 255.0)))
+    return (enc(nx), enc(ny), enc(nz))
+
+
+def rough_grad(x, y):
+    v = max(0, min(255, round(30 + 190 * x / 127.0)))
+    return (v, v, v)
+
+
+def ao_brick(x, y):
+    row = y // 24
+    off = 24 if row % 2 else 0
+    mortar = y % 24 < 3 or (x + off) % 48 < 3
+    v = 135 if mortar else 245
+    return (v, v, v)
+
+
+def disp_px(x, y):
+    v = height_pattern(x, y)
+    return (v, v, v)
+
+
+SET1 = f'{FILES}/set1'
+wall_diff = png(f'{SET1}/wallset_diff.png', 128, 128, dirt)
+wall_nor = png(f'{SET1}/wallset_nor_gl.png', 128, 128, lambda x, y: normal_from_height(x, y, 128, 128, True))
+wall_rough = png(f'{SET1}/wallset_rough.png', 128, 128, rough_grad)
+wall_ao = png(f'{SET1}/wallset_ao.png', 128, 128, ao_brick)
+wall_disp = png(f'{SET1}/wallset_disp.png', 128, 128, disp_px)
 
 
 def until(what, pred, timeout=30):
@@ -67,7 +115,7 @@ def made(ed, stem):
     d = mine_dir(ed)
     for v in sorted(glob.glob((d or '?') + f'/materials/**/{stem}*.vmt', recursive=True)):
         m = v.replace('\\', '/').split('/materials/', 1)[1][:-4]
-        if not m.endswith(('_beneath', '_normal', '_b', '_pbr')):
+        if not m.endswith(('_beneath', '_normal', '_normalh', '_mrao', '_pbr', '_b')):
             return m
     return None
 
@@ -306,6 +354,7 @@ try:
         own_dir = blend.lower().split('/')[0]
         b2 = re.search(r'"\$basetexture2" "([^"]+)"', text)
         check('worldvertextransition' in text.lower() and b2 and b2.group(1).lower() == tex.lower(), f'it is a two-texture blend with the own texture: {text.split()[0]} {b2 and b2.group(1)}')
+        check('$ssbump' not in saved_text.lower(), 'stock blend writes no $ssbump key')
         check('>=dx120' not in saved_text.lower() and not os.path.exists(vmt_path[:-4] + '_pbr.vmt'), 'non-PBR blend writes no >=DX120 block and no _pbr companion')
         kv = vmt_kv(saved_text)
         base1, base2 = kv.get('$basetexture', '').lower(), kv.get('$basetexture2', '').lower()
@@ -481,11 +530,162 @@ try:
         bsp2 = (job2.get('finished') or {}).get('out')
         if bsp2 and os.path.isfile(bsp2):
             pak2 = bsp_pak_names(bsp2)
+            bl = f'materials/{blend.lower()}.vmt'
+            check(bl in pak2, f'refreshed blend packed into second BSP: {bl}')
+            check(pak2.get(bl) == open(vmt_path, 'rb').read(), 'packed blend bytes in second BSP equal refreshed disk bytes')
             check(f'materials/{own_normal}.vtf' in pak2, 'refreshed blend normal .vtf packed into second BSP')
             if flat_used:
                 check(f'materials/{flat_rel}.vtf' in pak2, 'refreshed blend flat normal .vtf packed into second BSP')
         else:
             check(False, f'no second BSP: {bsp2}')
+
+        # --- Stage 2: own texture from a set of maps -> stock blend + PBR_Brush companion + all files packed
+        ed.wait_rect('job:close')
+        ed.click('job:close', frames=6)
+        until('second build window closed', lambda: ed.rect('job:close') is None and not ed.call(cmd='compile', op='status').get('job'), 10)
+        ed.settle(6)
+
+        ed.inp({'move': [640, 400]}, {'drag_file': wall_diff}, frames=2)
+        ed.inp({'drop': wall_diff}, frames=8)
+        c2 = until('set texture card', lambda: (ed.call(cmd='assets', op='state').get('cards') or [None])[0], 20)
+        check(bool(c2 and c2.get('set')), f'set card detected sibling maps: {c2 and c2.get("set")}')
+        if c2:
+            ed.call(cmd='assets', op='card', id=c2['id'], title='wallset', usage='wall')
+            ed.click('card:create', frames=8)
+        own2 = until('set own texture made', lambda: made(ed, 'wallset'), 90)
+        until('asset worker idle after set', lambda: ed.call(cmd='assets', op='state').get('busy', 0) == 0, 30)
+        check(bool(own2), f'own texture from set made: {own2}')
+        pack_dir2 = mine_dir(ed)
+        own2_normal = f'{own2}_normal'.lower()
+        own2_normalh = f'{own2}_normalh'.lower()
+        own2_mrao = f'{own2}_mrao'.lower()
+        check(os.path.isfile(f'{pack_dir2}/materials/{own2}_pbr.vmt'), f'set texture has _pbr.vmt: {own2}_pbr')
+        check(os.path.isfile(f'{pack_dir2}/materials/{own2_normal}.vtf'), f'set texture has stock normal: {own2_normal}')
+        check(os.path.isfile(f'{pack_dir2}/materials/{own2_normalh}.vtf'), f'set texture has height normal: {own2_normalh}')
+        check(os.path.isfile(f'{pack_dir2}/materials/{own2_mrao}.vtf'), f'set texture has MRAO: {own2_mrao}')
+        ed.call(cmd='brush', op='clear')
+        ed.call(cmd='face', op='clear')
+        ed.key('Escape', frames=4)
+
+        open_paint(ed)
+        ed.call(cmd='camera', pos=[0, 0, z0 + 2600], ang=[89.9, 90])
+        ed.settle(12)
+        before_tiles2 = [s[0] for s in tt(ed).get('swatches') or []]
+        win_h = 800 / scale
+        r = ed.wait_rect('paint:other')
+        for _ in range(40):
+            if r[1] <= win_h * 0.3:
+                break
+            ed.inp({'move': [(r[0] + r[2]) / 2, win_h * 0.3]}, {'wheel': -1}, frames=4)
+            r = ed.rect('paint:other') or r
+        ed.settle(6)
+        r = ed.rect('paint:other') or r
+        ed.click_at((r[0] + r[2]) / 2, r[1] + 20, frames=8)
+        ed.wait_rect('mat:search')
+        ed.click(f'mat:{own2}', frames=10)
+        tex2 = until('set texture in hand', lambda: tt(ed).get('swatch') if tt(ed).get('swatch') not in before_tiles2 else None, 15)
+        check(bool(tex2), f'set texture picked in paint palette: {tex2}')
+
+        v = ed.view()
+        cx, cy = (v[0] + v[2]) / 2, (v[1] + v[3]) / 2
+
+        def at2(sx, sy):
+            for _ in range(5):
+                ed.inp({'move': [sx + 1, sy]}, {'sleep': 60}, {'move': [sx, sy]}, {'sleep': 120}, frames=4)
+                p = tt(ed).get('at')
+                if p is not None:
+                    return p
+                ed.settle(4)
+            raise RuntimeError('no ground under the cursor (stage 2)')
+        a0, ax, ay = at2(cx, cy), at2(cx + 80, cy), at2(cx, cy - 80)
+        m2 = [[(ax[0] - a0[0]) / 80, (ay[0] - a0[0]) / -80], [(ax[1] - a0[1]) / 80, (ay[1] - a0[1]) / -80]]
+        det2 = m2[0][0] * m2[1][1] - m2[0][1] * m2[1][0]
+
+        def scr2(p):
+            return [cx + (m2[1][1] * (p[0] - a0[0]) - m2[0][1] * (p[1] - a0[1])) / det2,
+                    cy + (-m2[1][0] * (p[0] - a0[0]) + m2[0][0] * (p[1] - a0[1])) / det2]
+
+        def ground2(s):
+            return [a0[0] + m2[0][0] * (s[0] - cx) + m2[0][1] * (s[1] - cy), a0[1] + m2[1][0] * (s[0] - cx) + m2[1][1] * (s[1] - cy)]
+        # paint on fresh grass well above Stage 1's stroke
+        ys2 = v[1] + 0.30 * (v[3] - v[1])
+        A2, B2 = ground2([cx - 0.35 * (cx - v[0]), ys2]), ground2([cx + 0.35 * (v[2] - cx), ys2])
+        Y2, X2, HALF2 = (A2[1] + B2[1]) / 2, (A2[0] + B2[0]) / 2, abs(B2[0] - A2[0]) / 2
+        undo2 = ed.call(cmd='status').get('undo', 0)
+        sa2, sb2 = scr2((X2 - HALF2, Y2)), scr2((X2 + HALF2, Y2))
+        n = 40
+        ed.inp({'move': sa2}, {'sleep': 120}, {'press': 'left'},
+               *[x for k in range(1, n + 1) for x in ({'move': [sa2[0] + (sb2[0] - sa2[0]) * k / n, sa2[1] + (sb2[1] - sa2[1]) * k / n]}, {'sleep': 30})],
+               {'release': 'left'}, {'sleep': 200}, frames=4)
+        until('stage 2 paint step', lambda: ed.call(cmd='status').get('undo', 0) > undo2, 10)
+        ed.shot('8_after_set_stroke')
+        save(ed)
+
+        vmts2 = [
+            p for p in glob.glob(folder + '/**/materials/rh_*/blend_*.vmt', recursive=True)
+            if not p.lower().endswith('_pbr.vmt') and os.path.normcase(p) != os.path.normcase(vmt_path)
+        ]
+        check(len(vmts2) == 1, f'one new blend written for set texture: {vmts2}')
+        if vmts2:
+            vmt2_path = vmts2[0]
+            saved2 = open(vmt2_path, encoding='utf-8', newline='').read()
+            blend2 = vmt2_path.replace('\\', '/').split('/materials/', 1)[1][:-4].upper()
+            own_dir2 = blend2.lower().split('/')[0]
+            pbr2_path = vmt2_path[:-4] + '_pbr.vmt'
+            pbr2_name = f'{blend2.lower()}_pbr'
+            kv2 = vmt_kv(saved2)
+            check('worldvertextransition' in saved2.lower(), 'set blend uses WorldVertexTransition')
+            check('$bumpmap' in kv2 and '$bumpmap2' in kv2, f'set stock blend carries both bumps: {kv2}')
+            check('$ssbump' not in saved2.lower(), 'set stock blend writes no $ssbump')
+            check('$mraotexture' not in saved2.lower(), 'set stock blend writes no $mraotexture')
+            check(
+                saved2.replace('\r\n', '\n').endswith(f'\t">=DX120"\n\t{{\n\t\t"$fallbackmaterial" "{pbr2_name}"\n\t}}\n}}\n'),
+                f'set stock blend ends with >=DX120 fallback to {pbr2_name}',
+            )
+            check(os.path.isfile(pbr2_path), f'companion _pbr.vmt exists on disk: {pbr2_path}')
+            if os.path.isfile(pbr2_path):
+                pbr2_text = open(pbr2_path, encoding='utf-8', newline='').read()
+                pbr2_sh, pbr2_kv = vmt_parse(pbr2_text)
+                check(pbr2_sh == 'pbr_brush', f'companion uses PBR_Brush: {pbr2_sh}')
+                check('$basetexture2' in pbr2_kv and '$bumpmap2' in pbr2_kv, f'companion has blend keys: {pbr2_kv}')
+                mraos = {pbr2_kv.get('$mraotexture', '').lower(), pbr2_kv.get('$mraotexture2', '').lower()}
+                bumps = {pbr2_kv.get('$bumpmap', '').lower(), pbr2_kv.get('$bumpmap2', '').lower()}
+                check(own2_mrao in mraos and 'dev/default_mrao' in mraos, f'companion names MRAO and default_mrao: {mraos}')
+                check(own2_normalh in bumps, f'companion names height normal ({own2_normalh}): {bumps}')
+                check('$parallax' not in pbr2_text.lower(), 'blend companion omits $parallax')
+
+            # third draft build: verify set blend, companion, colour, stock normal, PBR normalh, MRAO and flat normal pack into BSP
+            tiles_b = [x for x in ed.rects() if 'Собрать' in x]
+            ed.inp({'key': 'F9'}, frames=2) if not tiles_b else ed.click(tiles_b[0], frames=6)
+            ed.wait_rect('build:go')
+            if ed.rect('build:mode:draft'):
+                ed.click('build:mode:draft')
+            ed.click('build:go', frames=6)
+            job3 = {}
+            t0 = time.time()
+            while time.time() - t0 < 900:
+                job3 = ed.call(cmd='compile', op='status').get('job') or {}
+                if job3 and not job3.get('running'):
+                    break
+                time.sleep(1)
+            check(job3.get('exit') == 0, f'third draft build (set blend) succeeded: exit {job3.get("exit")} {job3.get("error")}')
+            bsp3 = (job3.get('finished') or {}).get('out')
+            if bsp3 and os.path.isfile(bsp3):
+                pak3 = bsp_pak_names(bsp3)
+                bl2 = f'materials/{blend2.lower()}.vmt'
+                pbr2_rel = f'materials/{pbr2_name}.vmt'
+                check(bl2 in pak3 and pak3[bl2] == open(vmt2_path, 'rb').read(), f'BSP packs set blend with exact disk bytes: {bl2}')
+                check(pbr2_rel in pak3 and pak3[pbr2_rel] == open(pbr2_path, 'rb').read(), f'BSP packs companion _pbr.vmt with exact disk bytes: {pbr2_rel}')
+                check(f'materials/{tex2.lower()}.vtf' in pak3, f'BSP packs set colour texture: materials/{tex2.lower()}.vtf')
+                check(f'materials/{own2_normal}.vtf' in pak3, f'BSP packs set stock normal: materials/{own2_normal}.vtf')
+                check(f'materials/{own2_normalh}.vtf' in pak3, f'BSP packs set height normal: materials/{own2_normalh}.vtf')
+                check(f'materials/{own2_mrao}.vtf' in pak3, f'BSP packs set MRAO: materials/{own2_mrao}.vtf')
+                flat2 = f'{own_dir2}/flat_normal'
+                if flat2 in (kv2.get('$bumpmap', '').lower(), kv2.get('$bumpmap2', '').lower()):
+                    check(f'materials/{flat2}.vtf' in pak3, f'BSP packs flat normal for set blend: materials/{flat2}.vtf')
+                check(blend2.lower() in bsp_texdata_names(bsp3), 'compiled ground uses the set blend')
+            else:
+                check(False, f'no third BSP: {bsp3}')
 finally:
     ed.stop()
 finish()

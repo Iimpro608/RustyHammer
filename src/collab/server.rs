@@ -35,6 +35,8 @@ pub const COLORS: [[u8; 3]; 10] = [
 const HELLO_TIME: Duration = Duration::from_secs(10);
 /// Every side pings this often; one silent for `QUIET` is gone.
 const PING_EVERY: Duration = Duration::from_secs(5);
+/// The longest an autosave that is due waits for a moment without changes.
+const QUIET_WAIT_MAX: Duration = Duration::from_secs(30);
 const QUIET: Duration = Duration::from_secs(30);
 /// Wrong codes from one address before it waits a minute.
 const MAX_WRONG: u32 = 5;
@@ -659,7 +661,7 @@ impl Core {
                     doc.set_aside(k, t.clone());
                 }
             }
-            if e.seq != seq + 1 || check(&doc, &e.items).is_err() || apply(&mut doc, &e.items).is_err() {
+            if e.seq != seq + 1 || check(&doc, &e.items, false).is_err() || apply(&mut doc, &e.items).is_err() {
                 let kept = dir.join(format!("journal.{}.broken", crate::doc::chrono_stamp()));
                 let _ = std::fs::copy(&journal_path, &kept);
                 notes.push(format!("Журнал не сходится с картой с изменения {}; он отложен в {}", e.seq, kept.display()));
@@ -839,8 +841,9 @@ impl Core {
             }
         }
         let saved = self.state.saved.as_ref().map_or(0, |s| s.seq);
-        // a moment of quiet first, so a save does not land in the middle of someone's drag
-        if self.seq != saved && self.last_save.elapsed() >= self.opts.autosave && self.last_change.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+        // a moment of quiet first, so a save does not land in the middle of someone's drag; but not forever: ground
+        // strokes held on and on would never leave one
+        if self.seq != saved && save_due(self.opts.autosave, self.last_save.elapsed(), self.last_change.map(|t| t.elapsed())) {
             self.save_now("автосохранение");
         }
     }
@@ -1060,7 +1063,7 @@ impl Core {
             }
             (ToServer::Admin { act }, Some(p)) => self.on_admin(id, &p, act),
             (ToServer::Facts { keys }, Some(_)) => {
-                let facts = keys.into_iter().take(proto::MAX_ITEMS).map(|key| Fact { state: self.doc.net_state(&key), key }).collect();
+                let facts = keys.into_iter().take(proto::MAX_ITEMS).map(|key| key.whole()).map(|key| Fact { state: self.doc.net_state(&key), key }).collect();
                 self.send(id, &ToClient::Facts { facts });
             }
             (ToServer::Offer { files, .. }, Some(_)) if !role.can_edit() => {
@@ -1347,7 +1350,7 @@ impl Core {
     fn on_op(&mut self, id: u32, p: Peer, op: u64, items: Vec<Item>, base: u64) {
         let session = self.conns[&id].session.clone().unwrap_or_default();
         let max_op = self.state.sessions.get(&session).map_or(0, |s| s.max_op);
-        let facts = |doc: &Doc, items: &[Item]| items.iter().map(|i| Fact { key: i.key.clone(), state: doc.net_state(&i.key) }).collect::<Vec<_>>();
+        let facts = |doc: &Doc, items: &[Item]| items.iter().map(|i| Fact { key: i.key.whole(), state: doc.net_state(&i.key.whole()) }).collect::<Vec<_>>();
         if op <= max_op {
             // sent again after a reconnect: it is either in the history or it was refused before
             if let Some((e, _)) = self.log.iter().find(|(e, _)| e.session == session && e.op == op) {
@@ -1367,7 +1370,24 @@ impl Core {
             return self.send(id, &ToClient::Reject { op, why, text, facts: f });
         }
         let user = if p.user.is_empty() { p.name.clone() } else { p.user.clone() };
-        if let Err((why, text)) = self.commit(Some((id, &p)), &session, op, items.clone(), user, None) {
+        let mine = match self.own_numbers(&items) {
+            Ok(m) => m,
+            Err((why, text)) => {
+                let f = facts(&self.doc, &items);
+                if let Some(rec) = self.state.sessions.get_mut(&session) {
+                    rec.max_op = rec.max_op.max(op);
+                }
+                return self.send(id, &ToClient::Reject { op, why, text, facts: f });
+            }
+        };
+        if mine.is_empty() {
+            // every number it sends is there already: nothing to keep, the sender is answered as taken
+            if let Some(rec) = self.state.sessions.get_mut(&session) {
+                rec.max_op = rec.max_op.max(op);
+            }
+            return self.send(id, &ToClient::Ack { op, seq: self.seq });
+        }
+        if let Err((why, text)) = self.commit(Some((id, &p)), &session, op, mine, user, None) {
             let f = facts(&self.doc, &items);
             self.send(id, &ToClient::Reject { op, why, text, facts: f });
         }
@@ -1497,7 +1517,7 @@ impl Core {
         for l in plan {
             let back: Vec<Item> = l.items.iter().map(|i| Item { key: i.key.clone(), before: i.after.clone(), after: i.before.clone() }).collect();
             let held = back.iter().any(|i| i.key.held_id().is_some_and(|k| self.holds.contains_key(&k)));
-            let fits = check(&self.doc, &back).is_ok() && back.iter().all(|i| valid_state(&i.key, &i.after).is_ok()) && self.judge_inner_ids(&all, &back).is_ok() && !self.ids_taken_since(&back);
+            let fits = check(&self.doc, &back, true).is_ok() && back.iter().all(|i| valid_state(&i.key, &i.after).is_ok()) && self.judge_inner_ids(&all, &back).is_ok() && !self.ids_taken_since(&back);
             if held || !fits {
                 skipped += 1;
                 continue;
@@ -1693,7 +1713,7 @@ impl Core {
     }
 
     fn facts_of(&self, items: &[Item]) -> Vec<Fact> {
-        items.iter().map(|i| Fact { key: i.key.clone(), state: self.doc.net_state(&i.key) }).collect()
+        items.iter().map(|i| Fact { key: i.key.whole(), state: self.doc.net_state(&i.key.whole()) }).collect()
     }
 
     /// Puts a judged change in: the document, the journal (before anyone hears of it), the history, then
@@ -1706,6 +1726,7 @@ impl Core {
                 _ => None,
             })
             .collect();
+        let was = states_of(&self.doc, &items);
         if let Err(e) = apply(&mut self.doc, &items) {
             return Err(("bad".into(), format!("Изменение не применилось: {e}")));
         }
@@ -1720,10 +1741,7 @@ impl Core {
             // not in the journal, not accepted: a restart would not know it
             log_line(&self.dir, &format!("журнал не записан: {e}"));
             self.seq -= 1;
-            let back: Vec<Item> = entry.items.iter().map(|i| Item { key: i.key.clone(), before: i.after.clone(), after: i.before.clone() }).collect();
-            if let Err(e2) = apply(&mut self.doc, &back) {
-                log_line(&self.dir, &format!("изменение не снято после ошибки журнала: {e2}"));
-            }
+            take_back(&mut self.doc, was);
             return Err(("disk".into(), format!("Сервер не смог записать изменение на диск: {e}")));
         }
         self.journal_dirty = !durable;
@@ -1790,6 +1808,27 @@ impl Core {
         self.update_status();
         Ok(seq)
     }
+    /// Ground numbers as a change of the server's own text: what it has at those places before, what goes there
+    /// after. The sender's `before` was read from its own copy and says nothing the journal or a take-back may
+    /// trust.
+    fn own_numbers(&self, items: &[Item]) -> Result<Vec<Item>, (String, String)> {
+        let mut out = Vec::new();
+        for it in items {
+            match (&it.key, &it.after) {
+                (NetKey::Ground(s), NetState::Ground(Some(c))) => {
+                    let text = self.doc.solid(*s).ok_or_else(|| ("stale".to_string(), "Этого куска земли уже нет".to_string()))?;
+                    let (b, a) = crate::doc::ground::against(text, c).map_err(|e| ("bad".to_string(), e))?;
+                    // numbers already there change nothing and go nowhere
+                    if !a.is_empty() {
+                        out.push(Item { key: it.key.clone(), before: NetState::Ground(Some(b)), after: NetState::Ground(Some(a)) });
+                    }
+                }
+                _ => out.push(it.clone()),
+            }
+        }
+        Ok(out)
+    }
+
     /// Whether a change may go in: nobody else holds what it touches, the sender saw the current state of
     /// every thing, and new things take ids of the sender's ranges (or ids that existed before).
     fn judge(&self, peer: u32, session: &str, base: u64, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
@@ -1800,6 +1839,25 @@ impl Core {
         for it in items {
             if !seen.insert(&it.key) || !it.before.fits(&it.key) || !it.after.fits(&it.key) {
                 return Err(("bad".into(), "Изменение составлено с ошибкой".into()));
+            }
+            // ground: the numbers of the last stroke taken win, whoever holds the piece or changed other numbers
+            // of it meanwhile; only a brush moved or rebuilt since refuses them
+            let twin = match it.key {
+                NetKey::Ground(s) => Some(NetKey::Solid(s)),
+                NetKey::Solid(s) => Some(NetKey::Ground(s)),
+                _ => None,
+            };
+            if twin.is_some_and(|k| seen.contains(&k)) {
+                return Err(("bad".into(), "Изменение составлено с ошибкой".into()));
+            }
+            if let (NetKey::Ground(s), NetState::Ground(Some(c))) = (&it.key, &it.after) {
+                match self.doc.solid(*s) {
+                    Some(t) if crate::doc::ground::frame(t) == c.frame => {}
+                    Some(_) => return Err(("stale".into(), "Этот кусок земли уже передвинули или перестроили".into())),
+                    None => return Err(("stale".into(), "Этого куска земли уже нет".into())),
+                }
+                valid_state(&it.key, &it.after).map_err(|e| ("bad".to_string(), e))?;
+                continue;
             }
             if let Some(i) = it.key.held_id() {
                 if let Some(h) = self.holds.get(&i).filter(|h| **h != peer) {
@@ -1845,7 +1903,7 @@ impl Core {
     /// have gone to a side of a block, or a side's id to a new thing.
     fn ids_taken_since(&self, items: &[Item]) -> bool {
         items.iter().any(|it| {
-            let own = it.key.held_id().is_some_and(|k| self.inner.get(&k).is_some_and(|o| !matches!(it.key, NetKey::Solid(s) if s == *o)));
+            let own = it.key.held_id().is_some_and(|k| self.inner.get(&k).is_some_and(|o| !matches!(it.key, NetKey::Solid(s) | NetKey::Ground(s) if s == *o)));
             let sides = match (&it.key, &it.after) {
                 (NetKey::Solid(s), NetState::Solid(Some(t), _)) => {
                     let had: HashSet<u64> = self.doc.solid(*s).map(crate::doc::text_ids).unwrap_or_default().into_iter().collect();
@@ -2039,6 +2097,10 @@ pub fn valid_state(key: &NetKey, st: &NetState) -> Result<(), String> {
             _ => Ok(()),
         },
         NetState::Cordons(Some(t)) => text_numbers_ok(t),
+        NetState::Ground(Some(c)) => {
+            crate::doc::ground::check(c)?;
+            c.sides.iter().flat_map(|s| s.axes.iter()).try_for_each(|(k, v)| numbers_ok(k, v))
+        }
         _ => Ok(()),
     }
 }
@@ -2112,9 +2174,21 @@ fn valid_shape(key: &NetKey, st: &NetState) -> Result<(), String> {
     }
 }
 
-/// Whether every item's `before` is the document's current state.
-pub fn check(doc: &Doc, items: &[Item]) -> Result<(), String> {
+/// Whether an autosave is due `since_save` after the last one, `since_change` after the last change.
+fn save_due(every: Duration, since_save: Duration, since_change: Option<Duration>) -> bool {
+    since_save >= every && (since_change.is_none_or(|t| t >= Duration::from_secs(2)) || since_save >= every + QUIET_WAIT_MAX)
+}
+
+/// Whether every item's `before` is the document's current state. Ground numbers: with `exact` those numbers are
+/// still there; without, only the brush is of the same make-up (a stroke was taken over others' numbers on the spot).
+pub fn check(doc: &Doc, items: &[Item], exact: bool) -> Result<(), String> {
     for it in items {
+        if let (NetKey::Ground(id), NetState::Ground(Some(c))) = (&it.key, &it.before) {
+            if !doc.solid(*id).is_some_and(|t| if exact { crate::doc::ground::holds(t, c) } else { crate::doc::ground::frame(t) == c.frame }) {
+                return Err(format!("{:?}", it.key));
+            }
+            continue;
+        }
         if !doc.net_state(&it.key).same(&it.before) {
             return Err(format!("{:?}", it.key));
         }
@@ -2127,28 +2201,40 @@ pub fn check(doc: &Doc, items: &[Item]) -> Result<(), String> {
 pub fn apply(doc: &mut Doc, items: &[Item]) -> Result<Vec<u64>, String> {
     let mut order: Vec<&Item> = items.iter().collect();
     order.sort_by_key(|i| match i.key {
-        NetKey::Solid(_) => 0,
+        NetKey::Solid(_) | NetKey::Ground(_) => 0,
         NetKey::Ent(_) => 1,
         NetKey::Head(_) => 2,
         NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => 3,
     });
-    let mut done: Vec<&Item> = Vec::new();
+    // what each thing was: ground numbers are taken back by the brush's whole text, not by a `before` of numbers
+    let mut done: Vec<(NetKey, NetState)> = Vec::new();
     let mut touched = Vec::new();
     for it in order {
+        let was = (it.key.whole(), doc.net_state(&it.key.whole()));
         match doc.apply_net(&it.key, &it.after) {
             Ok(t) => {
                 touched.extend(t);
-                done.push(it);
+                done.push(was);
             }
             Err(e) => {
-                for d in done.iter().rev() {
-                    let _ = doc.apply_net(&d.key, &d.before);
-                }
+                take_back(doc, done);
                 return Err(e);
             }
         }
     }
     Ok(touched)
+}
+
+/// Puts things back as [`apply`] found them, newest first.
+pub fn take_back(doc: &mut Doc, was: Vec<(NetKey, NetState)>) {
+    for (k, st) in was.into_iter().rev() {
+        let _ = doc.apply_net(&k, &st);
+    }
+}
+
+/// The states of the things `items` touch, as [`take_back`] wants them.
+pub fn states_of(doc: &Doc, items: &[Item]) -> Vec<(NetKey, NetState)> {
+    items.iter().map(|it| (it.key.whole(), doc.net_state(&it.key.whole()))).collect()
 }
 
 #[cfg(test)]
@@ -2190,6 +2276,172 @@ mod tests {
         let bad_solid = vec![Item { key: NetKey::Solid(13), before: NetState::Solid(None, crate::doc::SolidOwner::World), after: NetState::Solid(Some("solid\n{\n\"id\" \"13\"\n".into()), crate::doc::SolidOwner::World) }];
         assert_eq!(core.judge(1, "s", 0, &[[10, 20]], &bad_solid).unwrap_err().0, "bad");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ground_numbers_of_two_people_both_go_in_and_survive_a_restart() {
+        let solid = "\tsolid\n\t{\n\t\t\"id\" \"7\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(0 0 0) (0 64 0) (64 64 0)\"\n\t\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"power\" \"2\"\n\t\t\t\tdistances\n\t\t\t\t{\n\t\t\t\t\t\"row0\" \"0 0 0 0 0\"\n\t\t\t\t\t\"row1\" \"0 0 0 0 0\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n";
+        let map_text = MAP.replace("\t\"skyname\" \"sky_day01_01\"\n}", &format!("\t\"skyname\" \"sky_day01_01\"\n{solid}}}"));
+        let dir = std::env::temp_dir().join(format!("rh_ground_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, &map_text).unwrap();
+        let mut core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        let text = core.doc.solid(7).unwrap().to_string();
+        let stroke = |from: &str, to: &str| {
+            let (b, a) = crate::doc::ground::diff(&text, &text.replacen(from, to, 1)).unwrap();
+            vec![Item { key: NetKey::Ground(7), before: NetState::Ground(Some(b)), after: NetState::Ground(Some(a)) }]
+        };
+        // both made over the same text; the second is not stale for the first
+        let a = stroke("\"row0\" \"0 0 0 0 0\"", "\"row0\" \"9 0 0 0 0\"");
+        let b = stroke("\"row1\" \"0 0 0 0 0\"", "\"row1\" \"0 0 0 0 5\"");
+        for (s, items) in [("sa", a.clone()), ("sb", b)] {
+            core.judge(1, s, 0, &[], &items).unwrap();
+            core.commit(None, s, 1, items, s.into(), None).unwrap();
+        }
+        let now = core.doc.solid(7).unwrap().to_string();
+        assert!(now.contains("\"row0\" \"9 0 0 0 0\"") && now.contains("\"row1\" \"0 0 0 0 5\""), "{now}");
+        // the same spot again: the last one taken wins
+        let a2 = stroke("\"row0\" \"0 0 0 0 0\"", "\"row0\" \"4 0 0 0 0\"");
+        core.judge(1, "sb", 0, &[], &a2).unwrap();
+        core.commit(None, "sb", 2, a2, "sb".into(), None).unwrap();
+        assert!(core.doc.solid(7).unwrap().contains("\"row0\" \"4 0 0 0 0\""));
+        // the brush moved since: its numbers no longer fit
+        let moved = vec![Item {
+            key: NetKey::Solid(7),
+            before: core.doc.net_state(&NetKey::Solid(7)),
+            after: NetState::Solid(Some(core.doc.solid(7).unwrap().replace("(0 0 0) (0 64 0) (64 64 0)", "(8 0 0) (8 64 0) (72 64 0)")), crate::doc::SolidOwner::World),
+        }];
+        core.judge(1, "sa", 0, &[], &moved).unwrap();
+        core.commit(None, "sa", 2, moved, "sa".into(), None).unwrap();
+        assert_eq!(core.judge(1, "sa", 0, &[], &a).unwrap_err().0, "stale");
+        // a brush and its ground numbers in one change is no change an editor makes
+        let cur = core.doc.solid(7).unwrap().to_string();
+        let (cb, ca) = crate::doc::ground::diff(&cur, &cur.replacen("\"row1\" \"0 0 0 0 5\"", "\"row1\" \"1 0 0 0 5\"", 1)).unwrap();
+        let fresh = Item { key: NetKey::Ground(7), before: NetState::Ground(Some(cb)), after: NetState::Ground(Some(ca)) };
+        assert!(core.judge(1, "sa", 0, &[], std::slice::from_ref(&fresh)).is_ok());
+        let both = vec![fresh, Item { key: NetKey::Solid(7), before: core.doc.net_state(&NetKey::Solid(7)), after: core.doc.net_state(&NetKey::Solid(7)) }];
+        assert_eq!(core.judge(1, "sa", 0, &[], &both).unwrap_err().0, "bad");
+        // the journal brings all of it back after a restart
+        let want = core.doc.solid(7).unwrap().to_string();
+        drop(core);
+        let core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        assert_eq!(core.doc.solid(7).unwrap(), want);
+        // facts for a ground change are its whole brush
+        assert_eq!(core.facts_of(&a)[0].key, NetKey::Solid(7));
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ground_map() -> String {
+        let solid = "\tsolid\n\t{\n\t\t\"id\" \"7\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(0 0 0) (0 64 0) (64 64 0)\"\n\t\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"power\" \"2\"\n\t\t\t\tdistances\n\t\t\t\t{\n\t\t\t\t\t\"row0\" \"0 0 0 0 0\"\n\t\t\t\t\t\"row1\" \"0 0 0 0 0\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n";
+        MAP.replace("\t\"skyname\" \"sky_day01_01\"\n}", &format!("\t\"skyname\" \"sky_day01_01\"\n{solid}}}"))
+    }
+
+    fn cells(text: &str, from: &str, to: &str) -> (crate::doc::ground::Cells, crate::doc::ground::Cells) {
+        crate::doc::ground::diff(text, &text.replacen(from, to, 1)).unwrap()
+    }
+
+    #[test]
+    fn the_server_keeps_its_own_before_of_ground_numbers() {
+        let dir = std::env::temp_dir().join(format!("rh_gbefore_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, ground_map()).unwrap();
+        let mut core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        let text = core.doc.solid(7).unwrap().to_string();
+        // a before that names another brush make-up and carries text that would break the map if written back
+        let (_, a) = cells(&text, "\"row0\" \"0 0 0 0 0\"", "\"row0\" \"3 0 0 0 0\"");
+        let mut lie = a.clone();
+        lie.frame = "ffffffffffffffff".into();
+        lie.sides[0].rows.get_mut("distances").unwrap()[0].2 = "1\" }".into();
+        let items = vec![Item { key: NetKey::Ground(7), before: NetState::Ground(Some(lie)), after: NetState::Ground(Some(a)) }];
+        core.judge(1, "sa", 0, &[], &items).unwrap();
+        let mine = core.own_numbers(&items).unwrap();
+        let NetState::Ground(Some(b)) = &mine[0].before else { panic!() };
+        assert_eq!(b.frame, crate::doc::ground::frame(&text));
+        assert_eq!(b.sides[0].rows["distances"], vec![(0, 0, "0".to_string())]);
+        core.commit(None, "sa", 1, mine, "sa".into(), None).unwrap();
+        let want = core.doc.solid(7).unwrap().to_string();
+        drop(core);
+        // the journal reads back whole: nothing set aside as broken, the number is there
+        let core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        assert_eq!(core.doc.solid(7).unwrap(), want);
+        assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".broken")));
+        // numbers already there are no change
+        let (_, same) = cells(&want, "\"row1\" \"0 0 0 0 0\"", "\"row1\" \"0 0 0 0 0\"");
+        let again = vec![Item { key: NetKey::Ground(7), before: NetState::Ground(Some(same.clone())), after: NetState::Ground(Some(same)) }];
+        assert!(core.own_numbers(&again).unwrap().is_empty());
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_change_takes_ground_back_by_the_brush_text() {
+        let mut doc = Doc::from_text("x.vmf".into(), ground_map()).unwrap();
+        let before = doc.render();
+        let text = doc.solid(7).unwrap().to_string();
+        let (mut b, a) = cells(&text, "\"row0\" \"0 0 0 0 0\"", "\"row0\" \"3 0 0 0 0\"");
+        b.sides[0].rows.get_mut("distances").unwrap()[0].2 = "1\" }".into();
+        let (_, mut nowhere) = cells(&text, "\"row1\" \"0 0 0 0 0\"", "\"row1\" \"0 0 0 0 4\"");
+        nowhere.sides[0].rows.get_mut("distances").unwrap()[0].0 = 9;
+        let items = vec![
+            Item { key: NetKey::Ground(7), before: NetState::Ground(Some(b)), after: NetState::Ground(Some(a)) },
+            Item { key: NetKey::Ent(12), before: NetState::Ent(None), after: NetState::Ent(Some(lamp("5 5 5"))) },
+            Item { key: NetKey::Solid(7), before: NetState::Solid(None, crate::doc::SolidOwner::World), after: NetState::Solid(Some("\tsolid\n\t{\n\t\t\"id\" \"99\"\n\t}\n".into()), crate::doc::SolidOwner::World) },
+        ];
+        // the twin item makes apply fail after the ground went in
+        assert!(apply(&mut doc, &items).is_err());
+        assert_eq!(doc.render(), before);
+        let bad = vec![Item { key: NetKey::Ground(7), before: NetState::Ground(None), after: NetState::Ground(Some(nowhere)) }];
+        assert!(apply(&mut doc, &bad).is_err());
+        assert_eq!(doc.render(), before);
+    }
+
+    #[test]
+    fn ground_with_broken_numbers_or_twice_the_same_place_is_refused() {
+        let doc = Doc::from_text("x.vmf".into(), ground_map()).unwrap();
+        let text = doc.solid(7).unwrap().to_string();
+        let (_, mut a) = cells(&text, "\"uaxis\" \"[1 0 0 0] 0.25\"", "\"uaxis\" \"[1 0 0 0] 0.5\"");
+        let ok = NetState::Ground(Some(a.clone()));
+        assert!(valid_state(&NetKey::Ground(7), &ok).is_ok());
+        a.sides[0].axes.insert("uaxis".into(), "[nan 0 0 0] 1e400".into());
+        assert!(valid_state(&NetKey::Ground(7), &NetState::Ground(Some(a.clone()))).is_err());
+        let (_, mut twice) = cells(&text, "\"row0\" \"0 0 0 0 0\"", "\"row0\" \"3 0 0 0 0\"");
+        let d = twice.sides[0].rows.get_mut("distances").unwrap();
+        d.push(d[0].clone());
+        assert!(valid_state(&NetKey::Ground(7), &NetState::Ground(Some(twice.clone()))).is_err());
+        twice.sides[0].rows.get_mut("distances").unwrap().clear();
+        assert!(valid_state(&NetKey::Ground(7), &NetState::Ground(Some(twice))).is_err());
+    }
+
+    #[test]
+    fn an_owner_can_take_back_ground() {
+        let dir = std::env::temp_dir().join(format!("rh_grevert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, ground_map()).unwrap();
+        let core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        let text = core.doc.solid(7).unwrap().to_string();
+        let (b, a) = cells(&text, "\"row0\" \"0 0 0 0 0\"", "\"row0\" \"3 0 0 0 0\"");
+        let back = vec![Item { key: NetKey::Ground(7), before: NetState::Ground(Some(a)), after: NetState::Ground(Some(b)) }];
+        // the brush's own id is no id taken by something else
+        assert!(!core.ids_taken_since(&back));
+        drop(core);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_waits_for_quiet_but_not_forever() {
+        let s = Duration::from_secs;
+        assert!(!save_due(s(60), s(30), None));
+        assert!(save_due(s(60), s(61), Some(s(3))));
+        assert!(!save_due(s(60), s(61), Some(s(1))));
+        // strokes sent every second never leave two quiet seconds
+        assert!(save_due(s(60), s(60) + QUIET_WAIT_MAX, Some(s(1))));
     }
 
     #[test]

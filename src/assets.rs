@@ -1,7 +1,8 @@
 //! GPU-side asset library: images, materials and models by content path, filled from [`AssetBatch`]es.
 //! Models not on the map yet are loaded on demand when they are placed or previewed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use bevy::camera::primitives::Aabb;
@@ -18,15 +19,30 @@ pub struct ModelRt {
     pub bvh: Arc<Bvh>,
 }
 
+/// Max relief/mask images uploaded to `Assets<Image>` per frame when applying a background relief load.
+const RELIEF_UPLOAD_BUDGET: usize = 8;
+
 struct ReliefJob {
     rx: Mutex<mpsc::Receiver<Vec<(String, Option<crate::texture::TexData>)>>>,
+    keys: Vec<String>,
     loose_keys: HashSet<String>,
+    started_gen: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PendingRelief {
+    key: String,
+    data: Option<crate::texture::TexData>,
+    loose: bool,
+    started_gen: u64,
 }
 
 #[derive(Resource)]
 pub struct Lib {
     pub vfs: Arc<Vfs>,
     pub tex: HashMap<String, Handle<Image>>,
+    /// Content signature of each cached texture, so reopening a map replaces changed files and skips unchanged ones.
+    tex_sig: HashMap<String, u64>,
     pub mats: HashMap<String, Handle<WfMaterial>>,
     pub models: HashMap<String, ModelRt>,
     pub checker: Handle<Image>,
@@ -42,10 +58,44 @@ pub struct Lib {
     relief_specs: HashMap<String, ReliefSpec>,
     /// Linear normal/envmap-mask texture keys that failed to load; skipped on subsequent toggles until invalidated.
     missing_relief_tex: HashSet<String>,
-    /// Background job loading normal/mask textures when switching relief on.
+    /// Relief texture keys whose worker disconnected/panicked during this session; skipped until invalidated.
+    failed_relief_tex: HashSet<String>,
+    /// Monotonic invalidation counter bumped whenever texture files are invalidated.
+    inv_gen: u64,
+    /// Normalized `.vtf` file path -> invalidation generation when it was last invalidated.
+    file_inv_gen: HashMap<String, u64>,
+    /// Background job loading normal/mask textures when relief is enabled.
     relief_job: Option<ReliefJob>,
+    /// Decoded relief textures waiting for the per-frame upload budget.
+    pending_relief: VecDeque<PendingRelief>,
+    /// True while switching relief ON is still loading or uploading textures.
+    relief_activating: bool,
     /// Value of `settings::material_relief()` last applied to loaded materials.
     pub relief_applied: bool,
+}
+
+fn tex_sig(t: &crate::texture::TexData) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(t.width as u64);
+    mix(t.height as u64);
+    mix(t.format as u64);
+    mix(t.mip_count as u64);
+    mix(u64::from(t.linear));
+    mix(t.data.len() as u64);
+    let mut chunks = t.data.chunks_exact(8);
+    for c in chunks.by_ref() {
+        mix(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+    }
+    if !chunks.remainder().is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..chunks.remainder().len()].copy_from_slice(chunks.remainder());
+        mix(u64::from_le_bytes(tail));
+    }
+    h
 }
 
 fn spec_from_mat(m: &MatCpu) -> Option<ReliefSpec> {
@@ -124,6 +174,7 @@ impl Lib {
         let mut lib = Lib {
             vfs,
             tex: HashMap::new(),
+            tex_sig: HashMap::new(),
             mats: HashMap::new(),
             models: HashMap::new(),
             checker,
@@ -133,7 +184,12 @@ impl Lib {
             loose_mats: HashSet::new(),
             relief_specs: HashMap::new(),
             missing_relief_tex: HashSet::new(),
+            failed_relief_tex: HashSet::new(),
+            inv_gen: 0,
+            file_inv_gen: HashMap::new(),
             relief_job: None,
+            pending_relief: VecDeque::new(),
+            relief_activating: false,
             relief_applied: crate::settings::material_relief(),
         };
         let missing = MatCpu { tex1: TexRef::White, tex2: None, tint: [1.0, 0.0, 1.0, 1.0], mode: Mode::Opaque, xf1: scene::IDENT, xf2: scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] };
@@ -142,15 +198,103 @@ impl Lib {
         lib
     }
 
-    pub fn relief_busy(&self) -> bool {
-        self.relief_job.is_some()
+    pub fn tex_gen(&self) -> u64 {
+        self.inv_gen
     }
 
-    /// Drops cached textures whose normalized `.vtf` path matches `drop_file`, so the next reload reads them anew.
-    pub fn invalidate_tex_files(&mut self, drop_file: impl Fn(&str) -> bool) {
-        self.tex.retain(|k, _| !drop_file(scene::tex_file(k)));
-        self.loose_tex.retain(|k| !drop_file(scene::tex_file(k)));
-        self.missing_relief_tex.retain(|k| !drop_file(scene::tex_file(k)));
+    /// True when either the canonical material or its per-vertex model copy is cached.
+    pub fn has_material(&self, name: &str) -> bool {
+        self.mats.contains_key(name) || self.mats.contains_key(&format!("{name}{MODEL_COPY}"))
+    }
+
+    pub fn relief_busy(&self) -> bool {
+        self.relief_job.is_some() || !self.pending_relief.is_empty()
+    }
+
+    fn is_stale_since(&self, key: &str, started_gen: u64) -> bool {
+        self.file_inv_gen.get(scene::tex_file(key)).is_some_and(|&g| g > started_gen)
+    }
+
+    fn tex_settled(&self, key: &str) -> bool {
+        self.tex.contains_key(key)
+            || self.missing_relief_tex.contains(key)
+            || self.failed_relief_tex.contains(key)
+    }
+
+    fn material_relief_ready(&self, spec: &ReliefSpec) -> bool {
+        spec.bump.as_deref().is_none_or(|k| self.tex_settled(k))
+            && spec.envmap_mask.as_deref().is_none_or(|k| self.tex_settled(k))
+    }
+
+    /// Drops cached textures and pending relief data for the given `.vtf` paths and stamps them so
+    /// in-flight background reads started before this call cannot reinstall stale pixels or missing markers.
+    pub fn invalidate_tex_files<I, S>(&mut self, files: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let set: HashSet<String> = files.into_iter().map(|s| crate::vfs::normalize(s.as_ref())).collect();
+        if set.is_empty() {
+            return;
+        }
+        self.inv_gen = self.inv_gen.wrapping_add(1);
+        let stamp = self.inv_gen;
+        for f in &set {
+            self.file_inv_gen.insert(f.clone(), stamp);
+        }
+        let hit = |k: &str| set.contains(scene::tex_file(k));
+        self.tex.retain(|k, _| !hit(k));
+        self.tex_sig.retain(|k, _| !hit(k));
+        self.loose_tex.retain(|k| !hit(k));
+        self.missing_relief_tex.retain(|k| !hit(k));
+        self.failed_relief_tex.retain(|k| !hit(k));
+        self.pending_relief.retain(|item| !hit(&item.key));
+    }
+
+    fn prune_relief_markers(&mut self) {
+        if self.missing_relief_tex.is_empty() && self.failed_relief_tex.is_empty() {
+            return;
+        }
+        let live: HashSet<&str> = self
+            .relief_specs
+            .values()
+            .flat_map(|s| s.bump.as_deref().into_iter().chain(s.envmap_mask.as_deref()))
+            .collect();
+        self.missing_relief_tex.retain(|k| live.contains(k.as_str()));
+        self.failed_relief_tex.retain(|k| live.contains(k.as_str()));
+    }
+
+    fn install_tex(&mut self, p: String, t: crate::texture::TexData, sig: u64, loose: bool, images: &mut Assets<Image>) {
+        self.missing_relief_tex.remove(&p);
+        self.failed_relief_tex.remove(&p);
+        if let Some(h) = self.tex.get(&p).cloned() {
+            if self.tex_sig.get(&p) != Some(&sig) {
+                if let Some(mut dst) = images.get_mut(&h) {
+                    *dst = render::make_image(t);
+                } else {
+                    let h = images.add(render::make_image(t));
+                    self.tex.insert(p.clone(), h);
+                }
+                self.tex_sig.insert(p.clone(), sig);
+            }
+            if !loose {
+                self.loose_tex.remove(&p);
+            }
+        } else {
+            let h = images.add(render::make_image(t));
+            self.tex.insert(p.clone(), h);
+            self.tex_sig.insert(p.clone(), sig);
+            if loose {
+                self.loose_tex.insert(p);
+            }
+        }
+    }
+
+    fn cancel_relief_job(&mut self) {
+        if let Some(job) = self.relief_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_relief.clear();
     }
 
     fn relief_fields(&self, spec: Option<&ReliefSpec>, apply: bool) -> (Handle<Image>, Handle<Image>, f32, f32, f32) {
@@ -194,7 +338,8 @@ impl Lib {
         }
         let fallback_spec = if self.relief_specs.contains_key(name) { None } else { spec_from_mat(m) };
         let spec = self.relief_specs.get(name).or(fallback_spec.as_ref());
-        let (tex3, tex5, extra_x, extra_w, anim_z) = self.relief_fields(spec, apply_relief);
+        let ready = apply_relief && spec.is_none_or(|s| self.material_relief_ready(s));
+        let (tex3, tex5, extra_x, extra_w, anim_z) = self.relief_fields(spec, ready);
         p.extra.x = extra_x;
         p.extra.w = extra_w;
         p.anim.z = anim_z;
@@ -223,14 +368,14 @@ impl Lib {
     /// A model part's material, marked as lit per vertex. A model may use a material outside `models/`, maybe
     /// one blocks use too: it gets a marked copy of its own.
     pub fn model_mat(&mut self, name: &str, mats: &mut Assets<WfMaterial>) -> Handle<WfMaterial> {
-        let Some(h) = self.mats.get(name).cloned() else { return self.mats[scene::MISSING_MODEL_MAT].clone() };
         if name.starts_with("models/") {
-            return h;
+            return self.mats.get(name).cloned().unwrap_or_else(|| self.mats[scene::MISSING_MODEL_MAT].clone());
         }
         let key = format!("{name}{MODEL_COPY}");
         if let Some(c) = self.mats.get(&key) {
             return c.clone();
         }
+        let Some(h) = self.mats.get(name).cloned() else { return self.mats[scene::MISSING_MODEL_MAT].clone() };
         let Some(mut m) = mats.get(&h).cloned() else { return h };
         m.params.xf1a.w = 1.0;
         let c = mats.add(m);
@@ -271,9 +416,13 @@ impl Lib {
                 self.relief_specs.remove(base);
             }
         }
+        if !mats.is_empty() {
+            self.prune_relief_markers();
+        }
         let tex: Vec<String> = self.loose_tex.iter().filter(|p| self.tex.get(*p).is_none_or(alone)).cloned().collect();
         for p in &tex {
             self.tex.remove(p);
+            self.tex_sig.remove(p);
             self.loose_tex.remove(p);
         }
         (mats.len(), tex.len())
@@ -284,6 +433,9 @@ impl Lib {
     }
 
     fn upload_inner(&mut self, batch: AssetBatch, loose: bool, images: &mut Assets<Image>, meshes: &mut Assets<Mesh>, mats: &mut Assets<WfMaterial>) {
+        let started_gen = batch.tex_gen;
+        let want_relief = self.relief_applied || self.relief_activating;
+        let mut stale_seen = false;
         let mut arriving_specs: Vec<String> = Vec::new();
         for (name, m) in &batch.materials {
             if loose && self.mats.contains_key(name) {
@@ -299,17 +451,25 @@ impl Lib {
                 }
             }
             // A batch built with relief ON already tried every spec key in the VFS; any key cleared on
-            // `m` is missing/unreadable and can be remembered so later toggles do not retry it.
+            // `m` is missing/unreadable unless that file was invalidated after the batch started.
             if batch.built_relief == Some(true) {
                 if let Some(spec) = &m.relief_spec {
                     if let Some(k) = &spec.bump {
                         if m.bump.is_none() && !self.tex.contains_key(k) {
-                            self.missing_relief_tex.insert(k.clone());
+                            if started_gen.is_some_and(|g| self.is_stale_since(k, g)) {
+                                stale_seen = true;
+                            } else {
+                                self.missing_relief_tex.insert(k.clone());
+                            }
                         }
                     }
                     if let Some(k) = &spec.envmap_mask {
                         if m.envmap_mask.is_none() && !self.tex.contains_key(k) {
-                            self.missing_relief_tex.insert(k.clone());
+                            if started_gen.is_some_and(|g| self.is_stale_since(k, g)) {
+                                stale_seen = true;
+                            } else {
+                                self.missing_relief_tex.insert(k.clone());
+                            }
                         }
                     }
                 }
@@ -317,7 +477,7 @@ impl Lib {
         }
 
         // Drop relief-only textures from a late batch built while relief was ON if relief is OFF now.
-        let skip_tex: HashSet<String> = if !self.relief_applied {
+        let skip_tex: HashSet<String> = if !want_relief {
             let mut non_relief: HashSet<&str> = HashSet::new();
             let mut relief_only: HashSet<&str> = HashSet::new();
             for (_, m) in &batch.materials {
@@ -350,42 +510,19 @@ impl Lib {
             if skip_tex.contains(&p) {
                 continue;
             }
-            if !self.tex.contains_key(&p) {
-                let h = images.add(render::make_image(t));
-                self.tex.insert(p.clone(), h);
-                if loose {
-                    self.loose_tex.insert(p);
-                }
-            } else if !loose {
-                self.loose_tex.remove(&p);
+            if started_gen.is_some_and(|g| self.is_stale_since(&p, g)) {
+                stale_seen = true;
+                continue;
             }
-        }
-
-        // A late batch built while relief was OFF (or whose cached relief textures were dropped during an
-        // OFF->ON toggle) arriving while relief is ON loads only the missing relief/mask textures now.
-        if self.relief_applied && batch.built_relief.is_some() && !arriving_specs.is_empty() {
-            let mut need: Vec<String> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
-            for name in &arriving_specs {
-                let Some(spec) = self.relief_specs.get(name) else { continue };
-                for k in spec.bump.as_deref().into_iter().chain(spec.envmap_mask.as_deref()) {
-                    if !self.tex.contains_key(k) && !self.missing_relief_tex.contains(k) && seen.insert(k.to_string()) {
-                        need.push(k.to_string());
-                    }
-                }
-            }
-            if !need.is_empty() {
-                let loaded = scene::load_relief_textures(&self.vfs, &need);
-                let loose_keys: HashSet<String> = if loose { need.into_iter().collect() } else { HashSet::new() };
-                self.ingest_relief_textures(loaded, &loose_keys, images);
-            }
+            let sig = tex_sig(&t);
+            self.install_tex(p, t, sig, loose, images);
         }
 
         for (name, m) in &batch.materials {
             if loose && self.mats.contains_key(name) {
                 continue;
             }
-            let wf = self.build_wf_mat(name, m, self.relief_applied);
+            let wf = self.build_wf_mat(name, m, want_relief);
             let copy_key = format!("{name}{MODEL_COPY}");
             if !loose {
                 self.loose_mats.remove(name);
@@ -408,21 +545,17 @@ impl Lib {
                     }
                 }
             }
+            // Update the model copy whenever it exists, even if loose eviction already removed the canonical entry.
+            let copy_h = self.mats.get(&copy_key).cloned().filter(|_| !loose || self.loose_mats.contains(&copy_key));
+            let copy_wf = copy_h.as_ref().map(|_| {
+                let mut c = wf.clone();
+                c.params.xf1a.w = 1.0;
+                c
+            });
             // Never replace a cached handle: update in place so live entities keep seeing changes and toggles.
             if let Some(h) = self.mats.get(name).cloned() {
-                let copy_h = self.mats.get(&copy_key).cloned();
-                let copy_wf = copy_h.as_ref().map(|_| {
-                    let mut c = wf.clone();
-                    c.params.xf1a.w = 1.0;
-                    c
-                });
                 if let Some(mut dst) = mats.get_mut(&h) {
                     *dst = wf;
-                }
-                if let (Some(copy_h), Some(copy_wf)) = (copy_h, copy_wf) {
-                    if let Some(mut dst_copy) = mats.get_mut(&copy_h) {
-                        *dst_copy = copy_wf;
-                    }
                 }
             } else {
                 let h = mats.add(wf);
@@ -430,6 +563,11 @@ impl Lib {
                     self.loose_mats.insert(name.clone());
                 }
                 self.mats.insert(name.clone(), h);
+            }
+            if let (Some(copy_h), Some(copy_wf)) = (copy_h, copy_wf) {
+                if let Some(mut dst_copy) = mats.get_mut(&copy_h) {
+                    *dst_copy = copy_wf;
+                }
             }
         }
         for (path, entry) in batch.models {
@@ -440,6 +578,14 @@ impl Lib {
                 parts.push((meshes.add(mesh), aabb, handles));
             }
             self.models.insert(path, ModelRt { parts, info: entry.info, bvh: entry.bvh });
+        }
+
+        // Missing relief/mask textures from a late batch (or dropped due to invalidation) load off the main thread.
+        if want_relief && ((batch.built_relief.is_some() && !arriving_specs.is_empty()) || stale_seen) && !self.relief_busy() {
+            let (need, loose_keys) = self.collect_relief_needed();
+            if !need.is_empty() {
+                self.spawn_relief_job(need, loose_keys);
+            }
         }
     }
 
@@ -485,7 +631,7 @@ impl Lib {
             }
             let is_perm = (has_base && !self.loose_mats.contains(name)) || (has_copy && !self.loose_mats.contains(&copy_key));
             for k in spec.bump.as_deref().into_iter().chain(spec.envmap_mask.as_deref()) {
-                if !self.tex.contains_key(k) && !self.missing_relief_tex.contains(k) {
+                if !self.tex_settled(k) {
                     ref_by_any.insert(k);
                     if is_perm {
                         ref_by_perm.insert(k);
@@ -499,29 +645,12 @@ impl Lib {
         (need, loose_keys)
     }
 
-    fn ingest_relief_textures(&mut self, loaded: Vec<(String, Option<crate::texture::TexData>)>, loose_keys: &HashSet<String>, images: &mut Assets<Image>) {
-        for (p, t) in loaded {
-            match t {
-                Some(t) => {
-                    if !self.tex.contains_key(&p) {
-                        let h = images.add(render::make_image(t));
-                        self.tex.insert(p.clone(), h);
-                        if loose_keys.contains(&p) {
-                            self.loose_tex.insert(p);
-                        }
-                    } else if !loose_keys.contains(&p) {
-                        self.loose_tex.remove(&p);
-                    }
-                }
-                None => {
-                    self.missing_relief_tex.insert(p);
-                }
-            }
-        }
-    }
-
-    fn apply_relief_on_now(&mut self, mats: &mut Assets<WfMaterial>) {
+    /// Switches on relief/shine for every material whose required normal/mask images are already in (or settled).
+    fn apply_ready_relief(&mut self, mats: &mut Assets<WfMaterial>) {
         for (name, spec) in &self.relief_specs {
+            if !self.material_relief_ready(spec) {
+                continue;
+            }
             let (tex3, tex5, extra_x, extra_w, anim_z) = self.relief_fields(Some(spec), true);
             let copy_key = format!("{name}{MODEL_COPY}");
             for key in [name.as_str(), copy_key.as_str()] {
@@ -544,11 +673,11 @@ impl Lib {
                 }
             }
         }
-        self.relief_applied = true;
     }
 
     fn clear_relief_now(&mut self, mats: &mut Assets<WfMaterial>) {
-        self.relief_job = None;
+        self.cancel_relief_job();
+        self.relief_activating = false;
         for name in self.relief_specs.keys() {
             let copy_key = format!("{name}{MODEL_COPY}");
             for key in [name.as_str(), copy_key.as_str()] {
@@ -579,6 +708,7 @@ impl Lib {
             .collect();
         for k in drop_keys {
             self.tex.remove(&k);
+            self.tex_sig.remove(&k);
             self.loose_tex.remove(&k);
         }
         self.relief_applied = false;
@@ -586,40 +716,111 @@ impl Lib {
 
     fn spawn_relief_job(&mut self, need: Vec<String>, loose_keys: HashSet<String>) {
         let vfs = self.vfs.clone();
+        let keys = need.clone();
+        let started_gen = self.inv_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let (tx, rx) = mpsc::channel();
         crate::bg::spawn_waited(move || {
-            let loaded = scene::load_relief_textures(&vfs, &need);
-            let _ = tx.send(loaded);
-            crate::idle::wake();
+            let loaded = scene::load_relief_textures_cancelable(&vfs, &need, Some(&worker_cancel));
+            if !worker_cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(loaded);
+                crate::idle::wake();
+            }
         });
-        self.relief_job = Some(ReliefJob { rx: Mutex::new(rx), loose_keys });
+        self.relief_job = Some(ReliefJob { rx: Mutex::new(rx), keys, loose_keys, started_gen, cancel });
     }
 
     fn start_relief_reload(&mut self, mats: &mut Assets<WfMaterial>) {
         let (need, loose_keys) = self.collect_relief_needed();
         if need.is_empty() {
-            self.apply_relief_on_now(mats);
+            self.apply_ready_relief(mats);
+            self.relief_activating = false;
+            self.relief_applied = true;
         } else {
+            self.relief_activating = true;
+            self.apply_ready_relief(mats);
             self.spawn_relief_job(need, loose_keys);
         }
     }
 
     fn poll_relief_reload(&mut self, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>) {
-        let finished = {
-            let Some(job) = self.relief_job.as_ref() else { return };
-            let Ok(rx) = job.rx.lock() else { return };
-            match rx.try_recv() {
-                Ok(loaded) => Some(loaded),
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Vec::new()),
+        if let Some(job) = self.relief_job.as_ref() {
+            let poll = match job.rx.lock() {
+                Ok(rx) => rx.try_recv(),
+                Err(_) => Err(mpsc::TryRecvError::Disconnected),
+            };
+            match poll {
+                Ok(loaded) => {
+                    let job = self.relief_job.take().unwrap();
+                    for (key, data) in loaded {
+                        if self.is_stale_since(&key, job.started_gen) {
+                            continue;
+                        }
+                        let loose = job.loose_keys.contains(&key);
+                        self.pending_relief.push_back(PendingRelief {
+                            key,
+                            data,
+                            loose,
+                            started_gen: job.started_gen,
+                        });
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Worker failed: mark its pending keys failed for this session so the idle loop does not spin.
+                    let job = self.relief_job.take().unwrap();
+                    for key in job.keys {
+                        if !self.is_stale_since(&key, job.started_gen) && !self.tex.contains_key(&key) {
+                            self.failed_relief_tex.insert(key);
+                        }
+                    }
+                }
             }
-        };
-        if let Some(loaded) = finished {
-            let loose_keys = self.relief_job.take().map(|j| j.loose_keys).unwrap_or_default();
-            self.ingest_relief_textures(loaded, &loose_keys, images);
+        }
+
+        let mut uploaded = 0usize;
+        let mut touched = false;
+        while let Some(front) = self.pending_relief.front() {
+            if front.data.is_some() && uploaded >= RELIEF_UPLOAD_BUDGET {
+                break;
+            }
+            let item = self.pending_relief.pop_front().unwrap();
+            if self.is_stale_since(&item.key, item.started_gen) {
+                touched = true;
+                continue;
+            }
+            match item.data {
+                Some(t) => {
+                    let sig = tex_sig(&t);
+                    let unchanged = self.tex.contains_key(&item.key) && self.tex_sig.get(&item.key) == Some(&sig);
+                    if !unchanged {
+                        self.install_tex(item.key, t, sig, item.loose, images);
+                        uploaded += 1;
+                    } else if !item.loose {
+                        self.loose_tex.remove(&item.key);
+                    }
+                    touched = true;
+                }
+                None => {
+                    self.missing_relief_tex.insert(item.key);
+                    touched = true;
+                }
+            }
+        }
+
+        if !self.relief_applied && !self.relief_activating {
+            return;
+        }
+        if touched {
+            self.apply_ready_relief(mats);
+        }
+        if self.relief_job.is_none() && self.pending_relief.is_empty() {
             let (more, more_loose) = self.collect_relief_needed();
             if more.is_empty() {
-                self.apply_relief_on_now(mats);
+                self.apply_ready_relief(mats);
+                self.relief_activating = false;
+                self.relief_applied = true;
             } else {
                 self.spawn_relief_job(more, more_loose);
             }
@@ -631,7 +832,8 @@ impl Lib {
     /// only the needed normal/mask textures.
     pub fn reload_materials(&mut self, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>, relief: bool) {
         crate::settings::set_material_relief(relief);
-        self.relief_job = None;
+        self.cancel_relief_job();
+        self.relief_activating = false;
         if !relief {
             self.clear_relief_now(mats);
             return;
@@ -639,9 +841,20 @@ impl Lib {
         let (need, loose_keys) = self.collect_relief_needed();
         if !need.is_empty() {
             let loaded = scene::load_relief_textures(&self.vfs, &need);
-            self.ingest_relief_textures(loaded, &loose_keys, images);
+            for (p, t) in loaded {
+                match t {
+                    Some(t) => {
+                        let sig = tex_sig(&t);
+                        self.install_tex(p.clone(), t, sig, loose_keys.contains(&p), images);
+                    }
+                    None => {
+                        self.missing_relief_tex.insert(p);
+                    }
+                }
+            }
         }
-        self.apply_relief_on_now(mats);
+        self.apply_ready_relief(mats);
+        self.relief_applied = true;
     }
 }
 
@@ -653,18 +866,15 @@ pub fn reload_materials_on_setting(
     mut mats: ResMut<Assets<WfMaterial>>,
 ) {
     let Some(lib) = lib.as_mut() else { return };
-    if !set.material_relief && lib.relief_job.is_some() {
+    if !set.material_relief && (lib.relief_applied || lib.relief_activating || lib.relief_busy()) {
         crate::settings::set_material_relief(false);
-        lib.relief_job = None;
+        lib.clear_relief_now(&mut mats);
+        return;
     }
     lib.poll_relief_reload(&mut images, &mut mats);
-    if lib.relief_applied != set.material_relief && lib.relief_job.is_none() {
-        crate::settings::set_material_relief(set.material_relief);
-        if set.material_relief {
-            lib.start_relief_reload(&mut mats);
-        } else {
-            lib.clear_relief_now(&mut mats);
-        }
+    if set.material_relief && !lib.relief_applied && !lib.relief_activating && !lib.relief_busy() {
+        crate::settings::set_material_relief(true);
+        lib.start_relief_reload(&mut mats);
     }
 }
 
@@ -814,11 +1024,15 @@ mod tests {
         assert_eq!(a_mat.tex3.id(), lib.white.id());
         assert!(!lib.tex.keys().any(|k| k.ends_with(scene::LINEAR)));
 
-        // Worker built `test/b` while relief was OFF, then relief was turned ON before upload_loose arrived
+        // Worker built `test/b` while relief was OFF, then relief was turned ON before upload_loose arrived:
+        // upload_loose must queue the missing normal on the background job instead of reading on the main thread.
         let batch_off = scene::build_assets(&lib.vfs, &[], &["test/b".into()], &HashSet::new(), &HashSet::new(), false, None, &mut st);
         lib.relief_applied = true;
         lib.upload_loose(batch_off, &mut images, &mut meshes, &mut mats);
         let b_h = lib.mats["test/b"].clone();
+        assert!(lib.relief_busy());
+        assert_eq!(mats.get(&b_h).unwrap().params.extra.x, 0.0);
+        drain_relief_jobs(&mut lib, &mut images, &mut mats);
         let b_mat = mats.get(&b_h).unwrap();
         assert_eq!(b_mat.params.extra.x, 1.0);
         assert!(b_mat.params.extra.w > 0.4);
@@ -941,6 +1155,343 @@ mod tests {
         assert!(mats.get(&ok_h).unwrap().params.extra.w > 0.55);
 
         crate::settings::set_material_relief(prev_relief);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn drain_relief_jobs(lib: &mut Lib, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lib.relief_busy() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for relief job");
+            lib.poll_relief_reload(images, mats);
+            if lib.relief_busy() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn vtf_solid(rgba: [u8; 4]) -> Vec<u8> {
+        crate::content::vtf::encode(&image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba))).bytes
+    }
+
+    #[test]
+    fn invalidation_drops_stale_job_pixels_and_missing_markers() {
+        let dir = test_dir("inv_stale");
+        let mats_dir = dir.join("materials/test");
+        let old_a_bytes = vtf_solid([10, 20, 255, 255]);
+        let new_a_bytes = vtf_solid([200, 210, 255, 255]);
+        let new_a2_bytes = vtf_solid([77, 88, 255, 255]);
+        let new_b_bytes = vtf_solid([50, 150, 255, 255]);
+        std::fs::write(mats_dir.join("a.vtf"), vtf_solid([100, 100, 100, 255])).unwrap();
+        std::fs::write(mats_dir.join("a_n.vtf"), &old_a_bytes).unwrap();
+        std::fs::write(
+            mats_dir.join("a.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/a\" \"$bumpmap\" \"test/a_n\" }\n",
+        )
+        .unwrap();
+        std::fs::write(mats_dir.join("b.vtf"), vtf_solid([100, 100, 100, 255])).unwrap();
+        std::fs::write(
+            mats_dir.join("b.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/b\" \"$bumpmap\" \"test/b_n\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[]));
+        vfs.set_project(Some(dir.clone()));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = false;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &["test/a".into(), "test/b".into()], &HashSet::new(), &HashSet::new(), false, None, &mut st);
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        let a_key = lib.relief_specs["test/a"].bump.clone().unwrap();
+        let b_key = lib.relief_specs["test/b"].bump.clone().unwrap();
+        let want_a1 = crate::texture::load(&new_a_bytes).unwrap().data;
+        let want_a2 = crate::texture::load(&new_a2_bytes).unwrap().data;
+        let want_b = crate::texture::load(&new_b_bytes).unwrap().data;
+
+        // Simulate a background relief job that read old `a_n` pixels and saw `b_n` missing at gen 0.
+        let started_gen = lib.tex_gen();
+        let old_a_tex = crate::texture::load(&old_a_bytes).unwrap();
+        let old_a_tex = crate::texture::TexData { linear: true, ..old_a_tex };
+        let (tx, rx) = mpsc::channel();
+        tx.send(vec![(a_key.clone(), Some(old_a_tex)), (b_key.clone(), None)]).unwrap();
+        lib.relief_activating = true;
+        lib.relief_job = Some(ReliefJob {
+            rx: Mutex::new(rx),
+            keys: vec![a_key.clone(), b_key.clone()],
+            loose_keys: HashSet::new(),
+            started_gen,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Before the job result is consumed, both files are updated on disk and invalidated.
+        std::fs::write(mats_dir.join("a_n.vtf"), &new_a_bytes).unwrap();
+        std::fs::write(mats_dir.join("b_n.vtf"), &new_b_bytes).unwrap();
+        lib.vfs.rescan_project();
+        lib.invalidate_tex_files(["materials/test/a_n.vtf", "materials/test/b_n.vtf"]);
+
+        // First poll drops the stale result and starts a fresh job reading the new files.
+        lib.poll_relief_reload(&mut images, &mut mats);
+        assert!(!lib.missing_relief_tex.contains(&b_key));
+        assert!(!lib.tex.contains_key(&a_key));
+        assert!(lib.relief_busy());
+
+        // Drain the fresh job: both materials receive the new pixels, never the stale ones or missing marker.
+        drain_relief_jobs(&mut lib, &mut images, &mut mats);
+        assert!(lib.relief_applied);
+        assert!(!lib.missing_relief_tex.contains(&b_key));
+        let a_img = images.get(&lib.tex[&a_key]).unwrap();
+        let b_img = images.get(&lib.tex[&b_key]).unwrap();
+        assert_eq!(a_img.data.as_deref(), Some(want_a1.as_slice()));
+        assert_eq!(b_img.data.as_deref(), Some(want_b.as_slice()));
+
+        // Also verify a stale AssetBatch with an older tex_gen does not install old pixels or a stale missing marker.
+        let stale_gen = lib.tex_gen();
+        let mut stale_batch = scene::build_assets(&lib.vfs, &[], &["test/a".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        stale_batch.tex_gen = Some(stale_gen);
+        std::fs::write(mats_dir.join("a_n.vtf"), &new_a2_bytes).unwrap();
+        lib.invalidate_tex_files(["materials/test/a_n.vtf"]);
+        lib.upload(stale_batch, &mut images, &mut meshes, &mut mats);
+        assert!(!lib.tex.contains_key(&a_key), "stale batch must not install old pixels");
+        drain_relief_jobs(&mut lib, &mut images, &mut mats);
+        let a_img2 = images.get(&lib.tex[&a_key]).unwrap();
+        assert_eq!(a_img2.data.as_deref(), Some(want_a2.as_slice()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surviving_model_copy_refreshes_when_canonical_entry_was_evicted() {
+        let dir = test_dir("model_copy");
+        let mats_dir = dir.join("materials/props");
+        std::fs::create_dir_all(&mats_dir).unwrap();
+        let old_base = vtf_solid([40, 60, 80, 255]);
+        let new_base = vtf_solid([210, 120, 30, 255]);
+        let want_new_base = crate::texture::load(&new_base).unwrap().data;
+        std::fs::write(mats_dir.join("crate.vtf"), &old_base).unwrap();
+        std::fs::write(
+            mats_dir.join("crate.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"props/crate\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[]));
+        vfs.set_project(Some(dir.clone()));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &["props/crate".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        lib.upload_loose(batch, &mut images, &mut meshes, &mut mats);
+
+        // A prop holds MODEL_COPY, while nothing holds the canonical material; loose eviction drops canonical only.
+        let copy_h = lib.model_mat("props/crate", &mut mats);
+        let old_base_h = mats.get(&copy_h).unwrap().tex1.clone();
+        lib.drop_loose();
+        assert!(!lib.mats.contains_key("props/crate"));
+        assert!(lib.mats.contains_key(&format!("props/crate{MODEL_COPY}")));
+        assert!(lib.has_material("props/crate"));
+
+        // Updated base and newly arrived normal map on disk: invalidate + reload_one must refresh MODEL_COPY in place.
+        std::fs::write(mats_dir.join("crate.vtf"), &new_base).unwrap();
+        std::fs::write(mats_dir.join("crate_n.vtf"), vtf_solid([128, 128, 255, 255])).unwrap();
+        std::fs::write(
+            mats_dir.join("crate.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"props/crate\" \"$bumpmap\" \"props/crate_n\" }\n",
+        )
+        .unwrap();
+        lib.vfs.rescan_project();
+        lib.invalidate_tex_files(["materials/props/crate.vtf", "materials/props/crate_n.vtf"]);
+        lib.reload_one("props/crate", &mut images, &mut meshes, &mut mats);
+
+        assert_eq!(lib.model_mat("props/crate", &mut mats).id(), copy_h.id());
+        let refreshed = mats.get(&copy_h).unwrap();
+        assert_eq!(refreshed.params.xf1a.w, 1.0);
+        assert_eq!(refreshed.params.extra.x, 1.0);
+        assert_ne!(refreshed.tex3.id(), lib.white.id());
+        assert_ne!(refreshed.tex1.id(), old_base_h.id());
+        assert_eq!(images.get(&refreshed.tex1).unwrap().data.as_deref(), Some(want_new_base.as_slice()));
+        // Only our local test variable `old_base_h` keeps the old image alive; the copy dropped its reference.
+        assert!(matches!(&old_base_h, Handle::Strong(a) if Arc::strong_count(a) == 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopening_a_map_replaces_changed_texture_pixels_on_same_lib() {
+        let dir = test_dir("reopen_tex");
+        let mats_dir = dir.join("materials/test");
+        let old_base = vtf_solid([20, 40, 60, 255]);
+        let old_bump = vtf_solid([128, 128, 255, 255]);
+        let new_base = vtf_solid([220, 180, 90, 255]);
+        let new_bump = vtf_solid([64, 192, 255, 255]);
+        let want_old_base = crate::texture::load(&old_base).unwrap().data;
+        let want_old_bump = crate::texture::load(&old_bump).unwrap().data;
+        let want_new_base = crate::texture::load(&new_base).unwrap().data;
+        let want_new_bump = crate::texture::load(&new_bump).unwrap().data;
+        assert_ne!(want_old_base, want_new_base);
+        assert_ne!(want_old_bump, want_new_bump);
+
+        std::fs::write(mats_dir.join("wall.vtf"), &old_base).unwrap();
+        std::fs::write(mats_dir.join("wall_n.vtf"), &old_bump).unwrap();
+        std::fs::write(
+            mats_dir.join("wall.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/wall\" \"$bumpmap\" \"test/wall_n\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let b1 = scene::build_assets(&lib.vfs, &[], &["test/wall".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        lib.upload(b1, &mut images, &mut meshes, &mut mats);
+
+        let mat_h = lib.mats["test/wall"].clone();
+        let base_h = mats.get(&mat_h).unwrap().tex1.clone();
+        let bump_h = mats.get(&mat_h).unwrap().tex3.clone();
+        assert_eq!(images.get(&base_h).unwrap().data.as_deref(), Some(want_old_base.as_slice()));
+        assert_eq!(images.get(&bump_h).unwrap().data.as_deref(), Some(want_old_bump.as_slice()));
+
+        // Replace loose VTFs at the same paths and reopen the map without changing VFS mounts.
+        std::fs::write(mats_dir.join("wall.vtf"), &new_base).unwrap();
+        std::fs::write(mats_dir.join("wall_n.vtf"), &new_bump).unwrap();
+        let b2 = scene::build_assets(&lib.vfs, &[], &["test/wall".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        lib.upload(b2, &mut images, &mut meshes, &mut mats);
+
+        let m2 = mats.get(&mat_h).unwrap();
+        assert_eq!(images.get(&m2.tex1).unwrap().data.as_deref(), Some(want_new_base.as_slice()));
+        assert_eq!(images.get(&m2.tex3).unwrap().data.as_deref(), Some(want_new_bump.as_slice()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relief_upload_respects_per_frame_budget_and_switches_ready_materials_only() {
+        let dir = test_dir("budget");
+        let mats_dir = dir.join("materials/test");
+        let total = RELIEF_UPLOAD_BUDGET + 2;
+        let mut names = Vec::new();
+        for i in 0..total {
+            std::fs::write(mats_dir.join(format!("m{i}.vtf")), vtf_solid([128, 128, 128, 255])).unwrap();
+            std::fs::write(mats_dir.join(format!("m{i}_n.vtf")), vtf_solid([128, 128, 255, 255])).unwrap();
+            std::fs::write(
+                mats_dir.join(format!("m{i}.vmt")),
+                format!("\"LightmappedGeneric\" {{ \"$basetexture\" \"test/m{i}\" \"$bumpmap\" \"test/m{i}_n\" }}\n"),
+            )
+            .unwrap();
+            names.push(format!("test/m{i}"));
+        }
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = false;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &names, &HashSet::new(), &HashSet::new(), false, None, &mut st);
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        lib.start_relief_reload(&mut mats);
+        assert!(lib.relief_busy());
+        // Wait for worker to deliver results into the channel, then poll once to test one frame's budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lib.relief_job.is_some() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for worker");
+            lib.poll_relief_reload(&mut images, &mut mats);
+            if lib.relief_job.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // After the first application frame, at most RELIEF_UPLOAD_BUDGET linear textures are uploaded and switched on.
+        let lin_count = lib.tex.keys().filter(|k| k.ends_with(scene::LINEAR)).count();
+        let on_count = names.iter().filter(|n| mats.get(&lib.mats[*n]).unwrap().params.extra.x > 0.5).count();
+        assert_eq!(lin_count, RELIEF_UPLOAD_BUDGET);
+        assert_eq!(on_count, RELIEF_UPLOAD_BUDGET);
+        assert!(lib.relief_busy());
+        assert!(!lib.relief_applied);
+
+        // Next frame finishes the remaining 2 textures and switches all materials ON.
+        lib.poll_relief_reload(&mut images, &mut mats);
+        let lin_count2 = lib.tex.keys().filter(|k| k.ends_with(scene::LINEAR)).count();
+        let on_count2 = names.iter().filter(|n| mats.get(&lib.mats[*n]).unwrap().params.extra.x > 0.5).count();
+        assert_eq!(lin_count2, total);
+        assert_eq!(on_count2, total);
+        assert!(!lib.relief_busy());
+        assert!(lib.relief_applied);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evicting_loose_materials_bounds_missing_relief_markers() {
+        let dir = test_dir("prune_missing");
+        let mats_dir = dir.join("materials/test");
+        std::fs::write(mats_dir.join("l.vtf"), vtf_solid([128, 128, 128, 255])).unwrap();
+        std::fs::write(
+            mats_dir.join("l.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/l\" \"$bumpmap\" \"test/missing_l_n\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &["test/l".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st);
+        lib.upload_loose(batch, &mut images, &mut meshes, &mut mats);
+        assert!(lib.missing_relief_tex.iter().any(|k| k.contains("missing_l_n.vtf")));
+
+        lib.drop_loose();
+        assert!(lib.missing_relief_tex.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnected_relief_worker_marks_keys_failed_and_stops_loop() {
+        let dir = test_dir("dead_worker");
+        let mats_dir = dir.join("materials/test");
+        std::fs::write(mats_dir.join("w.vtf"), vtf_solid([128, 128, 128, 255])).unwrap();
+        std::fs::write(mats_dir.join("w_n.vtf"), vtf_solid([128, 128, 255, 255])).unwrap();
+        std::fs::write(
+            mats_dir.join("w.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/w\" \"$bumpmap\" \"test/w_n\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = false;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(&lib.vfs, &[], &["test/w".into()], &HashSet::new(), &HashSet::new(), false, None, &mut st);
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        let w_key = lib.relief_specs["test/w"].bump.clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        lib.relief_activating = true;
+        lib.relief_job = Some(ReliefJob {
+            rx: Mutex::new(rx),
+            keys: vec![w_key.clone()],
+            loose_keys: HashSet::new(),
+            started_gen: lib.tex_gen(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+
+        lib.poll_relief_reload(&mut images, &mut mats);
+        assert!(!lib.relief_busy(), "must not restart a dead worker in a loop");
+        assert!(lib.relief_applied, "toggle settles so idle loop can sleep");
+        assert!(lib.failed_relief_tex.contains(&w_key));
+        assert_eq!(mats.get(&lib.mats["test/w"]).unwrap().params.extra.x, 0.0);
+
+        // Polling again does not restart any job.
+        lib.poll_relief_reload(&mut images, &mut mats);
+        assert!(!lib.relief_busy());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

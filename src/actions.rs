@@ -1359,6 +1359,7 @@ fn status(world: &mut World) -> Value {
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
         v["material_relief"] = json!(lib.relief_applied);
+        v["material_relief_busy"] = json!(lib.relief_busy());
         v["counts"] = json!({
             "point_entities": ed.doc.points().count(),
             "props": world.resource::<Ents>().pick.values().filter(|p| p.model.is_some()).count(),

@@ -530,7 +530,7 @@ fn main() {
         let l = app::project::locate(&paths, &paths.vmf);
         let c = app::project::content(&l);
         projects.pending = Some((l, c.key.clone()));
-        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), true)
+        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), None, true)
     };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
@@ -758,7 +758,7 @@ fn read_places(path: &Path) -> Places {
     Places(out)
 }
 
-fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, first: bool) -> Loader {
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, tex_gen: Option<u64>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
@@ -802,7 +802,9 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                 if vfs.is_none() && !la.gmod.is_dir() {
                     anyhow::bail!("не найдена папка Garry's Mod: {} — укажите её ключом --gmod", la.gmod.display());
                 }
-                scene::load(&la, prog.clone(), vfs)
+                let mut s = scene::load(&la, prog.clone(), vfs)?;
+                s.batch.tex_gen = tex_gen;
+                Ok(s)
             })();
             if let Err(e) = &r {
                 prog.lock().unwrap().failed = Some(e.to_string());
@@ -832,7 +834,8 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     }
     // an offer was worked out against the map being replaced
     world.remove_resource::<Restore>();
-    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
+    let tex_gen = vfs.as_ref().and_then(|_| world.get_resource::<Lib>().map(|l| l.tex_gen()));
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), tex_gen, first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
 }

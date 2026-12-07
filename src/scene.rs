@@ -852,12 +852,8 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
 }
 
 /// Loads only linear relief/mask textures (`$bumpmap` and `$envmapmask`) in parallel using the same
-/// size cap as [`build_assets`]. Returns `None` for missing or unreadable textures.
-pub fn load_relief_textures(vfs: &Vfs, keys: &[String]) -> Vec<(String, Option<TexData>)> {
-    load_relief_textures_cancelable(vfs, keys, None)
-}
-
-/// Like [`load_relief_textures`], stopping before reading or decoding remaining keys once `cancel` is set.
+/// size cap as [`build_assets`], stopping before reading or decoding remaining keys once `cancel` is set.
+/// Returns `None` for missing or unreadable textures.
 pub fn load_relief_textures_cancelable(
     vfs: &Vfs,
     keys: &[String],

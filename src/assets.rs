@@ -826,36 +826,6 @@ impl Lib {
             }
         }
     }
-
-    /// Applies a relief/shine setting change synchronously in place. Existing handles stay valid so
-    /// chunks, live brushes, models and decals update at once. OFF reads nothing from disk; ON loads
-    /// only the needed normal/mask textures.
-    pub fn reload_materials(&mut self, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>, relief: bool) {
-        crate::settings::set_material_relief(relief);
-        self.cancel_relief_job();
-        self.relief_activating = false;
-        if !relief {
-            self.clear_relief_now(mats);
-            return;
-        }
-        let (need, loose_keys) = self.collect_relief_needed();
-        if !need.is_empty() {
-            let loaded = scene::load_relief_textures(&self.vfs, &need);
-            for (p, t) in loaded {
-                match t {
-                    Some(t) => {
-                        let sig = tex_sig(&t);
-                        self.install_tex(p.clone(), t, sig, loose_keys.contains(&p), images);
-                    }
-                    None => {
-                        self.missing_relief_tex.insert(p);
-                    }
-                }
-            }
-        }
-        self.apply_ready_relief(mats);
-        self.relief_applied = true;
-    }
 }
 
 /// Applies `settings.material_relief` changes to loaded materials without stalling the main thread.
@@ -951,8 +921,7 @@ mod tests {
         assert_eq!(bump_model_before.xf1a.w, 1.0);
 
         // Reload with relief OFF: plain material stays untouched; bumped loses relief/shine only
-        let prev_relief = crate::settings::material_relief();
-        lib.reload_materials(&mut images, &mut mats, false);
+        set_relief(&mut lib, &mut images, &mut mats, false);
         let plain_off = mats.get(&plain_h).unwrap();
         assert_eq!(plain_off.params, plain_before);
         assert_eq!(plain_off.tex1.id(), plain_tex1);
@@ -973,7 +942,7 @@ mod tests {
         assert!(!lib.tex.keys().any(|k| k.ends_with(scene::LINEAR)));
 
         // Reload back ON: WfParams match the initial ON state for both materials and the model copy
-        lib.reload_materials(&mut images, &mut mats, true);
+        set_relief(&mut lib, &mut images, &mut mats, true);
         let plain_back = mats.get(&plain_h).unwrap();
         let bump_back = mats.get(&bump_h).unwrap();
         let bump_model_back = mats.get(&bump_model_h).unwrap();
@@ -983,7 +952,6 @@ mod tests {
         assert_ne!(bump_back.tex3.id(), lib.white.id());
         assert_eq!(bump_back.tex3.id(), bump_model_back.tex3.id());
 
-        crate::settings::set_material_relief(prev_relief);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1087,20 +1055,18 @@ mod tests {
         // Remove VMT files before toggling OFF -> ON: neither OFF nor ON re-reads VMTs
         std::fs::remove_file(mats_dir.join("perm.vmt")).unwrap();
         std::fs::remove_file(mats_dir.join("loose.vmt")).unwrap();
-        let prev_relief = crate::settings::material_relief();
-        lib.reload_materials(&mut images, &mut mats, false);
+        set_relief(&mut lib, &mut images, &mut mats, false);
         assert_eq!(mats.get(&perm_h).unwrap().params.extra.x, 0.0);
         assert_eq!(mats.get(&loose_h).unwrap().params.extra.x, 0.0);
         assert!(!lib.tex.keys().any(|k| k.ends_with(scene::LINEAR)));
 
-        lib.reload_materials(&mut images, &mut mats, true);
+        set_relief(&mut lib, &mut images, &mut mats, true);
         assert_eq!(mats.get(&perm_h).unwrap().params.extra.x, 1.0);
         assert_eq!(mats.get(&loose_h).unwrap().params.extra.x, 1.0);
         // Normal map reloaded for a loose material must be registered in loose_tex; permanent one must not
         assert!(lib.loose_tex.iter().any(|k| k.contains("loose_n.vtf")));
         assert!(!lib.loose_tex.iter().any(|k| k.contains("perm_n.vtf")));
 
-        crate::settings::set_material_relief(prev_relief);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1143,19 +1109,26 @@ mod tests {
         assert_eq!(bad_m.params.extra.w, 0.0);
         assert!(lib.missing_relief_tex.iter().any(|k| k.contains("missing_mask.vtf")));
 
-        let prev_relief = crate::settings::material_relief();
-        lib.reload_materials(&mut images, &mut mats, false);
+        set_relief(&mut lib, &mut images, &mut mats, false);
         assert_eq!(mats.get(&ok_h).unwrap().tex5.id(), lib.white.id());
         assert_eq!(mats.get(&ok_h).unwrap().params.extra.w, 0.0);
         assert_eq!(mats.get(&ok_h).unwrap().params.anim.z, 0.0);
 
-        lib.reload_materials(&mut images, &mut mats, true);
+        set_relief(&mut lib, &mut images, &mut mats, true);
         assert_ne!(mats.get(&ok_h).unwrap().tex5.id(), lib.white.id());
         assert_eq!(mats.get(&ok_h).unwrap().params.anim.z, 4.0);
         assert!(mats.get(&ok_h).unwrap().params.extra.w > 0.55);
 
-        crate::settings::set_material_relief(prev_relief);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn set_relief(lib: &mut Lib, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>, on: bool) {
+        if on {
+            lib.start_relief_reload(mats);
+            drain_relief_jobs(lib, images, mats);
+        } else {
+            lib.clear_relief_now(mats);
+        }
     }
 
     fn drain_relief_jobs(lib: &mut Lib, images: &mut Assets<Image>, mats: &mut Assets<WfMaterial>) {

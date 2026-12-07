@@ -1491,10 +1491,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
     }
     let root = pack.dir.clone();
-    let mut extra_roots: Vec<PathBuf> = library::packs().into_iter().map(|p| p.dir).collect();
-    if let Some(proj) = shared().root.clone() {
-        extra_roots.push(proj);
-    }
+    let extra_roots: Vec<PathBuf> = shared().root.clone().into_iter().collect();
     let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
     crate::bg::spawn(move || {
         // files and their note in pack.json under one hold: two editors saving the same texture never mix them

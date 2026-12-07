@@ -206,6 +206,79 @@ fn check_static_prop_format(bsp: &Path) -> Option<String> {
     None
 }
 
+/// When preflight generated scaled static prop variants, verify VBSP wrote every expected model
+/// path and instance count into the compiled BSP's `sprp` lump. Does nothing when `expected_models`
+/// is empty.
+fn check_scaled_static_props(
+    bsp: &Path,
+    expected_models: &std::collections::BTreeMap<String, usize>,
+) -> Option<String> {
+    if expected_models.is_empty() {
+        return None;
+    }
+    let parsed = match crate::bsp::Bsp::read(bsp) {
+        Ok(b) => b,
+        Err(e) => {
+            return Some(format!(
+                "Не удалось проверить масштабированные статические модели (prop_static) после сборки геометрии ({e}). Соберите карту снова или откройте журнал сборки (vbsp.log)."
+            ));
+        }
+    };
+    let Some(props) = parsed.static_props() else {
+        return Some(
+            "Программа сборки геометрии не записала статические модели (prop_static) в карту: сгенерированные масштабированные варианты потеряны. Откройте журнал сборки (vbsp.log) и соберите карту снова."
+                .to_string(),
+        );
+    };
+    let mut actual: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for (name, &count) in props.names.iter().zip(&props.per_model) {
+        *actual.entry(crate::vfs::normalize(name)).or_default() += count;
+    }
+    for (model, &want) in expected_models {
+        let key = crate::vfs::normalize(model);
+        let got = actual.get(&key).copied().unwrap_or(0);
+        if got != want {
+            return Some(format!(
+                "Программа сборки геометрии не сохранила сгенерированную масштабированную модель «{key}»: ожидалось {want}, в карте оказалось {got}. Откройте журнал сборки (vbsp.log) и соберите карту снова."
+            ));
+        }
+    }
+    None
+}
+
+/// After all packing completes, verify every expected generated scaled companion file is present
+/// in the compiled BSP's pak lump (read-only). Does nothing when `expected_entries` is empty.
+fn check_scaled_pak_entries(bsp: &Path, expected_entries: &[String]) -> Option<String> {
+    if expected_entries.is_empty() {
+        return None;
+    }
+    let names = match crate::content::pak::list(bsp) {
+        Ok(n) => n,
+        Err(e) => {
+            return Some(format!(
+                "Не удалось проверить упакованные файлы масштабированных моделей в карте ({e}). Соберите карту снова."
+            ));
+        }
+    };
+    let packed: BTreeSet<String> = names.into_iter().map(|n| crate::vfs::normalize(&n)).collect();
+    let mut missing: Vec<String> = Vec::new();
+    for entry in expected_entries {
+        let key = crate::vfs::normalize(entry);
+        if !packed.contains(&key) && !missing.contains(&key) {
+            missing.push(key);
+        }
+    }
+    if let Some(first) = missing.first() {
+        let more = missing.len().saturating_sub(1);
+        return Some(if more == 0 {
+            format!("В упаковке карты не хватает файла масштабированной модели «{first}». Соберите карту снова.")
+        } else {
+            format!("В упаковке карты не хватает файла масштабированной модели «{first}» и ещё {more}. Соберите карту снова.")
+        });
+    }
+    None
+}
+
 /// Brushes up to which a quick build with the editor's roofs lights without -fast. That costs vrad some 2.3 times
 /// its -fast time (gm_bigcity, 7300 brushes: 100 s with -fast, 234 s so); here a minute at most.
 const ATTICS_MAX: usize = 2000;
@@ -2186,6 +2259,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                         &mut setup,
                         &work,
                         &base,
+                        &source,
                         gentle,
                         &own,
                         &slot_props,
@@ -2194,7 +2268,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                         &mut packed_extra,
                     ) {
                         Ok(None) => -1,
-                        Ok(Some(scaled_static_props)) => {
+                        Ok(Some(preflight)) => {
+                            let scale::PreflightResult { scaled_static_props, search_lease, expected } = preflight;
                             setup.scaled_static_props = scaled_static_props;
                             if let Some(v) = vfs.as_deref() {
                                 match crate::content::glow::write_beside(&base, v) {
@@ -2212,10 +2287,12 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                                     }
                                 }
                             }
-                            // removed when dropped, also if the build panics
+                            // removed when dropped, also if the build panics; `search_lease` outlives `stand_in`,
+                            // `build` (compilers + packing), and `drop(view)` before being dropped
                             let view = stand_in(&st, &mut setup, &work);
-                            let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows);
+                            let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows, &expected);
                             drop(view);
+                            drop(search_lease);
                             code
                         }
                         Err(e) => {
@@ -2445,7 +2522,7 @@ fn snapshot_files(own: &Snapshot) -> Result<Vec<(String, Vec<u8>)>, String> {
 
 /// The compilers, packing, publishing and install of one build in its work folder; the exit code.
 #[allow(clippy::too_many_arguments)]
-fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>, nav_follows: bool) -> i32 {
+fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>, nav_follows: bool, expected: &scale::ScaledExpectations) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
     if setup.scaled_static_props && !is_pp(&setup.tools[0]) {
@@ -2499,6 +2576,13 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 }
                 if requested_v11 {
                     if let Some(ru) = check_static_prop_format(&base.with_extension("bsp")) {
+                        s.error = Some(json!({"stage": stage, "ru": ru, "line": ""}));
+                        return 1;
+                    }
+                }
+                if k == 0 && !expected.models.is_empty() {
+                    if let Some(ru) = check_scaled_static_props(&base.with_extension("bsp"), &expected.models) {
+                        crate::wlog!("масштабированные модели после vbsp: {ru}");
                         s.error = Some(json!({"stage": stage, "ru": ru, "line": ""}));
                         return 1;
                     }
@@ -2619,6 +2703,13 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     }
     if st.lock().unwrap().cancelled {
         return -1;
+    }
+    if !expected.pak_entries.is_empty() {
+        if let Some(ru) = check_scaled_pak_entries(&bsp, &expected.pak_entries) {
+            crate::wlog!("упаковка масштабированных моделей: {ru}");
+            st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": ru, "line": ""}));
+            return 1;
+        }
     }
     // the last good map stays until the new one is whole: one rename on the same disk replaces it
     let published = setup.out.join(format!("{}.bsp", setup.name));
@@ -4513,5 +4604,98 @@ mod tests {
         assert_eq!(check_static_prop_format(&v11), None);
         let _ = std::fs::remove_file(v10);
         let _ = std::fs::remove_file(v11);
+    }
+
+    #[test]
+    fn scaled_static_prop_and_pak_checks_detect_loss_and_skip_when_empty() {
+        let empty_models = std::collections::BTreeMap::new();
+        assert_eq!(check_scaled_static_props(Path::new("no_such_map.bsp"), &empty_models), None);
+        assert_eq!(check_scaled_pak_entries(Path::new("no_such_map.bsp"), &[]), None);
+
+        let write_bsp = |tag: &str, sprp: Option<(&[&str], &[u16])>| -> PathBuf {
+            let mut b = vec![0u8; 8 + 16 * 64 + 4];
+            b[0..4].copy_from_slice(b"VBSP");
+            b[4..8].copy_from_slice(&20i32.to_le_bytes());
+            if let Some((dict, instances)) = sprp {
+                let mut sp = Vec::new();
+                sp.extend_from_slice(&(dict.len() as i32).to_le_bytes());
+                for m in dict {
+                    let mut name = [0u8; 128];
+                    name[..m.len()].copy_from_slice(m.as_bytes());
+                    sp.extend_from_slice(&name);
+                }
+                sp.extend_from_slice(&0i32.to_le_bytes());
+                sp.extend_from_slice(&(instances.len() as i32).to_le_bytes());
+                for &idx in instances {
+                    let mut rec = [0u8; 72];
+                    rec[24..26].copy_from_slice(&idx.to_le_bytes());
+                    sp.extend_from_slice(&rec);
+                }
+                let dir_at = b.len();
+                let mut gl = Vec::new();
+                gl.extend_from_slice(&1i32.to_le_bytes());
+                let mut id = *b"sprp";
+                id.reverse();
+                gl.extend_from_slice(&id);
+                gl.extend_from_slice(&0u16.to_le_bytes());
+                gl.extend_from_slice(&10u16.to_le_bytes());
+                let data_off = dir_at + gl.len() + 8;
+                gl.extend_from_slice(&(data_off as i32).to_le_bytes());
+                gl.extend_from_slice(&(sp.len() as i32).to_le_bytes());
+                gl.extend_from_slice(&sp);
+                let o = 8 + 16 * 35;
+                b[o..o + 4].copy_from_slice(&(dir_at as i32).to_le_bytes());
+                b[o + 4..o + 8].copy_from_slice(&(gl.len() as i32).to_le_bytes());
+                b.extend_from_slice(&gl);
+            }
+            let p = std::env::temp_dir().join(format!("pb_scaled_chk_{tag}_{}.bsp", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+
+        let rope = "models/rh_scaled/rope_abc123.mdl";
+        let mut expected_models = std::collections::BTreeMap::new();
+        expected_models.insert(rope.to_string(), 2);
+
+        let ok_bsp = write_bsp("ok", Some((&[rope], &[0, 0])));
+        let short_bsp = write_bsp("short", Some((&[rope], &[0])));
+        let zero_bsp = write_bsp("zero", Some((&[], &[])));
+        let no_sprp = write_bsp("nosprp", None);
+
+        assert_eq!(check_scaled_static_props(&ok_bsp, &expected_models), None);
+        let err_short = check_scaled_static_props(&short_bsp, &expected_models).expect("count mismatch must fail");
+        assert!(err_short.contains(rope) && err_short.contains("2") && err_short.contains("1"), "{err_short}");
+        let err_zero = check_scaled_static_props(&zero_bsp, &expected_models).expect("lost instances must fail");
+        assert!(err_zero.contains(rope) && err_zero.contains("2") && err_zero.contains("0"), "{err_zero}");
+        assert!(check_scaled_static_props(&no_sprp, &expected_models).is_some());
+        assert!(check_scaled_static_props(Path::new("no_such_map.bsp"), &expected_models).is_some());
+
+        let expected_pak = vec![
+            "models/rh_scaled/rope_abc123.mdl".to_string(),
+            "models/rh_scaled/rope_abc123.vvd".to_string(),
+            "models/rh_scaled/rope_abc123.dx90.vtx".to_string(),
+            "models/rh_scaled/rope_abc123.phy".to_string(),
+        ];
+        let err_missing_all = check_scaled_pak_entries(&ok_bsp, &expected_pak).expect("empty pak must fail");
+        assert!(err_missing_all.contains("rope_abc123.mdl"), "{err_missing_all}");
+
+        crate::content::pak::add(
+            &ok_bsp,
+            &[
+                (expected_pak[0].clone(), b"mdl".to_vec()),
+                (expected_pak[1].clone(), b"vvd".to_vec()),
+                (expected_pak[2].clone(), b"vtx".to_vec()),
+            ],
+        )
+        .unwrap();
+        let err_missing_phy = check_scaled_pak_entries(&ok_bsp, &expected_pak).expect("missing .phy must fail");
+        assert!(err_missing_phy.contains("rope_abc123.phy"), "{err_missing_phy}");
+
+        crate::content::pak::add(&ok_bsp, &[(expected_pak[3].clone(), b"phy".to_vec())]).unwrap();
+        assert_eq!(check_scaled_pak_entries(&ok_bsp, &expected_pak), None);
+
+        for p in [ok_bsp, short_bsp, zero_bsp, no_sprp] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

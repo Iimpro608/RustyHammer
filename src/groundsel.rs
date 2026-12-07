@@ -186,6 +186,9 @@ pub struct GroundReq {
     /// link: the sky box of the tier to cross to.
     #[serde(default)]
     pub tier: Option<usize>,
+    /// Internal drag-start snapshot captured at handle press; never accepted from the control port.
+    #[serde(skip)]
+    pub(crate) drag_base: Option<crate::groundsize::DragBase>,
 }
 
 /// What the card shows about the selected ground.
@@ -548,7 +551,7 @@ pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
             lay(world, &r)?;
         }
         "size" => {
-            let out = crate::groundsize::resize(world, r.lo, r.hi, r.size, r.drop)?;
+            let out = crate::groundsize::resize_with_base(world, r.lo, r.hi, r.size, r.drop, r.drag_base)?;
             refresh_view(world, true);
             let mut v = info(world);
             v["size"] = out;

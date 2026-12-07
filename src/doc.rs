@@ -344,6 +344,77 @@ fn next_heads() -> u64 {
 /// Between the file's cordon blocks in [`Doc::cordons_text`]: a character no VMF holds, read as a space.
 pub const CORDON_SEP: &str = "\u{0}";
 
+/// Dry-run id allocator copied from a [`Doc`]. Lets planners allocate ids without mutating the live
+/// document when a plan may be refused or cancelled; with `strict_lease`, refuses to allocate outside
+/// leased ranges or at/above [`crate::collab::proto::ID_LIMIT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdPreview {
+    next_id: u64,
+    lease: Option<(u64, u64)>,
+    lease_next: Option<(u64, u64)>,
+    strict_lease: bool,
+}
+
+impl IdPreview {
+    pub fn next_id(&mut self) -> Option<u64> {
+        let limit = crate::collab::proto::ID_LIMIT;
+        if self.strict_lease {
+            if let Some((n, end)) = self.lease {
+                let end_lim = end.min(limit);
+                if n < end_lim {
+                    let id = n;
+                    let next_n = n + 1;
+                    self.lease = if next_n < end {
+                        Some((next_n, end))
+                    } else {
+                        self.lease_next.take().or(Some((next_n, end)))
+                    };
+                    self.next_id = self.next_id.max(id + 1);
+                    return Some(id);
+                }
+            }
+            if let Some((n, end)) = self.lease_next.take() {
+                let end_lim = end.min(limit);
+                if n < end_lim {
+                    let id = n;
+                    self.lease = Some((n + 1, end));
+                    self.next_id = self.next_id.max(id + 1);
+                    return Some(id);
+                }
+                self.lease = Some((n, end));
+            }
+            return None;
+        }
+        let id = match (self.lease, self.lease_next) {
+            (Some((n, end)), _) if n < end => n,
+            (_, Some((n, _))) => n,
+            (Some((n, _)), None) => self.next_id.max(n),
+            (None, _) => self.next_id,
+        };
+        if id >= limit {
+            return None;
+        }
+        self.next_id = self.next_id.max(id + 1);
+        if let Some((n, end)) = self.lease.as_mut() {
+            if id >= *n && id < *end {
+                *n = id + 1;
+            }
+        }
+        if let Some((a, end)) = self.lease_next {
+            if id >= a && id < end {
+                self.lease = Some((id + 1, end));
+                self.lease_next = None;
+            }
+        }
+        if self.lease.is_some_and(|(n, end)| n >= end) {
+            if let Some(next) = self.lease_next.take() {
+                self.lease = Some(next);
+            }
+        }
+        Some(id)
+    }
+}
+
 pub struct Doc {
     pub path: PathBuf,
     text: String,
@@ -929,6 +1000,27 @@ impl Doc {
     pub fn lease_left(&self) -> Option<u64> {
         let a = self.lease.map(|(n, e)| e.saturating_sub(n))?;
         Some(a + self.lease_next.map(|(n, e)| e.saturating_sub(n)).unwrap_or(0))
+    }
+
+    /// Remaining leased ids below [`crate::collab::proto::ID_LIMIT`] across `lease` and `lease_next`.
+    /// Returns 0 when no lease is active or both ranges are exhausted.
+    pub fn lease_capacity(&self) -> u64 {
+        let limit = crate::collab::proto::ID_LIMIT;
+        let cap = |r: (u64, u64)| r.1.min(limit).saturating_sub(r.0);
+        self.lease.map(cap).unwrap_or(0) + self.lease_next.map(cap).unwrap_or(0)
+    }
+
+    /// Dry-run id allocator over this document's current leases and id floor.
+    /// Does not mutate `self` until [`Self::commit_id_preview`] is called.
+    pub fn id_preview(&self, strict_lease: bool) -> IdPreview {
+        IdPreview { next_id: self.next_id, lease: self.lease, lease_next: self.lease_next, strict_lease }
+    }
+
+    /// Commits ids consumed by an [`IdPreview`] into this document.
+    pub fn commit_id_preview(&mut self, p: IdPreview) {
+        self.next_id = self.next_id.max(p.next_id);
+        self.lease = p.lease;
+        self.lease_next = p.lease_next;
     }
 
     pub fn has_lease_next(&self) -> bool {
@@ -2455,5 +2547,40 @@ mod twice_tests {
         let mut h = Head { kv: e.kv.clone(), conn: String::new() };
         h.set("_LIGHT", "7 7 7 7");
         assert_eq!(h.kv.iter().filter(|(_, v)| v == "7 7 7 7").count(), 2);
+    }
+
+    #[test]
+    fn lease_preview_switches_to_next_and_never_falls_through() {
+        let world = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n";
+        let mut d = Doc::from_text(PathBuf::from("m.vmf"), world.into()).unwrap();
+        assert_eq!(d.lease_capacity(), 0);
+        assert_eq!(d.id_preview(true).next_id(), None, "strict preview refuses without a lease");
+        assert_eq!(d.id_preview(false).next_id(), Some(2), "local preview still uses next_id");
+
+        d.give_lease(100, 103);
+        d.give_lease(200, 204);
+        assert_eq!(d.lease_capacity(), 7);
+        let mut p = d.id_preview(true);
+        let got: Vec<u64> = (0..7).map(|_| p.next_id().unwrap()).collect();
+        assert_eq!(got, vec![100, 101, 102, 200, 201, 202, 203]);
+        assert_eq!(p.next_id(), None, "strict preview stops at end of lease_next without fallthrough");
+        // Uncommitted preview did not consume live document ids.
+        assert_eq!(d.lease_capacity(), 7);
+        assert_eq!(d.peek_id(), 100);
+
+        d.commit_id_preview(p);
+        assert_eq!(d.lease_capacity(), 0);
+        assert_eq!(d.lease_left(), Some(0));
+        assert!(!d.has_lease_next());
+
+        // ID_LIMIT boundary is strictly enforced.
+        let lim = crate::collab::proto::ID_LIMIT;
+        let mut d2 = Doc::from_text(PathBuf::from("m.vmf"), world.into()).unwrap();
+        d2.give_lease(lim - 2, lim + 5);
+        assert_eq!(d2.lease_capacity(), 2);
+        let mut p2 = d2.id_preview(true);
+        assert_eq!(p2.next_id(), Some(lim - 2));
+        assert_eq!(p2.next_id(), Some(lim - 1));
+        assert_eq!(p2.next_id(), None);
     }
 }

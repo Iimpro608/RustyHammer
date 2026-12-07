@@ -178,7 +178,13 @@ pub struct Group {
     pub shells: Vec<Shell>,
     /// Groups («Сгруппировать») created atomically by this step (canonical sorted member id lists).
     pub groups: Vec<Vec<u64>>,
+    /// Strict atomic ground-size transaction: requires exact server seq and full solid states in Online.
+    pub strict_ground_size: bool,
+    /// Unique id of a strict step so a server refusal can unwind its exact undo/redo entry.
+    pub strict_id: Option<u64>,
 }
+
+static STRICT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Group {
     /// Text the step holds, about what it costs in memory.
@@ -713,7 +719,7 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, stroke, heads, ..Default::default() }),
         }
     }
     Ok(ids)
@@ -749,7 +755,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups: Vec::new() });
+            h.undo.push(Group { label: "Ключи".into(), heads, ..Default::default() });
         }
     }
     Ok(())
@@ -798,7 +804,7 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() });
+            h.undo.push(Group { label: "Счёт".into(), changes, ..Default::default() });
         }
     }
     Ok(())
@@ -806,7 +812,20 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
 
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
-    apply_mixed_inner(world, label, ents, solids, None, Vec::new()).map(|_| ())
+    apply_mixed_inner(world, label, ents, solids, None, Vec::new(), None).map(|_| ())
+}
+
+/// Like [`apply_mixed`], marking the undo step as a strict structural ground-size transaction.
+/// Returns the step's unique `strict_id` if anything changed, or `None` for a no-op.
+pub fn apply_mixed_strict(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+) -> Result<Option<u64>, String> {
+    let sid = STRICT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (_, changed) = apply_mixed_inner(world, label, ents, solids, None, Vec::new(), Some(sid))?;
+    Ok(changed.then_some(sid))
 }
 
 /// Like [`apply_mixed`], also creating `groups` atomically inside the same revision and undo step.
@@ -818,7 +837,7 @@ pub fn apply_mixed_groups(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     groups: Vec<Vec<u64>>,
 ) -> Result<usize, String> {
-    apply_mixed_inner(world, label, ents, solids, None, groups)
+    apply_mixed_inner(world, label, ents, solids, None, groups, None).map(|(n, _)| n)
 }
 
 fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
@@ -845,7 +864,7 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
-    apply_mixed_inner(world, label, ents, solids, stroke, Vec::new()).map(|_| ())
+    apply_mixed_inner(world, label, ents, solids, stroke, Vec::new(), None).map(|_| ())
 }
 
 fn apply_mixed_inner(
@@ -855,9 +874,10 @@ fn apply_mixed_inner(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
     groups: Vec<Vec<u64>>,
-) -> Result<usize, String> {
+    strict_id: Option<u64>,
+) -> Result<(usize, bool), String> {
     if ents.is_empty() && solids.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
@@ -982,12 +1002,13 @@ fn apply_mixed_inner(
         }
     }
     let group_count = added_groups.len();
-    if !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty() {
+    let changed = !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty();
+    if changed {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
         h.branch += 1;
         match h.undo.last_mut() {
-            Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
+            Some(g) if strict_id.is_none() && !g.strict_ground_size && stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
                 g.groups.extend(added_groups);
                 for sh in shells {
@@ -1006,10 +1027,20 @@ fn apply_mixed_inner(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells, groups: added_groups }),
+            _ => h.undo.push(Group {
+                label: label.to_string(),
+                changes,
+                solids: sch,
+                stroke,
+                shells,
+                groups: added_groups,
+                strict_ground_size: strict_id.is_some(),
+                strict_id,
+                ..Default::default()
+            }),
         }
     }
-    Ok(group_count)
+    Ok((group_count, changed))
 }
 
 /// A world keyvalue (the sky) changed as one undo step.
@@ -1036,7 +1067,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() }),
+        _ => h.undo.push(Group { label: label.to_string(), stroke, world: vec![(key.to_string(), before, value)], ..Default::default() }),
     }
     Ok(())
 }
@@ -1056,7 +1087,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), forget: keys, ..Default::default() });
         }
     }
 }
@@ -1107,6 +1138,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
+    let strict_base = (g.strict_ground_size && crate::collab::client::active(world)).then(|| crate::collab::client::current_seq(world));
     let mut head_brushes: Vec<u64> = Vec::new();
     let mut group_res = if !g.groups.is_empty() {
         Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
@@ -1140,7 +1172,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 let mut state = if redo { c.after.clone() } else { c.before.clone() };
                 let prev = ed.doc.solid(c.id).map(str::to_string);
                 // in shared editing others may have worked the same ground since: a stroke puts back its own numbers
-                if crate::collab::client::shared() {
+                if crate::collab::client::shared() && !g.strict_ground_size {
                     if let Some(t) = prev.as_deref().filter(|p| Some(*p) != (if redo { c.before.as_deref() } else { c.after.as_deref() })) {
                         if let Some(merged) = crate::collab::client::ground_step(t, c.before.as_deref(), c.after.as_deref(), redo) {
                             state = Some(merged);
@@ -1285,7 +1317,7 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         }
     }
     // redo of an addition picks what came back, as the addition itself did
-    if redo {
+    if redo && !g.strict_ground_size {
         let ents: BTreeSet<u64> = g.changes.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
         let mut solids: BTreeSet<u64> = g.solids.iter().filter(|c| c.before.is_none() && c.after.is_some()).map(|c| c.id).collect();
         // a brush entity that grew (a text with more letters) is picked whole
@@ -1304,9 +1336,29 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
             bs.reach = None;
         }
     }
+    if g.strict_ground_size && world.contains_resource::<crate::groundsel::GroundSel>() && world.contains_resource::<crate::terrain::Terrain>() {
+        let mut cur = world.resource::<crate::groundsel::GroundSel>().ids.clone();
+        if !cur.is_empty() {
+            for c in &g.solids {
+                let target = if redo { &c.after } else { &c.before };
+                if target.is_some() {
+                    cur.insert(c.id);
+                } else {
+                    cur.remove(&c.id);
+                }
+            }
+            crate::groundsel::reselect(world, cur);
+        }
+    }
     let label = g.label.clone();
+    let strict_id = g.strict_id;
     let mut h = world.resource_mut::<History>();
     if redo { h.undo.push(g) } else { h.redo.push(g) }
+    drop(h);
+    if let Some(base_seq) = strict_base {
+        let hist = strict_id.map(|id| if redo { crate::collab::client::StrictHistory::Redo(id) } else { crate::collab::client::StrictHistory::Undo(id) });
+        crate::collab::client::flush_strict(world, base_seq, hist);
+    }
     Some(label)
 }
 
@@ -1475,7 +1527,7 @@ mod tests {
     }
 
     fn step(solids: Vec<SolidChange>, shells: Vec<Shell>) -> Group {
-        Group { label: "t".into(), changes: Vec::new(), solids, stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells, groups: Vec::new() }
+        Group { label: "t".into(), solids, shells, ..Default::default() }
     }
 
     /// Brush 10 under entity 11 instead of 9; entity 9 is not in the file.
@@ -1655,7 +1707,7 @@ mod tests {
     #[test]
     fn history_counts_what_a_step_keeps_of_entities() {
         let h = crate::doc::Head { kv: vec![("classname".into(), "func_detail".into())], conn: "x".repeat(1000) };
-        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new() };
+        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new(), strict_ground_size: false, strict_id: None };
         assert!(g.bytes() >= 3500, "{}", g.bytes());
     }
 

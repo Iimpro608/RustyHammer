@@ -167,7 +167,7 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             }
             return;
         }
-        if sel.ids.len() > 1 {
+        if sel.ids.len() > 1 || c.brush.is_some_and(|b| b.count > 0) {
             multi(ui, u, actions, ed, &c);
             return;
         }
@@ -319,9 +319,10 @@ fn toolbar(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &CardCt
         return;
     }
     let set = &u.icons;
-    let props = c.sel.ids.iter().all(|id| c.ed.and_then(|ed| ed.doc.get(*id)).is_some_and(|e| scene::prop_model(e).is_some()));
-    let n = c.sel.ids.len();
-    let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id));
+    let brushes = c.brush.map_or(0, |b| b.count);
+    let props = brushes == 0 && c.sel.ids.iter().all(|id| c.ed.and_then(|ed| ed.doc.get(*id)).is_some_and(|e| scene::prop_model(e).is_some()));
+    let n = c.sel.ids.len() + brushes;
+    let grouped = c.sel.ids.iter().any(|id| c.groups.of.contains_key(id)) || (brushes > 0 && c.groups.list.values().any(|g| g.iter().any(|id| c.ed.is_some_and(|ed| ed.doc.solid(*id).is_some()) && c.sel.ids.iter().any(|p| g.contains(p)))));
     let mut more = u.card.more;
     // every button says what it does: an icon row read only by those who already know it
     ui.horizontal_wrapped(|ui| {
@@ -1149,6 +1150,8 @@ fn multi_numbers(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
 
 fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor::Editor, c: &CardCtx) {
     let sel = c.sel;
+    let brushes = c.brush.map_or(0, |b| b.count);
+    let total = sel.ids.len() + brushes;
     let mut by: std::collections::BTreeMap<String, (usize, Icon, Color32)> = Default::default();
     for id in &sel.ids {
         if let Some(e) = ed.doc.get(*id) {
@@ -1158,12 +1161,15 @@ fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor:
             ent.0 += 1;
         }
     }
+    if brushes > 0 {
+        by.insert("Блоки".into(), (brushes, Icon::KindBlock, theme::ACCENT));
+    }
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         ui.painter().rect_filled(r, theme::RADIUS, SURFACE);
-        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, sel.ids.len().to_string(), egui::FontId::proportional(20.0), ACCENT);
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, total.to_string(), egui::FontId::proportional(20.0), ACCENT);
         ui.vertical(|ui| {
-            ui.label(egui::RichText::new(format!("Выбрано: {}", sel.ids.len())).size(16.0).strong());
+            ui.label(egui::RichText::new(format!("Выбрано: {total}")).size(16.0).strong());
         });
     });
     ui.horizontal_wrapped(|ui| {

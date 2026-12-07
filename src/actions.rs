@@ -1354,8 +1354,12 @@ fn status(world: &mut World) -> Value {
         v["undo"] = json!(h.undo.len());
         v["redo"] = json!(h.redo.len());
         v["undo_mb"] = json!(((h.undo.iter().chain(h.redo.iter()).map(crate::editor::Group::bytes).sum::<usize>() as f64) / 1048576.0 * 10.0).round() / 10.0);
-        v["selection"] =json!(sel.ids.iter().take(500).collect::<Vec<_>>());
+        v["selection"] = json!(sel.ids.iter().take(500).collect::<Vec<_>>());
         v["selection_count"] = json!(sel.ids.len());
+        let bsel: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|b| b.ids.iter().take(500).copied().collect()).unwrap_or_default();
+        let bsel_count = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
+        v["brush_selection"] = json!(bsel);
+        v["brush_selection_count"] = json!(bsel_count);
         let lib = world.resource::<crate::assets::Lib>();
         let s = &lib.stats;
         v["counts"] = json!({
@@ -1557,21 +1561,25 @@ fn places(world: &World) -> Vec<(String, [f32; 3], [f32; 2])> {
     world.resource::<crate::Places>().0.clone()
 }
 
-/// Delete, copy, hide and set down act on the brushes when they are what is selected.
+/// Delete, duplicate, hide, move and ground route through brushes when brushes (alone or mixed with
+/// point entities) are selected so everything moves, copies or deletes in one atomic undo step.
 fn brush_route(world: &World, a: &Action) -> Option<crate::brushes::BrushReq> {
-    let on = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty()) && world.get_resource::<Selection>().is_some_and(|s| s.ids.is_empty());
-    if !on {
+    let has_brushes = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.is_empty());
+    if !has_brushes {
         return None;
     }
+    let has_ents = world.get_resource::<Selection>().is_some_and(|s| !s.ids.is_empty());
     let op = match a {
         Action::Delete { ids: None } => "delete",
         Action::Duplicate { ids: None, .. } => "duplicate",
         Action::Hide { ids: None } => "hide",
-        Action::Ground { ids: None } => "ground",
+        Action::Move { ids: None, delta: Some(_), to: None } => "move",
+        Action::Ground { ids: None } if !has_ents => "ground",
         _ => return None,
     };
     let delta = match a {
         Action::Duplicate { offset: Some(o), .. } => Some([o[0] as f64, o[1] as f64, o[2] as f64]),
+        Action::Move { delta: Some(d), .. } => Some([d[0] as f64, d[1] as f64, d[2] as f64]),
         _ => None,
     };
     Some(crate::brushes::BrushReq { op: op.into(), delta, ..Default::default() })
@@ -1955,27 +1963,59 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             if !remove && !toggle {
                 crate::modes::follow(world, &ed_ok, &[]);
             }
-            let ed_ok = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
-            let mut sel = world.resource_mut::<Selection>();
+            let expanded = if exact { ed_ok } else { group_note(world, ed_ok, remove) };
+            let (pts, sols) = tools::split_members(&world.resource::<Editor>().doc, &expanded);
+            let has_brushes = world.contains_resource::<crate::brushes::Brushes>();
             if clear {
-                sel.ids.clear();
+                world.resource_mut::<Selection>().ids.clear();
             }
             if add {
-                sel.ids.extend(ed_ok);
-            } else if remove {
-                for id in ed_ok {
-                    sel.ids.remove(&id);
+                world.resource_mut::<Selection>().ids.extend(pts);
+                if has_brushes && !sols.is_empty() {
+                    crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
                 }
-            } else if toggle {
-                for id in ed_ok {
-                    if !sel.ids.remove(&id) {
-                        sel.ids.insert(id);
+            } else if remove {
+                {
+                    let mut sel = world.resource_mut::<Selection>();
+                    for id in &pts {
+                        sel.ids.remove(id);
                     }
                 }
-            } else if !clear || !ed_ok.is_empty() {
-                sel.ids = ed_ok.into_iter().collect();
+                if has_brushes && !sols.is_empty() {
+                    crate::brushes::deselect(world, &sols);
+                }
+            } else if toggle {
+                let all_on = (!pts.is_empty() || !sols.is_empty())
+                    && pts.iter().all(|id| world.resource::<Selection>().ids.contains(id))
+                    && (!has_brushes || sols.iter().all(|id| world.resource::<crate::brushes::BrushSel>().ids.contains(id)));
+                if all_on {
+                    {
+                        let mut sel = world.resource_mut::<Selection>();
+                        for id in &pts {
+                            sel.ids.remove(id);
+                        }
+                    }
+                    if has_brushes && !sols.is_empty() {
+                        crate::brushes::deselect(world, &sols);
+                    }
+                } else {
+                    world.resource_mut::<Selection>().ids.extend(pts);
+                    if has_brushes && !sols.is_empty() {
+                        crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
+                    }
+                }
+            } else if !clear || !pts.is_empty() || !sols.is_empty() {
+                if has_brushes {
+                    crate::brushes::select(world, Vec::new(), false, None, None);
+                    if !sols.is_empty() {
+                        crate::brushes::select(world, sols.clone(), true, sols.first().copied(), None);
+                    }
+                }
+                world.resource_mut::<Selection>().ids = pts.into_iter().collect();
             }
-            Ok(json!({"selection": sel.ids.iter().collect::<Vec<_>>()}))
+            let sel_out: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+            let brush_out: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|b| b.ids.iter().copied().collect()).unwrap_or_default();
+            Ok(json!({"selection": sel_out, "brushes": brush_out}))
         }
         Action::Raycast { from: Some(f), dir: Some(d), ground: true, .. } => (|| {
             let o = [f[0] as f64, f[1] as f64, f[2] as f64];
@@ -2462,7 +2502,17 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         Action::Focus { ids } => (|| {
             let ids = match ids {
                 Some(v) if !v.is_empty() && v.iter().all(|id| world.resource::<Editor>().doc.solid(*id).is_some() || world.resource::<Editor>().doc.get(*id).is_some()) => v,
-                other => target_ids(world, &other)?,
+                Some(v) => target_ids(world, &Some(v))?,
+                None => {
+                    let mut all: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
+                        all.extend(b.ids.iter().copied());
+                    }
+                    if all.is_empty() {
+                        return Err("nothing selected".into());
+                    }
+                    all
+                }
             };
             focus_ids(world, &ids)
         })(),
@@ -2593,8 +2643,28 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(json!({"selected": sel.ids.len(), "found": found.len()}))
         })(),
         Action::Group { ids, ungroup } => (|| {
-            let ids = target_ids(world, &ids)?;
-            tools::group(world, &ids, ungroup)
+            let list: Vec<u64> = match ids {
+                Some(v) => {
+                    let doc = &world.resource::<Editor>().doc;
+                    for id in &v {
+                        if !doc.is_point(*id) && doc.solid(*id).is_none() {
+                            return Err(format!("no entity or brush {id}"));
+                        }
+                    }
+                    v
+                }
+                None => {
+                    let mut all: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
+                    if let Some(b) = world.get_resource::<crate::brushes::BrushSel>() {
+                        all.extend(b.ids.iter().copied());
+                    }
+                    all
+                }
+            };
+            if list.is_empty() {
+                return Err("nothing selected".into());
+            }
+            tools::group(world, &list, ungroup)
         })(),
         Action::Copy { ids, brushes } => crate::mapclip::copy(world, ids, brushes).map(|r| r.0),
         Action::Cut => match crate::mapclip::cut(world) {
@@ -3183,9 +3253,15 @@ fn group_note(world: &mut World, ids: Vec<u64>, remove: bool) -> Vec<u64> {
         return all;
     }
     let mut other: Vec<crate::modes::Thing> = Vec::new();
-    for id in all.iter().filter(|id| !ids.contains(id) && !crate::modes::ent_ok(world, **id)) {
-        if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
-            other.push(t);
+    for id in all.iter().filter(|id| !ids.contains(id)) {
+        if world.resource::<Editor>().doc.solid(*id).is_some() {
+            if !crate::modes::brush_ok(world, *id) && !other.contains(&crate::modes::Thing::Block) {
+                other.push(crate::modes::Thing::Block);
+            }
+        } else if !crate::modes::ent_ok(world, *id) {
+            if let Some(t) = crate::modes::ent_thing(world, *id).filter(|t| !other.contains(t)) {
+                other.push(t);
+            }
         }
     }
     if !other.is_empty() {

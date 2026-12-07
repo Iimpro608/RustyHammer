@@ -35,6 +35,9 @@ pub struct Meta {
     pub files: Vec<(String, String)>,
     /// Groups («Сгруппировать») among the copied things, by their ids in the piece.
     pub groups: Vec<Vec<u64>>,
+    /// Explicitly selected point entities in a mixed selection, by their ids in the piece.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sel_points: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -211,9 +214,10 @@ pub fn piece_of(doc: &Doc, ids: &[u64], brushes: &[u64], groups: &[Vec<u64>]) ->
     let anchor = [((lo[0] + hi[0]) / 2.0).round(), ((lo[1] + hi[1]) / 2.0).round(), lo[2].round()];
     let at_zero = parts.moved(&Rigid::translate([-anchor[0], -anchor[1], -anchor[2]]), None);
     let vmf = at_zero.text(doc.line_break());
-    let inside: HashSet<u64> = parts.points.iter().map(|(id, _)| *id).collect();
+    let mut inside: HashSet<u64> = parts.points.iter().map(|(id, _)| *id).collect();
+    inside.extend(parts.solid_ids.iter().copied());
     let groups = groups.iter().map(|g| g.iter().copied().filter(|id| inside.contains(id)).collect::<Vec<u64>>()).filter(|g| g.len() > 1).collect();
-    let meta = Meta { from: doc.path.display().to_string(), things: parts.things(), blocks: parts.solids.len(), files: Vec::new(), groups };
+    let meta = Meta { from: doc.path.display().to_string(), things: parts.things(), blocks: parts.solids.len(), files: Vec::new(), groups, sel_points: Vec::new() };
     let taken = parts.points.iter().map(|(id, _)| *id).collect();
     Ok((Piece { meta, vmf }, left, taken))
 }
@@ -223,6 +227,10 @@ pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>)
     if world.get_resource::<Editor>().is_none() {
         return Err("Карта не открыта".into());
     }
+    let explicit_points: Vec<u64> = match &ids {
+        Some(v) => v.clone(),
+        None => world.resource::<crate::editor::Selection>().ids.iter().copied().collect(),
+    };
     let (ids, brushes) = match (ids, brushes) {
         (None, None) => chosen(world),
         (i, b) => {
@@ -233,6 +241,10 @@ pub fn copy(world: &mut World, ids: Option<Vec<u64>>, brushes: Option<Vec<u64>>)
     let groups: Vec<Vec<u64>> = world.resource::<crate::tools::Groups>().list.values().cloned().collect();
     // what is cut is what went into the piece: a decal that could not be copied stays on the map
     let (mut piece, left, ids) = piece_of(&world.resource::<Editor>().doc, &ids, &brushes, &groups)?;
+    if !brushes.is_empty() && !explicit_points.is_empty() {
+        let taken_set: HashSet<u64> = ids.iter().copied().collect();
+        piece.meta.sel_points = explicit_points.into_iter().filter(|id| taken_set.contains(id)).collect();
+    }
     piece.meta.files = own_files(world, &piece);
     let text = piece.text();
     let system = put_system(&text);
@@ -323,12 +335,24 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
             groups += 1;
         }
     }
-    // things and blocks are never selected together: with blocks in the piece the blocks are what the hand
-    // moves next, and the things on them go along
     if new_solids.is_empty() {
+        if world.contains_resource::<crate::brushes::Brushes>() {
+            crate::brushes::select(world, Vec::new(), false, None, None);
+        }
         world.resource_mut::<crate::editor::Selection>().ids = new_points.iter().copied().collect();
     } else {
         crate::brushes::select(world, new_solids.clone(), false, new_solids.first().copied(), None);
+        let mut keep_points: BTreeSet<u64> = piece.meta.sel_points.iter().filter_map(|id| ids.get(id).copied()).collect();
+        for g in &piece.meta.groups {
+            for id in g {
+                if let Some(nid) = ids.get(id).copied() {
+                    if new_points.contains(&nid) {
+                        keep_points.insert(nid);
+                    }
+                }
+            }
+        }
+        world.resource_mut::<crate::editor::Selection>().ids = keep_points;
     }
     let lacking = lacking(world, &src);
     let mut said: Vec<String> = Vec::new();
@@ -602,5 +626,45 @@ mod tests {
         let text = b.render();
         let again = Doc::from_text("b.vmf".into(), text.clone()).unwrap();
         assert_eq!(again.render(), text);
+    }
+
+    #[test]
+    fn mixed_block_and_elevated_prop_copy_paste_preserves_group_and_height_offset() {
+        let mut vmf = String::from("versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n");
+        vmf += &solid(2, [-512, -512, -16], [512, 512, 0]);
+        vmf += "}\n";
+        // func_detail block (entity 20, solid 21) from z=0..64 + elevated prop (entity 40) at z=160 (96 above block top)
+        vmf += &format!("entity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{}}}\n", solid(21, [0, 0, 0], [64, 64, 64]));
+        vmf += &point(40, "prop_static", "", "32 32 160", "");
+        let a = Doc::from_text("a.vmf".into(), vmf).unwrap();
+
+        let (piece, left, taken) = piece_of(&a, &[40], &[21], &[vec![21, 40]]).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(taken, vec![40]);
+        assert_eq!(piece.meta.blocks, 1);
+        assert_eq!(piece.meta.groups, vec![vec![21, 40]]);
+
+        let src = piece.doc(true).unwrap();
+        let mut dst = Doc::from_text("b.vmf".into(), map_b()).unwrap();
+        let placed = crate::prefab::plan(&mut dst, &src, &Rigid::translate([256.0, 128.0, 80.0]), 1, false);
+        assert_eq!(placed.new_points.len(), 1);
+        assert_eq!(placed.new_solids.len(), 1);
+        let new_prop = placed.ids[&40];
+        let new_solid = placed.ids[&21];
+        assert_ne!(new_prop, new_solid);
+        assert_eq!(new_prop, placed.new_points[0]);
+        assert_eq!(new_solid, placed.new_solids[0]);
+        let remapped_group: Vec<u64> = piece.meta.groups[0].iter().filter_map(|id| placed.ids.get(id).copied()).collect();
+        assert_eq!(remapped_group, vec![new_solid, new_prop]);
+
+        lay(&mut dst, &placed);
+        let prop_origin = dst.get(new_prop).unwrap().vec3("origin").unwrap();
+        let solid_text = dst.solid(new_solid).unwrap();
+        let s = crate::brushedit::parse(solid_text).unwrap();
+        let geo = crate::scene::solid_geo(&s);
+        // pasted at z=80: block spans 80..144, elevated prop stands at 240 (exact 96 above block top)
+        assert!((geo.lo[2] - 80.0).abs() < 0.01 && (geo.hi[2] - 144.0).abs() < 0.01, "{:?}..{:?}", geo.lo, geo.hi);
+        assert!((prop_origin[2] - 240.0).abs() < 0.01, "{prop_origin:?}");
+        assert!((prop_origin[2] as f64 - geo.hi[2] - 96.0).abs() < 0.01);
     }
 }

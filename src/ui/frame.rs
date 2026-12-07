@@ -11,7 +11,7 @@ use bevy_egui::egui;
 
 use super::{Action, UiState, theme};
 use crate::actions::Actions;
-use crate::editor::{self, Ents, Selection, ViewState};
+use crate::editor::{self, Ents, ViewState};
 use crate::modes::{self, Thing};
 use crate::scene;
 
@@ -329,42 +329,42 @@ pub fn end(world: &mut World) {
     u.frame = Live { top_req: req, top_done: done, ..Default::default() };
 }
 
-/// Selects by the frame: things when it caught any, else blocks and houses (the two are never selected
-/// together). Shift adds to what is selected, Ctrl takes away from it.
+/// Selects by the frame: things and blocks together when the current mode picks both.
+/// Shift adds to what is selected, Ctrl takes away from it.
 pub fn apply(world: &mut World, over: Over, a: Vec2, b: Vec2, op: Op) {
     let c = pick(world, over, a, b);
     end(world);
-    let have_things = !world.resource::<Selection>().ids.is_empty();
-    let held_blocks: Vec<u64> = world.get_resource::<crate::brushes::BrushSel>().map(|s| s.ids.iter().copied().collect()).unwrap_or_default();
-    let things = match op {
-        Op::Take => have_things,
-        Op::Add if !held_blocks.is_empty() && !have_things => false,
-        Op::Add if have_things => true,
-        _ => !c.ents.is_empty(),
-    };
     let mut acts: Vec<Action> = Vec::new();
-    if things {
-        let ids = c.ents.clone();
-        acts.push(match op {
-            Op::Set => Action::Select { ids: Some(ids), add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: false },
-            Op::Add => Action::Select { ids: Some(ids), add: true, remove: false, toggle: false, clear: false, min: None, max: None, exact: false },
-            Op::Take => Action::Select { ids: Some(ids), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: false },
-        });
-    } else if op == Op::Take {
-        let mut gone: HashSet<u64> = c.blocks.iter().copied().collect();
-        // a road or river by points leaves the selection whole, as it came in
-        let caught: std::collections::BTreeSet<u64> = gone.iter().copied().collect();
-        gone.extend(crate::shape::wholes(world.resource::<crate::editor::Editor>(), &caught).into_iter().flat_map(|(_, own)| own));
-        let left: Vec<u64> = held_blocks.iter().copied().filter(|b| !gone.contains(b)).collect();
-        if left.len() != held_blocks.len() {
-            let op = if left.is_empty() { "clear" } else { "select" };
-            acts.push(Action::Brush(crate::brushes::BrushReq { op: op.into(), ids: (!left.is_empty()).then_some(left), ..Default::default() }));
+    match op {
+        Op::Set => {
+            if c.ents.is_empty() && c.blocks.is_empty() {
+                // an empty frame drops both selections, as a click on empty ground does
+                acts.push(Action::Select { ids: Some(vec![]), add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: false });
+            } else if c.ents.is_empty() {
+                acts.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(c.blocks.clone()), add: false, ..Default::default() }));
+            } else {
+                acts.push(Action::Select { ids: Some(c.ents.clone()), add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: false });
+                if !c.blocks.is_empty() {
+                    acts.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(c.blocks.clone()), add: true, ..Default::default() }));
+                }
+            }
         }
-    } else if !c.blocks.is_empty() {
-        acts.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(c.blocks.clone()), add: op == Op::Add, ..Default::default() }));
-    } else if op == Op::Set {
-        // an empty frame drops the selection, as a click on empty ground does
-        acts.push(Action::Select { ids: Some(vec![]), add: false, remove: false, toggle: false, clear: true, min: None, max: None, exact: false });
+        Op::Add => {
+            if !c.ents.is_empty() {
+                acts.push(Action::Select { ids: Some(c.ents.clone()), add: true, remove: false, toggle: false, clear: false, min: None, max: None, exact: false });
+            }
+            if !c.blocks.is_empty() {
+                acts.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(c.blocks.clone()), add: true, ..Default::default() }));
+            }
+        }
+        Op::Take => {
+            if !c.ents.is_empty() {
+                acts.push(Action::Select { ids: Some(c.ents.clone()), add: false, remove: true, toggle: false, clear: false, min: None, max: None, exact: false });
+            }
+            if !c.blocks.is_empty() {
+                acts.push(Action::Brush(crate::brushes::BrushReq { op: "select".into(), ids: Some(c.blocks.clone()), remove: true, ..Default::default() }));
+            }
+        }
     }
     if c.ents.is_empty() && c.blocks.is_empty() && !c.other.is_empty() {
         // a frame in a mode that caught only other kinds says so, instead of doing nothing
@@ -377,33 +377,34 @@ pub fn apply(world: &mut World, over: Over, a: Vec2, b: Vec2, op: Op) {
     }
 }
 
-/// «7 вещей», «1 дом и 3 блока».
-fn words(c: &Caught, things: bool) -> String {
+/// «7 вещей», «1 дом и 3 блока», «2 вещи и 1 блок».
+fn words(c: &Caught) -> String {
     let n = |k: usize, a: &str, b: &str, d: &str| crate::names::count(k, a, b, d);
-    if things {
-        return n(c.ents.len(), "вещь", "вещи", "вещей");
-    }
-    match (c.houses, c.loose) {
-        (0, 0) => "ничего".into(),
-        (h, 0) => n(h, "дом", "дома", "домов"),
-        (0, l) => n(l, "блок", "блока", "блоков"),
-        (h, l) => format!("{} и {}", n(h, "дом", "дома", "домов"), n(l, "блок", "блока", "блоков")),
+    let ents = (!c.ents.is_empty()).then(|| n(c.ents.len(), "вещь", "вещи", "вещей"));
+    let blocks = match (c.houses, c.loose) {
+        (0, 0) if c.blocks.is_empty() => None,
+        (0, 0) => Some(n(c.blocks.len(), "блок", "блока", "блоков")),
+        (h, 0) => Some(n(h, "дом", "дома", "домов")),
+        (0, l) => Some(n(l, "блок", "блока", "блоков")),
+        (h, l) => Some(format!("{} и {}", n(h, "дом", "дома", "домов"), n(l, "блок", "блока", "блоков"))),
+    };
+    match (ents, blocks) {
+        (Some(e), Some(b)) => format!("{e} и {b}"),
+        (Some(e), None) => e,
+        (None, Some(b)) => b,
+        (None, None) => "ничего".into(),
     }
 }
 
 /// The two lines by the frame: what a release does, and which rule the frame's direction picks.
 pub fn label(c: &Caught, op: Op, touch: bool) -> [String; 2] {
-    let things = !c.ents.is_empty() || (c.blocks.is_empty() && op != Op::Take);
-    let what = words(c, things);
-    let mut first = match op {
+    let what = words(c);
+    let first = match op {
         _ if c.ents.is_empty() && c.blocks.is_empty() => "в рамке пусто".to_string(),
         Op::Set => format!("выбрано {what}"),
         Op::Add => format!("добавить {what}"),
         Op::Take => format!("убрать {what}"),
     };
-    if things && !c.blocks.is_empty() {
-        first.push_str(" · блоки — отдельной рамкой");
-    }
     let rule = if touch { "← всё, что задето рамкой" } else { "→ только то, что целиком внутри" };
     [first, format!("{rule} · Shift — добавить, Ctrl — убрать")]
 }
@@ -462,7 +463,7 @@ mod tests {
         let h = Caught { blocks: vec![5, 6, 7], houses: 1, loose: 2, ..Default::default() };
         assert_eq!(label(&h, Op::Add, false)[0], "добавить 1 дом и 2 блока");
         let both = Caught { ents: vec![1], blocks: vec![5], loose: 1, ..Default::default() };
-        assert!(label(&both, Op::Set, false)[0].contains("блоки — отдельной рамкой"));
+        assert_eq!(label(&both, Op::Set, false)[0], "выбрано 1 вещь и 1 блок");
         assert_eq!(label(&Caught::default(), Op::Set, true)[0], "в рамке пусто");
     }
 

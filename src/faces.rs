@@ -34,6 +34,8 @@ pub struct FaceSel {
     /// The stroke being painted and the faces it has already covered.
     stroke: Option<(u64, BTreeSet<(u64, usize)>)>,
     strokes: u64,
+    /// True while `Tool::Faces` is active so leaving it clears face selection and highlight.
+    was_faces: bool,
 }
 
 /// Texture axes of a side: texel = (p · u) / scale + shift.
@@ -460,10 +462,16 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
         "clear" => {
             let mut s = world.resource_mut::<FaceSel>();
             s.faces.clear();
+            s.hover = None;
+            s.press = None;
             s.eyedrop = false;
             s.paint = None;
             s.stroke = None;
             s.rev += 1;
+            drop(s);
+            if let Some(mut v) = world.get_resource_mut::<FaceView>() {
+                clear_view(&mut v);
+            }
             Ok(json!({"selected": 0}))
         }
         "eyedrop" => {
@@ -625,10 +633,72 @@ pub fn info(world: &mut World) -> Value {
         "size": [v.size.0, v.size.1],
         "map": v.map.as_ref().map(|m| json!({"u": m.u, "v": m.v, "shift": m.shift, "scale": m.scale, "rot": m.rot})),
         "hover": s.hover.map(|f| json!([f.0, f.1])),
+        "drawn_polys": v.polys.len(),
+        "hover_drawn": v.hover.is_some(),
         "eyedrop": s.eyedrop,
         "paint": s.paint,
         "replace": v.replace.as_ref().map(|(m, n)| json!({"material": m, "faces": n})),
     })
+}
+
+fn clear_view(v: &mut FaceView) {
+    v.count = 0;
+    v.polys.clear();
+    v.hover = None;
+    v.eyedrop = false;
+    v.paint = None;
+    v.seen = (0, 0, None, 0);
+}
+
+/// Clears selected faces and transient highlight state without changing object selection.
+pub fn clear_sel(s: &mut FaceSel, v: &mut FaceView) {
+    if !s.faces.is_empty() || s.hover.is_some() || s.press.is_some() || s.eyedrop || s.paint.is_some() || s.stroke.is_some() {
+        s.faces.clear();
+        s.hover = None;
+        s.press = None;
+        s.eyedrop = false;
+        s.paint = None;
+        s.stroke = None;
+        s.rev += 1;
+    }
+    clear_view(v);
+}
+
+/// Dismisses face selection, hover and tool-only pickers when leaving `Tool::Faces`.
+pub fn leave_res(s: &mut FaceSel, v: &mut FaceView, f: &mut FaceUi) {
+    s.was_faces = false;
+    clear_sel(s, v);
+    if !f.target {
+        f.browser = false;
+        f.paint_pick = false;
+        f.replace_pick = false;
+    }
+}
+
+/// World-based counterpart of [`leave_res`] for tool switches and mode changes.
+pub fn leave(world: &mut World) {
+    if let Some(mut s) = world.get_resource_mut::<FaceSel>() {
+        s.was_faces = false;
+        if !s.faces.is_empty() || s.hover.is_some() || s.press.is_some() || s.eyedrop || s.paint.is_some() || s.stroke.is_some() {
+            s.faces.clear();
+            s.hover = None;
+            s.press = None;
+            s.eyedrop = false;
+            s.paint = None;
+            s.stroke = None;
+            s.rev += 1;
+        }
+    }
+    if let Some(mut v) = world.get_resource_mut::<FaceView>() {
+        clear_view(&mut v);
+    }
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        if !f.target {
+            f.browser = false;
+            f.paint_pick = false;
+            f.replace_pick = false;
+        }
+    }
 }
 
 /// Another map is open: no faces picked, no brush armed, no replacement waiting.
@@ -639,7 +709,12 @@ pub fn forget(world: &mut World) {
         s.stroke = None;
         s.eyedrop = false;
         s.hover = None;
+        s.press = None;
+        s.was_faces = false;
         s.rev += 1;
+    }
+    if let Some(mut v) = world.get_resource_mut::<FaceView>() {
+        clear_view(&mut v);
     }
     if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
         f.replace_from = None;
@@ -657,6 +732,14 @@ fn to_bevy_poly(poly: &[V3]) -> Vec<Vec3> {
 }
 
 fn refresh_now(world: &mut World) {
+    if let Some(u) = world.get_resource::<crate::ui::UiState>() {
+        let in_faces = u.tool == crate::ui::Tool::Faces;
+        if in_faces {
+            world.resource_mut::<FaceSel>().was_faces = true;
+        } else if world.resource::<FaceSel>().was_faces {
+            leave(world);
+        }
+    }
     let rev = world.resource::<Editor>().revision;
     let (srev, hover) = {
         let s = world.resource::<FaceSel>();
@@ -736,7 +819,8 @@ fn refresh(world: &mut World) {
 }
 
 fn draw(mut g: Gizmos<FaceLines>, v: Res<FaceView>, u: Option<Res<crate::ui::UiState>>) {
-    if !u.is_some_and(|u| u.tool == crate::ui::Tool::Faces) && v.count == 0 {
+    let in_faces = u.is_some_and(|u| u.tool == crate::ui::Tool::Faces);
+    if !in_faces && v.polys.is_empty() {
         return;
     }
     let sel = Color::srgb(1.0, 0.62, 0.2);
@@ -748,8 +832,10 @@ fn draw(mut g: Gizmos<FaceLines>, v: Res<FaceView>, u: Option<Res<crate::ui::UiS
             g.linestrip(ring.iter().copied().chain(ring.first().copied()), sel);
         }
     }
-    if let Some(h) = &v.hover {
-        g.linestrip(h.iter().copied().chain(h.first().copied()), Color::srgba(1.0, 1.0, 1.0, 0.7));
+    if in_faces {
+        if let Some(h) = &v.hover {
+            g.linestrip(h.iter().copied().chain(h.first().copied()), Color::srgba(1.0, 1.0, 1.0, 0.7));
+        }
     }
 }
 
@@ -1437,5 +1523,114 @@ mod tests {
         assert!(dot(r.u, n).abs() < 1e-9 && (dot(r.u, m.u)).abs() < 1e-6, "{r:?}");
         let (u, v) = face_axes([0.0, -0.6, 0.8]);
         assert!(dot(u, [0.0, -0.6, 0.8]).abs() < 1e-9 && dot(v, [0.0, -0.6, 0.8]).abs() < 1e-9);
+    }
+
+    fn face_world() -> World {
+        let vmf = format!("versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{BOX}}}\nentity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/crate.mdl\"\n\t\"origin\" \"64 32 128\"\n}}\n");
+        let doc = crate::doc::Doc::from_text(std::path::PathBuf::from("faces_test.vmf"), vmf).unwrap();
+        let bvh = Arc::new(crate::pick::Bvh::new(Vec::new()));
+        let mut world = World::new();
+        world.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 1,
+            saved_revision: 1,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        world.insert_resource(crate::ui::UiState::new_for_test());
+        world.init_resource::<FaceSel>();
+        world.init_resource::<FaceView>();
+        world.init_resource::<FaceUi>();
+        world.init_resource::<crate::editor::Selection>();
+        world.init_resource::<crate::brushes::BrushSel>();
+        world.init_resource::<crate::editor::ViewState>();
+        world
+    }
+
+    #[test]
+    fn face_selection_clears_on_escape_and_tool_switch_while_keeping_object_selection() {
+        let mut world = face_world();
+        world.resource_mut::<crate::brushes::BrushSel>().ids.insert(5);
+        world.resource_mut::<crate::editor::Selection>().ids.insert(10);
+        world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Faces;
+
+        // select two actual faces and a hovered face
+        {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.faces.insert((5, 0));
+            s.faces.insert((5, 2));
+            s.hover = Some((5, 4));
+            s.rev += 1;
+        }
+        refresh_now(&mut world);
+        assert_eq!(world.resource::<FaceView>().count, 2);
+        assert_eq!(world.resource::<FaceView>().polys.len(), 2);
+        assert!(world.resource::<FaceView>().hover.is_some());
+
+        // Escape in Faces clears face selection and drawn highlight polygons
+        world.resource_scope(|world, mut s: Mut<FaceSel>| {
+            let mut v = world.resource_mut::<FaceView>();
+            clear_sel(&mut s, &mut v);
+        });
+        assert!(world.resource::<FaceSel>().faces.is_empty());
+        assert!(world.resource::<FaceSel>().hover.is_none());
+        assert_eq!(world.resource::<FaceView>().count, 0);
+        assert!(world.resource::<FaceView>().polys.is_empty());
+        assert!(world.resource::<FaceView>().hover.is_none());
+        assert!(world.resource::<crate::brushes::BrushSel>().ids.contains(&5));
+        assert!(world.resource::<crate::editor::Selection>().ids.contains(&10));
+
+        // Re-select faces, leave Faces via tool command (Q -> Select): face state and highlight dismiss, objects stay selected
+        {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.faces.insert((5, 0));
+            s.faces.insert((5, 1));
+            s.hover = Some((5, 3));
+            s.eyedrop = true;
+            s.paint = Some("dev/a".into());
+            s.rev += 1;
+            let mut f = world.resource_mut::<FaceUi>();
+            f.browser = true;
+            f.target = false;
+        }
+        refresh_now(&mut world);
+        assert_eq!(world.resource::<FaceView>().polys.len(), 2);
+
+        assert!(crate::ui::ui_command(&mut world, crate::cmds::Cmd::ToolSelect));
+        assert_eq!(world.resource::<crate::ui::UiState>().tool, crate::ui::Tool::Select);
+        assert!(world.resource::<FaceSel>().faces.is_empty());
+        assert!(world.resource::<FaceSel>().hover.is_none());
+        assert!(!world.resource::<FaceSel>().eyedrop);
+        assert!(world.resource::<FaceSel>().paint.is_none());
+        assert!(!world.resource::<FaceUi>().browser);
+        assert_eq!(world.resource::<FaceView>().count, 0);
+        assert!(world.resource::<FaceView>().polys.is_empty());
+        assert!(world.resource::<FaceView>().hover.is_none());
+        assert!(world.resource::<crate::brushes::BrushSel>().ids.contains(&5));
+        assert!(world.resource::<crate::editor::Selection>().ids.contains(&10));
+
+        // Leaving Faces when FaceUi.browser is picking for another tool keeps target picker open
+        world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Faces;
+        refresh_now(&mut world);
+        {
+            let mut s = world.resource_mut::<FaceSel>();
+            s.faces.insert((5, 0));
+            s.rev += 1;
+            let mut f = world.resource_mut::<FaceUi>();
+            f.browser = true;
+            f.target = true;
+        }
+        refresh_now(&mut world);
+        world.resource_mut::<crate::ui::UiState>().tool = crate::ui::Tool::Block;
+        refresh_now(&mut world);
+        assert!(world.resource::<FaceSel>().faces.is_empty());
+        assert!(world.resource::<FaceView>().polys.is_empty());
+        assert!(world.resource::<FaceUi>().browser);
     }
 }

@@ -349,6 +349,68 @@ fn sig(e: &Ent) -> String {
     format!("{}|{}", e.class().to_ascii_lowercase(), e.get("model").unwrap_or("").to_ascii_lowercase())
 }
 
+fn solid_sig(doc: &crate::doc::Doc, id: u64) -> Option<String> {
+    let o = doc.solid_owner(id)?;
+    let cls = doc
+        .owner_kv(o)
+        .and_then(|kv| kv.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("classname")).map(|(_, v)| v.to_ascii_lowercase()))
+        .unwrap_or_else(|| "worldspawn".into());
+    Some(format!("solid|{cls}"))
+}
+
+/// Stable member signature for `.wfgroups.json`: point entities keep `class|model`, solids use `solid|owner_class`.
+/// Brush entities themselves are never stored separately from their solids.
+pub fn member_sig(doc: &crate::doc::Doc, id: u64) -> Option<String> {
+    if doc.is_point(id) {
+        doc.get(id).map(sig)
+    } else if doc.solid(id).is_some() {
+        solid_sig(doc, id)
+    } else {
+        None
+    }
+}
+
+/// Splits member ids into point entities and solids, keeping only live members of `doc`.
+pub fn split_members(doc: &crate::doc::Doc, ids: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let mut points = Vec::new();
+    let mut solids = Vec::new();
+    for &id in ids {
+        if doc.is_point(id) {
+            points.push(id);
+        } else if doc.solid(id).is_some() {
+            solids.push(id);
+        }
+    }
+    (points, solids)
+}
+
+/// Parses `.wfgroups.json` against `doc`, keeping only groups with at least two matching live members.
+pub fn parse_groups(text: &str, doc: &crate::doc::Doc) -> BTreeMap<u32, Vec<u64>> {
+    let mut list = BTreeMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return list };
+    let mut n = 1;
+    for grp in v["groups"].as_array().cloned().unwrap_or_default() {
+        let mut ids: Vec<u64> = grp
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| {
+                let id = m[0].as_u64()?;
+                let want = member_sig(doc, id)?;
+                (m[1].as_str() == Some(want.as_str())).then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.len() > 1 {
+            list.insert(n, ids);
+            n += 1;
+        }
+    }
+    list
+}
+
 impl Groups {
     fn reindex(&mut self) {
         self.of.clear();
@@ -375,7 +437,7 @@ impl Groups {
         let groups: Vec<Value> = self
             .list
             .values()
-            .map(|ids| json!(ids.iter().filter_map(|id| doc.get(*id).map(|e| json!([id, sig(e)]))).collect::<Vec<_>>()))
+            .map(|ids| json!(ids.iter().filter_map(|id| member_sig(doc, *id).map(|s| json!([id, s]))).collect::<Vec<_>>()))
             .collect();
         serde_json::to_string_pretty(&json!({"groups": groups})).unwrap_or_default()
     }
@@ -396,39 +458,25 @@ pub fn load_groups(world: &mut World) {
     let file = groups_file(&path);
     let mut g = Groups { file: Some(file.clone()), ..Default::default() };
     if let Ok(t) = std::fs::read_to_string(&file) {
-        if let Ok(v) = serde_json::from_str::<Value>(&t) {
-            let ed = world.resource::<Editor>();
-            let mut n = 1;
-            for grp in v["groups"].as_array().cloned().unwrap_or_default() {
-                let ids: Vec<u64> = grp
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .iter()
-                    .filter_map(|m| {
-                        let id = m[0].as_u64()?;
-                        let e = ed.doc.get(id)?;
-                        (m[1].as_str() == Some(sig(e).as_str())).then_some(id)
-                    })
-                    .collect();
-                if ids.len() > 1 {
-                    g.list.insert(n, ids);
-                    n += 1;
-                }
-            }
-        }
+        g.list = parse_groups(&t, &world.resource::<Editor>().doc);
     }
     g.reindex();
     world.insert_resource(g);
 }
 
 pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
-    if !ungroup && ids.len() < 2 {
+    let mut uniq: Vec<u64> = {
+        let doc = &world.resource::<Editor>().doc;
+        ids.iter().copied().filter(|id| member_sig(doc, *id).is_some()).collect()
+    };
+    uniq.sort_unstable();
+    uniq.dedup();
+    if !ungroup && uniq.len() < 2 {
         return Err("a group needs at least two entities".into());
     }
     let mut g = world.remove_resource::<Groups>().unwrap_or_default();
     let before = (g.list.clone(), g.of.clone());
-    for id in ids {
+    for id in &uniq {
         if let Some(k) = g.of.get(id).copied() {
             if let Some(v) = g.list.get_mut(&k) {
                 v.retain(|x| x != id);
@@ -441,7 +489,7 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
     let mut made = None;
     if !ungroup {
         let k = g.list.keys().next_back().copied().unwrap_or(0) + 1;
-        g.list.insert(k, ids.to_vec());
+        g.list.insert(k, uniq);
         made = Some(k);
     }
     g.reindex();
@@ -495,4 +543,48 @@ pub fn draw_figure(g: &mut Gizmos, feet: Vec3) {
     g.line(feet + Vec3::new(5.0, 0.0, 0.0), hip, c);
     g.line(neck - Vec3::Y * 4.0, neck + Vec3::new(-14.0, -22.0, 0.0), c);
     g.line(neck - Vec3::Y * 4.0, neck + Vec3::new(14.0, -22.0, 0.0), c);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::Doc;
+
+    fn sample_doc() -> Doc {
+        let solid = |id: u64, z0: i32, z1: i32| {
+            format!(
+                "\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 64 {z1}) (64 64 {z1}) (64 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 0 {z0}) (64 0 {z0}) (64 64 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(0 64 {z1}) (0 0 {z1}) (0 0 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 64 {z0}) (64 0 {z0}) (64 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[0 1 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 64 {z1}) (0 64 {z1}) (0 64 {z0})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{}\"\n\t\t\t\"plane\" \"(64 0 {z0}) (0 0 {z0}) (0 0 {z1})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 0 -1 0] 0.25\"\n\t\t}}\n\t}}\n",
+                id + 1, id + 2, id + 3, id + 4, id + 5, id + 6
+            )
+        };
+        let vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{}}}\nentity\n{{\n\t\"id\" \"40\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/crate.mdl\"\n\t\"origin\" \"32 32 160\"\n}}\nentity\n{{\n\t\"id\" \"41\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"origin\" \"96 32 160\"\n}}\n",
+            solid(2, -16, 0),
+            solid(21, 0, 64),
+        );
+        Doc::from_text(PathBuf::from("mixed_groups.vmf"), vmf).unwrap()
+    }
+
+    #[test]
+    fn mixed_group_roundtrips_and_never_accepts_brush_entity_id() {
+        let doc = sample_doc();
+        assert_eq!(member_sig(&doc, 40).as_deref(), Some("prop_static|models/crate.mdl"));
+        assert_eq!(member_sig(&doc, 21).as_deref(), Some("solid|func_detail"));
+        assert_eq!(member_sig(&doc, 2).as_deref(), Some("solid|worldspawn"));
+        // brush entity id 20 owns solid 21 and must never be stored alongside its solid
+        assert_eq!(member_sig(&doc, 20), None);
+
+        let mut g = Groups::default();
+        g.list.insert(1, vec![21, 40]);
+        g.list.insert(2, vec![40, 41]);
+        g.reindex();
+        let saved = g.text(&doc);
+        let loaded = parse_groups(&saved, &doc);
+        assert_eq!(loaded.get(&1), Some(&vec![21, 40]));
+        assert_eq!(loaded.get(&2), Some(&vec![40, 41]));
+
+        let (pts, sols) = split_members(&doc, &[20, 21, 40]);
+        assert_eq!(pts, vec![40]);
+        assert_eq!(sols, vec![21]);
+    }
 }

@@ -57,6 +57,28 @@ pub fn open_list(world: &mut World) {
     world.resource_mut::<Xfer>().open = true;
 }
 
+/// True when the active room already lists or has offered `rel` with bytes different from `bytes`.
+pub fn path_taken_with_other_bytes(world: &World, rel: &str, bytes: &[u8]) -> bool {
+    let Some(x) = world.get_resource::<Xfer>() else { return false };
+    if !x.live {
+        return false;
+    }
+    let key = crate::vfs::normalize(rel);
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(e) = x.list.get(&key) {
+        if e.refused.is_none() && e.hash != hash {
+            return true;
+        }
+    }
+    if let Some(h) = x.offered.get(&key) {
+        if !h.is_empty() && *h != hash {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<Xfer>().add_systems(Update, drive.after(super::client::pump)).add_systems(bevy_egui::EguiPrimaryContextPass, ui);
 }

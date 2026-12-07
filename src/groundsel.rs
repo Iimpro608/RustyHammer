@@ -60,25 +60,28 @@ fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static Gro
     let g = GROUNDS.iter().find(|g| g.key == key).ok_or_else(|| format!("ground: {} (not {key})", GROUNDS.iter().map(|g| g.key).collect::<Vec<_>>().join(", ")))?;
     let Some(own) = &g.own else { return Ok((g.material.to_string(), g)) };
     let unsaved = format!("«{}» — это свой материал карты, его файл кладётся в папку рядом с картой. Сохраните карту в файл и выберите снова.", g.label);
+    let (root, own_dir) = map_own_dir(world, &unsaved)?;
+    // switch the VFS to the map's destination project folder BEFORE reading layers (e.g. after Save As)
+    crate::paint::sync_project_root(world, &root);
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
-    let (_, own_dir) = map_own_dir(world, &unsaved)?;
     let leaf = format!("ground_{key}");
-    let flat = format!("{own_dir}/flat_normal");
+    let flat = crate::paint::choose_flat_normal(&root, &own_dir);
     let pbr_mat = format!("{own_dir}/{leaf}_pbr");
-    let out = own.vmt_in(Some(&vfs), Some(&flat), Some(&pbr_mat));
+    let pbr_ok = crate::paint::can_use_pbr_path(&root, &pbr_mat, false);
+    let out = own.vmt_in(Some(&vfs), Some(&flat), pbr_ok.then_some(pbr_mat.as_str()));
     let m = map_blend(world, &leaf, &out, g.label, &unsaved)?;
-    crate::paint::refresh_blend(world, &m);
+    let m = crate::paint::refresh_blend(world, &m).unwrap_or(m);
     Ok((m, g))
 }
 
 /// A material of the map's own, `<own folder>/<leaf>`, in the resources folder of the map's file as it is now,
 /// written with `text` unless that very file is there. `unsaved` is the refusal for a map not yet in a file.
 pub fn map_material(world: &mut World, leaf: &str, text: &str, title: &str, unsaved: &str) -> Result<String, String> {
-    let out = crate::paint::BlendVmt { text: text.to_string(), pbr: None, uses_flat: false };
+    let out = crate::paint::BlendVmt { text: text.to_string(), pbr: None, uses_flat: false, flat_tex: None };
     map_blend(world, leaf, &out, title, unsaved)
 }
 
-/// Like [`map_material`], also writing the map's shared `flat_normal.vtf` and companion `_pbr.vmt` when needed.
+/// Like [`map_material`], also writing the map's shared flat normal and companion `_pbr.vmt` when needed.
 pub fn map_blend(world: &mut World, leaf: &str, out: &crate::paint::BlendVmt, title: &str, unsaved: &str) -> Result<String, String> {
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
     let (root, own_dir) = map_own_dir(world, unsaved)?;
@@ -93,7 +96,8 @@ pub fn map_blend(world: &mut World, leaf: &str, out: &crate::paint::BlendVmt, ti
     let known = vfs.exists(&rel);
     let exists = root.join(&rel).exists();
     let flat_written = if out.uses_flat && !exists {
-        crate::paint::ensure_flat_normal(&root, &format!("{own_dir}/flat_normal"))?
+        let flat = out.flat_tex.clone().unwrap_or_else(|| crate::paint::choose_flat_normal(&root, &own_dir));
+        crate::paint::ensure_flat_normal(&root, &flat)?
     } else {
         false
     };

@@ -164,10 +164,12 @@ const NON_TEX_KEYS: &[&str] = &[
     "$bottommaterial", "$underwateroverlay", "$crackmaterial", "$fallbackmaterial",
 ];
 
-/// Keys emitted by [`dx12_pbr_vmt`] for a generated `<material>_pbr.vmt`.
+/// Keys emitted by [`dx12_pbr_vmt`] or the ground-blend writer for a generated `<material>_pbr.vmt`.
 const OWN_PBR_KEYS: &[&str] = &[
     "$basetexture", "$bumpmap", "$mraotexture", "$envmap", "$surfaceprop",
     "$parallax", "$parallaxdepth", "$parallaxcenter",
+    "$basetexture2", "$surfaceprop2", "$basetexturetransform", "$basetexturetransform2",
+    "$bumpmap2", "$mraotexture2",
 ];
 
 /// Render-target / procedural names such as `_rt_camera`: leading underscore with no folder slash.

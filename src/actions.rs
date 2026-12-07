@@ -1833,7 +1833,12 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             Ok(crate::plainbuild::settings_json(world))
         }
         Action::NewMap(r) => {
-            let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+            // reuse the loaded VFS only when the open project adds no extra mounts; ensure_own_in skips its project overlay
+            let has_mounts = world
+                .get_resource::<crate::app::project::ProjectState>()
+                .and_then(|p| p.get())
+                .is_some_and(|l| !l.proj.mounts.is_empty());
+            let vfs = (!has_mounts).then(|| world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone())).flatten();
             match crate::app::newmap::make_with(&r, vfs.as_deref()) {
                 Ok((_, info)) if r.dry => Ok(info),
                 Ok((path, _)) => {

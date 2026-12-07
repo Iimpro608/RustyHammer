@@ -151,17 +151,21 @@ fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
 
 /// The shader block with patches applied, DirectX blocks still as written.
 fn load_raw(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read(p), path, depth)
+}
+
+fn load_raw_with(read: &impl Fn(&str) -> Option<Vec<u8>>, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     if depth > 8 {
         return None;
     }
-    let bytes = vfs.read(path)?;
+    let bytes = read(path)?;
     let text = String::from_utf8_lossy(&bytes);
     let nodes = kv::parse(&text);
     let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
     let shader = root.key.to_ascii_lowercase();
     if shader == "patch" {
         let inc = root.get("include")?;
-        let (sh, mut params) = load_raw(vfs, &normalize(inc), depth + 1)?;
+        let (sh, mut params) = load_raw_with(read, &normalize(inc), depth + 1)?;
         apply_patch(&mut params, &root);
         return Some((sh, params));
     }
@@ -263,9 +267,19 @@ pub fn expanded(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
     load_vmt(vfs, &vmt_path(name), 0)
 }
 
+/// Like [`expanded`], skipping the project's own overlay.
+pub fn expanded_without_project(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read_without_project(p), &vmt_path(name), 0).map(|(s, p)| (s, for_this_hardware(p)))
+}
+
 /// A material with its patches applied and its blocks for other DirectX levels kept: to be written out again.
 pub fn as_written(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
     load_raw(vfs, &vmt_path(name), 0)
+}
+
+/// Like [`as_written`], skipping the project's own overlay.
+pub fn as_written_without_project(vfs: &Vfs, name: &str) -> Option<(String, Vec<Node>)> {
+    load_raw_with(&|p| vfs.read_without_project(p), &vmt_path(name), 0)
 }
 
 /// One parameter of a material, as written (patches and includes followed).

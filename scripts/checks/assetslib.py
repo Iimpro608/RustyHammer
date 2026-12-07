@@ -509,6 +509,36 @@ def bsp_static_props(path):
     return []
 
 
+def bsp_static_prop_records(path):
+    """Static prop game lump ('sprp'): (version, stride, records), where each record has
+    'model', 'origin' and 'scale' (final float of each 80-byte record when version == 11)."""
+    data = open(path, 'rb').read()
+    gl = bsp_lump(data, 35)
+    n = struct.unpack_from('<i', gl, 0)[0]
+    for k in range(n):
+        gid, flags, ver, ofs, ln = struct.unpack_from('<iHHii', gl, 4 + k * 16)
+        if gid == 0x73707270:
+            sp = data[ofs:ofs + ln]
+            nd = struct.unpack_from('<i', sp, 0)[0]
+            names = [sp[4 + i * 128:4 + i * 128 + 128].split(b'\0')[0].decode('latin1').lower().replace('\\', '/') for i in range(nd)]
+            p = 4 + nd * 128
+            nl = struct.unpack_from('<i', sp, p)[0]
+            p += 4 + nl * 2
+            cnt = struct.unpack_from('<i', sp, p)[0]
+            p += 4
+            stride = (len(sp) - p) // cnt if cnt > 0 else 0
+            recs = []
+            for i in range(cnt):
+                rec = p + i * stride
+                origin = struct.unpack_from('<3f', sp, rec)
+                midx = struct.unpack_from('<H', sp, rec + 24)[0]
+                model = names[midx] if midx < len(names) else ''
+                sc = struct.unpack_from('<f', sp, rec + 76)[0] if (ver == 11 and stride == 80) else None
+                recs.append({'model': model, 'origin': origin, 'scale': sc})
+            return ver, stride, recs
+    return None, 0, []
+
+
 # ------------------------------------------------------------------ prefab and placing helpers
 
 def ents_of(text):

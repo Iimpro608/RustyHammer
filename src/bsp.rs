@@ -42,12 +42,24 @@ fn f32_at(b: &[u8], o: usize) -> Option<f32> {
     b.get(o..o + 4).map(|s| f32::from_le_bytes(s.try_into().unwrap()))
 }
 
+/// One static prop record read from the `sprp` game lump.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StaticProp {
+    pub model: usize,
+    pub origin: [f32; 3],
+    /// Uniform scale stored in `sprp` v11 (stride 80, final float of the record).
+    pub scale: Option<f32>,
+}
+
 /// What a static or detail prop lump holds: model names and how many props use each.
 #[derive(Clone, Debug, Default)]
 pub struct PropLump {
     pub names: Vec<String>,
     pub per_model: Vec<usize>,
     pub count: usize,
+    pub version: i32,
+    pub stride: usize,
+    pub props: Vec<StaticProp>,
 }
 
 impl Bsp {
@@ -209,41 +221,55 @@ impl Bsp {
     }
 
     pub fn static_props(&self) -> Option<PropLump> {
-        let (_ver, d) = self.game_lump(b"sprp")?;
+        let (version, d) = self.game_lump(b"sprp")?;
         let nd = i32_at(d, 0)?.max(0) as usize;
         let names = Self::names(d, nd, 4);
-        let mut p = 4 + 128 * nd;
+        let mut p = 4usize.checked_add(128usize.checked_mul(nd)?)?;
         let nl = i32_at(d, p)?.max(0) as usize;
-        p += 4 + 2 * nl;
+        p = p.checked_add(4)?.checked_add(2usize.checked_mul(nl)?)?;
         let count = i32_at(d, p)?.max(0) as usize;
-        p += 4;
+        p = p.checked_add(4)?;
+        if p > d.len() {
+            return None;
+        }
         let mut per_model = vec![0; nd];
+        let mut stride = 0usize;
+        let mut props = Vec::with_capacity(count);
         if count > 0 {
-            let stride = (d.len() - p) / count;
-            // origin, angles, then the model's dictionary index
+            stride = (d.len() - p) / count;
+            let has_scale = version == 11 && stride == 80;
+            // origin, angles, then the model's dictionary index; v11 stride 80 ends with uniformscale
             for k in 0..count {
-                if let Some(m) = u16_at(d, p + k * stride + 24) {
+                let rec = p + k * stride;
+                if let Some(m) = u16_at(d, rec + 24) {
                     if let Some(c) = per_model.get_mut(m as usize) {
                         *c += 1;
                     }
+                    let origin = [f32_at(d, rec).unwrap_or(0.0), f32_at(d, rec + 4).unwrap_or(0.0), f32_at(d, rec + 8).unwrap_or(0.0)];
+                    let scale = if has_scale { f32_at(d, rec + 76) } else { None };
+                    props.push(StaticProp { model: m as usize, origin, scale });
                 }
             }
         }
-        Some(PropLump { names, per_model, count })
+        Some(PropLump { names, per_model, count, version, stride, props })
     }
 
     pub fn detail_props(&self) -> Option<PropLump> {
-        let (_ver, d) = self.game_lump(b"dprp")?;
+        let (version, d) = self.game_lump(b"dprp")?;
         let nd = i32_at(d, 0)?.max(0) as usize;
         let names = Self::names(d, nd, 4);
-        let mut p = 4 + 128 * nd;
+        let mut p = 4usize.checked_add(128usize.checked_mul(nd)?)?;
         let ns = i32_at(d, p)?.max(0) as usize;
-        p += 4 + 32 * ns;
+        p = p.checked_add(4)?.checked_add(32usize.checked_mul(ns)?)?;
         let count = i32_at(d, p)?.max(0) as usize;
-        p += 4;
+        p = p.checked_add(4)?;
+        if p > d.len() {
+            return None;
+        }
         let mut per_model = vec![0; nd];
+        let mut stride = 0usize;
         if count > 0 {
-            let stride = (d.len() - p) / count;
+            stride = (d.len() - p) / count;
             // origin, angles, then the model index; sprites share index 0
             for k in 0..count {
                 if let Some(m) = u16_at(d, p + k * stride + 24) {
@@ -253,7 +279,7 @@ impl Bsp {
                 }
             }
         }
-        Some(PropLump { names, per_model, count })
+        Some(PropLump { names, per_model, count, version, stride, props: Vec::new() })
     }
 
     /// Bounds of the world model (model 0).
@@ -333,5 +359,53 @@ mod tests {
         assert_eq!(p.count, 3);
         assert_eq!(p.per_model, vec![1, 2]);
         assert_eq!(p.names[1], "models/b.mdl");
+        assert_eq!(p.version, 10);
+        assert_eq!(p.stride, 76);
+        assert!(p.props.iter().all(|r| r.scale.is_none()));
+    }
+
+    #[test]
+    fn static_prop_lump_v11_stride_80_scales() {
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&1i32.to_le_bytes());
+        let mut name = [0u8; 128];
+        let mdl = b"models/props_debris/concrete_section128wall002a.mdl";
+        name[..mdl.len()].copy_from_slice(mdl);
+        sp.extend_from_slice(&name);
+        sp.extend_from_slice(&0i32.to_le_bytes());
+        sp.extend_from_slice(&3i32.to_le_bytes());
+        for (x, sc) in [(120.0f32, 0.5f32), (256.0, 1.0), (390.0, 1.75)] {
+            let mut r = [0u8; 80];
+            r[0..4].copy_from_slice(&x.to_le_bytes());
+            r[4..8].copy_from_slice(&128.0f32.to_le_bytes());
+            r[8..12].copy_from_slice(&64.0f32.to_le_bytes());
+            r[24..26].copy_from_slice(&0u16.to_le_bytes());
+            r[76..80].copy_from_slice(&sc.to_le_bytes());
+            sp.extend_from_slice(&r);
+        }
+        let mut b = header();
+        let dir_at = b.len();
+        let mut gl = Vec::new();
+        gl.extend_from_slice(&1i32.to_le_bytes());
+        let mut id = *b"sprp";
+        id.reverse();
+        gl.extend_from_slice(&id);
+        gl.extend_from_slice(&0u16.to_le_bytes());
+        gl.extend_from_slice(&11u16.to_le_bytes());
+        let data_off = dir_at + gl.len() + 8;
+        gl.extend_from_slice(&(data_off as i32).to_le_bytes());
+        gl.extend_from_slice(&(sp.len() as i32).to_le_bytes());
+        gl.extend_from_slice(&sp);
+        set_lump(&mut b, 35, &gl, 0);
+        let bsp = Bsp::parse(b).unwrap();
+        let p = bsp.static_props().unwrap();
+        assert_eq!(p.version, 11);
+        assert_eq!(p.stride, 80);
+        assert_eq!(p.count, 3);
+        assert_eq!(p.per_model, vec![3]);
+        assert_eq!(p.props.len(), 3);
+        assert_eq!(p.props[0], StaticProp { model: 0, origin: [120.0, 128.0, 64.0], scale: Some(0.5) });
+        assert_eq!(p.props[1], StaticProp { model: 0, origin: [256.0, 128.0, 64.0], scale: Some(1.0) });
+        assert_eq!(p.props[2], StaticProp { model: 0, origin: [390.0, 128.0, 64.0], scale: Some(1.75) });
     }
 }

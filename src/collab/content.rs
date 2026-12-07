@@ -847,7 +847,7 @@ fn refresh(world: &mut World) {
     }
     if arrived.iter().any(|f| f.ends_with(".vtf")) {
         if let Some(mut lib) = world.get_resource_mut::<Lib>() {
-            lib.invalidate_tex_files(|f| arrived.contains(f));
+            lib.invalidate_tex_files(arrived.iter().filter(|f| f.ends_with(".vtf")));
         }
     }
     let Some(r) = world.get_resource::<Editor>().map(|e| crate::content::refs(&e.doc)) else { return };
@@ -913,7 +913,7 @@ fn refresh(world: &mut World) {
 /// Reloads a cached material in place so existing handles on live models and brushes stay valid.
 fn reload_model_material(world: &mut World, m: &str) {
     crate::brushes::forget_material(world, m);
-    if !world.resource::<Lib>().mats.contains_key(m) {
+    if !world.resource::<Lib>().has_material(m) {
         return;
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {

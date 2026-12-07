@@ -274,7 +274,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
     let relief_a = relief_s.a;
     let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
-    let env_mask = textureSample(t5, s5, uv1).rgb;
     let dp1 = dpdx(in.world_position.xyz);
     let dp2 = dpdy(in.world_position.xyz);
     let duv1 = dpdx(uv1);
@@ -418,7 +417,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         // the ground below, as bright as the light on the surface, stronger at a grazing look
         var smask = vec3<f32>(1.0);
         if (p.anim.z > 3.5) {
-            smask = env_mask;
+            smask = textureSampleGrad(t5, s5, uv1, duv1, duv2).rgb;
         } else if (p.anim.z > 2.5) {
             smask = vec3<f32>(1.0 - base_a);
         } else if (p.anim.z > 1.5) {

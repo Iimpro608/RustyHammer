@@ -181,7 +181,7 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
     Some(m)
 }
 
-/// True when a secondary transform (`$bumptransform`, `$envmapmasktransform`) is set and does not match `$basetexturetransform`.
+/// True when `$bumptransform` is set and does not match `$basetexturetransform`.
 fn transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
     let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
@@ -191,6 +191,21 @@ fn transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
     };
     let base = base_xf.unwrap_or(IDENT_XF);
     m.iter().zip(base.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
+}
+
+/// True when a separate `$envmapmask` transform does not match `$basetexturetransform`.
+/// An omitted `$envmapmasktransform` is identity, so it differs whenever the base has a transform of its own.
+fn mask_transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => base_xf.is_some(),
+        Some(v) => {
+            let Some(m) = parse_transform_matrix(v) else {
+                return true;
+            };
+            let base = base_xf.unwrap_or(IDENT_XF);
+            m.iter().zip(base.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
+        }
+    }
 }
 
 /// True when a frame parameter selects a non-zero frame or an AnimatedTexture proxy animates it.
@@ -419,9 +434,11 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.tint = [0.78, 0.84, 0.9];
         return d;
     }
-    let lit_brush = d.shader == "lightmappedgeneric" || d.shader.contains("worldvertextransition");
+    let wvt = d.shader.contains("worldvertextransition");
+    let lit_brush = d.shader == "lightmappedgeneric" || wvt;
     let model_shader = d.shader.contains("vertexlit");
     let pbr_shader = d.shader == "pbr_brush" || d.shader == "pbr_model";
+    let alpha_surface = d.translucent || d.alphatest.is_some();
     let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
     // The viewport samples relief at the base UV and frame 0; drop relief rather than misplace it.
     let bump_mismatch = transform_differs(get("$bumptransform"), d.xf1) || nonzero_frame(get("$bumpframe"), proxies, "$bumpframe");
@@ -451,14 +468,18 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
                 ShineMask::None
             }
         } else if is_true(get("$basealphaenvmapmask")) {
-            // LightmappedGeneric / WorldVertexTransition invert base alpha for the mask; VertexLit* uses it directly.
-            if lit_brush {
+            // Blends (WorldVertexTransition) and translucent/alpha-tested surfaces do not take shine from base alpha.
+            // LightmappedGeneric and non-bumped VertexLitGeneric invert base alpha; bumped VertexLitGeneric uses it directly.
+            if wvt || alpha_surface {
+                s = 0.0;
+                ShineMask::None
+            } else if d.shader == "lightmappedgeneric" || (model_shader && d.bump.is_none()) {
                 ShineMask::BaseAlphaInv
             } else {
                 ShineMask::BaseAlpha
             }
         } else if let Some(m) = get("$envmapmask").filter(|v| !v.trim().is_empty()) {
-            let mask_mismatch = transform_differs(get("$envmapmasktransform"), d.xf1)
+            let mask_mismatch = mask_transform_differs(get("$envmapmasktransform"), d.xf1)
                 || nonzero_frame(get("$envmapmaskframe"), proxies, "$envmapmaskframe");
             if mask_mismatch {
                 s = 0.0;
@@ -480,7 +501,8 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         let exp = get("$phongexponent").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(5.0).max(1.0);
         let phong_shine = (0.7 * (boost / (boost + 1.5)) * (exp.ln() / 4.0).clamp(0.35, 1.0)).clamp(0.0, 0.85);
         let base_mask = is_true(get("$basemapalphaphongmask"));
-        if phong_shine > d.shine && (base_mask || !bump_mismatch) {
+        let mask_ok = if base_mask { !alpha_surface } else { !bump_mismatch };
+        if phong_shine > d.shine && mask_ok {
             d.shine = phong_shine;
             d.envmap_mask = None;
             d.shine_mask = if base_mask {
@@ -625,23 +647,63 @@ mod tests {
         let bump_mask = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/b\" \"$bumpmap\" \"t/b_n\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }");
         assert_eq!(bump_mask.shine_mask, ShineMask::BumpAlpha);
 
-        // Map surfaces invert base alpha for $basealphaenvmapmask and stay opaque without $translucent/$alphatest.
+        // Opaque LightmappedGeneric inverts base alpha for $basealphaenvmapmask.
         let brush_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
         assert_eq!(brush_base.shine_mask, ShineMask::BaseAlphaInv);
+        assert!(brush_base.shine > 0.9);
         assert!(!brush_base.translucent && brush_base.alphatest.is_none());
 
+        // WorldVertexTransition does not take shine from base alpha.
         let wvt_base = resolve_vmt("\"WorldVertexTransition\" { \"$basetexture\" \"t/c\" \"$basetexture2\" \"t/c2\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
-        assert_eq!(wvt_base.shine_mask, ShineMask::BaseAlphaInv);
-        assert!(!wvt_base.translucent && wvt_base.alphatest.is_none());
+        assert_eq!(wvt_base.shine, 0.0);
+        assert_eq!(wvt_base.shine_mask, ShineMask::None);
 
-        // Models use base alpha as-is for both $basealphaenvmapmask and $basemapalphaphongmask.
-        let model_base = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
-        assert_eq!(model_base.shine_mask, ShineMask::BaseAlpha);
+        // Translucent and alpha-tested surfaces do not take shine from base alpha (envmap or phong).
+        let trans_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$translucent\" \"1\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(trans_base.shine, 0.0);
+        assert_eq!(trans_base.shine_mask, ShineMask::None);
+
+        let atest_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$alphatest\" \"1\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(atest_base.shine, 0.0);
+        assert_eq!(atest_base.shine_mask, ShineMask::None);
+
+        let trans_phong = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$translucent\" \"1\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
+        assert_eq!(trans_phong.shine, 0.0);
+        assert_eq!(trans_phong.shine_mask, ShineMask::None);
+
+        let atest_phong = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$alphatest\" \"1\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
+        assert_eq!(atest_phong.shine, 0.0);
+        assert_eq!(atest_phong.shine_mask, ShineMask::None);
+
+        // VertexLitGeneric inverts base alpha without a bump map, and uses it directly with a bump map.
+        let model_nobump = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(model_nobump.shine_mask, ShineMask::BaseAlphaInv);
+        assert!(model_nobump.shine > 0.9);
+
+        let model_bumped = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$bumpmap\" \"models/c_n\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(model_bumped.shine_mask, ShineMask::BaseAlpha);
+        assert!(model_bumped.shine > 0.9);
 
         let separate = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[.8 .8 .8]\" \"$envmapmask\" \"t/d_mask\" }");
         assert!((separate.shine - 0.8).abs() < 1e-4);
         assert_eq!(separate.shine_mask, ShineMask::EnvmapMask);
         assert_eq!(separate.envmap_mask.as_deref(), Some("materials/t/d_mask.vtf"));
+
+        // Separate mask with a transformed base and no matching $envmapmasktransform drops shine; matching keeps it.
+        let base_xf_only = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" }");
+        assert_eq!(base_xf_only.shine, 0.0);
+        assert_eq!(base_xf_only.shine_mask, ShineMask::None);
+        assert_eq!(base_xf_only.envmap_mask, None);
+
+        let mask_xf_match = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\" }");
+        assert!(mask_xf_match.shine > 0.9);
+        assert_eq!(mask_xf_match.shine_mask, ShineMask::EnvmapMask);
+        assert_eq!(mask_xf_match.envmap_mask.as_deref(), Some("materials/t/d_mask.vtf"));
+
+        let mask_xf_only = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"center .5 .5 scale 2 2\" }");
+        assert_eq!(mask_xf_only.shine, 0.0);
+        assert_eq!(mask_xf_only.shine_mask, ShineMask::None);
+        assert_eq!(mask_xf_only.envmap_mask, None);
     }
 
     #[test]

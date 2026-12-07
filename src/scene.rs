@@ -234,6 +234,8 @@ pub struct AssetBatch {
     pub models: Vec<(String, ModelEntry)>,
     /// Value of `material_relief` this batch was built with (`None` for synthetic batches).
     pub built_relief: Option<bool>,
+    /// `Lib::tex_gen()` captured before the worker read files (`None` for fresh/synchronous loads).
+    pub tex_gen: Option<u64>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -852,15 +854,34 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
 /// Loads only linear relief/mask textures (`$bumpmap` and `$envmapmask`) in parallel using the same
 /// size cap as [`build_assets`]. Returns `None` for missing or unreadable textures.
 pub fn load_relief_textures(vfs: &Vfs, keys: &[String]) -> Vec<(String, Option<TexData>)> {
+    load_relief_textures_cancelable(vfs, keys, None)
+}
+
+/// Like [`load_relief_textures`], stopping before reading or decoding remaining keys once `cancel` is set.
+pub fn load_relief_textures_cancelable(
+    vfs: &Vfs,
+    keys: &[String],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<(String, Option<TexData>)> {
+    use std::sync::atomic::Ordering;
     keys.par_iter()
-        .map(|p| {
+        .filter_map(|p| {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
             let linear = p.ends_with(LINEAR);
             let small = p.trim_end_matches(LINEAR).ends_with(SMALL);
             let loaded = vfs.read(tex_file(p)).and_then(|b| {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return None;
+                }
                 let r = if small { texture::load_max(&b, GAME_BUMP_MAX_DIM) } else { texture::load(&b) };
                 r.ok().map(|t| texture::TexData { linear, ..t })
             });
-            (p.clone(), loaded)
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
+            Some((p.clone(), loaded))
         })
         .collect()
 }

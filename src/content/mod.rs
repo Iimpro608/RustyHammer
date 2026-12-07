@@ -1100,14 +1100,25 @@ fn redraw_material(world: &mut World, m: &str) {
     let had = {
         let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
         let own: Vec<String> = ["", "_normal", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
-        lib.invalidate_tex_files(|f| own.iter().any(|o| o == f));
-        lib.mats.contains_key(m)
+        lib.invalidate_tex_files(&own);
+        lib.has_material(m)
     };
-    if !had || world.get_resource::<crate::brushes::Brushes>().is_none() {
+    if !had {
         return;
     }
-    // Reload updates the cached handle (and its model copy) in place, so blocks, stickers and model parts update together.
-    crate::brushes::material_arrived(world, m);
+    if world.get_resource::<crate::brushes::Brushes>().is_some() {
+        // Reload updates the cached handle (and its model copy) in place, so blocks, stickers and model parts update together.
+        crate::brushes::material_arrived(world, m);
+    } else {
+        world.resource_scope(|world, mut lib: Mut<crate::assets::Lib>| {
+            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                    let mut mats = world.resource_mut::<Assets<crate::render::WfMaterial>>();
+                    lib.reload_one(m, &mut images, &mut meshes, &mut mats);
+                });
+            });
+        });
+    }
 }
 
 /// Materials whose files a worker is writing now.

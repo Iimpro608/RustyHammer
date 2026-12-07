@@ -1366,6 +1366,7 @@ pub fn lay_back(world: &mut World, label: &str, c: Changes) -> Result<usize, Str
             g.world.extend(r.world);
             g.heads.extend(r.heads);
             g.shells.extend(r.shells);
+            g.groups.extend(r.groups);
             if r.cordons.is_some() {
                 g.cordons = r.cordons;
             }

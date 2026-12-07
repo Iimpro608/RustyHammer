@@ -1466,6 +1466,27 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
             return Some(format!("Нельзя {what} «{}»: настройку мира уже изменили после вас", g.label));
         }
     }
+    if !g.groups.is_empty() {
+        let fallback;
+        let groups = match world.get_resource::<crate::tools::Groups>() {
+            Some(gr) => gr,
+            None => {
+                fallback = crate::tools::Groups::from_aside(ed.doc.aside(super::server::GROUPS), &ed.doc);
+                &fallback
+            }
+        };
+        for grp in &g.groups {
+            for &id in grp {
+                if c.holds.contains_key(&id) {
+                    return Some(blame(id));
+                }
+            }
+            let ok = if redo { !groups.has_any_member(grp) } else { groups.has_exact(grp) };
+            if !ok {
+                return Some(format!("Нельзя {what} «{}»: группу уже изменили после вас", g.label));
+            }
+        }
+    }
     None
 }
 
@@ -2534,6 +2555,7 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
     let mut resolved = Vec::new();
     let mut ground_in: Vec<(u64, ground::Cells)> = Vec::new();
     let mut deferred: Vec<NetKey> = Vec::new();
+    let mut groups_applied = false;
     {
         // a ground change goes in less the numbers this editor has changes of its own on the way for: those come
         // to the server after it and win there too
@@ -2613,6 +2635,9 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
                         }
                         ents.push(id);
                     }
+                    if matches!(&it.key, NetKey::Aside(k) if k == super::server::GROUPS) {
+                        groups_applied = true;
+                    }
                     done.push((hkey.clone(), before, crate::objhist::history_state(&ed.doc, &hkey)));
                 }
                 Err(e) => errors.push(e),
@@ -2652,19 +2677,10 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
         ensure_materials(world, items);
         crate::brushes::changed(world, &brushes);
     }
-    if items.iter().any(|i| matches!(&i.key, NetKey::Aside(k) if k == super::server::GROUPS)) {
-        let (path, text) = {
-            let ed = world.resource::<Editor>();
-            (crate::tools::groups_file(&ed.doc.path), ed.doc.aside(super::server::GROUPS).map(str::to_string))
-        };
-        let r = match text {
-            Some(t) => crate::settings::write_atomic(&path, &t),
-            None => std::fs::remove_file(&path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string()),
-        };
-        if let Err(e) = r {
-            world.resource_mut::<Collab>().note(format!("группы не записаны: {e}"));
+    if groups_applied {
+        if let Err(e) = crate::tools::sync_groups_from_doc(world) {
+            world.resource_mut::<Collab>().note(e);
         }
-        crate::tools::load_groups(world);
     }
     let gone: Vec<u64> = {
         let ed = world.resource::<Editor>();
@@ -2893,6 +2909,7 @@ fn after_load(world: &mut World) {
         let mut lost_n = 0;
         let mut ents = Vec::new();
         let mut brushes = Vec::new();
+        let mut replayed_groups = false;
         {
             let mut ed = world.resource_mut::<Editor>();
             for it in &replay {
@@ -2934,6 +2951,9 @@ fn after_load(world: &mut World) {
                         if let NetKey::Ent(id) = it.key {
                             ents.push(id);
                         }
+                        if matches!(&it.key, NetKey::Aside(k) if k == super::server::GROUPS) {
+                            replayed_groups = true;
+                        }
                     }
                     Err(_) => lost_n += 1,
                 }
@@ -2946,6 +2966,11 @@ fn after_load(world: &mut World) {
         if !brushes.is_empty() {
             ensure_materials(world, &replay);
             crate::brushes::changed(world, &brushes);
+        }
+        if replayed_groups {
+            if let Err(e) = crate::tools::sync_groups_from_doc(world) {
+                world.resource_mut::<Collab>().note(e);
+            }
         }
         let mut c = world.resource_mut::<Collab>();
         if lost_n > 0 {
@@ -4579,5 +4604,253 @@ mod tests {
         w.resource_mut::<Editor>().doc.path = PathBuf::from("shared_room.vmf");
         on_msg(&mut w, ToClient::Saved { seq: 6, file: "room.vmf".into(), digest: String::new(), ok: true, text: String::new() });
         assert!(w.resource::<crate::app::Session>().saved_at.is_some(), "save confirmation updates saved_at when the shared map is open");
+    }
+
+    fn box_solid(id: u64, lo: [i32; 3], hi: [i32; 3]) -> String {
+        let [x0, y0, z0] = lo;
+        let [x1, y1, z1] = hi;
+        let side = |sid: u64, a: [i32; 3], b: [i32; 3], c: [i32; 3]| {
+            format!(
+                "\t\tside\n\t\t{{\n\t\t\t\"id\" \"{sid}\"\n\t\t\t\"plane\" \"({} {} {}) ({} {} {}) ({} {} {})\"\n\t\t\t\"material\" \"DEV/A\"\n\t\t\t\"uaxis\" \"[1 0 0 0] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 0] 0.25\"\n\t\t}}\n",
+                a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+            )
+        };
+        let mut s = format!("\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n");
+        s += &side(id + 1, [x0, y1, z1], [x1, y1, z1], [x1, y0, z1]);
+        s += &side(id + 2, [x0, y0, z0], [x1, y0, z0], [x1, y1, z0]);
+        s += &side(id + 3, [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]);
+        s += &side(id + 4, [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]);
+        s += &side(id + 5, [x1, y1, z1], [x0, y1, z1], [x0, y1, z0]);
+        s += &side(id + 6, [x1, y0, z0], [x0, y0, z0], [x0, y0, z1]);
+        s += "\t}\n";
+        s
+    }
+
+    fn sorted_group_vals(map: &BTreeMap<u32, Vec<u64>>) -> Vec<Vec<u64>> {
+        let mut out: Vec<Vec<u64>> = map.values().cloned().collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn shared_grouped_paste_undo_redo_moves_atomically_and_keeps_peer_groups() {
+        let dir = std::env::temp_dir().join(format!("rh_collab_group_paste_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Source piece with two groups: world brush + prop, and func_detail brush + prop.
+        let src_vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{}}}\nentity\n{{\n\t\"id\" \"40\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"32 32 96\"\n}}\nentity\n{{\n\t\"id\" \"41\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"160 32 96\"\n}}\n",
+            box_solid(2, [0, 0, 0], [64, 64, 64]),
+            box_solid(21, [128, 0, 0], [192, 64, 64]),
+        );
+        let src_doc = crate::doc::Doc::from_text(dir.join("local.vmf"), src_vmf).unwrap();
+        let (piece, _, _) = crate::mapclip::piece_of(&src_doc, &[40, 41], &[2, 21], &[vec![2, 40], vec![21, 41]]).unwrap();
+
+        let room_vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"info_target\"\n\t\"origin\" \"0 0 16\"\n}}\nentity\n{{\n\t\"id\" \"11\"\n\t\"classname\" \"info_target\"\n\t\"origin\" \"64 0 16\"\n}}\n",
+            box_solid(2, [-512, -512, -16], [512, 512, 0]),
+        );
+        let room_path = dir.join("room.together.vmf");
+        let gf = crate::tools::groups_file(&room_path);
+        let mut w = live_editor(&room_vmf);
+        {
+            let mut ed = w.resource_mut::<Editor>();
+            ed.doc.path = room_path.clone();
+            ed.doc.give_lease(500, 600);
+        }
+        w.init_resource::<crate::brushes::BrushSel>();
+        w.insert_resource(crate::tools::Groups { file: Some(gf.clone()), ..Default::default() });
+        let mut clip = crate::mapclip::Clip::default();
+        clip.hold_for_test(&piece);
+        w.insert_resource(clip);
+
+        // 1) Paste emits ONE wire op with both ents, both solids, and groups aside.
+        let pasted = crate::mapclip::paste(&mut w, [256.0, 128.0, 0.0]).unwrap();
+        assert_eq!(pasted["groups"], 2);
+        let new_things: Vec<u64> = pasted["things"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let new_brushes: Vec<u64> = pasted["brushes"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let step_groups = w.resource::<editor::History>().undo[0].groups.clone();
+        assert_eq!(step_groups.len(), 2);
+
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        let op1 = w.resource::<Collab>().sent[0].op;
+        let items1 = w.resource::<Collab>().sent[0].items.clone();
+        for &id in &new_things {
+            assert!(items1.iter().any(|it| it.key == NetKey::Ent(id) && matches!(it.after, NetState::Ent(Some(_)))));
+        }
+        for &id in &new_brushes {
+            assert!(items1.iter().any(|it| it.key == NetKey::Solid(id) && matches!(it.after, NetState::Solid(Some(_), _))));
+        }
+        let aside1 = items1.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in paste op");
+        assert_eq!(aside1.before, NetState::Aside(None));
+        assert!(matches!(aside1.after, NetState::Aside(Some(_))));
+        ack(&mut w, op1, 1);
+
+        // 2) Peer creates an unrelated group [10, 11] after our paste.
+        let peer_groups_text = {
+            let ed = w.resource::<Editor>();
+            let mut gr = crate::tools::Groups::from_aside(ed.doc.aside(super::server::GROUPS), &ed.doc);
+            gr.add_groups(&ed.doc, &[vec![10, 11]]);
+            gr.text(&ed.doc)
+        };
+        let before_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        apply_remote(
+            &mut w,
+            &[Item {
+                key: NetKey::Aside(super::server::GROUPS.into()),
+                before: before_aside,
+                after: NetState::Aside(Some(peer_groups_text)),
+            }],
+            2,
+            "Б",
+            2,
+        );
+        let mut with_peer = vec![vec![10, 11]];
+        with_peer.extend(step_groups.clone());
+        with_peer.sort();
+        assert_eq!(sorted_group_vals(&w.resource::<crate::tools::Groups>().list), with_peer);
+
+        // 3) One Ctrl+Z removes pasted geometry and pasted groups in ONE op while preserving peer group [10, 11].
+        assert_eq!(editor::undo(&mut w, false).as_deref(), Some("Вставка"));
+        assert_eq!(w.resource::<editor::History>().failed, None);
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        let op2 = w.resource::<Collab>().sent[0].op;
+        let items2 = w.resource::<Collab>().sent[0].items.clone();
+        for &id in &new_things {
+            assert!(items2.iter().any(|it| it.key == NetKey::Ent(id) && matches!(it.after, NetState::Ent(None))));
+        }
+        for &id in &new_brushes {
+            assert!(items2.iter().any(|it| it.key == NetKey::Solid(id) && matches!(it.after, NetState::Solid(None, _))));
+        }
+        let aside2 = items2.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in undo op");
+        let NetState::Aside(Some(after_undo_text)) = &aside2.after else { panic!("expected updated groups aside") };
+        assert_eq!(sorted_group_vals(&crate::tools::parse_groups(after_undo_text, &w.resource::<Editor>().doc)), vec![vec![10, 11]]);
+        assert_eq!(sorted_group_vals(&w.resource::<crate::tools::Groups>().list), vec![vec![10, 11]]);
+        let disk_undo = std::fs::read_to_string(&gf).unwrap();
+        assert_eq!(sorted_group_vals(&crate::tools::parse_groups(&disk_undo, &w.resource::<Editor>().doc)), vec![vec![10, 11]]);
+        ack(&mut w, op2, 3);
+
+        // 4) One Ctrl+Y restores pasted items and both pasted groups in ONE op while keeping peer group [10, 11].
+        assert_eq!(editor::undo(&mut w, true).as_deref(), Some("Вставка"));
+        assert_eq!(w.resource::<editor::History>().failed, None);
+        flush(&mut w, true);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        let op3 = w.resource::<Collab>().sent[0].op;
+        let items3 = w.resource::<Collab>().sent[0].items.clone();
+        let aside3 = items3.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in redo op");
+        let NetState::Aside(Some(after_redo_text)) = &aside3.after else { panic!("expected restored groups aside") };
+        assert_eq!(sorted_group_vals(&crate::tools::parse_groups(after_redo_text, &w.resource::<Editor>().doc)), with_peer);
+        assert_eq!(sorted_group_vals(&w.resource::<crate::tools::Groups>().list), with_peer);
+        let disk_redo = std::fs::read_to_string(&gf).unwrap();
+        assert_eq!(sorted_group_vals(&crate::tools::parse_groups(&disk_redo, &w.resource::<Editor>().doc)), with_peer);
+        ack(&mut w, op3, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_grouped_paste_undo_clears_last_group_and_refuses_peer_group_edit() {
+        let dir = std::env::temp_dir().join(format!("rh_collab_group_refuse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Single grouped world brush + prop (exact reproduction case).
+        let src_vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"40\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"32 32 96\"\n}}\n",
+            box_solid(2, [0, 0, 0], [64, 64, 64]),
+        );
+        let src_doc = crate::doc::Doc::from_text(dir.join("local.vmf"), src_vmf).unwrap();
+        let (piece, _, _) = crate::mapclip::piece_of(&src_doc, &[40], &[2], &[vec![2, 40]]).unwrap();
+
+        let room_vmf = format!(
+            "versioninfo\n{{\n\t\"editorversion\" \"400\"\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\nentity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"info_target\"\n\t\"origin\" \"0 0 16\"\n}}\n",
+            box_solid(2, [-512, -512, -16], [512, 512, 0]),
+        );
+        let room_path = dir.join("room.together.vmf");
+        let gf = crate::tools::groups_file(&room_path);
+        let mut w = live_editor(&room_vmf);
+        {
+            let mut ed = w.resource_mut::<Editor>();
+            ed.doc.path = room_path.clone();
+            ed.doc.give_lease(500, 600);
+        }
+        w.init_resource::<crate::brushes::BrushSel>();
+        w.insert_resource(crate::tools::Groups { file: Some(gf.clone()), ..Default::default() });
+        let mut clip = crate::mapclip::Clip::default();
+        clip.hold_for_test(&piece);
+        w.insert_resource(clip);
+
+        // Paste -> flush -> ack -> undo clears the last group via explicit empty JSON so server overwrites .wfgroups.json.
+        let pasted = crate::mapclip::paste(&mut w, [128.0, 64.0, 0.0]).unwrap();
+        let new_prop = pasted["things"][0].as_u64().unwrap();
+        let new_solid = pasted["brushes"][0].as_u64().unwrap();
+        flush(&mut w, true);
+        let op1 = w.resource::<Collab>().sent[0].op;
+        ack(&mut w, op1, 1);
+
+        assert_eq!(editor::undo(&mut w, false).as_deref(), Some("Вставка"));
+        flush(&mut w, true);
+        let op2 = w.resource::<Collab>().sent[0].op;
+        let aside_undo = w.resource::<Collab>().sent[0].items.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).unwrap().clone();
+        let NetState::Aside(Some(empty_json)) = &aside_undo.after else { panic!("expected explicit empty groups JSON") };
+        assert!(crate::tools::parse_groups(empty_json, &w.resource::<Editor>().doc).is_empty());
+        assert!(w.resource::<crate::tools::Groups>().list.is_empty());
+        assert!(crate::tools::parse_groups(&std::fs::read_to_string(&gf).unwrap(), &w.resource::<Editor>().doc).is_empty());
+        ack(&mut w, op2, 2);
+
+        // Redo restores exact item and group membership.
+        assert_eq!(editor::undo(&mut w, true).as_deref(), Some("Вставка"));
+        flush(&mut w, true);
+        let op3 = w.resource::<Collab>().sent[0].op;
+        ack(&mut w, op3, 3);
+
+        // Peer ungroups our pasted group -> undo must be refused with zero partial/stale writes.
+        let cur_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        apply_remote(
+            &mut w,
+            &[Item {
+                key: NetKey::Aside(super::server::GROUPS.into()),
+                before: cur_aside,
+                after: NetState::Aside(Some("{\n  \"groups\": []\n}".into())),
+            }],
+            2,
+            "Б",
+            4,
+        );
+        assert!(w.resource::<crate::tools::Groups>().list.is_empty());
+        assert!(editor::undo(&mut w, false).is_none());
+        assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("группу уже изменили")));
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert!(w.resource::<Editor>().doc.get(new_prop).is_some());
+        assert!(w.resource::<Editor>().doc.solid(new_solid).is_some());
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0, "refused undo must queue zero writes");
+
+        // Peer regroups our pasted items together with entity 10 -> undo still refused with zero writes.
+        let regrouped = {
+            let ed = w.resource::<Editor>();
+            let mut gr = crate::tools::Groups::default();
+            gr.add_groups(&ed.doc, &[vec![new_solid, new_prop, 10]]);
+            gr.text(&ed.doc)
+        };
+        let cur_aside2 = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        apply_remote(
+            &mut w,
+            &[Item {
+                key: NetKey::Aside(super::server::GROUPS.into()),
+                before: cur_aside2,
+                after: NetState::Aside(Some(regrouped)),
+            }],
+            2,
+            "Б",
+            5,
+        );
+        assert!(editor::undo(&mut w, false).is_none());
+        assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("группу уже изменили")));
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

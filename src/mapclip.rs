@@ -117,6 +117,12 @@ impl Clip {
         self.from = Path::new(&meta.from).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         self.text = Some(Arc::new(text));
     }
+
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&mut self, piece: &Piece) {
+        self.hold(piece.text(), &piece.meta);
+        self.seen = system_seq();
+    }
 }
 
 // ------------------------------------------------------------------------------------------ system clipboard
@@ -331,21 +337,29 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
     }
     let notice = placed.notice();
     let crate::prefab::Placed { ents, solids, new_points, new_solids, ids, missing, .. } = placed;
-    crate::editor::apply_mixed(world, "Вставка", ents, solids)?;
-    let mut groups = 0;
-    for g in &piece.meta.groups {
-        let now: Vec<u64> = g.iter().filter_map(|id| ids.get(id).copied()).collect();
-        if now.len() > 1 && crate::tools::group(world, &now, false).is_ok() {
-            groups += 1;
-        }
-    }
+    let paste_groups: Vec<Vec<u64>> = piece
+        .meta
+        .groups
+        .iter()
+        .filter_map(|g| {
+            let now: Vec<u64> = g.iter().filter_map(|id| ids.get(id).copied()).collect();
+            (now.len() > 1).then_some(now)
+        })
+        .collect();
+    let groups = crate::editor::apply_mixed_groups(world, "Вставка", ents, solids, paste_groups)?;
     if new_solids.is_empty() {
         if world.contains_resource::<crate::brushes::Brushes>() {
             crate::brushes::select(world, Vec::new(), false, None, None);
         }
         world.resource_mut::<crate::editor::Selection>().ids = new_points.iter().copied().collect();
     } else {
-        crate::brushes::select(world, new_solids.clone(), false, new_solids.first().copied(), None);
+        if world.contains_resource::<crate::brushes::Brushes>() {
+            crate::brushes::select(world, new_solids.clone(), false, new_solids.first().copied(), None);
+        } else if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+            bs.ids = new_solids.iter().copied().collect();
+            bs.seed = new_solids.first().copied();
+            bs.reach = None;
+        }
         let mut keep_points: BTreeSet<u64> = piece.meta.sel_points.iter().filter_map(|id| ids.get(id).copied()).collect();
         for g in &piece.meta.groups {
             for id in g {
@@ -730,5 +744,181 @@ mod tests {
         assert!(err.contains("зритель"), "{err}");
         assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100), "refused viewer paste must not burn leased ids");
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+    }
+
+    fn local_world(doc: Doc) -> World {
+        let mut w = World::new();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        w.insert_resource(Editor {
+            doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(),
+            found: Default::default(), unrecorded: None, forget: Vec::new(), recorded: Default::default(), opened_recorded: None,
+        });
+        w.init_resource::<crate::editor::Ents>();
+        w.init_resource::<crate::editor::ViewState>();
+        w.init_resource::<crate::editor::Selection>();
+        w.init_resource::<crate::editor::History>();
+        w.init_resource::<crate::brushes::BrushSel>();
+        w.init_resource::<Clip>();
+        crate::tools::load_groups(&mut w);
+        w
+    }
+
+    fn sorted_groups(map: &std::collections::BTreeMap<u32, Vec<u64>>) -> Vec<Vec<u64>> {
+        let mut out: Vec<Vec<u64>> = map.values().cloned().collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn local_grouped_paste_undo_redo_and_save_reopen_preserves_unrelated_groups() {
+        let dir = std::env::temp_dir().join(format!("rh_mapclip_group_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Source map with two groups: (world brush 2 + prop 40) and (func_detail brush 21 + prop 41).
+        let mut src_vmf = String::from("versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n");
+        src_vmf += &solid(2, [0, 0, 0], [64, 64, 64]);
+        src_vmf += "}\n";
+        src_vmf += &format!("entity\n{{\n\t\"id\" \"20\"\n\t\"classname\" \"func_detail\"\n{}}}\n", solid(21, [128, 0, 0], [192, 64, 64]));
+        src_vmf += &point(40, "prop_static", "", "32 32 96", "");
+        src_vmf += &point(41, "prop_static", "", "160 32 96", "");
+        let src_doc = Doc::from_text(dir.join("src.vmf"), src_vmf).unwrap();
+        let (piece, left, _) = piece_of(&src_doc, &[40, 41], &[2, 21], &[vec![2, 40], vec![21, 41]]).unwrap();
+        assert_eq!(left, 0);
+        assert_eq!(piece.meta.groups.len(), 2);
+
+        // Target local map with unrelated entities for groups created before and after paste.
+        let mut dst_vmf = map_b();
+        dst_vmf += &point(601, "light", "lampa_b", "64 0 100", "");
+        dst_vmf += &point(602, "light", "lampa_c", "128 0 100", "");
+        dst_vmf += &point(603, "light", "lampa_d", "192 0 100", "");
+        let dst_path = dir.join("local.vmf");
+        std::fs::write(&dst_path, &dst_vmf).unwrap();
+        let mut w = local_world(Doc::from_text(dst_path.clone(), dst_vmf).unwrap());
+
+        // Pre-existing unrelated group [600, 601].
+        crate::tools::group(&mut w, &[600, 601], false).unwrap();
+        w.resource_mut::<Clip>().hold_for_test(&piece);
+
+        let rev0 = w.resource::<Editor>().revision;
+        let pasted = paste(&mut w, [256.0, 128.0, 80.0]).unwrap();
+        assert_eq!(pasted["groups"], 2);
+        assert_eq!(w.resource::<Editor>().revision, rev0 + 1, "paste geometry + groups move in one revision");
+        assert_eq!(w.resource::<crate::editor::History>().undo.len(), 1);
+        let step_groups = w.resource::<crate::editor::History>().undo[0].groups.clone();
+        assert_eq!(step_groups.len(), 2);
+        let new_things: Vec<u64> = pasted["things"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let new_brushes: Vec<u64> = pasted["brushes"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        assert_eq!((new_things.len(), new_brushes.len()), (2, 2));
+
+        // Create another unrelated group AFTER paste.
+        crate::tools::group(&mut w, &[602, 603], false).unwrap();
+
+        let assert_groups_agree = |w: &World, want: &[Vec<u64>]| {
+            let mut want = want.to_vec();
+            want.sort();
+            let ed = w.resource::<Editor>();
+            let mem = sorted_groups(&w.resource::<crate::tools::Groups>().list);
+            assert_eq!(mem, want, "in-memory Groups mismatch");
+            let aside = ed.doc.aside(crate::collab::server::GROUPS).expect("groups aside present");
+            assert_eq!(sorted_groups(&crate::tools::parse_groups(aside, &ed.doc)), want, "doc aside mismatch");
+            let disk = std::fs::read_to_string(crate::tools::groups_file(&ed.doc.path)).expect("sidecar readable");
+            assert_eq!(sorted_groups(&crate::tools::parse_groups(&disk, &ed.doc)), want, "sidecar mismatch");
+        };
+
+        let mut all_four = vec![vec![600, 601], vec![602, 603]];
+        all_four.extend(step_groups.clone());
+        assert_groups_agree(&w, &all_four);
+
+        // One Ctrl+Z removes pasted geometry AND pasted groups while keeping both unrelated groups.
+        assert_eq!(crate::editor::undo(&mut w, false).as_deref(), Some("Вставка"));
+        assert_eq!(w.resource::<crate::editor::History>().failed, None);
+        for id in &new_things {
+            assert!(w.resource::<Editor>().doc.get(*id).is_none());
+        }
+        for id in &new_brushes {
+            assert!(w.resource::<Editor>().doc.solid(*id).is_none());
+        }
+        assert_groups_agree(&w, &[vec![600, 601], vec![602, 603]]);
+
+        // Save undone state and verify reopen has no ghost groups.
+        let saved_undone = w.resource::<Editor>().doc.render();
+        std::fs::write(&dst_path, &saved_undone).unwrap();
+        w.resource_mut::<Editor>().doc.rebase(saved_undone.clone()).unwrap();
+        let reopened = local_world(Doc::from_text(dst_path.clone(), saved_undone).unwrap());
+        assert_groups_agree(&reopened, &[vec![600, 601], vec![602, 603]]);
+
+        // One Ctrl+Y restores exact items and both original pasted groups while keeping unrelated groups.
+        assert_eq!(crate::editor::undo(&mut w, true).as_deref(), Some("Вставка"));
+        assert_eq!(w.resource::<crate::editor::History>().failed, None);
+        for id in &new_things {
+            assert!(w.resource::<Editor>().doc.get(*id).is_some());
+        }
+        for id in &new_brushes {
+            assert!(w.resource::<Editor>().doc.solid(*id).is_some());
+        }
+        assert_groups_agree(&w, &all_four);
+
+        // Save redone state and verify reopen keeps all four groups.
+        let saved_redone = w.resource::<Editor>().doc.render();
+        std::fs::write(&dst_path, &saved_redone).unwrap();
+        let reopened2 = local_world(Doc::from_text(dst_path.clone(), saved_redone).unwrap());
+        assert_groups_agree(&reopened2, &all_four);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_paste_and_undo_rollback_atomically_on_sidecar_write_error() {
+        let dir = std::env::temp_dir().join(format!("rh_mapclip_group_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut src_vmf = String::from("versioninfo\n{\n\t\"editorversion\" \"400\"\n}\nworld\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n");
+        src_vmf += &solid(2, [0, 0, 0], [64, 64, 64]);
+        src_vmf += "}\n";
+        src_vmf += &point(40, "prop_static", "", "32 32 96", "");
+        let src_doc = Doc::from_text(dir.join("src.vmf"), src_vmf).unwrap();
+        let (piece, _, _) = piece_of(&src_doc, &[40], &[2], &[vec![2, 40]]).unwrap();
+
+        let dst_path = dir.join("fail.vmf");
+        let dst_vmf = map_b();
+        std::fs::write(&dst_path, &dst_vmf).unwrap();
+        let mut w = local_world(Doc::from_text(dst_path.clone(), dst_vmf).unwrap());
+        w.resource_mut::<Clip>().hold_for_test(&piece);
+
+        // Block sidecar write with a directory at the sidecar path.
+        let gf = crate::tools::groups_file(&dst_path);
+        std::fs::create_dir_all(&gf).unwrap();
+        let before = w.resource::<Editor>().doc.render();
+        let err = paste(&mut w, [64.0, 64.0, 0.0]).unwrap_err();
+        assert!(err.contains("группы не записаны"), "{err}");
+        assert_eq!(w.resource::<Editor>().doc.render(), before);
+        assert_eq!(w.resource::<Editor>().revision, 0);
+        assert!(w.resource::<crate::editor::History>().undo.is_empty());
+        assert!(w.resource::<crate::tools::Groups>().list.is_empty());
+        assert_eq!(w.resource::<Editor>().doc.aside(crate::collab::server::GROUPS), None);
+
+        // Unblock and paste cleanly.
+        std::fs::remove_dir(&gf).unwrap();
+        let pasted = paste(&mut w, [64.0, 64.0, 0.0]).unwrap();
+        let new_prop = pasted["things"][0].as_u64().unwrap();
+        let new_solid = pasted["brushes"][0].as_u64().unwrap();
+        let mut grp = vec![new_prop, new_solid];
+        grp.sort_unstable();
+        assert!(w.resource::<crate::tools::Groups>().has_exact(&grp));
+
+        // Block sidecar write again and attempt undo: everything must roll back cleanly.
+        std::fs::remove_file(&gf).unwrap();
+        std::fs::create_dir_all(&gf).unwrap();
+        assert!(crate::editor::undo(&mut w, false).is_none());
+        assert!(w.resource::<crate::editor::History>().failed.as_deref().is_some_and(|e| e.contains("группы не записаны")));
+        assert_eq!(w.resource::<crate::editor::History>().undo.len(), 1);
+        assert!(w.resource::<crate::editor::History>().redo.is_empty());
+        assert!(w.resource::<Editor>().doc.get(new_prop).is_some());
+        assert!(w.resource::<Editor>().doc.solid(new_solid).is_some());
+        assert!(w.resource::<crate::tools::Groups>().has_exact(&grp));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

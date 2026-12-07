@@ -964,9 +964,26 @@ impl Doc {
         self.net = if on { Some(self.net.take().unwrap_or_default()) } else { None };
     }
 
+    /// Whether this document is currently tracking before-states for shared editing.
+    pub fn is_net_tracked(&self) -> bool {
+        self.net.is_some()
+    }
+
     /// Whether `key` changed here since the last take.
     pub fn net_touched(&self, key: &NetKey) -> bool {
         self.net.as_ref().is_some_and(|m| m.contains_key(key))
+    }
+
+    /// The noted before-state of `key` since the last take, if it was touched locally.
+    pub fn net_before_of(&self, key: &NetKey) -> Option<&NetState> {
+        self.net.as_ref().and_then(|m| m.get(key))
+    }
+
+    /// Drops tracked before-states whose current value matches what was noted.
+    pub fn prune_unchanged_net(&mut self) {
+        let Some(mut m) = self.net.take() else { return };
+        m.retain(|k, before| !before.same(&self.net_state(k)));
+        self.net = Some(m);
     }
 
     pub(crate) fn net_before(&self) -> impl Iterator<Item = (&NetKey, &NetState)> {

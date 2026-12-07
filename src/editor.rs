@@ -176,6 +176,8 @@ pub struct Group {
     /// The brush entities whose brushes the step changes, as they were before it: keyvalues and every child
     /// block but the brushes. A save drops an entity whose last brush went; undo writes it again from this.
     pub shells: Vec<Shell>,
+    /// Groups («Сгруппировать») created atomically by this step (canonical sorted member id lists).
+    pub groups: Vec<Vec<u64>>,
 }
 
 impl Group {
@@ -188,6 +190,7 @@ impl Group {
             + self.solids.iter().map(|c| s(&c.before) + s(&c.after) + 48).sum::<usize>()
             + self.heads.iter().map(|(_, a, b)| head(a) + head(b) + 16).sum::<usize>()
             + self.shells.iter().map(|(_, h, r)| head(h) + r.len() + 16).sum::<usize>()
+            + self.groups.iter().map(|ids| ids.len() * std::mem::size_of::<u64>() + 24).sum::<usize>()
     }
 }
 
@@ -710,7 +713,7 @@ pub fn apply_full(world: &mut World, label: &str, states: Vec<(u64, Option<Ent>)
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: Vec::new(), stroke, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups: Vec::new() }),
         }
     }
     Ok(ids)
@@ -746,7 +749,7 @@ pub fn join_heads(world: &mut World, heads: Vec<(u64, crate::doc::Head, crate::d
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: "Ключи".into(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups: Vec::new() });
         }
     }
     Ok(())
@@ -795,7 +798,7 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
         None => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: "Счёт".into(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() });
         }
     }
     Ok(())
@@ -803,7 +806,19 @@ pub fn join_states(world: &mut World, states: Vec<(u64, Option<Ent>)>) -> Result
 
 /// Point entities and brushes changed as one undo step: (id, new state) for each.
 pub fn apply_mixed(world: &mut World, label: &str, ents: Vec<(u64, Option<Ent>)>, solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>) -> Result<(), String> {
-    apply_mixed_stroke(world, label, ents, solids, None)
+    apply_mixed_inner(world, label, ents, solids, None, Vec::new()).map(|_| ())
+}
+
+/// Like [`apply_mixed`], also creating `groups` atomically inside the same revision and undo step.
+/// Returns the number of groups actually created.
+pub fn apply_mixed_groups(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    groups: Vec<Vec<u64>>,
+) -> Result<usize, String> {
+    apply_mixed_inner(world, label, ents, solids, None, groups)
 }
 
 fn check_existing(doc: &Doc, ents: &[(u64, Option<Ent>)], solids: &[(u64, Option<String>, crate::doc::SolidOwner)]) -> Result<(), String> {
@@ -830,8 +845,19 @@ pub fn apply_mixed_stroke(
     solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
     stroke: Option<u64>,
 ) -> Result<(), String> {
+    apply_mixed_inner(world, label, ents, solids, stroke, Vec::new()).map(|_| ())
+}
+
+fn apply_mixed_inner(
+    world: &mut World,
+    label: &str,
+    ents: Vec<(u64, Option<Ent>)>,
+    solids: Vec<(u64, Option<String>, crate::doc::SolidOwner)>,
+    stroke: Option<u64>,
+    groups: Vec<Vec<u64>>,
+) -> Result<usize, String> {
     if ents.is_empty() && solids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     crate::collab::client::allow_edit(world)?;
     let mut changes = Vec::new();
@@ -839,7 +865,13 @@ pub fn apply_mixed_stroke(
     let mut shells: Vec<Shell> = Vec::new();
     let mut ents = ents;
     let wait = crate::collab::client::waiting_for_ids(world);
-    {
+    let mut added_groups: Vec<Vec<u64>> = Vec::new();
+    let mut group_res = if !groups.is_empty() {
+        Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
+    } else {
+        None
+    };
+    let apply_res: Result<(), String> = (|| {
         let mut ed = world.resource_mut::<Editor>();
         crate::ladder::follow(&mut ed.doc, &mut ents);
         if wait { check_existing(&ed.doc, &ents, &solids)?; }
@@ -888,16 +920,37 @@ pub fn apply_mixed_stroke(
                 Ok(())
             });
         }
+        let mut before_groups = None;
+        if res.is_ok() {
+            if let Some(gr) = group_res.as_mut() {
+                before_groups = Some((gr.list.clone(), gr.of.clone()));
+                added_groups = gr.add_groups(&ed.doc, &groups);
+                if !added_groups.is_empty() {
+                    res = crate::tools::persist_groups(gr, &mut ed.doc);
+                }
+            }
+        }
         if let Err(e) = res {
+            if let (Some(gr), Some((list, of))) = (group_res.as_mut(), before_groups) {
+                gr.list = list;
+                gr.of = of;
+            }
             for c in done.into_iter().rev() {
                 let _ = ed.doc.put_solid(c.id, c.before.clone());
+                if c.before.is_none() {
+                    ed.doc.discard_refused_slot(&crate::doc::NetKey::Solid(c.id));
+                }
             }
             for c in changes[..put].iter().rev() {
                 let _ = ed.doc.put(c.id, c.before.clone());
+                if c.before.is_none() {
+                    ed.doc.discard_refused_slot(&crate::doc::NetKey::Ent(c.id));
+                }
             }
+            ed.doc.prune_unchanged_net();
             return Err(e);
         }
-        if !changes.is_empty() || !sch.is_empty() {
+        if !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty() {
             ed.revision += 1;
         }
         for c in &changes {
@@ -906,7 +959,12 @@ pub fn apply_mixed_stroke(
         for c in changes.iter_mut() {
             c.after = ed.doc.get(c.id).cloned();
         }
+        Ok(())
+    })();
+    if let Some(gr) = group_res {
+        world.insert_resource(gr);
     }
+    apply_res?;
     for c in &changes {
         sync(world, c.id);
     }
@@ -923,13 +981,15 @@ pub fn apply_mixed_stroke(
             }
         }
     }
-    if !changes.is_empty() || !sch.is_empty() {
+    let group_count = added_groups.len();
+    if !changes.is_empty() || !sch.is_empty() || !added_groups.is_empty() {
         let mut h = world.resource_mut::<History>();
         h.redo.clear();
         h.branch += 1;
         match h.undo.last_mut() {
             Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => {
                 g.changes.extend(changes);
+                g.groups.extend(added_groups);
                 for sh in shells {
                     if !g.shells.iter().any(|s| s.0 == sh.0) {
                         g.shells.push(sh);
@@ -946,10 +1006,10 @@ pub fn apply_mixed_stroke(
                     }
                 }
             }
-            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells }),
+            _ => h.undo.push(Group { label: label.to_string(), changes, solids: sch, stroke, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells, groups: added_groups }),
         }
     }
-    Ok(())
+    Ok(group_count)
 }
 
 /// A world keyvalue (the sky) changed as one undo step.
@@ -976,7 +1036,7 @@ pub fn apply_world_key_stroke(world: &mut World, label: &str, key: &str, value: 
     h.branch += 1;
     match h.undo.last_mut() {
         Some(g) if stroke.is_some() && g.stroke == stroke && g.label == label => g.world.push((key.to_string(), before, value)),
-        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), cordons: None, shells: Vec::new() }),
+        _ => h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke, forget: Vec::new(), world: vec![(key.to_string(), before, value)], heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() }),
     }
     Ok(())
 }
@@ -996,7 +1056,7 @@ pub fn queue_forget(world: &mut World, label: &str, keys: Vec<String>, join_last
         _ => {
             h.redo.clear();
             h.branch += 1;
-            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new() });
+            h.undo.push(Group { label: label.to_string(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: keys, world: Vec::new(), heads: Vec::new(), cordons: None, shells: Vec::new(), groups: Vec::new() });
         }
     }
 }
@@ -1048,11 +1108,17 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
         return None;
     }
     let mut head_brushes: Vec<u64> = Vec::new();
-    let applied = {
+    let mut group_res = if !g.groups.is_empty() {
+        Some(world.remove_resource::<crate::tools::Groups>().unwrap_or_default())
+    } else {
+        None
+    };
+    let apply_err: Option<String> = {
         let mut ed = world.resource_mut::<Editor>();
         // all of the step or none of it: what went in is taken back in reverse when a part fails
         let mut back: Vec<Back> = Vec::new();
         let mut touched: Vec<(u64, Option<Ent>)> = Vec::new();
+        let mut before_groups = None;
         let res = (|| -> Result<(), String> {
             // one step may change an entity more than once (a stroke): undo walks back, redo forward
             let order: Box<dyn Iterator<Item = &Change>> = if redo { Box::new(g.changes.iter()) } else { Box::new(g.changes.iter().rev()) };
@@ -1114,6 +1180,17 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 back.push(Back::Cordons(ed.doc.cordons_text()));
                 ed.doc.set_cordons(if redo { after.clone() } else { before.clone() });
             }
+            if let Some(gr) = group_res.as_mut() {
+                before_groups = Some((gr.list.clone(), gr.of.clone()));
+                let changed = if redo {
+                    !gr.add_groups(&ed.doc, &g.groups).is_empty()
+                } else {
+                    gr.remove_groups(&g.groups)
+                };
+                if changed {
+                    crate::tools::persist_groups(gr, &mut ed.doc)?;
+                }
+            }
             Ok(())
         })();
         match res {
@@ -1121,15 +1198,31 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                 for (id, prev) in &touched {
                     ed.retouch(*id, prev);
                 }
-                true
+                None
             }
             Err(e) => {
                 warn!("undo: step «{}» not applied, taken back: {e}", g.label);
+                if let (Some(gr), Some((list, of))) = (group_res.as_mut(), before_groups) {
+                    gr.list = list;
+                    gr.of = of;
+                }
                 for b in back.into_iter().rev() {
                     let _ = match b {
-                        Back::Ent(id, prev) => ed.doc.put(id, prev),
+                        Back::Ent(id, prev) => {
+                            let r = ed.doc.put(id, prev.clone());
+                            if prev.is_none() {
+                                ed.doc.discard_refused_slot(&crate::doc::NetKey::Ent(id));
+                            }
+                            r
+                        }
                         Back::World(k, prev) => ed.doc.set_world_key(&k, prev),
-                        Back::Solid(id, prev) => ed.doc.put_solid(id, prev),
+                        Back::Solid(id, prev) => {
+                            let r = ed.doc.put_solid(id, prev.clone());
+                            if prev.is_none() {
+                                ed.doc.discard_refused_slot(&crate::doc::NetKey::Solid(id));
+                            }
+                            r
+                        }
                         Back::Head(id, prev) => ed.doc.set_head(id, &prev).map(|_| ()),
                         Back::Extra(id, prev) => {
                             ed.doc.set_extra(id, prev.unwrap_or_default());
@@ -1141,13 +1234,17 @@ pub fn undo(world: &mut World, redo: bool) -> Option<String> {
                         }
                     };
                 }
-                false
+                ed.doc.prune_unchanged_net();
+                Some(if e.starts_with("группы не записаны:") { e } else { CHANGED.to_string() })
             }
         }
     };
-    if !applied {
+    if let Some(gr) = group_res {
+        world.insert_resource(gr);
+    }
+    if let Some(why) = apply_err {
         let mut h = world.resource_mut::<History>();
-        h.failed = Some(CHANGED.to_string());
+        h.failed = Some(why);
         if redo { h.redo.push(g) } else { h.undo.push(g) }
         return None;
     }
@@ -1378,7 +1475,7 @@ mod tests {
     }
 
     fn step(solids: Vec<SolidChange>, shells: Vec<Shell>) -> Group {
-        Group { label: "t".into(), changes: Vec::new(), solids, stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells }
+        Group { label: "t".into(), changes: Vec::new(), solids, stroke: None, forget: Vec::new(), world: Vec::new(), heads: Vec::new(), cordons: None, shells, groups: Vec::new() }
     }
 
     /// Brush 10 under entity 11 instead of 9; entity 9 is not in the file.
@@ -1558,7 +1655,7 @@ mod tests {
     #[test]
     fn history_counts_what_a_step_keeps_of_entities() {
         let h = crate::doc::Head { kv: vec![("classname".into(), "func_detail".into())], conn: "x".repeat(1000) };
-        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))] };
+        let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))], groups: Vec::new() };
         assert!(g.bytes() >= 3500, "{}", g.bytes());
     }
 

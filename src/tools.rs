@@ -421,6 +421,100 @@ impl Groups {
         }
     }
 
+    pub fn from_aside(text: Option<&str>, doc: &crate::doc::Doc) -> Self {
+        let mut g = Groups::default();
+        if let Some(t) = text {
+            g.list = parse_groups(t, doc);
+            g.reindex();
+        }
+        g
+    }
+
+    pub fn has_exact(&self, members: &[u64]) -> bool {
+        let mut want = members.to_vec();
+        want.sort_unstable();
+        want.dedup();
+        if want.len() < 2 {
+            return false;
+        }
+        let Some(k) = self.of.get(&want[0]) else { return false };
+        self.list.get(k) == Some(&want)
+    }
+
+    pub fn has_any_member(&self, members: &[u64]) -> bool {
+        members.iter().any(|id| self.of.contains_key(id))
+    }
+
+    /// Adds one or more groups whose members are live in `doc`, detaching those members from any prior
+    /// group while leaving unrelated groups intact. Returns the canonical member lists present afterwards.
+    pub fn add_groups(&mut self, doc: &crate::doc::Doc, groups: &[Vec<u64>]) -> Vec<Vec<u64>> {
+        let mut keys = Vec::new();
+        for ids in groups {
+            let mut uniq: Vec<u64> = ids.iter().copied().filter(|id| member_sig(doc, *id).is_some()).collect();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if uniq.len() < 2 {
+                continue;
+            }
+            for id in &uniq {
+                if let Some(k) = self.of.get(id).copied() {
+                    if let Some(v) = self.list.get_mut(&k) {
+                        v.retain(|x| x != id);
+                        if v.len() < 2 {
+                            self.list.remove(&k);
+                        }
+                    }
+                }
+            }
+            let k = self.list.keys().next_back().copied().unwrap_or(0) + 1;
+            self.list.insert(k, uniq);
+            self.reindex();
+            keys.push(k);
+        }
+        keys.into_iter().filter_map(|k| self.list.get(&k).cloned()).collect()
+    }
+
+    /// Removes groups created by a step while keeping all unrelated groups intact.
+    /// If a group was locally edited afterwards, only its original members are detached.
+    pub fn remove_groups(&mut self, groups: &[Vec<u64>]) -> bool {
+        let mut changed = false;
+        for ids in groups {
+            let mut want = ids.clone();
+            want.sort_unstable();
+            want.dedup();
+            if want.is_empty() {
+                continue;
+            }
+            if want.len() >= 2 {
+                if let Some(k) = self.of.get(&want[0]).copied() {
+                    if self.list.get(&k) == Some(&want) {
+                        self.list.remove(&k);
+                        self.reindex();
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            let mut touched = false;
+            for id in &want {
+                if let Some(k) = self.of.get(id).copied() {
+                    if let Some(v) = self.list.get_mut(&k) {
+                        v.retain(|x| x != id);
+                        if v.len() < 2 {
+                            self.list.remove(&k);
+                        }
+                        touched = true;
+                    }
+                }
+            }
+            if touched {
+                self.reindex();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn expand(&self, ids: &[u64]) -> Vec<u64> {
         let mut out: Vec<u64> = ids.to_vec();
         for id in ids {
@@ -452,14 +546,67 @@ pub fn groups_file(doc_path: &std::path::Path) -> PathBuf {
     crate::doc::groups_file(doc_path)
 }
 
+/// Writes `g` to its sidecar file and updates `doc`'s `groups` aside so memory, sidecar, and
+/// shared-editing wire state move together.
+pub fn persist_groups(g: &Groups, doc: &mut crate::doc::Doc) -> Result<(), String> {
+    let key = crate::doc::NetKey::Aside(crate::collab::server::GROUPS.to_string());
+    let revert_to_none = g.list.is_empty() && matches!(doc.net_before_of(&key), Some(crate::doc::NetState::Aside(None)));
+    if revert_to_none {
+        if let Some(f) = &g.file {
+            std::fs::remove_file(f)
+                .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+                .map_err(|e| format!("группы не записаны: {e}"))?;
+        }
+        doc.set_aside(crate::collab::server::GROUPS, None);
+    } else {
+        let text = g.text(doc);
+        if let Some(f) = &g.file {
+            crate::settings::write_atomic(f, &text).map_err(|e| format!("группы не записаны: {e}"))?;
+        }
+        doc.set_aside(crate::collab::server::GROUPS, Some(text));
+    }
+    Ok(())
+}
+
+/// Brings in-memory `Groups` and the sidecar file in line with `Editor::doc`'s `groups` aside.
+pub fn sync_groups_from_doc(world: &mut World) -> Result<(), String> {
+    let (file, text, list) = {
+        let ed = world.resource::<Editor>();
+        let file = groups_file(&ed.doc.path);
+        let text = ed.doc.aside(crate::collab::server::GROUPS).map(str::to_string);
+        let list = text.as_deref().map(|t| parse_groups(t, &ed.doc)).unwrap_or_default();
+        (file, text, list)
+    };
+    let mut g = Groups { file: Some(file.clone()), list, ..Default::default() };
+    g.reindex();
+    world.insert_resource(g);
+    match text {
+        Some(t) => crate::settings::write_atomic(&file, &t).map_err(|e| format!("группы не записаны: {e}")),
+        None => std::fs::remove_file(&file)
+            .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+            .map_err(|e| format!("группы не записаны: {e}")),
+    }
+}
+
 /// Groups of this file whose members still exist as the same thing.
 pub fn load_groups(world: &mut World) {
-    let path = world.resource::<Editor>().doc.path.clone();
-    let file = groups_file(&path);
-    let mut g = Groups { file: Some(file.clone()), ..Default::default() };
-    if let Ok(t) = std::fs::read_to_string(&file) {
-        g.list = parse_groups(&t, &world.resource::<Editor>().doc);
+    let (file, text, list) = {
+        let ed = world.resource::<Editor>();
+        let file = groups_file(&ed.doc.path);
+        let text = std::fs::read_to_string(&file).ok();
+        let list = text.as_deref().map(|t| parse_groups(t, &ed.doc)).unwrap_or_default();
+        (file, text, list)
+    };
+    if let Some(t) = text {
+        let mut ed = world.resource_mut::<Editor>();
+        if !ed.doc.is_net_tracked() && ed.doc.aside(crate::collab::server::GROUPS).is_none() {
+            let _ = ed.doc.apply_net(
+                &crate::doc::NetKey::Aside(crate::collab::server::GROUPS.into()),
+                &crate::doc::NetState::Aside(Some(t)),
+            );
+        }
     }
+    let mut g = Groups { file: Some(file), list, ..Default::default() };
     g.reindex();
     world.insert_resource(g);
 }
@@ -493,15 +640,16 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
         made = Some(k);
     }
     g.reindex();
-    if let Err(e) = g.save(&world.resource::<Editor>().doc) {
+    let res = {
+        let mut ed = world.resource_mut::<Editor>();
+        persist_groups(&g, &mut ed.doc)
+    };
+    if let Err(e) = res {
         (g.list, g.of) = before;
         world.insert_resource(g);
-        return Err(format!("группы не записаны: {e}"));
+        return Err(e);
     }
     let n = g.list.len();
-    // kept with the document too: shared editing sends it like any other change
-    let text = g.text(&world.resource::<Editor>().doc);
-    world.resource_mut::<Editor>().doc.set_aside(crate::collab::server::GROUPS, Some(text));
     world.insert_resource(g);
     Ok(json!({"group": made, "groups": n}))
 }

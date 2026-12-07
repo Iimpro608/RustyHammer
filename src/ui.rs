@@ -483,6 +483,11 @@ impl UiState {
         self.extra.refresh_in = 2;
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_new() -> Self {
+        Self::new()
+    }
+
     fn new() -> Self {
         Self {
             tool: Tool::Select,

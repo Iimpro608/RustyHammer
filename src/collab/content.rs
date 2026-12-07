@@ -79,6 +79,18 @@ pub fn path_taken_with_other_bytes(world: &World, rel: &str, bytes: &[u8]) -> bo
     false
 }
 
+#[cfg(test)]
+pub fn insert_test_entry(world: &mut World, path: &str, hash: &str) {
+    let key = crate::vfs::normalize(path);
+    let mut x = world.remove_resource::<Xfer>().unwrap_or_default();
+    x.live = true;
+    x.list.insert(
+        key.clone(),
+        ContentEntry { path: key, hash: hash.into(), bytes: 1, user: "test".into(), at: 0, refused: None, coming: false },
+    );
+    world.insert_resource(x);
+}
+
 pub fn add(app: &mut App) {
     app.init_resource::<Xfer>().add_systems(Update, drive.after(super::client::pump)).add_systems(bevy_egui::EguiPrimaryContextPass, ui);
 }

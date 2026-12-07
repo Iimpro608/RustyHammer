@@ -65,12 +65,11 @@ fn ground_material(world: &mut World, key: &str) -> Result<(String, &'static Gro
     crate::paint::sync_project_root(world, &root);
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("карта ещё не открыта")?;
     let leaf = format!("ground_{key}");
-    let flat = crate::paint::choose_flat_normal(&root, &own_dir);
+    let flat = crate::paint::choose_flat_normal_in(world, &root, &own_dir)?;
     let pbr_mat = format!("{own_dir}/{leaf}_pbr");
-    let pbr_ok = crate::paint::can_use_pbr_path(&root, &pbr_mat, false);
+    let pbr_ok = crate::paint::can_use_pbr_path(&root, &pbr_mat);
     let out = own.vmt_in(Some(&vfs), Some(&flat), pbr_ok.then_some(pbr_mat.as_str()));
     let m = map_blend(world, &leaf, &out, g.label, &unsaved)?;
-    let m = crate::paint::refresh_blend(world, &m).unwrap_or(m);
     Ok((m, g))
 }
 
@@ -95,8 +94,11 @@ pub fn map_blend(world: &mut World, leaf: &str, out: &crate::paint::BlendVmt, ti
     }
     let known = vfs.exists(&rel);
     let exists = root.join(&rel).exists();
-    let flat_written = if out.uses_flat && !exists {
-        let flat = out.flat_tex.clone().unwrap_or_else(|| crate::paint::choose_flat_normal(&root, &own_dir));
+    let flat_written = if out.uses_flat {
+        let flat = match out.flat_tex.clone() {
+            Some(f) => f,
+            None => crate::paint::choose_flat_normal_in(world, &root, &own_dir)?,
+        };
         crate::paint::ensure_flat_normal(&root, &flat)?
     } else {
         false
@@ -113,7 +115,7 @@ pub fn map_blend(world: &mut World, leaf: &str, out: &crate::paint::BlendVmt, ti
     if moved || written || flat_written || pbr_written || root.join(&rel).is_file() != vfs.is_project(&rel) {
         crate::content::rescan(world);
     }
-    if !known || written {
+    if (!known || written) && world.contains_resource::<crate::brushes::Brushes>() {
         crate::brushes::material_arrived(world, &want);
     }
     Ok(want)

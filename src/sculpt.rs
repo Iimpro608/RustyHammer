@@ -417,8 +417,8 @@ pub struct Stroke {
     paint_to: HashMap<usize, Option<f64>>,
     /// Blends (kept texture, new texture) that could not be written this stroke: tried again on the next press.
     no_blend: BTreeSet<(String, String)>,
-    /// Own blends already checked for freshness during this stroke.
-    checked_blends: BTreeSet<String>,
+    /// Own blends checked for freshness during this stroke: normalized old material -> replacement if stale.
+    upgraded_blends: HashMap<String, Option<String>>,
     /// The button went down in the view and is still held: the stroke begins as soon as the brush is on the ground,
     /// so a press just off its edge is not lost.
     armed: bool,
@@ -615,7 +615,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.id = Some(crate::tools::seed_now());
         s.paint_to.clear();
         s.no_blend.clear();
-        s.checked_blends.clear();
+        s.upgraded_blends.clear();
         // a note belongs to the stroke that left ground unpainted
         world.resource_mut::<UiState>().terrain.note = None;
         let level = world.resource::<UiState>().terrain.level_z;
@@ -672,6 +672,47 @@ fn eyedrop(world: &mut World, i: usize, c: V3) {
     }
 }
 
+/// Brush centres (with mirror copies), candidate patches, and per-patch vertex reach mask for a dab at `c`.
+fn brush_reach(t: &mut Terrain, under: usize, c: V3, r: f64, band: f64, mirror: Mirror) -> ([f64; 2], Vec<(usize, V3)>, Vec<usize>, Vec<Vec<bool>>) {
+    // the brush and its mirror copies, each on the floor under it; a vertex takes the nearest copy, so where
+    // the copies overlap at the axis the ground is not worked twice
+    let mid = ground_mid(t).unwrap_or([c[0], c[1]]);
+    let mut centres: Vec<(usize, V3)> = vec![(under, c)];
+    for q in mirror.copies(c[0], c[1], mid).into_iter().skip(1) {
+        if centres.iter().any(|(_, o)| (o[0] - q[0]).abs() < 1.0 && (o[1] - q[1]).abs() < 1.0) {
+            continue;
+        }
+        if let Some((i, z)) = floor_at(t, q[0], q[1], c[2]) {
+            centres.push((i, [q[0], q[1], z]));
+        }
+    }
+    let mut surf: Vec<usize> = Vec::new();
+    for &(u0, cc) in &centres {
+        for pi in t.surface(u0, cc, r) {
+            if !surf.contains(&pi) {
+                surf.push(pi);
+            }
+        }
+    }
+    // which vertices the brush reaches: inside the circle, near its height, and not under another floor of the
+    // same surface (a hill over a cave mouth hides the ground below it). Decided before anything moves: a
+    // square already moved would hide its neighbour's border.
+    let reaches: Vec<Vec<bool>> = surf
+        .iter()
+        .map(|&pi| {
+            t.patches[pi]
+                .pos
+                .iter()
+                .map(|v| {
+                    let (d, cc) = centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                    d < r && (v[2] - cc[2]).abs() <= band && !covered(t, &surf, pi, *v, cc[2])
+                })
+                .collect()
+        })
+        .collect();
+    (mid, centres, surf, reaches)
+}
+
 /// One frame of the brush at `c` (Source space, on patch `under`) over `dt` seconds.
 pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let _s = info_span!("sculpt_dab").entered();
@@ -708,12 +749,77 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         (amount, tint, std::mem::take(&mut st.allow), st.allow_of)
     };
     let mut stopped = false;
+    let band = r + 64.0;
+    let (mid, centres, surf, reaches) = world.resource_scope(|_, mut t: Mut<Terrain>| brush_reach(&mut t, under, c, r, band, ui.mirror));
+    let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
+    let mut upgraded = if paint { world.resource::<Stroke>().upgraded_blends.clone() } else { HashMap::new() };
     let (pairs, extras, vfs, own_dir) = if paint {
         crate::paint::build(world);
-        let p = world.resource::<crate::paint::Palette>();
-        let (pairs, extras) = (p.pairs.clone(), p.extras.clone());
+        let (mut pairs, mut extras) = {
+            let p = world.resource::<crate::paint::Palette>();
+            (p.pairs.clone(), p.extras.clone())
+        };
         let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
         let own_dir = crate::groundsel::map_own_dir(world, "").ok().map(|(_, d)| d);
+        // prepare fresh blend files for any stale own blends reached by this dab before mutating Terrain,
+        // so the triggering dab swaps the side and lands its painted alpha in one ordinary edit
+        let candidates: Vec<String> = {
+            let same_slot = |pair: &crate::paint::Pair, second: bool| -> bool {
+                match (ui.swatch_mat.as_deref(), vfs.as_deref()) {
+                    (Some(sm), Some(v)) => crate::paint::slot_matches_material(v, pair, second, sm, &pairs, &extras, own_dir.as_deref()),
+                    _ => true,
+                }
+            };
+            let t = world.resource::<Terrain>();
+            let mut cands = Vec::new();
+            for (&pi, reach) in surf.iter().zip(&reaches) {
+                if !reach.iter().any(|&x| x) || paint_to.contains_key(&pi) {
+                    continue;
+                }
+                let p = &t.patches[pi];
+                let cand = match &ui.swatch {
+                    Some(sw) => match crate::paint::plan_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
+                        crate::paint::Plan::Alpha(_) => Some(p.material.clone()),
+                        crate::paint::Plan::Swap { mat, .. } => Some(mat),
+                        crate::paint::Plan::Ask { .. } | crate::paint::Plan::No(_) => None,
+                    },
+                    None => Some(p.material.clone()),
+                };
+                if let Some(m) = cand {
+                    if !cands.iter().any(|x: &String| x.eq_ignore_ascii_case(&m)) {
+                        cands.push(m);
+                    }
+                }
+            }
+            cands
+        };
+        let mut any_upgraded = false;
+        for cand in candidates {
+            let norm = crate::vfs::normalize(&cand);
+            if upgraded.contains_key(&norm) {
+                continue;
+            }
+            match crate::paint::upgrade_stale_blend(world, &cand) {
+                Ok(Some(new_mat)) => {
+                    upgraded.insert(norm, Some(new_mat.clone()));
+                    upgraded.insert(crate::vfs::normalize(&new_mat), None);
+                    any_upgraded = true;
+                }
+                Ok(None) => {
+                    upgraded.insert(norm, None);
+                }
+                Err(e) => {
+                    crate::wlog!("краска: не обновить смесь {cand}: {e}");
+                    upgraded.insert(norm, None);
+                }
+            }
+        }
+        world.resource_mut::<Stroke>().upgraded_blends = upgraded.clone();
+        if any_upgraded {
+            let p = world.resource::<crate::paint::Palette>();
+            pairs = p.pairs.clone();
+            extras = p.extras.clone();
+        }
         (pairs, extras, vfs, own_dir)
     } else {
         (Vec::new(), Vec::new(), None, None)
@@ -724,63 +830,21 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
             _ => true,
         }
     };
-    let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
     let mut ask: Option<(String, String)> = None;
     let mut ask_rim: Vec<V3> = Vec::new();
     let mut note: Option<String> = None;
     let mut make: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut check_blends: BTreeSet<String> = BTreeSet::new();
-    let (no_blend, checked_blends) = {
-        let st = world.resource::<Stroke>();
-        (st.no_blend.clone(), st.checked_blends.clone())
-    };
+    let no_blend = world.resource::<Stroke>().no_blend.clone();
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         if t.patches.len() != allow_of {
             allow.clear();
         }
         let ease = |rate: f64, w: f64| 1.0 - (-rate * dt * w).exp();
-        let band = r + 64.0;
-        // the brush and its mirror copies, each on the floor under it; a vertex takes the nearest copy, so where
-        // the copies overlap at the axis the ground is not worked twice
-        let mid = ground_mid(&t).unwrap_or([c[0], c[1]]);
-        let mut centres: Vec<(usize, V3)> = vec![(under, c)];
-        for q in ui.mirror.copies(c[0], c[1], mid).into_iter().skip(1) {
-            if centres.iter().any(|(_, o)| (o[0] - q[0]).abs() < 1.0 && (o[1] - q[1]).abs() < 1.0) {
-                continue;
-            }
-            if let Some((i, z)) = floor_at(&t, q[0], q[1], c[2]) {
-                centres.push((i, [q[0], q[1], z]));
-            }
-        }
-        let mut surf: Vec<usize> = Vec::new();
-        for &(u0, cc) in &centres {
-            for pi in t.surface(u0, cc, r) {
-                if !surf.contains(&pi) {
-                    surf.push(pi);
-                }
-            }
-        }
         let near = |v: &V3| -> (f64, V3) {
             centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
         };
         let fall = |d: f64| ui.falloff.w(d / r);
-        // which vertices the brush reaches: inside the circle, near its height, and not under another floor of the
-        // same surface (a hill over a cave mouth hides the ground below it). Decided before anything moves: a
-        // square already moved would hide its neighbour's border.
-        let reaches: Vec<Vec<bool>> = surf
-            .iter()
-            .map(|&pi| {
-                t.patches[pi]
-                    .pos
-                    .iter()
-                    .map(|v| {
-                        let (d, cc) = near(v);
-                        d < r && (v[2] - cc[2]).abs() <= band && !covered(&t, &surf, pi, *v, cc[2])
-                    })
-                    .collect()
-            })
-            .collect();
         for (&pi, reach) in surf.iter().zip(&reaches) {
             let p = &mut t.patches[pi];
             let old: Vec<f64> = p.pos.iter().map(|v| v[2]).collect();
@@ -810,7 +874,20 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                 (Some(sw), true) => match paint_to.get(&pi) {
                     Some(to) => *to,
                     None => {
-                        let to = match crate::paint::plan_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
+                        let fresh = |m: &str| upgraded.get(&crate::vfs::normalize(m)).and_then(|x| x.clone());
+                        let planned = match crate::paint::plan_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
+                            crate::paint::Plan::Alpha(to) => match fresh(&p.material) {
+                                Some(mat) => crate::paint::Plan::Swap { mat, flip: false, to },
+                                None => crate::paint::Plan::Alpha(to),
+                            },
+                            crate::paint::Plan::Swap { mat, flip, to } => crate::paint::Plan::Swap {
+                                mat: fresh(&mat).unwrap_or(mat),
+                                flip,
+                                to,
+                            },
+                            other => other,
+                        };
+                        let to = match planned {
                             crate::paint::Plan::Alpha(to) => Some(to),
                             crate::paint::Plan::Swap { mat, flip, to } => {
                                 p.material = mat;
@@ -844,16 +921,21 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                         to
                     }
                 },
+                (None, true) => {
+                    let to = Some(if ui.paint_second { 255.0 } else { 0.0 });
+                    if !paint_to.contains_key(&pi) {
+                        if let Some(mat) = upgraded.get(&crate::vfs::normalize(&p.material)).and_then(|x| x.clone()) {
+                            p.material = mat;
+                            any = true;
+                        }
+                        paint_to.insert(pi, to);
+                    }
+                    to
+                }
                 _ => Some(if ui.paint_second { 255.0 } else { 0.0 }),
             };
             if paint && to.is_none() {
                 continue;
-            }
-            if paint {
-                let m = crate::vfs::normalize(&p.material);
-                if !checked_blends.contains(&m) {
-                    check_blends.insert(m);
-                }
             }
             for k in 0..p.pos.len() {
                 if !reach[k] {
@@ -963,13 +1045,6 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         if let Err(e) = crate::paint::make_blend_from(world, &keep, None, &with, ui.swatch_mat.as_deref()) {
             world.resource_mut::<Stroke>().no_blend.insert((keep, with));
             note = Some(e);
-        }
-    }
-    let stroke_id = world.resource::<Stroke>().id;
-    for m in check_blends {
-        world.resource_mut::<Stroke>().checked_blends.insert(m.clone());
-        if let Some(new_m) = crate::paint::refresh_blend_with_stroke(world, &m, stroke_id, "Рельеф") {
-            world.resource_mut::<Stroke>().checked_blends.insert(crate::vfs::normalize(&new_m));
         }
     }
     if paint && ui.swatch.is_some() {

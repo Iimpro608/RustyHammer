@@ -4,63 +4,66 @@
 - `src/content/import.rs`:
   - `OWN_PBR_KEYS` расширен ключами двухслойных смесей (`$basetexture2`, `$surfaceprop2`, `$basetexturetransform`, `$basetexturetransform2`, `$bumpmap2`, `$mraotexture2`), поэтому `is_own_pbr_vmt` и `is_pbr_part` распознают парные `<смесь>_pbr.vmt` как служебные части материала (скрыты из окон выбора и группируются вместе со смесью).
 - `src/vfs.rs` и `src/material.rs`:
-  - Добавлены `Vfs::exists_without_project`, `Vfs::read_without_project`, `material::expanded_without_project`, `material::as_written_without_project`, позволяющие читать базовые материалы из игры и библиотеки без подмены проектом другой открытой карты.
+  - Добавлены `Vfs::exists_without_project`, `Vfs::read_without_project`, `material::expanded_without_project`, `material::as_written_without_project` для чтения базовых материалов из игры и библиотеки без подмены проектом другой открытой карты.
 - `src/collab/content.rs`:
   - Добавлена `path_taken_with_other_bytes(world, rel, bytes)` для проверки, занят ли путь в активной комнате другим содержимым.
 - `src/paint.rs`:
   - Генератор смеси (`BlendLayer`, `BlendVmt`, `blend_shine`, `blend_vmt_of`):
-    - Штатная смесь `WorldVertexTransition` никогда не пишет `$ssbump`, `$basealphaenvmapmask` с `$bumpmap` или немаскированный `$envmap` с `$bumpmap`. Самозатеняемые карты (`$ssbump`) отбрасываются как штатные нормали. Смесь без карт нормалей побайтово совпадает с прежним цветным генератором (включая необязательные `$basetexturetransform` / `$basetexturetransform2` и без ключей `$envmap*`).
+    - Штатная смесь `WorldVertexTransition` никогда не пишет `$ssbump`, `$basealphaenvmapmask` с `$bumpmap`, немаскированный `$envmap` с `$bumpmap` или ключи `$basetexture[2]noenvmap`. Ключи `$envmap` / `$envmaptint` / `$normalmapalphaenvmapmask` пишутся только когда оба слоя с картами нормалей используют `$normalmapalphaenvmapmask`.
+    - Смесь без карт нормалей побайтово совпадает с прежним цветным генератором (включая необязательные `$basetexturetransform` / `$basetexturetransform2` и без ключей `$envmap*`).
     - `$bumptransform` и `$bumptransform2` пробрасываются в штатную `WorldVertexTransition` для слоёв с собственной (не плоской) картой нормалей; в `PBR_Brush` не пишутся.
-    - Плоская карта нормалей `flat_normal_vtf()` кодируется через `content::vtf::encode_normal_with_alpha` как 4×4 `BGRA8888` (`FLAG_NORMAL | FLAG_EIGHTBITALPHA`) с `(128, 128, 255)` и нулевой альфой (`0`), чтобы слой с плоской картой оставался полностью матовым под `$normalmapalphaenvmapmask`.
-    - Парный `<лист>_pbr.vmt` (шейдер `PBR_Brush`) и завершающий блок `>=DX120 { "$fallbackmaterial" ... }` пишутся когда хотя бы у одного слоя есть собственная карта MRAO (существующий `.vtf`, отличный от `dev/default_mrao`); второй слой без своей MRAO получает `dev/default_mrao` и свою или плоскую карту нормалей. Если MRAO нет ни у одного слоя, компаньон не пишется.
-  - Защита занятых имён (`choose_flat_normal`, `ensure_flat_normal`, `can_use_pbr_path`, `is_own_pbr_companion`):
-    - `flat_normal.vtf` используется только если отсутствует или побайтово равен `flat_normal_vtf()`; при наличии чужого файла выбирается `flat_normal_2`, `flat_normal_3`, … без перезаписи чужого файла.
-    - При наличии чужого файла по пути `<лист>_pbr.vmt` компаньон не пишется, а в штатную смесь не добавляется блок `>=DX120`.
-  - Идентичность исходных материалов (`Swatch::mat`, `extras_of`, `add_extra`, `plan_for`, `needs_blend_for`, `slot_matches_material`, `resolve_layer`, `resolve_existing_sources`, `make_blend_from`, `share`, `card`):
-    - `rh_ground_paints` и `Palette::extras` дедуплицируются по имени материала, а не по цветной текстуре — два материала с одной цветной картинкой оба остаются в палитре, получают разные файлы смесей и не подменяют друг друга при покраске и обновлении.
-  - Строгое владение и безопасное обновление (`parse_own_blend`, `doc_ground_materials`, `blend_leaf_for`, `pick_free_blend_leaf`, `move_ground_material`, `refresh_blend_file`, `refresh_blend_in_world`, `refresh_blend`, `refresh_blend_with_stroke`, `refresh_map_blends`, `sync_project_root`):
-    - Штатный `.vmt` признаётся своим только если побайтово (с точностью до переносов строк) совпадает с выводом `blend_vmt_of` или прежнего цветного генератора для восстановленных входных данных (перегенерация и сравнение, без снятия ключей).
-    - Обновляются только смеси, реально используемые на гранях земли (`dispinfo`) открытой карты; смеси на стенах и смеси других карт того же проекта не трогаются.
-    - Парный `_pbr.vmt` удаляется только если обновляемый штатный файл ссылался на него в `>=DX120` и он проходит общую проверку `import::is_own_pbr_vmt` и `is_own_pbr_blend`.
-    - Имя листа `blend_leaf_for` хеширует имена обоих исходных материалов и полные тексты штатного и парного `.vmt`; при устаревании в активной комнате или при смене хеша записывается новый файл (старый остаётся нетронутым), а грани земли открытой карты переводятся на него обычной отменяемой правкой (`apply_mixed_stroke`), которая уходит другим участникам через `ground_net` вместе с новым файлом по `collab::content`.
-    - Перед чтением слоёв `sync_project_root` переключает `Vfs` на целевую папку проекта карты (исправляет «Сохранить как»).
-- `src/groundsel.rs`, `src/app/newmap.rs`, `src/actions.rs`, `src/sculpt.rs`, `src/trail.rs`:
-  - `groundsel::ground_material` и `map_blend` переключают `Vfs` на папку проекта до чтения слоёв и используют `choose_flat_normal` / `can_use_pbr_path` / `BlendVmt::flat_tex`.
-  - `newmap::ensure_own_in` и `Action::NewMap` (`make_with` → `write_own_in` → `ensure_own_in` → `OwnBlend::vmt_in` / `vmt_in_without_project`) не читают проектный слой и дополнительные монтирования ранее открытой карты при создании новой карты; устаревшие обёртки (`OwnBlend::vmt`, `write_own`, `ensure_own`, `make`) удалены, их тесты переведены на действующие функции.
-  - `sculpt::dab` учитывает `swatch_mat` для различения материалов с общей цветной текстурой и связывает перевод граней при обновлении смеси с активным шагом отмены штриха (`refresh_blend_with_stroke`).
-  - `src/trail.rs`: инициализаторы `Swatch` в юнит-тесте обновлены с полем `mat: None`.
+    - Плоская карта нормалей `flat_normal_vtf()` кодируется через `content::vtf::encode_normal_with_alpha` как 4×4 `BGRA8888` (`FLAG_NORMAL | FLAG_EIGHTBITALPHA`) с `(128, 128, 255)` и нулевой альфой (`0`).
+    - Парный `<лист>_pbr.vmt` (шейдер `PBR_Brush`) и завершающий блок `>=DX120 { "$fallbackmaterial" ... }` пишутся когда хотя бы у одного слоя есть собственная карта MRAO (существующий `.vtf`, отличный от `dev/default_mrao`); второй слой без своей MRAO получает `dev/default_mrao` и свою или плоскую карту нормалей.
+  - Защита занятых имён (`choose_flat_normal`, `choose_flat_normal_in`, `ensure_flat_normal`, `can_use_pbr_path`, `ensure_pbr_vmt`, `pick_free_blend_leaf`):
+    - Редактор никогда не перезаписывает и не удаляет существующий файл смеси `.vmt` или парный `_pbr.vmt` (создаёт только новые файлы по свободным именам; `ensure_pbr_vmt` открывает файл с `create_new(true)`).
+    - Поиск свободного имени плоской карты нормалей ограничен 64 кандидатами (`flat_normal` .. `flat_normal_64`), немедленно возвращает ошибку файловой системы (кроме `NotFound`) и в активной комнате пропускает пути, уже занятые другим содержимым через `path_taken_with_other_bytes`.
+    - Если у пары занято только имя компаньона `<лист>_pbr.vmt`, `pick_free_blend_leaf` перебирает следующие свободные имена для всей пары целиком (до 64 кандидатов), и лишь при исчерпании кандидатов отказывается от компаньона.
+  - Обновление устаревших смесей и подготовка к сборке (`parse_own_blend`, `upgrade_stale_blend`, `ensure_map_blend_files`):
+    - Удалены перезапись на месте, удаление компаньонов и массовый перевод граней всей карты (`RefreshOutcome`, `refresh_blend_file`, `move_ground_material`, `apply_blend_updates`, `refresh_blend_in_world`, `refresh_blend`, `refresh_blend_with_stroke`, `refresh_map_blends`, `is_own_pbr_companion`, `is_own_pbr_blend`).
+    - `upgrade_stale_blend` проверяет, устарела ли своя смесь, и при необходимости создаёт новую по свободному имени без изменения старых файлов.
+    - `ensure_map_blend_files` перед сборкой только проверяет наличие вспомогательных файлов, названных используемыми смесями карты (плоской карты нормалей и отсутствующего парного `_pbr.vmt`), не меняя грани, документ, ревизию, признак изменений и историю отмены/повтора.
+- `src/sculpt.rs`:
+  - `Stroke::upgraded_blends` заменил `checked_blends`; в `dab` устаревшие смеси граней, которых касается текущий мазок, готовятся до изменения `Terrain` и подменяются через обычный путь планирования `Plan::Swap` вместе с альфами. Один короткий мазок на устаревшей грани переводит только задетые грани, наносит краску и целиком откатывается одной отменой.
+- `src/buildjob.rs`:
+  - Перед сборкой вызывается `paint::ensure_map_blend_files(world)` вместо `refresh_map_blends`.
+- `src/groundsel.rs` и `src/app/newmap.rs`:
+  - Убран вызов `refresh_blend` из `ground_material`; выбор имени плоской карты нормалей использует `choose_flat_normal_in` / `choose_flat_normal` с возвратом ошибок, `can_use_pbr_path` проверяет отсутствие файла.
 - Юнит-тесты в `src/paint.rs` и `src/app/newmap.rs`:
-  - Побайтовая фиксация текста смеси без карт нормалей (`unbumped_blend_stays_byte_identical_to_colour_only_writer`: с трансформациями, с любыми масками блеска, с `$ssbump` и при отсутствии `flat_normal`).
-  - Проверка владения и неприкосновенности ручных материалов, несвязанных `_pbr.vmt`, смесей на стенах и смесей других карт.
-  - Упаковка в BSP (`content::usage`) и онлайн-список (`sendpack::closure`) для смеси с двумя пользовательскими MRAO и нормалью под `_terrain/`, плюс распознавание `import::is_pbr_part`.
-  - Хеширование входов `blend_leaf_for` и перевод устаревшей смеси земли на новый путь без перезаписи старого файла.
-  - Полная таблица правил блеска, запрет `$ssbump` и проверка 4×4 `BGRA8888` с нулевой альфой в `flat_normal_vtf()`.
-  - Занятые имена `flat_normal.vtf` и `<лист>_pbr.vmt`.
-  - Два материала с одной цветной текстурой в палитре, смесях и обновлении.
-  - Изоляция проекта для «Новой карты» и «Сохранить как».
-  - Условие записи компаньона (только при наличии реального MRAO) и проброс `$bumptransform`/`$bumptransform2`.
+  - `blend_shine_table`, `unbumped_blend_stays_byte_identical_to_colour_only_writer`, `blend_normals_and_flat_fallback`, `blend_ssbump_rules`, `pbr_blend_writes_trailing_dx12_block_and_companion_pbr_brush_file`, `flat_normal_vtf_is_4x4_bgra8888_zero_alpha_normal_pointing_straight_out`, `read_layer_resolves_patches_fallbacks_and_filters_missing_vtfs`, `upgrade_stale_blend_never_rewrites_or_deletes_existing_files_and_skips_hand_made`, `one_short_dab_on_stale_blend_swaps_and_paints_and_undo_restores_both`, `build_prep_leaves_clean_map_with_stale_blend_unchanged_and_restores_missing_assets`, `flat_normal_search_is_bounded_returns_fs_error_and_skips_room_collisions`, `foreign_companion_advances_the_whole_pair_before_falling_back_to_stock_only`, `pbr_blend_with_custom_mrao_and_underscore_normal_packs_and_transfers`, `blend_leaf_for_hashes_every_layer_input_and_source_material`, `reserved_flat_normal_and_pbr_paths_never_overwrite_foreign_files`, `two_materials_sharing_one_albedo_stay_separate_in_extras_and_blends`, `save_as_switches_project_root_before_resolving_layers`, `pbr_companion_requires_real_mrao_not_pbr_bump_alone`, `bump_transforms_pass_through_to_stock_blend_not_pbr_companion`.
 - Проверки:
-  - `scripts/checks/terr_normal.py`: добавлена побайтовая сверка упакованного `.vmt` во втором BSP с файлом на диске, проверка отсутствия `$ssbump`, а также второй этап со своей текстурой из набора карт (проверка штатной смеси, блока `>=DX120`, парного `PBR_Brush` `_pbr.vmt` и упаковки в BSP смеси, компаньона, цветной текстуры, `_normal.vtf`, `_normalh.vtf`, `_mrao.vtf` и `flat_normal.vtf`).
-  - `scripts/checks/collab_ground_normal.py`: сквозная проверка совместной правки (хост и гость в одной комнате на карте с травой): этап 1 — своя текстура с рельефом; этап 2 — своя текстура из набора карт; этап 3 — подмена смеси на диске хоста старым цветным текстом и повторная покраска (обновлённая смесь уходит новым путём, оба редактора переводят землю на него, байты гостя совпадают с хостом).
+  - `scripts/checks/terr_normal.py`: обновлены ожидания для подмены смеси старым цветным текстом (после мазка задетые грани переходят на новый файл смеси с картами нормалей, старый файл побайтово не тронут, далёкие незадетые грани сохраняют старый материал; сборка после подмены не меняет ни файл смеси, ни файл карты и не помечает карту изменённой, а в BSP лежат байты с диска).
+  - `scripts/checks/collab_ground_normal.py`: на этапе 2 проверяется, что компаньон указан именно в завершающем блоке `>=DX120`; на этапе 3 проверяется, что задетые мазком грани у гостя совпадают с хостом по новому материалу, файлы переданы побайтово и нанесённая альфа присутствует у обоих.
 
 ## Решения и почему
 - **Таблица правил штатной смеси `WorldVertexTransition`**:
-  - Карты нормалей: самозатеняемые (`$ssbump`) отбрасываются и `$ssbump` никогда не пишется; если обычная нормаль есть у обоих слоёв — пишутся `$bumpmap` и `$bumpmap2`; если только у одного — второму подставляется `flat_normal` (с нулевой альфой); если ни у одного — ключи нормалей не пишутся.
+  - Карты нормалей: самозатеняемые (`$ssbump`) отбрасываются и `$ssbump` никогда не пишется; если обычная нормаль есть у обоих слоёв — пишутся `$bumpmap` и `$bumpmap2`; если только у одного — второму подставляется `flat_normal`; если ни у одного — ключи нормалей не пишутся.
   - `$bumptransform` / `$bumptransform2`: переносятся в штатную `WorldVertexTransition` только для слоёв с собственной (не плоской) картой нормалей. В `PBR_Brush` не пишутся, так как у `PBR_Brush` нет параметров `$bumptransform` / `$bumptransform2`.
   - Блеск (`$envmap`):
     - Смесь без карт нормалей: ключи `$envmap*` не пишутся (поведение как до добавления нормалей).
     - Смесь с картами нормалей, оба слоя с `$normalmapalphaenvmapmask`: пишутся `$envmap "env_cubemap"`, `$envmaptint` (поканальный минимум), `$normalmapalphaenvmapmask "1"`.
-    - Смесь с картами нормалей, один слой с `$normalmapalphaenvmapmask`, второй матовый и получает нашу плоскую карту нормалей с нулевой альфой: пишутся `$envmap "env_cubemap"`, `$envmaptint`, `$normalmapalphaenvmapmask "1"` и `$basetexturenoenvmap "1"` / `$basetexture2noenvmap "1"` на плоский слой (нулевая альфа в `flat_normal` гарантирует отсутствие блеска на матовом слое даже если шейдер игнорирует `noenvmap`).
-    - Все остальные сочетания (`$basealphaenvmapmask`, немаскированный `$envmap`, отдельный `$envmapmask`, разные типы масок, либо блестящий `$normalmapalphaenvmapmask` в паре с матовым слоем со своей картой нормалей неизвестной альфы): ключи `$envmap*` не пишутся.
-- **Схема обновления смесей в совместной правке**:
-  - Имя листа `blend_leaf_for` определяется содержимым (исходные материалы и полные тексты штатного и парного `.vmt`), поэтому при обновлении устаревшей смеси записывается новый файл, старый файл на диске не изменяется, а грани земли открытой карты переводятся на новый материал обычной отменяемой правкой. Один путь никогда не меняет содержимое во время работы комнаты, а существующий обмен содержимым и `ground_net` доставляют обновление без изменений протокола.
+    - Все остальные сочетания с картами нормалей (включая один блестящий слой в паре с матовым или плоской картой нормалей, `$basealphaenvmapmask`, немаскированный `$envmap`, отдельный `$envmapmask`, разные типы масок): ключи `$envmap*` не пишутся.
+- **Только создание новых файлов и локальное обновление в мазке**:
+  - Существующие файлы смесей и компаньонов никогда не перезаписываются и не удаляются. При покраске по устаревшей своей смеси новая смесь создаётся по свободному имени до изменения `Terrain` и применяется через обычный `Plan::Swap` только к граням текущего мазка в одной отменяемой правке. Сборка никогда не меняет карту и не делает её изменённой.
 - **Двухфайловая схема для `shaderapidx12` v1.1.3**:
   - Штатная смесь содержит только штатные ключи и завершающий блок `>=DX120 { "$fallbackmaterial" "<смесь>_pbr" }`; парный `<смесь>_pbr.vmt` использует `PBR_Brush` с `"dev/default_mrao"` для слоя без MRAO, без `$parallax` и `$bumptransform`.
 
-## Не покрыто и не проверено
+## Как проверено и что не проверено
 - Сборка (`cargo check`, `cargo test --release`) и сквозные проверки (`scripts/checks/terr_normal.py`, `scripts/checks/collab_ground.py`, `scripts/checks/collab_ground_normal.py` на масштабах `1.0` и `1.25`) в этой среде не запускались.
 - `$blendmodulatetexture` по карте высот и `$parallax` в смесях земли не реализованы; двухслойное смешивание у `PBR_Brush` на земле (при заданном `$basetexture2`) по строкам DLL вероятно, но в игре не доказано.
 - Внешний вид под модом в игре не проверялся. Рецепт проверки для владельца: собрать тестовую карту с текстурой из набора на стене и лампой рядом; в штатной игре стена выглядит как раньше и `mat_reloadallmaterials` ничего не печатает про материал; при запуске с `-shaderapi shaderapidx12` та же стена показывает физически корректный вид (отражения следуют шероховатости, глубина по карте высот), и `mat_reloadallmaterials` не печатает ошибок для `<material>_pbr` (для смеси земли дополнительно проверить переход двух слоёв под `PBR_Brush` и отсутствие ошибок для `<blend>_pbr`).
+
+## После слияния
+- Текстуры в корне `materials/` с именем, начинающимся с подчёркивания (`_rock_n.vtf`), сейчас отфильтровываются как служебные render-target имена.
+- Если файл карты MRAO удалить уже после создания смеси, упаковка и проверка отсутствующих файлов не сообщат о битой ссылке в парном `_pbr.vmt`.
+- Замена файла текстуры по тому же пути во время активной комнаты не подменяет уже принятый файл у подключённых участников.
+- При переполнении палитры земли сверх 12 добавленных текстур вытесненная запись теряет привязку к исходному материалу при совпадении цветной текстуры.
+- При создании новой карты переиспользуемый `Vfs` может сохранять игровые источники предыдущего проекта (если у того не было дополнительных монтирований, но другой путь к игре).
+- В штатном двухслойном шейдере `WorldVertexTransition` вторая карта нормалей может читаться с UV-преобразованием первого слоя.
+- Парный `_pbr.vmt` пишется для всей смеси, даже если набор карт есть только у одного из двух слоёв (так задумано по принятому правилу).
+- Старые неиспользуемые файлы смесей со временем накапливаются в папке проекта и в списке содержимого долгоживущей комнаты.
+- Очень старые смеси с многострочными значениями `$basetexturetransform` внутри кавычек не распознаются построчной проверкой `parse_own_blend`.
+- «Сохранить как» без копирования папки содержимого проекта может оставлять рассогласование между путями ресурсов в карте и новой папкой проекта.
+- Старые списки `rh_ground_paints`, хранившие имена текстур без `.vmt`, не преобразуются автоматически в имена материалов.
 
 ## Следующий шаг
 1. Собрать проект и прогнать `cargo test --release`.

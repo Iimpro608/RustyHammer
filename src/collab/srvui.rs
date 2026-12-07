@@ -261,7 +261,8 @@ fn server_window(world: &mut World, ctx: &egui::Context, r: &mut Room, area: egu
             };
             spinner(ui, progress);
         } else if let Some(err) = &r.error {
-            ui.add(egui::Label::new(egui::RichText::new(err).color(theme::WARN)).truncate());
+            // a refusal says what to do next (update the server, the editor): it must be read whole
+            ui.add(egui::Label::new(egui::RichText::new(err).color(theme::WARN)).wrap());
         }
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!f.waiting, |ui| {

@@ -122,7 +122,12 @@ pub fn refuses(world: &mut World, a: &crate::actions::Action) -> Option<String> 
     if !world.resource::<Dropping>().active() {
         return None;
     }
-    if crate::actions::replaces_map(a) || matches!(a, A::Quit) {
+    if crate::actions::replaces_map(a)
+        || matches!(
+            a,
+            A::Quit | A::Tabs(crate::tabs::TabsReq::Switch { .. } | crate::tabs::TabsReq::Next { .. } | crate::tabs::TabsReq::Close { .. })
+        )
+    {
         world.resource_mut::<Dropping>().save_after = false;
         cancel(world);
         return None;

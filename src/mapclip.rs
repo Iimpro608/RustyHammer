@@ -307,12 +307,16 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
     if world.get_resource::<Editor>().is_none() {
         return Err("Карта не открыта".into());
     }
+    crate::collab::client::allow_edit(world)?;
+    if crate::collab::client::waiting_for_ids(world) {
+        return Err(crate::collab::client::WAIT_IDS.into());
+    }
     let piece = current(world).ok_or_else(|| format!("Буфер пуст: сначала выберите и скопируйте ({})", crate::cmds::kt(crate::cmds::Cmd::Copy)))?;
     let here = world.resource::<Editor>().doc.path.clone();
     let same_map = crate::app::recent::same_path(Path::new(&piece.meta.from), &here);
     let src = piece.doc(same_map)?;
-    let shared = crate::collab::client::shared();
-    let brought = if same_map || shared { Brought::default() } else { bring_files(world, &piece.meta.files) };
+    let shared = crate::collab::active(world);
+    let brought = if same_map { Brought::default() } else { bring_files(world, &piece.meta.files, shared) };
     let mats: BTreeSet<String> = crate::content::refs(&src).materials.into_keys().collect();
     if world.contains_resource::<crate::brushes::Brushes>() {
         for m in &mats {
@@ -361,10 +365,14 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
         said.push(n);
     }
     if brought.copied > 0 {
-        said.push(format!("свои файлы перенесены в ресурсы этой карты: {}", brought.copied));
+        if shared {
+            said.push(format!("свои файлы добавлены и отправляются участникам: {}", brought.copied));
+        } else {
+            said.push(format!("свои файлы перенесены в ресурсы этой карты: {}", brought.copied));
+        }
     }
-    if shared && !same_map && !piece.meta.files.is_empty() {
-        said.push("в общей правке свои файлы другой карты не переносятся — у остальных их нет".into());
+    if brought.skipped_conflict > 0 {
+        said.push(format!("часть своих файлов пропущена — в комнате уже есть файлы с тем же именем: {}", brought.skipped_conflict));
     }
     if !lacking.is_empty() {
         said.push(lacking_text(&lacking));
@@ -372,6 +380,7 @@ pub fn paste(world: &mut World, at: [f32; 3]) -> ActionResult {
     let v = json!({
         "pasted": new_points.len() + new_solids.len(), "things": new_points, "brushes": new_solids, "at": at,
         "from": piece.meta.from, "same_map": same_map, "groups": groups, "copied_files": brought.copied,
+        "skipped_conflict": brought.skipped_conflict,
         "missing_links": missing, "lacking": lacking.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(),
         "notice": said.join(". "),
     });
@@ -384,24 +393,40 @@ const CONTENT: &[&str] = &["vmt", "vtf", "mdl", "vvd", "vtx", "phy", "ani", "wav
 #[derive(Default)]
 struct Brought {
     copied: usize,
+    skipped_conflict: usize,
 }
 
 /// Own files of the other map this one cannot see go into its project's folder, under the same game path.
-fn bring_files(world: &mut World, files: &[(String, String)]) -> Brought {
+/// Never overwrites an existing local file or a same-named resource already registered in the Online room.
+fn bring_files(world: &mut World, files: &[(String, String)], shared: bool) -> Brought {
     let mut b = Brought::default();
+    if files.is_empty() {
+        return b;
+    }
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return b };
     let Some(root) = vfs.project_root() else { return b };
+    if !root.exists() && std::fs::create_dir_all(&root).is_err() {
+        return b;
+    }
     let Ok(root_real) = std::fs::canonicalize(&root) else { return b };
     for (rel, from) in files {
         let from = Path::new(from);
+        let rel_norm = crate::vfs::normalize(rel);
         // the clipboard text may come from anywhere: only a file that is the game path it claims to be, into
         // a folder that really is inside the project, and never over a file already there
-        let fits = from.to_string_lossy().replace('\\', "/").to_ascii_lowercase().ends_with(&format!("/{}", rel.to_ascii_lowercase()));
-        let content = Path::new(rel).extension().is_some_and(|e| CONTENT.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
-        if vfs.exists(rel) || !crate::vfs::safe_rel(rel) || !fits || !content || !from.is_file() {
+        let fits = from.to_string_lossy().replace('\\', "/").to_ascii_lowercase().ends_with(&format!("/{}", rel_norm));
+        let content = Path::new(&rel_norm).extension().is_some_and(|e| CONTENT.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()));
+        if !crate::vfs::safe_rel(&rel_norm) || !fits || !content || !from.is_file() {
             continue;
         }
-        let to = root.join(rel);
+        if shared && crate::collab::content::has_shared_path(world, &rel_norm) {
+            b.skipped_conflict += 1;
+            continue;
+        }
+        if vfs.exists(&rel_norm) {
+            continue;
+        }
+        let to = root.join(&rel_norm);
         let inside = to.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok() && std::fs::canonicalize(d).is_ok_and(|d| d.starts_with(&root_real)));
         let ok = inside
             && std::fs::OpenOptions::new().write(true).create_new(true).open(&to).and_then(|mut out| std::fs::File::open(from).and_then(|mut inp| std::io::copy(&mut inp, &mut out))).is_ok();
@@ -666,5 +691,44 @@ mod tests {
         assert!((geo.lo[2] - 80.0).abs() < 0.01 && (geo.hi[2] - 144.0).abs() < 0.01, "{:?}..{:?}", geo.lo, geo.hi);
         assert!((prop_origin[2] - 240.0).abs() < 0.01, "{prop_origin:?}");
         assert!((prop_origin[2] as f64 - geo.hi[2] - 96.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn shared_paste_allocates_leased_ids_and_blocks_viewer_before_alloc() {
+        let a = Doc::from_text("a.vmf".into(), map_a()).unwrap();
+        let p = copy_all_but_world(&a);
+        let src = p.doc(false).unwrap();
+        let mut b = Doc::from_text("b.vmf".into(), map_b()).unwrap();
+        b.track_net(true);
+        b.give_lease(5000, 5200);
+        let placed = crate::prefab::plan(&mut b, &src, &Rigid::translate([200.0, 300.0, 0.0]), 1, true);
+        assert!(!placed.new_points.is_empty() && !placed.new_solids.is_empty());
+        assert!(placed.new_points.iter().all(|id| (5000..5200).contains(id)), "point ids from lease: {:?}", placed.new_points);
+        assert!(placed.new_solids.iter().all(|id| (5000..5200).contains(id)), "solid ids from lease: {:?}", placed.new_solids);
+        lay(&mut b, &placed);
+        let net = b.take_net();
+        assert!(net.len() >= placed.new_points.len() + placed.new_solids.len());
+
+        // Viewer is refused before allocating any ids or mutating the document.
+        let mut w = World::new();
+        let mut doc = Doc::from_text("shared.vmf".into(), map_b()).unwrap();
+        doc.track_net(true);
+        doc.give_lease(6000, 6100);
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        w.insert_resource(Editor {
+            doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(),
+            found: Default::default(), unrecorded: None, forget: Vec::new(), recorded: Default::default(), opened_recorded: None,
+        });
+        let mut clip = Clip::default();
+        clip.hold(p.text(), &p.meta);
+        w.insert_resource(clip);
+        let mut c = crate::collab::client::Collab::default();
+        c.phase = crate::collab::client::Phase::Live;
+        c.role = crate::collab::proto::Role::Viewer;
+        w.insert_resource(c);
+        let err = paste(&mut w, [0.0, 0.0, 0.0]).unwrap_err();
+        assert!(err.contains("зритель"), "{err}");
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100), "refused viewer paste must not burn leased ids");
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
     }
 }

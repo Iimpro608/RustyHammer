@@ -5,10 +5,10 @@
 //! shown at once and sent; the server applies it or refuses it and says what it has instead. Until it
 //! answers, changes of others to the same things are not drawn over it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -49,6 +49,8 @@ const RETRY_EVERY: Duration = Duration::from_secs(3);
 const LEASE_LOW: u64 = proto::LEASE / 2;
 const NOTE_FOR: Duration = Duration::from_secs(8);
 const MAX_ADMIN_CODES: usize = 8;
+/// Maximum queued server messages kept while away on a local tab before dropping the link for a fresh snapshot on return.
+const AWAY_WAIT_MAX: usize = 4096;
 pub(super) const BAD_LOGIN: &str = "Неверное имя или пароль.";
 pub(super) const CHANGED_FINGERPRINT: &str = "Отпечаток сервера изменился. Связь остановлена. Сверьте отпечаток с хозяином сервера.";
 
@@ -70,7 +72,7 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Phase::Off => "off",
             Phase::Connecting => "connecting",
@@ -279,6 +281,20 @@ pub struct Collab {
     pub accepted: u64,
     pub rejected: u64,
     pub applied_remote: u64,
+    /// Online session state held aside while another (local) map tab is open.
+    parked: Option<Parked>,
+}
+
+/// What belongs to the Online map tab while the user is editing a local tab.
+struct Parked {
+    path: PathBuf,
+    doc_state: crate::doc::NetDocState,
+    history: editor::History,
+    hide_steps: crate::hidden::HideSteps,
+    hidden: HashSet<u64>,
+    hidden_brushes: Vec<u64>,
+    shared_line: Option<String>,
+    need_full_reload: bool,
 }
 
 impl Default for Collab {
@@ -357,13 +373,26 @@ impl Default for Collab {
             accepted: 0,
             rejected: 0,
             applied_remote: 0,
+            parked: None,
         }
     }
 }
 
 impl Collab {
+    pub fn away(&self) -> bool {
+        self.parked.is_some()
+    }
+
     pub fn viewer(&self) -> bool {
+        self.parked.is_none() && self.role == Role::Viewer && !matches!(self.phase, Phase::Off | Phase::Refused | Phase::NoMap)
+    }
+
+    pub fn online_role_viewer(&self) -> bool {
         self.role == Role::Viewer && !matches!(self.phase, Phase::Off | Phase::Refused | Phase::NoMap)
+    }
+
+    pub fn parked_unsent(&self) -> usize {
+        self.parked.as_ref().and_then(|p| p.doc_state.net.as_ref()).map_or(0, |m| m.len())
     }
 
     pub(crate) fn refuse_viewer(&mut self) -> bool {
@@ -540,9 +569,107 @@ pub fn is_shared_copy(world: &World, a: &crate::actions::Action) -> bool {
     }
 }
 
-/// Whether this editor works on a shared map now (connected or trying to get back).
+/// Whether this editor works on a shared map now (on the Online tab, not parked away on a local tab).
 pub fn active(world: &World) -> bool {
-    world.get_resource::<Collab>().is_some_and(|c| !matches!(c.phase, Phase::Off | Phase::Refused | Phase::NoMap) && !c.local_map)
+    world.get_resource::<Collab>().is_some_and(|c| c.parked.is_none() && !matches!(c.phase, Phase::Off | Phase::Refused | Phase::NoMap) && !c.local_map)
+}
+
+/// Whether an Online session exists in this window (either active now or parked on its tab while away).
+pub fn has_session(world: &World) -> bool {
+    world.get_resource::<Collab>().is_some_and(|c| c.parked.is_some() || (!matches!(c.phase, Phase::Off | Phase::Refused) && !c.local_map))
+}
+
+/// Whether an Online session is currently parked while a local map tab is open.
+pub fn away(world: &World) -> bool {
+    world.get_resource::<Collab>().is_some_and(Collab::away)
+}
+
+/// Whether the editor currently holds this session's active shared cache document (not parked, not loading over another map).
+fn on_current_shared_doc(world: &World) -> bool {
+    let (Some(c), Some(ed)) = (world.get_resource::<Collab>(), world.get_resource::<Editor>()) else { return false };
+    active(world) && c.cache.as_ref().is_some_and(|p| crate::app::recent::same_path(&ed.doc.path, p))
+}
+
+/// Whether `next` is the freshly downloaded server map currently opening via `OpenShared` (initial join or full reload).
+pub(crate) fn is_loading_shared(world: &World, next: &Path) -> bool {
+    world.get_resource::<Collab>().is_some_and(|c| {
+        c.parked.is_none()
+            && c.phase == Phase::Loading
+            && c.writing.is_none()
+            && c.cache.as_ref().is_some_and(|p| crate::app::recent::same_path(p, next))
+    })
+}
+
+/// Whether `path` lies inside the shared-editing cache folder (`data/together`).
+pub(crate) fn is_server_cache_path(path: &Path) -> bool {
+    path.starts_with(crate::app::data::dir().join("together"))
+}
+
+/// Whether the active Online tab is in a safe steady state to be parked when switching to a local tab.
+pub fn can_park_away(world: &World) -> bool {
+    let Some(c) = world.get_resource::<Collab>() else { return false };
+    let stopping = world.get_resource::<super::room::Room>().is_some_and(|r| r.stopping());
+    on_current_shared_doc(world)
+        && !stopping
+        && matches!(c.phase, Phase::Live | Phase::Lost)
+        && c.writing.is_none()
+        && c.map_seq.is_none()
+}
+
+/// Whether `path` is the tab belonging to the current Online session (active or parked).
+pub fn is_online_tab(world: &World, path: &Path) -> bool {
+    let Some(c) = world.get_resource::<Collab>() else { return false };
+    if let Some(p) = &c.parked {
+        return crate::app::recent::same_path(&p.path, path);
+    }
+    !matches!(c.phase, Phase::Off | Phase::Refused | Phase::NoMap)
+        && !c.local_map
+        && c.cache.as_ref().is_some_and(|p| crate::app::recent::same_path(p, path))
+}
+
+/// Whether `path` is the parked Online tab that should resume on arrival.
+pub fn is_parked_path(world: &World, path: &Path) -> bool {
+    world.get_resource::<Collab>().and_then(|c| c.parked.as_ref()).is_some_and(|p| crate::app::recent::same_path(&p.path, path))
+}
+
+/// Path of the Online session's tab, if one is open (active or parked).
+pub fn online_path(world: &World) -> Option<PathBuf> {
+    let c = world.get_resource::<Collab>()?;
+    if let Some(p) = &c.parked {
+        return Some(p.path.clone());
+    }
+    if active(world) {
+        return c.cache.clone();
+    }
+    None
+}
+
+/// Link snapshot exposed to UI code (like the tab strip) that runs without `&World`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLink {
+    pub path: PathBuf,
+    pub phase: Phase,
+    pub away: bool,
+    pub viewer: bool,
+}
+
+static TAB_LINK: Mutex<Option<TabLink>> = Mutex::new(None);
+
+pub fn tab_link() -> Option<TabLink> {
+    TAB_LINK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn sync_tab_link(world: &World) {
+    let next = world.get_resource::<Collab>().and_then(|c| {
+        if let Some(p) = &c.parked {
+            return Some(TabLink { path: p.path.clone(), phase: c.phase, away: true, viewer: c.online_role_viewer() });
+        }
+        if !matches!(c.phase, Phase::Off | Phase::Refused | Phase::NoMap) && !c.local_map {
+            return c.cache.clone().map(|path| TabLink { path, phase: c.phase, away: false, viewer: c.online_role_viewer() });
+        }
+        None
+    });
+    *TAB_LINK.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
 
 /// The map open in the editor is this editor's copy of a server's map, not a file of the person's own.
@@ -1033,10 +1160,16 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
         CollabReq::Leave => {
             let was = std::mem::take(&mut *world.resource_mut::<Collab>());
             was.send(&ToServer::Bye);
-            crate::objhist::set_author(None);
-            if let Some(ed) = world.get_resource_mut::<Editor>() {
-                let mut ed = ed;
-                ed.doc.track_net(false);
+            SHARED.store(false, std::sync::atomic::Ordering::Relaxed);
+            sync_tab_link(world);
+            if let Some(parked) = was.parked {
+                crate::tabs::drop_tab(&parked.path);
+            } else {
+                crate::objhist::set_author(None);
+                world.remove_resource::<crate::objhist::SharedLine>();
+                if let Some(mut ed) = world.get_resource_mut::<Editor>() {
+                    ed.doc.track_net(false);
+                }
             }
             Ok(json!({"left": was.phase != Phase::Off, "unsent": was.sent.len()}))
         }
@@ -1048,13 +1181,23 @@ pub fn request(world: &mut World, req: CollabReq) -> Result<Value, String> {
             Ok(json!({"digest": ed.doc.digest(), "render_sha": super::sha::hex(text.as_bytes()), "bytes": text.len(), "pending": ed.doc.net_touched_any()}))
         }
         CollabReq::SaveCopy { path } => {
+            if let Some(src) = world.resource::<Collab>().parked.as_ref().map(|p| p.path.clone()) {
+                let bytes = std::fs::read(&src).map_err(|e| format!("не прочитать снимок онлайн-карты: {e}"))?;
+                super::server::write_durable(&path, &bytes)?;
+                return Ok(json!({"file": path.display().to_string(), "bytes": bytes.len()}));
+            }
             let ed = world.get_resource::<Editor>().ok_or("карта не открыта")?;
             let text = ed.doc.render();
             super::server::write_durable(&path, text.as_bytes())?;
             Ok(json!({"file": path.display().to_string(), "bytes": text.len()}))
         }
         CollabReq::Drop => {
-            lost(world, "связь разорвана");
+            if away(world) {
+                away_lost(world, "связь разорвана");
+            } else {
+                lost(world, "связь разорвана");
+            }
+            sync_tab_link(world);
             Ok(json!({"dropped": true}))
         }
     }
@@ -1071,12 +1214,16 @@ fn join(world: &mut World, mut next: Collab) -> Result<Value, String> {
     if !matches!(world.resource::<Collab>().phase, Phase::Off | Phase::Refused) {
         return Err("Уже подключено: сначала «Отключиться»".into());
     }
+    if let Some(old_parked) = world.resource_mut::<Collab>().parked.take() {
+        crate::tabs::drop_tab(&old_parked.path);
+    }
     next.phase = Phase::Connecting;
     next.session = proto::random_hex(12);
     next.open_link();
     next.note(format!("подключаюсь к {}", next.addr));
     let reply = json!({"connecting": next.addr});
     *world.resource_mut::<Collab>() = next;
+    sync_tab_link(world);
     Ok(reply)
 }
 
@@ -1213,8 +1360,15 @@ pub fn status(world: &World) -> Value {
         let things: Vec<_> = e.things.iter().map(|t| json!({"label": t.label, "id": t.key.held_id()})).collect();
         json!({"seq": e.seq, "at": e.at, "user": e.user, "what": e.what, "things": things, "more": e.more, "reverts": e.reverts})
     }).collect();
+    let parked_lease = c.parked.as_ref().and_then(|p| {
+        let a = p.doc_state.lease.map(|(n, e)| e.saturating_sub(n))?;
+        Some(a + p.doc_state.lease_next.map(|(n, e)| e.saturating_sub(n)).unwrap_or(0))
+    });
     let mut result = json!({
         "phase": c.phase.code(),
+        "away": c.away(),
+        "waiting_away": if c.away() { c.waiting.len() } else { 0 },
+        "online_role_viewer": c.online_role_viewer(),
         "addr": c.addr,
         "me": c.me,
         "peers": c.peers.values().map(|p| json!({"id": p.peer.id, "name": p.peer.name, "color": p.peer.color, "user": p.peer.user, "role": p.peer.role, "look": p.look.map(|l| json!({"pos": l.0, "ang": l.1}))})).collect::<Vec<_>>(),
@@ -1222,8 +1376,8 @@ pub fn status(world: &World) -> Value {
         "my_holds": c.my_holds.iter().collect::<Vec<_>>(),
         "seq": c.seq,
         "unconfirmed": c.sent.len(),
-        "unsent_things": ed.map(|e| e.doc.net_touched_any()).unwrap_or(0),
-        "lease": ed.and_then(|e| e.doc.lease_left()),
+        "unsent_things": if c.away() { c.parked_unsent() } else { ed.map(|e| e.doc.net_touched_any()).unwrap_or(0) },
+        "lease": if c.away() { parked_lease } else { ed.and_then(|e| e.doc.lease_left()) },
         "accepted": c.accepted,
         "rejected": c.rejected,
         "applied_remote": c.applied_remote,
@@ -1338,6 +1492,12 @@ pub fn pump(world: &mut World) {
         }
     }
     if world.resource::<Collab>().phase == Phase::Off {
+        sync_tab_link(world);
+        return;
+    }
+    if world.resource::<Collab>().away() {
+        pump_away(world);
+        sync_tab_link(world);
         return;
     }
     poll_connect(world);
@@ -1415,6 +1575,320 @@ pub fn pump(world: &mut World) {
     while c.notes.front().is_some_and(|(t, _)| t.elapsed() > NOTE_FOR * 4) {
         c.notes.pop_front();
     }
+    drop(c);
+    sync_tab_link(world);
+}
+
+/// Durably writes the parked Online VMF snapshot and synchronizes its companion groups file.
+/// Fails without altering any live editor state if either critical file operation fails.
+fn write_parked_snapshot(path: &Path, rendered: &str, groups_aside: Option<&str>) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Не удалось создать папку для снимка онлайн-карты ({}): {e}", dir.display()))?;
+    }
+    super::server::write_durable(path, rendered.as_bytes())
+        .map_err(|e| format!("Не удалось записать снимок онлайн-карты ({}): {e}", path.display()))?;
+    let gf = crate::doc::groups_file(path);
+    match groups_aside {
+        Some(t) if !t.trim().is_empty() => {
+            super::server::write_durable(&gf, t.as_bytes())
+                .map_err(|e| format!("Не удалось записать группы онлайн-карты ({}): {e}", gf.display()))?;
+        }
+        _ => match std::fs::remove_file(&gf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Не удалось обновить файл групп онлайн-карты ({}): {e}", gf.display())),
+        },
+    }
+    Ok(())
+}
+
+/// Safely parks the active Online session when the user intentionally switches to a local map tab.
+/// Validates parkability and durably writes the live rendered VMF snapshot and companion groups file
+/// before touching any in-memory scene, history, lease, pending edits or selection resources.
+/// Returns `Err` on failure so the caller keeps the current Online map intact and usable for retry.
+pub(crate) fn park_away(world: &mut World) -> Result<(), String> {
+    if !can_park_away(world) {
+        return Err("Нельзя отложить онлайн-карту в текущем состоянии подключения.".into());
+    }
+    let (phase, can_edit, path) = {
+        let c = world.resource::<Collab>();
+        let Some(path) = c.cache.clone() else {
+            return Err("У онлайн-карты нет файла снимка.".into());
+        };
+        (c.phase, c.role.can_edit(), path)
+    };
+    if !can_edit {
+        rollback_viewer(world);
+    }
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        crate::sculpt::finish(world);
+    }
+    let (rendered, groups_aside) = {
+        let ed = world.resource::<Editor>();
+        (ed.doc.render(), ed.doc.aside(super::server::GROUPS).map(str::to_owned))
+    };
+    if let Err(e) = write_parked_snapshot(&path, &rendered, groups_aside.as_deref()) {
+        crate::wlog!("Онлайн: не удалось отложить вкладку {}: {e}", path.display());
+        return Err(e);
+    }
+    if world.contains_resource::<crate::drop::Dropping>() {
+        let _ = crate::drop::stop_preview(world);
+    }
+    if world.contains_resource::<crate::ui::UiState>() {
+        let _ = crate::ui::modebar::put_down_edits(world);
+    }
+    if can_edit && phase == Phase::Live {
+        flush(world, true);
+    }
+    {
+        let mut c = world.resource_mut::<Collab>();
+        if !c.my_holds.is_empty() {
+            c.send(&ToServer::Hold { ids: Vec::new() });
+            c.my_holds.clear();
+        }
+        if c.moved.1 {
+            c.send(&ToServer::Moving { m: None });
+            c.moved.1 = false;
+        }
+    }
+    let doc_state = world.resource::<Editor>().doc.save_net_doc_state();
+    let history = world.get_resource_mut::<editor::History>().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default();
+    let hide_steps = world.get_resource_mut::<crate::hidden::HideSteps>().map(|mut h| std::mem::take(&mut *h)).unwrap_or_default();
+    let hidden = world.get_resource_mut::<editor::ViewState>().map(|mut v| std::mem::take(&mut v.hidden)).unwrap_or_default();
+    let hidden_brushes = world.get_resource::<crate::brushes::Brushes>().map(|b| b.hidden.iter().copied().collect()).unwrap_or_default();
+    let shared_line = world.remove_resource::<crate::objhist::SharedLine>().map(|l| l.0);
+    crate::objhist::set_author(None);
+    {
+        let mut c = world.resource_mut::<Collab>();
+        c.doc_epoch = None;
+        c.parked = Some(Parked {
+            path,
+            doc_state,
+            history,
+            hide_steps,
+            hidden,
+            hidden_brushes,
+            shared_line,
+            need_full_reload: false,
+        });
+    }
+    SHARED.store(false, std::sync::atomic::Ordering::Relaxed);
+    sync_tab_link(world);
+    super::content::pause_away(world);
+    crate::wlog!("Онлайн: сессия отложена при переходе на локальную вкладку");
+    Ok(())
+}
+
+/// Resumes a parked Online session once its cache map has finished loading back into the editor.
+pub(crate) fn resume_away(world: &mut World) {
+    let parked = world.resource_mut::<Collab>().parked.take();
+    let Some(parked) = parked else { return };
+    let epoch = {
+        let mut ed = world.resource_mut::<Editor>();
+        ed.doc.restore_net_doc_state(parked.doc_state);
+        ed.doc.epoch
+    };
+    if let Some(mut h) = world.get_resource_mut::<editor::History>() {
+        *h = parked.history;
+    }
+    if let Some(mut hs) = world.get_resource_mut::<crate::hidden::HideSteps>() {
+        *hs = parked.hide_steps;
+    }
+    if !parked.hidden.is_empty() && world.contains_resource::<editor::ViewState>() {
+        for id in &parked.hidden {
+            world.resource_mut::<editor::ViewState>().hidden.insert(*id);
+            if let Some(r) = world.get_resource::<editor::Ents>().and_then(|e| e.roots.get(id).copied()) {
+                world.entity_mut(r).insert(Visibility::Hidden);
+            }
+        }
+    }
+    if !parked.hidden_brushes.is_empty() && world.contains_resource::<crate::brushes::Brushes>() {
+        let _ = crate::brushes::op(world, crate::brushes::BrushReq { op: "hide".into(), ids: Some(parked.hidden_brushes), ..Default::default() });
+    }
+    if let Some(line) = parked.shared_line {
+        world.insert_resource(crate::objhist::SharedLine(line));
+    }
+    let viewer_undo = world.get_resource::<editor::History>().map_or((0, 0), |h| (h.undo.len(), h.branch));
+    let (phase, waiting) = {
+        let mut c = world.resource_mut::<Collab>();
+        c.doc_epoch = if parked.need_full_reload { None } else { Some(epoch) };
+        c.flushed = Instant::now();
+        if c.role == Role::Viewer {
+            c.viewer_undo = viewer_undo;
+        }
+        crate::objhist::set_author(Some(c.author().to_owned()));
+        let w = if c.phase == Phase::Live && !parked.need_full_reload {
+            std::mem::take(&mut c.waiting)
+        } else {
+            c.waiting.clear();
+            Vec::new()
+        };
+        (c.phase, w)
+    };
+    SHARED.store(active(world), std::sync::atomic::Ordering::Relaxed);
+    sync_tab_link(world);
+    if world.contains_resource::<crate::objhist::ObjHist>() {
+        crate::objhist::load(world);
+    }
+    for m in waiting {
+        on_msg(world, m);
+    }
+    prune_missing_selection(world);
+    if world.contains_resource::<Selection>() {
+        drop_held_from_selection(world);
+    }
+    if phase == Phase::Live && !parked.need_full_reload {
+        if world.resource::<Collab>().phase == Phase::Live && !viewer(world) && world.contains_resource::<Selection>() {
+            watch_holds(world);
+        }
+    } else if phase != Phase::Refused && (phase == Phase::Lost || parked.need_full_reload) {
+        let mut c = world.resource_mut::<Collab>();
+        c.phase = Phase::Lost;
+        c.retry_at = None;
+        if c.connecting.is_none() {
+            c.open_link();
+        }
+    }
+    sync_tab_link(world);
+    crate::wlog!("Онлайн: возврат на общую вкладку (состояние {})", world.resource::<Collab>().phase.code());
+}
+
+/// Marks a parked Online session as ended after its hosted server exited unexpectedly,
+/// keeping `parked` and its tab intact so pending edits remain recoverable.
+pub(crate) fn keep_parked_after_host_exit(world: &mut World, reason: String) {
+    world.resource_mut::<Collab>().refuse(reason);
+    SHARED.store(false, std::sync::atomic::Ordering::Relaxed);
+    sync_tab_link(world);
+}
+
+fn prune_missing_selection(world: &mut World) {
+    let Some(ed) = world.get_resource::<Editor>() else { return };
+    let keep_ents: BTreeSet<u64> = world
+        .get_resource::<Selection>()
+        .map(|s| s.ids.iter().copied().filter(|id| ed.doc.get(*id).is_some()).collect())
+        .unwrap_or_default();
+    let keep_solids: BTreeSet<u64> = world
+        .get_resource::<crate::brushes::BrushSel>()
+        .map(|b| b.ids.iter().copied().filter(|id| ed.doc.solid(*id).is_some()).collect())
+        .unwrap_or_default();
+    if let Some(mut s) = world.get_resource_mut::<Selection>() {
+        s.ids = keep_ents;
+    }
+    if let Some(mut b) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+        b.ids = keep_solids;
+        if b.seed.is_some_and(|id| !b.ids.contains(&id)) {
+            b.seed = b.ids.iter().next().copied();
+        }
+    }
+}
+
+/// Pumps the parked Online TCP link while the user is editing a local map tab: keeps heartbeats
+/// alive and buffers stateful server messages without ever touching the local Editor or scene.
+fn pump_away(world: &mut World) {
+    let mut budget = 4000;
+    while budget > 0 {
+        budget -= 1;
+        let next = {
+            let c = world.resource::<Collab>();
+            let Some(l) = &c.link else { break };
+            let r = l.rx.lock().unwrap().try_recv();
+            r
+        };
+        match next {
+            Ok(In::Msg(m)) => {
+                let mut c = world.resource_mut::<Collab>();
+                c.heard = Instant::now();
+                match m {
+                    ToClient::Ping | ToClient::Look { .. } | ToClient::Moving { .. } => {}
+                    ToClient::Refuse { why, text } => {
+                        c.link = None;
+                        c.waiting.clear();
+                        match why.as_str() {
+                            "reload" => {
+                                c.line.clear();
+                                c.seq = 0;
+                                c.journal = JournalView::default();
+                                if let Some(p) = &mut c.parked {
+                                    p.need_full_reload = true;
+                                }
+                                c.retry("Карту на сервере заменили — обновится при возврате на онлайн-вкладку.".into(), RETRY_EVERY);
+                            }
+                            "stopped" => c.retry("Сервер остановлен. Связь восстановится при возврате на онлайн-вкладку.".into(), RETRY_EVERY * 3),
+                            _ => {
+                                let text = refusal(&why, &text, c.server_build.as_deref());
+                                c.refuse(text);
+                            }
+                        }
+                        break;
+                    }
+                    other => {
+                        if c.waiting.len() >= AWAY_WAIT_MAX {
+                            c.send(&ToServer::Bye);
+                            c.link = None;
+                            c.waiting.clear();
+                            if let Some(p) = &mut c.parked {
+                                p.need_full_reload = true;
+                            }
+                            c.retry("Пока вы были на другой вкладке, пришло много правок — карта обновится при возврате.".into(), RETRY_EVERY);
+                            break;
+                        }
+                        c.waiting.push(other);
+                    }
+                }
+            }
+            Ok(In::Map(_)) => {
+                let mut c = world.resource_mut::<Collab>();
+                c.heard = Instant::now();
+                c.link = None;
+                c.waiting.clear();
+                if let Some(p) = &mut c.parked {
+                    p.need_full_reload = true;
+                }
+                c.retry("Карта на сервере обновилась — загрузится при возврате на онлайн-вкладку.".into(), RETRY_EVERY);
+                break;
+            }
+            Ok(In::Lost(why)) => {
+                away_lost(world, &why);
+                break;
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                away_lost(world, "связь оборвалась");
+                break;
+            }
+        }
+    }
+    let silent = {
+        let mut c = world.resource_mut::<Collab>();
+        if c.phase == Phase::Live && c.link.is_some() {
+            if c.pinged.elapsed() >= PING_EVERY {
+                c.pinged = Instant::now();
+                c.send(&ToServer::Ping);
+            }
+            c.heard.elapsed() >= SILENT
+        } else {
+            false
+        }
+    };
+    if silent {
+        away_lost(world, "сервер молчит");
+    }
+    let mut c = world.resource_mut::<Collab>();
+    while c.notes.front().is_some_and(|(t, _)| t.elapsed() > NOTE_FOR * 4) {
+        c.notes.pop_front();
+    }
+}
+
+fn away_lost(world: &mut World, why: &str) {
+    let mut c = world.resource_mut::<Collab>();
+    c.link = None;
+    c.waiting.clear();
+    if matches!(c.phase, Phase::Refused | Phase::Off | Phase::Trust) {
+        return;
+    }
+    bevy::log::warn!("server link lost while away: {why}");
+    c.retry("Нет связи с сервером — подключится заново при возврате на онлайн-вкладку.".into(), RETRY_EVERY);
 }
 
 fn poll_connect(world: &mut World) {
@@ -1859,8 +2333,10 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                     c.note(text);
                 }
             }
-            if ok {
-                world.resource_mut::<crate::app::Session>().saved_at = Some(std::time::SystemTime::now());
+            if ok && on_current_shared_doc(world) {
+                if let Some(mut s) = world.get_resource_mut::<crate::app::Session>() {
+                    s.saved_at = Some(std::time::SystemTime::now());
+                }
             }
         }
         ToClient::Facts { facts } => apply_facts(world, &facts),
@@ -2438,9 +2914,14 @@ fn after_load(world: &mut World) {
                         }
                     },
                     _ => {
-                        let same = ed.doc.net_state(&it.key).same(&it.before);
-                        lost_n += (!same) as usize;
-                        same
+                        let cur = ed.doc.net_state(&it.key);
+                        if cur.same(&it.after) {
+                            false
+                        } else {
+                            let same = cur.same(&it.before);
+                            lost_n += (!same) as usize;
+                            same
+                        }
                     }
                 };
                 if !fits {
@@ -2808,7 +3289,7 @@ fn thing_box(ents: Option<&editor::Ents>, brushes: Option<&crate::brushes::Brush
 /// Where to say «занято: Имя»: the middle of what each of the others holds, shown where their drag has it.
 pub fn held_spots(world: &World) -> Vec<(Vec3, String, [u8; 3])> {
     let c = world.resource::<Collab>();
-    if c.phase != Phase::Live || c.holds.is_empty() {
+    if c.away() || c.phase != Phase::Live || c.holds.is_empty() {
         return Vec::new();
     }
     let ents = world.get_resource::<editor::Ents>();
@@ -2849,7 +3330,7 @@ fn color(c: [u8; 3]) -> Color {
 
 /// Where the others are (a small eye with a line where it looks) and what they hold, in their colours.
 fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents>>, brushes: Option<Res<crate::brushes::Brushes>>) {
-    if c.phase != Phase::Live && c.phase != Phase::Lost {
+    if c.away() || (c.phase != Phase::Live && c.phase != Phase::Lost) {
         return;
     }
     for p in c.peers.values() {
@@ -2877,12 +3358,27 @@ fn draw_others(mut gizmos: Gizmos, c: Res<Collab>, ents: Option<Res<editor::Ents
 
 #[cfg(test)]
 pub(super) fn test_link(w: &mut World) -> Receiver<Vec<u8>> {
+    test_link_duplex(w).0
+}
+
+#[cfg(test)]
+pub(crate) fn test_on_msg(w: &mut World, m: ToClient) {
+    on_msg(w, m);
+}
+
+#[cfg(test)]
+pub(crate) fn test_waiting_len(w: &World) -> usize {
+    w.resource::<Collab>().waiting.len()
+}
+
+#[cfg(test)]
+fn test_link_duplex(w: &mut World) -> (Receiver<Vec<u8>>, Sender<In>) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (tx, out) = mpsc::channel();
-    let (_, rx) = mpsc::channel();
+    let (in_tx, rx) = mpsc::channel();
     w.resource_mut::<Collab>().link = Some(Link { stream, tx, rx: Mutex::new(rx) });
-    out
+    (out, in_tx)
 }
 
 #[cfg(test)]
@@ -2968,14 +3464,18 @@ mod tests {
         assert_eq!(j.replies, 1);
     }
 
-    fn world_with_map(map: &str) -> World {
-        let doc = crate::doc::Doc::from_text("map.vmf".into(), map.into()).unwrap();
+    fn editor_of(doc: crate::doc::Doc) -> Editor {
         let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
-        let mut world = World::new();
-        world.insert_resource(Editor {
+        Editor {
             doc, world_bvh: bvh.clone(), water_bvh: bvh, revision: 0, saved_revision: 0, touched: Default::default(),
             found: Default::default(), unrecorded: None, forget: Vec::new(), recorded: Default::default(), opened_recorded: None,
-        });
+        }
+    }
+
+    fn world_with_map(map: &str) -> World {
+        let doc = crate::doc::Doc::from_text("map.vmf".into(), map.into()).unwrap();
+        let mut world = World::new();
+        world.insert_resource(editor_of(doc));
         world.init_resource::<Collab>();
         world
     }
@@ -3840,5 +4340,244 @@ mod tests {
         w.insert_resource(editor::History::default());
         bring_back_undo(&mut w);
         assert!(w.resource::<editor::History>().undo.is_empty());
+    }
+
+    #[test]
+    fn park_away_isolates_local_edits_buffers_remote_updates_and_resumes_cleanly() {
+        let dir = std::env::temp_dir().join(format!("rh_online_park_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("shared-test.vmf");
+        let online_vmf = "world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"orig_a\"\n}\nentity\n{\n\t\"id\" \"3\"\n\t\"classname\" \"info_target\"\n\t\"origin\" \"64 0 0\"\n}\n";
+        let mut w = live_editor(online_vmf);
+        let (out_rx, in_tx) = test_link_duplex(&mut w);
+        {
+            let mut ed = w.resource_mut::<Editor>();
+            ed.doc.path = cache.clone();
+            ed.doc.give_lease(500, 600);
+        }
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.cache = Some(cache.clone());
+            c.line = "room-line".into();
+            c.seq = 1;
+            c.my_holds.insert(2);
+        }
+        // Make an Online edit before switching away to a local tab.
+        let mut e2 = w.resource::<Editor>().doc.get(2).unwrap().clone();
+        e2.set("targetname", "online_edit");
+        editor::apply(&mut w, "Имя", vec![(2, Some(e2))]).unwrap();
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+
+        // Switch away to a local tab: Online flushes edits, releases holds, writes cache snapshot, and parks.
+        park_away(&mut w).unwrap();
+        assert!(!active(&w));
+        assert!(away(&w));
+        assert!(has_session(&w));
+        let sent_frames: Vec<ToServer> = out_rx
+            .try_iter()
+            .filter_map(|f| proto::read_frame::<ToServer>(&mut f.as_slice(), proto::MAX_FRAME_UP).ok())
+            .filter_map(|fr| match fr { Frame::Msg(m) => Some(m), _ => None })
+            .collect();
+        assert!(sent_frames.iter().any(|m| matches!(m, ToServer::Op { .. })), "pending Online edit flushed before park: {sent_frames:?}");
+        assert!(sent_frames.iter().any(|m| matches!(m, ToServer::Hold { ids } if ids.is_empty())), "holds released on park: {sent_frames:?}");
+        assert!(std::fs::read_to_string(&cache).unwrap().contains("online_edit"));
+
+        // Replace Editor with a local map and edit it while away.
+        let local_vmf = "world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"local_orig\"\n}\n";
+        let local_doc = crate::doc::Doc::from_text(dir.join("local.vmf"), local_vmf.into()).unwrap();
+        let mut local_ed = editor_of(local_doc);
+        let mut le2 = local_ed.doc.get(2).unwrap().clone();
+        le2.set("targetname", "local_edit");
+        local_ed.doc.put(2, Some(le2)).unwrap();
+        assert_eq!(local_ed.doc.net_touched_any(), 0, "local edits are never net-tracked");
+        w.insert_resource(local_ed);
+        w.insert_resource(editor::History::default());
+
+        // Remote partner edit arrives over the live Online link while we are on the local tab.
+        let cached_doc = crate::doc::Doc::from_text(cache.clone(), std::fs::read_to_string(&cache).unwrap()).unwrap();
+        let mut moved3 = cached_doc.get(3).unwrap().clone();
+        moved3.set("origin", "300 400 0");
+        let item = Item { key: NetKey::Ent(3), before: cached_doc.net_state(&NetKey::Ent(3)), after: NetState::Ent(Some(moved3)) };
+        in_tx.send(In::Msg(ToClient::Applied { seq: 2, by: 2, items: vec![item], user: "Партнёр".into(), at: 100 })).unwrap();
+        pump(&mut w);
+
+        // Local map must be completely untouched, no Op sent for local edit, remote edit buffered.
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("local_edit"));
+        assert!(w.resource::<Editor>().doc.get(3).is_none());
+        assert_eq!(w.resource::<Collab>().waiting.len(), 1);
+        let away_ops: Vec<ToServer> = out_rx
+            .try_iter()
+            .filter_map(|f| proto::read_frame::<ToServer>(&mut f.as_slice(), proto::MAX_FRAME_UP).ok())
+            .filter_map(|fr| match fr { Frame::Msg(m) => Some(m), _ => None })
+            .filter(|m| matches!(m, ToServer::Op { .. }))
+            .collect();
+        assert!(away_ops.is_empty(), "local edits never go out as network ops: {away_ops:?}");
+
+        // Return to Online tab: reload cache, reset empty History, resume_away.
+        let reloaded = crate::doc::Doc::from_text(cache.clone(), std::fs::read_to_string(&cache).unwrap()).unwrap();
+        w.insert_resource(editor_of(reloaded));
+        w.insert_resource(editor::History::default());
+        resume_away(&mut w);
+
+        assert!(active(&w));
+        assert!(!away(&w));
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1, "independent Online undo restored");
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100), "ID lease restored");
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("online_edit"));
+        assert_eq!(w.resource::<Editor>().doc.get(3).unwrap().get("origin"), Some("300 400 0"), "remote edit arrived while away applied on return");
+        assert_eq!(w.resource::<Collab>().seq, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn viewer_is_local_editable_while_away_and_read_only_again_on_return() {
+        let dir = std::env::temp_dir().join(format!("rh_online_viewer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("shared-viewer.vmf");
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        w.resource_mut::<Editor>().doc.path = cache.clone();
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.cache = Some(cache.clone());
+            c.role = Role::Viewer;
+        }
+        assert!(viewer(&w));
+        assert!(allow_edit(&mut w).is_err());
+
+        park_away(&mut w).unwrap();
+        assert!(!viewer(&w), "viewer flag does not block editing a local tab");
+        assert!(w.resource::<Collab>().online_role_viewer());
+        assert!(allow_edit(&mut w).is_ok());
+
+        let reloaded = crate::doc::Doc::from_text(cache.clone(), std::fs::read_to_string(&cache).unwrap()).unwrap();
+        w.insert_resource(editor_of(reloaded));
+        resume_away(&mut w);
+        assert!(viewer(&w), "viewer flag restored on returning to Online");
+        assert!(allow_edit(&mut w).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leave_and_save_copy_while_away_never_touch_local_map() {
+        let dir = std::env::temp_dir().join(format!("rh_online_leave_away_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("shared-away.vmf");
+        let copy = dir.join("copy.vmf");
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"online_marker\"\n}\n");
+        w.resource_mut::<Editor>().doc.path = cache.clone();
+        w.resource_mut::<Collab>().cache = Some(cache.clone());
+        park_away(&mut w).unwrap();
+
+        let local_doc = crate::doc::Doc::from_text(dir.join("local.vmf"), "world\n{\n\t\"id\" \"1\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"local_marker\"\n}\n".into()).unwrap();
+        w.insert_resource(editor_of(local_doc));
+
+        request(&mut w, CollabReq::SaveCopy { path: copy.clone() }).unwrap();
+        let saved = std::fs::read_to_string(&copy).unwrap();
+        assert!(saved.contains("online_marker") && !saved.contains("local_marker"));
+
+        request(&mut w, CollabReq::Leave).unwrap();
+        assert_eq!(w.resource::<Collab>().phase, Phase::Off);
+        assert!(!away(&w));
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("local_marker"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn park_away_write_failure_preserves_lost_edits_history_lease_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("rh_online_park_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("shared-fail.vmf");
+        // Block writing the VMF snapshot by placing a directory at the target cache path.
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let online_vmf = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"orig_name\"\n}\n";
+        let mut w = live_editor(online_vmf);
+        let epoch = {
+            let mut ed = w.resource_mut::<Editor>();
+            ed.doc.path = cache.clone();
+            ed.doc.give_lease(500, 600);
+            ed.doc.epoch
+        };
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.phase = Phase::Lost;
+            c.cache = Some(cache.clone());
+            c.doc_epoch = Some(epoch);
+            c.line = "room-line".into();
+            c.waiting.push(ToClient::Ping);
+        }
+        w.resource_mut::<Selection>().ids.insert(2);
+
+        // Make a valid unsent local room edit while disconnected (Phase::Lost).
+        let mut e2 = w.resource::<Editor>().doc.get(2).unwrap().clone();
+        e2.set("targetname", "unsent_lost_edit");
+        editor::apply(&mut w, "Имя", vec![(2, Some(e2))]).unwrap();
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 1);
+
+        // 1) Cache VMF write fails: park_away must return Err and leave all live state intact.
+        let err = park_away(&mut w).unwrap_err();
+        assert!(err.contains("Не удалось записать снимок"), "{err}");
+        assert!(active(&w) && !away(&w));
+        assert_eq!(w.resource::<Collab>().doc_epoch, Some(epoch));
+        assert_eq!(w.resource::<Collab>().waiting.len(), 1, "remote queue is not discarded on failed park");
+        assert_eq!(w.resource::<Editor>().doc.path, cache);
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("unsent_lost_edit"));
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 1, "unsent edit remains tracked");
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100), "lease remains intact");
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1, "History remains intact");
+        assert!(w.resource::<Selection>().ids.contains(&2), "Selection remains intact");
+
+        // 2) Unblock the VMF path, then inject a groups file write failure.
+        std::fs::remove_dir(&cache).unwrap();
+        w.resource_mut::<Editor>().doc.set_aside(crate::collab::server::GROUPS, Some("{\"groups\":[[2]]}".into()));
+        let gf = crate::doc::groups_file(&cache);
+        std::fs::create_dir_all(&gf).unwrap();
+
+        let err = park_away(&mut w).unwrap_err();
+        assert!(err.contains("Не удалось записать группы"), "{err}");
+        assert!(active(&w) && !away(&w));
+        assert_eq!(w.resource::<Collab>().doc_epoch, Some(epoch));
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("unsent_lost_edit"));
+        assert!(w.resource::<Editor>().doc.net_touched_any() >= 1);
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100));
+
+        // 3) Clear the blocking groups directory and retry: parking succeeds and round-trips cleanly.
+        std::fs::remove_dir(&gf).unwrap();
+        park_away(&mut w).unwrap();
+        assert!(!active(&w) && away(&w));
+        assert!(std::fs::read_to_string(&cache).unwrap().contains("unsent_lost_edit"));
+        assert!(std::fs::read_to_string(&gf).unwrap().contains("[[2]]"));
+
+        let reloaded = crate::doc::Doc::from_text(cache.clone(), std::fs::read_to_string(&cache).unwrap()).unwrap();
+        w.insert_resource(editor_of(reloaded));
+        w.insert_resource(editor::History::default());
+        resume_away(&mut w);
+        assert!(active(&w) && !away(&w));
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert_eq!(w.resource::<Editor>().doc.get(2).unwrap().get("targetname"), Some("unsent_lost_edit"));
+        assert!(w.resource::<Editor>().doc.net_touched_any() >= 1);
+        assert_eq!(w.resource::<Editor>().doc.lease_left(), Some(100));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_message_does_not_mark_another_map_as_saved() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        w.init_resource::<crate::app::Session>();
+        w.resource_mut::<Editor>().doc.path = PathBuf::from("local_other.vmf");
+        w.resource_mut::<Collab>().cache = Some(PathBuf::from("shared_room.vmf"));
+
+        on_msg(&mut w, ToClient::Saved { seq: 5, file: "room.vmf".into(), digest: String::new(), ok: true, text: String::new() });
+        assert!(w.resource::<crate::app::Session>().saved_at.is_none(), "save confirmation for shared map must not mark another open map as saved");
+
+        w.resource_mut::<Editor>().doc.path = PathBuf::from("shared_room.vmf");
+        on_msg(&mut w, ToClient::Saved { seq: 6, file: "room.vmf".into(), digest: String::new(), ok: true, text: String::new() });
+        assert!(w.resource::<crate::app::Session>().saved_at.is_some(), "save confirmation updates saved_at when the shared map is open");
     }
 }

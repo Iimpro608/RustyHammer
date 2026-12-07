@@ -1576,16 +1576,31 @@ pub fn tex_size(world: &World, material: &str) -> (u32, u32) {
 /// stand-in is drawn with it.
 pub fn material_arrived(world: &mut World, material: &str) {
     let n = crate::vfs::normalize(material);
-    world.resource_mut::<Brushes>().ctx.known.remove(&n);
+    let old_size = world.get_resource::<Brushes>().and_then(|b| b.ctx.sizes.get(&n).copied());
+    if let Some(mut b) = world.get_resource_mut::<Brushes>() {
+        b.ctx.known.remove(&n);
+    } else {
+        return;
+    }
     world.resource_mut::<Lib>().mats.remove(&n);
     if !ensure_material(world, &n) {
         return;
     }
+    let new_size = world.resource::<Brushes>().ctx.sizes.get(&n).copied();
     let Some(h) = world.resource::<Lib>().mats.get(&n).cloned() else { return };
     let mut q = world.query::<(&WorldChunk, &mut MeshMaterial3d<WfMaterial>)>();
     for (c, mut m) in q.iter_mut(world) {
         if c.0.0 == n {
             m.0 = h.clone();
+        }
+    }
+    if old_size != new_size {
+        let affected: Vec<u64> = {
+            let b = world.resource::<Brushes>();
+            b.info.keys().copied().filter(|id| b.faces(*id).into_iter().flatten().any(|(k, _)| k.0 == n)).collect()
+        };
+        if !affected.is_empty() {
+            remesh_uv(world, &affected, &n);
         }
     }
     let live: Vec<u64> = {
@@ -1595,6 +1610,64 @@ pub fn material_arrived(world: &mut World, material: &str) {
     for id in live {
         respawn(world, id);
     }
+}
+
+/// Recomputes brush UVs for `material` after its active VTF dimensions changed, keeping welded normals and chunks.
+fn remesh_uv(world: &mut World, ids: &[u64], material: &str) {
+    let texts: Vec<(u64, String)> = {
+        let Some(ed) = world.get_resource::<Editor>() else { return };
+        ids.iter().filter_map(|id| ed.doc.solid(*id).map(|t| (*id, t.to_string()))).collect()
+    };
+    let ctx = world.resource::<Brushes>().ctx.clone();
+    use rayon::prelude::*;
+    let rebuilt: Vec<(u64, HashMap<ChunkKey, Acc>)> = texts
+        .par_iter()
+        .filter_map(|(id, t)| {
+            let solid = brushedit::parse(t)?;
+            let mut map = HashMap::new();
+            scene::mesh_solid(&solid, &ctx, &mut map, &mut scene::MeshCount::default());
+            map.retain(|k, _| k.0 == material);
+            (!map.is_empty()).then_some((*id, map))
+        })
+        .collect();
+    {
+        let mut b = world.resource_mut::<Brushes>();
+        let Brushes { info, orig, detached, dirty_chunks, rev, .. } = &mut *b;
+        for (id, mut map) in rebuilt {
+            let is_detached = detached.contains(&id);
+            let mut updated = false;
+            if let Some(cur) = info.get_mut(&id).and_then(|i| i.cur.as_mut()) {
+                for (k, acc) in cur.iter_mut() {
+                    if let Some(fresh) = map.remove(k) {
+                        if acc.uv.len() == fresh.uv.len() {
+                            acc.uv = fresh.uv;
+                        } else {
+                            *acc = fresh;
+                        }
+                        updated = true;
+                    }
+                }
+            } else if let Some(pieces) = orig.get_mut(&id) {
+                for (k, acc) in pieces.iter_mut() {
+                    if let Some(fresh) = map.remove(k) {
+                        if acc.uv.len() == fresh.uv.len() {
+                            acc.uv = fresh.uv;
+                        } else {
+                            *acc = fresh;
+                        }
+                        if !is_detached {
+                            dirty_chunks.insert(k.clone());
+                        }
+                        updated = true;
+                    }
+                }
+            }
+            if updated {
+                *rev += 1;
+            }
+        }
+    }
+    rebuild_chunks(world);
 }
 
 /// Forgets what was known of a material, so [`ensure_material`] reads its files again (they have just arrived).

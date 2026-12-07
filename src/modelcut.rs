@@ -524,11 +524,8 @@ fn hinge(e: &mut Ent) {
         return;
     }
     // a door reads its size from modelscale: a static prop's own size is in uniformscale
-    let was_static = e.class().eq_ignore_ascii_case("prop_static");
     e.set("classname", "prop_door_rotating".to_string());
-    if let Some(s) = e.get("uniformscale").map(|s| s.to_string()).filter(|_| was_static) {
-        e.set("modelscale", s);
-    }
+    crate::editor::fix_scale_key(e);
     for (k, v) in crate::build::leaf::DOOR_KEYS {
         if e.get(k).is_none() {
             e.set(k, v.to_string());

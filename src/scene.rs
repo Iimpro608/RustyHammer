@@ -199,6 +199,8 @@ pub const MISSING_MODEL_MAT: &str = "__missing_model";
 pub struct AssetBatch {
     pub textures: Vec<(String, TexData)>,
     pub tex_sizes: HashMap<String, (u32, u32)>,
+    /// Active VTF dimensions per material (including VTFs whose pixel format fell back to checker).
+    pub mat_sizes: HashMap<String, (u32, u32)>,
     pub materials: Vec<(String, MatCpu)>,
     pub models: Vec<(String, ModelEntry)>,
 }
@@ -699,12 +701,14 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     let t = Instant::now();
     let mat_size = |name: &str| -> (u32, u32) {
         batch
-            .materials
-            .iter()
-            .find(|(n, _)| n == name)
-            .and_then(|(_, m)| match &m.tex1 {
-                TexRef::Path(p) => batch.tex_sizes.get(p).copied(),
-                _ => None,
+            .mat_sizes
+            .get(name)
+            .copied()
+            .or_else(|| {
+                batch.materials.iter().find(|(n, _)| n == name).and_then(|(_, m)| match &m.tex1 {
+                    TexRef::Path(p) => batch.tex_sizes.get(p).copied(),
+                    _ => None,
+                })
             })
             .unwrap_or((512, 512))
     };
@@ -974,6 +978,9 @@ pub fn build_assets(
             Mode::Opaque
         };
         let base = base_key(d);
+        if let Some(sz) = base.as_ref().and_then(|b| out.tex_sizes.get(b).or_else(|| out.tex_sizes.get(tex_file(b))).copied()) {
+            out.mat_sizes.insert(name.clone(), sz);
+        }
         let tex1 = match &base {
             Some(b) if tex_ok.contains(b) => TexRef::Path(b.clone()),
             None if d.found => TexRef::White,

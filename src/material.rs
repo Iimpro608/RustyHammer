@@ -34,6 +34,8 @@ pub struct MatDesc {
     pub motion: Option<[f32; 3]>,
     /// Frames a second of an AnimatedTexture on the base picture.
     pub anim_fps: Option<f32>,
+    /// `$seamless_scale`: world-space triplanar projection scale (repeats every `1 / scale` world units).
+    pub seamless_scale: Option<f32>,
 }
 
 /// Frames a second of an AnimatedTexture that steps the base picture's frames.
@@ -102,13 +104,25 @@ pub(crate) fn parse_color(v: &str) -> Option<[f32; 3]> {
 }
 
 pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
-    let toks: Vec<&str> = v.split_whitespace().collect();
+    let trimmed = v.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let m: Vec<f32> = inner.split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect();
+        if m.len() == 16 && m.iter().all(|x| x.is_finite()) {
+            let xf = [m[0], m[1], m[3], m[4], m[5], m[7]];
+            let ident = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0];
+            if xf.iter().zip(ident).all(|(a, b)| (a - b).abs() < 1e-6) {
+                return None;
+            }
+            return Some(xf);
+        }
+    }
+    let toks: Vec<&str> = trimmed.split_whitespace().collect();
     let mut center = [0.5f32, 0.5];
     let mut scale = [1.0f32, 1.0];
     let mut rot = 0.0f32;
     let mut tr = [0.0f32, 0.0];
     let mut i = 0;
-    let num = |s: &str| s.parse::<f32>().ok();
+    let num = |s: &str| s.parse::<f32>().ok().filter(|x| x.is_finite());
     while i < toks.len() {
         let k = toks[i].to_ascii_lowercase();
         match k.as_str() {
@@ -144,9 +158,30 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
     Some([a, b, tx, cc, d, ty])
 }
 
-/// Reads `materials/<name>.vmt` and follows `patch` includes. Returns the shader block.
+/// Reads `materials/<name>.vmt` and follows `patch` includes, resolving DirectX blocks for this hardware.
 fn load_vmt(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
-    load_raw(vfs, path, depth).map(|(s, p)| (s, for_this_hardware(p)))
+    if depth > 8 {
+        return None;
+    }
+    let bytes = vfs.read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let nodes = kv::parse(&text);
+    let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
+    let shader = root.key.to_ascii_lowercase();
+    if shader == "patch" {
+        let inc = root.get("include")?;
+        let (sh, mut params) = load_vmt(vfs, &vmt_path(inc), depth + 1)?;
+        if let Some(b) = root.block("insert") {
+            let ins = for_this_hardware(b.children().to_vec());
+            merge(&mut params, &ins, true);
+        }
+        if let Some(b) = root.block("replace") {
+            let rep = for_this_hardware(b.children().to_vec());
+            merge(&mut params, &rep, false);
+        }
+        return Some((sh, params));
+    }
+    Some((shader, for_this_hardware(root.children().to_vec())))
 }
 
 /// The shader block with patches applied, DirectX blocks still as written.
@@ -161,7 +196,7 @@ fn load_raw(vfs: &Vfs, path: &str, depth: u32) -> Option<(String, Vec<Node>)> {
     let shader = root.key.to_ascii_lowercase();
     if shader == "patch" {
         let inc = root.get("include")?;
-        let (sh, mut params) = load_raw(vfs, &normalize(inc), depth + 1)?;
+        let (sh, mut params) = load_raw(vfs, &vmt_path(inc), depth + 1)?;
         apply_patch(&mut params, &root);
         return Some((sh, params));
     }
@@ -305,6 +340,7 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     }
     d.xf1 = get("$basetexturetransform").and_then(parse_transform);
     d.xf2 = get("$basetexturetransform2").and_then(parse_transform);
+    d.seamless_scale = get("$seamless_scale").and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
     if d.shader == "unlittwotexture" {
         // base × texture2, as the sky room clouds are made; a TextureScroll proxy on the second sets its tiling
         d.base2 = get("$texture2").filter(|s| !s.is_empty()).map(vtf_path);
@@ -450,5 +486,67 @@ mod tests {
         assert_eq!(value(&p, "$bumpmap"), None);
         assert_eq!(value(&p, "$phong").as_deref(), Some("1"));
         assert_eq!((dx_test("<=DX95"), dx_test(">Dx90"), dx_test(" >=dx90_20b "), dx_test("dx9x")), (Some(true), Some(true), Some(true), None));
+    }
+
+    #[test]
+    fn parse_transform_supports_keywords_and_4x4_matrix() {
+        assert_eq!(parse_transform("center .5 .5 scale 1 1 rotate 0 translate 0 0"), None);
+        assert_eq!(parse_transform("[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1]"), None);
+        let s = parse_transform("scale 2 0.5").unwrap();
+        assert!((s[0] - 2.0).abs() < 1e-6 && (s[4] - 0.5).abs() < 1e-6);
+        assert!((s[2] + 0.5).abs() < 1e-6 && (s[5] - 0.25).abs() < 1e-6);
+        let m = parse_transform("[ 2 0 0 0.25  0 0.5 0 -0.1  0 0 1 0  0 0 0 1 ]").unwrap();
+        assert_eq!(m, [2.0, 0.0, 0.25, 0.0, 0.5, -0.1]);
+    }
+
+    #[test]
+    fn patch_inherits_and_overrides_dx9_basetexture_and_transform() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("wf_mat_patch_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let mats = dir.join("materials").join("test");
+        std::fs::create_dir_all(&mats).unwrap();
+        std::fs::write(
+            mats.join("base.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"test/fallback\"\n\t\">=dx90\"\n\t{\n\t\t\"$basetexture\" \"test/dx9_tex\"\n\t\t\"$basetexturetransform\" \"center .5 .5 scale 1 1 rotate 0 translate 0 0\"\n\t\t\"$envmap\" \"env_cubemap\"\n\t}\n}\n",
+        )
+        .unwrap();
+        // include without materials/ and .vmt; top-level insert/replace must win over base's >=dx90 block
+        std::fs::write(
+            mats.join("patched_insert.vmt"),
+            "\"Patch\"\n{\n\t\"include\" \"test/base\"\n\t\"insert\"\n\t{\n\t\t\"$basetexture\" \"test/override_tex\"\n\t\t\"$basetexturetransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("patched_replace.vmt"),
+            "\"Patch\"\n{\n\t\"include\" \"materials/test/base.vmt\"\n\t\"replace\"\n\t{\n\t\t\"$basetexture\" \"test/replaced_tex\"\n\t\t\">=dx90\"\n\t\t{\n\t\t\t\"$envmap\" \"maps/m/c\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("wvt_seamless.vmt"),
+            "\"WorldVertexTransition\"\n{\n\t\"$basetexture\" \"test/a\"\n\t\"$basetexture2\" \"test/b\"\n\t\"$basetexturetransform\" \"[2 0 0 0 0 2 0 0 0 0 1 0 0 0 0 1]\"\n\t\"$basetexturetransform2\" \"center .5 .5 scale 0.5 0.5 rotate 0 translate 0 0\"\n\t\"$seamless_scale\" \"0.005\"\n}\n",
+        )
+        .unwrap();
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+
+        let d_ins = resolve(&vfs, "test/patched_insert");
+        assert!(d_ins.found && !d_ins.parse_failed);
+        assert_eq!(d_ins.base.as_deref(), Some("materials/test/override_tex.vtf"));
+        let xf = d_ins.xf1.expect("patch insert transform must win over base >=dx90");
+        assert!((xf[0] - 2.0).abs() < 1e-6 && (xf[4] - 2.0).abs() < 1e-6);
+
+        let d_rep = resolve(&vfs, "test/patched_replace");
+        assert!(d_rep.found && !d_rep.parse_failed);
+        assert_eq!(d_rep.base.as_deref(), Some("materials/test/replaced_tex.vtf"));
+        assert_eq!(param(&vfs, "test/patched_replace", "$envmap").as_deref(), Some("maps/m/c"));
+
+        let d_wvt = resolve(&vfs, "test/wvt_seamless");
+        assert_eq!(d_wvt.base.as_deref(), Some("materials/test/a.vtf"));
+        assert_eq!(d_wvt.base2.as_deref(), Some("materials/test/b.vtf"));
+        assert_eq!(d_wvt.xf1, Some([2.0, 0.0, 0.0, 0.0, 2.0, 0.0]));
+        assert!((d_wvt.xf2.unwrap()[0] - 0.5).abs() < 1e-6);
+        assert_eq!(d_wvt.seamless_scale, Some(0.005));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

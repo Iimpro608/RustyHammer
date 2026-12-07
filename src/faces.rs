@@ -1460,7 +1460,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             mats.join("brick_pbr.vmt"),
-            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/brick\"\n\t\"$mraotexture\" \"own/brick_mrao\"\n}\n",
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/brick\"\n\t\"$bumpmap\" \"own/brick_normal\"\n\t\"$mraotexture\" \"own/brick_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$surfaceprop\" \"rock\"\n}\n",
         )
         .unwrap();
         std::fs::write(
@@ -1473,6 +1473,17 @@ mod tests {
             "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/hand\"\n\t\"$emissiontexture\" \"own/hand_emit\"\n}\n",
         )
         .unwrap();
+        // Hand-written PBR_Brush using only allowed keys (custom parallax depth 0.05): must stay visible
+        std::fs::write(
+            mats.join("tuned.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"own/tuned\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"own/tuned_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats.join("tuned_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"own/tuned\"\n\t\"$bumpmap\" \"own/tuned_normalh\"\n\t\"$mraotexture\" \"own/tuned_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$surfaceprop\" \"rock\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.05\"\n\t\"$parallaxcenter\" \"0.5\"\n}\n",
+        )
+        .unwrap();
 
         let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
         let mut ui = FaceUi::default();
@@ -1481,6 +1492,7 @@ mod tests {
         assert!(!list.iter().any(|n| n == "own/brick_pbr"), "own companion must be hidden: {list:?}");
         assert!(list.iter().any(|n| n == "own/hand"), "{list:?}");
         assert!(list.iter().any(|n| n == "own/hand_pbr"), "hand-written _pbr must stay visible: {list:?}");
+        assert!(list.iter().any(|n| n == "own/tuned_pbr"), "hand-tuned allowed-keys _pbr must stay visible: {list:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

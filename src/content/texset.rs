@@ -171,14 +171,14 @@ fn parse_path(p: &Path) -> Parsed {
 }
 
 /// Match score for a candidate map's resolution token against the picked picture's token:
-/// same token (3) > no token (2) > different token (1).
-fn res_rank(want: Option<&str>, got: Option<&str>) -> u8 {
+/// same token (3) > no token (2); a different explicit resolution token never borrows across sets (`None`).
+fn res_rank(want: Option<&str>, got: Option<&str>) -> Option<u8> {
     match (want, got) {
-        (Some(w), Some(g)) if w == g => 3,
-        (Some(_), None) => 2,
-        (Some(_), Some(_)) => 1,
-        (None, None) => 3,
-        (None, Some(_)) => 2,
+        (Some(w), Some(g)) if w == g => Some(3),
+        (Some(_), None) => Some(2),
+        (Some(_), Some(_)) => None,
+        (None, None) => Some(3),
+        (None, Some(_)) => Some(2),
     }
 }
 
@@ -203,7 +203,11 @@ impl Builder {
     }
 
     fn insert(&mut self, path: PathBuf, parsed: &Parsed, picked: bool) {
-        let rank = res_rank(self.want_res.as_deref(), parsed.res.as_deref());
+        let rank = match res_rank(self.want_res.as_deref(), parsed.res.as_deref()) {
+            Some(r) => r,
+            None if picked => 4,
+            None => return,
+        };
         match parsed.kind {
             MapKind::Color => {
                 if picked {
@@ -574,22 +578,30 @@ mod tests {
     }
 
     #[test]
-    fn resolution_token_separates_sets_prefers_same_then_none_then_other_and_keeps_middle_token() {
+    fn resolution_token_separates_sets_never_borrows_across_resolutions_and_keeps_middle_token() {
         let d = tmp("res_group");
         let b1k_col = touch(&d, "brick_1k_diff.png");
         let b1k_nor = touch(&d, "brick_1k_normal.png");
         let b4k_col = touch(&d, "brick_4k_diff.png");
         let b4k_nor = touch(&d, "brick_4k_normal.png");
+        let b2k_col = touch(&d, "brick_2k_diff.png");
         let b_rgh_none = touch(&d, "brick_rough.png");
         let b4k_rgh = touch(&d, "brick_4k_rough.png");
         let b4k_ao = touch(&d, "brick_4k_ao.png");
 
-        // 1k picks 1k normal (same), tokenless roughness (preferred over 4k), and falls back to 4k AO (only one)
+        // 1k picks 1k normal (same), tokenless roughness, and does NOT borrow 4k AO
         let s1 = discover(&b1k_col);
         assert_eq!(s1.color.as_ref(), Some(&b1k_col));
         assert_eq!(s1.normal.as_ref(), Some(&b1k_nor));
         assert_eq!(s1.roughness.as_ref(), Some(&b_rgh_none));
-        assert_eq!(s1.ao.as_ref(), Some(&b4k_ao));
+        assert_eq!(s1.ao, None);
+
+        // 2k with no 2k normal does NOT borrow 1k or 4k normal, still accepts tokenless roughness
+        let s2 = discover(&b2k_col);
+        assert_eq!(s2.color.as_ref(), Some(&b2k_col));
+        assert_eq!(s2.normal, None);
+        assert_eq!(s2.roughness.as_ref(), Some(&b_rgh_none));
+        assert_eq!(s2.ao, None);
 
         // 4k picks 4k normal, 4k roughness (same beats tokenless), and 4k AO
         let s4 = discover(&b4k_col);
@@ -598,7 +610,7 @@ mod tests {
         assert_eq!(s4.roughness.as_ref(), Some(&b4k_rgh));
         assert_eq!(s4.ao.as_ref(), Some(&b4k_ao));
 
-        // Dropping both sets creates two separate cards (1k and 4k do not collapse into one)
+        // Dropping both sets creates two separate cards (1k and 4k do not collapse or borrow across resolutions)
         let cards = collect_cards(&[
             (b1k_col.clone(), true),
             (b1k_nor.clone(), true),
@@ -610,8 +622,10 @@ mod tests {
         assert_eq!(cards.len(), 2, "{cards:?}");
         assert_eq!(cards[0].0, b1k_col);
         assert_eq!(cards[0].1.as_ref().and_then(|m| m.normal.as_ref()), Some(&b1k_nor));
+        assert_eq!(cards[0].1.as_ref().and_then(|m| m.ao.as_ref()), None);
         assert_eq!(cards[1].0, b4k_col);
         assert_eq!(cards[1].1.as_ref().and_then(|m| m.normal.as_ref()), Some(&b4k_nor));
+        assert_eq!(cards[1].1.as_ref().and_then(|m| m.ao.as_ref()), Some(&b4k_ao));
 
         // A resolution token in the middle of the name stays part of the base name (never mixes)
         let dark2k = touch(&d, "brick_2k_dark_diff.png");

@@ -3,7 +3,7 @@
 //! gives enabled packs to the compilers and packs the files a map uses into its BSP. A map remembers which packs
 //! it used in a file beside it (`<map>.packs.json`), never in the VMF.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -250,12 +250,76 @@ fn lock_now(dir: &Path) -> Result<PackLock, String> {
     lock_for(dir, std::time::Duration::from_secs(2))
 }
 
-/// Moves the kept pictures of `old` into the pack now at `dst` where the texture made from each is the same file
-/// in both. False when one that belongs could not be moved or could not be told apart (a file that did not read).
+/// Material output files produced from one source map inside `sources/<m>.set/<stem>.*`.
+fn set_source_outputs(m: &str, stem: &str) -> Vec<String> {
+    match stem {
+        "normal" | "normal_gl" => vec![format!("materials/{m}_normal.vtf"), format!("materials/{m}_normalh.vtf")],
+        "height" => vec![format!("materials/{m}_normalh.vtf"), format!("materials/{m}_normal.vtf")],
+        "roughness" => vec![format!("materials/{m}_mrao.vtf"), format!("materials/{m}_normal.vtf")],
+        "metal" => vec![format!("materials/{m}_mrao.vtf")],
+        "ao" => vec![format!("materials/{m}_mrao.vtf"), format!("materials/{m}.vtf")],
+        "arm" => vec![format!("materials/{m}_mrao.vtf"), format!("materials/{m}_normal.vtf"), format!("materials/{m}.vtf")],
+        _ => vec![format!("materials/{m}.vtf")],
+    }
+}
+
+/// Drops kept source files in `pack_dir/sources/` whose corresponding compiled `.vtf` outputs were added or
+/// overwritten (e.g. during [`merge_in`]), leaving unaffected source files intact.
+fn invalidate_sources(pack_dir: &Path, changed: &BTreeSet<String>) {
+    use super::import::SOURCES;
+    if changed.is_empty() {
+        return;
+    }
+    let mut stack = vec![pack_dir.join(SOURCES)];
+    let mut dirs = Vec::new();
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p.clone());
+                stack.push(p);
+                continue;
+            }
+            let in_set = p.parent().is_some_and(|dir| dir.extension().is_some_and(|e| e == "set"));
+            let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames" || e == "set")) {
+                Some(d) => d.with_extension(""),
+                None => p.with_extension(""),
+            };
+            let Ok(m) = of.strip_prefix(pack_dir.join(SOURCES)) else { continue };
+            let m_str = normalize(&m.to_string_lossy());
+            let stale = if in_set {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if stem == "slots" {
+                    !pack_dir.join(format!("materials/{m_str}_pbr.vmt")).is_file()
+                } else {
+                    set_source_outputs(&m_str, &stem).iter().any(|out| changed.contains(out))
+                }
+            } else {
+                changed.contains(&format!("materials/{m_str}.vtf"))
+            };
+            if stale {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    for d in dirs.into_iter().rev() {
+        let _ = std::fs::remove_dir(&d);
+    }
+}
+
+/// Moves the kept pictures of `old` into the pack now at `dst`, deciding per source file: colour and
+/// animation sources follow `<m>.vtf`, while each map inside `sources/<m>.set/` follows only the `.vtf`
+/// outputs that depend on it. False when a file could not be moved or read.
 fn keep_sources(old: &Path, dst: &Path) -> bool {
     use super::import::SOURCES;
     let mut ok = true;
     let mut stack = vec![old.join(SOURCES)];
+    let read_opt = |root: &Path, rel_path: &str| match std::fs::read(root.join(rel_path)) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
     while let Some(d) = stack.pop() {
         let entries = match std::fs::read_dir(&d) {
             Ok(e) => e,
@@ -276,53 +340,57 @@ fn keep_sources(old: &Path, dst: &Path) -> bool {
                 continue;
             }
             let Ok(rel) = p.strip_prefix(old) else { continue };
+            let to = dst.join(rel);
+            if to.exists() {
+                continue;
+            }
+            let in_set = p.parent().is_some_and(|dir| dir.extension().is_some_and(|e| e == "set"));
             // the frames after an animation's first picture and extra maps of a set go with that texture
             let of = match p.parent().filter(|d| d.extension().is_some_and(|e| e == "frames" || e == "set")) {
                 Some(d) => d.with_extension(""),
                 None => p.with_extension(""),
             };
-            let Ok(m) = of.strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
-            // a texture gone from either side is no match; one that would not read keeps the old folder
-            let read_opt = |root: &Path, rel_path: &Path| match std::fs::read(root.join(rel_path)) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e),
-            };
-            let base_rel = Path::new("materials").join(&m).with_extension("vtf");
-            let (Ok(a), Ok(b)) = (read_opt(old, &base_rel), read_opt(dst, &base_rel)) else {
-                ok = false;
-                continue;
-            };
-            let to = dst.join(rel);
-            if a.is_none() || a != b || to.exists() {
-                continue;
-            }
-            // Compare every part file (_normal, _normalh, _mrao, _b, _pbr): if a pack update changed any
-            // surface map without changing the base colour VTF, the kept set sources would be stale.
+            let Ok(m) = of.strip_prefix(old.join(SOURCES)) else { continue };
             let m_str = m.to_string_lossy().replace('\\', "/");
-            let mut parts_match = true;
-            let mut read_err = false;
-            for suf in super::import::PART_SUFFIXES {
-                let ext = if suf == "_pbr" { "vmt" } else { "vtf" };
-                let part_rel = PathBuf::from(format!("materials/{m_str}{suf}.{ext}"));
-                match (read_opt(old, &part_rel), read_opt(dst, &part_rel)) {
-                    (Ok(pa), Ok(pb)) => {
-                        if pa != pb {
-                            parts_match = false;
-                            break;
+
+            let keep = if in_set {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                if stem == "slots" {
+                    dst.join(format!("materials/{m_str}_pbr.vmt")).is_file()
+                } else {
+                    let mut all_match = true;
+                    let mut any_present = false;
+                    let mut read_err = false;
+                    for out_rel in set_source_outputs(&m_str, &stem) {
+                        match (read_opt(old, &out_rel), read_opt(dst, &out_rel)) {
+                            (Ok(pa), Ok(pb)) => {
+                                if pa != pb {
+                                    all_match = false;
+                                    break;
+                                }
+                                any_present |= pb.is_some();
+                            }
+                            _ => {
+                                read_err = true;
+                                break;
+                            }
                         }
                     }
-                    _ => {
-                        read_err = true;
-                        break;
+                    if read_err {
+                        ok = false;
+                        continue;
                     }
+                    all_match && any_present
                 }
-            }
-            if read_err {
-                ok = false;
-                continue;
-            }
-            if !parts_match {
+            } else {
+                let base_rel = format!("materials/{m_str}.vtf");
+                let (Ok(a), Ok(b)) = (read_opt(old, &base_rel), read_opt(dst, &base_rel)) else {
+                    ok = false;
+                    continue;
+                };
+                a.is_some() && a == b
+            };
+            if !keep {
                 continue;
             }
             if let Some(parent) = to.parent() {
@@ -874,20 +942,24 @@ pub fn merge_in(stage: &Path, carried: Manifest, label: &str) -> Result<Merged, 
     // a tie is no proof the incoming copy is newer (two packs from before the mark have 0): ours stay
     let theirs_newer = carried.changed > p.m.changed;
     let mut out = Merged { name: p.m.name.clone(), switched_on: !p.m.on, ..Default::default() };
+    let mut changed_files: BTreeSet<String> = BTreeSet::new();
     for (rel, src) in &files {
         let dst = p.dir.join(rel);
         if !dst.is_file() {
             put_file(src, &dst)?;
+            changed_files.insert(normalize(rel));
             out.added += 1;
         } else if !same_bytes(src, &dst) {
             if theirs_newer {
                 put_file(src, &dst)?;
+                changed_files.insert(normalize(rel));
                 out.updated += 1;
             } else {
                 out.kept += 1;
             }
         }
     }
+    invalidate_sources(&p.dir, &changed_files);
     let _ = std::fs::remove_dir_all(stage);
     let all = files_of(&p.dir);
     edit_held(p, |m| {
@@ -1402,6 +1474,23 @@ mod tests {
         assert_eq!(packs().len(), 1, "no second copy of the pack");
         assert!(merge_in(&stage_with(&lib, &[("materials/b/x.vmt", "X")]), Manifest { uid: "../x".into(), ..m(1) }, "Карта").is_err());
 
+        // merge_in invalidates kept map sources whose compiled .vtf changed while keeping unaffected sources
+        write_file(&dir, "materials/b/brick.vtf", b"col_v1").unwrap();
+        write_file(&dir, "materials/b/brick_normal.vtf", b"nor_v1").unwrap();
+        write_file(&dir, "materials/b/brick_mrao.vtf", b"mrao_v1").unwrap();
+        write_file(&dir, "materials/b/brick_pbr.vmt", b"pbr").unwrap();
+        write_file(&dir, "sources/b/brick.png", b"col_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/normal.png", b"nor_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/metal.png", b"met_src").unwrap();
+        write_file(&dir, "sources/b/brick.set/slots.txt", b"normal\nmetal\n").unwrap();
+        let s = stage_with(&lib, &[("materials/b/brick_normal.vtf", "nor_v2")]);
+        let r = merge_in(&s, m(250), "Карта").unwrap();
+        assert_eq!(r.updated, 1);
+        assert!(dir.join("sources/b/brick.png").is_file(), "unchanged colour source survives merge_in");
+        assert!(!dir.join("sources/b/brick.set/normal.png").exists(), "stale normal source removed by merge_in");
+        assert!(dir.join("sources/b/brick.set/metal.png").is_file(), "unaffected metal source survives merge_in");
+        assert!(dir.join("sources/b/brick.set/slots.txt").is_file(), "slots.txt kept so partial loss is detected");
+
         // a teammate's «Мои текстуры» next to one's own: other name, other material folder
         let (mine, my_folder) = ensure_mine().unwrap();
         let theirs = Manifest { name: MINE_NAME.into(), uid: "f00dfeed00000001".into(), changed: 5, ..Default::default() };
@@ -1451,6 +1540,57 @@ mod tests {
         assert!(root_refused(&game.join("packs")).is_some());
         let docs = d.join("Documents").join("RustyHammer").join("packs");
         assert!(root_refused(&docs).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keep_sources_decides_per_file_and_keeps_colour_when_only_companion_changes() {
+        let d = tmp("keep_sources_per_file");
+        let old = d.join("old");
+        let dst = d.join("dst");
+
+        // Case 1: only companion _pbr.vmt changed ($surfaceprop); colour and all map sources survive
+        write_file(&old, "materials/m/wall.vtf", b"col").unwrap();
+        write_file(&old, "materials/m/wall_normal.vtf", b"nor").unwrap();
+        write_file(&old, "materials/m/wall_mrao.vtf", b"mrao").unwrap();
+        write_file(&old, "materials/m/wall_pbr.vmt", b"\"PBR_Brush\" { \"$surfaceprop\" \"rock\" }").unwrap();
+        write_file(&old, "sources/m/wall.png", b"col_src").unwrap();
+        write_file(&old, "sources/m/wall.set/normal.png", b"nor_src").unwrap();
+        write_file(&old, "sources/m/wall.set/roughness.png", b"rgh_src").unwrap();
+        write_file(&old, "sources/m/wall.set/slots.txt", b"normal\nroughness\n").unwrap();
+
+        write_file(&dst, "materials/m/wall.vtf", b"col").unwrap();
+        write_file(&dst, "materials/m/wall_normal.vtf", b"nor").unwrap();
+        write_file(&dst, "materials/m/wall_mrao.vtf", b"mrao").unwrap();
+        write_file(&dst, "materials/m/wall_pbr.vmt", b"\"PBR_Brush\" { \"$surfaceprop\" \"brick\" }").unwrap();
+
+        // Case 2: _normal.vtf changed while colour and _mrao.vtf stayed the same -> colour and metal survive, normal & roughness drop
+        write_file(&old, "materials/m/tile.vtf", b"tcol").unwrap();
+        write_file(&old, "materials/m/tile_normal.vtf", b"tnor1").unwrap();
+        write_file(&old, "materials/m/tile_mrao.vtf", b"tmrao").unwrap();
+        write_file(&old, "materials/m/tile_pbr.vmt", b"pbr").unwrap();
+        write_file(&old, "sources/m/tile.png", b"tcol_src").unwrap();
+        write_file(&old, "sources/m/tile.set/normal.png", b"tnor_src").unwrap();
+        write_file(&old, "sources/m/tile.set/roughness.png", b"trgh_src").unwrap();
+        write_file(&old, "sources/m/tile.set/metal.png", b"tmet_src").unwrap();
+        write_file(&old, "sources/m/tile.set/slots.txt", b"normal\nroughness\nmetal\n").unwrap();
+
+        write_file(&dst, "materials/m/tile.vtf", b"tcol").unwrap();
+        write_file(&dst, "materials/m/tile_normal.vtf", b"tnor2").unwrap();
+        write_file(&dst, "materials/m/tile_mrao.vtf", b"tmrao").unwrap();
+        write_file(&dst, "materials/m/tile_pbr.vmt", b"pbr").unwrap();
+
+        assert!(keep_sources(&old, &dst));
+        assert!(dst.join("sources/m/wall.png").is_file(), "colour source survives companion surfaceprop change");
+        assert!(dst.join("sources/m/wall.set/normal.png").is_file());
+        assert!(dst.join("sources/m/wall.set/roughness.png").is_file());
+        assert!(dst.join("sources/m/wall.set/slots.txt").is_file());
+
+        assert!(dst.join("sources/m/tile.png").is_file(), "colour source survives _normal.vtf change");
+        assert!(!dst.join("sources/m/tile.set/normal.png").exists(), "stale normal source dropped");
+        assert!(!dst.join("sources/m/tile.set/roughness.png").exists(), "stale roughness source dropped");
+        assert!(dst.join("sources/m/tile.set/metal.png").is_file(), "unaffected metal source kept");
+        assert!(dst.join("sources/m/tile.set/slots.txt").is_file(), "slots.txt kept to flag missing slots");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

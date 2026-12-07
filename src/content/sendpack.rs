@@ -119,6 +119,11 @@ impl Walk<'_> {
         self.pak.contains(&r) || self.vfs.exists(&r)
     }
 
+    fn is_own(&self, rel: &str) -> bool {
+        let r = normalize(rel);
+        self.pak.contains(&r) || matches!(self.vfs.source_of(&r), Some(Origin::Own { .. }))
+    }
+
     fn material(&mut self, m: &str, why: &str, depth: u32) {
         let m = normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
         let rel = format!("materials/{m}.vmt");
@@ -126,12 +131,12 @@ impl Walk<'_> {
             return;
         }
         let text = self.pak_vmt.get(&rel).cloned().or_else(|| self.vfs.read(&rel).map(|b| String::from_utf8_lossy(&b).into_owned())).unwrap_or_default();
-        let (tex, include) = super::import::vmt_refs_with(&text, |r| self.exists(r));
+        let refs = super::import::vmt_pack_refs(&text, |r| self.exists(r), |r| self.is_own(r));
         let own = format!("текстура материала {m}");
-        for t in tex {
+        for t in refs.all_tex() {
             self.file(&format!("materials/{t}.vtf"), &own, true);
         }
-        if let Some(i) = include {
+        if let Some(i) = refs.include {
             self.material(&i, why, depth + 1);
         }
         // water and glass name other materials, not textures
@@ -448,6 +453,37 @@ mod tests {
         assert!(holds_name(data, "my_fire"));
         assert!(holds_name(data, "my_fire_smoke"));
         assert!(!holds_name(data, "my_fir"));
+    }
+
+    #[test]
+    fn walk_material_packs_own_vtf_referenced_inside_proxies() {
+        let dir = std::env::temp_dir().join(format!("rh_sendpack_proxy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/my")).unwrap();
+        std::fs::write(
+            dir.join("materials/my/wall.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/wall\"\n\t\"Proxies\"\n\t{\n\t\t\"CustomProxy\"\n\t\t{\n\t\t\t\"tex\" \"my/proxy_mask\"\n\t\t}\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("materials/my/wall.vtf"), b"base").unwrap();
+        std::fs::write(dir.join("materials/my/proxy_mask.vtf"), b"mask").unwrap();
+
+        let vfs = Vfs::build(&[]);
+        vfs.set_project(Some(dir.clone()));
+        let mut w = Walk {
+            vfs: &vfs,
+            pak: HashSet::new(),
+            pak_vmt: BTreeMap::new(),
+            pak_mdl: BTreeMap::new(),
+            seen: HashSet::new(),
+            plan: Plan::default(),
+        };
+        w.material("my/wall", "test", 0);
+        let packed: Vec<&str> = w.plan.items.iter().map(|i| i.rel.as_str()).collect();
+        assert!(packed.contains(&"materials/my/wall.vmt"), "{packed:?}");
+        assert!(packed.contains(&"materials/my/wall.vtf"), "{packed:?}");
+        assert!(packed.contains(&"materials/my/proxy_mask.vtf"), "own proxy .vtf must be packed: {packed:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

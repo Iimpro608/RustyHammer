@@ -9288,6 +9288,13 @@
 "Свет снизу (DirectX)": "Light from below (DirectX)",
 "Как у карт с пометкой DX / DirectX: родной формат игры, без переворота": "As in maps marked DX / DirectX: the game’s native format, no flip",
 "Размеры карт разные или некратные — редактор сам приведёт их к одному размеру": "Map sizes differ or are not powers of two — the editor will match them automatically",
-"Используется карта неровностей из набора": "Using the surface bump map from the set"
+"Используется карта неровностей из набора": "Using the surface bump map from the set",
+"Используется карта высоты из набора": "Using the height map from the set",
+"Блеск берётся из карт поверхности": "Shine comes from the surface maps",
+"Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере": "Surface maps can’t be changed: their source pictures are not on this computer",
+"файл {} уже есть в проекте с другим содержимым — оставлен прежний": "file {0} already exists in the project with different contents — kept the existing one",
+"файл {} уже есть в игре — у своего должно быть другое имя": "file {0} already exists in the game — your own file needs a different name",
+"недопустимый путь «{}» в материале": "invalid path “{0}” in the material",
+"недопустимый путь: {}": "invalid path: {0}"
 }
 }

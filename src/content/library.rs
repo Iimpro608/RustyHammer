@@ -283,17 +283,46 @@ fn keep_sources(old: &Path, dst: &Path) -> bool {
             };
             let Ok(m) = of.strip_prefix(old.join(SOURCES)).map(|m| m.to_path_buf()) else { continue };
             // a texture gone from either side is no match; one that would not read keeps the old folder
-            let vtf = |root: &Path| match std::fs::read(root.join("materials").join(&m).with_extension("vtf")) {
+            let read_opt = |root: &Path, rel_path: &Path| match std::fs::read(root.join(rel_path)) {
                 Ok(b) => Ok(Some(b)),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             };
-            let (Ok(a), Ok(b)) = (vtf(old), vtf(dst)) else {
+            let base_rel = Path::new("materials").join(&m).with_extension("vtf");
+            let (Ok(a), Ok(b)) = (read_opt(old, &base_rel), read_opt(dst, &base_rel)) else {
                 ok = false;
                 continue;
             };
             let to = dst.join(rel);
             if a.is_none() || a != b || to.exists() {
+                continue;
+            }
+            // Compare every part file (_normal, _normalh, _mrao, _b, _pbr): if a pack update changed any
+            // surface map without changing the base colour VTF, the kept set sources would be stale.
+            let m_str = m.to_string_lossy().replace('\\', "/");
+            let mut parts_match = true;
+            let mut read_err = false;
+            for suf in super::import::PART_SUFFIXES {
+                let ext = if suf == "_pbr" { "vmt" } else { "vtf" };
+                let part_rel = PathBuf::from(format!("materials/{m_str}{suf}.{ext}"));
+                match (read_opt(old, &part_rel), read_opt(dst, &part_rel)) {
+                    (Ok(pa), Ok(pb)) => {
+                        if pa != pb {
+                            parts_match = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        read_err = true;
+                        break;
+                    }
+                }
+            }
+            if read_err {
+                ok = false;
+                continue;
+            }
+            if !parts_match {
                 continue;
             }
             if let Some(parent) = to.parent() {
@@ -1230,6 +1259,24 @@ mod tests {
         // b came back from the archive as another picture: its old source would make the old one again
         assert!(!new.join("sources/m/b.png").exists());
         assert!(!new.join("sources/m/b.frames/000.png").exists());
+
+        // set sources are dropped when a part map (_normal/_mrao/_normalh) changed even if the base VTF did not
+        for (root, nor, mrao, norh) in [(&old, "N1", "M1", "H1"), (&new, "N2", "M1", "H1")] {
+            std::fs::write(root.join("materials/m/c.vtf"), "C").unwrap();
+            std::fs::write(root.join("materials/m/c_normal.vtf"), nor).unwrap();
+            std::fs::write(root.join("materials/m/c_mrao.vtf"), mrao).unwrap();
+            std::fs::write(root.join("materials/m/c_normalh.vtf"), norh).unwrap();
+            std::fs::write(root.join("materials/m/d.vtf"), "D").unwrap();
+            std::fs::write(root.join("materials/m/d_normal.vtf"), "DN").unwrap();
+            std::fs::write(root.join("materials/m/d_mrao.vtf"), "DM").unwrap();
+        }
+        std::fs::create_dir_all(old.join("sources/m/c.set")).unwrap();
+        std::fs::write(old.join("sources/m/c.set/normal.png"), "cn").unwrap();
+        std::fs::create_dir_all(old.join("sources/m/d.set")).unwrap();
+        std::fs::write(old.join("sources/m/d.set/normal.png"), "dn").unwrap();
+        assert!(keep_sources(&old, &new));
+        assert!(!new.join("sources/m/c.set/normal.png").exists(), "changed _normal drops stale set sources");
+        assert_eq!(std::fs::read_to_string(new.join("sources/m/d.set/normal.png")).unwrap(), "dn");
         let _ = (std::fs::remove_dir_all(old), std::fs::remove_dir_all(new));
     }
 

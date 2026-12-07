@@ -43,19 +43,27 @@ pub fn encode(rgba: &image::RgbaImage) -> Encoded {
     encode_as(rgba, false)
 }
 
-/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
-/// game turns the glow off for a texture that has none.
-pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
-    let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
-    // judged on the picture itself: scaling down can blur a grate's thin holes away
-    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
-    // a big photo is halved first, so the fine filter only ever spans a few source pixels
-    let mut src = std::borrow::Cow::Borrowed(rgba);
-    while src.width() >= w * 4 && src.height() >= h * 4 {
-        src = std::borrow::Cow::Owned(half(&src));
+/// Scales a colour picture to `(w, h)` right away, halving first when shrinking far, so a full-size source
+/// can be dropped before other maps are decoded.
+pub fn fit_color(mut src: image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    if src.dimensions() == (w, h) {
+        return src;
     }
-    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
-    let mut mips: Vec<image::RgbaImage> = vec![img];
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = half(&src);
+    }
+    if (w, h) == src.dimensions() {
+        src
+    } else {
+        image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+    }
+}
+
+/// Encodes a colour picture already brought to power-of-two size `(w, h)` by [`fit_color`], using `alpha`
+/// measured on the original picture before downsizing.
+pub fn encode_fitted(rgba: &image::RgbaImage, alpha: bool, with_alpha: bool) -> Encoded {
+    let (w, h) = rgba.dimensions();
+    let mut mips: Vec<image::RgbaImage> = vec![rgba.clone()];
     while {
         let l = mips.last().unwrap();
         l.width() > 1 || l.height() > 1
@@ -69,6 +77,21 @@ pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
         bytes.extend(compress(m, dxt5));
     }
     Encoded { bytes, w, h, alpha }
+}
+
+/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
+/// game turns the glow off for a texture that has none.
+pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
+    let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
+    // judged on the picture itself: scaling down can blur a grate's thin holes away
+    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
+    // a big photo is halved first, so the fine filter only ever spans a few source pixels
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
+    encode_fitted(&img, alpha, with_alpha)
 }
 
 /// One sky face, square and a power of two: DXT1 without smaller copies (the sky is always far, the engine
@@ -274,10 +297,15 @@ fn encode_normal_mips(w: u32, h: u32, n0: Vec<([f32; 3], u8)>, with_alpha: bool)
     Encoded { bytes, w, h, alpha: with_alpha }
 }
 
-/// Greyscale or colour data map (MRAO, height) into a DXT1 VTF with a full mip chain.
-/// Size is power of two, at most [`MAX_SIDE`], never upscaled above the picture.
+/// Biggest side of an uncompressed MRAO map: 512×512 BGR888 with mips stays ~1 MB while keeping the three
+/// independent channels (metalness, roughness, ambient occlusion) free of DXT1 colour-line bleed.
+pub const MRAO_MAX_SIDE: u32 = 512;
+
+/// Multi-channel data map (MRAO: metalness in R, roughness in G, ambient occlusion in B) into an uncompressed
+/// BGR888 VTF with a full mip chain. Size is power of two, at most [`MRAO_MAX_SIDE`], never upscaled above
+/// the picture (aside from tiny pictures under 4 px).
 pub fn encode_data(rgba: &image::RgbaImage) -> Encoded {
-    let (w, h) = (pow2_floor(rgba.width().min(MAX_SIDE)), pow2_floor(rgba.height().min(MAX_SIDE)));
+    let (w, h) = (pow2_floor(rgba.width().min(MRAO_MAX_SIDE)), pow2_floor(rgba.height().min(MRAO_MAX_SIDE)));
     let img = fit_to(rgba, w, h).0;
     let mut mips: Vec<image::RgbaImage> = vec![img];
     while {
@@ -288,9 +316,11 @@ pub fn encode_data(rgba: &image::RgbaImage) -> Encoded {
         mips.push(half(l));
     }
     let refl = reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]);
-    let mut bytes = header_of(w, h, 0, FMT_DXT1, mips.len() as u8, 1, refl);
+    let mut bytes = header_of(w, h, 0, FMT_BGR888, mips.len() as u8, 1, refl);
     for m in mips.iter().rev() {
-        bytes.extend(compress(m, false));
+        for p in m.pixels() {
+            bytes.extend([p.0[2], p.0[1], p.0[0]]);
+        }
     }
     Encoded { bytes, w, h, alpha: false }
 }
@@ -673,9 +703,40 @@ mod tests {
         let mrao = image::RgbaImage::from_pixel(32, 16, image::Rgba([200, 120, 240, 255]));
         let d = encode_data(&mrao);
         assert_eq!((d.w, d.h, d.alpha), (32, 16, false));
-        assert_eq!(u32::from_le_bytes(d.bytes[52..56].try_into().unwrap()), FMT_DXT1);
+        assert_eq!(u32::from_le_bytes(d.bytes[52..56].try_into().unwrap()), FMT_BGR888);
         assert_eq!(d.bytes[56], 6);
-        let (_, _, px) = crate::texture::load_rgba(&d.bytes).expect("DXT1 data map reads back");
-        assert!((px[0] as i32 - 200).abs() < 16 && (px[1] as i32 - 120).abs() < 16 && (px[2] as i32 - 240).abs() < 16, "{:?}", &px[..4]);
+        let (_, _, px) = crate::texture::load_rgba(&d.bytes).expect("BGR888 data map reads back");
+        assert_eq!(&px[..4], &[200, 120, 240, 255]);
+    }
+
+    #[test]
+    fn mrao_data_map_is_uncompressed_bgr888_capped_at_512_with_no_channel_bleed() {
+        // One 4×4 block holding all four combinations of roughness 0/255 (G) and occlusion 0/255 (B):
+        // DXT1 cannot represent all four corners of a 2D square on one line, so BGR888 must read back exactly.
+        let combos: [[u8; 4]; 4] = [
+            [0, 0, 0, 255],
+            [64, 0, 255, 255],
+            [128, 255, 0, 255],
+            [255, 255, 255, 255],
+        ];
+        let block = image::RgbaImage::from_fn(4, 4, |x, y| image::Rgba(combos[((y % 2) * 2 + (x % 2)) as usize]));
+        let enc = encode_data(&block);
+        assert_eq!((enc.w, enc.h), (4, 4));
+        assert_eq!(u32::from_le_bytes(enc.bytes[52..56].try_into().unwrap()), FMT_BGR888);
+        assert_eq!(enc.bytes[56], 3);
+        let (w, h, px) = crate::texture::load_rgba(&enc.bytes).expect("BGR888 MRAO reads back");
+        assert_eq!((w, h), (4, 4));
+        for y in 0..4 {
+            for x in 0..4 {
+                let o = ((y * 4 + x) * 4) as usize;
+                let want = combos[((y % 2) * 2 + (x % 2)) as usize];
+                assert_eq!(&px[o..o + 4], &want, "pixel ({x},{y})");
+            }
+        }
+        // Larger inputs cap at 512 on a side
+        let big = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([10, 200, 250, 255]));
+        let enc_big = encode_data(&big);
+        assert_eq!((enc_big.w, enc_big.h), (512, 512));
+        assert_eq!(u32::from_le_bytes(enc_big.bytes[52..56].try_into().unwrap()), FMT_BGR888);
     }
 }

@@ -636,31 +636,51 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 }
             }
             if edit.usage == Use::Wall {
-                set_choice(ui, card.id, &mut edit.set, card.set_size_note);
+                set_choice(ui, card.id, &mut edit.set, card.set_size_note, card.set_locked);
                 ui.add_space(4.0);
-                let has_set_normal = edit.set.as_ref().is_some_and(|s| s.normal.is_some());
-                if has_set_normal {
+                if card.set_locked {
+                    let note = "Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере";
                     let mut off = false;
-                    let r = ui
-                        .add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность"))
-                        .on_disabled_hover_text("Используется карта неровностей из набора");
+                    let r = ui.add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность")).on_disabled_hover_text(note);
                     theme::mark(ui.ctx(), "card:relief", r.rect);
-                    ui.label(theme::faint("Используется карта неровностей из набора"));
+                    let mut shiny = edit.shiny;
+                    let r = ui.add_enabled(false, egui::Checkbox::new(&mut shiny, "Блестит")).on_disabled_hover_text(note);
+                    theme::mark(ui.ctx(), "card:shiny", r.rect);
                 } else {
-                    let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
-                    theme::mark(ui.ctx(), "card:relief", r.rect);
-                    if edit.relief {
-                        ui.horizontal(|ui| {
-                            ui.add_space(24.0);
-                            ui.label(theme::faint("мелко"));
-                            let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
-                            theme::mark(ui.ctx(), "card:depth", s.rect);
-                            ui.label(theme::faint("глубоко"));
-                        });
+                    if set_locks_relief(edit.set.as_ref()) {
+                        let note = if edit.set.as_ref().is_some_and(|s| s.normal.is_some()) {
+                            "Используется карта неровностей из набора"
+                        } else {
+                            "Используется карта высоты из набора"
+                        };
+                        let mut off = false;
+                        let r = ui.add_enabled(false, egui::Checkbox::new(&mut off, "Объёмная поверхность")).on_disabled_hover_text(note);
+                        theme::mark(ui.ctx(), "card:relief", r.rect);
+                        ui.label(theme::faint(note));
+                    } else {
+                        let r = ui.checkbox(&mut edit.relief, "Объёмная поверхность").on_hover_text("Светлые места картинки выступают, тёмные — швы, щели, трещины — уходят вглубь. Особенно видно сбоку и при свете фонарика");
+                        theme::mark(ui.ctx(), "card:relief", r.rect);
+                        if edit.relief {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                ui.label(theme::faint("мелко"));
+                                let s = ui.add(egui::Slider::new(&mut edit.depth, crate::content::vtf::RELIEF_RANGE).show_value(false));
+                                theme::mark(ui.ctx(), "card:depth", s.rect);
+                                ui.label(theme::faint("глубоко"));
+                            });
+                        }
+                    }
+                    if set_locks_shine(edit.set.as_ref()) {
+                        let note = "Блеск берётся из карт поверхности";
+                        let mut on = true;
+                        let r = ui.add_enabled(false, egui::Checkbox::new(&mut on, "Блестит")).on_disabled_hover_text(note);
+                        theme::mark(ui.ctx(), "card:shiny", r.rect);
+                        ui.label(theme::faint(note));
+                    } else {
+                        let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
+                        theme::mark(ui.ctx(), "card:shiny", r.rect);
                     }
                 }
-                let r = ui.checkbox(&mut edit.shiny, "Блестит").on_hover_text("Отражает то, что вокруг: плитка, мрамор, мокрый камень, металл. Отражение берётся из ближайшей точки отражений");
-                theme::mark(ui.ctx(), "card:shiny", r.rect);
             }
             if matches!(edit.usage, Use::Wall | Use::Ground) {
                 let r = ui.checkbox(&mut edit.grain, "Зернистость вблизи").on_hover_text("Вплотную картинка не расплывается в гладкое пятно: поверх неё видна мелкая зернистость, как у настоящего камня или земли");
@@ -953,15 +973,31 @@ fn file_label(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string())
 }
 
+fn set_locks_relief(set: Option<&crate::content::import::TexMaps>) -> bool {
+    set.is_some_and(|s| s.normal.is_some() || s.height.is_some())
+}
+
+fn set_locks_shine(set: Option<&crate::content::import::TexMaps>) -> bool {
+    set.is_some_and(|s| s.roughness.is_some() || s.metal.is_some() || s.arm.is_some())
+}
+
 /// «Карты поверхности» of a wall texture card: normal, roughness, AO, height and metalness rows (with a packed
 /// ARM map shown as the source of its three rows), normal green direction, and a size note when maps need resizing.
-fn set_choice(ui: &mut egui::Ui, card_id: u64, set: &mut Option<crate::content::import::TexMaps>, size_note: bool) {
-    let has_any = set.as_ref().is_some_and(|s| !s.is_empty());
+fn set_choice(ui: &mut egui::Ui, card_id: u64, set: &mut Option<crate::content::import::TexMaps>, size_note: bool, locked: bool) {
+    let has_any = locked || set.as_ref().is_some_and(|s| !s.is_empty());
     ui.add_space(6.0);
     let head = egui::CollapsingHeader::new("Карты поверхности")
         .id_salt(("card_set", card_id))
         .default_open(has_any)
         .show(ui, |ui| {
+            if locked {
+                let r = ui.add(
+                    egui::Label::new(theme::faint("Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере"))
+                        .wrap(),
+                );
+                theme::mark(ui.ctx(), "card:set:locked", r.rect);
+                return;
+            }
             let arm_path = set.as_ref().and_then(|s| s.arm.clone());
             let mut maps = set.clone().unwrap_or_default();
             let mut changed = false;
@@ -1085,5 +1121,38 @@ fn preview(ui: &mut egui::Ui, t: Option<TextureId>, side: f32) {
         ui.painter().image(t, r.shrink(2.0), Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     } else {
         ui.painter().rect_stroke(r, 4.0, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::import::TexMaps;
+
+    #[test]
+    fn shine_and_relief_locks_match_surface_maps() {
+        let empty = TexMaps::default();
+        assert!(!set_locks_relief(None));
+        assert!(!set_locks_relief(Some(&empty)));
+        assert!(!set_locks_shine(None));
+        assert!(!set_locks_shine(Some(&empty)));
+
+        let normal_only = TexMaps { normal: Some(PathBuf::from("n.png")), ..Default::default() };
+        assert!(set_locks_relief(Some(&normal_only)));
+        assert!(!set_locks_shine(Some(&normal_only)));
+
+        let height_only = TexMaps { height: Some(PathBuf::from("h.png")), ..Default::default() };
+        assert!(set_locks_relief(Some(&height_only)));
+        assert!(!set_locks_shine(Some(&height_only)));
+
+        let rough = TexMaps { roughness: Some(PathBuf::from("r.png")), ..Default::default() };
+        assert!(!set_locks_relief(Some(&rough)));
+        assert!(set_locks_shine(Some(&rough)));
+
+        let metal = TexMaps { metal: Some(PathBuf::from("m.png")), ..Default::default() };
+        assert!(set_locks_shine(Some(&metal)));
+
+        let arm = TexMaps { arm: Some(PathBuf::from("a.png")), ..Default::default() };
+        assert!(set_locks_shine(Some(&arm)));
     }
 }

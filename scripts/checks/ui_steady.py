@@ -17,8 +17,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from uxlib import Ed, centre, new_map
 
 SIZES = (os.environ.get('SIZES') or
-         '1280x800 1366x768 1600x900 1920x1080 1280x720 1280x740 1280x760 1280x780 1280x820 1280x840 1280x860 1280x880 1280x900 1440x810 1440x830 1440x850 1440x870').split()
-MAIN = (os.environ.get('MAIN') or '1280x800 1366x768 1600x900 1920x1080').split()
+         '1280x800 1366x768 1600x900 1920x1080 1280x720 1280x740 1280x760 1280x780 1280x820 1280x840 1280x860 1280x880 1280x900 1440x810 1440x830 1440x850 1440x870').replace(',', ' ').split()
+MAIN = (os.environ.get('MAIN') or '1280x800 1366x768 1600x900 1920x1080').replace(',', ' ').split()
 HOLD = float(os.environ.get('HOLD') or 1.2)
 # a lesson instead of the tools: each of its first STEPS steps at every size
 LESSON = os.environ.get('LESSON')

@@ -33,6 +33,7 @@ pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
+mod steady;
 pub(crate) mod flyhold;
 mod grips;
 mod nudge;
@@ -3083,6 +3084,7 @@ fn ui_system(
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
     ui_st.extra.rects = theme::take_marks(&ctx);
+    steady::track(&ctx, &ui_st.extra.rects);
     (ui_st.extra.key_caps, ui_st.extra.menu_keys) = keycap::take(&ctx);
     keycap::set_frame(key_ctx(&ui_st, &view, &settings), settings.key_caps);
     if !ui_st.fonts_set {
@@ -3578,7 +3580,22 @@ fn ui_system(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
                 if !simple {
-                    ui.label(theme::faint(format!("{fps:.0} к/с")));
+                    // constant width so changing proportional digits do not shift the items left of it
+                    let key = egui::Id::new(("status_fps_w", ui.ctx().pixels_per_point().to_bits(), crate::lang::en()));
+                    let w = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or_else(|| {
+                        let font = egui::FontId::proportional(12.0);
+                        let w = (0u32..=9).map(|d| ui.painter().layout_no_wrap(format!("{:03} к/с", d * 111), font.clone(), theme::TEXT_FAINT).size().x).fold(0.0f32, f32::max).ceil();
+                        ui.ctx().data_mut(|d| d.insert_temp(key, w));
+                        w
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(w, ui.available_height()), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(theme::faint(format!("{fps:.0} к/с")));
+                        let rem = ui.available_width();
+                        if rem > 0.0 {
+                            ui.allocate_space(egui::vec2(rem, 0.0));
+                        }
+                    });
                 }
                 if let Some(t) = autosave.last_written {
                     ui.label(theme::faint(format!("автокопия {} мин назад", t.elapsed().as_secs() / 60)));
@@ -4527,6 +4544,7 @@ fn ui_system(
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         actions.ui_report["simple"] = serde_json::json!(u.simple);
+        actions.ui_report["steady"] = steady::json();
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));

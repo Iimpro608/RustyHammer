@@ -112,6 +112,22 @@ pub enum TexRef {
     Path(String),
 }
 
+/// Relief and shine parameters resolved from a material's `.vmt`, preserved even when built with
+/// relief off so switching relief on later only loads the needed normal/mask textures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReliefSpec {
+    pub bump: Option<String>,
+    pub envmap_mask: Option<String>,
+    pub shine: f32,
+    pub shine_mask: material::ShineMask,
+}
+
+impl ReliefSpec {
+    pub fn has_any(&self) -> bool {
+        self.bump.is_some() || self.shine > 0.0
+    }
+}
+
 pub struct MatCpu {
     pub tex1: TexRef,
     pub tex2: Option<String>,
@@ -127,12 +143,16 @@ pub struct MatCpu {
     pub nofog: bool,
     /// Texture key of the relief map (ends in [`LINEAR`]).
     pub bump: Option<String>,
+    /// Texture key of the separate `$envmapmask` (ends in [`LINEAR`]).
+    pub envmap_mask: Option<String>,
     /// Detail texture key (ends in [`LINEAR`]), scale and blend factor.
     pub detail: Option<(String, f32, f32)>,
     /// Reflection strength, 0 = matte.
     pub shine: f32,
     /// Where per-texel reflection masking is sampled from.
     pub shine_mask: material::ShineMask,
+    /// Resolved relief/shine spec before the viewport relief toggle is applied.
+    pub relief_spec: Option<ReliefSpec>,
     /// `$selfillum`: lit by itself.
     pub glow: bool,
     /// Picture widths a second along u and v and degrees a second about its middle; zero = still.
@@ -212,6 +232,8 @@ pub struct AssetBatch {
     pub tex_sizes: HashMap<String, (u32, u32)>,
     pub materials: Vec<(String, MatCpu)>,
     pub models: Vec<(String, ModelEntry)>,
+    /// Value of `material_relief` this batch was built with (`None` for synthetic batches).
+    pub built_relief: Option<bool>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -701,7 +723,7 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     brush_mats.sort();
 
     let relief = crate::settings::material_relief();
-    let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), p, &mut st);
+    let batch = build_assets(&vfs, &model_paths, &brush_mats, &HashSet::new(), &HashSet::new(), relief, p, &mut st);
     for (path, m) in &batch.models {
         if m.info.ok && !m.info.static_prop && static_users.contains(path) {
             st.models_no_staticprop_as_static.push(path.clone());
@@ -827,6 +849,22 @@ pub fn load(args: &LoadArgs, prog: SharedProgress, vfs: Option<Arc<Vfs>>) -> any
     Ok(Scene { doc, terrain, vfs, batch, world, world_bvh, water_bvh, spawn, stats: st, brush_boxes, brushes, relief })
 }
 
+/// Loads only linear relief/mask textures (`$bumpmap` and `$envmapmask`) in parallel using the same
+/// size cap as [`build_assets`]. Returns `None` for missing or unreadable textures.
+pub fn load_relief_textures(vfs: &Vfs, keys: &[String]) -> Vec<(String, Option<TexData>)> {
+    keys.par_iter()
+        .map(|p| {
+            let linear = p.ends_with(LINEAR);
+            let small = p.trim_end_matches(LINEAR).ends_with(SMALL);
+            let loaded = vfs.read(tex_file(p)).and_then(|b| {
+                let r = if small { texture::load_max(&b, GAME_BUMP_MAX_DIM) } else { texture::load(&b) };
+                r.ok().map(|t| texture::TexData { linear, ..t })
+            });
+            (p.clone(), loaded)
+        })
+        .collect()
+}
+
 /// Models, the materials they and `extra_mats` need, and those materials' textures, minus what is
 /// already loaded (`have_mats`, `have_tex`).
 pub fn build_assets(
@@ -835,10 +873,11 @@ pub fn build_assets(
     extra_mats: &[String],
     have_mats: &HashSet<String>,
     have_tex: &HashSet<String>,
+    relief: bool,
     prog: Option<&SharedProgress>,
     st: &mut Stats,
 ) -> AssetBatch {
-    let mut out = AssetBatch::default();
+    let mut out = AssetBatch { built_relief: Some(relief), ..Default::default() };
     st.models_unique += model_paths.len();
     set_stage(prog, "Модели", model_paths.len());
     let t = Instant::now();
@@ -877,19 +916,26 @@ pub fn build_assets(
     mat_names.sort();
     set_stage(prog, "Материалы", mat_names.len());
     let t = Instant::now();
-    let relief_on = crate::settings::material_relief();
-    let descs: Vec<(String, MatDesc, bool)> = mat_names
+    let descs: Vec<(String, MatDesc, Option<ReliefSpec>, bool)> = mat_names
         .par_iter()
         .map(|n| {
             let own = material::is_own(vfs, n);
             let mut d = material::resolve(vfs, n);
-            if !relief_on {
+            let spec = ReliefSpec {
+                bump: d.bump.as_ref().map(|b| bump_key(b, own)),
+                envmap_mask: d.envmap_mask.as_ref().map(|m| bump_key(m, own)),
+                shine: d.shine,
+                shine_mask: d.shine_mask,
+            };
+            let relief_spec = spec.has_any().then_some(spec);
+            if !relief {
                 d.bump = None;
+                d.envmap_mask = None;
                 d.shine = 0.0;
                 d.shine_mask = material::ShineMask::None;
             }
             if !own {
-                // Keep bump (capped at GAME_BUMP_MAX_DIM) and shine on stock/addon materials when relief is on;
+                // Keep bump/envmapmask (capped at GAME_BUMP_MAX_DIM) and shine on stock/addon materials when relief is on;
                 // drop detail, selfillum and animated/scrolling proxies so stock materials stay light and static.
                 d.detail = None;
                 d.selfillum = false;
@@ -898,19 +944,20 @@ pub fn build_assets(
                 d.anim_fps = None;
             }
             tick(prog, 1);
-            (n.clone(), d, own)
+            (n.clone(), d, relief_spec, own)
         })
         .collect();
     st.materials_s += t.elapsed().as_secs_f32();
     st.materials_unique += descs.len();
 
     let mut tex_paths: HashSet<String> = HashSet::new();
-    for (_, d, own) in &descs {
-        // the game reads relief and detail without the sRGB curve: both are data, not colour
+    for (_, d, _, own) in &descs {
+        // the game reads relief, envmap mask and detail without the sRGB curve: all are data, not colour
         let bump = d.bump.as_ref().map(|b| bump_key(b, *own));
+        let envmap_mask = d.envmap_mask.as_ref().map(|m| bump_key(m, *own));
         let detail = d.detail.as_ref().map(|x| format!("{}{LINEAR}", x.0));
         let base = base_key(d);
-        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), detail.as_ref()].into_iter().flatten() {
+        for b in [base.as_ref(), d.base2.as_ref(), bump.as_ref(), envmap_mask.as_ref(), detail.as_ref()].into_iter().flatten() {
             if !have_tex.contains(b) {
                 tex_paths.insert(b.clone());
             }
@@ -983,7 +1030,7 @@ pub fn build_assets(
         log(prog, format!("Текстуры: {} из {} загружены, {:.1} с, {} МБ", st.textures_ok, st.textures_unique, st.textures_s, st.texture_bytes / 1_048_576));
     }
 
-    for (name, d, own) in &descs {
+    for (name, d, relief_spec, own) in &descs {
         if !d.found {
             st.materials_missing.push(name.clone());
         }
@@ -1004,10 +1051,11 @@ pub fn build_assets(
         };
         let tex2 = d.base2.clone().filter(|b| tex_ok.contains(b));
         let bump = d.bump.as_ref().map(|b| bump_key(b, *own)).filter(|b| tex_ok.contains(b));
-        let shine_mask = if bump.is_none() && d.shine_mask == material::ShineMask::BumpAlpha {
-            material::ShineMask::None
-        } else {
-            d.shine_mask
+        let envmap_mask = d.envmap_mask.as_ref().map(|m| bump_key(m, *own)).filter(|m| tex_ok.contains(m));
+        let (shine, shine_mask) = match d.shine_mask {
+            material::ShineMask::BumpAlpha if bump.is_none() => (0.0, material::ShineMask::None),
+            material::ShineMask::EnvmapMask if envmap_mask.is_none() => (0.0, material::ShineMask::None),
+            mask => (d.shine, mask),
         };
         let detail = d.detail.clone().map(|(p, s, f)| (format!("{p}{LINEAR}"), s, f)).filter(|x| tex_ok.contains(&x.0));
         out.materials.push((
@@ -1023,9 +1071,11 @@ pub fn build_assets(
                 multiply2: d.multiply2,
                 nofog: d.nofog,
                 bump,
+                envmap_mask,
                 detail,
-                shine: d.shine,
+                shine,
                 shine_mask,
+                relief_spec: relief_spec.clone(),
                 glow: d.selfillum,
                 motion: d.motion.unwrap_or_default(),
                 anim: match (&base, d.anim_fps) {
@@ -1245,5 +1295,40 @@ mod tests {
         }
         let b = quat_to_angles(angles_to_quat(0.0, 90.0, 0.0));
         assert!((b[1] - 90.0).abs() < 0.01 && b[0].abs() < 0.01 && b[2].abs() < 0.01, "{b:?}");
+    }
+
+    #[test]
+    fn build_assets_uses_passed_relief_flag_not_global_setting() {
+        let dir = std::env::temp_dir().join(format!("rh_scene_relief_arg_{}", std::process::id()));
+        let mats = dir.join("materials/test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&mats).unwrap();
+        let vtf = crate::content::vtf::encode(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]))).bytes;
+        std::fs::write(mats.join("w.vtf"), &vtf).unwrap();
+        std::fs::write(mats.join("w_n.vtf"), &vtf).unwrap();
+        std::fs::write(mats.join("w.vmt"), "\"LightmappedGeneric\" { \"$basetexture\" \"test/w\" \"$bumpmap\" \"test/w_n\" \"$envmap\" \"env_cubemap\" }\n").unwrap();
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+
+        let prev = crate::settings::material_relief();
+        // Global is true, explicit arg is false: no bump loaded, but relief_spec is recorded.
+        crate::settings::set_material_relief(true);
+        let mut st = Stats::default();
+        let b_off = build_assets(&vfs, &[], &["test/w".into()], &HashSet::new(), &HashSet::new(), false, None, &mut st);
+        assert_eq!(b_off.built_relief, Some(false));
+        assert!(b_off.materials[0].1.bump.is_none());
+        assert_eq!(b_off.materials[0].1.shine, 0.0);
+        assert!(b_off.materials[0].1.relief_spec.as_ref().is_some_and(|s| s.bump.is_some() && s.shine > 0.5));
+        assert!(!b_off.textures.iter().any(|(k, _)| k.ends_with(LINEAR)));
+
+        // Global is false, explicit arg is true: bump is loaded.
+        crate::settings::set_material_relief(false);
+        let mut st2 = Stats::default();
+        let b_on = build_assets(&vfs, &[], &["test/w".into()], &HashSet::new(), &HashSet::new(), true, None, &mut st2);
+        assert_eq!(b_on.built_relief, Some(true));
+        assert!(b_on.materials[0].1.bump.is_some());
+        assert!(b_on.materials[0].1.shine > 0.5);
+
+        crate::settings::set_material_relief(prev);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

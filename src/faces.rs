@@ -591,6 +591,8 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             let mask = |v: f32| match v.round() as i32 {
                 1 => "bump_alpha",
                 2 => "base_alpha",
+                3 => "base_alpha_inv",
+                4 => "envmap_mask",
                 _ => "none",
             };
             Ok(match wf {

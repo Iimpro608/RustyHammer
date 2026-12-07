@@ -1,10 +1,12 @@
-"""Viewport relief and shine check: two side-by-side blocks lit from the side by one light, one with a stock
-LightmappedGeneric material that has $bumpmap (and no $ssbump) and one with a plain material without $bumpmap or
-$envmap. Toggles `material_relief` through the control port, waits by editor state, checks `material_info`, and
-compares the on/off window shots inside each block's screen region.
+"""Viewport relief and shine check: three side-by-side blocks lit at a grazing angle by light_environment —
+one with a stock LightmappedGeneric material that has $bumpmap (and no $ssbump), one with a plain material
+without $bumpmap or $envmap, and one with a hand-written material in the own-textures pack whose flat normal
+map carries a split alpha shine mask ($normalmapalphaenvmapmask 1, left half 255, right half 0). Toggles
+`material_relief` through the control port, waits by editor state, checks `material_info`, and compares the
+on/off window shots inside each block's screen region.
 
     python -I scripts/checks/view_normal.py   (WF_EXE, RH_ASSETS_SB, WF_SCALE, RH_LAYOUT=full)"""
-import json, math, os, re, shutil, sys, time
+import json, math, os, re, shutil, struct, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from assetslib import *  # noqa
@@ -193,25 +195,95 @@ def pick_materials(vpks):
 
 # ------------------------------------------------------------------------------------------ geometry and image diff
 
-def make_test_map(name, bump_mat, plain_mat):
+SHINE_MAT = 'vn_test/shine_check'
+
+
+def write_rgba_vtf(path, w, h, pixels, flags=0x2000):
+    """Writes a 1-mip uncompressed RGBA8888 VTF 7.2 file (80-byte header + pixel data)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    hdr = bytearray(80)
+    hdr[0:4] = b'VTF\x00'
+    struct.pack_into('<III', hdr, 4, 7, 2, 80)
+    struct.pack_into('<HHIH', hdr, 16, w, h, flags, 1)
+    struct.pack_into('<fff', hdr, 32, 0.5, 0.5, 0.5)
+    struct.pack_into('<fI', hdr, 48, 1.0, 0)  # bumpmap_scale=1.0, format=0 (RGBA8888)
+    hdr[56] = 1  # mip count
+    struct.pack_into('<I', hdr, 57, 0xFFFFFFFF)  # no low-res thumbnail
+    struct.pack_into('<H', hdr, 63, 1)  # depth = 1
+    with open(path, 'wb') as f:
+        f.write(hdr)
+        f.write(pixels)
+
+
+def setup_shine_material():
+    """Creates a mid-grey material with a flat normal map whose alpha is 255 on the left half and 0 on the right."""
+    packs_root = os.environ.get('WF_LIBRARY') or (W + '/packs')
+    pack_dir = f'{packs_root}/my_textures'
+    os.makedirs(pack_dir, exist_ok=True)
+    manifest_path = f'{pack_dir}/pack.json'
+    manifest = {}
+    if os.path.isfile(manifest_path):
+        try:
+            manifest = json.load(open(manifest_path, encoding='utf-8'))
+        except Exception:
+            manifest = {}
+    manifest.setdefault('name', 'Мои текстуры')
+    manifest.setdefault('uid', 'my_textures')
+    manifest['on'] = True
+    json.dump(manifest, open(manifest_path, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+
+    mat_dir = f'{pack_dir}/materials/vn_test'
+    os.makedirs(mat_dir, exist_ok=True)
+    base_px = bytes([128, 128, 128, 255]) * (64 * 64)
+    write_rgba_vtf(f'{mat_dir}/shine_check.vtf', 64, 64, base_px, flags=0x2000)
+    norm_px = bytearray()
+    for _y in range(64):
+        for x in range(64):
+            norm_px.extend((128, 128, 255, 255 if x < 32 else 0))
+    write_rgba_vtf(f'{mat_dir}/shine_check_n.vtf', 64, 64, bytes(norm_px), flags=0x2080)
+    vmt = (
+        '"LightmappedGeneric"\n'
+        '{\n'
+        '\t"$basetexture" "vn_test/shine_check"\n'
+        '\t"$bumpmap" "vn_test/shine_check_n"\n'
+        '\t"$normalmapalphaenvmapmask" "1"\n'
+        '\t"$envmap" "env_cubemap"\n'
+        '\t"$envmaptint" "[1 1 1]"\n'
+        '}\n'
+    )
+    open(f'{mat_dir}/shine_check.vmt', 'w', encoding='utf-8', newline='\n').write(vmt)
+    return SHINE_MAT
+
+
+def make_test_map(name, bump_mat, plain_mat, shine_mat):
     d = f'{MAPS}/{name}'
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
+    shine_solid = box(128, 256, 0, 384, 320, 240, shine_mat, 5)
+    # Stretch the 64-px texture once across the front face (x = 128..384 -> u = 0..1)
+    front_marker = '"id" "55"\n'
+    idx = shine_solid.index(front_marker)
+    shine_solid = shine_solid[:idx] + shine_solid[idx:].replace(
+        '"uaxis" "[1 0 0 0] 0.25"', '"uaxis" "[1 0 0 -32] 4.0"', 1
+    )
     solids = [
         # Floor
-        box(-512, -256, -16, 512, 512, 0, plain_mat, 2),
-        # Left wall block: bump material (front face at y = 256, x = -240..-16, z = 0..240)
-        box(-240, 256, 0, -16, 320, 240, bump_mat, 3),
-        # Right wall block: plain material (front face at y = 256, x = 16..240, z = 0..240)
-        box(16, 256, 0, 240, 320, 240, plain_mat, 4),
+        box(-600, -300, -16, 600, 512, 0, plain_mat, 2),
+        # Left wall block: bump material (front face at y = 256, x = -260..-100, z = 0..240)
+        box(-260, 256, 0, -100, 320, 240, bump_mat, 3),
+        # Middle wall block: plain material (front face at y = 256, x = -68..92, z = 0..240)
+        box(-68, 256, 0, 92, 320, 240, plain_mat, 4),
+        # Right wall block: split-alpha shine material (front face at y = 256, x = 128..384, z = 0..240)
+        shine_solid,
     ]
     vmf = (
         'versioninfo\n{\n\t"editorversion" "400"\n\t"editorbuild" "8864"\n\t"mapversion" "1"\n\t"formatversion" "100"\n\t"prefab" "0"\n}\n'
         'world\n{\n\t"id" "1"\n\t"mapversion" "1"\n\t"classname" "worldspawn"\n\t"skyname" "sky_day01_01"\n'
         + ''.join(solids) + '}\n'
         'entity\n{\n\t"id" "100"\n\t"classname" "info_player_start"\n\t"angles" "0 90 0"\n\t"origin" "0 0 8"\n}\n'
-        # One side light close to the wall plane so light hits both blocks at a grazing angle
-        'entity\n{\n\t"id" "101"\n\t"classname" "light"\n\t"_light" "255 245 230 1200"\n\t"origin" "-340 160 140"\n}\n'
+        # Uniform grazing directional light across all three coplanar blocks (no distance falloff across the shine block)
+        'entity\n{\n\t"id" "101"\n\t"classname" "light_environment"\n\t"angles" "0 20 0"\n\t"pitch" "-20"\n'
+        '\t"_light" "255 245 230 420"\n\t"_ambient" "180 190 210 180"\n\t"origin" "0 0 320"\n}\n'
     )
     path = f'{d}/{name}.vmf'
     open(path, 'w', newline='\r\n').write(vmf)
@@ -309,6 +381,10 @@ def fmt_rgb(c):
     return f'({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f})'
 
 
+def luma(c):
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+
+
 def until(what, pred, timeout=30):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -318,6 +394,51 @@ def until(what, pred, timeout=30):
         time.sleep(0.15)
     check(False, f'timed out: {what}')
     return None
+
+
+def wait_settled(ed, what, expected_relief=None, timeout=60):
+    """Waits until relief reload, light work and exposure adaptation have all settled."""
+    ed.settle(6)
+    t0 = time.time()
+    last, same = None, 0
+    settled = False
+    last_st = {}
+    while time.time() - t0 < timeout:
+        # Exposure adapts only while frames are drawn: step a few frames before polling status.
+        ed.settle(6)
+        st = ed.call(cmd='status')
+        last_st = st
+        relief_ok = expected_relief is None or st.get('material_relief') is expected_relief
+        relief_busy = bool(st.get('material_relief_busy') or st.get('relief_busy'))
+        l = st.get('light') or {}
+        if not relief_ok or relief_busy or l.get('busy'):
+            last, same = None, 0
+            time.sleep(0.5)
+            continue
+        if 'exposure' not in l or l.get('exposure') is None:
+            # A build or view mode without exposure in status: give the light time.
+            time.sleep(4)
+            settled = True
+            break
+        exp = round(l.get('exposure') or 0, 3)
+        # One equal pair can fall inside a redraw that has not reached the exposure yet: wait for 1.5 s
+        # of the same value with nothing busy.
+        same = same + 1 if exp == last else 0
+        if same >= 3 and time.time() - t0 >= 1.0:
+            settled = True
+            break
+        last = exp
+        time.sleep(0.5)
+    l = last_st.get('light') or {}
+    check(
+        settled,
+        f'view settled ({what}): relief={last_st.get("material_relief")}, '
+        f'light_busy={l.get("busy")}, exposure={l.get("exposure")}',
+    )
+    if settled:
+        ed.settle(10)
+        time.sleep(0.5)
+    return ed.call(cmd='status')
 
 
 # ------------------------------------------------------------------------------------------ run check
@@ -330,33 +451,32 @@ check(bool(plain_mat), f'stock plain material picked: {plain_mat}')
 if not bump_mat or not plain_mat:
     finish()
 
-vmf = make_test_map('viewnormal', bump_mat, plain_mat)
+shine_mat = setup_shine_material()
+vmf = make_test_map('viewnormal', bump_mat, plain_mat, shine_mat)
 ed = Ed(tag, args=[vmf], scale=scale)
 try:
     st = ed.wait_loaded()
-    ed.settle(8)
+    wait_settled(ed, 'after map open')
 
     # Ensure starting state has relief enabled
     cur_set = ed.call(cmd='settings')['settings']
     if not cur_set.get('material_relief', True):
         ed.call(cmd='settings', set={'material_relief': True})
-        until('material_relief applied true', lambda: ed.call(cmd='status').get('material_relief') is True, 30)
-        until('light settled after initial switch', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+        wait_settled(ed, 'after initial relief enable', expected_relief=True)
 
-    # Switch to fast game light so the side light entity illuminates the blocks
+    # Switch to fast game light so light_environment illuminates the blocks uniformly at a grazing angle
     ed.call(cmd='run', name='view.lit_game')
     until('fast game light active', lambda: 'быстро' in ((ed.call(cmd='status').get('light') or {}).get('mode') or '').lower(), 15)
-    until('fast light settled', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+    wait_settled(ed, 'after fast light switch', expected_relief=True)
 
-    # Position camera at a grazing angle looking at both side-by-side blocks, offset so both sit inside view_rect
+    # Position camera at a grazing angle so all three blocks sit inside view_rect and the shine block is viewed obliquely
     st = ed.call(cmd='status')
     cv = st['camera_view']
     win_w, win_h = cv['size']
     fov = cv['fov'] or 62.0
     v = ed.view()
-    # Aim so the midpoint between the two blocks lands near the horizontal center of view_rect
-    cam_pos = [320.0, -90.0, 128.0]
-    target = [20.0, 256.0, 120.0]
+    cam_pos = [-420.0, -140.0, 128.0]
+    target = [-50.0, 256.0, 120.0]
     dx, dy, dz = target[0] - cam_pos[0], target[1] - cam_pos[1], target[2] - cam_pos[2]
     base_yaw = math.degrees(math.atan2(dy, dx))
     base_pitch = math.degrees(math.atan2(-dz, math.hypot(dx, dy)))
@@ -370,64 +490,97 @@ try:
     ed.call(cmd='camera', pos=cam_pos, ang=ang)
     ed.settle(15)
 
-    # Move pointer to the corner of the view so no hover highlight sits on either block
+    # Move pointer to the corner of the view so no hover highlight sits on any block
     ed.inp({'move': [v[0] + 6, v[1] + 6]}, frames=6)
-    ed.settle(8)
+    st_on = wait_settled(ed, 'before shot on', expected_relief=True)
 
     # Check material info via control port with setting ON
-    st_on = ed.call(cmd='status')
     check(st_on.get('material_relief') is True, f'status reports material_relief=True: {st_on.get("material_relief")}')
     mi_bump_on = ed.call(cmd='face', op='material_info', material=bump_mat)
     mi_plain_on = ed.call(cmd='face', op='material_info', material=plain_mat)
+    mi_shine_on = ed.call(cmd='face', op='material_info', material=shine_mat)
     check(mi_bump_on.get('loaded') and mi_bump_on.get('relief') is True,
           f'bump material has relief ON: {mi_bump_on}')
     check(mi_plain_on.get('loaded') and mi_plain_on.get('relief') is False,
           f'plain material has relief OFF: {mi_plain_on}')
+    check(mi_shine_on.get('loaded') and mi_shine_on.get('relief') is True
+          and (mi_shine_on.get('shine') or 0.0) > 0.0 and mi_shine_on.get('shine_mask') == 'bump_alpha',
+          f'shine material has bump_alpha shine ON: {mi_shine_on}')
 
     shot_on = ed.shot('on')
 
     # Turn material_relief OFF through control port and wait by editor state (not frame count)
     ed.call(cmd='settings', set={'material_relief': False})
-    until('material_relief applied false', lambda: ed.call(cmd='status').get('material_relief') is False, 30)
-    until('fast light settled after off', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+    wait_settled(ed, 'before shot off', expected_relief=False)
     mi_bump_off = ed.call(cmd='face', op='material_info', material=bump_mat)
+    mi_shine_off = ed.call(cmd='face', op='material_info', material=shine_mat)
     check(mi_bump_off.get('loaded') and mi_bump_off.get('relief') is False,
           f'bump material reloads to relief OFF: {mi_bump_off}')
-    ed.settle(6)
+    check(mi_shine_off.get('loaded') and mi_shine_off.get('relief') is False
+          and (mi_shine_off.get('shine') or 0.0) == 0.0 and mi_shine_off.get('shine_mask') == 'none',
+          f'shine material reloads to shine OFF: {mi_shine_off}')
     shot_off = ed.shot('off')
 
     # Turn material_relief back ON, confirm normal maps reload cleanly, and take a third shot
     ed.call(cmd='settings', set={'material_relief': True})
-    until('material_relief restored true', lambda: ed.call(cmd='status').get('material_relief') is True, 30)
-    until('fast light settled after on-again', lambda: not (ed.call(cmd='status').get('light') or {}).get('busy'), 20)
+    wait_settled(ed, 'before shot on2', expected_relief=True)
     mi_bump_back = ed.call(cmd='face', op='material_info', material=bump_mat)
+    mi_shine_back = ed.call(cmd='face', op='material_info', material=shine_mat)
     check(mi_bump_back.get('relief') is True, f'bump material reloads back to relief ON: {mi_bump_back}')
-    ed.settle(6)
+    check(mi_shine_back.get('relief') is True and (mi_shine_back.get('shine') or 0.0) > 0.0
+          and mi_shine_back.get('shine_mask') == 'bump_alpha',
+          f'shine material reloads back to bump_alpha shine ON: {mi_shine_back}')
     shot_on2 = ed.shot('on2')
 
     # Compare pixel regions inside each block's front face across all three shots
-    bump_rect = face_screen_rect(-220, -36, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
-    plain_rect = face_screen_rect(36, 220, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    bump_rect = face_screen_rect(-244, -116, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    plain_rect = face_screen_rect(-52, 76, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    shine_left_rect = face_screen_rect(144, 240, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+    shine_right_rect = face_screen_rect(272, 368, 256, 36, 204, cam_pos, ang, fov, win_w, win_h, v)
+
     bump_m_on = rect_mean_rgb(shot_on, bump_rect, win_w, win_h)
     bump_m_off = rect_mean_rgb(shot_off, bump_rect, win_w, win_h)
     bump_m_on2 = rect_mean_rgb(shot_on2, bump_rect, win_w, win_h)
     plain_m_on = rect_mean_rgb(shot_on, plain_rect, win_w, win_h)
     plain_m_off = rect_mean_rgb(shot_off, plain_rect, win_w, win_h)
     plain_m_on2 = rect_mean_rgb(shot_on2, plain_rect, win_w, win_h)
+    sh_l_on = rect_mean_rgb(shot_on, shine_left_rect, win_w, win_h)
+    sh_r_on = rect_mean_rgb(shot_on, shine_right_rect, win_w, win_h)
+    sh_l_off = rect_mean_rgb(shot_off, shine_left_rect, win_w, win_h)
+    sh_r_off = rect_mean_rgb(shot_off, shine_right_rect, win_w, win_h)
+    sh_l_on2 = rect_mean_rgb(shot_on2, shine_left_rect, win_w, win_h)
+    sh_r_on2 = rect_mean_rgb(shot_on2, shine_right_rect, win_w, win_h)
     print(f'   bump  mean RGB: on={fmt_rgb(bump_m_on)} off={fmt_rgb(bump_m_off)} on2={fmt_rgb(bump_m_on2)}', flush=True)
     print(f'   plain mean RGB: on={fmt_rgb(plain_m_on)} off={fmt_rgb(plain_m_off)} on2={fmt_rgb(plain_m_on2)}', flush=True)
+    print(f'   shine L/R mean: on={fmt_rgb(sh_l_on)}/{fmt_rgb(sh_r_on)} '
+          f'off={fmt_rgb(sh_l_off)}/{fmt_rgb(sh_r_off)} '
+          f'on2={fmt_rgb(sh_l_on2)}/{fmt_rgb(sh_r_on2)}', flush=True)
 
     bump_diff, bump_px = mad_rgb(shot_on, shot_off, bump_rect, win_w, win_h)
     plain_diff, plain_px = mad_rgb(shot_on, shot_off, plain_rect, win_w, win_h)
     bump_sym, _ = mad_rgb(shot_on, shot_on2, bump_rect, win_w, win_h)
     plain_sym, _ = mad_rgb(shot_on, shot_on2, plain_rect, win_w, win_h)
+    sh_l_sym, sh_l_px = mad_rgb(shot_on, shot_on2, shine_left_rect, win_w, win_h)
+    sh_r_sym, sh_r_px = mad_rgb(shot_on, shot_on2, shine_right_rect, win_w, win_h)
+    sh_on_delta = luma(sh_l_on) - luma(sh_r_on)
+    sh_off_delta = abs(luma(sh_l_off) - luma(sh_r_off))
+    sh_on2_delta = luma(sh_l_on2) - luma(sh_r_on2)
+
     print(f'   bump  rect {[round(x) for x in bump_rect]} ({bump_px} px): on/off MAD = {bump_diff:.2f}, on/on2 MAD = {bump_sym:.2f}', flush=True)
     print(f'   plain rect {[round(x) for x in plain_rect]} ({plain_px} px): on/off MAD = {plain_diff:.2f}, on/on2 MAD = {plain_sym:.2f}', flush=True)
-    check(bump_px >= 400 and plain_px >= 400, f'both blocks cover enough screen pixels: bump={bump_px}, plain={plain_px}')
+    print(f'   shine L/R rects ({sh_l_px}/{sh_r_px} px): ON L-R = {sh_on_delta:.2f}, OFF |L-R| = {sh_off_delta:.2f}, '
+          f'ON2 L-R = {sh_on2_delta:.2f}, on/on2 MAD = {sh_l_sym:.2f}/{sh_r_sym:.2f}', flush=True)
+
+    check(bump_px >= 400 and plain_px >= 400, f'bump/plain blocks cover enough screen pixels: bump={bump_px}, plain={plain_px}')
+    check(sh_l_px >= 200 and sh_r_px >= 200, f'shine halves cover enough screen pixels: left={sh_l_px}, right={sh_r_px}')
     check(bump_diff >= 2.0, f'bump block visibly changes between ON and OFF: MAD {bump_diff:.2f} >= 2.0')
     check(plain_diff <= 0.5, f'plain block stays unchanged between ON and OFF: MAD {plain_diff:.2f} <= 0.5')
     check(bump_sym <= 0.5, f'bump block matches between ON and ON-again: MAD {bump_sym:.2f} <= 0.5')
     check(plain_sym <= 0.5, f'plain block matches between ON and ON-again: MAD {plain_sym:.2f} <= 0.5')
+    check(sh_on_delta >= 8.0, f'shine ON makes masked left half clearly brighter than right half: {sh_on_delta:.2f} >= 8.0')
+    check(sh_off_delta <= 2.0, f'shine OFF leaves left and right halves equal within noise: {sh_off_delta:.2f} <= 2.0')
+    check(sh_on2_delta >= 8.0, f'shine ON-again restores masked left-half brightness: {sh_on2_delta:.2f} >= 8.0')
+    check(sh_l_sym <= 0.5 and sh_r_sym <= 0.5, f'shine halves match between ON and ON-again: MAD {sh_l_sym:.2f}/{sh_r_sym:.2f} <= 0.5')
 finally:
     ed.stop()
 

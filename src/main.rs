@@ -947,12 +947,13 @@ fn poll_loader(world: &mut World) {
     world.insert_resource(work::BrushBoxes(brush_boxes, Vec::new()));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
-        let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+        let mut lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
                 Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats)
             })
         });
+        lib.relief_applied = relief;
         world.insert_resource(lib);
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {
@@ -964,7 +965,6 @@ fn poll_loader(world: &mut World) {
             })
         });
         lib.stats = stats;
-        lib.relief_applied = relief;
         let missing = lib.mats[scene::MISSING_MODEL_MAT].clone();
         let _s = info_span!("load_world_parts").entered();
         for (m, key) in parts {

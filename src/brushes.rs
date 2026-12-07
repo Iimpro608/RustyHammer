@@ -1576,9 +1576,7 @@ pub fn tex_size(world: &World, material: &str) -> (u32, u32) {
 /// stand-in is drawn with it.
 pub fn material_arrived(world: &mut World, material: &str) {
     let n = crate::vfs::normalize(material);
-    world.resource_mut::<Brushes>().ctx.known.remove(&n);
-    world.resource_mut::<Lib>().mats.remove(&n);
-    if !ensure_material(world, &n) {
+    if !reload_material(world, &n) {
         return;
     }
     let Some(h) = world.resource::<Lib>().mats.get(&n).cloned() else { return };
@@ -1607,24 +1605,38 @@ pub fn forget_material(world: &mut World, material: &str) {
     }
 }
 
+/// Re-reads a material's files and updates its cached handle (and model copy) in place.
+/// False when the game has no such material.
+pub fn reload_material(world: &mut World, material: &str) -> bool {
+    forget_material(world, material);
+    ensure_material_inner(world, material, true)
+}
+
 /// Makes a material usable on brushes: loaded for drawing and with its texture size for mapping.
 /// False when the game has no such material.
 pub fn ensure_material(world: &mut World, material: &str) -> bool {
+    ensure_material_inner(world, material, false)
+}
+
+fn ensure_material_inner(world: &mut World, material: &str, force: bool) -> bool {
     let n = crate::vfs::normalize(material);
-    if world.resource::<Brushes>().ctx.known.contains(&n) {
+    if !force && world.resource::<Brushes>().ctx.known.contains(&n) {
         return true;
     }
-    let (vfs, have_m, have_t) = {
+    let (vfs, mut have_m, have_t, relief) = {
         let lib = world.resource::<Lib>();
-        (lib.vfs.clone(), lib.have_mats(), lib.have_tex())
+        (lib.vfs.clone(), lib.have_mats(), lib.have_tex(), lib.relief_applied)
     };
     if !vfs.exists(&crate::material::vmt_path(&n)) {
         return false;
     }
+    if force {
+        have_m.remove(&n);
+    }
     let desc = crate::material::resolve(&vfs, &n);
     let size = desc.base.as_ref().and_then(|p| vfs.read(p)).and_then(|b| crate::texture::vtf_size(&b)).unwrap_or((512, 512));
     let mut st = scene::Stats::default();
-    let batch = scene::build_assets(&vfs, &[], &[n.clone()], &have_m, &have_t, None, &mut st);
+    let batch = scene::build_assets(&vfs, &[], &[n.clone()], &have_m, &have_t, relief, None, &mut st);
     let blend = batch.materials.iter().any(|(k, m)| *k == n && m.mode == scene::Mode::Blend);
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
@@ -1639,6 +1651,8 @@ pub fn ensure_material(world: &mut World, material: &str) -> bool {
     b.ctx.sizes.insert(n.clone(), size);
     if blend {
         b.ctx.blend.insert(n);
+    } else {
+        b.ctx.blend.remove(&n);
     }
     true
 }

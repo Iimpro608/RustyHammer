@@ -9,6 +9,7 @@ pub const MAX_SIDE: u32 = 1024;
 const FMT_DXT1: u32 = 13;
 const FMT_DXT5: u32 = 15;
 const FMT_BGR888: u32 = 3;
+const FMT_BGRA8888: u32 = 12;
 const FLAG_EIGHTBITALPHA: u32 = 0x2000;
 const FLAG_NORMAL: u32 = 0x80;
 
@@ -42,19 +43,27 @@ pub fn encode(rgba: &image::RgbaImage) -> Encoded {
     encode_as(rgba, false)
 }
 
-/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
-/// game turns the glow off for a texture that has none.
-pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
-    let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
-    // judged on the picture itself: scaling down can blur a grate's thin holes away
-    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
-    // a big photo is halved first, so the fine filter only ever spans a few source pixels
-    let mut src = std::borrow::Cow::Borrowed(rgba);
-    while src.width() >= w * 4 && src.height() >= h * 4 {
-        src = std::borrow::Cow::Owned(half(&src));
+/// Scales a colour picture to `(w, h)` right away, halving first when shrinking far, so a full-size source
+/// can be dropped before other maps are decoded.
+pub fn fit_color(mut src: image::RgbaImage, w: u32, h: u32) -> image::RgbaImage {
+    if src.dimensions() == (w, h) {
+        return src;
     }
-    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
-    let mut mips: Vec<image::RgbaImage> = vec![img];
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = half(&src);
+    }
+    if (w, h) == src.dimensions() {
+        src
+    } else {
+        image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3)
+    }
+}
+
+/// Encodes a colour picture already brought to power-of-two size `(w, h)` by [`fit_color`], using `alpha`
+/// measured on the original picture before downsizing.
+pub fn encode_fitted(rgba: &image::RgbaImage, alpha: bool, with_alpha: bool) -> Encoded {
+    let (w, h) = rgba.dimensions();
+    let mut mips: Vec<image::RgbaImage> = vec![rgba.clone()];
     while {
         let l = mips.last().unwrap();
         l.width() > 1 || l.height() > 1
@@ -68,6 +77,21 @@ pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
         bytes.extend(compress(m, dxt5));
     }
     Encoded { bytes, w, h, alpha }
+}
+
+/// `with_alpha` keeps an alpha channel even for an opaque picture: `$selfillum` reads its mask from it, and the
+/// game turns the glow off for a texture that has none.
+pub fn encode_as(rgba: &image::RgbaImage, with_alpha: bool) -> Encoded {
+    let (w, h) = (target_side(rgba.width()), target_side(rgba.height()));
+    // judged on the picture itself: scaling down can blur a grate's thin holes away
+    let alpha = rgba.pixels().any(|p| p.0[3] < 250);
+    // a big photo is halved first, so the fine filter only ever spans a few source pixels
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Lanczos3) };
+    encode_fitted(&img, alpha, with_alpha)
 }
 
 /// One sky face, square and a power of two: DXT1 without smaller copies (the sky is always far, the engine
@@ -144,9 +168,34 @@ pub fn encode_frames(frames: &[image::RgbaImage], with_alpha: bool) -> Encoded {
     Encoded { bytes, w, h, alpha }
 }
 
-/// Biggest side of a relief map: it is stored uncompressed (DXT blocks break up the slopes into steps), and at
-/// half the colour's detail nobody sees the difference in the game.
+/// Biggest side of a generated relief map: it is stored uncompressed (DXT blocks break up the slopes into steps),
+/// and at half the colour's detail nobody sees the difference in the game.
 pub const NORMAL_MAX_SIDE: u32 = 512;
+/// Biggest side of a normal map supplied in a texture set.
+pub const SET_NORMAL_MAX_SIDE: u32 = 1024;
+
+/// Power-of-two side for a texture-set normal map: capped at [`SET_NORMAL_MAX_SIDE`], never upscaled above the
+/// source picture (aside from tiny pictures under 4 px).
+pub fn normal_set_side(v: u32) -> u32 {
+    pow2_floor(v.min(SET_NORMAL_MAX_SIDE))
+}
+
+/// Brings a picture to `(w, h)`, halving first when shrinking far. Reports whether the size had to change.
+pub fn fit_to(rgba: &image::RgbaImage, w: u32, h: u32) -> (image::RgbaImage, bool) {
+    if rgba.dimensions() == (w, h) {
+        return (rgba.clone(), false);
+    }
+    let mut src = std::borrow::Cow::Borrowed(rgba);
+    while src.width() >= w * 4 && src.height() >= h * 4 {
+        src = std::borrow::Cow::Owned(half(&src));
+    }
+    let img = if (w, h) == src.dimensions() {
+        src.into_owned()
+    } else {
+        image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Triangle)
+    };
+    (img, true)
+}
 
 /// Relief strength the card starts at, and its range: how steep a full black-to-white step in the picture is.
 pub const RELIEF_DEFAULT: f32 = 2.0;
@@ -156,13 +205,57 @@ pub const RELIEF_RANGE: std::ops::RangeInclusive<f32> = 0.5..=6.0;
 /// Stored the way the game's own maps are (checked against the stock HL2 bricks and concrete): red leans to the
 /// picture's right, green to the picture's bottom, BGR888 with every mip, the normal-map flag set.
 pub fn encode_normal(rgba: &image::RgbaImage, strength: f32) -> Encoded {
+    encode_normal_with_alpha(rgba, strength, None)
+}
+
+/// [`encode_normal`] with an optional 8-bit gloss mask in the alpha channel (BGRA8888 + `EIGHTBITALPHA`).
+pub fn encode_normal_with_alpha(rgba: &image::RgbaImage, strength: f32, alpha: Option<&image::RgbaImage>) -> Encoded {
     let (w, h) = (target_side(rgba.width()).min(NORMAL_MAX_SIDE), target_side(rgba.height()).min(NORMAL_MAX_SIDE));
-    let mut src = std::borrow::Cow::Borrowed(rgba);
-    while src.width() >= w * 4 && src.height() >= h * 4 {
-        src = std::borrow::Cow::Owned(half(&src));
-    }
-    let img = if (w, h) == src.dimensions() { src.into_owned() } else { image::imageops::resize(src.as_ref(), w, h, image::imageops::FilterType::Triangle) };
-    let n0 = normals(&img, strength);
+    let img = fit_to(rgba, w, h).0;
+    let fitted_alpha = alpha.map(|a| fit_to(a, w, h).0);
+    let n0: Vec<([f32; 3], u8)> = match &fitted_alpha {
+        Some(a) => normals(&img, strength).into_iter().zip(a.pixels()).map(|(v, p)| (v, p.0[0])).collect(),
+        None => normals(&img, strength).into_iter().map(|v| (v, 255)).collect(),
+    };
+    encode_normal_mips(w, h, n0, fitted_alpha.is_some())
+}
+
+/// A tangent-space normal map from a real normal picture: optional green flip (OpenGL -> DirectX),
+/// renormalised per pixel after resizing and at every mip level. With `alpha` (an 8-bit gloss mask matching
+/// `rgba`'s dimensions) stored as BGRA8888 with `EIGHTBITALPHA`; without it, BGR888. Size is power of two,
+/// at most [`SET_NORMAL_MAX_SIDE`], never upscaled above the picture.
+pub fn encode_normal_map(rgba: &image::RgbaImage, flip_y: bool, alpha: Option<&[u8]>) -> Encoded {
+    let (w, h) = (normal_set_side(rgba.width()), normal_set_side(rgba.height()));
+    let with_alpha = alpha.is_some();
+    let prepared = match alpha {
+        Some(a) => {
+            let mut img = rgba.clone();
+            for (p, &v) in img.pixels_mut().zip(a.iter()) {
+                p.0[3] = v;
+            }
+            std::borrow::Cow::Owned(img)
+        }
+        None => std::borrow::Cow::Borrowed(rgba),
+    };
+    let resized = if prepared.dimensions() == (w, h) {
+        prepared
+    } else {
+        std::borrow::Cow::Owned(fit_to(prepared.as_ref(), w, h).0)
+    };
+    let n0: Vec<([f32; 3], u8)> = resized
+        .pixels()
+        .map(|p| {
+            let x = p.0[0] as f32 / 255.0 * 2.0 - 1.0;
+            let gy = if flip_y { 255 - p.0[1] } else { p.0[1] };
+            let y = gy as f32 / 255.0 * 2.0 - 1.0;
+            let z = p.0[2] as f32 / 255.0 * 2.0 - 1.0;
+            (unit([x, y, z]), p.0[3])
+        })
+        .collect();
+    encode_normal_mips(w, h, n0, with_alpha)
+}
+
+fn encode_normal_mips(w: u32, h: u32, n0: Vec<([f32; 3], u8)>, with_alpha: bool) -> Encoded {
     let mut mips = vec![(w, h, n0)];
     while {
         let l = mips.last().unwrap();
@@ -170,27 +263,63 @@ pub fn encode_normal(rgba: &image::RgbaImage, strength: f32) -> Encoded {
     } {
         let (lw, lh, l) = mips.last().unwrap();
         let (nw, nh) = ((lw / 2).max(1), (lh / 2).max(1));
-        let mut out = vec![[0.0f32; 3]; (nw * nh) as usize];
+        let mut out = Vec::with_capacity((nw * nh) as usize);
         for y in 0..nh {
             for x in 0..nw {
                 let mut s = [0.0f32; 3];
+                let mut a = 0u32;
                 for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let (sx, sy) = ((x * 2 + dx).min(lw - 1), (y * 2 + dy).min(lh - 1));
-                    let v = l[(sy * lw + sx) as usize];
+                    let (v, av) = l[(sy * lw + sx) as usize];
                     for k in 0..3 {
                         s[k] += v[k];
                     }
+                    a += av as u32;
                 }
-                out[(y * nw + x) as usize] = unit(s);
+                out.push((unit(s), ((a + 2) / 4) as u8));
             }
         }
         mips.push((nw, nh, out));
     }
-    let mut bytes = header_of(w, h, FLAG_NORMAL, FMT_BGR888, mips.len() as u8, 1, [0.5; 3]);
+    let flags = if with_alpha { FLAG_NORMAL | FLAG_EIGHTBITALPHA } else { FLAG_NORMAL };
+    let fmt = if with_alpha { FMT_BGRA8888 } else { FMT_BGR888 };
+    let mut bytes = header_of(w, h, flags, fmt, mips.len() as u8, 1, [0.5; 3]);
     for (_, _, m) in mips.iter().rev() {
-        for v in m {
+        for (v, a) in m {
             let b = |c: f32| ((c * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
-            bytes.extend([b(v[2]), b(v[1]), b(v[0])]);
+            if with_alpha {
+                bytes.extend([b(v[2]), b(v[1]), b(v[0]), *a]);
+            } else {
+                bytes.extend([b(v[2]), b(v[1]), b(v[0])]);
+            }
+        }
+    }
+    Encoded { bytes, w, h, alpha: with_alpha }
+}
+
+/// Biggest side of an uncompressed MRAO map: 512×512 BGR888 with mips stays ~1 MB while keeping the three
+/// independent channels (metalness, roughness, ambient occlusion) free of DXT1 colour-line bleed.
+pub const MRAO_MAX_SIDE: u32 = 512;
+
+/// Multi-channel data map (MRAO: metalness in R, roughness in G, ambient occlusion in B) into an uncompressed
+/// BGR888 VTF with a full mip chain. Size is power of two, at most [`MRAO_MAX_SIDE`], never upscaled above
+/// the picture (aside from tiny pictures under 4 px).
+pub fn encode_data(rgba: &image::RgbaImage) -> Encoded {
+    let (w, h) = (pow2_floor(rgba.width().min(MRAO_MAX_SIDE)), pow2_floor(rgba.height().min(MRAO_MAX_SIDE)));
+    let img = fit_to(rgba, w, h).0;
+    let mut mips: Vec<image::RgbaImage> = vec![img];
+    while {
+        let l = mips.last().unwrap();
+        l.width() > 1 || l.height() > 1
+    } {
+        let l = mips.last().unwrap();
+        mips.push(half(l));
+    }
+    let refl = reflectivity(&mips[mips.len().saturating_sub(4).min(mips.len() - 1)]);
+    let mut bytes = header_of(w, h, 0, FMT_BGR888, mips.len() as u8, 1, refl);
+    for m in mips.iter().rev() {
+        for p in m.pixels() {
+            bytes.extend([p.0[2], p.0[1], p.0[0]]);
         }
     }
     Encoded { bytes, w, h, alpha: false }
@@ -511,5 +640,103 @@ mod tests {
         assert!(e.alpha);
         let (_, _, px) = crate::texture::load_rgba(&e.bytes).unwrap();
         assert!(px[3] < 10 && px[(40 * 4 + 3) as usize] > 245);
+    }
+
+    #[test]
+    fn normal_map_preserves_vectors_flips_opengl_green_and_keeps_alpha() {
+        // unit vector (0.4, 0.6, sqrt(1 - 0.52)) encoded as RGB8
+        let nz = (1.0f32 - 0.4 * 0.4 - 0.6 * 0.6).sqrt();
+        let enc = |c: f32| ((c * 0.5 + 0.5) * 255.0).round() as u8;
+        let (r, g, b) = (enc(0.4), enc(0.6), enc(nz));
+        let src = image::RgbaImage::from_pixel(16, 16, image::Rgba([r, g, b, 255]));
+
+        // DirectX without alpha: BGR888, NORMAL flag only, green unchanged
+        let dx = encode_normal_map(&src, false, None);
+        assert_eq!((dx.w, dx.h, dx.alpha), (16, 16, false));
+        assert_eq!(u32::from_le_bytes(dx.bytes[20..24].try_into().unwrap()), FLAG_NORMAL);
+        assert_eq!(u32::from_le_bytes(dx.bytes[52..56].try_into().unwrap()), FMT_BGR888);
+        assert_eq!(dx.bytes[56], 5);
+        let (w, h, px) = crate::texture::load_rgba(&dx.bytes).expect("BGR888 normal reads back");
+        assert_eq!((w, h), (16, 16));
+        assert!((px[0] as i32 - r as i32).abs() <= 1 && (px[1] as i32 - g as i32).abs() <= 1 && (px[2] as i32 - b as i32).abs() <= 1 && px[3] == 255, "{:?}", &px[..4]);
+        let td = crate::texture::load(&dx.bytes).ok().expect("BGR888 normal loads for GPU");
+        assert_eq!((td.width, td.height, td.mip_count), (16, 16, 5));
+
+        // OpenGL with alpha gloss mask: BGRA8888, NORMAL | EIGHTBITALPHA, green flipped, alpha intact
+        let mut mask = vec![0u8; 16 * 16];
+        for y in 0..16 {
+            for x in 0..16 {
+                mask[y * 16 + x] = if x < 8 { 40 } else { 210 };
+            }
+        }
+        let gl = encode_normal_map(&src, true, Some(&mask));
+        assert_eq!((gl.w, gl.h, gl.alpha), (16, 16, true));
+        assert_eq!(u32::from_le_bytes(gl.bytes[20..24].try_into().unwrap()), FLAG_NORMAL | FLAG_EIGHTBITALPHA);
+        assert_eq!(u32::from_le_bytes(gl.bytes[52..56].try_into().unwrap()), FMT_BGRA8888);
+        assert_eq!(gl.bytes[56], 5);
+        let (w, h, px) = crate::texture::load_rgba(&gl.bytes).expect("BGRA8888 normal reads back");
+        assert_eq!((w, h), (16, 16));
+        let fg = 255 - g;
+        let left = &px[0..4];
+        let right = &px[10 * 4..10 * 4 + 4];
+        assert!((left[0] as i32 - r as i32).abs() <= 1 && (left[1] as i32 - fg as i32).abs() <= 1 && (left[2] as i32 - b as i32).abs() <= 1 && left[3] == 40, "{left:?}");
+        assert_eq!(right[3], 210, "{right:?}");
+        let td = crate::texture::load(&gl.bytes).ok().expect("BGRA8888 normal loads for GPU");
+        assert_eq!((td.width, td.height, td.mip_count), (16, 16, 5));
+        assert!(td.src_format == source_vtf::ImageFormat::Bgra8888);
+    }
+
+    #[test]
+    fn normal_map_non_power_of_two_never_upscales_and_has_right_mips() {
+        let src = image::RgbaImage::from_pixel(300, 200, image::Rgba([128, 128, 255, 255]));
+        let e = encode_normal_map(&src, false, None);
+        assert_eq!((e.w, e.h), (256, 128));
+        assert_eq!(e.bytes[56], 9);
+        let td = crate::texture::load(&e.bytes).ok().expect("256x128 normal loads");
+        assert_eq!((td.width, td.height, td.mip_count), (256, 128, 9));
+
+        let (same, changed) = fit_to(&image::RgbaImage::new(64, 64), 64, 64);
+        assert!(!changed && same.dimensions() == (64, 64));
+        let (resized, changed) = fit_to(&src, 256, 128);
+        assert!(changed && resized.dimensions() == (256, 128));
+
+        let mrao = image::RgbaImage::from_pixel(32, 16, image::Rgba([200, 120, 240, 255]));
+        let d = encode_data(&mrao);
+        assert_eq!((d.w, d.h, d.alpha), (32, 16, false));
+        assert_eq!(u32::from_le_bytes(d.bytes[52..56].try_into().unwrap()), FMT_BGR888);
+        assert_eq!(d.bytes[56], 6);
+        let (_, _, px) = crate::texture::load_rgba(&d.bytes).expect("BGR888 data map reads back");
+        assert_eq!(&px[..4], &[200, 120, 240, 255]);
+    }
+
+    #[test]
+    fn mrao_data_map_is_uncompressed_bgr888_capped_at_512_with_no_channel_bleed() {
+        // One 4×4 block holding all four combinations of roughness 0/255 (G) and occlusion 0/255 (B):
+        // DXT1 cannot represent all four corners of a 2D square on one line, so BGR888 must read back exactly.
+        let combos: [[u8; 4]; 4] = [
+            [0, 0, 0, 255],
+            [64, 0, 255, 255],
+            [128, 255, 0, 255],
+            [255, 255, 255, 255],
+        ];
+        let block = image::RgbaImage::from_fn(4, 4, |x, y| image::Rgba(combos[((y % 2) * 2 + (x % 2)) as usize]));
+        let enc = encode_data(&block);
+        assert_eq!((enc.w, enc.h), (4, 4));
+        assert_eq!(u32::from_le_bytes(enc.bytes[52..56].try_into().unwrap()), FMT_BGR888);
+        assert_eq!(enc.bytes[56], 3);
+        let (w, h, px) = crate::texture::load_rgba(&enc.bytes).expect("BGR888 MRAO reads back");
+        assert_eq!((w, h), (4, 4));
+        for y in 0..4 {
+            for x in 0..4 {
+                let o = ((y * 4 + x) * 4) as usize;
+                let want = combos[((y % 2) * 2 + (x % 2)) as usize];
+                assert_eq!(&px[o..o + 4], &want, "pixel ({x},{y})");
+            }
+        }
+        // Larger inputs cap at 512 on a side
+        let big = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([10, 200, 250, 255]));
+        let enc_big = encode_data(&big);
+        assert_eq!((enc_big.w, enc_big.h), (512, 512));
+        assert_eq!(u32::from_le_bytes(enc_big.bytes[52..56].try_into().unwrap()), FMT_BGR888);
     }
 }

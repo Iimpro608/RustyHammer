@@ -5,7 +5,7 @@
 //! missing/broken compiler, or failed verification falls back cleanly to the unchanged staged
 //! prop with a plain Russian build note.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,19 +29,41 @@ const MAX_VMT_BYTES: u64 = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 2 * 1024 * 1024;
 const STUDIOMDL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const STAGED_MODELS_DIR: &str = ".rh_scaled_props";
 const TEMP_PARENT: &str = "rh_smdl";
 const TEMP_MARK: &str = ".rh_smdl_run";
+const SEARCH_TEMP_PARENT: &str = "rh_sc";
+const SEARCH_TEMP_MARK: &str = ".rh_sc_root";
 const TEMP_NAME_TRIES: usize = 64;
 /// Legacy Win32 `MAX_PATH` (260) minus NUL terminator, with a small margin for internal
-/// separator normalization in 32-bit `studiomdl++.exe`.
+/// separator normalization in 32-bit `studiomdl++.exe` and `vbsp++.exe`.
 const LEGACY_WIN_MAX_FILE_PATH: usize = 255;
 /// Legacy Win32 directory path limit (`MAX_PATH - 12`, minus NUL terminator).
 const LEGACY_WIN_MAX_DIR_PATH: usize = 247;
+/// BSP `sprp` static-prop dictionary entries are fixed 128-byte NUL-terminated strings.
+const BSP_SPRP_MAX_NAME_BYTES: usize = 127;
 const SCALED_PREFIX: &str = "models/rh_scaled/";
 const SLOTS_PREFIX: &str = "models/rh_slots/";
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static NEXT_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScaledExpectations {
+    /// Expected `sprp` instance counts per generated `models/rh_scaled/...mdl` path (normalized).
+    pub models: BTreeMap<String, usize>,
+    /// Expected pak-relative paths for all generated scaled companion files (normalized).
+    pub pak_entries: Vec<String>,
+}
+
+pub(super) struct PreflightResult {
+    /// Recomputed `has_scaled_static_prop` over the actual staged VMF text (controls `-staticpropformat 11`).
+    pub scaled_static_props: bool,
+    /// Short managed search root under verified system TMP holding the generated scaled
+    /// companions; must stay alive through VBSP, VVIS, VRAD, stand-in drop, and packing.
+    pub search_lease: Option<crate::gameview::Owned>,
+    /// Expected BSP `static_props` counts and pak entries for generated scaled variants.
+    pub expected: ScaledExpectations,
+}
 
 const MISSING_COMPILER_NOTE: &str = "Не найден studiomdl++.exe: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
 const MISSING_VFS_NOTE: &str = "Нет доступа к файлам контента: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
@@ -497,6 +519,113 @@ fn is_our_temp_name(name: &str) -> bool {
     crate::gameview::field(pid, u32::MAX.into()) && crate::gameview::field(seq, u64::MAX.into())
 }
 
+/// Matches only per-build scaled model search directories (`r<pid>-<seq>`).
+fn is_our_search_temp_name(name: &str) -> bool {
+    let Some((pid, seq)) = name.strip_prefix('r').and_then(|r| r.split_once('-')) else {
+        return false;
+    };
+    crate::gameview::field(pid, u32::MAX.into()) && crate::gameview::field(seq, u64::MAX.into())
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p
+    }
+}
+
+fn canonical_plain(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
+/// Roots under which scaled-asset temporary directories must never be created:
+/// the game installation, the real map source directory, and real source/content search folders.
+fn forbidden_temp_roots(setup: &super::Setup, source: &Path, work: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if !setup.game.as_os_str().is_empty() {
+        roots.push(setup.game.clone());
+        if let Some(install) = setup.game.parent().filter(|p| p.parent().is_some()) {
+            roots.push(install.to_path_buf());
+        }
+    }
+    if !source.as_os_str().is_empty() {
+        if let Some(src_dir) = std::path::absolute(source)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            roots.push(src_dir);
+        }
+    }
+    for dir in &setup.search {
+        if !dir.as_os_str().is_empty() && !super::within(dir, work) {
+            roots.push(dir.clone());
+        }
+    }
+    roots
+}
+
+fn is_under_forbidden(candidate: &Path, forbidden_roots: &[PathBuf]) -> bool {
+    let cand_abs = std::path::absolute(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let cand_canon = canonical_plain(&cand_abs);
+    for root in forbidden_roots {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let root_abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let root_canon = canonical_plain(&root_abs);
+        for (c, r) in [
+            (cand_abs.as_path(), root_abs.as_path()),
+            (cand_canon.as_path(), root_canon.as_path()),
+        ] {
+            if r.parent().is_some() {
+                if super::within(c, r) {
+                    return true;
+                }
+            } else if super::parts(c) == super::parts(r) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn verify_temp_base(temp_base: &Path, forbidden_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let temp_base: PathBuf = temp_base.components().collect();
+    if !temp_base.is_absolute()
+        || is_verbatim_path(&temp_base)
+        || temp_base
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || temp_base.to_str().is_none()
+        || !crate::gameview::plain_dir(&temp_base)
+    {
+        crate::wlog!("scaled prop temp base unusable: {}", temp_base.display());
+        return Err("временная папка системы недоступна для компиляции модели".into());
+    }
+    if temp_base.to_string_lossy().contains(',') {
+        crate::wlog!(
+            "scaled prop temp base contains comma incompatible with -insert_search_path: {}",
+            temp_base.display()
+        );
+        return Err("временная папка системы содержит запятую, несовместимую с компилятором карты".into());
+    }
+    if is_under_forbidden(&temp_base, forbidden_roots) {
+        crate::wlog!(
+            "scaled prop temp base points inside game or source directory: {}",
+            temp_base.display()
+        );
+        return Err("временная папка системы указывает внутрь папки игры или исходников карты".into());
+    }
+    Ok(temp_base)
+}
+
 fn ensure_plain_subdir(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     if !crate::gameview::plain_dir(root) {
         return Err(format!("{}: не обычная папка", root.display()));
@@ -534,21 +663,12 @@ fn write_new_plain_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))
-}
-
-fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    if let Err(e) = f.write_all(bytes) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
     }
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    Ok(())
 }
 
 fn read_bounded_disk(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
@@ -690,25 +810,22 @@ fn check_studiomdl_paths(
 
 fn create_studiomdl_temp_dir(
     temp_base: &Path,
+    forbidden_roots: &[PathBuf],
     out_stem_rel: &str,
     qc_filename: &str,
     ref_smd_filename: &str,
     phys_smd_filename: &str,
 ) -> Result<(crate::gameview::Owned, StudioMdlPaths), String> {
-    let temp_base: PathBuf = temp_base.components().collect();
-    if !temp_base.is_absolute()
-        || is_verbatim_path(&temp_base)
-        || temp_base
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        || temp_base.to_str().is_none()
-        || !crate::gameview::plain_dir(&temp_base)
-    {
-        crate::wlog!("scaled prop temp base unusable: {}", temp_base.display());
-        return Err("временная папка системы недоступна для компиляции модели".into());
-    }
+    let temp_base = verify_temp_base(temp_base, forbidden_roots)?;
 
     let parent = temp_base.join(TEMP_PARENT);
+    if is_under_forbidden(&parent, forbidden_roots) {
+        crate::wlog!(
+            "scaled prop temp parent points inside game or source directory: {}",
+            parent.display()
+        );
+        return Err("временная папка системы указывает внутрь папки игры или исходников карты".into());
+    }
     let pid = std::process::id();
     let probe_seq = NEXT_TEMP_SEQ.load(Ordering::Relaxed);
     let probe_job = parent.join(format!("s{pid}-{probe_seq}"));
@@ -776,6 +893,7 @@ fn create_studiomdl_temp_dir(
 #[allow(clippy::too_many_arguments)]
 fn prepare_studiomdl_workspace(
     temp_base: &Path,
+    forbidden_roots: &[PathBuf],
     out_mdl_rel: &str,
     qc_filename: &str,
     ref_smd_filename: &str,
@@ -794,6 +912,7 @@ fn prepare_studiomdl_workspace(
 
     let (job_owned, paths) = create_studiomdl_temp_dir(
         temp_base,
+        forbidden_roots,
         out_stem_rel,
         qc_filename,
         ref_smd_filename,
@@ -833,29 +952,21 @@ fn prepare_studiomdl_workspace(
     Ok((job_owned, paths, out_stem_rel.to_string()))
 }
 
-/// Runs `studiomdl++.exe` in a short, uniquely owned temporary directory under
-/// `std::env::temp_dir()` with local-only `gameinfo.txt`, checks exit status and diagnostics,
+/// Runs `studiomdl++.exe` in a short, uniquely owned temporary directory under the verified
+/// system temp base with local-only `gameinfo.txt`, checks exit status and diagnostics,
 /// reads all four compiled companions, and verifies them strictly against `prepared`.
-fn compile_variant_isolated(
-    st: &Arc<Mutex<JobState>>,
-    studiomdl_exe: &Path,
-    gentle: bool,
-    prepared: &PreparedVariantSource,
-) -> VariantBuildOutcome {
-    let temp_base = std::env::temp_dir();
-    compile_variant_isolated_in(st, studiomdl_exe, &temp_base, gentle, prepared)
-}
-
 fn compile_variant_isolated_in(
     st: &Arc<Mutex<JobState>>,
     studiomdl_exe: &Path,
     temp_base: &Path,
+    forbidden_roots: &[PathBuf],
     gentle: bool,
     prepared: &PreparedVariantSource,
 ) -> VariantBuildOutcome {
     let out_mdl_rel = normalize(&prepared.out_name.game_path);
     let (_job_owned, paths, out_stem_rel) = match prepare_studiomdl_workspace(
         temp_base,
+        forbidden_roots,
         &out_mdl_rel,
         &prepared.qc_filename,
         &prepared.ref_smd_filename,
@@ -1009,7 +1120,8 @@ fn compile_variant_isolated_in(
 fn build_verified_variant(
     st: &Arc<Mutex<JobState>>,
     studiomdl_exe: &Path,
-    work: &Path,
+    temp_base: &Path,
+    forbidden_roots: &[PathBuf],
     gentle: bool,
     frozen: &mut FrozenSource<'_>,
     packed_keys: &BTreeSet<String>,
@@ -1062,35 +1174,235 @@ fn build_verified_variant(
     let Some(out_stem_rel) = out_mdl_rel.strip_suffix(".mdl") else {
         return VariantBuildOutcome::Fallback("некорректное имя выходной модели".into());
     };
-    let stage_root = work.join(STAGED_MODELS_DIR);
+    if !out_mdl_rel.starts_with(SCALED_PREFIX) || !safe_rel(&out_mdl_rel) {
+        return VariantBuildOutcome::Fallback("небезопасный путь выходной модели".into());
+    }
+    if out_mdl_rel.len() > BSP_SPRP_MAX_NAME_BYTES {
+        return VariantBuildOutcome::Fallback("слишком длинное имя выходной модели".into());
+    }
     for ext in [".mdl", ".vvd", ".dx90.vtx", ".phy"] {
         let rel = format!("{out_stem_rel}{ext}");
-        if frozen.exists(&rel) || packed_keys.contains(&rel) || stage_root.join(&rel).exists() {
+        if frozen.exists(&rel) || packed_keys.contains(&rel) {
             return VariantBuildOutcome::Fallback(
                 "путь сгенерированного варианта уже занят".into(),
             );
         }
     }
 
-    compile_variant_isolated(st, studiomdl_exe, gentle, &prepared)
+    compile_variant_isolated_in(st, studiomdl_exe, temp_base, forbidden_roots, gentle, &prepared)
 }
 
-fn stage_variant_files(stage_root: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let mut written: Vec<PathBuf> = Vec::with_capacity(files.len());
-    for (rel, bytes) in files {
-        let norm = normalize(rel);
-        if !norm.starts_with(SCALED_PREFIX) || !safe_rel(&norm) {
-            for p in written {
-                let _ = std::fs::remove_file(p);
+fn check_search_root_path(root: &Path) -> Result<(), String> {
+    if !root.is_absolute() || is_verbatim_path(root) || root.to_str().is_none() {
+        return Err("временная папка системы недоступна для моделей".into());
+    }
+    if root.to_string_lossy().contains(',') {
+        return Err(
+            "временная папка системы содержит запятую, несовместимую с компилятором карты".into(),
+        );
+    }
+    let scaled_dir = root.join("models").join("rh_scaled");
+    for dir in [root, scaled_dir.as_path()] {
+        if dir.to_str().is_none() || native_path_len(dir) > LEGACY_WIN_MAX_DIR_PATH {
+            return Err("слишком длинный путь временной папки для компилятора карты".into());
+        }
+    }
+    Ok(())
+}
+
+fn create_scaled_search_dir(
+    temp_base: &Path,
+    forbidden_roots: &[PathBuf],
+) -> Result<crate::gameview::Owned, String> {
+    let temp_base = verify_temp_base(temp_base, forbidden_roots)?;
+
+    let parent = temp_base.join(SEARCH_TEMP_PARENT);
+    if is_under_forbidden(&parent, forbidden_roots) {
+        crate::wlog!(
+            "scaled prop search parent points inside game or source directory: {}",
+            parent.display()
+        );
+        return Err("временная папка системы указывает внутрь папки игры или исходников карты".into());
+    }
+
+    let pid = std::process::id();
+    let probe_seq = NEXT_SEARCH_SEQ.load(Ordering::Relaxed);
+    let probe_root = parent.join(format!("r{pid}-{probe_seq}"));
+    // Reject overly long temporary paths before creating anything on disk.
+    check_search_root_path(&probe_root)?;
+
+    match std::fs::create_dir(&parent) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            crate::wlog!("scaled prop search parent {}: {e}", parent.display());
+            return Err("временная папка недоступна для записи".into());
+        }
+    }
+    if !crate::gameview::plain_dir(&parent) {
+        crate::wlog!(
+            "scaled prop search parent is not a plain dir: {}",
+            parent.display()
+        );
+        return Err("временная папка недоступна для записи".into());
+    }
+
+    // Sweep only stale directories created by our own scaled-prop search roots.
+    crate::gameview::sweep_named(&parent, SEARCH_TEMP_MARK, is_our_search_temp_name);
+
+    for _ in 0..TEMP_NAME_TRIES {
+        let seq = NEXT_SEARCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("r{pid}-{seq}");
+        let candidate = parent.join(&name);
+        check_search_root_path(&candidate)?;
+        match crate::gameview::Owned::create(&parent, &name, SEARCH_TEMP_MARK) {
+            Ok(owned) => {
+                if !crate::gameview::plain_dir(owned.path()) {
+                    crate::wlog!(
+                        "scaled prop search root is not a plain dir: {}",
+                        owned.path().display()
+                    );
+                    return Err("не удалось создать временную папку моделей".into());
+                }
+                if is_under_forbidden(owned.path(), forbidden_roots) {
+                    crate::wlog!(
+                        "scaled prop search root points inside game or source directory: {}",
+                        owned.path().display()
+                    );
+                    return Err(
+                        "временная папка системы указывает внутрь папки игры или исходников карты"
+                            .into(),
+                    );
+                }
+                return Ok(owned);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                crate::wlog!("scaled prop search root {}: {e}", candidate.display());
+                return Err("не удалось создать временную папку моделей".into());
+            }
+        }
+    }
+
+    Err("не удалось создать временную папку моделей".into())
+}
+
+fn validate_variant_companions(
+    norm_out: &str,
+    files: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if !norm_out.starts_with(SCALED_PREFIX) || !safe_rel(norm_out) {
+        return Err("небезопасный путь выходной модели".into());
+    }
+    if norm_out.len() > BSP_SPRP_MAX_NAME_BYTES {
+        return Err("слишком длинное имя выходной модели".into());
+    }
+    let Some(out_stem) = norm_out.strip_suffix(".mdl") else {
+        return Err("некорректное имя выходной модели".into());
+    };
+    let expected = [
+        format!("{out_stem}.mdl"),
+        format!("{out_stem}.vvd"),
+        format!("{out_stem}.dx90.vtx"),
+        format!("{out_stem}.phy"),
+    ];
+    if files.len() != expected.len() {
+        return Err("компилятор не создал полный набор файлов модели".into());
+    }
+    let mut by_rel: HashMap<String, Vec<u8>> = HashMap::with_capacity(expected.len());
+    for (rel, bytes) in files {
+        let norm = normalize(&rel);
+        if !norm.starts_with(SCALED_PREFIX) || !safe_rel(&norm) {
             return Err(format!("недопустимый путь сгенерированного файла {norm}"));
         }
-        let target = stage_root.join(&norm);
-        if let Err(e) = write_new_bytes(&target, bytes) {
+        if bytes.is_empty() {
+            return Err(format!("пустой сгенерированный файл {norm}"));
+        }
+        if by_rel.insert(norm, bytes).is_some() {
+            return Err("дублирующийся файл сгенерированной модели".into());
+        }
+    }
+    let mut ordered = Vec::with_capacity(expected.len());
+    for rel in expected {
+        let Some(bytes) = by_rel.remove(&rel) else {
+            return Err(format!("отсутствует обязательный файл модели {rel}"));
+        };
+        ordered.push((rel, bytes));
+    }
+    Ok(ordered)
+}
+
+fn check_search_variant_paths(
+    stage_root: &Path,
+    ordered_files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    check_search_root_path(stage_root)?;
+    if !crate::gameview::plain_dir(stage_root) {
+        return Err("временная папка моделей недоступна".into());
+    }
+    for (rel, _) in ordered_files {
+        if !rel.starts_with(SCALED_PREFIX) || !safe_rel(rel) {
+            return Err(format!("недопустимый путь сгенерированного файла {rel}"));
+        }
+        let target = stage_root.join(rel);
+        if !super::within(&target, stage_root)
+            || is_verbatim_path(&target)
+            || target.to_str().is_none()
+        {
+            return Err(format!("недопустимый путь сгенерированного файла {rel}"));
+        }
+        let Some(parent) = target.parent() else {
+            return Err(format!("недопустимый путь сгенерированного файла {rel}"));
+        };
+        if parent.to_str().is_none() || native_path_len(parent) > LEGACY_WIN_MAX_DIR_PATH {
+            return Err("слишком длинный путь временной папки для компилятора карты".into());
+        }
+        if native_path_len(&target) > LEGACY_WIN_MAX_FILE_PATH {
+            return Err("слишком длинный путь файла модели для компилятора карты".into());
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err("путь сгенерированного варианта уже занят".into());
+        }
+    }
+    Ok(())
+}
+
+fn stage_variant_files(
+    stage_root: &Path,
+    ordered_files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    check_search_variant_paths(stage_root, ordered_files)?;
+    let mut written: Vec<PathBuf> = Vec::with_capacity(ordered_files.len());
+    for (rel, bytes) in ordered_files {
+        let Some(rel_parent) = Path::new(rel).parent() else {
             for p in written {
                 let _ = std::fs::remove_file(p);
             }
-            return Err(e);
+            return Err(format!("недопустимый путь сгенерированного файла {rel}"));
+        };
+        let parent_dir = match ensure_plain_subdir(stage_root, rel_parent) {
+            Ok(d) => d,
+            Err(e) => {
+                for p in written {
+                    let _ = std::fs::remove_file(p);
+                }
+                crate::wlog!("scaled prop stage subdir {rel}: {e}");
+                return Err("не удалось подготовить временную папку модели".into());
+            }
+        };
+        let Some(file_name) = Path::new(rel).file_name() else {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("недопустимый путь сгенерированного файла {rel}"));
+        };
+        let target = parent_dir.join(file_name);
+        if let Err(e) = write_new_plain_file(&target, bytes) {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            crate::wlog!("scaled prop stage write {rel}: {e}");
+            return Err("не удалось записать временные файлы модели".into());
         }
         written.push(target);
     }
@@ -1098,16 +1410,19 @@ fn stage_variant_files(stage_root: &Path, files: &[(String, Vec<u8>)]) -> Result
 }
 
 /// Core preflight orchestration, decoupled from the process spawner for deterministic unit testing.
-/// Reads and mutates ONLY `staged_vmf` in `work`. Returns:
+/// Reads and mutates ONLY `staged_vmf` in `work`, staging any generated scaled companions into a
+/// single lazy short search root under verified system TMP. Returns:
 /// - `Ok(None)` when cancelled
-/// - `Ok(Some(has_scaled))` with `has_scaled_static_prop` recomputed from the actual staged VMF text
+/// - `Ok(Some(PreflightResult))` with recomputed `scaled_static_props`, optional search lease,
+///   and expected BSP/pak entries
 /// - `Err(msg)` only if reading/writing the staged VMF itself fails
 #[allow(clippy::too_many_arguments)]
-fn preflight_with_builder<F>(
+fn preflight_with_builder_in<F>(
     st: &Arc<Mutex<JobState>>,
     setup: &mut super::Setup,
-    work: &Path,
     staged_vmf: &Path,
+    temp_base: &Path,
+    forbidden_roots: &[PathBuf],
     own: &super::Snapshot,
     slot_props: &[(u64, Ent)],
     vfs: Option<&Vfs>,
@@ -1115,7 +1430,7 @@ fn preflight_with_builder<F>(
     packed_extra: &mut Vec<(String, Vec<u8>)>,
     has_compiler: bool,
     mut build_one: F,
-) -> Result<Option<bool>, String>
+) -> Result<Option<PreflightResult>, String>
 where
     F: FnMut(usize, &mut FrozenSource<'_>, &BTreeSet<String>, &str, f64) -> VariantBuildOutcome,
 {
@@ -1133,17 +1448,29 @@ where
         .filter_map(|(id, ent)| candidate_of(id, ent).map(|c| (c, ent.clone())))
         .collect();
     if candidates.is_empty() {
-        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+        return Ok(Some(PreflightResult {
+            scaled_static_props: super::has_scaled_static_prop(&staged_text),
+            search_lease: None,
+            expected: ScaledExpectations::default(),
+        }));
     }
     candidates.sort_by_key(|(c, _)| c.id);
 
     let Some(vfs) = vfs else {
         push_note(st, MISSING_VFS_NOTE.to_string());
-        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+        return Ok(Some(PreflightResult {
+            scaled_static_props: super::has_scaled_static_prop(&staged_text),
+            search_lease: None,
+            expected: ScaledExpectations::default(),
+        }));
     };
     if !has_compiler {
         push_note(st, MISSING_COMPILER_NOTE.to_string());
-        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+        return Ok(Some(PreflightResult {
+            scaled_static_props: super::has_scaled_static_prop(&staged_text),
+            search_lease: None,
+            expected: ScaledExpectations::default(),
+        }));
     }
 
     let slot_retargeted_ids: HashSet<u64> = slot_props
@@ -1164,10 +1491,11 @@ where
     let mut dedup: HashMap<(String, u64), Result<String, ()>> = HashMap::new();
     let mut staged_pak: Vec<(String, Vec<u8>)> = Vec::new();
     let mut mutations: Vec<(u64, Ent)> = Vec::new();
+    let mut search_lease: Option<crate::gameview::Owned> = None;
+    let mut search_root_err: Option<String> = None;
     let mut new_variants_built = 0usize;
     let mut next_job_idx = 0usize;
     let mut cap_noted = false;
-    let stage_root = work.join(STAGED_MODELS_DIR);
 
     for (cand, ent) in candidates {
         if cancelled() {
@@ -1259,8 +1587,25 @@ where
             }
             VariantBuildOutcome::Built { model_path, files } => {
                 let norm_out = normalize(&model_path);
-                let any_dup = files.iter().any(|(r, _)| packed_keys.contains(&normalize(r)));
-                if any_dup || !norm_out.starts_with(SCALED_PREFIX) || !safe_rel(&norm_out) {
+                let ordered = match validate_variant_companions(&norm_out, files) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        crate::wlog!("scaled prop invalid companions for {norm_out}: {why}");
+                        push_note(
+                            st,
+                            format!(
+                                "Модель «{}» ({pct}%): масштабированная коллизия не собрана ({why}) — в игре останутся исходные размеры коллизии.",
+                                cand.model
+                            ),
+                        );
+                        dedup.insert(key, Err(()));
+                        continue;
+                    }
+                };
+                if ordered
+                    .iter()
+                    .any(|(r, _)| frozen.exists(r) || packed_keys.contains(r))
+                {
                     push_note(
                         st,
                         format!(
@@ -1271,12 +1616,44 @@ where
                     dedup.insert(key, Err(()));
                     continue;
                 }
-                if let Err(e) = stage_variant_files(&stage_root, &files) {
-                    crate::wlog!("scaled prop stage failed for {norm_out}: {e}");
+                if search_lease.is_none() {
+                    if let Some(why) = &search_root_err {
+                        push_note(
+                            st,
+                            format!(
+                                "Модель «{}» ({pct}%): не удалось подготовить временную папку моделей ({why}) — в игре останутся исходные размеры коллизии.",
+                                cand.model
+                            ),
+                        );
+                        dedup.insert(key, Err(()));
+                        continue;
+                    }
+                    match create_scaled_search_dir(temp_base, forbidden_roots) {
+                        Ok(owned) => {
+                            search_lease = Some(owned);
+                        }
+                        Err(why) => {
+                            crate::wlog!("scaled prop search root failed for {norm_out}: {why}");
+                            push_note(
+                                st,
+                                format!(
+                                    "Модель «{}» ({pct}%): не удалось подготовить временную папку моделей ({why}) — в игре останутся исходные размеры коллизии.",
+                                    cand.model
+                                ),
+                            );
+                            search_root_err = Some(why);
+                            dedup.insert(key, Err(()));
+                            continue;
+                        }
+                    }
+                }
+                let stage_root = search_lease.as_ref().unwrap().path();
+                if let Err(why) = stage_variant_files(stage_root, &ordered) {
+                    crate::wlog!("scaled prop stage failed for {norm_out}: {why}");
                     push_note(
                         st,
                         format!(
-                            "Модель «{}» ({pct}%): не удалось записать временные файлы модели — в игре останутся исходные размеры коллизии.",
+                            "Модель «{}» ({pct}%): не удалось записать временные файлы модели ({why}) — в игре останутся исходные размеры коллизии.",
                             cand.model
                         ),
                     );
@@ -1284,10 +1661,9 @@ where
                     continue;
                 }
 
-                for (rel, bytes) in files {
-                    let nr = normalize(&rel);
-                    if packed_keys.insert(nr.clone()) {
-                        staged_pak.push((nr, bytes));
+                for (rel, bytes) in ordered {
+                    if packed_keys.insert(rel.clone()) {
+                        staged_pak.push((rel, bytes));
                     }
                 }
                 new_variants_built += 1;
@@ -1306,8 +1682,21 @@ where
     }
 
     if mutations.is_empty() {
-        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+        drop(search_lease);
+        return Ok(Some(PreflightResult {
+            scaled_static_props: super::has_scaled_static_prop(&staged_text),
+            search_lease: None,
+            expected: ScaledExpectations::default(),
+        }));
     }
+
+    let mut expected = ScaledExpectations::default();
+    for (_, ent) in &mutations {
+        if let Some(m) = ent.get("model") {
+            *expected.models.entry(normalize(m)).or_insert(0) += 1;
+        }
+    }
+    expected.pak_entries = staged_pak.iter().map(|(rel, _)| rel.clone()).collect();
 
     let mutated_count = mutations.len();
     for (id, ent) in mutations {
@@ -1316,13 +1705,55 @@ where
     let new_text = doc.render();
     std::fs::write(staged_vmf, &new_text).map_err(|e| format!("{}: {e}", staged_vmf.display()))?;
 
-    setup.search.push(stage_root);
+    let search_lease =
+        search_lease.expect("non-empty scaled prop mutations require an active search lease");
+    setup.search.push(search_lease.path().to_path_buf());
     packed_extra.extend(staged_pak);
     st.lock().unwrap().lines.push(format!(
         "Собрана масштабированная коллизия статических моделей: вариантов {new_variants_built}, экземпляров {mutated_count}"
     ));
 
-    Ok(Some(super::has_scaled_static_prop(&new_text)))
+    Ok(Some(PreflightResult {
+        scaled_static_props: super::has_scaled_static_prop(&new_text),
+        search_lease: Some(search_lease),
+        expected,
+    }))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn preflight_with_builder<F>(
+    st: &Arc<Mutex<JobState>>,
+    setup: &mut super::Setup,
+    work: &Path,
+    staged_vmf: &Path,
+    own: &super::Snapshot,
+    slot_props: &[(u64, Ent)],
+    vfs: Option<&Vfs>,
+    held: &BTreeSet<String>,
+    packed_extra: &mut Vec<(String, Vec<u8>)>,
+    has_compiler: bool,
+    build_one: F,
+) -> Result<Option<PreflightResult>, String>
+where
+    F: FnMut(usize, &mut FrozenSource<'_>, &BTreeSet<String>, &str, f64) -> VariantBuildOutcome,
+{
+    let temp_base = std::env::temp_dir();
+    let forbidden_roots = forbidden_temp_roots(setup, staged_vmf, work);
+    preflight_with_builder_in(
+        st,
+        setup,
+        staged_vmf,
+        &temp_base,
+        &forbidden_roots,
+        own,
+        slot_props,
+        vfs,
+        held,
+        packed_extra,
+        has_compiler,
+        build_one,
+    )
 }
 
 /// Product preflight hook run by `plainbuild::begin` strictly after `prepare` and before
@@ -1333,21 +1764,25 @@ pub(super) fn preflight_scaled_static_props(
     setup: &mut super::Setup,
     work: &Path,
     base: &Path,
+    source: &Path,
     gentle: bool,
     own: &super::Snapshot,
     slot_props: &[(u64, Ent)],
     vfs: Option<&Vfs>,
     held: &BTreeSet<String>,
     packed_extra: &mut Vec<(String, Vec<u8>)>,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<PreflightResult>, String> {
     let staged_vmf = base.with_extension("vmf");
     let studiomdl = detect_studiomdl_pp(&setup.tools[0]);
     let has_compiler = studiomdl.is_some();
-    preflight_with_builder(
+    let temp_base = std::env::temp_dir();
+    let forbidden_roots = forbidden_temp_roots(setup, source, work);
+    preflight_with_builder_in(
         st,
         setup,
-        work,
         &staged_vmf,
+        &temp_base,
+        &forbidden_roots,
         own,
         slot_props,
         vfs,
@@ -1359,7 +1794,8 @@ pub(super) fn preflight_scaled_static_props(
             build_verified_variant(
                 st,
                 exe,
-                work,
+                &temp_base,
+                &forbidden_roots,
                 gentle,
                 frozen,
                 packed_keys,
@@ -1550,7 +1986,7 @@ mod tests {
         )];
 
         let mut built_models: Vec<String> = Vec::new();
-        let has_scaled = preflight_with_builder(
+        let res = preflight_with_builder(
             &st,
             &mut setup,
             &work,
@@ -1590,8 +2026,24 @@ mod tests {
             4,
             "four companion files packed exactly once"
         );
-        assert_eq!(setup.search, vec![work.join(STAGED_MODELS_DIR)]);
-        assert!(work.join(STAGED_MODELS_DIR).join("models/rh_scaled/rope_0000000000000000.mdl").is_file());
+        let lease = res
+            .search_lease
+            .as_ref()
+            .expect("search lease created for committed variant");
+        assert_eq!(setup.search, vec![lease.path().to_path_buf()]);
+        assert!(
+            lease
+                .path()
+                .join("models/rh_scaled/rope_0000000000000000.mdl")
+                .is_file()
+        );
+        assert_eq!(
+            res.expected
+                .models
+                .get("models/rh_scaled/rope_0000000000000000.mdl"),
+            Some(&2)
+        );
+        assert_eq!(res.expected.pak_entries.len(), 4);
 
         // Original source VMF bytes completely untouched
         assert_eq!(std::fs::read_to_string(&source_vmf).unwrap(), vmf);
@@ -1619,7 +2071,7 @@ mod tests {
         assert_eq!(e4.get("solid"), Some("6"));
 
         // Because entity #4 stayed unbaked at uniformscale=0.5, has_scaled_static_prop stays true (v11 preserved)
-        assert!(has_scaled);
+        assert!(res.scaled_static_props);
         let notes = &st.lock().unwrap().notes;
         assert!(
             notes.iter().any(|n| {
@@ -1663,7 +2115,7 @@ mod tests {
         let st = Arc::new(Mutex::new(JobState::default()));
         let mut setup = dummy_setup(&work);
         let mut packed = Vec::new();
-        let has_scaled = preflight_with_builder(
+        let res = preflight_with_builder(
             &st,
             &mut setup,
             &work,
@@ -1678,7 +2130,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(has_scaled);
+        assert!(res.scaled_static_props);
+        assert!(res.search_lease.is_none());
+        assert_eq!(res.expected, ScaledExpectations::default());
         assert_eq!(std::fs::read_to_string(&staged_vmf).unwrap(), vmf);
         assert!(setup.search.is_empty() && packed.is_empty());
         assert!(st.lock().unwrap().notes.iter().any(|n| n.contains("studiomdl++.exe") && n.contains("исходные размеры коллизии")));
@@ -1687,7 +2141,7 @@ mod tests {
         let st2 = Arc::new(Mutex::new(JobState::default()));
         let mut setup2 = dummy_setup(&work);
         let mut packed2 = Vec::new();
-        let has_scaled2 = preflight_with_builder(
+        let res2 = preflight_with_builder(
             &st2,
             &mut setup2,
             &work,
@@ -1702,7 +2156,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(has_scaled2);
+        assert!(res2.scaled_static_props);
+        assert!(res2.search_lease.is_none());
+        assert_eq!(res2.expected, ScaledExpectations::default());
         assert_eq!(std::fs::read_to_string(&staged_vmf).unwrap(), vmf);
         assert!(setup2.search.is_empty() && packed2.is_empty());
         assert!(st2.lock().unwrap().notes.iter().any(|n| n.contains("нет .phy") && n.contains("исходные размеры коллизии")));
@@ -1711,7 +2167,7 @@ mod tests {
         let st3 = Arc::new(Mutex::new(JobState::default()));
         let mut setup3 = dummy_setup(&work);
         let mut packed3 = Vec::new();
-        let has_scaled3 = preflight_with_builder(
+        let res3 = preflight_with_builder(
             &st3,
             &mut setup3,
             &work,
@@ -1729,7 +2185,15 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(!has_scaled3, "all scaled static props baked to 1 => v10 format suffices");
+        assert!(!res3.scaled_static_props, "all scaled static props baked to 1 => v10 format suffices");
+        assert!(res3.search_lease.is_some());
+        assert_eq!(
+            res3.expected
+                .models
+                .get("models/rh_scaled/crate_0123456789abcdef.mdl"),
+            Some(&1)
+        );
+        assert_eq!(res3.expected.pak_entries.len(), 4);
         let after = std::fs::read_to_string(&staged_vmf).unwrap();
         assert!(after.contains("\"uniformscale\" \"1\""));
         assert!(after.contains("\"solid\" \"6\""));
@@ -1760,7 +2224,7 @@ mod tests {
         let mut setup = dummy_setup(&work);
         let mut packed = Vec::new();
         let mut calls = 0usize;
-        let has_scaled = preflight_with_builder(
+        let res = preflight_with_builder(
             &st,
             &mut setup,
             &work,
@@ -1782,7 +2246,10 @@ mod tests {
 
         assert_eq!(calls, MAX_NEW_VARIANTS);
         assert_eq!(packed.len(), MAX_NEW_VARIANTS * 4);
-        assert!(has_scaled, "2 entities past cap stayed unbaked at 0.5");
+        assert!(res.scaled_static_props, "2 entities past cap stayed unbaked at 0.5");
+        assert!(res.search_lease.is_some());
+        assert_eq!(res.expected.models.len(), MAX_NEW_VARIANTS);
+        assert_eq!(res.expected.pak_entries.len(), MAX_NEW_VARIANTS * 4);
         let doc = Doc::from_text(staged_vmf.clone(), std::fs::read_to_string(&staged_vmf).unwrap()).unwrap();
         assert_eq!(doc.get(17).unwrap().get("uniformscale"), Some("1"));
         assert_eq!(doc.get(18).unwrap().get("uniformscale"), Some("0.5"));

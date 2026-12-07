@@ -867,7 +867,7 @@ pub fn merge_last(world: &mut World, n: usize, label: &str) {
         }
     }
     let changes = order.into_iter().filter_map(|id| map.remove(&id)).collect();
-    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups });
+    h.undo.push(editor::Group { label: label.to_string(), changes, solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads, cordons: None, shells: Vec::new(), groups, strict_ground_size: false, strict_id: None });
 }
 
 // ------------------------------------------------------------------------------------------ natural look

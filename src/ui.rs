@@ -4574,6 +4574,7 @@ fn ui_system(
         actions.ui_report["mode_tools"] = serde_json::json!(if view.mode == crate::modes::Mode::All { Vec::new() } else { crate::modes::tools(view.mode, simple && !u.mode_more).iter().map(|d| d.id).collect::<Vec<_>>() });
         actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
         actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
+        actions.ui_report["mat_browser"] = serde_json::json!({"open": face_ui.browser, "query": face_ui.query, "total": face_ui.shown_total, "items": face_ui.shown});
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());

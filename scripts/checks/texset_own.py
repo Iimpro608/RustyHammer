@@ -71,6 +71,7 @@ def disp_px(x, y):
 
 SET1 = f'{FILES}/set1'
 SET2 = f'{FILES}/set2'
+SET3 = f'{FILES}/set3'
 wall_diff = png(f'{SET1}/wallset_diff.png', 128, 128, brick)
 wall_nor = png(f'{SET1}/wallset_nor_gl.png', 128, 128, lambda x, y: normal_from_height(x, y, 128, 128, True))
 wall_rough = png(f'{SET1}/wallset_rough.png', 128, 128, rough_grad)
@@ -81,10 +82,13 @@ other_col = png(f'{SET2}/other_Color.png', 128, 128, dirt)
 other_nor = png(f'{SET2}/other_NormalDX.png', 128, 128, lambda x, y: normal_from_height(x, y, 128, 128, False))
 other_rough = png(f'{SET2}/other_Roughness.png', 128, 128, rough_grad)
 
+height_col = png(f'{SET3}/heightonly_diff.png', 128, 128, brick)
+height_disp = png(f'{SET3}/heightonly_disp.png', 128, 128, disp_px)
+
 # Sample points on both upward-facing (g > 128 in GL) and downward-facing (g < 128 in GL) slopes
 SAMPLES = [(24, 4), (96, 28), (48, 60), (80, 96)]
 SET1_REF = [
-    (x, y, normal_from_height(x, y, 128, 128, True)[1], rough_grad(x, y)[0], height_pattern(x, y))
+    (x, y, normal_from_height(x, y, 128, 128, True)[1], rough_grad(x, y)[0], height_pattern(x, y), ao_brick(x, y)[0])
     for (x, y) in SAMPLES
 ]
 SET2_REF = [
@@ -145,6 +149,13 @@ def bgra_pixel(vtf, x, y):
     o = (y * vtf['w'] + x) * 4
     b, g, r, a = vtf['top'][o:o + 4]
     return (r, g, b, a)
+
+
+def bgr_pixel(vtf, x, y):
+    """(r, g, b) at (x, y) from a BGR888 VTF's highest mip."""
+    o = (y * vtf['w'] + x) * 3
+    b, g, r = vtf['top'][o:o + 3]
+    return (r, g, b)
 
 
 # ------------------------------------------------------------------------------------------ editor helpers
@@ -316,12 +327,24 @@ try:
     gl_ok = all(
         abs(bgra_pixel(nor1, x, y)[1] - (255 - sg)) <= 3
         and abs(bgra_pixel(nor1, x, y)[3] - (255 - sr)) <= 3
-        for (x, y, sg, sr, _) in SET1_REF
+        for (x, y, sg, sr, _, _) in SET1_REF
     )
-    check(gl_ok, f'm1 _normal.vtf flipped OpenGL green and gloss alpha: {[(bgra_pixel(nor1, x, y), 255 - sg, 255 - sr) for (x, y, sg, sr, _) in SET1_REF]}')
+    check(gl_ok, f'm1 _normal.vtf flipped OpenGL green and gloss alpha: {[(bgra_pixel(nor1, x, y), 255 - sg, 255 - sr) for (x, y, sg, sr, _, _) in SET1_REF]}')
 
     mrao1_path = f'{mdir}/materials/{m1}_mrao.vtf'
-    check(os.path.isfile(mrao1_path) and parse_vtf(mrao1_path)['mips'] > 1, f'm1 _mrao.vtf exists: {mrao1_path}')
+    mrao1 = parse_vtf(mrao1_path)
+    mrao_ok = (
+        mrao1['format'] == 3
+        and mrao1['w'] <= 512 and mrao1['h'] <= 512
+        and mrao1['mips'] > 1
+        and all(
+            bgr_pixel(mrao1, x, y)[0] == 0
+            and abs(bgr_pixel(mrao1, x, y)[1] - sr) <= 1
+            and abs(bgr_pixel(mrao1, x, y)[2] - sao) <= 1
+            for (x, y, _, sr, _, sao) in SET1_REF
+        )
+    )
+    check(mrao_ok, f'm1 _mrao.vtf uncompressed BGR888 <=512 with exact M/R/AO channels: fmt={mrao1["format"]} {mrao1["w"]}x{mrao1["h"]} mips={mrao1["mips"]}')
     check(not os.path.exists(f'{mdir}/materials/{m1}_height.vtf'), 'no separate _height.vtf is written')
 
     norh1 = parse_vtf(f'{mdir}/materials/{m1}_normalh.vtf')
@@ -332,10 +355,10 @@ try:
         and all(
             abs(bgra_pixel(norh1, x, y)[1] - (255 - sg)) <= 3
             and abs(bgra_pixel(norh1, x, y)[3] - sh) <= 3
-            for (x, y, sg, _, sh) in SET1_REF
+            for (x, y, sg, _, sh, _) in SET1_REF
         )
     )
-    check(nh_ok, f'm1 _normalh.vtf BGRA8888 with flipped green and height alpha: {[(bgra_pixel(norh1, x, y), 255 - sg, sh) for (x, y, sg, _, sh) in SET1_REF]}')
+    check(nh_ok, f'm1 _normalh.vtf BGRA8888 with flipped green and height alpha: {[(bgra_pixel(norh1, x, y), 255 - sg, sh) for (x, y, sg, _, sh, _) in SET1_REF]}')
 
     # Second set (DirectX normal): green channel is NOT flipped
     ed.inp({'move': [640, 400]}, {'drag_file': other_col}, frames=2)
@@ -353,14 +376,59 @@ try:
     pbr2 = open(f'{mdir}/materials/{m2}_pbr.vmt', encoding='utf-8').read()
     check(f'"$bumpmap" "{m2}_normal"' in pbr2 and '$parallax' not in pbr2.lower(), f'm2 _pbr.vmt has no parallax without height map:\n{pbr2}')
 
-    # d) Apply first texture m1 to Block 1 through real input in the material browser
+    # Third set (colour + height only, no normal map): derives _normal.vtf and _normalh.vtf with parallax
+    ed.inp({'move': [640, 400]}, {'drag_file': height_col}, frames=2)
+    ed.inp({'drop': height_col}, frames=8)
+    c3 = until('third set card', lambda: (ed.call(cmd='assets', op='state').get('cards') or [None])[0], 20)
+    s3 = (c3 or {}).get('set') or {}
+    check(s3.get('normal') is None and base_name(s3.get('height')) == 'heightonly_disp.png', f'third set height-only: {s3}')
+    ed.click('card:create', frames=8)
+    m3 = until('third set texture made', lambda: made(ed, 'heightonly'), 90)
+    until('worker idle after m3', lambda: ed.call(cmd='assets', op='state').get('busy') == 0, 30)
+    check(bool(m3), f'third set texture made: {m3}')
+    vmt3 = open(f'{mdir}/materials/{m3}.vmt', encoding='utf-8').read()
+    pbr3 = open(f'{mdir}/materials/{m3}_pbr.vmt', encoding='utf-8').read()
+    nor3 = parse_vtf(f'{mdir}/materials/{m3}_normal.vtf')
+    norh3 = parse_vtf(f'{mdir}/materials/{m3}_normalh.vtf')
+    mrao3 = parse_vtf(f'{mdir}/materials/{m3}_mrao.vtf')
+    check(
+        f'"$bumpmap" "{m3}_normal"' in vmt3
+        and f'"$bumpmap" "{m3}_normalh"' in pbr3
+        and '"$parallax" "1"' in pbr3
+        and nor3['format'] == 3
+        and (nor3['flags'] & 0x80) == 0x80
+        and norh3['format'] == 12
+        and (norh3['flags'] & 0x80) == 0x80
+        and mrao3['format'] == 3
+        and all(abs(bgra_pixel(norh3, x, y)[3] - height_pattern(x, y)) <= 2 for (x, y) in SAMPLES),
+        f'height-only set built derived _normal/_normalh with parallax and BGR888 _mrao:\n{vmt3}\n{pbr3}',
+    )
+
+    # d) Apply first texture m1 to Block 1 through real input in the material browser, checking search hides _pbr
     ed.key('g', frames=6)
     fi = pick_face_center(ed, [0, -160, z0 + 96], [0, 90])
     check(fi.get('selected') == 1, f'Block 1 face picked: {fi}')
     ed.click('face:browse', frames=8)
     ed.wait_rect('mat:search')
-    ed.settle(6)
-    check(f'mat:{m1}_pbr' not in ed.rects() and f'mat:{m2}_pbr' not in ed.rects(), '_pbr companion materials are hidden in the browser')
+    ed.click('mat:search', frames=4)
+    ed.inp({'text': f'{m1}_pbr'}, frames=6)
+    mb_pbr = (ed.call(cmd='ui') or {}).get('mat_browser') or {}
+    check(
+        mb_pbr.get('open') is True
+        and (mb_pbr.get('query') or '').lower() == f'{m1}_pbr'.lower()
+        and mb_pbr.get('total') == 0
+        and f'{m1}_pbr'.lower() not in [x.lower() for x in (mb_pbr.get('items') or [])],
+        f'searching for _pbr companion yields zero browser items: {mb_pbr}',
+    )
+    ed.ctrl('a', frames=4)
+    ed.key('Backspace', frames=4)
+    ed.inp({'text': m1}, frames=6)
+    mb_m1 = (ed.call(cmd='ui') or {}).get('mat_browser') or {}
+    items_m1 = [x.lower() for x in (mb_m1.get('items') or [])]
+    check(
+        m1.lower() in items_m1 and f'{m1}_pbr'.lower() not in items_m1 and f'{m2}_pbr'.lower() not in items_m1,
+        f'searching for {m1} shows {m1} and hides _pbr companions: {mb_m1}',
+    )
     ed.click(f'mat:{m1}', frames=10)
     applied = until('m1 applied to block', lambda: (ed.call(cmd='face', op='info').get('material') or '').lower() == m1.lower(), 15)
     check(bool(applied), f'Block 1 face has {m1}: {ed.call(cmd="face", op="info").get("material")}')

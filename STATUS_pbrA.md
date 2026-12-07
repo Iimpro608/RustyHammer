@@ -2,75 +2,68 @@
 
 ## Сделано
 
-### Распознавание и группировка наборов (`src/content/texset.rs`)
-- Реализованы `MapKind { Color, Normal, Roughness, Ao, Height, Metal, Arm }`, `TexSet`, `TexSet::to_maps()`, `is_normal_gl(path)` и `discover(path: &Path) -> TexSet`.
-- Поддержаны окончания Poly Haven (`_diff`, `_diffuse`, `_col`, `_color`, `_albedo`, `_basecolor`, `_nor_dx`, `_nor_gl`, `_nor`, `_normal`, `_rough`, `_roughness`, `_ao`, `_disp`, `_height`, `_displacement`, `_metal`, `_metallic`, `_metalness`, `_arm`), ambientCG (`_Color`, `_NormalDX`, `_NormalGL`, `_Roughness`, `_AmbientOcclusion`, `_Displacement`, `_Metalness`) и короткие (`_d`, `_n`, `_r`, `_ao`, `_h`, `_m`), регистронезависимо, с разделителями `_`, `-`, пробел и игнорированием токенов разрешения (`1k`/`2k`/`4k`/`8k`) после первого слова имени.
-- При наличии одновременно DX- и GL-нормали выбирается DX; нормаль без пометки считается DirectX, если в имени нет `gl`/`opengl`. Нечитаемые форматы (`.exr`, `.hdr`) отфильтровываются через `import::IMAGE_EXT`.
-- Добавлена функция `collect_cards(images: &[(PathBuf, bool)])`:
-  - при перетаскивании нескольких файлов одного набора создаётся одна карточка;
-  - карты не-цвета, у которых карта цвета есть в перетащенной пачке или лежит рядом в папке, не создают отдельных карточек;
-  - при перетаскивании папки создаётся по одной карточке на каждое базовое имя с картой цвета (одиночные карты не-цвета из папки без цвета пропускаются).
-- Написаны модульные тесты на распознавание форматов, приоритет DX над GL, разделение наборов и группировку файлов/папки в `collect_cards`.
+### Безопасность файлов пользователя и владение частями материала (`src/content/import.rs`, `src/content/mod.rs`)
+- Усилено правило владения частями материала (`owns`, `part_free`, `remake_held`, `owns_pbr_companion`, `is_own_pbr_vmt`):
+  - `<material>_pbr.vmt` считается своим только если он состоит ровно из одного блока `PBR_Brush` с исключительно строковыми ключами из списка `OWN_PBR_KEYS` (`$basetexture`, `$bumpmap`, `$mraotexture`, `$envmap`, `$surfaceprop`, `$parallax`, `$parallaxdepth`, `$parallaxcenter`), а базовый `<material>.vmt` ссылается на него из условного DirectX-блока (`>=DX120`, `==DX120`, `>=DX110` и др., `vmt_dx_fallbacks`); рукописный `_pbr.vmt` никогда не перезаписывается и не удаляется, а попытка создать поверх него набор завершается сообщением о занятом имени;
+  - для `.vtf`-частей упоминание проверяется через разобранные ключи `kv::parse` (`vmt_names_tex`), а не подстрокой по тексту (имя в `//`-комментарии не считается владением);
+  - `.vtf`-часть, на которую ссылается любой другой `.vmt` пака (по любому ключу через `vmt_refs_with`, функция `textures_used_by_other_vmts`), считается общей и никогда не удаляется при пересборке и при удалении материала (`AssetsReq::Remove`).
+- Уточнено правило скрытия компаньона `is_pbr_part(material, read_vmt)`: скрывается только свой `<material>_pbr.vmt`, соответствующий `is_own_pbr_vmt`, на который базовый `<material>.vmt` ссылается из условного DirectX-блока; рукописный `_pbr.vmt` и материал из обычного (не DirectX) `$fallbackmaterial` остаются видимыми в списках (`faces.rs`, `decal.rs`, `library.rs`, `content/mod.rs`).
+- Добавлены модульные тесты в `src/content/import.rs` (`ownership_protects_handwritten_pbr_comment_mentions_and_shared_vtfs`), `src/content/mod.rs` (`group_keeps_handwritten_pbr_visible_and_does_not_claim_loose_anykey_textures`) и `src/faces.rs` (`browser_list_hides_own_pbr_companion_but_keeps_handwritten_pbr`).
 
-### Запись карт набора в VTF (`src/content/vtf.rs`) и чтение (`src/texture.rs`)
-- Добавлены `SET_NORMAL_MAX_SIDE = 1024`, `FMT_BGRA8888 = 12`, `normal_set_side`, `fit_to`, `encode_normal_map`, `encode_normal_with_alpha`, `encode_data`.
-- `encode_normal_map` и `encode_normal_with_alpha` переворачивают зелёный канал для OpenGL-нормалей (`g = 255 - g`), перенормализуют каждый пиксель после масштабирования и на каждом mip-уровне, пишут `BGR888` (`FLAG_NORMAL`) без альфы и `BGRA8888` (`FLAG_NORMAL | FLAG_EIGHTBITALPHA`) с маской блеска или высоты в альфе; размер — степень двойки не больше 1024 и без увеличения сверх исходной картинки.
-- `encode_data` упаковывает карту `_mrao.vtf` в `DXT1` с полной цепочкой mip-уровней.
-- Проверено, что `src/texture.rs` декодирует `Bgra8888`, `Bgr888`, `Dxt1` и `Dxt5`.
+### Безопасность импорта перетащенных `.vmt` (`src/content/import.rs`)
+- В `plan()` (`find_material_rec` и ветка `"vmt"`) добавлена проверка конфликтов (`dep_conflict`) и допустимости путей (`unsafe_vmt_path`, `unsafe_vmt_deps`, `crate::vfs::safe_rel`):
+  - зависимость, найденная по `$fallbackmaterial` или ключам текстур, никогда не перезаписывает существующий файл проекта или игры с другими байтами (прежний файл сохраняется, конфликт попадает в `plan.refused`, рекурсия в конфликтующий `.vmt` не идёт);
+  - пути с `..`, ведущим `/` / `\` или буквой диска отклоняются, не копируются и попадают в `plan.refused`; `push` и `copy_all` дополнительно проверяют `crate::vfs::safe_rel`.
+- Добавлен модульный тест `drop_plan_keeps_existing_project_files_and_refuses_unsafe_dependency_paths`.
 
-### Схема материала для штатной игры и DX12-мода (`src/content/import.rs`, `src/material.rs`)
-- В `src/material.rs` в `dx_test` добавлена обработка оператора `==` (`["<=", ">=", "==", "<", ">"]`), так что блоки `==DX120`, `>=DX120` и `>=DX110` при `DX_LEVEL = 95` возвращают `Some(false)` и отбрасываются редактором, как в штатной игре. Добавлен модульный тест.
-- `surface_keys` в `src/content/import.rs` пишет только штатные ключи `LightmappedGeneric` (`$bumpmap`, `$bumptransform`, `$normalmapalphaenvmapmask`, `$envmap`, `$envmaptint`, без `$mraotexture`).
-- Всё, что относится к моду `shaderapidx12`, собрано в одной функции `dx12_pbr_vmt`: она возвращает (а) блок `">=DX120" { "$fallbackmaterial" "<material>_pbr" }`, который дописывается последним внутри фигурных скобок штатного `.vmt`, и (б) полный текст `<material>_pbr.vmt` на шейдере `PBR_Brush` (`$basetexture`, `$bumpmap`, `$mraotexture`, `$envmap "env_cubemap"`, `$surfaceprop`, а при наличии карты высоты — `$bumpmap "<material>_normalh"`, `$parallax "1"`, `$parallaxdepth "0.03"`, `$parallaxcenter "0.5"`).
-- Блок `>=DX120`, файл `<material>_pbr.vmt` и `_mrao.vtf` создаются только если у набора есть хотя бы карта нормалей, шероховатости, металла или ARM; обычная текстура остаётся побайтово прежней.
-- При наличии карты высоты пишется `<material>_normalh.vtf` (нормаль набора с зелёным каналом DirectX и картой высоты в альфе, `BGRA8888`, те же правила размера, что у нормали). Отдельный файл `<material>_height.vtf` полностью удалён.
-- В `import.rs` обновлены `PART_SUFFIXES` (`_normal`, `_normalh`, `_mrao`, `_pbr`, `_b`), `owns`, `part_free` и очистка устаревших файлов в `remake_held`; добавлены `vmt_fallbacks` и `is_pbr_part(material, read_vmt)`.
-- `look_of_vmt` и `look_of_material` распознают материал из набора по `$fallbackmaterial <material>_pbr` и/или сохранённым исходникам в `sources/<material>.set/`; `vmt_refs_with` пропускает блоки `>=DX120` / `==DX120` / `>=DX110` и ключи материалов (`MAT_KEYS`), чтобы не путать штатные ссылки с DX12-подменой.
-- Написаны модульные тесты на генерацию штатного `.vmt`, `_pbr.vmt` (с картой высоты и без неё), `_normalh.vtf`, `is_pbr_part`, переворот GL-нормали и очистку всех частей при пересборке без набора.
+### Пересборка набора без исходных картинок и перенос исходников (`src/content/import.rs`, `src/content/mod.rs`, `src/content/library.rs`, `src/ui/resources.rs`)
+- В `Card` добавлено поле `set_locked`: если у материала есть свои файлы набора (`has_own_set_files`), но `sources/<material>.set/` отсутствует (пак пришёл с другого компьютера), карточка показывает простое пояснение «Карты поверхности нельзя изменить: их исходных картинок нет на этом компьютере», отключает кнопки выбора/очистки карт, «Объёмная поверхность» и «Блестит», а `AssetsReq::Card` игнорирует изменения карт.
+- При сохранении такой карточки `write_material` через `preserved_set_vmt` сохраняет существующие `_normal.vtf`, `_mrao.vtf`, `_normalh.vtf`, штатные ключи поверхности (`$bumpmap`, `$normalmapalphaenvmapmask`, `$envmap`, `$envmaptint`), блок `>=DX120` и `<material>_pbr.vmt` (обновляя `$surfaceprop` в обоих `.vmt`).
+- В `src/content/library.rs` функция `keep_sources` теперь сравнивает не только базовый `<m>.vtf`, но и все файлы частей из `PART_SUFFIXES` (`_normal.vtf`, `_normalh.vtf`, `_mrao.vtf`, `_b.vtf`, `_pbr.vmt`), чтобы при изменении любой карты в новом паке старые исходники в `.set/` не переносились.
+- Добавлены модульные тесты `remake_without_set_sources_preserves_maps_and_companion_while_updating_surfaceprop` (`import.rs`) и расширен `kept_pictures_follow_only_unchanged_textures` (`library.rs`).
 
-### Скрытие `_pbr.vmt` и учёт всех файлов части материала
-- Во всех списках и счётчиках материалов (`src/faces.rs` — окно «Материалы», `src/decal.rs` — список наклеек, `src/content/mod.rs` `group()` — «Свои текстуры», `src/content/library.rs` `count_into` — счётчик пака) отфильтровываются `.vmt`, оканчивающиеся на `_pbr`, если рядом существует базовый `<base>.vmt`, ссылающийся на них через `$fallbackmaterial`.
-- В `group()` (`src/content/mod.rs`) `_pbr.vmt` и все его `.vtf`-текстуры прикрепляются к записи базового материала (корректное удаление, переименование, копирование и подсчёт использования); обновлены `free_material` и `redraw_material`; при завершении создания материала имя берётся из `job.material`, а не по первому `.vmt` в списке файлов. Добавлен модульный тест на `group()`.
+### Разбор ключей материалов и ссылок на текстуры (`src/content/sendpack.rs`, `src/content/import.rs`, `src/content/mod.rs`)
+- `material_keys` в `src/content/sendpack.rs` переписан с построчного разбора на обход дерева `crate::kv::parse` (с пропуском блока `Proxies`), так что корректно обрабатываются однострочные блоки, ключи не с начала строки и комментарии с кавычками. Расширен тест `water_names_its_other_materials`.
+- В `vmt_refs_with` (`src/content/import.rs`):
+  - имена, начинающиеся с `_`, считаются рендер-таргетами только без `/` и `\` (`_rt_camera`), так что папки вроде `_shared/mask` обрабатываются нормально;
+  - исключены не-текстурные ключи (`$surfaceprop`, `$surfaceprop2`, `$bottommaterial`, `$underwateroverlay`, `$crackmaterial`, `$fallbackmaterial`), компиляторные ключи `%*` (кроме `%tooltexture`) и блок `Proxies`;
+  - условные блоки (включая `>=DX120`) обходятся для всех ссылок на текстуры (для упаковки и обмена ресурсами), при этом редактор в `src/material.rs` по-прежнему игнорирует `>=DX120` / `==DX120` / `>=DX110`.
+- В `group()` (`src/content/mod.rs`) для группировки и удаления к материалу привязываются только текстуры известных ключей (`vmt_refs`) и собственные части `PART_SUFFIXES`, а не случайные текстуры под произвольными ключами (упаковка через `material_files` и `sendpack` продолжает забирать их все).
+- Добавлен модульный тест `vmt_refs_with_allows_underscore_folders_skips_non_texture_keys_and_reads_dx12_known_keys`.
 
-### Упаковка и обмен ресурсами (`src/content/sendpack.rs`, `workshop.rs`, `import.rs`, `addonpack.rs`)
-- `vmt_refs_with(text, exists)` собирает текстуры как по известным ключам `TEX_KEYS`, так и по любым другим ключам, если `materials/<value>.vtf` реально существует.
-- Обход ссылок в `sendpack.rs` (`Walk::material` — упаковка BSP и `sendpack::closure` для «Онлайн»), `content::material_files`, `workshop::material` и `import::plan` переходит по `$fallbackmaterial` (включая запись внутри блока `>=DX120`) к `<material>_pbr.vmt` и забирает все его текстуры (`_mrao.vtf`, `_normalh.vtf` и т.д.).
-- Добавлены модульные тесты в `src/content/sendpack.rs` и `src/content/addonpack.rs` (проверка, что `sendpack::plan`, `sendpack::closure` и `content::material_files` включают все 6 файлов набора и текстуры под произвольным ключом).
+### Формат `_mrao.vtf`, пиковая память и набор «цвет + высота» (`src/content/vtf.rs`, `src/content/import.rs`)
+- `encode_data` в `src/content/vtf.rs` переведён с DXT1 на несжатый `BGR888` (`format = 3`) с полной цепочкой mip-уровней и ограничением стороны `MRAO_MAX_SIDE = 512`, чтобы три независимых канала (металл R, шероховатость G, затенение B) не смешивались блочным сжатием. Добавлен модульный тест `mrao_data_map_is_uncompressed_bgr888_capped_at_512_with_no_channel_bleed`.
+- В `write_material` декодирование карт переведено на пошаговую обработку с немедленным уменьшением до рабочего размера (`fit_color`, `encode_fitted`, `load_fitted`, `load_normal_fitted`): в памяти не держатся одновременно несколько полноразмерных исходников. Добавлен тест `large_set_maps_are_fitted_on_decode_and_mrao_is_capped_at_512`.
+- Поддержан набор «цвет + высота» без отдельной карты нормалей: из карты высоты по `RELIEF_DEFAULT` строится штатная `_normal.vtf` и компаньонная `_normalh.vtf` с картой высоты в альфе (а в `_pbr.vmt` выставляются `$bumpmap <m>_normalh` и `$parallax 1`). Добавлен тест `colour_plus_height_without_normal_derives_normal_and_normalh`.
 
-### Интерфейс карточки, порт управления и локализация (`src/ui/resources.rs`, `src/content/mod.rs`, `assets/lang/en.json`)
-- В `src/content/mod.rs`:
-  - `import()` и `new_card()` автоматически вызывают `texset::collect_cards` / `texset::discover`, группируют перетащенные наборы и папки и не принимают набор карт за кадры анимации.
-  - В `Card` добавлено поле `set_size_note` (проверка несовпадения размеров карт с картой цвета или нестепени двойки) и диалог выбора отдельной карты (`pick_set_map` / `PICKED_MAP`).
-  - В `AssetsReq::Card` добавлены необязательные поля `normal`, `roughness`, `ao`, `height`, `metal`, `arm` (различаются отсутствие поля, очистка через `null`/`""` и установка пути) и `normal_gl`; в `state_json` для карточки добавлен объект `"set"`. Добавлен модульный тест десериализации `AssetsReq::Card`.
+### Распознавание и скорость перетаскивания папок (`src/content/texset.rs`)
+- Токен разрешения (`1k`, `2k`, `4k`, `8k`) теперь извлекается только в конце имени (`rock_diff_1k`) или непосредственно перед токеном вида карты (`brick_1k_diff`), а токен в середине имени (`brick_2k_dark`) остаётся частью базового имени.
+- В `collect_cards` наборы разделяются по ключу `(папка, база, разрешение)`, а подбор карт предпочитает то же разрешение > без токена > другое разрешение (`res_rank`).
+- Добавлен кэш `DirIndex` на папку: перетаскивание папки с десятками файлов читает и сортирует каталог один раз вместо повторного `read_dir` на каждый файл.
+- Добавлены тесты `resolution_token_separates_sets_prefers_same_then_none_then_other_and_keeps_middle_token` и `folder_drop_reads_the_directory_only_once`.
+
+### Интерфейс карточки, браузер материалов, локализация и сквозная проверка (`src/ui/resources.rs`, `src/faces.rs`, `src/ui.rs`, `assets/lang/en.json`, `scripts/checks/texset_own.py`)
 - В `src/ui/resources.rs`:
-  - Для `Use::Wall` добавлена секция «Карты поверхности» (раскрыта по умолчанию, если в наборе есть карты, иначе свёрнута): строки «Неровности», «Шероховатость», «Затенение в щелях», «Высота», «Металл» (при наличии общей ARM-карты её имя с пометкой `(общая)` показано в трёх строках), кнопки «Выбрать…» и «Убрать», переключатель «Свет сверху (OpenGL)» / «Свет снизу (DirectX)» и уведомление о приведении размера.
-  - Все элементы размечены метками (`card:set`, `card:set:<kind>`, `card:set:<kind>:pick`, `card:set:<kind>:clear`, `card:set:gl`, `card:set:dx`, `card:set:size_note`).
-  - Галочка «Объёмная поверхность» отключается с пояснением «Используется карта неровностей из набора», если в наборе есть карта неровностей.
-  - Изменение набора на карточке существующей текстуры учитывается при сравнении `looks` и активирует пересборку.
-- Все 13 новых видимых русских строк добавлены с английскими переводами в `assets/lang/en.json`.
-
-### Сквозная проверка (`scripts/checks/texset_own.py`)
-- Написан сценарий `scripts/checks/texset_own.py`, проверяющий через реальный ввод и порт управления:
-  - генерацию двух синтетических наборов 128×128 (OpenGL с нормалью/шероховатостью/высотой и DirectX с нормалью/AO/металлом), перетаскивание в окно и распознавание в карточке;
-  - очистку карты высоты реальным кликом по `card:set:height:clear`, восстановление через порт управления и создание материала кликом по `card:create`;
-  - проверку штатного `.vmt`, `<material>_pbr.vmt` и разбор заголовков и старшего mip-уровня `.vtf` (переворот зелёного для GL, отсутствие переворота для DX, альфа блеска в `_normal.vtf`, альфа высоты в `_normalh.vtf`, отсутствие `_height.vtf`);
-  - нанесение текстуры на грань через окно «Материалы» с проверкой, что `_pbr` в списке не появляется;
-  - сохранение, переоткрытие карты и проверку восстановления набора на карточке редактирования своей текстуры;
-  - черновую сборку и проверку наличия всех 6 файлов набора в pak-архиве BSP;
-  - создание рукописного материала `anykey.vmt` с произвольным ключом `$sometexture` на `anykey_extra.vtf`, нанесение на второй блок, черновую сборку и проверку попадания `anykey_extra.vtf` в BSP.
+  - галочка «Блестит» отключается (отмечена, с пояснением «Блеск берётся из карт поверхности»), когда в наборе есть шероховатость, металл или общая ARM-карта (`set_locks_shine`);
+  - галочка «Объёмная поверхность» отключается и для набора «цвет + высота» без карты нормалей («Используется карта высоты из набора», `set_locks_relief`);
+  - добавлено отображение заблокированных карт поверхности при отсутствии исходников (`card:set:locked`) и модульный тест `shine_and_relief_locks_match_surface_maps`.
+- В `src/faces.rs` и `src/ui.rs` добавлен отчёт текущего состояния окна «Материалы» (`actions.ui_report["mat_browser"]`: `open`, `query`, `total`, `items`).
+- Все новые видимые русские строки и тексты отказов добавлены с английскими переводами в `assets/lang/en.json`.
+- В `scripts/checks/texset_own.py`:
+  - проверка `_mrao.vtf` обновлена на несжатый `BGR888` (`format == 3`), сторону `<= 512` и точные каналы M/R/AO;
+  - добавлен третий синтетический набор «цвет + высота» без карты нормалей (`heightonly_diff.png` + `heightonly_disp.png`) с проверкой производных `_normal.vtf`, `_normalh.vtf`, `$parallax "1"` и `BGR888` `_mrao.vtf`;
+  - проверка скрытия `_pbr` в браузере материалов переведена на реальный ввод в `mat:search` (`<m1>_pbr` даёт 0 результатов, `<m1>` показывает базовый материал без `_pbr` в `mat_browser`).
 
 ## Решения и причины
-- **Разделение штатного и DX12-материала через `>=DX120` и `$fallbackmaterial`**: штатный `LightmappedGeneric` в Garry's Mod игнорирует блок `>=DX120`, а DX12-мод подменяет материал на `<material>_pbr.vmt` с шейдером `PBR_Brush`. Так одна карта работает у всех игроков без предупреждений в консоли и лишних ключей в штатном `.vmt`.
-- **Высота в альфе `_normalh.vtf` вместо `_height.vtf`**: `PBR_Brush` ожидает карту высоты для `$parallax` в альфа-канале `$bumpmap`, тогда как штатный `_normal.vtf` хранит в альфе маску блеска (`$normalmapalphaenvmapmask 1`). Разделение на `_normal.vtf` (для штатной игры) и `_normalh.vtf` (для `PBR_Brush` при наличии карты высоты) избегает конфликта между блеском и высотой.
-- **Ambient Occlusion в штатном материале**: AO мягко подмешивается в `$basetexture` с силой 50% (`k = 1 - 0.5 * (1 - ao)`), при этом исходник цвета в `sources/` остаётся неизменным, а полная карта AO записывается в канал B файла `_mrao.vtf`.
-- **Скрытие `_pbr.vmt` через `is_pbr_part`**: отбрасывается только файл с окончанием `_pbr`, для которого существует `<base>.vmt` со ссылкой `$fallbackmaterial` на него; чужой самостоятельный материал, случайно названный с `_pbr`, скрыт не будет.
-- **Трёхсостоянная десериализация путей в `AssetsReq::Card`**: пользовательский десериализатор `opt_path` различает пропущенное поле (`None` — не менять), явные `null`/`""` (`Some(None)` — очистить карту) и путь (`Some(Some(path))` — назначить карту), что позволяет менять одну карту без сброса остальных.
-- **Масштабирование и хранение исходников**: `fit_to` использует `FilterType::Triangle` (без выбросов на нормалях и масках); исходники набора хранятся в `sources/<material>.set/` (с пометкой `normal_gl` для OpenGL) по аналогии с `sources/<material>.frames/`.
+- **Несжатый `BGR888` (макс. 512×512) для `_mrao.vtf`**: три независимых скалярных канала в DXT1 ложатся на одну прямую в RGB-пространстве и портят друг друга (например, угол шероховатости 0/255 и AO 0/255 непредставимы одновременно в одном блоке 4×4); 512×512 `BGR888` с mip-уровнями занимает около 1 МБ и точно сохраняет каналы.
+- **Строгий список ключей `OWN_PBR_KEYS` для владения `_pbr.vmt`**: если пользователь дописал в `<m>_pbr.vmt` собственные параметры (например `$emissiontexture`, `$mraoscale`) или использовал другой шейдер, файл считается рукописным — редактор его не скрывает, не перезаписывает и не удаляет.
+- **Сохранение карт при пересборке без исходников**: когда пак пришёл с другого компьютера без `sources/<m>.set/`, пользователю всё равно нужно менять звук шагов, свечение или зернистость, не теряя готовые `.vtf`-карты поверхности и DX12-компаньон.
+- **Токен разрешения только на краю / перед видом карты**: позволяет отличать `brick_1k_diff` от `brick_4k_diff` и при этом не склеивать разные материалы с токеном внутри собственного названия (`brick_2k_dark` и `brick_dark`).
 
 ## Что не покрыто и что делать дальше
-- Смешивание двух слоёв земли (`WorldVertexTransition` / `PBR_Brush` с `$basetexture2`) в наборе карт пока не реализовано (набор работает только для `Use::Wall`).
+- Смешивание двух слоёв земли (`WorldVertexTransition` / `PBR_Brush` с `$basetexture2`) в наборе карт пока не реализовано (набор работает для `Use::Wall`).
 - Предпросмотр шероховатости, металличности и параллакса во вьюпорте редактора (`src/wf.wgsl`) в этот объём не входит.
-- Следующий шаг: собрать проект (`cargo check`), прогнать модульные тесты (`cargo test --release`), выполнить `scripts/checks/texset_own.py` и проверить отображение готовой карты в Garry's Mod.
+- Следующий шаг: собрать проект (`cargo check`), прогнать все модульные тесты (`cargo test --release`) и выполнить `scripts/checks/texset_own.py` (включая масштаб 1.25).
 
 ## Не проверено
 - Сборка (`cargo check`), модульные тесты (`cargo test --release`) и сквозная проверка `scripts/checks/texset_own.py` в этой среде не запускались.

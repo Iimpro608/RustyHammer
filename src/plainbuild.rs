@@ -55,11 +55,152 @@ pub struct Setup {
     pub view: Option<PathBuf>,
     /// The map has the editor's roofs and is small enough to light them without -fast (`ATTICS_MAX`).
     pub attics: bool,
+    /// The staged VMF has at least one `prop_static` with a valid non-unit `uniformscale`.
+    pub scaled_static_props: bool,
 }
 
 /// A part of the editor's roofs in the map's text, however its key and value are spaced.
 fn has_roof_part(text: &str) -> bool {
     text.match_indices("\"rh_part\"").any(|(i, k)| text[i + k.len()..].trim_start_matches([' ', '\t']).starts_with("\"roof"))
+}
+
+const STOCK_STATIC_PROP_SCALE_WARN: &str = "В карте есть статические модели (prop_static) с изменённым масштабом, но стандартный vbsp не сохраняет их размер — в игре они будут в масштабе 100 %. Укажите vbsp++ в «Настройки сборки».";
+const UNSUPPORTED_STATIC_PROP_FORMAT_ERR: &str = "Программа сборки геометрии не поддерживает флаг -staticpropformat 11, который нужен для сохранения масштаба статических моделей (prop_static). Укажите актуальный vbsp++ в «Настройки сборки» или верните статическим моделям масштаб 100 %.";
+
+/// Valid `uniformscale` value that differs from 1.0 (matches `editor::ent_scale` validity).
+fn is_scaled_static_value(raw: &str) -> bool {
+    raw.trim().parse::<f32>().ok().is_some_and(|v| v.is_finite() && v > 0.0 && (v - 1.0).abs() > 1e-4)
+}
+
+/// True when the staged VMF contains at least one `prop_static` with a valid non-unit `uniformscale`.
+fn has_scaled_static_prop(vmf: &str) -> bool {
+    let b = vmf.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_entity = false;
+    let mut pending_word: Option<&str> = None;
+    let mut pending_key: Option<&str> = None;
+    let mut is_static = false;
+    let mut scale: Option<&str> = None;
+
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' => i += 1,
+            b'\r' | b'\n' => {
+                pending_key = None;
+                i += 1;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                while i < b.len() && b[i] != b'"' && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+                let val = &vmf[start..i];
+                if i < b.len() && b[i] == b'"' {
+                    i += 1;
+                }
+                if depth == 0 {
+                    pending_word = Some(val);
+                } else if depth == 1 && in_entity {
+                    if let Some(k) = pending_key.take() {
+                        if k.eq_ignore_ascii_case("classname") {
+                            is_static = val.eq_ignore_ascii_case("prop_static");
+                        } else if k.eq_ignore_ascii_case("uniformscale") {
+                            scale = Some(val);
+                        }
+                    } else {
+                        pending_key = Some(val);
+                    }
+                }
+            }
+            b'{' => {
+                if depth == 0 {
+                    in_entity = pending_word.take().is_some_and(|w| w.eq_ignore_ascii_case("entity"));
+                    is_static = false;
+                    scale = None;
+                    pending_key = None;
+                } else if depth == 1 {
+                    pending_key = None;
+                }
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 1 {
+                    if in_entity && is_static && scale.is_some_and(is_scaled_static_value) {
+                        return true;
+                    }
+                    in_entity = false;
+                    is_static = false;
+                    scale = None;
+                    pending_key = None;
+                    pending_word = None;
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b'"') {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                        break;
+                    }
+                    i += 1;
+                }
+                let word = &vmf[start..i];
+                if depth == 0 {
+                    pending_word = Some(word);
+                } else if depth == 1 && in_entity {
+                    pending_key = None;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when a compiler output line specifically rejects `-staticpropformat`.
+fn is_static_prop_format_error(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    (l.contains("staticpropformat") || l.contains("static prop format"))
+        && (l.contains("unknown")
+            || l.contains("unrecognized")
+            || l.contains("invalid")
+            || l.contains("unsupported")
+            || l.contains("error")
+            || l.contains("bad")
+            || l.contains("not supported")
+            || l.contains("must be")
+            || l.contains("expected")
+            || l.contains("usage")
+            || l.contains("failed"))
+}
+
+/// True when a compiler output line reports an unknown/invalid command-line option or usage text.
+fn is_cli_option_error(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    l.contains("unknown option") || l.contains("unrecognized option") || l.contains("invalid option") || l.contains("unknown command line") || l.contains("usage:")
+}
+
+/// When a `vbsp++` build requested static prop format 11, verify the compiled `sprp` lump did not silently
+/// fall back to an older unscaled format.
+fn check_static_prop_format(bsp: &Path) -> Option<String> {
+    let parsed = crate::bsp::Bsp::read(bsp).ok()?;
+    let props = parsed.static_props()?;
+    if props.count > 0 && (props.version < 11 || (props.version == 11 && props.stride < 80)) {
+        return Some(format!(
+            "Программа сборки геометрии не сохранила масштаб статических моделей (prop_static): записан формат версии {} вместо 11. Укажите актуальный vbsp++ в «Настройки сборки» или верните статическим моделям масштаб 100 %.",
+            props.version
+        ));
+    }
+    None
 }
 
 /// Brushes up to which a quick build with the editor's roofs lights without -fast. That costs vrad some 2.3 times
@@ -268,7 +409,7 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false, scaled_static_props: false })
 }
 
 /// The open map's project and what a build would use.
@@ -292,6 +433,10 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
         a.push("-insert_search_path".into());
         a.push(setup.search.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
     }
+    if stage == 0 && pp && setup.scaled_static_props {
+        a.push("-staticpropformat".into());
+        a.push("11".into());
+    }
     match (stage, mode) {
         (1, "draft" | "area") => a.push("-fast".into()),
         // no -noextra: Garry's Mod's own vrad without supersampling leaves the last luxel row and column of every
@@ -314,10 +459,29 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
 
 /// vbsp alone on `vmf`, the BSP and vbsp.log beside it: for check builds that only need the geometry lumps.
 pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String> {
+    let mut setup = setup.clone();
+    let text = std::fs::read_to_string(vmf).map_err(|e| format!("{}: {e}", vmf.display()))?;
+    setup.scaled_static_props = has_scaled_static_prop(&text);
     let base = vmf.with_extension("");
     let st = Arc::new(Mutex::new(JobState::default()));
     let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
-    run(&st, "vbsp", &setup.tools[0], &args(setup, 0, "draft", &base, false), &log, false)
+    let requested_v11 = setup.scaled_static_props && is_pp(&setup.tools[0]);
+    let (code, lines) = run(&st, "vbsp", &setup.tools[0], &args(&setup, 0, "draft", &base, false), &log, false)?;
+    if requested_v11 {
+        let bsp = base.with_extension("bsp");
+        let leaked = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+        if (code != 0 || !bsp.is_file()) && !leaked {
+            let e = explain_with_format("vbsp", &lines, &base, &setup.tie_key, true);
+            if e["ru"].as_str() == Some(UNSUPPORTED_STATIC_PROP_FORMAT_ERR) {
+                return Err(UNSUPPORTED_STATIC_PROP_FORMAT_ERR.to_string());
+            }
+        } else if code == 0 && !leaked && bsp.is_file() {
+            if let Some(ru) = check_static_prop_format(&bsp) {
+                return Err(ru);
+            }
+        }
+    }
+    Ok((code, lines))
 }
 
 /// What vbsp alone said about a copy of the map: whether it is sealed.
@@ -353,7 +517,7 @@ const HOLE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 /// Neither the output folder nor the last build is touched.
 pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
     let Some((_, s)) = current(world) else { return Err("карта не открыта".into()) };
-    let setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
+    let mut setup = s.map_err(|m| m.iter().map(|m| m.ru.clone()).collect::<Vec<_>>().join(" "))?;
     let source = world.resource::<Editor>().doc.path.clone();
     let text = world.resource::<Editor>().doc.render();
     let sky_room = crate::sky3d::room_box(world);
@@ -367,6 +531,8 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
             let t0 = Instant::now();
             let r = (|| -> Result<HoleTest, String> {
                 let (text, _) = seal_under(&source, text)?;
+                setup.scaled_static_props = has_scaled_static_prop(&text);
+                let requested_v11 = setup.scaled_static_props && is_pp(&setup.tools[0]);
                 let base = work.join(&setup.name);
                 std::fs::write(base.with_extension("vmf"), &text).map_err(|e| format!("{}: {e}", base.display()))?;
                 let log = work.join("vbsp.log");
@@ -397,7 +563,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                 let said = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
                 let lines: Vec<String> = said.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
                 let leak = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
-                let e = explain("vbsp", &lines, &base, &setup.tie_key);
+                let e = explain_with_format("vbsp", &lines, &base, &setup.tie_key, requested_v11);
                 let portal = e["portal"].as_bool().unwrap_or(false);
                 let trail = if leak {
                     let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
@@ -407,7 +573,14 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
                 } else {
                     None
                 };
-                let error = (!leak && (code != 0 || !base.with_extension("bsp").is_file())).then(|| e["ru"].as_str().unwrap_or("").to_string());
+                let bsp = base.with_extension("bsp");
+                let error = if !leak && (code != 0 || !bsp.is_file()) {
+                    Some(e["ru"].as_str().unwrap_or("").to_string())
+                } else if !leak && requested_v11 && bsp.is_file() {
+                    check_static_prop_format(&bsp)
+                } else {
+                    None
+                };
                 Ok(HoleTest {
                     leak,
                     portal,
@@ -427,6 +600,9 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
 }
 
 fn fatal(line: &str) -> bool {
+    if is_static_prop_format_error(line) {
+        return true;
+    }
     let l = line.to_ascii_lowercase();
     (l.contains("leaked") || l.contains("error") || l.contains("exceeded") || l.contains("too many")) && !l.contains("warning") && !l.contains("culling") && !l.contains("deleted.")
 }
@@ -570,7 +746,12 @@ fn leaked_thing(line: &str) -> Option<(String, String)> {
     Some((crate::names::class_ru(&class), class))
 }
 
-fn explain(stage: &str, lines: &[String], _base: &Path, tie: &str) -> Value {
+#[cfg(test)]
+fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
+    explain_with_format(stage, lines, base, tie, false)
+}
+
+fn explain_with_format(stage: &str, lines: &[String], _base: &Path, tie: &str, requested_v11: bool) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
     let mut e = json!({"stage": stage, "line": first});
     if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
@@ -603,12 +784,26 @@ fn explain(stage: &str, lines: &[String], _base: &Path, tie: &str) -> Value {
         e["ru"] = json!(format!(
             "Программа сборки из игры не принимает небо «{sky}». Укажите vbsp++ в «Настройки сборки» или выберите другое небо в окне «Мир»."
         ));
+    } else if stage == "vbsp" && (is_static_prop_format_error(&first) || (requested_v11 && lines.iter().any(|l| is_static_prop_format_error(l)))) {
+        if first.is_empty() {
+            if let Some(l) = lines.iter().find(|l| is_static_prop_format_error(l)) {
+                e["line"] = json!(l);
+            }
+        }
+        e["ru"] = json!(UNSUPPORTED_STATIC_PROP_FORMAT_ERR);
     } else if let Some(ru) = say_line(&first, tie) {
         // the first fatal line, the one `line` shows: later errors often follow from it
         if ru.contains("«Лимиты движка»") {
             e["limits"] = json!(true);
         }
         e["ru"] = json!(ru);
+    } else if stage == "vbsp" && requested_v11 && lines.iter().any(|l| is_cli_option_error(l)) {
+        if first.is_empty() {
+            if let Some(l) = lines.iter().find(|l| is_cli_option_error(l)) {
+                e["line"] = json!(l);
+            }
+        }
+        e["ru"] = json!(UNSUPPORTED_STATIC_PROP_FORMAT_ERR);
     } else if first.contains("material") || first.contains("Material") {
         e["ru"] = json!(format!("Нет материала: {first}"));
     } else if !first.is_empty() {
@@ -1980,8 +2175,9 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                 }
             };
             let code = match prepare(&st, &source, text, area, &base) {
-                Ok(false) => -1,
-                Ok(true) => {
+                Ok(None) => -1,
+                Ok(Some(scaled_static_props)) => {
+                    setup.scaled_static_props = scaled_static_props;
                     if let Some(v) = vfs.as_deref() {
                         match crate::content::glow::write_beside(&base, v) {
                             Ok(g) if !g.is_empty() => {
@@ -2024,13 +2220,13 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
-/// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. False when the
-/// build was cancelled meanwhile: nothing is written then.
-fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<(Vec<[f32; 6]>, [f32; 3])>, base: &Path) -> Result<bool, String> {
+/// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. `None` when the
+/// build was cancelled meanwhile: nothing is written then. Otherwise whether the staged VMF has scaled static props.
+fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<(Vec<[f32; 6]>, [f32; 3])>, base: &Path) -> Result<Option<bool>, String> {
     // no compiler runs yet, so a cancel is only this flag
     let cancelled = || st.lock().unwrap().cancelled;
     if cancelled() {
-        return Ok(false);
+        return Ok(None);
     }
     let (text, lowered) = seal_under(source, crate::shape::strip_records(&text))?;
     let mut text = crate::build::with_light_covers(source, text)?;
@@ -2043,7 +2239,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         s.note = Some((line.to_string(), !matches!(lowered, Under::Lowered(..))));
     }
     if cancelled() {
-        return Ok(false);
+        return Ok(None);
     }
     if let Some((b, spawn)) = area {
         let cut = cut_area(source, text, &b, spawn)?;
@@ -2061,10 +2257,11 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
         }
     }
     if cancelled() {
-        return Ok(false);
+        return Ok(None);
     }
+    let scaled_static_props = has_scaled_static_prop(&text);
     std::fs::write(base.with_extension("vmf"), text).map_err(|e| format!("{}: {e}", base.display()))?;
-    Ok(true)
+    Ok(Some(scaled_static_props))
 }
 
 /// The game's own compilers see only their game folder: when the map brings content of its own (or the project
@@ -2227,6 +2424,11 @@ fn snapshot_files(own: &Snapshot) -> Result<Vec<(String, Vec<u8>)>, String> {
 fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Option<crate::leak::Bounds>, work: &Path, base: &Path, m: &str, gentle: bool, own: &Snapshot, slot_files: &[(String, Vec<u8>)], vfs: Option<&crate::vfs::Vfs>, held: &BTreeSet<String>, target: Option<&Path>, game_root: Option<&Path>, nav_follows: bool) -> i32 {
     let t0 = Instant::now();
     let mut vbsp_lines = Vec::new();
+    if setup.scaled_static_props && !is_pp(&setup.tools[0]) {
+        let mut s = st.lock().unwrap();
+        s.lines.push(format!("внимание: {STOCK_STATIC_PROP_SCALE_WARN}"));
+        s.notes.push(STOCK_STATIC_PROP_SCALE_WARN.to_string());
+    }
     for (k, stage) in ["vbsp", "vvis", "vrad"].iter().enumerate() {
         if st.lock().unwrap().cancelled {
             return -1;
@@ -2237,6 +2439,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
             s.stage_started = Some(Instant::now());
         }
         let t = Instant::now();
+        let requested_v11 = k == 0 && setup.scaled_static_props && is_pp(&setup.tools[0]);
         let a = args(setup, k, m, base, gentle);
         st.lock().unwrap().lines.push(format!("{} {}", setup.tools[k].display(), a.join(" ")));
         let r = run(st, stage, &setup.tools[k], &a, &work.join(format!("{stage}.log")), gentle);
@@ -2254,7 +2457,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 // A leak still writes a map, without visibility.
                 let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
-                    let mut e = explain(stage, &lines, base, &setup.tie_key);
+                    let mut e = explain_with_format(stage, &lines, base, &setup.tie_key, requested_v11);
                     if bad {
                         let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
                         let vmf = std::fs::read_to_string(base.with_extension("vmf")).ok();
@@ -2269,6 +2472,12 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                     }
                     s.error = Some(e);
                     return if code == 0 { 1 } else { code };
+                }
+                if requested_v11 {
+                    if let Some(ru) = check_static_prop_format(&base.with_extension("bsp")) {
+                        s.error = Some(json!({"stage": stage, "ru": ru, "line": ""}));
+                        return 1;
+                    }
                 }
                 // what the compiler threw away and went on: said in words, a few of each
                 let mut said: Vec<String> = Vec::new();
@@ -2999,7 +3208,7 @@ mod tests {
         let base = dir.join("m");
         let st = Arc::new(Mutex::new(JobState::default()));
         st.lock().unwrap().cancelled = true;
-        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), None, &base), Ok(false));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), None, &base), Ok(None));
         assert!(!base.with_extension("vmf").exists());
         // cancelled while the floor is searched: the line about it may come, the copy does not
         let st = Arc::new(Mutex::new(JobState::default()));
@@ -3007,13 +3216,13 @@ mod tests {
         let h = std::thread::spawn(move || prepare(&s2, Path::new("m.vmf"), t, Some((vec![[-512.0, -512.0, -512.0, 512.0, 512.0, 512.0]], [0.0, 0.0, 64.0])), &dir.join("m")));
         st.lock().unwrap().cancelled = true;
         let r = h.join().unwrap();
-        assert!(r == Ok(false) || r == Ok(true), "{r:?}");
-        if r == Ok(false) {
+        assert!(r == Ok(None) || r == Ok(Some(false)), "{r:?}");
+        if r == Ok(None) {
             assert!(!base.with_extension("vmf").exists());
         }
         // not cancelled: the copy is written, the floor line is on the window, the area counts are under their names
         let st = Arc::new(Mutex::new(JobState::default()));
-        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some((vec![[-512.0, -512.0, -512.0, 512.0, 512.0, 512.0]], [0.0, 0.0, 64.0])), &base), Ok(true));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), dug(), Some((vec![[-512.0, -512.0, -512.0, 512.0, 512.0, 512.0]], [0.0, 0.0, 64.0])), &base), Ok(Some(false)));
         assert!(base.with_extension("vmf").exists());
         let s = st.lock().unwrap();
         assert!(s.note.as_ref().is_some_and(|(n, warn)| n.contains("опущено") && !warn), "{:?}", s.note);
@@ -3922,6 +4131,7 @@ mod tests {
             tie_key: String::new(),
             view: Some(PathBuf::from("C:/out/.rh_build/1/.rh_game")),
             attics: false,
+            scaled_static_props: false,
         };
         let game_of = |k: usize| {
             let a = args(&setup, k, "draft", Path::new("C:/out/.rh_build/1/a"), false);
@@ -3946,6 +4156,7 @@ mod tests {
             tie_key: String::new(),
             view: None,
             attics: false,
+            scaled_static_props: false,
         };
         let fast = |s: &Setup, mode: &str| args(s, 2, mode, Path::new("C:/b"), false).contains(&"-fast".to_string());
         assert!(fast(&setup, "draft") && fast(&setup, "area") && !fast(&setup, "full"));
@@ -4140,5 +4351,143 @@ mod tests {
         assert_eq!(said("Error loading studio model STATIC \"models/rh/gma/crate.mdl\"!", false), None);
         assert_eq!(said("Error loading studio model STATIC \"models/nowhere/x.mdl\"!", true), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaled_static_props_flag_placement_and_default_retention() {
+        let mut setup = Setup {
+            game: PathBuf::from("C:/game/garrysmod"),
+            tools: ["C:/tpp/vbsp++.exe", "C:/tpp/vvis++.exe", "C:/tpp/vrad++.exe"].map(PathBuf::from),
+            search: vec![PathBuf::from("C:/maps/a/content")],
+            skipped: vec![],
+            out: PathBuf::from("C:/out"),
+            name: "a".into(),
+            tie_key: String::new(),
+            view: None,
+            attics: false,
+            scaled_static_props: false,
+        };
+        let base = Path::new("C:/out/.rh_build/1/a");
+        // default unscaled maps omit -staticpropformat on every stage
+        for stage in 0..3 {
+            let a = args(&setup, stage, "draft", base, false);
+            assert!(!a.contains(&"-staticpropformat".to_string()), "stage {stage}: {a:?}");
+        }
+        // scaled static props add -staticpropformat 11 only to vbsp++ before the map path
+        setup.scaled_static_props = true;
+        for mode in ["draft", "area", "full"] {
+            let a = args(&setup, 0, mode, base, false);
+            let pos = a.iter().position(|x| x == "-staticpropformat").expect("flag present");
+            assert_eq!(a.get(pos + 1).map(String::as_str), Some("11"), "{mode}: {a:?}");
+            assert!(pos + 2 < a.len(), "flag must precede map base path: {a:?}");
+            assert_eq!(a.last().map(String::as_str), Some("C:/out/.rh_build/1/a"));
+            assert!(a.contains(&"-insert_search_path".to_string()), "search paths preserved: {a:?}");
+            assert!(!a.contains(&"-csgo".to_string()), "never pass -csgo: {a:?}");
+        }
+        // vvis++ and vrad++ never get -staticpropformat
+        for stage in [1usize, 2] {
+            let a = args(&setup, stage, "draft", base, false);
+            assert!(!a.contains(&"-staticpropformat".to_string()), "stage {stage}: {a:?}");
+        }
+        // stock vbsp.exe never gets the vbsp++-specific flag
+        setup.tools[0] = PathBuf::from("C:/game/bin/vbsp.exe");
+        let stock = args(&setup, 0, "draft", base, false);
+        assert!(!stock.contains(&"-staticpropformat".to_string()), "{stock:?}");
+    }
+
+    #[test]
+    fn staged_vmf_detects_only_valid_non_unit_static_prop_scales() {
+        let prop = |class: &str, extra: &str| {
+            format!("entity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"{class}\"\n\t\"model\" \"models/props_debris/concrete_section128wall002a.mdl\"\n\t\"origin\" \"120 128 64\"\n{extra}}}\n")
+        };
+        assert!(has_scaled_static_prop(&prop("prop_static", "\t\"uniformscale\" \"0.5\"\n")));
+        assert!(has_scaled_static_prop(&prop("PROP_STATIC", "\t\"UniformScale\" \" 1.75 \"\n")));
+        assert!(has_scaled_static_prop("entity { \"classname\" \"prop_static\" \"uniformscale\" \"1.25\" }"));
+        // unit, missing, or invalid values keep the default format
+        for bad in ["", "\t\"uniformscale\" \"1\"\n", "\t\"uniformscale\" \"1.0\"\n", "\t\"uniformscale\" \"1.0000\"\n", "\t\"uniformscale\" \"0\"\n", "\t\"uniformscale\" \"-0.5\"\n", "\t\"uniformscale\" \"NaN\"\n", "\t\"uniformscale\" \"inf\"\n", "\t\"uniformscale\" \"abc\"\n", "\t\"modelscale\" \"2\"\n"] {
+            assert!(!has_scaled_static_prop(&prop("prop_static", bad)), "unexpected true for {bad:?}");
+        }
+        // dynamically scaled props never change the static lump format
+        assert!(!has_scaled_static_prop(&prop("prop_dynamic", "\t\"modelscale\" \"2\"\n")));
+        assert!(!has_scaled_static_prop(&prop("prop_physics", "\t\"modelscale\" \"1.5\"\n")));
+        assert!(!has_scaled_static_prop(&prop("prop_dynamic", "\t\"uniformscale\" \"2\"\n")));
+        // last duplicate key wins
+        assert!(!has_scaled_static_prop(&prop("prop_static", "\t\"uniformscale\" \"2\"\n\t\"uniformscale\" \"1\"\n")));
+        assert!(has_scaled_static_prop(&prop("prop_static", "\t\"uniformscale\" \"1\"\n\t\"uniformscale\" \"2\"\n")));
+        // comments and nested subblocks are ignored
+        assert!(!has_scaled_static_prop("// \"classname\" \"prop_static\"\n// \"uniformscale\" \"2\"\n"));
+        assert!(!has_scaled_static_prop(&prop("prop_static", "\teditor\n\t{\n\t\t\"uniformscale\" \"2\"\n\t}\n")));
+
+        // area builds decide strictly from the staged cut VMF
+        let dir = std::env::temp_dir().join(format!("pb_scale_area_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let map_with_far = with_kv(&no_ground(), "prop_static", "3000 0 64", &[("model", "models/props_debris/concrete_section128wall002a.mdl"), ("uniformscale", "1.75")], &[]);
+        assert!(has_scaled_static_prop(&map_with_far));
+        assert_eq!(prepare(&st, Path::new("m.vmf"), map_with_far, Some((vec![AREA], [0.0, 0.0, 64.0])), &dir.join("far")), Ok(Some(false)));
+        let map_with_near = with_kv(&no_ground(), "prop_static", "64 0 64", &[("model", "models/props_debris/concrete_section128wall002a.mdl"), ("uniformscale", "0.5")], &[]);
+        assert_eq!(prepare(&st, Path::new("m.vmf"), map_with_near, Some((vec![AREA], [0.0, 0.0, 64.0])), &dir.join("near")), Ok(Some(true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn older_or_unsupported_compiler_fails_clearly_for_static_prop_scale() {
+        let e = explain_with_format("vbsp", &["Unknown option \"-staticpropformat\"".into()], Path::new("C:/none/x"), "", true);
+        assert_eq!(e["ru"].as_str(), Some(UNSUPPORTED_STATIC_PROP_FORMAT_ERR));
+        assert_eq!(e["line"].as_str(), Some("Unknown option \"-staticpropformat\""));
+
+        let e = explain_with_format("vbsp", &["usage: vbsp [options] mapfile".into()], Path::new("C:/none/x"), "", true);
+        assert_eq!(e["ru"].as_str(), Some(UNSUPPORTED_STATIC_PROP_FORMAT_ERR));
+
+        // normal leaks are still reported as leaks even when format 11 was requested
+        let e = explain_with_format("vbsp", &["Using static prop format 11".into(), "*** leaked ***".into()], Path::new("C:/none/x"), "", true);
+        assert!(e["ru"].as_str().unwrap().contains("дыра наружу"), "{e}");
+
+        // silently falling back to v10 when v11 was requested is caught from the compiled BSP
+        let write_sprp_bsp = |tag: &str, ver: u16, stride: usize| -> PathBuf {
+            let mut sp = Vec::new();
+            sp.extend_from_slice(&1i32.to_le_bytes());
+            let mut name = [0u8; 128];
+            name[..12].copy_from_slice(b"models/a.mdl");
+            sp.extend_from_slice(&name);
+            sp.extend_from_slice(&0i32.to_le_bytes());
+            sp.extend_from_slice(&1i32.to_le_bytes());
+            let mut rec = vec![0u8; stride];
+            if stride >= 80 {
+                rec[76..80].copy_from_slice(&0.5f32.to_le_bytes());
+            }
+            sp.extend_from_slice(&rec);
+
+            let mut b = vec![0u8; 8 + 16 * 64 + 4];
+            b[0..4].copy_from_slice(b"VBSP");
+            b[4..8].copy_from_slice(&20i32.to_le_bytes());
+            let dir_at = b.len();
+            let mut gl = Vec::new();
+            gl.extend_from_slice(&1i32.to_le_bytes());
+            let mut id = *b"sprp";
+            id.reverse();
+            gl.extend_from_slice(&id);
+            gl.extend_from_slice(&0u16.to_le_bytes());
+            gl.extend_from_slice(&ver.to_le_bytes());
+            let data_off = dir_at + gl.len() + 8;
+            gl.extend_from_slice(&(data_off as i32).to_le_bytes());
+            gl.extend_from_slice(&(sp.len() as i32).to_le_bytes());
+            gl.extend_from_slice(&sp);
+            let o = 8 + 16 * 35;
+            b[o..o + 4].copy_from_slice(&(dir_at as i32).to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&(gl.len() as i32).to_le_bytes());
+            b.extend_from_slice(&gl);
+            let p = std::env::temp_dir().join(format!("pb_sprp_{tag}_{}.bsp", std::process::id()));
+            std::fs::write(&p, b).unwrap();
+            p
+        };
+        let v10 = write_sprp_bsp("v10", 10, 72);
+        let v11 = write_sprp_bsp("v11", 11, 80);
+        let err = check_static_prop_format(&v10).expect("v10 must fail when v11 was requested");
+        assert!(err.contains("версии 10 вместо 11"), "{err}");
+        assert_eq!(check_static_prop_format(&v11), None);
+        let _ = std::fs::remove_file(v10);
+        let _ = std::fs::remove_file(v11);
     }
 }

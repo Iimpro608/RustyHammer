@@ -88,7 +88,7 @@ fn drive(world: &mut World) {
         if admin && c.role == Role::Owner {
             w.admin.get_or_insert_with(Admin::default);
         }
-        if !matches!(c.phase, Phase::Live | Phase::NoMap) {
+        if !matches!(c.phase, Phase::Live | Phase::NoMap) || c.away() {
             w.connected = false;
             return;
         }

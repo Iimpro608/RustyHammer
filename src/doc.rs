@@ -479,6 +479,17 @@ impl NetState {
     }
 }
 
+/// Shared-editing state preserved across parking and reloading an Online map tab.
+#[derive(Clone, Debug, Default)]
+pub struct NetDocState {
+    pub lease: Option<(u64, u64)>,
+    pub lease_next: Option<(u64, u64)>,
+    pub next_id: u64,
+    pub asides: BTreeMap<String, String>,
+    pub extras: BTreeMap<u64, String>,
+    pub net: Option<BTreeMap<NetKey, NetState>>,
+}
+
 /// Size and modification time of a file.
 pub type Stamp = (u64, std::time::SystemTime);
 
@@ -924,6 +935,28 @@ impl Doc {
     /// Above every id in the map or made since: where the server starts giving ranges.
     pub fn id_floor(&self) -> u64 {
         self.next_id
+    }
+
+    /// Shared-editing state kept alongside the document when its tab is parked and reloaded later.
+    pub fn save_net_doc_state(&self) -> NetDocState {
+        NetDocState {
+            lease: self.lease,
+            lease_next: self.lease_next,
+            next_id: self.next_id,
+            asides: self.asides.clone(),
+            extras: self.extras.clone(),
+            net: self.net.clone(),
+        }
+    }
+
+    /// Restores shared-editing state onto a freshly reloaded document of the same parked session.
+    pub fn restore_net_doc_state(&mut self, s: NetDocState) {
+        self.lease = s.lease;
+        self.lease_next = s.lease_next;
+        self.next_id = self.next_id.max(s.next_id);
+        self.asides = s.asides;
+        self.extras = s.extras;
+        self.net = Some(s.net.unwrap_or_default());
     }
 
     /// Starts or stops keeping before-states for shared editing.

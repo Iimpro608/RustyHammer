@@ -2726,6 +2726,15 @@ fn close_requests(mut ev: MessageReader<WindowCloseRequested>, mut ui: ResMut<Ui
     }
 }
 
+/// Prompts to save or discard unsaved work on the active local map before exiting the editor.
+pub(crate) fn ask_exit(world: &mut World) {
+    if let Some(mut ui) = world.get_resource_mut::<UiState>() {
+        ui.confirm_exit = true;
+    } else if let Some(mut s) = world.get_resource_mut::<crate::app::Session>() {
+        s.confirm = Some(crate::app::After::Quit);
+    }
+}
+
 fn light_color(e: &Ent) -> Color {
     let v: Vec<f32> = e.get("_light").unwrap_or("255 220 150").split_whitespace().filter_map(|x| x.parse().ok()).collect();
     if v.len() >= 3 { Color::srgb_u8(v[0].clamp(0.0, 255.0) as u8, v[1].clamp(0.0, 255.0) as u8, v[2].clamp(0.0, 255.0) as u8) } else { Color::srgb(1.0, 0.86, 0.6) }

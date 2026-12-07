@@ -104,6 +104,7 @@ def env(who):
         'WF_EDIT_BASE': base + '/base', 'WF_AUTOSAVE_DIR': base + '/autosave', 'WF_EDIT_DIR': base + '/edit', 'WF_OUT_DIR': base + '/out',
         'WF_OWNER_EDITS': base + '/owner_edits.json', 'WF_SETTINGS': base + '/settings.json', 'WF_PREFS': base + '/prefs.json',
         'LOCALAPPDATA': base + '/lad', 'WF_DATA_DIR': base + '/data', 'WF_MAPS_DIR': W + '/maps', 'WF_BACKUP_DIR': base + '/backups',
+        'WF_CLIPBOARD_TEXT_FILE': W + '/clipboard.txt', 'WF_CLIPBOARD_FILE': W + '/no_picture.png',
         'PYTHONIOENCODING': 'utf-8',
         # a room started from an editor listens on this machine only, on a port of the checks' own
         'WF_COLLAB_BIND': '127.0.0.1', 'WF_COLLAB_PORT': str(SERVE.start + 10),

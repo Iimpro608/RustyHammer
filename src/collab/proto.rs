@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::doc::{NetKey, NetState};
 
-/// Bumped whenever a message changes meaning; both sides must have the same.
-pub const PROTO: u32 = 4;
+/// Bumped whenever a message changes meaning; both sides must have the same. 5: ground strokes as the numbers
+/// they changed (`NetKey::Ground`).
+pub const PROTO: u32 = 5;
 /// Port the editor offers unless told another; far from the game's 27015/27016.
 pub const DEFAULT_PORT: u16 = 41414;
 /// Before the room code is checked.

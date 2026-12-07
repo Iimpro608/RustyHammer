@@ -9295,6 +9295,21 @@
 "файл {} уже есть в проекте с другим содержимым — оставлен прежний": "file {0} already exists in the project with different contents — kept the existing one",
 "файл {} уже есть в игре — у своего должно быть другое имя": "file {0} already exists in the game — your own file needs a different name",
 "недопустимый путь «{}» в материале": "invalid path “{0}” in the material",
-"недопустимый путь: {}": "invalid path: {0}"
+"недопустимый путь: {}": "invalid path: {0}",
+"Рельеф {}": "Terrain {0}",
+"У хозяина комнаты Rusty Hammer старее вашего ({}): он не принимает новые виды правок, например рельеф. Чтобы не испортить общую карту, подключение остановлено. Нужна версия {} или новее.": "The room host’s Rusty Hammer is older than yours ({0}): it doesn’t accept newer kinds of changes, such as terrain. To keep the shared map safe, the connection was stopped. Version {1} or newer is needed.",
+"Сервер карт старее вашего редактора ({}): он не принимает новые виды правок, например рельеф. Чтобы не испортить общую карту, подключение остановлено. Попросите хозяина сервера обновить его до версии {}.": "The map server is older than your editor ({0}): it doesn’t accept newer kinds of changes, such as terrain. To keep the shared map safe, the connection was stopped. Ask the server owner to update it to version {1}.",
+"рельеф: кусков земли {}": "terrain: {0} {0|piece of ground|pieces of ground}",
+"Рельеф из блоков": "Terrain from blocks",
+"рельеф": "terrain",
+"Этот кусок земли уже передвинули или перестроили": "This piece of ground has already been moved or rebuilt",
+"Этого куска земли уже нет": "This piece of ground is gone",
+"рельеф: в строке {} нет места {}": "terrain: row {0} has no spot {1}",
+"рельеф: блок уже другой (его передвинули или перестроили)": "terrain: the block is different now (it was moved or rebuilt)",
+"рельеф: у блока нет таких сторон или строк": "terrain: the block has no such sides or rows",
+"рельеф: составлен с ошибкой": "terrain: the change is malformed",
+"рельеф: слишком большое изменение": "terrain: the change is too large",
+"рельеф: материал составлен с ошибкой": "terrain: the material is malformed",
+"рельеф: число без значения ({})": "terrain: a number with no value ({0})"
 }
 }

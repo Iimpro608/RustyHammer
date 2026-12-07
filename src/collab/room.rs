@@ -1059,7 +1059,7 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
         let icons = &world.resource::<crate::ui::UiState>().icons;
         let room = &mut *room;
         let host = room.host.as_ref().map(|h| (h.port, h.code.clone()));
-        egui::Window::new(title)
+        let w = egui::Window::new(title)
             .id(egui::Id::new("together_people"))
             .open(&mut open)
             .resizable(false)
@@ -1143,6 +1143,9 @@ fn people_window(world: &mut World, ctx: &egui::Context) {
                     }
                 });
             });
+        if let Some(w) = w {
+            theme::mark(ctx, "together:panel", w.response.rect);
+        }
     });
     let mut r = world.resource_mut::<Room>();
     if !open {

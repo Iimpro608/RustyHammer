@@ -3,6 +3,25 @@
 use crate::kv::{self, Node};
 use crate::vfs::{Vfs, normalize};
 
+/// Where the per-texel reflection mask comes from when `shine > 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShineMask {
+    /// Whole surface reflects evenly.
+    #[default]
+    None,
+    /// Alpha channel of `$bumpmap` (`$normalmapalphaenvmapmask 1` or model `$phong 1`).
+    BumpAlpha,
+    /// Alpha channel of `$basetexture` (`VertexLit*` `$basealphaenvmapmask 1` or `$basemapalphaphongmask 1`).
+    BaseAlpha,
+    /// Inverted alpha (`1 - a`) of `$basetexture` (map surface `$basealphaenvmapmask 1`).
+    BaseAlphaInv,
+    /// Separate `$envmapmask` texture.
+    EnvmapMask,
+}
+
+/// Fixed modest shine used for DX12 PBR shaders whose MRAO map is not loaded by the viewport.
+const PBR_DEFAULT_SHINE: f32 = 0.22;
+
 #[derive(Clone, Debug, Default)]
 pub struct MatDesc {
     pub shader: String,
@@ -21,12 +40,15 @@ pub struct MatDesc {
     pub alpha: f32,
     pub found: bool,
     pub parse_failed: bool,
-    /// `$bumpmap`: a tangent-space normal map (self-shadowed bump maps are left out, they store something else).
+    /// `$bumpmap` / `$normalmap`: a tangent-space normal map (self-shadowed bump maps are left out, they store three light directions, not a normal).
     pub bump: Option<String>,
+    /// Separate `$envmapmask` reflection mask texture.
+    pub envmap_mask: Option<String>,
     /// `$detail` in the plain multiply mode, its `$detailscale` and `$detailblendfactor`.
     pub detail: Option<(String, f32, f32)>,
-    /// `$envmap`: how strongly it reflects, from `$envmaptint`; 0 when it does not.
+    /// `$envmap` or model `$phong`: how strongly it reflects; 0 when it does not.
     pub shine: f32,
+    pub shine_mask: ShineMask,
     /// `$selfillum`: the picture lights itself where its alpha is opaque (all of it without an alpha).
     pub selfillum: bool,
     /// How the base picture moves (TextureScroll, or a LinearRamp turning it through TextureTransform):
@@ -103,49 +125,49 @@ pub(crate) fn parse_color(v: &str) -> Option<[f32; 3]> {
     }
 }
 
-pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
+const IDENT_XF: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+fn parse_transform_matrix(v: &str) -> Option<[f32; 6]> {
+    let num = |s: &str| s.parse::<f32>().ok().filter(|x| x.is_finite());
     let trimmed = v.trim();
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let m: Vec<f32> = inner.split_whitespace().filter_map(|x| x.parse::<f32>().ok()).collect();
-        if m.len() == 16 && m.iter().all(|x| x.is_finite()) {
-            let xf = [m[0], m[1], m[3], m[4], m[5], m[7]];
-            let ident = [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0];
-            if xf.iter().zip(ident).all(|(a, b)| (a - b).abs() < 1e-6) {
-                return None;
-            }
-            return Some(xf);
-        }
+        let m: Vec<f32> = inner.split_whitespace().map(num).collect::<Option<Vec<_>>>()?;
+        return (m.len() == 16).then(|| [m[0], m[1], m[3], m[4], m[5], m[7]]);
     }
     let toks: Vec<&str> = trimmed.split_whitespace().collect();
     let mut center = [0.5f32, 0.5];
     let mut scale = [1.0f32, 1.0];
     let mut rot = 0.0f32;
     let mut tr = [0.0f32, 0.0];
+    let mut any = false;
     let mut i = 0;
-    let num = |s: &str| s.parse::<f32>().ok().filter(|x| x.is_finite());
     while i < toks.len() {
         let k = toks[i].to_ascii_lowercase();
         match k.as_str() {
             "center" if i + 2 < toks.len() => {
                 center = [num(toks[i + 1])?, num(toks[i + 2])?];
+                any = true;
                 i += 3;
             }
             "scale" if i + 2 < toks.len() => {
                 scale = [num(toks[i + 1])?, num(toks[i + 2])?];
+                any = true;
                 i += 3;
             }
             "rotate" if i + 1 < toks.len() => {
                 rot = num(toks[i + 1])?;
+                any = true;
                 i += 2;
             }
             "translate" if i + 2 < toks.len() => {
                 tr = [num(toks[i + 1])?, num(toks[i + 2])?];
+                any = true;
                 i += 3;
             }
             _ => i += 1,
         }
     }
-    if scale == [1.0, 1.0] && rot == 0.0 && tr == [0.0, 0.0] {
+    if !any {
         return None;
     }
     let (s, c) = rot.to_radians().sin_cos();
@@ -155,7 +177,58 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
     let d = c * scale[1];
     let tx = center[0] - (a * center[0] + b * center[1]) + tr[0];
     let ty = center[1] - (cc * center[0] + d * center[1]) + tr[1];
-    Some([a, b, tx, cc, d, ty])
+    let xf = [a, b, tx, cc, d, ty];
+    xf.iter().all(|x| x.is_finite()).then_some(xf)
+}
+
+pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
+    let m = parse_transform_matrix(v)?;
+    if m.iter().zip(IDENT_XF.iter()).all(|(x, y)| (x - y).abs() < 1e-6) {
+        return None;
+    }
+    Some(m)
+}
+
+/// True when `$bumptransform` is set and does not match `$basetexturetransform`.
+fn transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
+    let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(m) = parse_transform_matrix(v) else {
+        return true;
+    };
+    let base = base_xf.unwrap_or(IDENT_XF);
+    m.iter().zip(base.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
+}
+
+/// True when a separate `$envmapmask` transform does not match `$basetexturetransform`.
+/// An omitted `$envmapmasktransform` is identity, so it differs whenever the base has a transform of its own.
+fn mask_transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
+    match val.map(str::trim).filter(|s| !s.is_empty()) {
+        None => base_xf.is_some(),
+        Some(v) => {
+            let Some(m) = parse_transform_matrix(v) else {
+                return true;
+            };
+            let base = base_xf.unwrap_or(IDENT_XF);
+            m.iter().zip(base.iter()).any(|(x, y)| (x - y).abs() > 1e-4)
+        }
+    }
+}
+
+/// True when a frame parameter selects a non-zero frame or an AnimatedTexture proxy animates it.
+fn nonzero_frame(val: Option<&str>, proxies: Option<&Node>, var: &str) -> bool {
+    if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+        if v.parse::<f32>().map_or(true, |f| !f.is_finite() || f != 0.0) {
+            return true;
+        }
+    }
+    proxies.is_some_and(|pr| {
+        pr.children().iter().any(|p| {
+            p.key.eq_ignore_ascii_case("animatedtexture")
+                && p.get("animatedtexturevar").is_some_and(|v| v.trim().eq_ignore_ascii_case(var))
+        })
+    })
 }
 
 /// Reads `materials/<name>.vmt` and follows `patch` includes, resolving DirectX blocks for this hardware.
@@ -335,7 +408,7 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     };
     d.shader = shader;
     d.base = get("$basetexture").filter(|s| !s.is_empty()).map(vtf_path);
-    if d.shader.contains("worldvertextransition") || d.shader.contains("lightmapped_4wayblend") {
+    if d.shader.contains("worldvertextransition") || d.shader.contains("lightmapped_4wayblend") || d.shader == "pbr_brush" {
         d.base2 = get("$basetexture2").filter(|s| !s.is_empty()).map(vtf_path);
     }
     d.xf1 = get("$basetexturetransform").and_then(parse_transform);
@@ -391,9 +464,20 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
         d.tint = [0.78, 0.84, 0.9];
         return d;
     }
-    let lit_surface = d.shader == "lightmappedgeneric" || d.shader.contains("worldvertextransition");
-    if lit_surface && !is_true(get("$ssbump")) {
-        d.bump = get("$bumpmap").filter(|s| !s.trim().is_empty()).map(vtf_path);
+    let wvt = d.shader.contains("worldvertextransition");
+    let lit_brush = d.shader == "lightmappedgeneric" || wvt;
+    let model_shader = d.shader.contains("vertexlit");
+    let pbr_shader = d.shader == "pbr_brush" || d.shader == "pbr_model";
+    let alpha_surface = d.translucent || d.alphatest.is_some();
+    let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    // The viewport samples relief at the base UV and frame 0; drop relief rather than misplace it.
+    let bump_mismatch = transform_differs(get("$bumptransform"), d.xf1) || nonzero_frame(get("$bumpframe"), proxies, "$bumpframe");
+    if (lit_brush || model_shader || pbr_shader) && !is_true(get("$ssbump")) && !bump_mismatch {
+        let bump_key = get("$bumpmap")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| get("$normalmap").filter(|s| !s.trim().is_empty()))
+            .or_else(|| pbr_shader.then(|| get("$normaltexture").filter(|s| !s.trim().is_empty())).flatten());
+        d.bump = bump_key.map(vtf_path);
     }
     // blend mode 0 is the plain «twice the detail» multiply; the others mix in ways the view does not copy
     let mode = get("$detailblendmode").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
@@ -404,10 +488,68 @@ pub fn resolve(vfs: &Vfs, name: &str) -> MatDesc {
     }
     if get("$envmap").is_some_and(|v| !v.trim().is_empty()) {
         let t = get("$envmaptint").and_then(parse_color).unwrap_or([1.0; 3]);
-        d.shine = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
+        let mut s = ((t[0] + t[1] + t[2]) / 3.0).clamp(0.0, 1.0);
+        let mask = if is_true(get("$normalmapalphaenvmapmask")) {
+            if d.bump.is_some() {
+                ShineMask::BumpAlpha
+            } else {
+                // Normal map unavailable or skipped: do not fall back to unmasked whole-surface shine.
+                s = 0.0;
+                ShineMask::None
+            }
+        } else if is_true(get("$basealphaenvmapmask")) {
+            // Blends (WorldVertexTransition) and translucent/alpha-tested surfaces do not take shine from base alpha.
+            // LightmappedGeneric and non-bumped VertexLitGeneric invert base alpha; bumped VertexLitGeneric uses it directly.
+            if wvt || alpha_surface {
+                s = 0.0;
+                ShineMask::None
+            } else if d.shader == "lightmappedgeneric" || (model_shader && d.bump.is_none()) {
+                ShineMask::BaseAlphaInv
+            } else {
+                ShineMask::BaseAlpha
+            }
+        } else if let Some(m) = get("$envmapmask").filter(|v| !v.trim().is_empty()) {
+            let mask_mismatch = mask_transform_differs(get("$envmapmasktransform"), d.xf1)
+                || nonzero_frame(get("$envmapmaskframe"), proxies, "$envmapmaskframe");
+            if mask_mismatch {
+                s = 0.0;
+                ShineMask::None
+            } else {
+                d.envmap_mask = Some(vtf_path(m));
+                ShineMask::EnvmapMask
+            }
+        } else {
+            ShineMask::None
+        };
+        d.shine = s;
+        d.shine_mask = mask;
     }
-    d.selfillum = lit_surface && is_true(get("$selfillum"));
-    let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    if model_shader && is_true(get("$phong")) {
+        // Map Source's $phongboost (default 1) and $phongexponent (default 5) into the shader's 0..0.85 shine range:
+        // boost saturates via boost/(boost+1.5) and exponent scales gloss via ln(exp)/4 clamped to 0.35..1.0.
+        let boost = get("$phongboost").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(1.0).max(0.0);
+        let exp = get("$phongexponent").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(5.0).max(1.0);
+        let phong_shine = (0.7 * (boost / (boost + 1.5)) * (exp.ln() / 4.0).clamp(0.35, 1.0)).clamp(0.0, 0.85);
+        let base_mask = is_true(get("$basemapalphaphongmask"));
+        let mask_ok = if base_mask { !alpha_surface } else { !bump_mismatch };
+        if phong_shine > d.shine && mask_ok {
+            d.shine = phong_shine;
+            d.envmap_mask = None;
+            d.shine_mask = if base_mask {
+                ShineMask::BaseAlpha
+            } else if d.bump.is_some() {
+                ShineMask::BumpAlpha
+            } else {
+                ShineMask::None
+            };
+        }
+    }
+    if pbr_shader && d.shine < PBR_DEFAULT_SHINE {
+        d.shine = PBR_DEFAULT_SHINE;
+        d.envmap_mask = None;
+        d.shine_mask = ShineMask::None;
+    }
+    d.selfillum = lit_brush && is_true(get("$selfillum"));
     d.motion = proxies.and_then(parse_motion);
     d.anim_fps = proxies.and_then(parse_animation);
     d
@@ -566,5 +708,219 @@ mod tests {
         assert_eq!(value(&p, "$fallbackmaterial"), None);
         assert_eq!((dx_test("==DX120"), dx_test(">=DX120"), dx_test(">=DX110")), (Some(false), Some(false), Some(false)));
         assert!(p.iter().all(|n| dx_test(&n.key).is_none()));
+    }
+
+    fn resolve_vmt(vmt: &str) -> MatDesc {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rh_mat_test_{}_{}", std::process::id(), id));
+        let mats = dir.join("materials");
+        std::fs::create_dir_all(&mats).unwrap();
+        std::fs::write(mats.join("sample.vmt"), vmt).unwrap();
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+        let desc = resolve(&vfs, "sample");
+        let _ = std::fs::remove_dir_all(&dir);
+        desc
+    }
+
+    #[test]
+    fn brush_bump_reads_normalmap_synonym_and_skips_ssbump() {
+        let a = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"brick/a\" \"$bumpmap\" \"brick/a_n\" }");
+        assert_eq!(a.bump.as_deref(), Some("materials/brick/a_n.vtf"));
+
+        let b = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"brick/b\" \"$normalmap\" \"brick/b_n\" }");
+        assert_eq!(b.bump.as_deref(), Some("materials/brick/b_n.vtf"));
+
+        let c = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"brick/c\" \"$bumpmap\" \"brick/c_n\" \"$ssbump\" \"1\" }");
+        assert_eq!(c.bump, None);
+    }
+
+    #[test]
+    fn model_shader_reads_bump_and_approximates_phong_shine() {
+        let a = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/a\" \"$bumpmap\" \"models/a_n\" \"$phong\" \"1\" \"$phongboost\" \"2\" \"$phongexponent\" \"30\" }");
+        assert_eq!(a.bump.as_deref(), Some("materials/models/a_n.vtf"));
+        assert!(a.shine > 0.25 && a.shine < 0.6, "shine={}", a.shine);
+        assert_eq!(a.shine_mask, ShineMask::BumpAlpha);
+
+        let b = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/b\" \"$bumpmap\" \"models/b_n\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
+        assert!(b.shine > 0.05);
+        assert_eq!(b.shine_mask, ShineMask::BaseAlpha);
+    }
+
+    #[test]
+    fn envmap_picks_mask_source_per_shader_and_separate_mask() {
+        let whole = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[.6 .6 .6]\" }");
+        assert!((whole.shine - 0.6).abs() < 1e-4);
+        assert_eq!(whole.shine_mask, ShineMask::None);
+
+        let bump_mask = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/b\" \"$bumpmap\" \"t/b_n\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }");
+        assert_eq!(bump_mask.shine_mask, ShineMask::BumpAlpha);
+
+        // Opaque LightmappedGeneric inverts base alpha for $basealphaenvmapmask.
+        let brush_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(brush_base.shine_mask, ShineMask::BaseAlphaInv);
+        assert!(brush_base.shine > 0.9);
+        assert!(!brush_base.translucent && brush_base.alphatest.is_none());
+
+        // WorldVertexTransition does not take shine from base alpha.
+        let wvt_base = resolve_vmt("\"WorldVertexTransition\" { \"$basetexture\" \"t/c\" \"$basetexture2\" \"t/c2\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(wvt_base.shine, 0.0);
+        assert_eq!(wvt_base.shine_mask, ShineMask::None);
+
+        // Translucent and alpha-tested surfaces do not take shine from base alpha (envmap or phong).
+        let trans_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$translucent\" \"1\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(trans_base.shine, 0.0);
+        assert_eq!(trans_base.shine_mask, ShineMask::None);
+
+        let atest_base = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/c\" \"$alphatest\" \"1\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(atest_base.shine, 0.0);
+        assert_eq!(atest_base.shine_mask, ShineMask::None);
+
+        let trans_phong = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$translucent\" \"1\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
+        assert_eq!(trans_phong.shine, 0.0);
+        assert_eq!(trans_phong.shine_mask, ShineMask::None);
+
+        let atest_phong = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$alphatest\" \"1\" \"$phong\" \"1\" \"$basemapalphaphongmask\" \"1\" }");
+        assert_eq!(atest_phong.shine, 0.0);
+        assert_eq!(atest_phong.shine_mask, ShineMask::None);
+
+        // VertexLitGeneric inverts base alpha without a bump map, and uses it directly with a bump map.
+        let model_nobump = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(model_nobump.shine_mask, ShineMask::BaseAlphaInv);
+        assert!(model_nobump.shine > 0.9);
+
+        let model_bumped = resolve_vmt("\"VertexLitGeneric\" { \"$basetexture\" \"models/c\" \"$bumpmap\" \"models/c_n\" \"$envmap\" \"env_cubemap\" \"$basealphaenvmapmask\" \"1\" }");
+        assert_eq!(model_bumped.shine_mask, ShineMask::BaseAlpha);
+        assert!(model_bumped.shine > 0.9);
+
+        let separate = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$envmap\" \"env_cubemap\" \"$envmaptint\" \"[.8 .8 .8]\" \"$envmapmask\" \"t/d_mask\" }");
+        assert!((separate.shine - 0.8).abs() < 1e-4);
+        assert_eq!(separate.shine_mask, ShineMask::EnvmapMask);
+        assert_eq!(separate.envmap_mask.as_deref(), Some("materials/t/d_mask.vtf"));
+
+        // Separate mask with a transformed base and no matching $envmapmasktransform drops shine; matching keeps it.
+        let base_xf_only = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" }");
+        assert_eq!(base_xf_only.shine, 0.0);
+        assert_eq!(base_xf_only.shine_mask, ShineMask::None);
+        assert_eq!(base_xf_only.envmap_mask, None);
+
+        let mask_xf_match = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\" }");
+        assert!(mask_xf_match.shine > 0.9);
+        assert_eq!(mask_xf_match.shine_mask, ShineMask::EnvmapMask);
+        assert_eq!(mask_xf_match.envmap_mask.as_deref(), Some("materials/t/d_mask.vtf"));
+
+        let mask_xf_only = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"center .5 .5 scale 2 2\" }");
+        assert_eq!(mask_xf_only.shine, 0.0);
+        assert_eq!(mask_xf_only.shine_mask, ShineMask::None);
+        assert_eq!(mask_xf_only.envmap_mask, None);
+    }
+
+    #[test]
+    fn mismatched_bump_transform_or_nonzero_bumpframe_disables_bump_and_bump_mask() {
+        // Differing $bumptransform drops bump and $normalmapalphaenvmapmask shine.
+        let diff_xf = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }");
+        assert_eq!(diff_xf.bump, None);
+        assert_eq!(diff_xf.shine, 0.0);
+        assert_eq!(diff_xf.shine_mask, ShineMask::None);
+
+        // Matching $bumptransform and $basetexturetransform keeps bump.
+        let same_xf = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }");
+        assert_eq!(same_xf.bump.as_deref(), Some("materials/t/a_n.vtf"));
+        assert_eq!(same_xf.shine_mask, ShineMask::BumpAlpha);
+
+        // Explicit identity $bumptransform matches absent $basetexturetransform, but differs from scaled base.
+        let ident_ok = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"center .5 .5 scale 1 1 rotate 0 translate 0 0\" }");
+        assert_eq!(ident_ok.bump.as_deref(), Some("materials/t/a_n.vtf"));
+
+        let ident_vs_scaled = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"center .5 .5 scale 1 1 rotate 0 translate 0 0\" }");
+        assert_eq!(ident_vs_scaled.bump, None);
+
+        // Non-zero $bumpframe drops bump and bump-alpha mask; frame 0 keeps it.
+        let frame1 = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumpframe\" \"2\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }");
+        assert_eq!(frame1.bump, None);
+        assert_eq!(frame1.shine, 0.0);
+        assert_eq!(frame1.shine_mask, ShineMask::None);
+
+        let frame0 = resolve_vmt("\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumpframe\" \"0\" }");
+        assert_eq!(frame0.bump.as_deref(), Some("materials/t/a_n.vtf"));
+    }
+
+    #[test]
+    fn matrix_transform_equivalence_and_invalid_matrices_in_bump_and_mask_checks() {
+        assert_eq!(parse_transform_matrix("[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1]"), Some(IDENT_XF));
+        assert_eq!(parse_transform("[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1]"), None);
+        assert_eq!(parse_transform_matrix("[1 0 0]"), None);
+        assert_eq!(parse_transform_matrix("[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 NaN]"), None);
+
+        let kw_vs_mat = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"[2 0 0 -0.5 0 2 0 -0.5 0 0 1 0 0 0 0 1]\" \"$envmap\" \"env_cubemap\" \"$normalmapalphaenvmapmask\" \"1\" }",
+        );
+        assert_eq!(kw_vs_mat.bump.as_deref(), Some("materials/t/a_n.vtf"));
+        assert_eq!(kw_vs_mat.shine_mask, ShineMask::BumpAlpha);
+
+        let mat_vs_kw_mask = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$basetexturetransform\" \"[2 0 0 -0.5 0 2 0 -0.5 0 0 1 0 0 0 0 1]\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"center .5 .5 scale 2 2\" }",
+        );
+        assert!(mat_vs_kw_mask.shine > 0.9);
+        assert_eq!(mat_vs_kw_mask.shine_mask, ShineMask::EnvmapMask);
+        assert_eq!(mat_vs_kw_mask.envmap_mask.as_deref(), Some("materials/t/d_mask.vtf"));
+
+        let ident_mat_ok = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1]\" }",
+        );
+        assert_eq!(ident_mat_ok.bump.as_deref(), Some("materials/t/a_n.vtf"));
+
+        let ident_mat_vs_scaled = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1]\" }",
+        );
+        assert_eq!(ident_mat_vs_scaled.bump, None);
+
+        let bad_bump_mat = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$bumptransform\" \"[1 0 0]\" }",
+        );
+        assert_eq!(bad_bump_mat.bump, None);
+
+        let bad_mask_mat = resolve_vmt(
+            "\"LightmappedGeneric\" { \"$basetexture\" \"t/d\" \"$envmap\" \"env_cubemap\" \"$envmapmask\" \"t/d_mask\" \"$envmapmasktransform\" \"[1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 NaN]\" }",
+        );
+        assert_eq!(bad_mask_mat.shine, 0.0);
+        assert_eq!(bad_mask_mat.shine_mask, ShineMask::None);
+        assert_eq!(bad_mask_mat.envmap_mask, None);
+    }
+
+    #[test]
+    fn pbr_shaders_resolve_as_lit_with_bump_and_modest_shine() {
+        let b = resolve_vmt("\"PBR_Brush\" { \"$basetexture\" \"p/wall\" \"$bumpmap\" \"p/wall_n\" \"$mraotexture\" \"p/wall_mrao\" }");
+        assert!(!is_unlit(&b));
+        assert_eq!(b.bump.as_deref(), Some("materials/p/wall_n.vtf"));
+        assert!((b.shine - PBR_DEFAULT_SHINE).abs() < 1e-4);
+        assert_eq!(b.shine_mask, ShineMask::None);
+
+        let m = resolve_vmt("\"PBR_Model\" { \"$basetexture\" \"p/prop\" \"$normaltexture\" \"p/prop_n\" \"$mraotexture\" \"p/prop_mrao\" }");
+        assert!(!is_unlit(&m));
+        assert_eq!(m.bump.as_deref(), Some("materials/p/prop_n.vtf"));
+        assert!((m.shine - PBR_DEFAULT_SHINE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dx12_conditional_blocks_are_ignored() {
+        assert_eq!(
+            (dx_test("==DX120"), dx_test("==dx120"), dx_test(">=DX120"), dx_test(">=dx120"), dx_test(">=DX110"), dx_test(">=dx110")),
+            (Some(false), Some(false), Some(false), Some(false), Some(false), Some(false))
+        );
+        let vmt = "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"wall/brick\"\n\t\"$bumpmap\" \"wall/brick_normal\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"wall/brick_pbr\"\n\t\t\"$basetexture\" \"wall/brick_alt\"\n\t}\n\t\"==dx120\"\n\t{\n\t\t\"$basetexture\" \"wall/brick_eq120\"\n\t}\n\t\">=dx110\"\n\t{\n\t\t\"$basetexture\" \"wall/brick_ge110\"\n\t}\n}\n";
+        let p = read(vmt);
+        assert_eq!(value(&p, "$basetexture").as_deref(), Some("wall/brick"));
+        assert_eq!(value(&p, "$bumpmap").as_deref(), Some("wall/brick_normal"));
+        assert_eq!(value(&p, "$fallbackmaterial"), None);
+        assert!(p.iter().all(|n| dx_test(&n.key).is_none()));
+        assert_eq!(p.len(), 2);
+
+        let d = resolve_vmt(vmt);
+        assert!(d.found && !d.parse_failed);
+        assert_eq!(d.shader, "lightmappedgeneric");
+        assert_eq!(d.base.as_deref(), Some("materials/wall/brick.vtf"));
+        assert_eq!(d.bump.as_deref(), Some("materials/wall/brick_normal.vtf"));
     }
 }

@@ -20,6 +20,7 @@ const TITLE_MIN: f32 = 72.0;
 #[allow(clippy::too_many_arguments)]
 pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: bool, loading: bool, opening: Option<&Path>, actions: &mut Actions) {
     let list = tabs::list();
+    let online = crate::collab::client::tab_link();
     // many tabs narrow down to fit the window, as in a browser; past the narrowest they scroll
     let room = ui.available_width() - 40.0 - if opening.is_some() { 200.0 } else { 0.0 };
     let title_max = (room / list.len().max(1) as f32 - 46.0).clamp(TITLE_MIN, TITLE_MAX);
@@ -28,9 +29,10 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, t) in list.iter().enumerate() {
                 let on = current.is_some_and(|c| same_path(c, &t.path));
-                let unsaved = if on { dirty } else { t.parked };
+                let link = online.as_ref().filter(|l| same_path(&l.path, &t.path));
+                let unsaved = if link.is_some() { false } else if on { dirty } else { t.parked };
                 let busy = opening.is_some_and(|o| same_path(o, &t.path));
-                tab(ui, set, i, &t.title(), &t.tip(), &t.path, title_max, on, unsaved, busy, loading, actions);
+                tab(ui, set, i, &t.title(), &t.tip(), &t.path, title_max, on, unsaved, link, busy, loading, actions);
             }
             ui.add_space(4.0);
             let r = new_tab_button(ui, set, !loading);
@@ -59,7 +61,21 @@ pub fn show(ui: &mut egui::Ui, set: &IconSet, current: Option<&Path>, dirty: boo
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, full: &str, path: &Path, title_max: f32, on: bool, unsaved: bool, busy: bool, loading: bool, actions: &mut Actions) {
+fn tab(
+    ui: &mut egui::Ui,
+    set: &IconSet,
+    i: usize,
+    title: &str,
+    full: &str,
+    path: &Path,
+    title_max: f32,
+    on: bool,
+    unsaved: bool,
+    link: Option<&crate::collab::client::TabLink>,
+    busy: bool,
+    loading: bool,
+    actions: &mut Actions,
+) {
     let font = FontId::proportional(13.0);
     let color = if on { TEXT } else { TEXT_DIM };
     let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font, color);
@@ -88,6 +104,14 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, full: &str, path
     let dot_rect = Rect::from_center_size(egui::pos2(rect.left() + pad + dot_w / 2.0, rect.center().y), vec2(8.0, 8.0));
     if busy {
         egui::Spinner::new().size(10.0).color(ACCENT).paint_at(ui, dot_rect.expand(1.0));
+    } else if let Some(l) = link {
+        use crate::collab::client::Phase;
+        let col = match l.phase {
+            Phase::Live => egui::Color32::from_rgb(110, 200, 130),
+            Phase::Refused => theme::ERROR,
+            _ => theme::WARN,
+        };
+        p.circle_filled(dot_rect.center(), 3.5, col);
     } else if unsaved && !icons::paint(p, dot_rect, Icon::TabUnsaved, ACCENT, set) {
         p.circle_filled(dot_rect.center(), 3.5, ACCENT);
     }
@@ -105,8 +129,25 @@ fn tab(ui: &mut egui::Ui, set: &IconSet, i: usize, title: &str, full: &str, path
     }
     theme::mark(ui.ctx(), format!("tab:{i}"), rect);
     theme::mark(ui.ctx(), format!("tab_close:{i}"), close_rect);
-    let tip = if unsaved { format!("{full}\nЕсть несохранённые правки") } else { full.to_string() };
-    let close = close.on_hover_text("Закрыть вкладку");
+    let tip = if let Some(l) = link {
+        use crate::collab::client::Phase;
+        let state = match (l.phase, l.away, l.viewer) {
+            (Phase::Live, true, true) => "Онлайн · на связи (зритель) — нажмите, чтобы вернуться",
+            (Phase::Live, true, false) => "Онлайн · на связи — нажмите, чтобы вернуться",
+            (Phase::Live, false, true) => "Онлайн · на связи (зритель)",
+            (Phase::Live, false, false) => "Онлайн · на связи",
+            (Phase::Lost, true, _) => "Онлайн · нет связи — переподключится при возврате",
+            (Phase::Lost, false, _) => "Онлайн · нет связи",
+            (Phase::Refused, _, _) => "Онлайн · соединение отклонено",
+            _ => "Онлайн · подключение…",
+        };
+        format!("{full}\n{state}")
+    } else if unsaved {
+        format!("{full}\nЕсть несохранённые правки")
+    } else {
+        full.to_string()
+    };
+    let close = close.on_hover_text(if link.is_some() { "Выйти из режима «Онлайн»" } else { "Закрыть вкладку" });
     // by file, not by place: a close that lands after another one must not hit the neighbour; nothing while
     // a map is loading
     if loading {

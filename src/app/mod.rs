@@ -400,6 +400,9 @@ fn open(world: &mut World, path: PathBuf, force: bool) -> AppOut {
     if !force && world.get_resource::<Editor>().is_some_and(|e| !recent::same_path(&e.doc.path, &path)) {
         // another map opens in a tab of its own; the unsaved work of this one waits in its tab
         if crate::tabs::can_park(world) {
+            if world.contains_resource::<crate::ui::UiState>() {
+                crate::ui::modebar::let_go(world);
+            }
             crate::tabs::park_for(&path);
         } else if dirty(world) {
             return ask(world, After::Open { path });
@@ -728,9 +731,9 @@ fn drops(mut ev: MessageReader<FileDragAndDrop>, mut s: ResMut<Session>, mut act
 
 /// Notices a finished load: mode, recent list, the view the map was left with, the start screen.
 fn watch_load(world: &mut World) {
-    let (done, at, error) = {
+    let (done, at, error, park_failed) = {
         let l = world.resource::<Loaded>();
-        (l.done, l.at, l.error.clone())
+        (l.done, l.at, l.error.clone(), l.park_failed)
     };
     if world.resource::<Session>().wf_places.is_none() {
         let p = world.resource::<crate::Places>().0.clone();
@@ -742,7 +745,7 @@ fn watch_load(world: &mut World) {
     world.resource_mut::<Session>().seen_load = at;
     if let Some(e) = error {
         crate::tabs::load_failed();
-        let words = files::parse_error_ru(&crate::log::ru(&e));
+        let words = if park_failed { e } else { files::parse_error_ru(&crate::log::ru(&e)) };
         let mut s = world.resource_mut::<Session>();
         s.error = Some(words.clone());
         s.opening = None;
@@ -751,10 +754,18 @@ fn watch_load(world: &mut World) {
         match world.get_resource::<Editor>().map(|e| e.doc.path.clone()) {
             Some(old) => {
                 world.resource_mut::<Session>().error = None;
+                {
+                    let mut l = world.resource_mut::<Loaded>();
+                    l.error = None;
+                    l.park_failed = false;
+                }
                 retarget_autosave(world, &old);
                 // the map that stays may have been left with «не сохранять»: it is edited again, so it is copied again
                 crate::crashcopy::unmute();
-                world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: "Карта не открылась".into(), lines: vec![words], warnings: vec![], error: true });
+                if !park_failed || world.resource::<Actions>().report.is_none() {
+                    let title = if park_failed { "Не удалось переключить вкладку" } else { "Карта не открылась" };
+                    world.resource_mut::<Actions>().report = Some(crate::actions::Report { title: title.into(), lines: vec![words], warnings: vec![], error: true });
+                }
             }
             None => close_map(world),
         }

@@ -441,16 +441,16 @@ fn drive(world: &mut World) {
             let _ = library::set_on(&p.id, false);
         }
     }
-    let (phase, role) = {
+    let (phase, role, away) = {
         let c = world.resource::<Collab>();
-        (c.phase, c.role)
+        (c.phase, c.role, c.away())
     };
-    let live = phase == Phase::Live;
+    let live = phase == Phase::Live && !away;
     if live != world.resource::<Xfer>().live {
         if live {
             connected(world);
         } else {
-            disconnected(world, phase);
+            disconnected(world, phase, away);
         }
     }
     if !live || world.resource::<Xfer>().key.is_none() {
@@ -488,6 +488,7 @@ fn connected(world: &mut World) {
     x.source = source;
     x.out = out.clone();
     // the list came with the welcome, before the map was live: it stands
+    x.redecide = true;
     x.queue.clear();
     x.dl = None;
     x.dl_total = 0;
@@ -514,24 +515,45 @@ fn connected(world: &mut World) {
     }
 }
 
-fn disconnected(world: &mut World, phase: Phase) {
+/// Pauses content transfer immediately when parking the Online tab so server `-alt` packs
+/// do not shadow a local map's own assets.
+pub(crate) fn pause_away(world: &mut World) {
+    if !world.contains_resource::<Xfer>() {
+        return;
+    }
+    let phase = world.resource::<Collab>().phase;
+    disconnected(world, phase, true);
+}
+
+/// Whether the current room/server already registers a shared file at `rel` (case-insensitive game path).
+pub(crate) fn has_shared_path(world: &World, rel: &str) -> bool {
+    let norm = crate::vfs::normalize(rel);
+    world.get_resource::<Xfer>().is_some_and(|x| x.list.contains_key(&norm))
+}
+
+fn disconnected(world: &mut World, phase: Phase, away: bool) {
     let mut x = world.resource_mut::<Xfer>();
     x.live = false;
-    x.listed = false;
+    if !(away && phase == Phase::Live) {
+        x.listed = false;
+    }
     x.up = None;
     x.out = None;
     x.dl = None;
     x.queue.clear();
     x.deciding = None;
     x.scanning = None;
-    // a broken connection comes back on its own: the other files stay on until the session ends
-    if matches!(phase, Phase::Off | Phase::Refused) {
+    // a broken connection comes back on its own: the other files stay on until the session ends;
+    // while away on a local tab the server's `-alt` pack is switched off so it never shadows the local map
+    if away || matches!(phase, Phase::Off | Phase::Refused) {
         if let Some(alt) = x.pack_id(true).filter(|a| library::get(a).is_some_and(|p| p.m.on)) {
             let _ = library::set_on(&alt, false);
         }
+        x.boxed.clear();
+    }
+    if matches!(phase, Phase::Off | Phase::Refused) {
         x.key = None;
         x.list.clear();
-        x.boxed.clear();
     }
 }
 
@@ -1151,6 +1173,7 @@ fn list_window(world: &mut World, ctx: &egui::Context) {
         let c = world.resource::<Collab>();
         c.mode == Mode::Accounts && c.role == proto::Role::Owner
     };
+    let away = world.resource::<Collab>().away();
     let (rows, live): (Vec<ContentEntry>, bool) = {
         let x = world.resource::<Xfer>();
         (x.list.values().cloned().collect(), x.live)
@@ -1166,7 +1189,9 @@ fn list_window(world: &mut World, ctx: &egui::Context) {
     let width = (ctx.content_rect().width() - 60.0).clamp(240.0, 560.0);
     let r = egui::Window::new("Общее содержимое карты").id(egui::Id::new("content_list")).open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).default_width(width).max_width(width).show(ctx, |ui| {
         ui.set_max_width(width);
-        let head = if !live {
+        let head = if away {
+            "Перейдите на онлайн-вкладку, чтобы увидеть общее содержимое карты.".to_string()
+        } else if !live {
             "Подключитесь к серверу или к комнате в меню «Онлайн», чтобы увидеть содержимое карты.".to_string()
         } else if rows.is_empty() {
             "Пока никто не ставил на карту вещей, которых нет в самой игре.".to_string()

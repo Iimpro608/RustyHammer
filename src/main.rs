@@ -224,6 +224,7 @@ pub struct Loaded {
     pub at: Option<Instant>,
     pub load_s: f32,
     pub error: Option<String>,
+    pub park_failed: bool,
 }
 
 #[derive(Component)]
@@ -912,7 +913,7 @@ fn poll_loader(world: &mut World) {
         let l = world.resource::<Loader>();
         (l.started, l.first)
     };
-    let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None };
+    let mut loaded = Loaded { done: true, at: Some(Instant::now()), load_s: started.elapsed().as_secs_f32(), error: None, park_failed: false };
     // access may have ended while the map was loading; the map still open stays the one that can be saved
     if !license::ok() && world.get_resource::<editor::Editor>().is_some() {
         wlog!("загрузка отброшена: нет доступа");
@@ -934,7 +935,27 @@ fn poll_loader(world: &mut World) {
             return;
         }
     };
-    tabs::leaving(world, &scene.doc.path);
+    if let Err(e) = tabs::leaving(world, &scene.doc.path) {
+        wlog!("переключение вкладки отменено: {e}");
+        tabs::load_failed();
+        if let Some(old) = world.get_resource::<editor::Editor>().map(|ed| ed.doc.path.clone()) {
+            world.resource_mut::<Loader>().map = old.display().to_string();
+            if world.contains_resource::<Autosave>() {
+                app::retarget_autosave(world, &old);
+            }
+        }
+        if let Some(mut p) = world.get_resource_mut::<app::project::ProjectState>() {
+            p.pending = None;
+        }
+        if let Some(mut s) = world.get_resource_mut::<app::Session>() {
+            s.opening = None;
+            s.error = None;
+        }
+        loaded.error = Some(e);
+        loaded.park_failed = true;
+        *world.resource_mut::<Loaded>() = loaded;
+        return;
+    }
     let t = Instant::now();
     // the previous map, if any
     let old: Vec<Entity> = world.query_filtered::<Entity, Or<(With<WorldPart>, With<EntRoot>)>>().iter(world).collect();

@@ -1077,6 +1077,22 @@ impl Actions {
         self.job.is_some() || !self.queue.is_empty()
     }
 
+    /// Whether a map-replacing or tab-switching action is already queued.
+    pub(crate) fn has_pending_map_change(&self) -> bool {
+        self.queue.iter().any(|p| {
+            replaces_map(&p.action)
+                || matches!(
+                    &p.action,
+                    Action::Tabs(
+                        crate::tabs::TabsReq::Switch { .. }
+                            | crate::tabs::TabsReq::Next { .. }
+                            | crate::tabs::TabsReq::Close { .. }
+                            | crate::tabs::TabsReq::LessonOver
+                    )
+                )
+        })
+    }
+
     /// Anything that must be polled next frame: a command, a job, a build, a pending quit.
     pub fn working(&self) -> bool {
         self.busy() || self.side.is_some() || self.pic.is_some() || self.pic_req.is_some() || self.quit_at.is_some() || self.build.as_ref().is_some_and(|b| !b.proc.done())
@@ -1587,6 +1603,19 @@ pub(crate) fn replaces_map(a: &Action) -> bool {
     }
 }
 
+/// Actions that open another map in its own tab without forcing the current Online session out.
+fn opens_in_tab(a: &Action) -> bool {
+    use crate::app::{AppReq, DialogKind};
+    match a {
+        Action::NewMap(r) => !r.force,
+        Action::App(r) => matches!(
+            r,
+            AppReq::Open { force: false, .. } | AppReq::DialogResult { kind: DialogKind::Open, path: Some(_) }
+        ),
+        _ => false,
+    }
+}
+
 /// An action run at once, outside the queue: a typed number written before what comes next sees the map.
 pub fn run_now(world: &mut World, action: Action) {
     if let Some(job) = execute(world, Pending { action, reply: None, from_view: false }) {
@@ -1640,8 +1669,13 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
     if matches!(&action, Action::App(crate::app::AppReq::OpenShared { .. })) {
         if !client::is_shared_copy(world, &action) { return None; }
     } else if crate::collab::active(world) && replaces_map(&action) {
-        finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
-        return None;
+        if !(opens_in_tab(&action) && crate::tabs::can_park(world)) {
+            if p.from_view && matches!(&action, Action::App(crate::app::AppReq::Close { .. })) {
+                crate::collab::room::ask_leave_or_stop(world);
+            }
+            finish(world, p, Err("Чтобы сменить карту, выберите в меню «Онлайн» пункт «Закрыть комнату…» или «Отключиться…».".into()));
+            return None;
+        }
     }
     if let Some(text) = crate::drop::refuses(world, &action) {
         crate::ui::modebar::say(world, text.clone(), None);
@@ -1850,7 +1884,14 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
         // a shared map is written by its server
         Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
         Action::Collab(r) => crate::collab::client::request(world, r),
-        Action::Save { path: None } if crate::app::is_plain(world) => crate::app::save_plain(world),
+        Action::Save { path: None } if crate::app::is_plain(world) => {
+            let r = crate::app::save_plain(world);
+            let quit = std::mem::take(&mut world.resource_mut::<Actions>().quit_after_save);
+            if r.is_ok() && quit {
+                world.resource_mut::<Actions>().push(Action::Quit);
+            }
+            r
+        }
         Action::Save { path } => match save(world, path) {
             Ok(Some((written, proc, forget))) => {
                 return Some(Job::Script { pending: p, proc, kind: ScriptKind::Save { written, forget } });
@@ -3470,8 +3511,13 @@ pub fn run_actions(world: &mut World) {
             crate::ui::typing::flush(world);
         }
         let Some(front) = world.resource::<Actions>().queue.front().map(|p| p.action.needs_scene()) else { return };
-        let ready = world.resource::<Loaded>().done && world.get_resource::<Editor>().is_some();
-        let failed = world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()));
+        let has_open_map = world.get_resource::<Editor>().is_some() && !world.contains_resource::<crate::app::NoMap>();
+        let ready = world.resource::<Loaded>().done && has_open_map;
+        let failed = if has_open_map {
+            None
+        } else {
+            world.resource::<Loaded>().error.clone().or_else(|| world.contains_resource::<crate::app::NoMap>().then(|| "no map is open".to_string()))
+        };
         if front && !ready && failed.is_none() {
             return;
         }

@@ -1260,7 +1260,7 @@ mod tests {
 
         // A prop holds MODEL_COPY, while nothing holds the canonical material; loose eviction drops canonical only.
         let copy_h = lib.model_mat("props/crate", &mut mats);
-        let old_base_h = mats.get(&copy_h).unwrap().tex1.clone();
+        let old_base_id = mats.get(&copy_h).unwrap().tex1.id();
         lib.drop_loose();
         assert!(!lib.mats.contains_key("props/crate"));
         assert!(lib.mats.contains_key(&format!("props/crate{MODEL_COPY}")));
@@ -1283,10 +1283,15 @@ mod tests {
         assert_eq!(refreshed.params.xf1a.w, 1.0);
         assert_eq!(refreshed.params.extra.x, 1.0);
         assert_ne!(refreshed.tex3.id(), lib.white.id());
-        assert_ne!(refreshed.tex1.id(), old_base_h.id());
+        assert_ne!(refreshed.tex1.id(), old_base_id);
         assert_eq!(images.get(&refreshed.tex1).unwrap().data.as_deref(), Some(want_new_base.as_slice()));
-        // Only our local test variable `old_base_h` keeps the old image alive; the copy dropped its reference.
-        assert!(matches!(&old_base_h, Handle::Strong(a) if Arc::strong_count(a) == 1));
+        assert!(lib.tex.values().chain([&lib.checker, &lib.white]).all(|h| h.id() != old_base_id));
+        for (name, h) in &lib.mats {
+            let m = mats.get(h).unwrap();
+            for image in [&m.tex1, &m.tex2, &m.tex3, &m.tex4, &m.tex5, &m.lightmap] {
+                assert_ne!(image.id(), old_base_id, "{name} still references the old base image");
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1274,7 +1274,11 @@ fn free_material(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     const PARTS: [&str; 6] = ["", "_normal", "_normalh", "_mrao", "_pbr", "_b"];
     let used = |m: &str| {
         let (vmt, vtf) = (format!("materials/{m}.vmt"), format!("materials/{m}.vtf"));
-        vfs.exists(&vmt) || vfs.exists(&vtf) || dir.join(&vmt).exists() || dir.join(&vtf).exists()
+        vfs.exists(&vmt)
+            || vfs.exists(&vtf)
+            || dir.join(&vmt).exists()
+            || dir.join(&vtf).exists()
+            || import::has_kept_sources(dir, m)
     };
     let taken = |m: &str| {
         PARTS.iter().any(|p| used(&format!("{m}{p}")))
@@ -1295,6 +1299,7 @@ fn free_sky(vfs: &Vfs, dir: &Path, own: &str, title: &str) -> String {
     let making = MAKING.lock().unwrap();
     let taken = |m: &str| {
         making.contains(m)
+            || import::has_kept_sources(dir, m)
             || import::SKY_SIDES.iter().any(|s| {
                 ["vmt", "vtf"].iter().any(|e| {
                     let f = format!("materials/{m}{s}.{e}");
@@ -1392,6 +1397,39 @@ pub fn make_water(world: &mut World, look: &ownwater::WaterLook, picture: Option
     Ok(top_name)
 }
 
+/// Recomputes whether an edited texture set is locked from the pack on disk right before saving, overriding
+/// any stale unlocked state cached when the card was opened (both offline and in a shared room).
+fn refresh_save_lock(root: &Path, card: &mut Card, replaces: Option<&str>, job: &mut MaterialJob) {
+    if job.usage != Use::Wall || job.copy.is_some() {
+        return;
+    }
+    let Some(origin) = replaces.or(card.editing.as_deref()) else {
+        return;
+    };
+    if import::set_sources_missing(root, origin) || (card.set_locked && import::has_own_set_files(root, origin)) {
+        card.set_locked = true;
+        card.set = None;
+        job.set = None;
+        job.preserve_from = Some(origin.to_string());
+    }
+}
+
+/// Runs the material save under the pack lock after recomputing the set lock from disk.
+fn save_material_held(
+    root: &Path,
+    extra_roots: &[PathBuf],
+    card: &mut Card,
+    replaces: Option<&str>,
+    job: &mut MaterialJob,
+) -> Result<Vec<String>, String> {
+    refresh_save_lock(root, card, replaces, job);
+    if card.editing.is_some() {
+        import::remake_held_with(root, extra_roots, job)
+    } else {
+        import::make_held(root, job)
+    }
+}
+
 /// Makes the material of the first card on a worker thread.
 fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
@@ -1461,7 +1499,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)),
         copy: None,
         set: card.set.clone().filter(|s| card.usage == Use::Wall && !s.is_empty()),
-        preserve_from: card.set_locked.then(|| replaces.clone().or_else(|| card.editing.clone())).flatten(),
+        preserve_from: None,
     };
     let mut job = job;
     if card.copy_of.is_some() && card.editing.is_some() {
@@ -1491,15 +1529,20 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
         job.copy = Some(import::CopyJob { vmt: Some(recolor::copy_vmt(&shader, &params, &material)), tone: card.tone });
     }
     let root = pack.dir.clone();
-    let extra_roots: Vec<PathBuf> = shared().root.clone().into_iter().collect();
-    let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
+    let mut extra_roots: Vec<PathBuf> = library::mounted().into_iter().map(|(_, _, d)| d).collect();
+    if let Some(proj) = shared().root.clone() {
+        extra_roots.push(proj);
+    }
     crate::bg::spawn(move || {
         // files and their note in pack.json under one hold: two editors saving the same texture never mix them
         let (result, noted) = match library::lock(&root) {
             Ok(_held) => {
-                let result = if card.editing.is_some() { import::remake_held_with(&root, &extra_roots, &job) } else { import::make_held(&root, &job) };
+                let result = save_material_held(&root, &extra_roots, &mut card, replaces.as_deref(), &mut job);
                 let noted = match &result {
-                    Ok(_) => library::note_held(&root, &job.material, note),
+                    Ok(_) => {
+                        let note = library::TexNote { title: card.title.clone(), fit: card.fit && card.usage == Use::Wall, look: Some(look_of_card(&card)) };
+                        library::note_held(&root, &job.material, note)
+                    }
                     Err(_) => Ok(()),
                 };
                 (result, noted)
@@ -3182,6 +3225,166 @@ mod tests {
         assert!(!proj.join("materials/walls/a.vmt").exists());
         assert_eq!(std::fs::read(proj.join("materials/walls/b_mrao.vtf")).unwrap(), b"shared_mrao");
         assert_eq!(std::fs::read(proj.join("materials/walls/proxy_shared.vtf")).unwrap(), b"shared_proxy");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_recomputes_lock_from_disk_when_slots_txt_removed_after_card_opened() {
+        let dir = std::env::temp_dir().join(format!("rh_live_lock_save_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let col = dir.join("col.png");
+        let nor = dir.join("nor.png");
+        let hgt = dir.join("hgt.png");
+        let ao = dir.join("ao.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 180, 160, 255])).save(&col).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 255, 255])).save(&nor).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([100, 100, 100, 255])).save(&hgt).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 20, 20, 255])).save(&ao).unwrap();
+
+        let init = MaterialJob {
+            image: col,
+            material: "mytex_t/live_lock".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "rock".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: Some(crate::content::import::TexMaps {
+                normal: Some(nor),
+                height: Some(hgt),
+                ao: Some(ao),
+                ..Default::default()
+            }),
+            preserve_from: None,
+        };
+        crate::content::import::make_material(&dir, &init).unwrap();
+        assert!(!crate::content::import::set_sources_missing(&dir, "mytex_t/live_lock"));
+
+        // Card opened while set was unlocked: caches set_locked = false and the old source map paths
+        let open_image = crate::content::import::remake_source(&dir, "mytex_t/live_lock").unwrap();
+        let open_set = crate::content::import::kept_set(&dir, "mytex_t/live_lock");
+        let make_card = |editing: Option<String>| Card {
+            id: 1,
+            image: open_image.clone(),
+            title: "live lock".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "brick".into(),
+            fit: false,
+            clear: Clear::None,
+            glow: false,
+            relief: false,
+            depth: crate::content::vtf::RELIEF_DEFAULT,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            size: Some((16, 16)),
+            alpha: false,
+            error: None,
+            editing,
+            copy_of: None,
+            tone: crate::content::recolor::Tone::default(),
+            note: None,
+            anim: CardAnim::default(),
+            sides: Vec::new(),
+            set: open_set.clone(),
+            set_size_note: false,
+            set_locked: false,
+        };
+        let make_job = |material: &str| MaterialJob {
+            image: open_image.clone(),
+            material: material.into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "brick".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: open_set.clone(),
+            preserve_from: None,
+        };
+
+        // Meanwhile another editor merged a newer height normal and removed slots.txt
+        let before_base = std::fs::read(dir.join("materials/mytex_t/live_lock.vtf")).unwrap();
+        let merged_nh = b"merged normalh vtf bytes from newer pack";
+        std::fs::write(dir.join("materials/mytex_t/live_lock_normalh.vtf"), merged_nh).unwrap();
+        std::fs::remove_file(dir.join(crate::content::import::set_rel("mytex_t/live_lock")).join("slots.txt")).unwrap();
+
+        // Shared room save: card says unlocked, but save recomputes lock and carries merged bytes
+        let mut room_card = make_card(None);
+        let mut room_job = make_job("mytex_t/live_lock_2");
+        save_material_held(&dir, &[], &mut room_card, Some("mytex_t/live_lock"), &mut room_job).unwrap();
+        assert!(room_card.set_locked, "room save must mark card locked");
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_2.vtf")).unwrap(), before_base);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_2_normalh.vtf")).unwrap(), merged_nh);
+        assert!(std::fs::read_to_string(dir.join("materials/mytex_t/live_lock_2_pbr.vmt")).unwrap().contains("\"$surfaceprop\" \"brick\""));
+
+        // Offline save: card says unlocked, but save recomputes lock and keeps merged bytes
+        let mut off_card = make_card(Some("mytex_t/live_lock".into()));
+        let mut off_job = make_job("mytex_t/live_lock");
+        save_material_held(&dir, &[], &mut off_card, None, &mut off_job).unwrap();
+        assert!(off_card.set_locked, "offline save must mark card locked");
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock.vtf")).unwrap(), before_base);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_normalh.vtf")).unwrap(), merged_nh);
+        assert!(std::fs::read_to_string(dir.join("materials/mytex_t/live_lock_pbr.vmt")).unwrap().contains("\"$surfaceprop\" \"brick\""));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn free_material_skips_names_with_kept_sources_even_without_compiled_files() {
+        let dir = std::env::temp_dir().join(format!("rh_free_name_sources_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/mytex_t")).unwrap();
+        std::fs::create_dir_all(dir.join("sources/mytex_t/wall_2.set")).unwrap();
+        std::fs::create_dir_all(dir.join("sources/mytex_t/wall_4.frames")).unwrap();
+
+        // wall has compiled files; wall_2..wall_4 have only kept sources (compiled files gone)
+        std::fs::write(dir.join("materials/mytex_t/wall.vmt"), "\"LightmappedGeneric\"\n{\n}\n").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_2.set/normal.png"), b"kept set normal").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_3.png"), b"kept colour").unwrap();
+        std::fs::write(dir.join("sources/mytex_t/wall_4.frames/000.png"), b"kept frame").unwrap();
+
+        let vfs = Vfs::build(&[]);
+        assert_eq!(free_material(&vfs, &dir, "mytex_t", "wall"), "mytex_t/wall_5");
+
+        // Direct make_held also refuses to overwrite a name whose kept .set folder exists
+        let pic = dir.join("pic.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([120, 120, 120, 255])).save(&pic).unwrap();
+        let j = MaterialJob {
+            image: pic,
+            material: "mytex_t/wall_2".into(),
+            usage: Use::Wall,
+            second: None,
+            surface: "rock".into(),
+            clear: Clear::None,
+            glow: false,
+            relief: None,
+            shiny: false,
+            grain: false,
+            motion: crate::content::import::Motion::Still,
+            sides: Vec::new(),
+            anim: None,
+            copy: None,
+            set: None,
+            preserve_from: None,
+        };
+        assert!(crate::content::import::make_held(&dir, &j).is_err());
+        assert_eq!(std::fs::read(dir.join("sources/mytex_t/wall_2.set/normal.png")).unwrap(), b"kept set normal");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

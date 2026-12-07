@@ -525,15 +525,20 @@ mod tests {
         open_server(&world, &mut r);
         assert_eq!(r.server.login.addr, "сервер-11.example.test:41414");
         let long_error = "Ошибка подключения. ".repeat(30);
+        let many_lines = format!(
+            "Сервер отказал в подключении.\nПричина: неверный отпечаток.\n{}\nСпросите хозяина сервера и попробуйте снова.",
+            "ab".repeat(40),
+        );
         for count in [12, 3, 2, 1, 0] {
             world.resource_mut::<Settings>().servers.truncate(count);
-            for scale in [1.0, 1.25, 1.5] {
+            // 1.25 is the largest scale the settings offer.
+            for scale in [1.0, 1.25] {
                 let ctx = egui::Context::default();
                 theme::setup(&ctx);
                 let (input, work) = layout_input(scale);
                 for invite in [false, true] {
                     r.server.login.invite_on = invite;
-                    for error in [None, Some(client::BAD_LOGIN), Some(long_error.as_str())] {
+                    for error in [None, Some(client::BAD_LOGIN), Some(long_error.as_str()), Some(many_lines.as_str())] {
                         r.error = error.map(str::to_owned);
                         for _ in 0..3 {
                             ctx.run_ui(input.clone(), |_| {

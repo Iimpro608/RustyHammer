@@ -219,6 +219,10 @@ pub struct Collab {
     pub holds: HashMap<u64, u32>,
     my_holds: BTreeSet<u64>,
     line: String,
+    /// Set on Welcome when the server's line matches this editor's and it may edit.
+    keep_undo: bool,
+    /// Undo and redo lists put aside while a fresh copy of the map opens.
+    kept_undo: Option<editor::History>,
     pub seq: u64,
     next_op: u64,
     sent: VecDeque<Sent>,
@@ -311,6 +315,8 @@ impl Default for Collab {
             holds: HashMap::new(),
             my_holds: BTreeSet::new(),
             line: String::new(),
+            keep_undo: false,
+            kept_undo: None,
             seq: 0,
             next_op: 1,
             sent: VecDeque::new(),
@@ -1682,6 +1688,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 }
                 c.holds = holds.into_iter().filter(|(p, _)| *p != you.id).flat_map(|(p, ids)| ids.into_iter().map(move |i| (i, p))).collect();
                 c.my_holds.clear();
+                c.keep_undo = !c.line.is_empty() && c.line == line && you.role.can_edit();
                 c.line = line;
                 c.lease = (lease != [0, 0]).then_some(lease);
                 c.awaiting_edit_lease = false;
@@ -2291,6 +2298,7 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         c.sent_keys.clear();
         c.history.clear();
     }
+    put_aside_undo(world);
     if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for (key, before, after) in ed.doc.take_net() {
             replay.push(net_item(key, before, after));
@@ -2309,6 +2317,25 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         c.waiting.clear();
         c.writing = Some(Mutex::new(rx));
     }
+}
+
+fn put_aside_undo(world: &mut World) {
+    let keep = std::mem::take(&mut world.resource_mut::<Collab>().keep_undo);
+    let kept = if keep {
+        world.get_resource_mut::<editor::History>().map(|mut h| std::mem::take(&mut *h))
+    } else {
+        None
+    };
+    world.resource_mut::<Collab>().kept_undo = kept;
+}
+
+fn bring_back_undo(world: &mut World) {
+    let Some(kept) = world.resource_mut::<Collab>().kept_undo.take() else { return };
+    let Some(mut h) = world.get_resource_mut::<editor::History>() else { return };
+    h.undo = kept.undo;
+    h.redo = kept.redo;
+    h.branch = kept.branch;
+    h.failed = None;
 }
 
 /// Once the map from the server is open: ranges and change keeping on, what came meanwhile applied.
@@ -2380,6 +2407,7 @@ fn after_load(world: &mut World) {
         c.flushed = Instant::now();
         (std::mem::take(&mut c.waiting), std::mem::take(&mut c.replay))
     };
+    bring_back_undo(world);
     for m in waiting {
         on_msg(world, m);
     }
@@ -3767,5 +3795,50 @@ mod tests {
         c.cache = Some(path);
         join(&mut w, next()).unwrap();
         assert_eq!(w.resource::<Collab>().phase, Phase::Connecting);
+    }
+
+    #[test]
+    fn undo_survives_a_fresh_copy_of_the_same_map() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = w.resource_mut::<Collab>().me.take().unwrap();
+        w.resource_mut::<Collab>().line = "same-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+    }
+
+    #[test]
+    fn a_replaced_map_drops_undo() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = w.resource_mut::<Collab>().me.take().unwrap();
+        w.resource_mut::<Collab>().line = "old-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "new-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert!(w.resource::<editor::History>().undo.is_empty());
+    }
+
+    #[test]
+    fn a_viewer_keeps_no_undo() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = Peer { role: Role::Viewer, ..w.resource_mut::<Collab>().me.take().unwrap() };
+        w.resource_mut::<Collab>().line = "same-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert!(w.resource::<editor::History>().undo.is_empty());
     }
 }

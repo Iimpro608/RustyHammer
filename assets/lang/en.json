@@ -9318,6 +9318,7 @@
 "не удалось сохранить карты текстуры под новым именем: часть файлов набора отсутствует": "could not save the texture’s surface maps under a new name: some files of the set are missing",
 "не удалось сохранить карты текстуры: часть файлов набора отсутствует": "could not save the texture’s surface maps: some files of the set are missing",
 "файл materials/{}.vmt используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vmt is used by another material ({1}) — save cancelled",
-"файл materials/{}.vtf используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vtf is used by another material ({1}) — save cancelled"
+"файл materials/{}.vtf используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vtf is used by another material ({1}) — save cancelled",
+"не удалось пересобрать текстуру: исходная картинка цвета отсутствует": "could not rebuild the texture: the source colour picture is missing"
 }
 }

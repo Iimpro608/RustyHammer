@@ -31,6 +31,7 @@ pub struct TexData {
 /// Largest mip uploaded; bigger images drop their top levels.
 const MAX_DIM: u32 = 2048;
 
+#[derive(Debug)]
 pub enum TexError {
     Parse(String),
     Unsupported(ImageFormat),
@@ -42,6 +43,11 @@ pub fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
+    load_max(bytes, MAX_DIM)
+}
+
+/// Decodes a VTF skipping mip levels larger than `max_dim` without reading or decoding them.
+pub fn load_max(bytes: &[u8], max_dim: u32) -> Result<TexData, TexError> {
     let vtf = Vtf::from_bytes(bytes).map_err(|e| TexError::Parse(e.to_string()))?;
     let h = &vtf.header;
     let fmt = h.image_format;
@@ -58,16 +64,53 @@ pub fn load(bytes: &[u8]) -> Result<TexData, TexError> {
         _ => None,
     };
 
+    let limit = max_dim.max(1);
     let mut first = 0u8;
     while first + 1 < mip_count {
         let (w, hh, _) = h.mip_dimensions(first);
-        if (w as u32) <= MAX_DIM && (hh as u32) <= MAX_DIM {
+        if (w as u32) <= limit && (hh as u32) <= limit {
             break;
         }
         first += 1;
     }
 
     let (w0, h0, _) = h.mip_dimensions(first);
+    if (w0 as u32) > limit || (h0 as u32) > limit {
+        // File has too few mips to satisfy the cap: decode the smallest stored mip and box-halve on CPU.
+        let img = vtf.subresource(first, 0, 0, 0).map_err(|e| TexError::Parse(e.to_string()))?;
+        let mut w = img.width as u32;
+        let mut hh = img.height as u32;
+        let mut rgba = to_rgba(fmt, w as usize, hh as usize, img.data)
+            .ok_or(TexError::Unsupported(fmt))?;
+        while w > limit || hh > limit {
+            (w, hh, rgba) = half_rgba(w, hh, &rgba);
+        }
+        let (out_w, out_h) = (w, hh);
+        let mut data = rgba;
+        let mut levels = 1u32;
+        let mut cur_w = out_w;
+        let mut cur_h = out_h;
+        let mut prev_start = 0usize;
+        while cur_w > 1 || cur_h > 1 {
+            let (nw, nh, next) = half_rgba(cur_w, cur_h, &data[prev_start..]);
+            prev_start = data.len();
+            data.extend_from_slice(&next);
+            cur_w = nw;
+            cur_h = nh;
+            levels += 1;
+        }
+        return Ok(TexData {
+            width: out_w,
+            height: out_h,
+            src_width: src_w,
+            src_height: src_h,
+            format: GpuFormat::Rgba8,
+            mip_count: levels,
+            data,
+            src_format: fmt,
+            linear: false,
+        });
+    }
     let block_ok = w0 % 4 == 0 && h0 % 4 == 0;
 
     let mut data = Vec::new();
@@ -357,4 +400,84 @@ pub fn vtf_size(bytes: &[u8]) -> Option<(u32, u32)> {
     let w = u16::from_le_bytes([bytes[16], bytes[17]]) as u32;
     let h = u16::from_le_bytes([bytes[18], bytes[19]]) as u32;
     (w > 0 && h > 0).then_some((w, h))
+}
+
+fn half_rgba(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let (w, h, nw_u, nh_u) = (w as usize, h as usize, nw as usize, nh as usize);
+    for y in 0..nh_u {
+        let y0 = (y * 2).min(h - 1);
+        let y1 = (y * 2 + 1).min(h - 1);
+        for x in 0..nw_u {
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x * 2 + 1).min(w - 1);
+            let i00 = (y0 * w + x0) * 4;
+            let i10 = (y0 * w + x1) * 4;
+            let i01 = (y1 * w + x0) * 4;
+            let i11 = (y1 * w + x1) * 4;
+            let o = (y * nw_u + x) * 4;
+            for c in 0..4 {
+                let s = src[i00 + c] as u32 + src[i10 + c] as u32 + src[i01 + c] as u32 + src[i11 + c] as u32;
+                out[o + c] = ((s + 2) >> 2) as u8;
+            }
+        }
+    }
+    (nw, nh, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn single_mip_rgba_vtf(w: u16, h: u16, px: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 80];
+        b[0..4].copy_from_slice(b"VTF\0");
+        b[4..8].copy_from_slice(&7u32.to_le_bytes());
+        b[8..12].copy_from_slice(&2u32.to_le_bytes());
+        b[12..16].copy_from_slice(&80u32.to_le_bytes());
+        b[16..18].copy_from_slice(&w.to_le_bytes());
+        b[18..20].copy_from_slice(&h.to_le_bytes());
+        b[24..26].copy_from_slice(&1u16.to_le_bytes());
+        b[48..52].copy_from_slice(&1.0f32.to_le_bytes());
+        // ImageFormat::Rgba8888 = 0
+        b[52..56].copy_from_slice(&0u32.to_le_bytes());
+        b[56] = 1;
+        b[57..61].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[63..65].copy_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(px);
+        b
+    }
+
+    #[test]
+    fn load_max_downsizes_single_mip_textures_to_the_cap() {
+        let mut px = Vec::with_capacity(512 * 512 * 4);
+        for y in 0..512u32 {
+            for x in 0..512u32 {
+                let hi = (x + y) % 2 == 0;
+                px.extend_from_slice(if hi { &[200, 100, 255, 200] } else { &[100, 200, 255, 100] });
+            }
+        }
+        let vtf = single_mip_rgba_vtf(512, 512, &px);
+        let t = load_max(&vtf, 256).ok().expect("1-mip RGBA VTF loads");
+        assert_eq!((t.width, t.height), (256, 256));
+        assert_eq!((t.src_width, t.src_height), (512, 512));
+        assert_eq!(t.format, GpuFormat::Rgba8);
+        assert_eq!(t.mip_count, 9);
+        assert_eq!(&t.data[0..4], &[150, 150, 255, 150]);
+
+        // Compressed 1-mip VTF (as sky faces are written) is also capped on CPU.
+        let sky = crate::content::vtf::encode_sky(&image::RgbaImage::from_pixel(512, 512, image::Rgba([128, 128, 255, 255])));
+        let ts = load_max(&sky, 256).ok().expect("1-mip DXT1 VTF loads");
+        assert_eq!((ts.width, ts.height), (256, 256));
+        assert_eq!((ts.src_width, ts.src_height), (512, 512));
+        assert_eq!(ts.format, GpuFormat::Rgba8);
+
+        // Full-mip VTF stays block-compressed without CPU decoding.
+        let full = crate::content::vtf::encode_as(&image::RgbaImage::from_pixel(512, 512, image::Rgba([128, 128, 255, 255])), true).bytes;
+        let tf = load_max(&full, 256).ok().expect("full-mip DXT5 VTF loads");
+        assert_eq!((tf.width, tf.height), (256, 256));
+        assert_eq!(tf.format, GpuFormat::Bc3);
+    }
 }

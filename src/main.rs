@@ -519,6 +519,8 @@ fn main() {
         }
         empty = true;
     }
+    lang::install();
+    let initial_settings = settings::Settings::load();
     app::project::set_cli(cli_mount, cli_gmod);
     let mut projects = app::project::ProjectState::default();
     let loader = if empty {
@@ -527,7 +529,7 @@ fn main() {
         let l = app::project::locate(&paths, &paths.vmf);
         let c = app::project::content(&l);
         projects.pending = Some((l, c.key.clone()));
-        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), true)
+        spawn_loader(&paths, paths.vmf.clone(), None, Some(c), None, true)
     };
     let mut actions = Actions::new(Duration::from_secs(if offscreen { 8 } else { 3 }));
     for (path, pos, ang) in shots.drain(..) {
@@ -670,10 +672,7 @@ fn main() {
         .insert_resource(places)
         .insert_resource(actions)
         .insert_resource(CamCtl { yaw: 0.0, pitch: 0.0, speed: 600.0, vel: Vec3::ZERO })
-        .insert_resource({
-            lang::install();
-            settings::Settings::load()
-        })
+        .insert_resource(initial_settings)
         .init_resource::<env::EnvState>()
         .init_resource::<minimap::Minimap>()
         .init_resource::<drop::Dropping>()
@@ -696,6 +695,7 @@ fn main() {
         .add_systems(Startup, setup_camera)
         .add_systems(Update, (poll_loader, catalog_poll, catalog::thumb_driver, actions::run_actions, autosave, apply_visibility, minimap::drive).chain())
         .add_systems(Update, settings::apply.after(poll_loader))
+        .add_systems(Update, assets::reload_materials_on_setting.after(settings::apply).after(actions::run_actions))
         .add_systems(Update, refit_overview.after(poll_loader))
         .add_systems(Update, hidden::reconcile.after(actions::run_actions))
         .add_systems(Update, editor::trim_history.after(actions::run_actions))
@@ -757,7 +757,7 @@ fn read_places(path: &Path) -> Places {
     Places(out)
 }
 
-fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, first: bool) -> Loader {
+fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, content: Option<app::project::Content>, tex_gen: Option<u64>, first: bool) -> Loader {
     let started = Instant::now();
     let prog: SharedProgress = Arc::new(Mutex::new(scene::Progress::default()));
     let result = Arc::new(Mutex::new(None));
@@ -801,7 +801,9 @@ fn spawn_loader(paths: &scene::Paths, vmf: PathBuf, vfs: Option<Arc<vfs::Vfs>>, 
                 if vfs.is_none() && !la.gmod.is_dir() {
                     anyhow::bail!("не найдена папка Garry's Mod: {} — укажите её ключом --gmod", la.gmod.display());
                 }
-                scene::load(&la, prog.clone(), vfs)
+                let mut s = scene::load(&la, prog.clone(), vfs)?;
+                s.batch.tex_gen = tex_gen;
+                Ok(s)
             })();
             if let Err(e) = &r {
                 prog.lock().unwrap().failed = Some(e.to_string());
@@ -831,7 +833,8 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     }
     // an offer was worked out against the map being replaced
     world.remove_resource::<Restore>();
-    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), first);
+    let tex_gen = vfs.as_ref().and_then(|_| world.get_resource::<Lib>().map(|l| l.tex_gen()));
+    let loader = spawn_loader(&world.resource::<AppPaths>().0, vmf, vfs, Some(content), tex_gen, first);
     world.insert_resource(loader);
     *world.resource_mut::<Loaded>() = Loaded::default();
 }
@@ -1031,16 +1034,17 @@ fn poll_loader(world: &mut World) {
             em.despawn();
         }
     }
-    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set } = scene;
+    let Scene { doc, terrain, vfs, batch, world: parts, world_bvh, water_bvh, spawn, stats, brush_boxes, brushes: brush_set, relief } = scene;
     world.insert_resource(work::BrushBoxes(brush_boxes, Vec::new()));
     // another project's content: the library of loaded models and textures starts over
     if world.get_resource::<Lib>().is_none_or(|l| !Arc::ptr_eq(&l.vfs, &vfs)) {
-        let lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+        let mut lib = world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 let mut mats = world.resource_mut::<Assets<WfMaterial>>();
                 Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats)
             })
         });
+        lib.relief_applied = relief;
         world.insert_resource(lib);
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {

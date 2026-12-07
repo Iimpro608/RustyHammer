@@ -1211,43 +1211,27 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
 
 /// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
 fn redraw_material(world: &mut World, m: &str) {
-    use crate::render::WfMaterial;
-    let copy_key = format!("{m}{}", crate::assets::MODEL_COPY);
-    let (old, old_copy) = {
+    let had = {
         let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() else { return };
         let own: Vec<String> = ["", "_normal", "_normalh", "_mrao", "_b"].iter().map(|p| format!("materials/{m}{p}.vtf")).collect();
-        lib.tex.retain(|k, _| !own.iter().any(|o| crate::scene::tex_file(k) == o));
-        (lib.mats.get(m).map(|h| h.id()), lib.mats.remove(&copy_key).map(|h| h.id()))
+        lib.invalidate_tex_files(&own);
+        lib.has_material(m)
     };
-    if old.is_none() || world.get_resource::<crate::brushes::Brushes>().is_none() {
+    if !had {
         return;
     }
-    // blocks first: they know which chunks show it
-    crate::brushes::material_arrived(world, m);
-    // everything else drawn with the old look (stickers, model parts) takes the new one
-    let new = world.resource::<crate::assets::Lib>().mats.get(m).cloned();
-    let new_copy = old_copy.map(|_| world.resource_scope(|w, mut mats: Mut<Assets<WfMaterial>>| w.resource_mut::<crate::assets::Lib>().model_mat(m, &mut mats)));
-    // models placed later take their skins from the cache
-    if let (Some(old_copy), Some(n)) = (old_copy, &new_copy) {
-        for rt in world.resource_mut::<crate::assets::Lib>().models.values_mut() {
-            for h in rt.parts.iter_mut().flat_map(|p| p.2.iter_mut()) {
-                if h.id() == old_copy {
-                    *h = n.clone();
-                }
-            }
-        }
-    }
-    let mut q = world.query::<&mut MeshMaterial3d<WfMaterial>>();
-    for mut h in q.iter_mut(world) {
-        if Some(h.0.id()) == old {
-            if let Some(n) = &new {
-                h.0 = n.clone();
-            }
-        } else if old_copy.is_some() && Some(h.0.id()) == old_copy {
-            if let Some(n) = &new_copy {
-                h.0 = n.clone();
-            }
-        }
+    if world.get_resource::<crate::brushes::Brushes>().is_some() {
+        // Reload updates the cached handle (and its model copy) in place, so blocks, stickers and model parts update together.
+        crate::brushes::material_arrived(world, m);
+    } else {
+        world.resource_scope(|world, mut lib: Mut<crate::assets::Lib>| {
+            world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+                world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                    let mut mats = world.resource_mut::<Assets<crate::render::WfMaterial>>();
+                    lib.reload_one(m, &mut images, &mut meshes, &mut mats);
+                });
+            });
+        });
     }
 }
 

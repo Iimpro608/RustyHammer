@@ -31,6 +31,8 @@ pub struct Settings {
     pub background_fps: u32,
     /// Lamp shadows are cut while the map is too heavy for them (status line says so); off — never.
     pub shadow_auto_cut: bool,
+    /// Normal maps and surface shine in the 3D view; off disables both for all materials so nothing extra loads.
+    pub material_relief: bool,
     /// Camera far plane, units.
     pub draw_distance: f32,
     /// Trees and bushes beyond this are not drawn; 0 — all.
@@ -149,6 +151,7 @@ impl Default for Settings {
             vsync: true,
             background_fps: 15,
             shadow_auto_cut: true,
+            material_relief: true,
             draw_distance: 60000.0,
             foliage_distance: 0.0,
             preset: 0,
@@ -263,6 +266,7 @@ impl Settings {
     pub fn load() -> Settings {
         let text = std::fs::read_to_string(file()).ok();
         let mut s = text.as_deref().and_then(|t| serde_json::from_str::<Settings>(t).ok()).unwrap_or_default().clamped();
+        set_material_relief(s.material_relief);
         crate::content::library::choose_root(Some(PathBuf::from(s.library_dir.trim())));
         // a file that is there but unreadable is still an existing user's: no first-start language pick
         let (lang, picked) = crate::lang::initial(s.lang.as_deref(), std::fs::metadata(file()).is_ok());
@@ -370,6 +374,9 @@ pub fn apply(
         let l = set.lang.as_deref().and_then(crate::lang::Lang::parse).unwrap_or_else(|| crate::lang::initial(None, true).0);
         crate::lang::set(l);
     }
+    if first || prev.material_relief != set.material_relief {
+        set_material_relief(set.material_relief);
+    }
     if !first && prev.take_along != set.take_along {
         if let Some(b) = brush.as_mut().filter(|b| b.take_along != set.take_along) {
             b.take_along = set.take_along;
@@ -388,6 +395,16 @@ pub fn apply(
 
 /// True while the first-start preset pick counts frames; keeps the editor drawing.
 pub static PICKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static MATERIAL_RELIEF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn material_relief() -> bool {
+    MATERIAL_RELIEF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_material_relief(on: bool) {
+    MATERIAL_RELIEF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Below this at Средне the first start falls back to Низко; 50 leaves room for 60 Hz vsync.
 const PICK_MIN_FPS: f32 = 50.0;
@@ -503,6 +520,15 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"fps_limit": 60}"#).unwrap();
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
+        assert!(s.material_relief);
+    }
+
+    #[test]
+    fn material_relief_toggles_through_merge() {
+        let mut m = serde_json::Map::new();
+        m.insert("material_relief".into(), false.into());
+        let s = Settings::default().merged(&m).unwrap();
+        assert!(!s.material_relief);
     }
 
     #[test]

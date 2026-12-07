@@ -899,20 +899,20 @@ pub fn counts(world: &World) -> (bool, usize, usize) {
     (ready, sel.ids.len(), props)
 }
 
-/// The verbs that also work on a brush selection.
+/// The verbs that also work on a brush or mixed selection.
 pub fn brush_verb(c: Cmd) -> bool {
-    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
+    matches!(c, Cmd::Delete | Cmd::Duplicate | Cmd::Copy | Cmd::Cut | Cmd::Hide | Cmd::Ground | Cmd::Focus | Cmd::Group | Cmd::Ungroup | Cmd::MirrorX | Cmd::MirrorY | Cmd::MirrorZ | Cmd::AlignXMin | Cmd::AlignXMid | Cmd::AlignXMax | Cmd::AlignYMin | Cmd::AlignYMid | Cmd::AlignYMax | Cmd::AlignZMin | Cmd::SpreadX | Cmd::SpreadY | Cmd::Hollow | Cmd::MergeBrushes | Cmd::SubtractBrush | Cmd::JoinBrushes | Cmd::ReachBrush | Cmd::EdgeStrip | Cmd::ToWorld | Cmd::TieEntity)
 }
 
-/// `counts` for one command: the verbs that also work on brushes count a brush selection.
+/// `counts` for one command: the verbs that also work on brushes count both selected entities and brushes.
 pub fn counts_for(world: &World, c: Cmd) -> (bool, usize, usize) {
     let (ready, sel, props) = counts(world);
     if sel == 0 && matches!(c, Cmd::Delete | Cmd::Deselect | Cmd::Copy | Cmd::Cut) && crate::groundsel::selected(world) {
         return (ready, world.resource::<crate::groundsel::GroundSel>().ids.len(), props);
     }
-    if sel == 0 && brush_verb(c) {
+    if brush_verb(c) {
         let brushes = world.get_resource::<crate::brushes::BrushSel>().map_or(0, |b| b.ids.len());
-        return (ready, brushes, props);
+        return (ready, sel + brushes, props);
     }
     (ready, sel, props)
 }

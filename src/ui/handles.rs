@@ -653,14 +653,16 @@ pub fn update(world: &mut World) {
     if on_grip {
         hover = None;
     }
-    // Shift+click adds what is under the pointer: over another brush the selected one's handles give way,
-    // or a doorway block standing in the middle of a wall could never be added to it
+    // Shift+click adds what is under the pointer: over another brush or entity the selected handles give way
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if let (true, Some(_), Some(r)) = (shift, hover, ray) {
         let o = crate::scene::to_source(r.origin);
         let d = crate::scene::to_source(*r.direction);
         let other = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_ray([o[0] as f64, o[1] as f64, o[2] as f64], [d[0] as f64, d[1] as f64, d[2] as f64]));
-        if other.is_some_and(|(id, _)| world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.contains(&id))) {
+        let other_ent = pointer.and_then(|p| overlay::candidates(world, p, Some(r)).first().copied());
+        if other.is_some_and(|(id, _)| world.get_resource::<crate::brushes::BrushSel>().is_some_and(|s| !s.ids.contains(&id)))
+            || other_ent.is_some_and(|id| !world.resource::<Selection>().ids.contains(&id))
+        {
             hover = None;
         }
     }
@@ -724,13 +726,26 @@ pub fn update(world: &mut World) {
         u.overlay.pick = None;
     }
     let selected = world.resource::<Selection>().ids.contains(&id);
-    let ids: Vec<u64> = if selected { world.resource::<Selection>().ids.iter().copied().collect() } else { vec![id] };
-    if !selected {
-        let a = select_one(Some(id), false);
-        world.resource_mut::<Actions>().push(a);
-    }
+    let has_brushes = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|b| !b.ids.is_empty());
+    let drag_ids = if selected && has_brushes {
+        None
+    } else if selected {
+        Some(world.resource::<Selection>().ids.iter().copied().collect())
+    } else {
+        let expanded = world.get_resource::<crate::tools::Groups>().map_or_else(|| vec![id], |g| g.expand(&[id]));
+        let (pts, sols) = crate::tools::split_members(&world.resource::<editor::Editor>().doc, &expanded);
+        if !sols.is_empty() && world.contains_resource::<crate::brushes::Brushes>() {
+            crate::brushes::select(world, sols.clone(), false, sols.first().copied(), None);
+            world.resource_mut::<Selection>().ids = pts.into_iter().collect();
+            None
+        } else {
+            let a = select_one(Some(id), false);
+            world.resource_mut::<Actions>().push(a);
+            Some(if pts.is_empty() { vec![id] } else { pts })
+        }
+    };
     let Ok(r0) = c.viewport_to_world(gt, p0) else { return };
-    start(world, Part::Body, r0, Some(ids), Some(p0), alt_at_press);
+    start(world, Part::Body, r0, drag_ids, Some(p0), alt_at_press);
     if let Some(r) = ray {
         drag_to(world, r, p, &keys);
     }
@@ -892,9 +907,23 @@ fn drag_to(world: &mut World, ray: Ray3d, p: Vec2, keys: &ButtonInput<KeyCode>) 
         Part::XY | Part::XZ | Part::YZ => {
             if let Some(h) = ray_plane(ray, d.pivot, plane_normal(d.part)) {
                 let mut t = h - d.anchor;
+                match d.part {
+                    Part::XY => t.y = 0.0,
+                    Part::XZ => t.z = 0.0,
+                    Part::YZ => t.x = 0.0,
+                    _ => {}
+                }
                 d.free = t;
                 if snap_on {
-                    t = Vec3::new(on_grid(abs, d.pivot.x, t.x, grid), on_grid(abs, d.pivot.y, t.y, grid), on_grid(abs, d.pivot.z, t.z, grid));
+                    if d.part != Part::YZ {
+                        t.x = on_grid(abs, d.pivot.x, t.x, grid);
+                    }
+                    if d.part != Part::XY {
+                        t.y = on_grid(abs, d.pivot.y, t.y, grid);
+                    }
+                    if d.part != Part::XZ {
+                        t.z = on_grid(abs, d.pivot.z, t.z, grid);
+                    }
                 }
                 d.t = t;
             }
@@ -1212,6 +1241,10 @@ fn restore_preview(world: &mut World, items: &[(u64, Entity, Transform)]) {
     }
 }
 
+fn should_surface_snap(part: Part, surface_snap: bool, lifted: bool, against: bool, count: usize) -> bool {
+    surface_snap && !against && !lifted && count == 1 && matches!(part, Part::X | Part::Y | Part::XY | Part::Centre | Part::Body)
+}
+
 fn end(world: &mut World, commit: bool) {
     let Some(d) = world.resource_mut::<UiState>().hd.drag.take() else { return };
     crate::stick::clear();
@@ -1251,9 +1284,10 @@ fn end(world: &mut World, commit: bool) {
                 restore_preview(world, &items);
                 return;
             }
-            // along an arrow or the ground square the thing may drop onto what is under it; lifting is meant
+            // Ordinary horizontal moves keep each object's world Z; multi-selections keep one rigid translation.
+            // Only the explicit surface-snap setting drops a single unlifted object onto the surface below.
             let mut notice = None;
-            if !d.against && (world.resource::<Settings>().surface_snap && matches!(d.part, Part::X | Part::Y | Part::XY) || (matches!(d.part, Part::Centre | Part::Body) && !d.lifted)) {
+            if should_surface_snap(d.part, world.resource::<Settings>().surface_snap, d.lifted, d.against, out.len()) {
                 notice = surface_snap(world, &mut out);
             }
             // A queued move can lose permission before it runs. Its preview must end with the drag.
@@ -1590,5 +1624,93 @@ mod tests {
         }
         big.planes = [None, None, None];
         assert_eq!(hit(&big, c + Vec2::new(120.0, 30.0), 1.5), Some(Part::X));
+    }
+
+    #[test]
+    fn horizontal_move_never_surface_snaps_by_default_or_for_multi_selection() {
+        for part in [Part::Body, Part::Centre, Part::X, Part::Y, Part::XY, Part::Z, Part::XZ, Part::YZ] {
+            // default setting (surface_snap = false) never shoves moved objects onto the floor
+            assert!(!should_surface_snap(part, false, false, false, 1), "{part:?}");
+            assert!(!should_surface_snap(part, false, false, false, 2), "{part:?}");
+            // multi-selection / group always preserves relative heights even if surface_snap is enabled
+            assert!(!should_surface_snap(part, true, false, false, 2), "{part:?}");
+        }
+        // explicit surface_snap opt-in only applies to a single unlifted, non-against horizontal move
+        assert!(should_surface_snap(Part::Body, true, false, false, 1));
+        assert!(should_surface_snap(Part::XY, true, false, false, 1));
+        assert!(!should_surface_snap(Part::Z, true, false, false, 1));
+        assert!(!should_surface_snap(Part::Body, true, true, false, 1));
+        assert!(!should_surface_snap(Part::Body, true, false, true, 1));
+    }
+
+    #[test]
+    fn horizontal_drag_preserves_world_z_and_rigid_group_offsets_with_grid_snap() {
+        let mut world = World::new();
+        world.insert_resource(UiState::new());
+        world.init_resource::<Ents>();
+        world.init_resource::<Selection>();
+        world.insert_resource(ViewState { snap: true, grid: 16.0, ..Default::default() });
+        world.insert_resource(Settings { stick: false, ..Default::default() });
+        world.init_resource::<ButtonInput<KeyCode>>();
+
+        // elevated single prop at Source (64, 64, 160) -> Bevy (64, 160, -64)
+        let prop_start = Transform::from_translation(Vec3::from_array(crate::scene::to_bevy32([64.0, 64.0, 160.0])));
+        let prop_e = world.spawn(prop_start).id();
+        // lower prop at Source (64, 64, 32) -> Bevy (64, 32, -64), relative Z offset = 128
+        let low_start = Transform::from_translation(Vec3::from_array(crate::scene::to_bevy32([64.0, 64.0, 32.0])));
+        let low_e = world.spawn(low_start).id();
+        world.resource_mut::<Ents>().roots.insert(10, prop_e);
+        world.resource_mut::<Ents>().roots.insert(11, low_e);
+
+        let keys = ButtonInput::<KeyCode>::default();
+        // elevated single prop horizontal drag across lower floor (y=0) keeps exact Z=160 and snaps XY to 16
+        let r0 = Ray3d::new(Vec3::new(64.0, 400.0, -64.0), Dir3::NEG_Y);
+        start(&mut world, Part::XY, r0, Some(vec![10]), None, false);
+        let r1 = Ray3d::new(Vec3::new(134.0, 400.0, -90.0), Dir3::NEG_Y);
+        drag_to(&mut world, r1, Vec2::ZERO, &keys);
+        let moved1 = to_source(world.get::<Transform>(prop_e).unwrap().translation);
+        assert_eq!(moved1[2], 160.0);
+        assert_eq!(moved1[0] % 16.0, 0.0);
+        assert_eq!(moved1[1] % 16.0, 0.0);
+        assert!(moved1[0] > 100.0);
+        world.resource_mut::<UiState>().hd.drag = None;
+
+        // repeated drag from the new position keeps exact Z=160
+        let cur_b = world.get::<Transform>(prop_e).unwrap().translation;
+        let r2 = Ray3d::new(Vec3::new(cur_b.x, 400.0, cur_b.z), Dir3::NEG_Y);
+        start(&mut world, Part::Body, r2, Some(vec![10]), None, false);
+        let r3 = Ray3d::new(Vec3::new(cur_b.x + 50.0, 400.0, cur_b.z - 30.0), Dir3::NEG_Y);
+        drag_to(&mut world, r3, Vec2::ZERO, &keys);
+        let moved2 = to_source(world.get::<Transform>(prop_e).unwrap().translation);
+        assert_eq!(moved2[2], 160.0);
+        assert!(moved2[0] > moved1[0]);
+        world.resource_mut::<UiState>().hd.drag = None;
+
+        // multi-selection horizontal drag applies one rigid translation preserving relative offset (0, 0, 128)
+        *world.get_mut::<Transform>(prop_e).unwrap() = prop_start;
+        *world.get_mut::<Transform>(low_e).unwrap() = low_start;
+        let r_start = Ray3d::new(Vec3::new(64.0, 400.0, -64.0), Dir3::NEG_Y);
+        start(&mut world, Part::Body, r_start, Some(vec![10, 11]), None, false);
+        let r_end = Ray3d::new(Vec3::new(146.0, 400.0, -110.0), Dir3::NEG_Y);
+        drag_to(&mut world, r_end, Vec2::ZERO, &keys);
+        let hi_after = to_source(world.get::<Transform>(prop_e).unwrap().translation);
+        let lo_after = to_source(world.get::<Transform>(low_e).unwrap().translation);
+        assert_eq!(hi_after[2], 160.0);
+        assert_eq!(lo_after[2], 32.0);
+        assert!((hi_after[0] - lo_after[0]).abs() < 1e-4);
+        assert!((hi_after[1] - lo_after[1]).abs() < 1e-4);
+        assert_eq!(hi_after[2] - lo_after[2], 128.0);
+        world.resource_mut::<UiState>().hd.drag = None;
+
+        // explicit vertical move along Z applies exact grid-snapped vertical delta
+        let r_z0 = Ray3d::new(Vec3::new(0.0, 96.0, 200.0), Dir3::NEG_Z);
+        start(&mut world, Part::Z, r_z0, Some(vec![10, 11]), None, false);
+        let r_z1 = Ray3d::new(Vec3::new(0.0, 144.0, 200.0), Dir3::NEG_Z);
+        drag_to(&mut world, r_z1, Vec2::ZERO, &keys);
+        let hi_z = to_source(world.get::<Transform>(prop_e).unwrap().translation);
+        let lo_z = to_source(world.get::<Transform>(low_e).unwrap().translation);
+        assert_eq!(hi_z[2] - lo_z[2], 128.0);
+        assert_eq!(hi_z[2], 208.0);
+        assert_eq!(lo_z[2], 80.0);
     }
 }

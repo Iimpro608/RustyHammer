@@ -119,6 +119,7 @@ pub struct ExtraUi {
 
 /// Commands the interface carries out itself; false sends it on to [`cmds::to_action`].
 pub fn ui_command(world: &mut World, c: Cmd) -> bool {
+    let was_faces = world.get_resource::<UiState>().is_some_and(|u| u.tool == Tool::Faces);
     let sel_ids: Vec<u64> = world.resource::<Selection>().ids.iter().copied().collect();
     let sel_n = sel_ids.len();
     if let Some(what) = crate::collab::client::unshared_cmd(c) {
@@ -137,6 +138,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             world.resource_mut::<UiState>().tab = Tab::Opt;
         }
         world.resource_mut::<UiState>().tool = Tool::Select;
+        if was_faces {
+            crate::faces::leave(world);
+        }
         world.resource_mut::<Actions>().push(crate::actions::Action::Cordon(crate::cordon::CordonReq { op: "edit".into(), on: Some(true), ..Default::default() }));
         return true;
     }
@@ -148,8 +152,9 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
         crate::opt::summary::go(&mut world.resource_mut::<Actions>(), key);
         return true;
     }
-    let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
-    match c {
+    {
+        let Some(mut u) = world.get_resource_mut::<UiState>() else { return false };
+        match c {
         Cmd::ToolSelect => u.tool = Tool::Select,
         Cmd::ToolMove => u.tool = Tool::Move,
         Cmd::ToolRotate => u.tool = Tool::Rotate,
@@ -327,6 +332,10 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
             u.browser.big = !u.browser.big;
         }
         _ => return false,
+        }
+    }
+    if was_faces && world.get_resource::<UiState>().is_some_and(|u| u.tool != Tool::Faces) {
+        crate::faces::leave(world);
     }
     true
 }
@@ -790,8 +799,9 @@ pub fn context_menu(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx) {
                     }
                 }
                 None => {
-                    let n = cx.sel.ids.len();
-                    let title = if n == 1 {
+                    let brushes = cx.brush.map_or(0, |b| b.count);
+                    let n = cx.sel.ids.len() + brushes;
+                    let title = if n == 1 && brushes == 0 {
                         let id = *cx.sel.ids.iter().next().unwrap();
                         super::overlay::title(cx.ed, cx.cat, id)
                     } else {
@@ -1037,6 +1047,11 @@ pub fn float_bar(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, cam: &Camera
             lo = lo.min(p.lo);
             hi = hi.max(p.hi);
         }
+    }
+    if let Some(v) = cx.brush.filter(|v| v.count > 0) {
+        let (a, b) = (Vec3::from_array(scene::to_bevy(v.lo)), Vec3::from_array(scene::to_bevy(v.hi)));
+        lo = lo.min(a.min(b));
+        hi = hi.max(a.max(b));
     }
     if lo.x > hi.x {
         return;
@@ -2105,7 +2120,7 @@ pub fn palette(ctx: &egui::Context, u: &mut UiState, cx: &mut Cx, ready: bool) {
     let (sel_n, props) = (cx.sel.ids.len(), cx.sel.ids.iter().filter(|id| cx.ed.doc.get(**id).and_then(scene::prop_model).is_some()).count());
     let mut items: Vec<(i32, PalItem, String, String, bool)> = Vec::new();
     for d in cmds::DEFS {
-        let n = if sel_n == 0 && cmds::brush_verb(d.cmd) { cx.brush.map_or(0, |b| b.count) } else { sel_n };
+        let n = if cmds::brush_verb(d.cmd) { sel_n + cx.brush.map_or(0, |b| b.count) } else { sel_n };
         let ok = cmds::enabled(d.cmd, ready, n, props);
         let sc = if q.is_empty() { Some(0) } else { score(&q, d.label, d.words) };
         if let Some(s) = sc {

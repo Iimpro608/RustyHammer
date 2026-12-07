@@ -453,9 +453,7 @@ fn main() {
                 #[cfg(feature = "licensed")]
                 license::require_cli("--inspect-material");
                 let m = args.get(i + 1).unwrap_or_else(|| usage());
-                let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(&paths.mount_cfg), &paths.gmod);
-                println!("{:?}", vfs.origin(&material::vmt_path(m)));
-                println!("{:#?}", material::resolve(&vfs, m));
+                inspect_material(&paths.mount_cfg, &paths.gmod, m);
                 return;
             }
             "--inspect-model" => {
@@ -837,17 +835,86 @@ pub fn start_reload(world: &mut World, vmf: PathBuf) {
     *world.resource_mut::<Loaded>() = Loaded::default();
 }
 
+fn inspect_material(mount: &std::path::Path, gmod: &std::path::Path, mat: &str) {
+    let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(mount), gmod);
+    let vmt = material::vmt_path(mat);
+    println!("vmt: {vmt} origin={:?} source={:?}", vfs.origin(&vmt), vfs.source_of(&vmt));
+    let d = material::resolve(&vfs, mat);
+    println!("{d:#?}");
+    for (label, path, xf) in [("base", d.base.as_deref(), d.xf1), ("base2", d.base2.as_deref(), d.xf2)] {
+        let Some(p) = path else { continue };
+        let bytes = vfs.read(p);
+        let hdr = bytes.as_deref().and_then(texture::vtf_size);
+        let gpu = bytes.as_deref().map(texture::load);
+        let gpu_s = match &gpu {
+            None => "missing".to_string(),
+            Some(Ok(t)) => format!("{:?} src={}x{} gpu={}x{}", t.src_format, t.src_width, t.src_height, t.width, t.height),
+            Some(Err(texture::TexError::Unsupported(f))) => format!("unsupported {f:?}"),
+            Some(Err(texture::TexError::Parse(e))) => format!("parse error: {e}"),
+        };
+        println!("{label}: {p} origin={:?} source={:?} vtf_header={hdr:?} decoded=({gpu_s})", vfs.origin(p), vfs.source_of(p));
+        if label == "base" {
+            if let Some((w, h)) = hdr {
+                let (su, sv) = xf.map(|m| ((m[0] * m[0] + m[1] * m[1]).sqrt(), (m[3] * m[3] + m[4] * m[4]).sqrt())).unwrap_or((1.0, 1.0));
+                let rep_u = (w as f32 * 0.25) / su.max(1e-6);
+                let rep_v = (h as f32 * 0.25) / sv.max(1e-6);
+                println!("  expected_world_repeat_at_scale_0.25: raw=({:.2}, {:.2}) with_xf=({:.2}, {:.2})", w as f32 * 0.25, h as f32 * 0.25, rep_u, rep_v);
+            }
+        }
+    }
+    if let Some(s) = d.seamless_scale {
+        println!("  seamless_scale={s} -> source_world_repeat={:.2} units (editor currently uses brush uaxis/vaxis instead)", 1.0 / s);
+    }
+}
+
 fn inspect_model(mount: &std::path::Path, gmod: &std::path::Path, path: &str) {
     let vfs = vfs::Vfs::new(&vfs::read_mount_cfg(mount), gmod);
     let p = vfs::normalize(path);
-    println!("{p}: {}", vfs.origin(&p).unwrap_or_else(|| "not found".into()));
+    println!("{p}: origin={} source={:?}", vfs.origin(&p).unwrap_or_else(|| "not found".into()), vfs.source_of(&p));
+    if let Some(mdl) = vfs.read(&p) {
+        if mdl.get(0..4) == Some(b"IDST") && mdl.len() >= 152 {
+            let v3 = |o: usize| [0, 4, 8].map(|k| f32::from_le_bytes([mdl[o + k], mdl[o + k + 1], mdl[o + k + 2], mdl[o + k + 3]]));
+            let (hlo, hhi) = (v3(104), v3(116));
+            let (vlo, vhi) = (v3(128), v3(140));
+            let ext = |a: [f32; 3], b: [f32; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            println!("source_mdl_header: hull_min={hlo:?} hull_max={hhi:?} hull_ext={:?}", ext(hlo, hhi));
+            println!("source_mdl_header: view_bbmin={vlo:?} view_bbmax={vhi:?} view_ext={:?}", ext(vlo, vhi));
+        }
+    }
+    let base = p.strip_suffix(".mdl").unwrap_or(&p);
+    if let Some(shape) = vfs.read(&format!("{base}.phy")).and_then(|b| phy::parse(&b)) {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for pt in shape.hulls.iter().flatten() {
+            let s = scene::to_source(Vec3::from_array(*pt) * 39.37008);
+            for k in 0..3 {
+                lo[k] = lo[k].min(s[k]);
+                hi[k] = hi[k].max(s[k]);
+            }
+        }
+        if lo[0] <= hi[0] {
+            println!("source_phy_hull: pieces={} mass={:.2} min={lo:?} max={hi:?} ext={:?}", shape.hulls.len(), shape.mass, [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]]);
+        }
+    }
     match model::load(&vfs, &p) {
         Err(model::ModelError::Missing(w)) => println!("missing {w}"),
         Err(model::ModelError::Parse(e)) => println!("parse error: {e}"),
         Ok(m) => {
-            println!("static_prop={} skins={} lods={} tris={}", m.static_prop, m.skins, m.lods, m.tris);
+            let (mut alo, mut ahi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for sm in &m.meshes {
+                for pt in &sm.pos {
+                    for k in 0..3 {
+                        alo[k] = alo[k].min(pt[k]);
+                        ahi[k] = ahi[k].max(pt[k]);
+                    }
+                }
+            }
+            println!("static_prop={} physics_only={} skins={} lods={} tris={}", m.static_prop, m.physics_only, m.skins, m.lods, m.tris);
+            if alo[0] <= ahi[0] {
+                println!("render_vvd_combined: min={alo:?} max={ahi:?} ext={:?}", [ahi[0] - alo[0], ahi[1] - alo[1], ahi[2] - alo[2]]);
+            }
             for (i, sm) in m.meshes.iter().enumerate() {
-                let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k] as f32)), [0, 1, 2].map(|k| hi[k].max(p[k] as f32))));
+                let (lo, hi) = sm.pos.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))));
                 println!("mesh {i}: {} verts, {} tris, min {lo:?} max {hi:?}", sm.pos.len(), sm.idx.len() / 3);
                 for cands in &sm.materials {
                     let found = cands.iter().find(|c| vfs.exists(&material::vmt_path(c)));

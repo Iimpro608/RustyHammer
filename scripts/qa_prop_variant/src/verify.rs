@@ -351,45 +351,152 @@ pub fn verify_compiled_variant(
     )
 }
 
-/// True only for StudioMDL++'s benign minimal-gameinfo material lookup note naming one of the
-/// exact verified material basenames of the model.
-fn is_benign_material_warning(line: &str, expected_material_basenames: &[String]) -> bool {
-    let lower = line.trim().to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("warning:")
-        .or_else(|| lower.strip_prefix("warning"))
-        .unwrap_or(&lower)
-        .trim_start();
-    let Some(after) = rest.strip_prefix("unable to load material") else {
-        return false;
-    };
-    let token = after
-        .trim()
-        .trim_start_matches(':')
-        .trim()
-        .trim_end_matches(['.', ',', ';', '!'])
-        .trim()
-        .trim_matches(['"', '\''])
-        .trim();
-    if token.is_empty() || token.chars().any(char::is_whitespace) {
+fn parse_double_quoted(s: &str) -> Option<(&str, &str)> {
+    let inner_and_rest = s.strip_prefix('"')?;
+    let end = inner_and_rest.find('"')?;
+    let inner = &inner_and_rest[..end];
+    let rest = &inner_and_rest[end + 1..];
+    Some((inner, rest))
+}
+
+fn is_expected_material_token(token: &str, expected_material_basenames: &[String]) -> bool {
+    if token.is_empty()
+        || token.chars().any(char::is_whitespace)
+        || token.contains(['"', '\''])
+    {
         return false;
     }
     let norm = token.replace('\\', "/");
     let norm = norm.trim_start_matches("materials/");
     let norm = norm.strip_suffix(".vmt").unwrap_or(norm);
     let base = norm.rsplit('/').next().unwrap_or(norm);
-    expected_material_basenames
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(base) && (norm.eq_ignore_ascii_case(base) || norm.ends_with(&format!("/{}", m.to_ascii_lowercase()))))
+    if base.is_empty() {
+        return false;
+    }
+    expected_material_basenames.iter().any(|m| {
+        m.eq_ignore_ascii_case(base)
+            && (norm.eq_ignore_ascii_case(base)
+                || norm.ends_with(&format!("/{}", m.to_ascii_lowercase())))
+    })
+}
+
+fn normalize_qc_model_path(raw: &str) -> String {
+    raw.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn is_expected_qc_model_path(token: &str, expected_qc_modelname: &str) -> bool {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let expected = normalize_qc_model_path(expected_qc_modelname);
+    if expected.is_empty() || expected.chars().any(char::is_whitespace) {
+        return false;
+    }
+    normalize_qc_model_path(token) == expected
+}
+
+/// Matches only the exact native suffix ` for model "<expected_qc_modelname>"` with no trailing
+/// tokens or diagnostics; the quoted model path is compared with case and slash normalization only.
+fn is_expected_for_model_suffix(after_mat: &str, expected_qc_modelname: &str) -> bool {
+    if !after_mat.starts_with([' ', '\t']) {
+        return false;
+    }
+    let rest = after_mat.trim_start_matches([' ', '\t']);
+    let Some(after_for) = rest.strip_prefix("for") else {
+        return false;
+    };
+    if !after_for.starts_with([' ', '\t']) {
+        return false;
+    }
+    let rest = after_for.trim_start_matches([' ', '\t']);
+    let Some(after_model) = rest.strip_prefix("model") else {
+        return false;
+    };
+    if !after_model.starts_with([' ', '\t']) {
+        return false;
+    }
+    let model_part = after_model.trim_start_matches([' ', '\t']);
+    let Some((model_token, trailing)) = parse_double_quoted(model_part) else {
+        return false;
+    };
+    if !trailing.is_empty() {
+        return false;
+    }
+    is_expected_qc_model_path(model_token, expected_qc_modelname)
+}
+
+/// True only for StudioMDL++'s benign minimal-gameinfo material lookup note naming one of the
+/// exact verified material basenames of the model, either without a suffix or with the exact
+/// native `for model "<expected_qc_modelname>"` suffix.
+fn is_benign_material_warning(
+    line: &str,
+    expected_material_basenames: &[String],
+    expected_qc_modelname: &str,
+) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("warning:") {
+        r.trim_start_matches([' ', '\t'])
+    } else if let Some(r) = lower.strip_prefix("warning") {
+        if !r.starts_with([' ', '\t']) {
+            return false;
+        }
+        r.trim_start_matches([' ', '\t'])
+    } else {
+        lower.as_str()
+    };
+    let Some(after) = rest.strip_prefix("unable to load material") else {
+        return false;
+    };
+    let payload = if let Some(s) = after.strip_prefix(':') {
+        s.trim_start_matches([' ', '\t'])
+    } else if after.starts_with([' ', '\t']) {
+        let s = after.trim_start_matches([' ', '\t']);
+        s.strip_prefix(':').unwrap_or(s).trim_start_matches([' ', '\t'])
+    } else {
+        return false;
+    };
+    if payload.is_empty() {
+        return false;
+    }
+
+    if payload.starts_with('"') {
+        let Some((mat_token, after_mat)) = parse_double_quoted(payload) else {
+            return false;
+        };
+        if !is_expected_material_token(mat_token, expected_material_basenames) {
+            return false;
+        }
+        if after_mat
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .all(|c| matches!(c, '.' | ',' | ';' | '!'))
+        {
+            return true;
+        }
+        return is_expected_for_model_suffix(after_mat, expected_qc_modelname);
+    }
+
+    // Existing no-suffix format (single-quoted or unquoted exact verified material token only).
+    let stripped = payload.trim_end_matches(['.', ',', ';', '!']).trim();
+    let token = if let Some(inner) = stripped.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
+    } else if stripped.contains(['"', '\'']) {
+        return false;
+    } else {
+        stripped
+    };
+    is_expected_material_token(token, expected_material_basenames)
 }
 
 /// Strictly validates StudioMDL++ exit status and captured stdout/stderr lines.
 /// Only benign `Unable to load material` lines for the model's exact verified material basenames
-/// are tolerated; any warning, error, or physics geometry diagnostic fails.
+/// (with no suffix or with the exact native `for model "<expected_qc_modelname>"` suffix) are
+/// tolerated; any warning, error, or physics geometry diagnostic fails.
 pub fn check_studiomdl_output(
     exit_code: i32,
     lines: &[String],
     expected_material_basenames: &[String],
+    expected_qc_modelname: &str,
 ) -> Result<(), String> {
     if exit_code != 0 {
         return Err(format!("StudioMDL++ exited with status {exit_code}"));
@@ -430,7 +537,7 @@ pub fn check_studiomdl_output(
         if trimmed.is_empty() {
             continue;
         }
-        if is_benign_material_warning(trimmed, expected_material_basenames) {
+        if is_benign_material_warning(trimmed, expected_material_basenames, expected_qc_modelname) {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -604,6 +711,7 @@ mod tests {
     #[test]
     fn studiomdl_output_checker_allows_only_verified_material_basename_notes() {
         let mats = vec!["rope_a".to_owned(), "rope_b".to_owned()];
+        let expected_model = "rh_scaled/rope_0123456789abcdef.mdl";
         let ok_lines: Vec<String> = [
             "Building binary model files...",
             "Unable to load material \"rope_a\"",
@@ -614,17 +722,95 @@ mod tests {
         .into_iter()
         .map(String::from)
         .collect();
-        assert!(check_studiomdl_output(0, &ok_lines, &mats).is_ok());
+        assert!(check_studiomdl_output(0, &ok_lines, &mats, expected_model).is_ok());
 
         // Non-zero exit fails
-        assert!(check_studiomdl_output(1, &ok_lines, &mats).is_err());
+        assert!(check_studiomdl_output(1, &ok_lines, &mats, expected_model).is_err());
 
         // Unknown material fails
         let bad_mat = vec!["Unable to load material \"other_mat\"".to_owned()];
-        assert!(check_studiomdl_output(0, &bad_mat, &mats).is_err());
+        assert!(check_studiomdl_output(0, &bad_mat, &mats, expected_model).is_err());
 
         // Physics warning fails
         let bad_phys = vec!["WARNING: Error with convex elements of rope_phys.smd, building single convex!!!!".to_owned()];
-        assert!(check_studiomdl_output(0, &bad_phys, &mats).is_err());
+        assert!(check_studiomdl_output(0, &bad_phys, &mats, expected_model).is_err());
+
+        // Exact observed native StudioMDL++ line with `for model "<expected_qc_modelname>"`
+        let rope_mats = vec![
+            "nw_harbour_ropewall_01".to_owned(),
+            "nw_harbour_rope_01".to_owned(),
+        ];
+        let rope_model = "rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl";
+        let observed_native_lines: Vec<String> = [
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_rope_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(check_studiomdl_output(0, &observed_native_lines, &rope_mats, rope_model).is_ok());
+
+        // Case and slash normalization only (including backslash and alternating slashes)
+        let backslash_and_case = vec![
+            "WARNING: Unable to load material \"NW_HARBOUR_ROPEWALL_01\" for model \"RH_SCALED\\nw_harbour_rope_01_e8f6b_6a82fba4389afde2.MDL\"".to_owned(),
+        ];
+        assert!(check_studiomdl_output(0, &backslash_and_case, &rope_mats, rope_model).is_ok());
+
+        let nested_expected = "rh_scaled/sub/nested/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl";
+        let alternating_slashes = vec![
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled\\sub/nested\\nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"".to_owned(),
+        ];
+        assert!(check_studiomdl_output(0, &alternating_slashes, &rope_mats, nested_expected).is_ok());
+
+        // Reject wrong model (different path, extra `models/` prefix, or duplicate slash)
+        for wrong_model_line in [
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/other_prop_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"models/rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled//nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+        ] {
+            assert!(
+                check_studiomdl_output(0, &[wrong_model_line.to_owned()], &rope_mats, rope_model)
+                    .is_err(),
+                "wrong model line must fail: {wrong_model_line}"
+            );
+        }
+
+        // Reject unknown material even with exact expected model
+        let unknown_mat_with_model = vec![
+            "WARNING: Unable to load material \"other_mat\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"".to_owned(),
+        ];
+        assert!(check_studiomdl_output(0, &unknown_mat_with_model, &rope_mats, rope_model).is_err());
+
+        // Reject appended geometry warnings, trailing punctuation, or extra tokens
+        for trailing_bad_line in [
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\" WARNING: Error with convex elements of rope_phys.smd, building single convex!!!!",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"; degenerate hull",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\" extra",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\".",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" WARNING: degenerate triangle",
+        ] {
+            assert!(
+                check_studiomdl_output(0, &[trailing_bad_line.to_owned()], &rope_mats, rope_model)
+                    .is_err(),
+                "trailing diagnostic or extra token must fail: {trailing_bad_line}"
+            );
+        }
+
+        // Reject missing or mismatched quotes
+        for missing_quotes_line in [
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01\" for model 'rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl'",
+            "WARNING: Unable to load material nw_harbour_ropewall_01 for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01 for model \"rh_scaled/nw_harbour_rope_01_e8f6b_6a82fba4389afde2.mdl\"",
+            "WARNING: Unable to load material \"nw_harbour_ropewall_01",
+        ] {
+            assert!(
+                check_studiomdl_output(0, &[missing_quotes_line.to_owned()], &rope_mats, rope_model)
+                    .is_err(),
+                "missing quotes line must fail: {missing_quotes_line}"
+            );
+        }
     }
 }

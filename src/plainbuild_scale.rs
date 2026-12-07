@@ -651,6 +651,7 @@ fn compile_variant_isolated(
         exit_code,
         &lines,
         &prepared.source_model.material_smd_names,
+        &prepared.out_name.qc_modelname,
     ) {
         crate::wlog!("studiomdl++ rejected {}: {diag}", prepared.out_name.game_path);
         return VariantBuildOutcome::Fallback(

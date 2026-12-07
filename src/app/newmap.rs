@@ -116,15 +116,15 @@ impl OwnBlend {
         crate::paint::blend_vmt(self.path, self.path_surface, self.ground, self.surface)
     }
 
-    /// Blend text using any normal, shine and MRAO keys the two game materials carry in `vfs`.
-    pub fn vmt_in(&self, vfs: Option<&crate::vfs::Vfs>, flat_normal: Option<&str>) -> crate::paint::BlendVmt {
+    /// Blend text using any normal, shine and PBR companion keys the two game materials carry in `vfs`.
+    pub fn vmt_in(&self, vfs: Option<&crate::vfs::Vfs>, flat_normal: Option<&str>, pbr_mat: Option<&str>) -> crate::paint::BlendVmt {
         let layer = |mat: &str, surf: &str| {
             let mut l = vfs.and_then(|v| crate::paint::read_layer(v, mat)).unwrap_or_else(|| crate::paint::BlendLayer::plain(mat, surf));
             l.tex = mat.to_string();
             l.surface = surf.to_string();
             l
         };
-        crate::paint::blend_vmt_of(&layer(self.path, self.path_surface), &layer(self.ground, self.surface), flat_normal)
+        crate::paint::blend_vmt_of(&layer(self.path, self.path_surface), &layer(self.ground, self.surface), flat_normal, pbr_mat)
     }
 }
 
@@ -543,18 +543,22 @@ pub fn ensure_own(root: &Path, material: &str, g: &GroundPreset) -> Result<bool,
     ensure_own_in(root, material, g, None)
 }
 
-/// Like [`ensure_own`], reading normal, shine and MRAO keys of the base materials from `vfs` when present.
+/// Like [`ensure_own`], reading normal, shine and PBR keys of the base materials from `vfs` when present.
 pub fn ensure_own_in(root: &Path, material: &str, g: &GroundPreset, vfs: Option<&crate::vfs::Vfs>) -> Result<bool, String> {
     let Some(own) = &g.own else { return Ok(false) };
     if root.join(format!("materials/{material}.vmt")).exists() {
         return Ok(false);
     }
     let flat = material.rsplit_once('/').map(|(d, _)| format!("{d}/flat_normal"));
-    let out = own.vmt_in(vfs, flat.as_deref());
+    let pbr_mat = format!("{material}_pbr");
+    let out = own.vmt_in(vfs, flat.as_deref(), Some(&pbr_mat));
     if out.uses_flat {
         if let Some(f) = &flat {
             crate::paint::ensure_flat_normal(root, f)?;
         }
+    }
+    if let Some(pbr) = &out.pbr {
+        crate::paint::ensure_pbr_vmt(root, &pbr_mat, pbr)?;
     }
     ensure_vmt(root, material, &out.text, g.label)
 }

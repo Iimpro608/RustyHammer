@@ -183,10 +183,17 @@ fn agree(name: &str, t: &str) -> String {
     }
 }
 
+/// True when `name` is a companion `*_pbr.vmt` material (never listed as a blend or paint tile of its own).
+fn is_pbr_mat(name: &str) -> bool {
+    let n = crate::vfs::normalize(name);
+    let n = n.trim_start_matches("materials/").trim_end_matches(".vmt");
+    n.ends_with("_pbr")
+}
+
 /// Every blend material in the folders the map's terrain materials come from, the project's own and the terrain
 /// materials themselves.
 fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
-    let mut names: Vec<String> = used.to_vec();
+    let mut names: Vec<String> = used.iter().filter(|m| !is_pbr_mat(m)).cloned().collect();
     let mut dirs: Vec<String> = Vec::new();
     for m in used {
         if let Some((d, _)) = m.to_ascii_lowercase().rsplit_once('/') {
@@ -200,7 +207,7 @@ fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
         for f in vfs.list(d) {
             if let Some(n) = f.strip_suffix(".vmt") {
                 let n = n.trim_start_matches("materials/").to_ascii_uppercase();
-                if !names.contains(&n) {
+                if !is_pbr_mat(&n) && !names.contains(&n) {
                     names.push(n);
                 }
             }
@@ -210,13 +217,16 @@ fn blends(vfs: &crate::vfs::Vfs, used: &[String]) -> Vec<Pair> {
     for f in vfs.project_files().into_iter().map(|(f, _)| f).chain(vfs.library_files(".vmt")) {
         if let Some(n) = f.strip_suffix(".vmt") {
             let n = n.trim_start_matches("materials/").to_ascii_uppercase();
-            if !names.contains(&n) {
+            if !is_pbr_mat(&n) && !names.contains(&n) {
                 names.push(n);
             }
         }
     }
     let mut pairs = Vec::new();
     for n in names {
+        if is_pbr_mat(&n) {
+            continue;
+        }
         let d = crate::material::resolve(vfs, &n);
         if !d.shader.contains("worldvertextransition") {
             continue;
@@ -426,7 +436,7 @@ pub fn needs_blend(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(
 /// The world key value as (texture, material) pairs, unreadable materials left out.
 fn extras_of(vfs: &crate::vfs::Vfs, key: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for m in key.split(';').map(str::trim).filter(|m| !m.is_empty()) {
+    for m in key.split(';').map(str::trim).filter(|m| !m.is_empty() && !is_pbr_mat(m)) {
         if let Some(t) = texture_of(vfs, m) {
             if !out.iter().any(|(x, _)| *x == t) {
                 out.push((t, m.to_string()));
@@ -492,6 +502,9 @@ pub struct BlendLayer {
     pub bump: Option<String>,
     pub ssbump: bool,
     pub shine: Option<Shine>,
+    /// Normal map from the base's `PBR_Brush` fallback (may carry height in alpha).
+    pub pbr_bump: Option<String>,
+    /// `$mraotexture` from the base's `PBR_Brush` fallback.
     pub mrao: Option<String>,
 }
 
@@ -499,12 +512,23 @@ impl BlendLayer {
     pub fn plain(tex: impl Into<String>, surface: impl Into<String>) -> Self {
         Self { tex: tex.into(), surface: surface.into(), ..Default::default() }
     }
+
+    pub fn has_pbr(&self) -> bool {
+        self.pbr_bump.is_some() || self.mrao.is_some()
+    }
 }
 
-/// Generated text of a ground blend and whether it references the shared flat normal map.
+/// Fallback MRAO texture shipped by shaderapidx12 itself for layers without an MRAO map.
+/// It does not exist among the map's files; `$mraotexture` / `$mraotexture2` are not in
+/// `import::TEX_KEYS`, so the packing walk ignores it and never reports it as missing.
+const DEFAULT_MRAO: &str = "dev/default_mrao";
+
+/// Generated text of a ground blend, its optional `PBR_Brush` companion for shaderapidx12, and whether either
+/// references the shared flat normal map.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BlendVmt {
     pub text: String,
+    pub pbr: Option<String>,
     pub uses_flat: bool,
 }
 
@@ -535,16 +559,75 @@ pub fn blend_shine(a: Option<Shine>, b: Option<Shine>, has_bump: bool) -> Option
     }
 }
 
-/// Builds the `WorldVertexTransition` VMT text for two ground layers.
-pub fn blend_vmt_of(a: &BlendLayer, b: &BlendLayer, flat_normal: Option<&str>) -> BlendVmt {
+/// Renders a `PBR_Brush` companion blend VMT from its resolved field values (no `$parallax` in blends).
+#[allow(clippy::too_many_arguments)]
+fn pbr_blend_vmt(
+    a: &str,
+    sa: &str,
+    b: &str,
+    sb: &str,
+    xa: Option<&str>,
+    xb: Option<&str>,
+    bump_a: Option<&str>,
+    bump_b: Option<&str>,
+    mrao_a: &str,
+    mrao_b: &str,
+) -> String {
+    let mut p = format!(
+        "\"PBR_Brush\"\r\n{{\r\n\t\"$basetexture\" \"{a}\"\r\n\t\"$surfaceprop\" \"{sa}\"\r\n\t\"$basetexture2\" \"{b}\"\r\n\t\"$surfaceprop2\" \"{sb}\"\r\n"
+    );
+    if let Some(x) = xa {
+        p.push_str(&format!("\t\"$basetexturetransform\" \"{x}\"\r\n"));
+    }
+    if let Some(x) = xb {
+        p.push_str(&format!("\t\"$basetexturetransform2\" \"{x}\"\r\n"));
+    }
+    if let Some(n) = bump_a {
+        p.push_str(&format!("\t\"$bumpmap\" \"{n}\"\r\n"));
+    }
+    if let Some(n) = bump_b {
+        p.push_str(&format!("\t\"$bumpmap2\" \"{n}\"\r\n"));
+    }
+    // DEFAULT_MRAO is shipped by shaderapidx12 and absent from map files; $mraotexture/$mraotexture2
+    // are not in TEX_KEYS so packing ignores it and never reports it as missing.
+    p.push_str(&format!("\t\"$mraotexture\" \"{mrao_a}\"\r\n\t\"$mraotexture2\" \"{mrao_b}\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n}}\r\n"));
+    p
+}
+
+fn clean_val(o: &Option<String>) -> Option<&str> {
+    o.as_deref().filter(|v| !v.trim().is_empty() && !v.contains('"'))
+}
+
+fn pbr_normal<'a>(l: &'a BlendLayer, flat_normal: Option<&'a str>, uses_flat: &mut bool) -> Option<&'a str> {
+    if let Some(n) = clean_val(&l.pbr_bump) {
+        return Some(n);
+    }
+    // self-shadowed bump maps store directional basis weights, not tangent-space normals
+    if !l.ssbump {
+        if let Some(n) = clean_val(&l.bump) {
+            return Some(n);
+        }
+    }
+    if let Some(f) = flat_normal {
+        *uses_flat = true;
+        return Some(f);
+    }
+    None
+}
+
+/// Builds the `WorldVertexTransition` VMT text for two ground layers, plus a `PBR_Brush` companion and a
+/// trailing `>=DX120` `$fallbackmaterial` block when either base has a PBR look and `pbr_mat` is given.
+pub fn blend_vmt_of(a: &BlendLayer, b: &BlendLayer, flat_normal: Option<&str>, pbr_mat: Option<&str>) -> BlendVmt {
     let mut s = format!(
         "\"WorldVertexTransition\"\r\n{{\r\n\t\"$basetexture\" \"{}\"\r\n\t\"$surfaceprop\" \"{}\"\r\n\t\"$basetexture2\" \"{}\"\r\n\t\"$surfaceprop2\" \"{}\"\r\n",
         a.tex, a.surface, b.tex, b.surface
     );
-    if let Some(x) = a.transform.as_deref().filter(|v| !v.trim().is_empty() && !v.contains('"')) {
+    let xa = clean_val(&a.transform);
+    let xb = clean_val(&b.transform);
+    if let Some(x) = xa {
         s.push_str(&format!("\t\"$basetexturetransform\" \"{x}\"\r\n"));
     }
-    if let Some(x) = b.transform.as_deref().filter(|v| !v.trim().is_empty() && !v.contains('"')) {
+    if let Some(x) = xb {
         s.push_str(&format!("\t\"$basetexturetransform2\" \"{x}\"\r\n"));
     }
     // $ssbump switches both layers together, so ordinary and self-shadowed bumps cannot be mixed
@@ -591,19 +674,24 @@ pub fn blend_vmt_of(a: &BlendLayer, b: &BlendLayer, flat_normal: Option<&str>) -
             s.push_str("\t\"$basetexture2noenvmap\" \"1\"\r\n");
         }
     }
-    if let Some(m) = a.mrao.as_deref().filter(|v| !v.trim().is_empty() && !v.contains('"')) {
-        s.push_str(&format!("\t\"$mraotexture\" \"{m}\"\r\n"));
-    }
-    if let Some(m) = b.mrao.as_deref().filter(|v| !v.trim().is_empty() && !v.contains('"')) {
-        s.push_str(&format!("\t\"$mraotexture2\" \"{m}\"\r\n"));
-    }
+    let pbr_name = (a.has_pbr() || b.has_pbr()).then_some(pbr_mat).flatten().filter(|v| !v.trim().is_empty() && !v.contains('"'));
+    let pbr = if let Some(name) = pbr_name {
+        s.push_str(&format!("\t\">=DX120\"\r\n\t{{\r\n\t\t\"$fallbackmaterial\" \"{name}\"\r\n\t}}\r\n"));
+        let na = pbr_normal(a, flat_normal, &mut uses_flat);
+        let nb = pbr_normal(b, flat_normal, &mut uses_flat);
+        let ma = clean_val(&a.mrao).unwrap_or(DEFAULT_MRAO);
+        let mb = clean_val(&b.mrao).unwrap_or(DEFAULT_MRAO);
+        Some(pbr_blend_vmt(&a.tex, &a.surface, &b.tex, &b.surface, xa, xb, na, nb, ma, mb))
+    } else {
+        None
+    };
     s.push_str("}\r\n");
-    BlendVmt { text: s, uses_flat }
+    BlendVmt { text: s, pbr, uses_flat }
 }
 
 /// The blend material file for `a` ($basetexture) and `b` ($basetexture2), each with its surface.
 pub fn blend_vmt(a: &str, sa: &str, b: &str, sb: &str) -> String {
-    blend_vmt_of(&BlendLayer::plain(a, sa), &BlendLayer::plain(b, sb), None).text
+    blend_vmt_of(&BlendLayer::plain(a, sa), &BlendLayer::plain(b, sb), None, None).text
 }
 
 fn is_true_vmt(v: Option<&str>) -> bool {
@@ -635,6 +723,56 @@ fn is_lit_surface(shader: &str) -> bool {
     shader == "lightmappedgeneric" || shader.starts_with("lightmappedgeneric_") || shader.contains("worldvertextransition")
 }
 
+fn clean_mat(v: &str) -> Option<String> {
+    let t = v.trim();
+    if t.is_empty() || t.contains(['"', '\r', '\n']) {
+        return None;
+    }
+    let n = crate::vfs::normalize(t);
+    let n = n.trim_start_matches("materials/").trim_end_matches(".vmt").trim();
+    (!n.is_empty()).then(|| n.to_string())
+}
+
+fn is_dx12_block(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case(">=dx120") || k.eq_ignore_ascii_case("==dx120") || k.eq_ignore_ascii_case(">=dx110")
+}
+
+/// Reads the PBR normal map and MRAO texture for layer 1 (or layer 2 when `second`) from the material's
+/// `>=DX120` / `==DX120` / `>=DX110` `$fallbackmaterial` when that material exists, uses shader `PBR_Brush`,
+/// and the named `.vtf` files exist in `vfs`.
+fn read_pbr_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> (Option<String>, Option<String>) {
+    let Some((_, raw)) = crate::material::as_written(vfs, mat) else {
+        return (None, None);
+    };
+    let fallback = raw
+        .iter()
+        .rev()
+        .filter(|n| matches!(n.value, crate::kv::Value::Block(_)) && is_dx12_block(&n.key))
+        .find_map(|b| {
+            b.children()
+                .iter()
+                .rev()
+                .find(|c| c.key.eq_ignore_ascii_case("$fallbackmaterial"))
+                .and_then(|c| c.str())
+                .and_then(clean_mat)
+        });
+    let Some(fallback) = fallback else {
+        return (None, None);
+    };
+    let Some((shader, params)) = crate::material::expanded(vfs, &fallback) else {
+        return (None, None);
+    };
+    if shader != "pbr_brush" {
+        return (None, None);
+    }
+    let get = |k: &str| params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str());
+    let (k_bump, k_mrao) = if second { ("$bumpmap2", "$mraotexture2") } else { ("$bumpmap", "$mraotexture") };
+    let pbr_bump = get(k_bump).and_then(clean_tex).filter(|t| vfs.exists(&crate::material::vtf_path(t)));
+    let mrao = get(k_mrao).and_then(clean_tex).filter(|t| vfs.exists(&crate::material::vtf_path(t)));
+    (pbr_bump, mrao)
+}
+
 /// Reads layer 1 (or layer 2 when `second` is true on a blend) of a material from `vfs`, with patches and DirectX
 /// blocks resolved.
 fn read_layer_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> Option<BlendLayer> {
@@ -643,10 +781,10 @@ fn read_layer_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> Option<Ble
         return None;
     }
     let get = |k: &str| params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str());
-    let (k_tex, k_surf, k_bump, k_norm, k_noenv, k_mrao) = if second {
-        ("$basetexture2", "$surfaceprop2", "$bumpmap2", "$normalmap2", "$basetexture2noenvmap", "$mraotexture2")
+    let (k_tex, k_surf, k_bump, k_norm, k_noenv) = if second {
+        ("$basetexture2", "$surfaceprop2", "$bumpmap2", "$normalmap2", "$basetexture2noenvmap")
     } else {
-        ("$basetexture", "$surfaceprop", "$bumpmap", "$normalmap", "$basetexturenoenvmap", "$mraotexture")
+        ("$basetexture", "$surfaceprop", "$bumpmap", "$normalmap", "$basetexturenoenvmap")
     };
     let tex = get(k_tex).and_then(clean_tex).or_else(|| (!second).then(|| clean_tex(mat)).flatten())?;
     let surface = get(k_surf).and_then(clean_prop).unwrap_or_else(|| "dirt".into());
@@ -676,8 +814,8 @@ fn read_layer_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> Option<Ble
     } else {
         None
     };
-    let mrao = get(k_mrao).and_then(clean_tex).filter(|t| vfs.exists(&crate::material::vtf_path(t)));
-    Some(BlendLayer { tex, surface, transform: None, bump, ssbump, shine, mrao })
+    let (pbr_bump, mrao) = read_pbr_slot(vfs, mat, second);
+    Some(BlendLayer { tex, surface, transform: None, bump, ssbump, shine, pbr_bump, mrao })
 }
 
 /// Reads what a base material contributes to a ground blend (layer 1 if it is itself a blend).
@@ -710,6 +848,17 @@ pub fn ensure_flat_normal(root: &Path, flat_tex: &str) -> Result<bool, String> {
         return Ok(false);
     }
     write_atomic_bytes(&dst, &flat_normal_vtf())?;
+    Ok(true)
+}
+
+/// Writes `materials/<pbr_mat>.vmt` into `root` atomically when absent; returns true when written now.
+/// Never overwrites an existing file and never adds a user-facing title to `names.json`.
+pub fn ensure_pbr_vmt(root: &Path, pbr_mat: &str, text: &str) -> Result<bool, String> {
+    let dst = root.join(format!("materials/{pbr_mat}.vmt"));
+    if dst.exists() {
+        return Ok(false);
+    }
+    write_atomic_bytes(&dst, text.as_bytes())?;
     Ok(true)
 }
 
@@ -793,9 +942,10 @@ pub fn make_blend(world: &mut World, keep: &str, with: &str) -> Result<String, S
     let mut lb = layer_for_tex(&vfs, with, &pairs, &extras, &surface(with), Some(&own_dir));
     la.transform = xa.clone();
     lb.transform = xb.clone();
-    let flat = format!("{own_dir}/flat_normal");
-    let out = blend_vmt_of(&la, &lb, Some(&flat));
     let leaf = blend_leaf(keep, with, &format!("{}|{}", xa.as_deref().unwrap_or(""), xb.as_deref().unwrap_or("")));
+    let flat = format!("{own_dir}/flat_normal");
+    let pbr_mat = format!("{own_dir}/{leaf}_pbr");
+    let out = blend_vmt_of(&la, &lb, Some(&flat), Some(&pbr_mat));
     let names = world.resource::<crate::ui::UiState>().terrain.swatches.clone();
     let name = |t: &str| names.iter().find(|(x, _)| x == t).map_or_else(|| name_of(t), |(_, n)| n.clone());
     let title = format!("Смесь: {} и {}", name(keep), name(with));
@@ -809,7 +959,7 @@ pub fn make_blend(world: &mut World, keep: &str, with: &str) -> Result<String, S
     Ok(m)
 }
 
-/// Keys the editor's blend writer may emit after the four base keys.
+/// Keys the editor's stock blend writer may emit after the four base keys.
 const WRITER_KEYS: &[&str] = &[
     "$basetexturetransform",
     "$basetexturetransform2",
@@ -822,8 +972,6 @@ const WRITER_KEYS: &[&str] = &[
     "$basealphaenvmapmask",
     "$basetexturenoenvmap",
     "$basetexture2noenvmap",
-    "$mraotexture",
-    "$mraotexture2",
 ];
 
 struct OwnBlendParsed {
@@ -833,10 +981,11 @@ struct OwnBlendParsed {
     sb: String,
     xa: Option<String>,
     xb: Option<String>,
+    fallback: Option<String>,
 }
 
-fn exact_kv_line(line: &str) -> Option<(&str, &str)> {
-    let rest = line.strip_prefix("\t\"")?;
+fn exact_kv_line_indented<'a>(line: &'a str, indent: &str) -> Option<(&'a str, &'a str)> {
+    let rest = line.strip_prefix(indent)?.strip_prefix('"')?;
     let (k, rest) = rest.split_once("\" \"")?;
     let v = rest.strip_suffix('"')?;
     if k.contains('"') || v.contains('"') || k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
@@ -845,8 +994,13 @@ fn exact_kv_line(line: &str) -> Option<(&str, &str)> {
     Some((k, v))
 }
 
-/// Recognises a blend VMT written by the editor (colour-only or with any keys this writer adds).
-/// Any other line, comment, block or formatting change returns None so hand-edited materials stay untouched.
+fn exact_kv_line(line: &str) -> Option<(&str, &str)> {
+    exact_kv_line_indented(line, "\t")
+}
+
+/// Recognises a stock blend VMT written by the editor (colour-only or with any keys / trailing `>=DX120` block
+/// this writer adds). Any other line, comment, block or formatting change returns None so hand-edited materials
+/// stay untouched.
 fn parse_own_blend(text: &str) -> Option<OwnBlendParsed> {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let body = text.strip_suffix(nl)?;
@@ -860,33 +1014,76 @@ fn parse_own_blend(text: &str) -> Option<OwnBlendParsed> {
         exact_kv_line(lines[4]).filter(|(k, _)| *k == "$basetexture2")?.1,
         exact_kv_line(lines[5]).filter(|(k, _)| *k == "$surfaceprop2")?.1,
     );
+    let mut kv_end = lines.len() - 1;
+    let mut fallback = None;
+    if kv_end >= 10 && lines[kv_end - 4] == "\t\">=DX120\"" && lines[kv_end - 3] == "\t{" && lines[kv_end - 1] == "\t}" {
+        let (k, v) = exact_kv_line_indented(lines[kv_end - 2], "\t\t")?;
+        if k != "$fallbackmaterial" || v.trim().is_empty() {
+            return None;
+        }
+        fallback = Some(v.to_string());
+        kv_end -= 4;
+    }
     let mut seen: Vec<&str> = Vec::new();
     let mut xa = None;
     let mut xb = None;
-    let mut stripped = Vec::with_capacity(lines.len());
-    for (i, &line) in lines.iter().enumerate() {
-        if i >= 6 && i + 1 < lines.len() {
-            let (k, v) = exact_kv_line(line)?;
-            if !WRITER_KEYS.contains(&k) || seen.contains(&k) {
-                return None;
-            }
-            seen.push(k);
-            if k == "$basetexturetransform" {
-                xa = Some(v.to_string());
-            } else if k == "$basetexturetransform2" {
-                xb = Some(v.to_string());
-            }
-            continue;
+    for &line in &lines[6..kv_end] {
+        let (k, v) = exact_kv_line(line)?;
+        if !WRITER_KEYS.contains(&k) || seen.contains(&k) {
+            return None;
         }
-        stripped.push(line);
+        seen.push(k);
+        if k == "$basetexturetransform" {
+            xa = Some(v.to_string());
+        } else if k == "$basetexturetransform2" {
+            xb = Some(v.to_string());
+        }
     }
+    let mut stripped = Vec::with_capacity(7);
+    stripped.extend_from_slice(&lines[..6]);
+    stripped.push(lines[lines.len() - 1]);
     let mut kept = stripped.join(nl);
     kept.push_str(nl);
     let want = blend_vmt(a, sa, b, sb).replace("\r\n", nl);
     if kept != want {
         return None;
     }
-    Some(OwnBlendParsed { a: a.to_string(), sa: sa.to_string(), b: b.to_string(), sb: sb.to_string(), xa, xb })
+    Some(OwnBlendParsed { a: a.to_string(), sa: sa.to_string(), b: b.to_string(), sb: sb.to_string(), xa, xb, fallback })
+}
+
+/// Recognises a `*_pbr.vmt` companion file whose text is byte-for-byte what [`pbr_blend_vmt`] would emit for
+/// some state (CRLF or LF). Any extra key, comment, block or formatting tweak returns false so hand-edited files
+/// are left untouched.
+fn is_own_pbr_blend(text: &str) -> bool {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Some(body) = text.strip_suffix(nl) else { return false };
+    let lines: Vec<&str> = body.split(nl).collect();
+    if lines.len() < 10 {
+        return false;
+    }
+    let Some((_, a)) = exact_kv_line(lines[2]).filter(|(k, v)| *k == "$basetexture" && !v.trim().is_empty()) else { return false };
+    let Some((_, sa)) = exact_kv_line(lines[3]).filter(|(k, v)| *k == "$surfaceprop" && !v.trim().is_empty()) else { return false };
+    let Some((_, b)) = exact_kv_line(lines[4]).filter(|(k, v)| *k == "$basetexture2" && !v.trim().is_empty()) else { return false };
+    let Some((_, sb)) = exact_kv_line(lines[5]).filter(|(k, v)| *k == "$surfaceprop2" && !v.trim().is_empty()) else { return false };
+    let (mut xa, mut xb, mut bump_a, mut bump_b, mut mrao_a, mut mrao_b, mut has_env) = (None, None, None, None, None, None, false);
+    for &line in &lines[6..lines.len() - 1] {
+        let Some((k, v)) = exact_kv_line(line) else { return false };
+        if v.trim().is_empty() {
+            return false;
+        }
+        match k {
+            "$basetexturetransform" if xa.is_none() => xa = Some(v),
+            "$basetexturetransform2" if xb.is_none() => xb = Some(v),
+            "$bumpmap" if bump_a.is_none() => bump_a = Some(v),
+            "$bumpmap2" if bump_b.is_none() => bump_b = Some(v),
+            "$mraotexture" if mrao_a.is_none() => mrao_a = Some(v),
+            "$mraotexture2" if mrao_b.is_none() => mrao_b = Some(v),
+            "$envmap" if !has_env && v == "env_cubemap" => has_env = true,
+            _ => return false,
+        }
+    }
+    let (Some(ma), Some(mb), true) = (mrao_a, mrao_b, has_env) else { return false };
+    pbr_blend_vmt(a, sa, b, sb, xa, xb, bump_a, bump_b, ma, mb).replace("\r\n", nl) == text
 }
 
 /// Outcome of checking one blend file of the map against its base materials as they are now.
@@ -896,13 +1093,17 @@ pub enum RefreshOutcome {
     Skipped,
     /// Already up to date: no file write performed.
     Unchanged,
-    /// Atomically rewritten (and/or `flat_normal.vtf` written) to match the bases now.
+    /// Atomically rewritten (and/or `flat_normal.vtf` or `_pbr.vmt` written/removed) to match the bases now.
     Updated,
 }
 
-/// Brings one blend file in `root/materials/<own_dir>/` up to date if it is editor-written and stale.
+/// Brings one blend file in `root/materials/<own_dir>/` (and its companion `_pbr.vmt`) up to date if it is
+/// editor-written and stale.
 pub fn refresh_blend_file(vfs: &crate::vfs::Vfs, root: &Path, own_dir: &str, mat: &str, pairs: &[Pair], extras: &[(String, String)]) -> Result<RefreshOutcome, String> {
     let norm = crate::vfs::normalize(mat).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    if is_pbr_mat(&norm) {
+        return Ok(RefreshOutcome::Skipped);
+    }
     let Some((dir, leaf)) = norm.rsplit_once('/') else { return Ok(RefreshOutcome::Skipped) };
     let rel = format!("materials/{norm}.vmt");
     if !dir.eq_ignore_ascii_case(own_dir) || leaf.is_empty() || !crate::vfs::safe_rel(&rel) {
@@ -914,22 +1115,51 @@ pub fn refresh_blend_file(vfs: &crate::vfs::Vfs, root: &Path, own_dir: &str, mat
     }
     let Ok(text) = std::fs::read_to_string(&path) else { return Ok(RefreshOutcome::Skipped) };
     let Some(parsed) = parse_own_blend(&text) else { return Ok(RefreshOutcome::Skipped) };
+    let pbr_mat = format!("{norm}_pbr");
+    if parsed.fallback.as_deref().is_some_and(|f| !f.eq_ignore_ascii_case(&pbr_mat)) {
+        return Ok(RefreshOutcome::Skipped);
+    }
     let mut la = layer_for_tex(vfs, &parsed.a, pairs, extras, &parsed.sa, Some(own_dir));
     let mut lb = layer_for_tex(vfs, &parsed.b, pairs, extras, &parsed.sb, Some(own_dir));
     la.transform = parsed.xa;
     lb.transform = parsed.xb;
     let flat = format!("{own_dir}/flat_normal");
-    let out = blend_vmt_of(&la, &lb, Some(&flat));
+    let out = blend_vmt_of(&la, &lb, Some(&flat), Some(&pbr_mat));
     let flat_path = root.join(format!("materials/{flat}.vtf"));
-    if out.text == text && (!out.uses_flat || flat_path.is_file()) {
+    let pbr_path = root.join(format!("materials/{pbr_mat}.vmt"));
+    let pbr_disk = match std::fs::read_to_string(&pbr_path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Ok(RefreshOutcome::Skipped),
+    };
+    let pbr_hand_edited = pbr_disk.as_deref().is_some_and(|t| !is_own_pbr_blend(t));
+    let stock_same = out.text == text;
+    let flat_ok = !out.uses_flat || flat_path.is_file();
+    let pbr_ok = pbr_hand_edited
+        || match (&out.pbr, &pbr_disk) {
+            (Some(want), Some(have)) => want == have,
+            (None, None) => true,
+            _ => false,
+        };
+    if stock_same && flat_ok && pbr_ok {
         return Ok(RefreshOutcome::Unchanged);
     }
     let mut changed = false;
     if out.uses_flat {
         changed |= ensure_flat_normal(root, &flat)?;
     }
-    if out.text != text {
+    if let Some(want) = &out.pbr {
+        if !pbr_hand_edited && pbr_disk.as_deref() != Some(want.as_str()) {
+            write_atomic_bytes(&pbr_path, want.as_bytes())?;
+            changed = true;
+        }
+    }
+    if !stock_same {
         write_atomic_bytes(&path, out.text.as_bytes())?;
+        changed = true;
+    }
+    if out.pbr.is_none() && !pbr_hand_edited && pbr_disk.is_some() {
+        std::fs::remove_file(&pbr_path).map_err(|e| format!("не удалить {}: {e}", pbr_path.display()))?;
         changed = true;
     }
     Ok(if changed { RefreshOutcome::Updated } else { RefreshOutcome::Unchanged })
@@ -971,6 +1201,9 @@ fn apply_blend_updates(world: &mut World, root: &Path, updated: &[String]) {
 pub fn refresh_blend(world: &mut World, mat: &str) -> bool {
     let Ok((root, own_dir)) = crate::groundsel::map_own_dir(world, "") else { return false };
     let norm = crate::vfs::normalize(mat).trim_start_matches("materials/").trim_end_matches(".vmt").to_string();
+    if is_pbr_mat(&norm) {
+        return false;
+    }
     let Some((dir, leaf)) = norm.rsplit_once('/') else { return false };
     if !dir.eq_ignore_ascii_case(&own_dir) || leaf.is_empty() {
         return false;
@@ -1007,7 +1240,9 @@ pub fn refresh_map_blends(world: &mut World) {
         .filter(|e| e.path().is_file())
         .filter_map(|e| {
             let low = e.file_name().to_string_lossy().to_ascii_lowercase();
-            low.strip_suffix(".vmt").map(|stem| format!("{own_dir}/{stem}"))
+            low.strip_suffix(".vmt")
+                .filter(|stem| !stem.ends_with("_pbr"))
+                .map(|stem| format!("{own_dir}/{stem}"))
         })
         .collect();
     files.sort();
@@ -1425,8 +1660,9 @@ mod tests {
     #[test]
     fn plain_blend_matches_colour_only_text_exactly() {
         let legacy = "\"WorldVertexTransition\"\r\n{\r\n\t\"$basetexture\" \"nature/dirt\"\r\n\t\"$surfaceprop\" \"dirt\"\r\n\t\"$basetexture2\" \"nature/grass\"\r\n\t\"$surfaceprop2\" \"grass\"\r\n}\r\n";
-        let out = blend_vmt_of(&BlendLayer::plain("nature/dirt", "dirt"), &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"));
+        let out = blend_vmt_of(&BlendLayer::plain("nature/dirt", "dirt"), &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"), Some("rh_m/blend_pbr"));
         assert!(!out.uses_flat);
+        assert!(out.pbr.is_none());
         assert_eq!(out.text, legacy);
         assert_eq!(blend_vmt("nature/dirt", "dirt", "nature/grass", "grass"), legacy);
     }
@@ -1439,18 +1675,18 @@ mod tests {
         b.bump = Some("nature/rock_n".into());
 
         // both have ordinary normals: no flat map
-        let both = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"));
-        assert!(!both.uses_flat);
+        let both = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
+        assert!(!both.uses_flat && both.pbr.is_none());
         assert!(both.text.contains("\"$bumpmap\" \"nature/dirt_n\"\r\n") && both.text.contains("\"$bumpmap2\" \"nature/rock_n\"\r\n") && !both.text.contains("$ssbump"), "{}", both.text);
 
         // only first has a normal: flat map for second
-        let first_only = blend_vmt_of(&a, &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"));
-        assert!(first_only.uses_flat);
+        let first_only = blend_vmt_of(&a, &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
+        assert!(first_only.uses_flat && first_only.pbr.is_none());
         assert!(first_only.text.contains("\"$bumpmap\" \"nature/dirt_n\"\r\n") && first_only.text.contains("\"$bumpmap2\" \"rh_m/flat_normal\"\r\n"), "{}", first_only.text);
 
         // only second has a normal: flat map for first
-        let second_only = blend_vmt_of(&BlendLayer::plain("nature/grass", "grass"), &b, Some("rh_m/flat_normal"));
-        assert!(second_only.uses_flat);
+        let second_only = blend_vmt_of(&BlendLayer::plain("nature/grass", "grass"), &b, Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
+        assert!(second_only.uses_flat && second_only.pbr.is_none());
         assert!(second_only.text.contains("\"$bumpmap\" \"rh_m/flat_normal\"\r\n") && second_only.text.contains("\"$bumpmap2\" \"nature/rock_n\"\r\n"), "{}", second_only.text);
     }
 
@@ -1464,8 +1700,8 @@ mod tests {
         b.ssbump = true;
 
         // both ssbump: write both and $ssbump 1
-        let both = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"));
-        assert!(!both.uses_flat);
+        let both = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
+        assert!(!both.uses_flat && both.pbr.is_none());
         assert!(both.text.contains("\"$bumpmap\" \"nature/a_ss\"\r\n") && both.text.contains("\"$bumpmap2\" \"nature/b_ss\"\r\n") && both.text.contains("\"$ssbump\" \"1\"\r\n"), "{}", both.text);
 
         // mixed ssbump + ordinary, or ssbump + none, either way -> colour only
@@ -1473,7 +1709,7 @@ mod tests {
         ord.bump = Some("nature/b_n".into());
         let plain = BlendLayer::plain("nature/b", "dirt");
         for (l1, l2) in [(&a, &ord), (&ord, &a), (&a, &plain), (&plain, &a)] {
-            let out = blend_vmt_of(l1, l2, Some("rh_m/flat_normal"));
+            let out = blend_vmt_of(l1, l2, Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
             assert!(!out.uses_flat && !out.text.contains("$bumpmap") && !out.text.contains("$ssbump"), "{}", out.text);
         }
     }
@@ -1518,7 +1754,7 @@ mod tests {
         let mut a = BlendLayer::plain("nature/tile", "tile");
         a.bump = Some("nature/tile_n".into());
         a.shine = sh(0.25, EnvMask::NormalAlpha);
-        let out = blend_vmt_of(&a, &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"));
+        let out = blend_vmt_of(&a, &BlendLayer::plain("nature/grass", "grass"), Some("rh_m/flat_normal"), Some("rh_m/b_pbr"));
         assert!(out.uses_flat);
         assert!(out.text.contains("\"$envmap\" \"env_cubemap\"\r\n"), "{}", out.text);
         assert!(out.text.contains("\"$envmaptint\" \"[0.25 0.25 0.25]\"\r\n"), "{}", out.text);
@@ -1528,20 +1764,95 @@ mod tests {
     }
 
     #[test]
-    fn blend_mrao_keys_only_for_layers_that_have_them() {
-        let mut a = BlendLayer::plain("nature/a", "dirt");
-        a.mrao = Some("nature/a_mrao".into());
-        let b = BlendLayer::plain("nature/b", "grass");
-        let one = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"));
-        assert!(one.text.contains("\"$mraotexture\" \"nature/a_mrao\"\r\n") && !one.text.contains("$mraotexture2"), "{}", one.text);
+    fn pbr_blend_writes_trailing_dx12_block_and_companion_pbr_brush_file() {
+        let mut a = BlendLayer::plain("mine/stone", "rock");
+        a.bump = Some("mine/stone_normal".into());
+        a.pbr_bump = Some("mine/stone_normalh".into());
+        a.mrao = Some("mine/stone_mrao".into());
 
-        let mut b2 = b.clone();
-        b2.mrao = Some("nature/b_mrao".into());
-        let both = blend_vmt_of(&a, &b2, Some("rh_m/flat_normal"));
-        assert!(both.text.contains("\"$mraotexture\" \"nature/a_mrao\"\r\n") && both.text.contains("\"$mraotexture2\" \"nature/b_mrao\"\r\n"), "{}", both.text);
+        let mut b = BlendLayer::plain("mine/mud", "mud");
+        b.bump = Some("mine/mud_normal".into());
+        b.pbr_bump = Some("mine/mud_normal".into());
+        b.mrao = Some("mine/mud_mrao".into());
 
-        let second = blend_vmt_of(&BlendLayer::plain("nature/a", "dirt"), &b2, Some("rh_m/flat_normal"));
-        assert!(!second.text.contains("\"$mraotexture\"") && second.text.contains("\"$mraotexture2\" \"nature/b_mrao\"\r\n"), "{}", second.text);
+        let block_tail = "\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh_m/blend_a_b_pbr\"\r\n\t}\r\n}\r\n";
+
+        // both bases PBR
+        let both = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(!both.uses_flat);
+        assert!(both.text.ends_with(block_tail), "{}", both.text);
+        assert!(!both.text.contains("$mraotexture"), "{}", both.text);
+        let p = both.pbr.as_deref().unwrap();
+        assert!(p.starts_with("\"PBR_Brush\"\r\n{\r\n"), "{p}");
+        assert!(p.contains("\t\"$basetexture\" \"mine/stone\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$surfaceprop\" \"rock\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$basetexture2\" \"mine/mud\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$surfaceprop2\" \"mud\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap\" \"mine/stone_normalh\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap2\" \"mine/mud_normal\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture\" \"mine/stone_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture2\" \"mine/mud_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$envmap\" \"env_cubemap\"\r\n"), "{p}");
+        assert!(!p.contains("$parallax"), "{p}");
+
+        // first-only PBR, second plain (no normal -> flat map, default MRAO)
+        let plain_b = BlendLayer::plain("nature/grass", "grass");
+        let first_plain = blend_vmt_of(&a, &plain_b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(first_plain.uses_flat);
+        assert!(first_plain.text.ends_with(block_tail), "{}", first_plain.text);
+        assert!(!first_plain.text.contains("$mraotexture"), "{}", first_plain.text);
+        let p = first_plain.pbr.as_deref().unwrap();
+        assert!(p.contains("\t\"$bumpmap\" \"mine/stone_normalh\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap2\" \"rh_m/flat_normal\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture\" \"mine/stone_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture2\" \"dev/default_mrao\"\r\n"), "{p}");
+
+        // first-only PBR, second has stock normal -> keeps stock normal, no flat map, default MRAO
+        let mut stock_b = BlendLayer::plain("nature/dirt", "dirt");
+        stock_b.bump = Some("nature/dirt_n".into());
+        let first_stock = blend_vmt_of(&a, &stock_b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(!first_stock.uses_flat);
+        let p = first_stock.pbr.as_deref().unwrap();
+        assert!(p.contains("\t\"$bumpmap\" \"mine/stone_normalh\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap2\" \"nature/dirt_n\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture\" \"mine/stone_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture2\" \"dev/default_mrao\"\r\n"), "{p}");
+
+        // second-only PBR, first plain (flat normal, default MRAO)
+        let plain_a = BlendLayer::plain("nature/grass", "grass");
+        let second_plain = blend_vmt_of(&plain_a, &b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(second_plain.uses_flat);
+        assert!(second_plain.text.ends_with(block_tail), "{}", second_plain.text);
+        let p = second_plain.pbr.as_deref().unwrap();
+        assert!(p.contains("\t\"$bumpmap\" \"rh_m/flat_normal\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap2\" \"mine/mud_normal\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture\" \"dev/default_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture2\" \"mine/mud_mrao\"\r\n"), "{p}");
+
+        // second-only PBR, first has stock normal -> uses stock normal for first
+        let mut stock_a = BlendLayer::plain("nature/dirt", "dirt");
+        stock_a.bump = Some("nature/dirt_n".into());
+        let second_stock = blend_vmt_of(&stock_a, &b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(!second_stock.uses_flat);
+        let p = second_stock.pbr.as_deref().unwrap();
+        assert!(p.contains("\t\"$bumpmap\" \"nature/dirt_n\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$bumpmap2\" \"mine/mud_normal\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture\" \"dev/default_mrao\"\r\n"), "{p}");
+        assert!(p.contains("\t\"$mraotexture2\" \"mine/mud_mrao\"\r\n"), "{p}");
+
+        // neither PBR -> no block, no _pbr file
+        let no_pbr = blend_vmt_of(&stock_a, &plain_b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(no_pbr.pbr.is_none());
+        assert!(!no_pbr.text.contains("DX120") && !no_pbr.text.contains("$fallbackmaterial"), "{}", no_pbr.text);
+
+        // when only _pbr needs flat_normal (stock blend has no bumps), uses_flat is still true
+        let mut mrao_only = BlendLayer::plain("mine/m", "rock");
+        mrao_only.mrao = Some("mine/m_mrao".into());
+        let pbr_flat = blend_vmt_of(&mrao_only, &plain_b, Some("rh_m/flat_normal"), Some("rh_m/blend_a_b_pbr"));
+        assert!(pbr_flat.uses_flat);
+        assert!(!pbr_flat.text.contains("$bumpmap"), "{}", pbr_flat.text);
+        let p = pbr_flat.pbr.as_deref().unwrap();
+        assert!(p.contains("\t\"$bumpmap\" \"rh_m/flat_normal\"\r\n") && p.contains("\t\"$bumpmap2\" \"rh_m/flat_normal\"\r\n"), "{p}");
     }
 
     #[test]
@@ -1567,16 +1878,41 @@ mod tests {
         let vtf = flat_normal_vtf();
         write("materials/t/a.vtf", &vtf);
         write("materials/t/a_n.vtf", &vtf);
+        write("materials/t/a_normalh.vtf", &vtf);
         write("materials/t/a_mrao.vtf", &vtf);
         write("materials/t/b_n.vtf", &vtf);
         write(
+            "materials/t/base_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$bumpmap\" \"t/a_normalh\"\n\t\"$mraotexture\" \"t/a_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n}\n",
+        );
+        write(
             "materials/t/base.vmt",
-            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$surfaceprop\" \"rock\"\n\t\"$normalmap\" \"t/a_n\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$envmaptint\" \"[.4 .4 .4]\"\n\t\"$normalmapalphaenvmapmask\" \"1\"\n\t\"$mraotexture\" \"t/a_mrao\"\n}\n",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$surfaceprop\" \"rock\"\n\t\"$normalmap\" \"t/a_n\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$envmaptint\" \"[.4 .4 .4]\"\n\t\"$normalmapalphaenvmapmask\" \"1\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"t/base_pbr\"\n\t}\n}\n",
         );
         write("materials/t/patched.vmt", b"\"patch\"\n{\n\t\"include\" \"materials/t/base.vmt\"\n\t\"insert\"\n\t{\n\t\t\"$surfaceprop\" \"concrete\"\n\t}\n}\n");
         write(
+            "materials/t/eq120.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"==dx120\"\n\t{\n\t\t\"$fallbackmaterial\" \"t/base_pbr\"\n\t}\n}\n",
+        );
+        write(
+            "materials/t/ge110.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\">=dx110\"\n\t{\n\t\t\"$fallbackmaterial\" \"t/base_pbr\"\n\t}\n}\n",
+        );
+        write(
+            "materials/t/wrong_shader_pbr.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$bumpmap\" \"t/a_normalh\"\n\t\"$mraotexture\" \"t/a_mrao\"\n}\n",
+        );
+        write(
+            "materials/t/wrong_shader.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"t/wrong_shader_pbr\"\n\t}\n}\n",
+        );
+        write(
+            "materials/t/missing_pbr_vtfs_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$bumpmap\" \"t/no_normalh\"\n\t\"$mraotexture\" \"t/no_mrao\"\n}\n",
+        );
+        write(
             "materials/t/missing_bump.vmt",
-            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$bumpmap\" \"t/does_not_exist\"\n\t\"$mraotexture\" \"t/no_mrao\"\n}\n",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"t/a\"\n\t\"$bumpmap\" \"t/does_not_exist\"\n\t\"$mraotexture\" \"t/a_mrao\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"t/missing_pbr_vtfs_pbr\"\n\t}\n}\n",
         );
         write(
             "materials/t/unlit.vmt",
@@ -1589,21 +1925,39 @@ mod tests {
 
         let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
 
+        // patch keeps >=DX120 block and reads PBR_Brush normal + MRAO through it
         let p = read_layer(&vfs, "t/patched").unwrap();
         assert_eq!(p.tex, "t/a");
         assert_eq!(p.surface, "concrete");
         assert_eq!(p.bump.as_deref(), Some("t/a_n"));
         assert!(!p.ssbump);
         assert_eq!(p.shine, Some(Shine { tint: [0.4; 3], mask: EnvMask::NormalAlpha }));
+        assert_eq!(p.pbr_bump.as_deref(), Some("t/a_normalh"));
         assert_eq!(p.mrao.as_deref(), Some("t/a_mrao"));
 
+        // ==DX120 and >=DX110 (case-insensitive) are accepted too
+        for m in ["t/eq120", "t/ge110"] {
+            let l = read_layer(&vfs, m).unwrap();
+            assert_eq!(l.pbr_bump.as_deref(), Some("t/a_normalh"), "{m}");
+            assert_eq!(l.mrao.as_deref(), Some("t/a_mrao"), "{m}");
+        }
+
+        // fallback with a shader other than PBR_Brush is ignored
+        let ws = read_layer(&vfs, "t/wrong_shader").unwrap();
+        assert_eq!(ws.pbr_bump, None);
+        assert_eq!(ws.mrao, None);
+
+        // missing .vtf files are filtered out, and stray root $mraotexture on LightmappedGeneric is ignored
         let mb = read_layer(&vfs, "t/missing_bump").unwrap();
         assert_eq!(mb.bump, None);
+        assert_eq!(mb.pbr_bump, None);
         assert_eq!(mb.mrao, None);
 
         let ul = read_layer(&vfs, "t/unlit").unwrap();
         assert_eq!(ul.bump, None);
         assert_eq!(ul.shine, None);
+        assert_eq!(ul.pbr_bump, None);
+        assert_eq!(ul.mrao, None);
 
         // a blend used as a base contributes its layer-one keys (and respects $basetexturenoenvmap)
         let bb = read_layer(&vfs, "t/blend_base").unwrap();
@@ -1682,6 +2036,111 @@ mod tests {
         write(other_path.clone(), old.as_bytes());
         assert_eq!(refresh_blend_file(&vfs, &root, "rh_demo", other, &[], &[]).unwrap(), RefreshOutcome::Skipped);
         assert_eq!(std::fs::read_to_string(&other_path).unwrap(), old);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_creates_and_removes_pbr_companion_and_keeps_hand_edited_pbr_file() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_refresh_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let root = dir.join("content");
+        let write = |p: std::path::PathBuf, data: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let vtf = flat_normal_vtf();
+        write(game.join("materials/nature/grass.vtf"), &vtf);
+        write(game.join("materials/nature/grass.vmt"), b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"nature/grass\"\n\t\"$surfaceprop\" \"grass\"\n}\n");
+        write(game.join("materials/mine/brick.vtf"), &vtf);
+        write(game.join("materials/mine/brick_normal.vtf"), &vtf);
+        write(game.join("materials/mine/brick_normalh.vtf"), &vtf);
+        write(game.join("materials/mine/brick_mrao.vtf"), &vtf);
+        write(
+            game.join("materials/mine/brick_pbr.vmt"),
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"mine/brick\"\n\t\"$surfaceprop\" \"brick\"\n\t\"$bumpmap\" \"mine/brick_normalh\"\n\t\"$mraotexture\" \"mine/brick_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n}\n",
+        );
+        let brick_with_pbr = b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"mine/brick\"\n\t\"$surfaceprop\" \"brick\"\n\t\"$bumpmap\" \"mine/brick_normal\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"mine/brick_pbr\"\n\t}\n}\n";
+        let brick_without_pbr = b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"mine/brick\"\n\t\"$surfaceprop\" \"brick\"\n\t\"$bumpmap\" \"mine/brick_normal\"\n}\n";
+        write(game.join("materials/mine/brick.vmt"), brick_with_pbr);
+
+        let mat = "rh_demo/blend_grass_brick_aabbcc";
+        let vmt_path = root.join(format!("materials/{mat}.vmt"));
+        let pbr_path = root.join(format!("materials/{mat}_pbr.vmt"));
+        let old = blend_vmt("nature/grass", "grass", "mine/brick", "brick");
+        write(vmt_path.clone(), old.as_bytes());
+
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game.clone())]);
+        vfs.set_project(Some(root.clone()));
+
+        // old blend whose base gained a PBR look -> adds >=DX120 block and writes _pbr.vmt
+        assert_eq!(refresh_blend_file(&vfs, &root, "rh_demo", mat, &[], &[]).unwrap(), RefreshOutcome::Updated);
+        let stock = std::fs::read_to_string(&vmt_path).unwrap();
+        assert!(stock.ends_with("\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"rh_demo/blend_grass_brick_aabbcc_pbr\"\r\n\t}\r\n}\r\n"), "{stock}");
+        assert!(pbr_path.is_file());
+        let pbr = std::fs::read_to_string(&pbr_path).unwrap();
+        assert!(pbr.starts_with("\"PBR_Brush\"\r\n{\r\n"), "{pbr}");
+        assert!(pbr.contains("\t\"$bumpmap\" \"rh_demo/flat_normal\"\r\n"), "{pbr}");
+        assert!(pbr.contains("\t\"$bumpmap2\" \"mine/brick_normalh\"\r\n"), "{pbr}");
+        assert!(pbr.contains("\t\"$mraotexture\" \"dev/default_mrao\"\r\n"), "{pbr}");
+        assert!(pbr.contains("\t\"$mraotexture2\" \"mine/brick_mrao\"\r\n"), "{pbr}");
+        assert_eq!(refresh_blend_file(&vfs, &root, "rh_demo", mat, &[], &[]).unwrap(), RefreshOutcome::Unchanged);
+        // refreshing the _pbr file directly is always skipped
+        assert_eq!(refresh_blend_file(&vfs, &root, "rh_demo", &format!("{mat}_pbr"), &[], &[]).unwrap(), RefreshOutcome::Skipped);
+
+        // base loses PBR look -> removes >=DX120 block and deletes writer-owned _pbr.vmt
+        write(game.join("materials/mine/brick.vmt"), brick_without_pbr);
+        let vfs_no_pbr = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game.clone())]);
+        vfs_no_pbr.set_project(Some(root.clone()));
+        assert_eq!(refresh_blend_file(&vfs_no_pbr, &root, "rh_demo", mat, &[], &[]).unwrap(), RefreshOutcome::Updated);
+        let stock_after = std::fs::read_to_string(&vmt_path).unwrap();
+        assert!(!stock_after.contains("DX120") && !stock_after.contains("$fallbackmaterial"), "{stock_after}");
+        assert!(!pbr_path.exists());
+
+        // hand-edited _pbr.vmt is kept untouched both when base has PBR and when base loses PBR
+        write(game.join("materials/mine/brick.vmt"), brick_with_pbr);
+        let vfs_pbr = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game.clone())]);
+        vfs_pbr.set_project(Some(root.clone()));
+        let hand_pbr = "\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"nature/grass\"\r\n\t\"$surfaceprop\" \"grass\"\r\n\t\"$basetexture2\" \"mine/brick\"\r\n\t\"$surfaceprop2\" \"brick\"\r\n\t\"$mraotexture\" \"dev/default_mrao\"\r\n\t\"$mraotexture2\" \"mine/brick_mrao\"\r\n\t\"$mraoscale2\" \"[1 0.5 1]\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n}\r\n";
+        write(pbr_path.clone(), hand_pbr.as_bytes());
+        assert_eq!(refresh_blend_file(&vfs_pbr, &root, "rh_demo", mat, &[], &[]).unwrap(), RefreshOutcome::Updated);
+        assert_eq!(std::fs::read_to_string(&pbr_path).unwrap(), hand_pbr);
+        // base loses PBR -> hand-edited _pbr.vmt is still preserved on disk
+        write(game.join("materials/mine/brick.vmt"), brick_without_pbr);
+        let vfs_no_pbr2 = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game)]);
+        vfs_no_pbr2.set_project(Some(root.clone()));
+        assert_eq!(refresh_blend_file(&vfs_no_pbr2, &root, "rh_demo", mat, &[], &[]).unwrap(), RefreshOutcome::Updated);
+        assert_eq!(std::fs::read_to_string(&pbr_path).unwrap(), hand_pbr);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blends_does_not_list_pbr_companion_files() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_blends_pbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("content");
+        let write = |rel: &str, data: &[u8]| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let stock = blend_vmt("nature/grass", "grass", "mine/brick", "brick");
+        write("materials/rh_demo/blend_grass_brick_112233.vmt", stock.as_bytes());
+        write(
+            "materials/rh_demo/blend_grass_brick_112233_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"nature/grass\"\n\t\"$basetexture2\" \"mine/brick\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n\t\"$mraotexture2\" \"mine/brick_mrao\"\n}\n",
+        );
+        // even a _pbr file whose shader were WorldVertexTransition must never be listed as a blend
+        write("materials/rh_demo/blend_fake_pbr.vmt", stock.as_bytes());
+
+        let vfs = crate::vfs::Vfs::build(&[]);
+        vfs.set_project(Some(root));
+        let ps = blends(&vfs, &["RH_DEMO/BLEND_GRASS_BRICK_112233".into()]);
+        assert_eq!(ps.len(), 1, "{ps:?}");
+        assert_eq!(ps[0].mat, "RH_DEMO/BLEND_GRASS_BRICK_112233");
+        assert!(ps.iter().all(|p| !p.mat.to_ascii_lowercase().ends_with("_pbr")), "{ps:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

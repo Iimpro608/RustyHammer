@@ -1,0 +1,630 @@
+use std::collections::HashMap;
+
+use crate::phy::{ConvexHull, ValidatedPhy};
+use crate::validate::{Aabb, ValidatedModel, normalize_model_cmp};
+use crate::{CompiledModelBytes, PreparedVariantSource, SourceModelBytes, validate_source_bytes};
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn dist3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn aabb_close(actual: Aabb, expected: Aabb, tol: f64) -> bool {
+    (0..3).all(|k| {
+        (actual.min[k] - expected.min[k]).abs() <= tol
+            && (actual.max[k] - expected.max[k]).abs() <= tol
+    })
+}
+
+fn max_bipartite_matching(adj: &[Vec<usize>], right_len: usize) -> usize {
+    fn dfs(
+        u: usize,
+        adj: &[Vec<usize>],
+        visited: &mut [bool],
+        matched_right: &mut [Option<usize>],
+    ) -> bool {
+        for &v in &adj[u] {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            if let Some(prev) = matched_right[v] {
+                if !dfs(prev, adj, visited, matched_right) {
+                    continue;
+                }
+            }
+            matched_right[v] = Some(u);
+            return true;
+        }
+        false
+    }
+
+    let mut matched_right = vec![None; right_len];
+    let mut matched = 0usize;
+    for u in 0..adj.len() {
+        let mut visited = vec![false; right_len];
+        if dfs(u, adj, &mut visited, &mut matched_right) {
+            matched += 1;
+        }
+    }
+    matched
+}
+
+fn hull_matches(src: &ConvexHull, out: &ConvexHull, scale: f64, pos_tol: f64) -> bool {
+    if src.verts.len() != out.verts.len() {
+        return false;
+    }
+    let expected_bounds = src.bounds.scaled(scale);
+    if !aabb_close(out.bounds, expected_bounds, pos_tol) {
+        return false;
+    }
+    let expected_vol = src.volume * scale * scale * scale;
+    let vol_tol = (expected_vol * 0.01).max(1e-3);
+    if (out.volume - expected_vol).abs() > vol_tol {
+        return false;
+    }
+
+    let n = src.verts.len();
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for p in &src.verts {
+        let ep = [p[0] * scale, p[1] * scale, p[2] * scale];
+        let mut edges = Vec::new();
+        for (j, op) in out.verts.iter().enumerate() {
+            if dist3(ep, *op) <= pos_tol {
+                edges.push(j);
+            }
+        }
+        if edges.is_empty() {
+            return false;
+        }
+        adj.push(edges);
+    }
+    max_bipartite_matching(&adj, n) == n
+}
+
+/// Pure structural and geometric verification of compiled output against the expected scaled source.
+pub fn verify_validated_pair(
+    src_model: &ValidatedModel,
+    src_phy: &ValidatedPhy,
+    expected_qc_modelname: &str,
+    scale: f64,
+    out_model: &ValidatedModel,
+    out_phy: &ValidatedPhy,
+) -> Result<(), String> {
+    // 1. Output model name & header flags
+    let got_name = normalize_model_cmp(&out_model.original_name);
+    let want_name = normalize_model_cmp(expected_qc_modelname);
+    if got_name != want_name {
+        return Err(format!(
+            "compiled MDL internal name {:?} does not match expected {:?}",
+            out_model.original_name, expected_qc_modelname
+        ));
+    }
+    if out_model.mdl_flags != src_model.mdl_flags {
+        return Err(format!(
+            "compiled MDL header flags 0x{:x} differ from source 0x{:x}",
+            out_model.mdl_flags, src_model.mdl_flags
+        ));
+    }
+
+    // 2. Surfaceprop agreement
+    if !out_phy.surfaceprop.eq_ignore_ascii_case(&src_phy.surfaceprop) {
+        return Err(format!(
+            "compiled PHY surfaceprop {:?} differs from source {:?}",
+            out_phy.surfaceprop, src_phy.surfaceprop
+        ));
+    }
+    if let Some(ref src_sp) = src_model.mdl_surfaceprop {
+        if out_model
+            .mdl_surfaceprop
+            .as_deref()
+            .is_none_or(|o| !o.eq_ignore_ascii_case(src_sp))
+        {
+            return Err(format!(
+                "compiled MDL surfaceprop {:?} differs from source {:?}",
+                out_model.mdl_surfaceprop, src_model.mdl_surfaceprop
+            ));
+        }
+    }
+
+    // 3. Material directory entries (exact count and order) and material basenames + flags
+    if out_model.cdmaterials.len() != src_model.cdmaterials.len()
+        || !out_model
+            .cdmaterials
+            .iter()
+            .zip(&src_model.cdmaterials)
+            .all(|(o, s)| o.eq_ignore_ascii_case(s))
+    {
+        return Err(format!(
+            "compiled cdmaterials {:?} differ from source {:?}",
+            out_model.cdmaterials, src_model.cdmaterials
+        ));
+    }
+
+    if out_model.material_smd_names.len() != src_model.material_smd_names.len()
+        || out_model.material_flags.len() != src_model.material_flags.len()
+    {
+        return Err(format!(
+            "compiled material count {} differs from source {}",
+            out_model.material_smd_names.len(),
+            src_model.material_smd_names.len()
+        ));
+    }
+    let src_mats: HashMap<String, i32> = src_model
+        .material_smd_names
+        .iter()
+        .zip(&src_model.material_flags)
+        .map(|(n, &f)| (n.to_ascii_lowercase(), f))
+        .collect();
+    let out_mats: HashMap<String, i32> = out_model
+        .material_smd_names
+        .iter()
+        .zip(&out_model.material_flags)
+        .map(|(n, &f)| (n.to_ascii_lowercase(), f))
+        .collect();
+    if src_mats != out_mats {
+        return Err(format!(
+            "compiled materials/flags {out_mats:?} differ from source {src_mats:?}"
+        ));
+    }
+
+    // 4. Render mesh: exact triangle count, bounds, and 1-to-1 triangle comparison
+    //    (positions, materials, normals, UVs, and cyclic-only winding).
+    if out_model.triangles.len() != src_model.triangles.len() {
+        return Err(format!(
+            "compiled render triangle count {} differs from source {}",
+            out_model.triangles.len(),
+            src_model.triangles.len()
+        ));
+    }
+    let expected_render_bounds = src_model.render_bounds.scaled(scale);
+    let pos_tol = (expected_render_bounds.max_extent() * 1e-4).max(2e-3);
+    let uv_tol = 2e-3;
+    let nrm_min_dot = 0.998;
+
+    if !aabb_close(out_model.render_bounds, expected_render_bounds, pos_tol) {
+        return Err("compiled render mesh bounds do not match expected scaled bounds".to_owned());
+    }
+
+    let cell = (pos_tol * 4.0).max(0.05);
+    let tri_cell = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> (i64, i64, i64) {
+        let cx = ((p0[0] + p1[0] + p2[0]) / (3.0 * cell)).floor() as i64;
+        let cy = ((p0[1] + p1[1] + p2[1]) / (3.0 * cell)).floor() as i64;
+        let cz = ((p0[2] + p1[2] + p2[2]) / (3.0 * cell)).floor() as i64;
+        (cx, cy, cz)
+    };
+
+    let mut grid: HashMap<(String, i64, i64, i64), Vec<usize>> =
+        HashMap::with_capacity(out_model.triangles.len());
+    for (oi, ot) in out_model.triangles.iter().enumerate() {
+        let c = tri_cell(ot.verts[0].pos, ot.verts[1].pos, ot.verts[2].pos);
+        grid.entry((ot.material_smd_name.to_ascii_lowercase(), c.0, c.1, c.2))
+            .or_default()
+            .push(oi);
+    }
+
+    let mut used = vec![false; out_model.triangles.len()];
+    for (ti, st) in src_model.triangles.iter().enumerate() {
+        let exp_pos = [
+            [
+                st.verts[0].pos[0] * scale,
+                st.verts[0].pos[1] * scale,
+                st.verts[0].pos[2] * scale,
+            ],
+            [
+                st.verts[1].pos[0] * scale,
+                st.verts[1].pos[1] * scale,
+                st.verts[1].pos[2] * scale,
+            ],
+            [
+                st.verts[2].pos[0] * scale,
+                st.verts[2].pos[1] * scale,
+                st.verts[2].pos[2] * scale,
+            ],
+        ];
+        let mat_key = st.material_smd_name.to_ascii_lowercase();
+        let (cx, cy, cz) = tri_cell(exp_pos[0], exp_pos[1], exp_pos[2]);
+
+        let mut best: Option<(usize, f64)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = grid.get(&(mat_key.clone(), cx + dx, cy + dy, cz + dz)) else {
+                        continue;
+                    };
+                    for &oi in bucket {
+                        if used[oi] {
+                            continue;
+                        }
+                        let ot = &out_model.triangles[oi];
+                        // Only cyclic rotations (0,1,2), (1,2,0), (2,0,1) preserve winding.
+                        for rot in 0..3 {
+                            let mut ok = true;
+                            let mut max_err = 0.0_f64;
+                            for k in 0..3 {
+                                let ov = &ot.verts[(k + rot) % 3];
+                                let sv = &st.verts[k];
+                                for a in 0..3 {
+                                    let e = (ov.pos[a] - exp_pos[k][a]).abs();
+                                    if e > pos_tol {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if e > max_err {
+                                        max_err = e;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                if dot3(ov.nrm, sv.nrm) < nrm_min_dot {
+                                    ok = false;
+                                    break;
+                                }
+                                if (ov.uv[0] - sv.uv[0]).abs() > uv_tol
+                                    || (ov.uv[1] - sv.uv[1]).abs() > uv_tol
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && best.is_none_or(|(_, e)| max_err < e) {
+                                best = Some((oi, max_err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((matched_oi, _)) = best else {
+            return Err(format!(
+                "render triangle #{ti} (material {:?}) did not match compiled scaled geometry",
+                st.material_smd_name
+            ));
+        };
+        used[matched_oi] = true;
+    }
+
+    // 5. PHY convex pieces: exact piece count, overall bounds, and bijective per-piece point-set matching.
+    if out_phy.hulls.len() != src_phy.hulls.len() {
+        return Err(format!(
+            "compiled PHY convex piece count {} differs from source {} (possible single-hull fallback)",
+            out_phy.hulls.len(),
+            src_phy.hulls.len()
+        ));
+    }
+    let expected_phy_bounds = src_phy.bounds.scaled(scale);
+    let phy_tol = (expected_phy_bounds.max_extent() * 5e-4).max(2e-2);
+    if !aabb_close(out_phy.bounds, expected_phy_bounds, phy_tol) {
+        return Err("compiled PHY overall bounds do not match expected scaled bounds".to_owned());
+    }
+
+    let n_hulls = src_phy.hulls.len();
+    let mut hull_adj: Vec<Vec<usize>> = Vec::with_capacity(n_hulls);
+    for (hi, sh) in src_phy.hulls.iter().enumerate() {
+        let mut candidates = Vec::new();
+        for (hj, oh) in out_phy.hulls.iter().enumerate() {
+            if hull_matches(sh, oh, scale, phy_tol) {
+                candidates.push(hj);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(format!(
+                "compiled PHY lacks a convex piece matching source hull #{hi} point set"
+            ));
+        }
+        hull_adj.push(candidates);
+    }
+    if max_bipartite_matching(&hull_adj, n_hulls) != n_hulls {
+        return Err("compiled PHY convex hull point sets do not form a 1-to-1 match with source hulls".to_owned());
+    }
+
+    Ok(())
+}
+
+/// Validates all four compiled companion files against the prepared scaled variant specification.
+pub fn verify_compiled_variant(
+    prepared: &PreparedVariantSource,
+    compiled: &CompiledModelBytes<'_>,
+) -> Result<(), String> {
+    let (out_model, out_phy) = validate_source_bytes(&SourceModelBytes {
+        mdl: compiled.mdl,
+        vvd: compiled.vvd,
+        dx90_vtx: compiled.dx90_vtx,
+        phy: compiled.phy,
+    })
+    .map_err(|e| format!("compiled companions failed strict validation: {e}"))?;
+
+    verify_validated_pair(
+        &prepared.source_model,
+        &prepared.source_phy,
+        &prepared.out_name.qc_modelname,
+        prepared.scale,
+        &out_model,
+        &out_phy,
+    )
+}
+
+/// True only for StudioMDL++'s benign minimal-gameinfo material lookup note naming one of the
+/// exact verified material basenames of the model.
+fn is_benign_material_warning(line: &str, expected_material_basenames: &[String]) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("warning:")
+        .or_else(|| lower.strip_prefix("warning"))
+        .unwrap_or(&lower)
+        .trim_start();
+    let Some(after) = rest.strip_prefix("unable to load material") else {
+        return false;
+    };
+    let token = after
+        .trim()
+        .trim_start_matches(':')
+        .trim()
+        .trim_end_matches(['.', ',', ';', '!'])
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let norm = token.replace('\\', "/");
+    let norm = norm.trim_start_matches("materials/");
+    let norm = norm.strip_suffix(".vmt").unwrap_or(norm);
+    let base = norm.rsplit('/').next().unwrap_or(norm);
+    expected_material_basenames
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(base) && (norm.eq_ignore_ascii_case(base) || norm.ends_with(&format!("/{}", m.to_ascii_lowercase()))))
+}
+
+/// Strictly validates StudioMDL++ exit status and captured stdout/stderr lines.
+/// Only benign `Unable to load material` lines for the model's exact verified material basenames
+/// are tolerated; any warning, error, or physics geometry diagnostic fails.
+pub fn check_studiomdl_output(
+    exit_code: i32,
+    lines: &[String],
+    expected_material_basenames: &[String],
+) -> Result<(), String> {
+    if exit_code != 0 {
+        return Err(format!("StudioMDL++ exited with status {exit_code}"));
+    }
+    const FORBIDDEN: &[&str] = &[
+        "warning",
+        "error",
+        "fatal",
+        "failed",
+        "unable to",
+        "cannot ",
+        "can't ",
+        "could not",
+        "couldn't",
+        "not found",
+        "missing ",
+        "too many",
+        "exceeded",
+        "truncat",
+        "degenerate",
+        "overflow",
+        "single convex",
+        "non-convex",
+        "nonconvex",
+        "maxconvexpieces",
+        "bad collision",
+        "bad phys",
+        "invalid ",
+        "corrupt",
+        "abort",
+        "exception",
+        "fallback",
+        "falling back",
+        "collapsed",
+    ];
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_benign_material_warning(trimmed, expected_material_basenames) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if FORBIDDEN.iter().any(|needle| lower.contains(needle)) {
+            return Err(format!("StudioMDL++ diagnostic rejected: {trimmed}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validate::{RenderTriangle, RenderVertex};
+
+    fn make_box_hull(lo: [f64; 3], hi: [f64; 3]) -> ConvexHull {
+        let verts = vec![
+            [lo[0], lo[1], lo[2]],
+            [hi[0], lo[1], lo[2]],
+            [lo[0], hi[1], lo[2]],
+            [hi[0], hi[1], lo[2]],
+            [lo[0], lo[1], hi[2]],
+            [hi[0], lo[1], hi[2]],
+            [lo[0], hi[1], hi[2]],
+            [hi[0], hi[1], hi[2]],
+        ];
+        let normals = vec![[0.0, 0.0, 1.0]; 8];
+        let tris = vec![[0, 1, 2]];
+        let vol = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+        ConvexHull {
+            verts,
+            normals,
+            tris,
+            bounds: Aabb { min: lo, max: hi },
+            volume: vol,
+            was_flipped: false,
+        }
+    }
+
+    fn sample_pair(scale: f64) -> (ValidatedModel, ValidatedPhy, ValidatedModel, ValidatedPhy) {
+        let tri = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], mat: &str, s: f64| RenderTriangle {
+            material_smd_name: mat.to_owned(),
+            verts: [
+                RenderVertex {
+                    pos: [p0[0] * s, p0[1] * s, p0[2] * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [p1[0] * s, p1[1] * s, p1[2] * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [p2[0] * s, p2[1] * s, p2[2] * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.5, 1.0],
+                },
+            ],
+        };
+        let src_model = ValidatedModel {
+            checksum: 0x1111,
+            mdl_flags: 0x11,
+            original_name: "props/rope.mdl".to_owned(),
+            bone_name: "static_prop".to_owned(),
+            bodypart_name: "body".to_owned(),
+            sequence_name: "idle".to_owned(),
+            mdl_surfaceprop: Some("default".to_owned()),
+            mdl_hull_bounds: Aabb {
+                min: [-10.0, -10.0, 0.0],
+                max: [10.0, 10.0, 20.0],
+            },
+            cdmaterials: vec!["models/props/rope/".to_owned(), "models/shared/".to_owned()],
+            material_smd_names: vec!["rope_a".to_owned(), "rope_b".to_owned()],
+            material_flags: vec![0, 0],
+            material_candidates: vec![],
+            triangles: vec![
+                tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], "rope_a", 1.0),
+                tri([0.0, 0.0, 20.0], [10.0, 0.0, 20.0], [0.0, 10.0, 20.0], "rope_b", 1.0),
+            ],
+            render_bounds: Aabb {
+                min: [0.0, 0.0, 0.0],
+                max: [10.0, 10.0, 20.0],
+            },
+            winding_agreed: 2,
+            winding_checked: 2,
+        };
+        let src_phy = ValidatedPhy {
+            checksum: 0x1111,
+            hulls: vec![
+                make_box_hull([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+                make_box_hull([0.0, 0.0, 10.0], [10.0, 10.0, 20.0]),
+            ],
+            bounds: Aabb {
+                min: [0.0, 0.0, 0.0],
+                max: [10.0, 10.0, 20.0],
+            },
+            surfaceprop: "default".to_owned(),
+            mass: Some(10.0),
+            total_triangles: 2,
+        };
+
+        // Reordered triangles, cyclically rotated vertices, reordered hulls and hull vertices
+        let mut out_t0 = tri([0.0, 0.0, 20.0], [10.0, 0.0, 20.0], [0.0, 10.0, 20.0], "rope_b", scale);
+        out_t0.verts.rotate_left(1);
+        let out_t1 = tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], "rope_a", scale);
+        let mut h0 = make_box_hull([0.0, 0.0, 10.0 * scale], [10.0 * scale, 10.0 * scale, 20.0 * scale]);
+        h0.verts.reverse();
+        let h1 = make_box_hull([0.0, 0.0, 0.0], [10.0 * scale, 10.0 * scale, 10.0 * scale]);
+
+        let out_model = ValidatedModel {
+            checksum: 0x2222,
+            mdl_flags: 0x11,
+            original_name: "rh_scaled/rope_0123456789abcdef.mdl".to_owned(),
+            bone_name: "static_prop".to_owned(),
+            bodypart_name: "body".to_owned(),
+            sequence_name: "idle".to_owned(),
+            mdl_surfaceprop: Some("default".to_owned()),
+            mdl_hull_bounds: src_model.mdl_hull_bounds.scaled(scale),
+            cdmaterials: src_model.cdmaterials.clone(),
+            material_smd_names: vec!["rope_b".to_owned(), "rope_a".to_owned()],
+            material_flags: vec![0, 0],
+            material_candidates: vec![],
+            triangles: vec![out_t0, out_t1],
+            render_bounds: src_model.render_bounds.scaled(scale),
+            winding_agreed: 2,
+            winding_checked: 2,
+        };
+        let out_phy = ValidatedPhy {
+            checksum: 0x2222,
+            hulls: vec![h0, h1],
+            bounds: src_phy.bounds.scaled(scale),
+            surfaceprop: "default".to_owned(),
+            mass: Some(1.25),
+            total_triangles: 2,
+        };
+        (src_model, src_phy, out_model, out_phy)
+    }
+
+    #[test]
+    fn exact_scaled_pair_verifies_even_with_reordered_hulls_and_cyclic_triangles() {
+        let (sm, sp, om, op) = sample_pair(0.5);
+        verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op)
+            .expect("valid scaled output must pass");
+    }
+
+    #[test]
+    fn rejects_flipped_winding_and_single_hull_fallback_and_flag_drift() {
+        let (sm, sp, mut om, op) = sample_pair(0.5);
+        om.triangles[0].verts.swap(1, 2); // flipped winding
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+
+        let (sm, sp, om, mut op) = sample_pair(0.5);
+        op.hulls = vec![make_box_hull([0.0, 0.0, 0.0], [5.0, 5.0, 10.0])]; // single hull fallback with identical overall AABB
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+
+        let (sm, sp, mut om, op) = sample_pair(0.5);
+        om.mdl_flags = 0x10;
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+
+        let (sm, sp, om, mut op) = sample_pair(0.5);
+        op.surfaceprop = "wood".to_owned();
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+
+        // Shifted point inside one convex hull even with same hull count and overall AABB
+        let (sm, sp, om, mut op) = sample_pair(0.5);
+        op.hulls[0].verts[0][0] += 0.25;
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+    }
+
+    #[test]
+    fn studiomdl_output_checker_allows_only_verified_material_basename_notes() {
+        let mats = vec!["rope_a".to_owned(), "rope_b".to_owned()];
+        let ok_lines: Vec<String> = [
+            "Building binary model files...",
+            "Unable to load material \"rope_a\"",
+            "WARNING: Unable to load material \"rope_b\"",
+            "Collision model completed.",
+            "Completed \"rope.qc\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(check_studiomdl_output(0, &ok_lines, &mats).is_ok());
+
+        // Non-zero exit fails
+        assert!(check_studiomdl_output(1, &ok_lines, &mats).is_err());
+
+        // Unknown material fails
+        let bad_mat = vec!["Unable to load material \"other_mat\"".to_owned()];
+        assert!(check_studiomdl_output(0, &bad_mat, &mats).is_err());
+
+        // Physics warning fails
+        let bad_phys = vec!["WARNING: Error with convex elements of rope_phys.smd, building single convex!!!!".to_owned()];
+        assert!(check_studiomdl_output(0, &bad_phys, &mats).is_err());
+    }
+}

@@ -548,9 +548,9 @@ pub fn ensure_own_in(root: &Path, material: &str, g: &GroundPreset, vfs: Option<
     if root.join(format!("materials/{material}.vmt")).exists() {
         return Ok(false);
     }
-    let flat = material.rsplit_once('/').map(|(d, _)| crate::paint::choose_flat_normal(root, d));
+    let flat = material.rsplit_once('/').map(|(d, _)| crate::paint::choose_flat_normal(root, d)).transpose()?;
     let pbr_mat = format!("{material}_pbr");
-    let pbr_ok = crate::paint::can_use_pbr_path(root, &pbr_mat, false);
+    let pbr_ok = crate::paint::can_use_pbr_path(root, &pbr_mat);
     let foreign_proj = vfs.and_then(|v| v.project_root()).is_some_and(|p| {
         let n = |x: &Path| crate::vfs::normalize(&x.to_string_lossy()).trim_end_matches('/').to_string();
         n(&p) != n(root)

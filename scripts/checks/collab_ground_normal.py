@@ -348,7 +348,10 @@ try:
             kv2 = vmt_kv(b2_text)
             check('$bumpmap' in kv2 and '$bumpmap2' in kv2, f'stage 2 stock blend has both bumps: {kv2}')
             check('$ssbump' not in b2_text.lower() and '$mraotexture' not in b2_text.lower(), 'stage 2 stock blend has no $ssbump or $mraotexture')
-            check(f'"{blend2.lower()}_pbr"' in b2_text.lower(), 'stage 2 stock blend names companion in >=DX120')
+            check(
+                b2_text.replace('\r\n', '\n').lower().endswith(f'\t">=dx120"\n\t{{\n\t\t"$fallbackmaterial" "{blend2.lower()}_pbr"\n\t}}\n}}\n'),
+                f'stage 2 stock blend ends with >=DX120 fallback to {blend2.lower()}_pbr',
+            )
             check('pbr_brush' in pbr2_text.lower() and f'{own2.lower()}_mrao' in pbr2_text.lower(), 'stage 2 companion is PBR_Brush with MRAO')
             for k in ('$bumpmap', '$bumpmap2'):
                 val = kv2.get(k, '').lower()
@@ -371,6 +374,7 @@ try:
             legacy = ''.join(l for l in orig_text.splitlines(True) if not any(k in l.lower() for k in strip_keys))
             open(b1_host_path, 'wb').write(legacy.encode('utf-8'))
             check('$bumpmap' not in open(b1_host_path, encoding='utf-8').read().lower(), 'stage 3: blend1 overwritten with old colour-only text')
+            al_before3 = blend(copy_of(A))
 
             if take(A, 'tool:Красить'):
                 tiles = [s[0] for s in (A.call(cmd='ui').get('terrain_tool') or {}).get('swatches') or []]
@@ -393,9 +397,23 @@ try:
             check(A.quiet(15) and same(A, B, timeout=20), 'stage 3: both maps agree after refresh')
             check(open(b1_host_path, encoding='utf-8', newline='').read() == legacy, 'stage 3: old blend file was left untouched on disk')
             if blend1_new:
-                ma3 = mats(copy_of(A))
-                mb3 = mats(copy_of(B))
-                check(mb3 == ma3 and blend1_new in mb3 and blend1 not in mb3, f'stage 3: B ground sides moved to {blend1_new}')
+                pa3 = copy_of(A)
+                pb3 = copy_of(B)
+                ma3 = mats(pa3)
+                mb3 = mats(pb3)
+                al3_a = blend(pa3)
+                al3_b = blend(pb3)
+                new_idx = [i for i, m in enumerate(ma3) if m == blend1_new]
+                check(mb3 == ma3 and bool(new_idx), f'stage 3: B ground sides under stroke match A ({blend1_new}, {len(new_idx)} sides)')
+                delta_a = sum(abs(x - y) for i in new_idx for ra, rb in zip(al3_a[i], al_before3[i]) for x, y in zip(ra, rb))
+                delta_b = sum(abs(x - y) for i in new_idx for ra, rb in zip(al3_b[i], al_before3[i]) for x, y in zip(ra, rb))
+                max_a = max((x for i in new_idx for r in al3_a[i] for x in r), default=0.0)
+                max_b = max((x for i in new_idx for r in al3_b[i] for x in r), default=0.0)
+                check(delta_a > 1.0 and max_a > 0.0, f'stage 3: painted alpha landed on host ({blend1_new}, delta={delta_a:.1f}, max={max_a:.1f})')
+                check(
+                    delta_b > 1.0 and max_b > 0.0 and [al3_b[i] for i in new_idx] == [al3_a[i] for i in new_idx],
+                    f'stage 3: painted alpha landed on guest ({blend1_new}, delta={delta_b:.1f}, max={max_b:.1f})',
+                )
                 refreshed_bytes = check_transferred(A, B, f'materials/{blend1_new.lower()}.vmt', 'stage 3 refreshed blend .vmt')
                 if refreshed_bytes:
                     rt = refreshed_bytes.decode('utf-8')

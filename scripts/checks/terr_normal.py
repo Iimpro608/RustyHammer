@@ -2,7 +2,8 @@
 blend beside the map with $bumpmap and $bumpmap2 (the texture's normal and either the grass material's normal or the
 map's shared flat_normal.vtf). Reopened, the squares keep the blend and the file is unchanged; a draft build packs the
 blend, the colour texture, its normal map and the flat map (if used) into the BSP. Overwriting the blend with old
-colour-only text is brought up to date on the next paint stroke and before a build.
+colour-only text moves only the sides touched by the next paint stroke to a new bumped blend while leaving the old
+file and untouched sides as they are, and a build leaves the overwritten blend and map file unchanged.
 
     python -I scripts/checks/terr_normal.py   (WF_EXE, RH_ASSETS_SB, WF_SCALE, RH_LAYOUT=full)"""
 import glob, math, os, re, shutil, sys, time
@@ -454,15 +455,17 @@ try:
         check(False, f'no BSP: {bsp}')
 
     if vmt_path:
-        # up-to-date case 1: overwrite with old colour-only text, paint one more stroke -> bump keys restored
+        # case 1: overwrite with old colour-only text, paint one more stroke -> touched sides move to a new blend
+        # with bump keys, old file stays byte-identical and untouched far sides keep their old material
         strip_keys = (
-            '"$bumpmap"', '"$bumpmap2"', '"$ssbump"',
+            '"$bumpmap"', '"$bumpmap2"', '"$bumptransform"', '"$bumptransform2"', '"$ssbump"',
             '"$envmap"', '"$envmaptint"', '"$normalmapalphaenvmapmask"', '"$basealphaenvmapmask"',
             '"$basetexturenoenvmap"', '"$basetexture2noenvmap"',
         )
         legacy = ''.join(l for l in saved_text.splitlines(True) if not any(k in l.lower() for k in strip_keys))
         open(vmt_path, 'wb').write(legacy.encode('utf-8'))
         check('$bumpmap' not in open(vmt_path, encoding='utf-8').read().lower(), 'blend overwritten with old colour-only text')
+        sq_before_refresh = sides(vmf)
 
         ed.shot('5_before_job_close')
         ed.wait_rect('job:close')
@@ -509,19 +512,48 @@ try:
             return [cx + (m[1][1] * (p[0] - a0[0]) - m[0][1] * (p[1] - a0[1])) / det,
                     cy + (-m[1][0] * (p[0] - a0[0]) + m[0][0] * (p[1] - a0[1])) / det]
 
+        undo_r = ed.call(cmd='status').get('undo', 0)
         sa, sb = scr((X0 - HALF, Y)), scr((X0 + HALF, Y))
         n = 40
         ed.inp({'move': sa}, {'sleep': 120}, {'press': 'left'},
                *[x for k in range(1, n + 1) for x in ({'move': [sa[0] + (sb[0] - sa[0]) * k / n, sa[1] + (sb[1] - sa[1]) * k / n]}, {'sleep': 30})],
                {'release': 'left'}, {'sleep': 200}, frames=4)
         ed.shot('6_after_refresh_stroke')
-        restored = until('blend refreshed by paint stroke', lambda: (lambda t: t if '$bumpmap' in t.lower() else None)(open(vmt_path, encoding='utf-8', newline='').read()), 15)
-        check(restored == saved_text, 'paint stroke brought old colour-only blend back up to date')
-        save(ed)
+        until('refresh paint stroke is a step', lambda: ed.call(cmd='status').get('undo', 0) > undo_r, 10)
 
-        # up-to-date case 2: overwrite again, start draft build -> refreshed before packing
-        open(vmt_path, 'wb').write(legacy.encode('utf-8'))
-        check('$bumpmap' not in open(vmt_path, encoding='utf-8').read().lower(), 'blend overwritten again before build')
+        def find_new_blend():
+            xs = [
+                p for p in glob.glob(folder + '/**/materials/rh_*/blend_*.vmt', recursive=True)
+                if not p.lower().endswith('_pbr.vmt') and os.path.normcase(p) != os.path.normcase(vmt_path)
+            ]
+            return xs[0] if xs else None
+        vmt_new = until('new blend created by paint stroke', find_new_blend, 15)
+        check(bool(vmt_new), f'paint stroke wrote a new blend file: {vmt_new}')
+        check(open(vmt_path, 'rb').read() == legacy.encode('utf-8'), 'old colour-only blend file was left byte-identical on disk')
+        blend_new = ''
+        if vmt_new:
+            new_text = open(vmt_new, encoding='utf-8', newline='').read()
+            new_kv = vmt_kv(new_text)
+            blend_new = vmt_new.replace('\\', '/').split('/materials/', 1)[1][:-4].upper()
+            check('$bumpmap' in new_kv and '$bumpmap2' in new_kv and new_text == saved_text,
+                  f'new blend carries up-to-date bump keys: {new_kv}')
+        save(ed)
+        sq_after_refresh = sides(vmf)
+        if blend_new:
+            on_new = [s for s in sq_after_refresh if s[0] == blend_new]
+            check(len(on_new) > 0, f'touched sides moved to the new blend ({blend_new}): {len(on_new)}')
+            far_changed = [
+                i for i, (sb_i, sa_i) in enumerate(zip(sq_before_refresh, sq_after_refresh))
+                if all(abs(p[1] - Y) > 700 for p in sa_i[1]) and sa_i[0] != sb_i[0]
+            ]
+            check(not far_changed, f'untouched far sides kept their old material: {len(far_changed)}')
+
+        # case 2: overwrite the active blend with old colour-only text, start draft build -> leaves blend and map unchanged
+        target_vmt = vmt_new or vmt_path
+        target_blend = blend_new or blend
+        vmf_before_build2 = open(vmf, 'rb').read()
+        open(target_vmt, 'wb').write(legacy.encode('utf-8'))
+        check('$bumpmap' not in open(target_vmt, encoding='utf-8').read().lower(), 'blend overwritten again before build')
         tiles_b = [x for x in ed.rects() if 'Собрать' in x]
         ed.inp({'key': 'F9'}, frames=2) if not tiles_b else ed.click(tiles_b[0], frames=6)
         ed.shot('7_build2_clicked')
@@ -537,16 +569,15 @@ try:
                 break
             time.sleep(1)
         check(job2.get('exit') == 0, f'second draft build after stale blend succeeded: exit {job2.get("exit")} {job2.get("error")}')
-        check(open(vmt_path, encoding='utf-8', newline='').read() == saved_text, 'draft build brought old colour-only blend back up to date')
+        check(open(target_vmt, 'rb').read() == legacy.encode('utf-8'), 'draft build left overwritten blend file bytes unchanged')
+        check(open(vmf, 'rb').read() == vmf_before_build2, 'draft build left map file unchanged')
+        check(not ed.call(cmd='status').get('unsaved'), 'draft build did not dirty the map')
         bsp2 = (job2.get('finished') or {}).get('out')
         if bsp2 and os.path.isfile(bsp2):
             pak2 = bsp_pak_names(bsp2)
-            bl = f'materials/{blend.lower()}.vmt'
-            check(bl in pak2, f'refreshed blend packed into second BSP: {bl}')
-            check(pak2.get(bl) == open(vmt_path, 'rb').read(), 'packed blend bytes in second BSP equal refreshed disk bytes')
-            check(f'materials/{own_normal}.vtf' in pak2, 'refreshed blend normal .vtf packed into second BSP')
-            if flat_used:
-                check(f'materials/{flat_rel}.vtf' in pak2, 'refreshed blend flat normal .vtf packed into second BSP')
+            bl = f'materials/{target_blend.lower()}.vmt'
+            check(bl in pak2, f'blend packed into second BSP: {bl}')
+            check(pak2.get(bl) == open(target_vmt, 'rb').read(), 'packed blend bytes in second BSP equal disk bytes')
         else:
             check(False, f'no second BSP: {bsp2}')
 
@@ -632,9 +663,10 @@ try:
         ed.shot('8_after_set_stroke')
         save(ed)
 
+        prev_vmts = {os.path.normcase(p) for p in (vmt_path, vmt_new) if p}
         vmts2 = [
             p for p in glob.glob(folder + '/**/materials/rh_*/blend_*.vmt', recursive=True)
-            if not p.lower().endswith('_pbr.vmt') and os.path.normcase(p) != os.path.normcase(vmt_path)
+            if not p.lower().endswith('_pbr.vmt') and os.path.normcase(p) not in prev_vmts
         ]
         check(len(vmts2) == 1, f'one new blend written for set texture: {vmts2}')
         if vmts2:

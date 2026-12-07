@@ -183,5 +183,13 @@ fn busy(world: &World) -> Option<&'static str> {
     if world.get_resource::<crate::assets::Lib>().is_some_and(|l| l.relief_busy()) {
         return Some("relief");
     }
+    if world.get_resource::<crate::assets::Lib>().is_some_and(|l| {
+        l.preview_busy()
+            || world
+                .get_resource::<crate::lit::Lit>()
+                .is_some_and(|lit| lit.material_preview != l.preview_applied)
+    }) {
+        return Some("material preview");
+    }
     (crate::buildjob::busy() || crate::buildjob::running(world)).then_some("build")
 }

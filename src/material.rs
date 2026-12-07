@@ -19,6 +19,61 @@ pub enum ShineMask {
     EnvmapMask,
 }
 
+/// Editor-only material preview look (never alters stock resolution, game files, VMF or packing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaterialPreview {
+    #[default]
+    Ordinary,
+    Dx12,
+}
+
+impl MaterialPreview {
+    pub fn code(self) -> &'static str {
+        match self {
+            MaterialPreview::Ordinary => "ordinary",
+            MaterialPreview::Dx12 => "dx12",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MaterialPreview::Ordinary => "Обычные",
+            MaterialPreview::Dx12 => "DX12-мод",
+        }
+    }
+}
+
+/// Resolved DX12-mod preview description for a supported lit `PBR_Brush` / `PBR_Model` material.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dx12MatDesc {
+    /// Normalized companion material name (or the material itself when directly `PBR_Brush` / `PBR_Model`).
+    pub companion: String,
+    /// Lowercase shader name: `"pbr_brush"` or `"pbr_model"`.
+    pub shader: String,
+    /// Layer 1 base texture VTF path (validated inside VFS).
+    pub base: String,
+    /// Layer 2 base texture VTF path for 2-layer `PBR_Brush` blends (validated inside VFS).
+    pub base2: Option<String>,
+    pub xf1: Option<[f32; 6]>,
+    pub xf2: Option<[f32; 6]>,
+    pub alphatest: Option<f32>,
+    pub translucent: bool,
+    pub nofog: bool,
+    pub tint: [f32; 3],
+    pub alpha: f32,
+    /// Layer 1 tangent-space normal map VTF path (validated inside VFS).
+    pub bump: Option<String>,
+    /// Layer 2 tangent-space normal map VTF path for 2-layer `PBR_Brush` (validated inside VFS).
+    pub bump2: Option<String>,
+    /// Layer 1 linear MRAO VTF path (`dev/default_mrao` resolves to `None` -> neutral default).
+    pub mrao: Option<String>,
+    /// Layer 2 linear MRAO VTF path for 2-layer `PBR_Brush` (`dev/default_mrao` resolves to `None`).
+    pub mrao2: Option<String>,
+}
+
+/// Sentinel MRAO path shipped by shaderapidx12 and absent from map/project files.
+const DEFAULT_MRAO: &str = "dev/default_mrao";
+
 /// Fixed modest shine used for DX12 PBR shaders whose MRAO map is not loaded by the viewport.
 const PBR_DEFAULT_SHINE: f32 = 0.22;
 
@@ -575,6 +630,310 @@ pub fn is_own(vfs: &Vfs, name: &str) -> bool {
     vfs.is_project(&p) || vfs.is_library(&p)
 }
 
+fn is_dx12_block(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case(">=dx120")
+        || k.eq_ignore_ascii_case("==dx120")
+        || k.eq_ignore_ascii_case("dx120")
+        || k.eq_ignore_ascii_case(">=dx110")
+}
+
+/// Validates a VMT or VTF reference relative to `materials/` without allowing traversal or external paths.
+fn safe_rel_ref(raw: &str, ext: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty()
+        || t.starts_with('/')
+        || t.starts_with('\\')
+        || t.contains(':')
+        || t.chars().any(|c| c.is_control() || c == '"')
+    {
+        return None;
+    }
+    let n = t.replace('\\', "/").to_ascii_lowercase();
+    let n = n.strip_prefix("materials/").unwrap_or(&n);
+    let n = n.strip_suffix(ext).unwrap_or(n);
+    if n.is_empty() || n.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    Some(n.to_string())
+}
+
+fn patch_changes_surface(patch: &Node) -> bool {
+    const KEYS: [&str; 10] = [
+        "$basetexture",
+        "$basetexture2",
+        "$basetexturetransform",
+        "$basetexturetransform2",
+        "$color",
+        "$color2",
+        "$alpha",
+        "$translucent",
+        "$alphatest",
+        "$additive",
+    ];
+    ["insert", "replace"].into_iter().filter_map(|k| patch.block(k)).any(|b| {
+        b.children()
+            .iter()
+            .any(|n| KEYS.iter().any(|k| n.key.eq_ignore_ascii_case(k)))
+    })
+}
+
+fn patch_has_dx12_block(patch: &Node) -> bool {
+    ["insert", "replace"].into_iter().filter_map(|k| patch.block(k)).any(|b| {
+        b.children()
+            .iter()
+            .any(|n| matches!(n.value, kv::Value::Block(_)) && is_dx12_block(&n.key))
+    })
+}
+
+/// Loads a VMT preserving DX blocks, following safe `Patch` includes with cycle and depth protection.
+fn load_raw_dx12_safe(vfs: &Vfs, path: &str, visited: &mut Vec<String>) -> Option<(String, Vec<Node>)> {
+    if visited.len() > 8 || visited.iter().any(|v| v == path) {
+        return None;
+    }
+    visited.push(path.to_string());
+    let bytes = vfs.read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let nodes = kv::parse(&text);
+    let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
+    let shader = root.key.to_ascii_lowercase();
+    if shader == "patch" {
+        let inc = root.get("include")?;
+        let inc_rel = safe_rel_ref(inc, ".vmt")?;
+        let inc_path = format!("materials/{inc_rel}.vmt");
+        let (sh, mut params) = load_raw_dx12_safe(vfs, &inc_path, visited)?;
+        // A Patch overriding base textures/transforms/tint/alpha without its own DX12 branch must not
+        // inherit a stale companion from the included material.
+        if patch_changes_surface(&root) && !patch_has_dx12_block(&root) {
+            params.retain(|n| !(matches!(n.value, kv::Value::Block(_)) && is_dx12_block(&n.key)));
+        }
+        apply_patch(&mut params, &root);
+        return Some((sh, params));
+    }
+    Some((shader, root.children().to_vec()))
+}
+
+/// Loads a companion VMT for DX12 preview, resolving safe `Patch` includes with cycle protection.
+fn load_vmt_dx12_safe(vfs: &Vfs, path: &str, visited: &mut Vec<String>) -> Option<(String, Vec<Node>)> {
+    if visited.len() > 8 || visited.iter().any(|v| v == path) {
+        return None;
+    }
+    visited.push(path.to_string());
+    let bytes = vfs.read(path)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let nodes = kv::parse(&text);
+    let root = nodes.into_iter().find(|n| matches!(n.value, kv::Value::Block(_)))?;
+    let shader = root.key.to_ascii_lowercase();
+    if shader == "patch" {
+        let inc = root.get("include")?;
+        let inc_rel = safe_rel_ref(inc, ".vmt")?;
+        let inc_path = format!("materials/{inc_rel}.vmt");
+        let (sh, mut params) = load_vmt_dx12_safe(vfs, &inc_path, visited)?;
+        if let Some(b) = root.block("insert") {
+            let ins = for_this_hardware(b.children().to_vec());
+            merge(&mut params, &ins, true);
+        }
+        if let Some(b) = root.block("replace") {
+            let rep = for_this_hardware(b.children().to_vec());
+            merge(&mut params, &rep, false);
+        }
+        return Some((sh, params));
+    }
+    Some((shader, for_this_hardware(root.children().to_vec())))
+}
+
+/// Resolves an editor-only DX12-mod PBR preview branch when the material is directly `PBR_Brush` / `PBR_Model`
+/// or a lit stock shader with a safe `>=DX120` / `==DX120` / `>=DX110` `$fallbackmaterial` pointing to one.
+/// Fails closed (`None`) on missing companions, unsupported shaders, unsafe paths, cycles, broken includes,
+/// or missing required VTF files so callers keep the ordinary appearance.
+pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
+    let self_norm = safe_rel_ref(name, ".vmt")?;
+    let self_path = format!("materials/{self_norm}.vmt");
+    let mut visited = Vec::new();
+    let (base_shader, raw) = load_raw_dx12_safe(vfs, &self_path, &mut visited)?;
+
+    let (companion, shader, params, expect_blend) = if base_shader == "pbr_brush" || base_shader == "pbr_model" {
+        let (sh, params) = load_vmt_dx12_safe(vfs, &self_path, &mut Vec::new())?;
+        (self_norm, sh, params, false)
+    } else if base_shader == "lightmappedgeneric"
+        || base_shader.starts_with("lightmappedgeneric_")
+        || base_shader.contains("worldvertextransition")
+        || base_shader.contains("vertexlit")
+    {
+        let fallback_raw = raw
+            .iter()
+            .rev()
+            .filter(|n| matches!(n.value, kv::Value::Block(_)) && is_dx12_block(&n.key))
+            .find_map(|b| {
+                b.children()
+                    .iter()
+                    .rev()
+                    .find(|c| c.key.eq_ignore_ascii_case("$fallbackmaterial"))
+                    .and_then(|c| c.str())
+            })?;
+        let fallback = safe_rel_ref(fallback_raw, ".vmt")?;
+        if fallback == self_norm {
+            return None;
+        }
+        let fb_path = format!("materials/{fallback}.vmt");
+        let (sh, params) = load_vmt_dx12_safe(vfs, &fb_path, &mut visited)?;
+        if sh != "pbr_brush" && sh != "pbr_model" {
+            return None;
+        }
+        (fallback, sh, params, base_shader.contains("worldvertextransition"))
+    } else {
+        return None;
+    };
+
+    let get = |k: &str| {
+        params
+            .iter()
+            .rev()
+            .find(|n| n.key.eq_ignore_ascii_case(k))
+            .and_then(|n| n.str())
+    };
+    if is_true(get("$additive")) {
+        return None;
+    }
+
+    let is_live_rt = |rel: &str| rel == "_rt_camera" || rel == "engine/camerarendertarget";
+    let base_rel = safe_rel_ref(get("$basetexture")?, ".vtf")?;
+    if is_live_rt(&base_rel) {
+        return None;
+    }
+    let base = format!("materials/{base_rel}.vtf");
+    if !vfs.exists(&base) {
+        return None;
+    }
+
+    let base2 = if shader == "pbr_brush" {
+        match get("$basetexture2").map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => {
+                let rel = safe_rel_ref(v, ".vtf")?;
+                if is_live_rt(&rel) {
+                    return None;
+                }
+                let p = format!("materials/{rel}.vtf");
+                if !vfs.exists(&p) {
+                    return None;
+                }
+                Some(p)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    if expect_blend && base2.is_none() {
+        return None;
+    }
+
+    let xf1 = get("$basetexturetransform").and_then(parse_transform);
+    let xf2 = base2.as_ref().and_then(|_| get("$basetexturetransform2").and_then(parse_transform));
+
+    let alphatest = is_true(get("$alphatest")).then(|| {
+        get("$alphatestreference")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(0.5)
+            .clamp(0.01, 0.99)
+    });
+    let mut translucent = is_true(get("$translucent"));
+    let nofog = is_true(get("$nofog"));
+    let mut alpha = 1.0f32;
+    if let Some(a) = get("$alpha").and_then(|v| v.trim().parse::<f32>().ok()) {
+        if a < 1.0 {
+            alpha = a.clamp(0.0, 1.0);
+            translucent = true;
+        }
+    }
+    let tint = if shader == "pbr_model" {
+        get("$color2").or_else(|| get("$color")).and_then(parse_color).unwrap_or([1.0; 3])
+    } else {
+        get("$color").and_then(parse_color).unwrap_or([1.0; 3])
+    };
+
+    let proxies = params.iter().rev().find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    let ssbump = is_true(get("$ssbump"));
+    let bump1_mismatch = transform_differs(get("$bumptransform"), xf1) || nonzero_frame(get("$bumpframe"), proxies, "$bumpframe");
+    let bump = if !ssbump && !bump1_mismatch {
+        let raw_b = get("$bumpmap")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("$normalmap").map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| get("$normaltexture").map(str::trim).filter(|s| !s.is_empty()));
+        match raw_b {
+            Some(v) => {
+                let rel = safe_rel_ref(v, ".vtf")?;
+                let p = format!("materials/{rel}.vtf");
+                if !vfs.exists(&p) {
+                    return None;
+                }
+                Some(p)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let bump2_mismatch = transform_differs(get("$bumptransform2"), xf2) || nonzero_frame(get("$bumpframe2"), proxies, "$bumpframe2");
+    let bump2 = if base2.is_some() && !ssbump && !bump2_mismatch {
+        let raw_b2 = get("$bumpmap2")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("$normalmap2").map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| get("$normaltexture2").map(str::trim).filter(|s| !s.is_empty()));
+        match raw_b2 {
+            Some(v) => {
+                let rel = safe_rel_ref(v, ".vtf")?;
+                let p = format!("materials/{rel}.vtf");
+                if !vfs.exists(&p) {
+                    return None;
+                }
+                Some(p)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let read_mrao = |key: &str| -> Option<Option<String>> {
+        let Some(v) = get(key).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(None);
+        };
+        let rel = safe_rel_ref(v, ".vtf")?;
+        if rel.eq_ignore_ascii_case(DEFAULT_MRAO) {
+            return Some(None);
+        }
+        let p = format!("materials/{rel}.vtf");
+        if !vfs.exists(&p) {
+            return None;
+        }
+        Some(Some(p))
+    };
+    let mrao = read_mrao("$mraotexture")?;
+    let mrao2 = if base2.is_some() { read_mrao("$mraotexture2")? } else { None };
+
+    Some(Dx12MatDesc {
+        companion,
+        shader,
+        base,
+        base2,
+        xf1,
+        xf2,
+        alphatest,
+        translucent,
+        nofog,
+        tint,
+        alpha,
+        bump,
+        bump2,
+        mrao,
+        mrao2,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,5 +1354,203 @@ mod tests {
         assert_eq!(d.shader, "lightmappedgeneric");
         assert_eq!(d.base.as_deref(), Some("materials/wall/brick.vtf"));
         assert_eq!(d.bump.as_deref(), Some("materials/wall/brick_normal.vtf"));
+    }
+
+    fn temp_vfs(tag: &str, files: &[(&str, &[u8])]) -> (std::path::PathBuf, Vfs) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rh_dx12_{tag}_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, bytes) in files {
+            let p = dir.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, bytes).unwrap();
+        }
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+        (dir, vfs)
+    }
+
+    #[test]
+    fn dx12_preview_resolves_wall_and_ground_while_stock_resolve_stays_unchanged() {
+        let stub = b"VTF\0";
+        let (dir, vfs) = temp_vfs(
+            "wall_ground",
+            &[
+                ("materials/my/brick.vtf", stub),
+                ("materials/my/brick_normal.vtf", stub),
+                ("materials/my/brick_normalh.vtf", stub),
+                ("materials/my/brick_mrao.vtf", stub),
+                (
+                    "materials/my/brick.vmt",
+                    b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normal\"\n\t\"$envmap\" \"env_cubemap\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\n\t}\n}\n",
+                ),
+                (
+                    "materials/my/brick_pbr.vmt",
+                    b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$parallax\" \"1\"\n}\n",
+                ),
+                // Two-layer ground blend where layer 1 has real MRAO and layer 2 uses shaderapidx12's dev/default_mrao.
+                ("materials/my/dirt.vtf", stub),
+                ("materials/my/grass.vtf", stub),
+                ("materials/my/dirt_n.vtf", stub),
+                ("materials/my/grass_n.vtf", stub),
+                ("materials/my/dirt_mrao.vtf", stub),
+                (
+                    "materials/my/ground.vmt",
+                    b"\"WorldVertexTransition\"\n{\n\t\"$basetexture\" \"my/dirt\"\n\t\"$basetexture2\" \"my/grass\"\n\t\"$bumpmap\" \"my/dirt_n\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/ground_pbr\"\n\t}\n}\n",
+                ),
+                (
+                    "materials/my/ground_pbr.vmt",
+                    b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/dirt\"\n\t\"$basetexture2\" \"my/grass\"\n\t\"$basetexturetransform2\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\n\t\"$bumpmap\" \"my/dirt_n\"\n\t\"$bumpmap2\" \"my/grass_n\"\n\t\"$mraotexture\" \"my/dirt_mrao\"\n\t\"$mraotexture2\" \"dev/default_mrao\"\n}\n",
+                ),
+                // Model material using VertexLitGeneric -> >=DX120 PBR_Model.
+                ("materials/models/my/prop.vtf", stub),
+                ("materials/models/my/prop_n.vtf", stub),
+                ("materials/models/my/prop_mrao.vtf", stub),
+                (
+                    "materials/models/my/prop.vmt",
+                    b"\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/my/prop\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/my/prop_pbr\"\n\t}\n}\n",
+                ),
+                (
+                    "materials/models/my/prop_pbr.vmt",
+                    b"\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/my/prop\"\n\t\"$normaltexture\" \"models/my/prop_n\"\n\t\"$mraotexture\" \"models/my/prop_mrao\"\n}\n",
+                ),
+                // Ordinary control without any DX12 branch.
+                ("materials/my/plain.vtf", stub),
+                ("materials/my/plain.vmt", b"\"LightmappedGeneric\" { \"$basetexture\" \"my/plain\" }\n"),
+            ],
+        );
+
+        // Stock resolver ignores >=DX120 and keeps stock bump/shader.
+        let stock_wall = resolve(&vfs, "my/brick");
+        assert_eq!(stock_wall.shader, "lightmappedgeneric");
+        assert_eq!(stock_wall.bump.as_deref(), Some("materials/my/brick_normal.vtf"));
+
+        let dx_wall = resolve_dx12(&vfs, "my/brick").expect("wall companion should resolve");
+        assert_eq!(dx_wall.companion, "my/brick_pbr");
+        assert_eq!(dx_wall.shader, "pbr_brush");
+        assert_eq!(dx_wall.base, "materials/my/brick.vtf");
+        assert_eq!(dx_wall.bump.as_deref(), Some("materials/my/brick_normalh.vtf"));
+        assert_eq!(dx_wall.mrao.as_deref(), Some("materials/my/brick_mrao.vtf"));
+
+        let dx_ground = resolve_dx12(&vfs, "my/ground").expect("2-layer ground companion should resolve");
+        assert_eq!(dx_ground.companion, "my/ground_pbr");
+        assert_eq!(dx_ground.base, "materials/my/dirt.vtf");
+        assert_eq!(dx_ground.base2.as_deref(), Some("materials/my/grass.vtf"));
+        assert_eq!(dx_ground.bump.as_deref(), Some("materials/my/dirt_n.vtf"));
+        assert_eq!(dx_ground.bump2.as_deref(), Some("materials/my/grass_n.vtf"));
+        assert_eq!(dx_ground.mrao.as_deref(), Some("materials/my/dirt_mrao.vtf"));
+        assert_eq!(dx_ground.mrao2, None, "dev/default_mrao resolves to None (neutral default)");
+        assert!(dx_ground.xf2.is_some_and(|xf| (xf[0] - 2.0).abs() < 1e-5));
+
+        let dx_model = resolve_dx12(&vfs, "models/my/prop").expect("PBR_Model companion should resolve");
+        assert_eq!(dx_model.shader, "pbr_model");
+        assert_eq!(dx_model.bump.as_deref(), Some("materials/models/my/prop_n.vtf"));
+        assert_eq!(dx_model.mrao.as_deref(), Some("materials/models/my/prop_mrao.vtf"));
+
+        assert_eq!(resolve_dx12(&vfs, "my/plain"), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx12_preview_fails_closed_on_missing_unsupported_cycle_unsafe_and_broken_patch() {
+        let stub = b"VTF\0";
+        let (dir, vfs) = temp_vfs(
+            "fail_closed",
+            &[
+                ("materials/t/a.vtf", stub),
+                ("materials/t/b.vtf", stub),
+                ("materials/t/a_mrao.vtf", stub),
+                // Missing companion VMT
+                (
+                    "materials/t/missing_comp.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/does_not_exist\" } }\n",
+                ),
+                // Unsupported companion shader
+                (
+                    "materials/t/bad_shader.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/unlit_comp\" } }\n",
+                ),
+                ("materials/t/unlit_comp.vmt", b"\"UnlitGeneric\" { \"$basetexture\" \"t/a\" }\n"),
+                // Missing companion MRAO file (not dev/default_mrao)
+                (
+                    "materials/t/missing_mrao.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/missing_mrao_pbr\" } }\n",
+                ),
+                (
+                    "materials/t/missing_mrao_pbr.vmt",
+                    b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$mraotexture\" \"t/no_such_mrao\" }\n",
+                ),
+                // Self-cycle fallback
+                (
+                    "materials/t/self_cycle.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/self_cycle\" } }\n",
+                ),
+                // Chained fallback (must not recurse past 1 hop)
+                (
+                    "materials/t/chain1.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/chain2\" } }\n",
+                ),
+                (
+                    "materials/t/chain2.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/real_pbr\" } }\n",
+                ),
+                ("materials/t/real_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$mraotexture\" \"t/a_mrao\" }\n"),
+                // Unsafe traversal path
+                (
+                    "materials/t/unsafe_fb.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"../outside\" } }\n",
+                ),
+                // Companion Patch cycle back to base
+                (
+                    "materials/t/patch_cycle.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/patch_cycle_pbr\" } }\n",
+                ),
+                (
+                    "materials/t/patch_cycle_pbr.vmt",
+                    b"\"Patch\" { \"include\" \"materials/t/patch_cycle.vmt\" }\n",
+                ),
+                // Broken Patch include
+                ("materials/t/broken_patch.vmt", b"\"Patch\" { \"include\" \"materials/t/missing.vmt\" }\n"),
+                // Safe Patch inheriting DX12 (surfaceprop only) vs Patch overriding $basetexture without DX12
+                (
+                    "materials/t/base.vmt",
+                    b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/real_pbr\" } }\n",
+                ),
+                (
+                    "materials/t/patch_inherit_ok.vmt",
+                    b"\"Patch\" { \"include\" \"materials/t/base.vmt\" \"insert\" { \"$surfaceprop\" \"brick\" } }\n",
+                ),
+                (
+                    "materials/t/patch_recolor_drops_dx12.vmt",
+                    b"\"Patch\" { \"include\" \"materials/t/base.vmt\" \"replace\" { \"$basetexture\" \"t/b\" } }\n",
+                ),
+                // WVT base whose companion lacks $basetexture2 fails closed
+                (
+                    "materials/t/wvt_missing_l2.vmt",
+                    b"\"WorldVertexTransition\" { \"$basetexture\" \"t/a\" \"$basetexture2\" \"t/b\" \">=DX120\" { \"$fallbackmaterial\" \"t/real_pbr\" } }\n",
+                ),
+            ],
+        );
+
+        assert_eq!(resolve_dx12(&vfs, "t/missing_comp"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/bad_shader"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/missing_mrao"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/self_cycle"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/chain1"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/unsafe_fb"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/patch_cycle"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/broken_patch"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/patch_recolor_drops_dx12"), None);
+        assert_eq!(resolve_dx12(&vfs, "t/wvt_missing_l2"), None);
+
+        let ok_patch = resolve_dx12(&vfs, "t/patch_inherit_ok").expect("surfaceprop patch inherits DX12");
+        assert_eq!(ok_patch.companion, "t/real_pbr");
+        assert_eq!(ok_patch.mrao.as_deref(), Some("materials/t/a_mrao.vtf"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

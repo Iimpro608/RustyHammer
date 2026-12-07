@@ -12,6 +12,7 @@ struct WfParams {
     extra: vec4<f32>,
     motion: vec4<f32>,
     anim: vec4<f32>,
+    pbr: vec4<f32>,
 };
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(0) var<uniform> p: WfParams;

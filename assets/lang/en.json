@@ -9371,6 +9371,16 @@
 "не удалось сохранить карты текстуры: часть файлов набора отсутствует": "could not save the texture’s surface maps: some files of the set are missing",
 "файл materials/{}.vmt используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vmt is used by another material ({1}) — save cancelled",
 "файл materials/{}.vtf используется другим материалом ({}) — сохранение отменено": "file materials/{0}.vtf is used by another material ({1}) — save cancelled",
-"не удалось пересобрать текстуру: исходная картинка цвета отсутствует": "could not rebuild the texture: the source colour picture is missing"
+"не удалось пересобрать текстуру: исходная картинка цвета отсутствует": "could not rebuild the texture: the source colour picture is missing",
+"Обычные": "Standard",
+"DX12-мод": "DX12 mod",
+"обновляю…": "updating…",
+"без рельефа и блеска": "no relief or shine",
+"Предпросмотр материалов в окне редактора: не меняет файлы карты, сборку и рендер игры": "Material preview in the editor viewport: does not change map files, builds, or the game renderer",
+"Обычные материалы Source (как в базовой игре): только предпросмотр в редакторе, файлы карты не меняются": "Standard Source materials (as in the base game): editor preview only, map files stay unchanged",
+"Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120 (цвет, неровности, металл/шероховатость/AO). Только вид в редакторе, без параллакса и отражений окружения": "Approximate preview of PBR_Brush / PBR_Model materials from >=DX120 branches (color, bumps, metal/roughness/AO). Editor view only, without parallax or environment cubemaps",
+"Приближённый предпросмотр материалов PBR_Brush / PBR_Model из веток >=DX120. Сейчас в настройках выключен «Показывать рельеф и блеск материалов»: видны цвет и затенение (AO), но неровности и блеск отключены": "Approximate preview of PBR_Brush / PBR_Model materials from >=DX120 branches. “Show material relief and shine” is currently off in Settings: color and ambient occlusion (AO) stay visible, while bumps and shine are skipped",
+"Загружаются карты материалов для предпросмотра DX12-мода": "Loading material maps for the DX12 mod preview",
+"В настройках выключен показ рельефа и блеска материалов: в DX12-моде видны цвет и затенение (AO), а неровности и блеск отключены": "Material relief and shine are turned off in Settings: DX12 mod shows color and ambient occlusion (AO), while bumps and shine stay off"
 }
 }

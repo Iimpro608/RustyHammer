@@ -4683,7 +4683,7 @@ mod tests {
         for &id in &new_brushes {
             assert!(items1.iter().any(|it| it.key == NetKey::Solid(id) && matches!(it.after, NetState::Solid(Some(_), _))));
         }
-        let aside1 = items1.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in paste op");
+        let aside1 = items1.iter().find(|it| it.key == NetKey::Aside(crate::collab::server::GROUPS.into())).expect("groups aside in paste op");
         assert_eq!(aside1.before, NetState::Aside(None));
         assert!(matches!(aside1.after, NetState::Aside(Some(_))));
         ack(&mut w, op1, 1);
@@ -4691,15 +4691,15 @@ mod tests {
         // 2) Peer creates an unrelated group [10, 11] after our paste.
         let peer_groups_text = {
             let ed = w.resource::<Editor>();
-            let mut gr = crate::tools::Groups::from_aside(ed.doc.aside(super::server::GROUPS), &ed.doc);
+            let mut gr = crate::tools::Groups::from_aside(ed.doc.aside(crate::collab::server::GROUPS), &ed.doc);
             gr.add_groups(&ed.doc, &[vec![10, 11]]);
             gr.text(&ed.doc)
         };
-        let before_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        let before_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(crate::collab::server::GROUPS.into()));
         apply_remote(
             &mut w,
             &[Item {
-                key: NetKey::Aside(super::server::GROUPS.into()),
+                key: NetKey::Aside(crate::collab::server::GROUPS.into()),
                 before: before_aside,
                 after: NetState::Aside(Some(peer_groups_text)),
             }],
@@ -4725,7 +4725,7 @@ mod tests {
         for &id in &new_brushes {
             assert!(items2.iter().any(|it| it.key == NetKey::Solid(id) && matches!(it.after, NetState::Solid(None, _))));
         }
-        let aside2 = items2.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in undo op");
+        let aside2 = items2.iter().find(|it| it.key == NetKey::Aside(crate::collab::server::GROUPS.into())).expect("groups aside in undo op");
         let NetState::Aside(Some(after_undo_text)) = &aside2.after else { panic!("expected updated groups aside") };
         assert_eq!(sorted_group_vals(&crate::tools::parse_groups(after_undo_text, &w.resource::<Editor>().doc)), vec![vec![10, 11]]);
         assert_eq!(sorted_group_vals(&w.resource::<crate::tools::Groups>().list), vec![vec![10, 11]]);
@@ -4740,7 +4740,7 @@ mod tests {
         assert_eq!(w.resource::<Collab>().sent.len(), 1);
         let op3 = w.resource::<Collab>().sent[0].op;
         let items3 = w.resource::<Collab>().sent[0].items.clone();
-        let aside3 = items3.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).expect("groups aside in redo op");
+        let aside3 = items3.iter().find(|it| it.key == NetKey::Aside(crate::collab::server::GROUPS.into())).expect("groups aside in redo op");
         let NetState::Aside(Some(after_redo_text)) = &aside3.after else { panic!("expected restored groups aside") };
         assert_eq!(sorted_group_vals(&crate::tools::parse_groups(after_redo_text, &w.resource::<Editor>().doc)), with_peer);
         assert_eq!(sorted_group_vals(&w.resource::<crate::tools::Groups>().list), with_peer);
@@ -4794,7 +4794,7 @@ mod tests {
         assert_eq!(editor::undo(&mut w, false).as_deref(), Some("Вставка"));
         flush(&mut w, true);
         let op2 = w.resource::<Collab>().sent[0].op;
-        let aside_undo = w.resource::<Collab>().sent[0].items.iter().find(|it| it.key == NetKey::Aside(super::server::GROUPS.into())).unwrap().clone();
+        let aside_undo = w.resource::<Collab>().sent[0].items.iter().find(|it| it.key == NetKey::Aside(crate::collab::server::GROUPS.into())).unwrap().clone();
         let NetState::Aside(Some(empty_json)) = &aside_undo.after else { panic!("expected explicit empty groups JSON") };
         assert!(crate::tools::parse_groups(empty_json, &w.resource::<Editor>().doc).is_empty());
         assert!(w.resource::<crate::tools::Groups>().list.is_empty());
@@ -4808,11 +4808,11 @@ mod tests {
         ack(&mut w, op3, 3);
 
         // Peer ungroups our pasted group -> undo must be refused with zero partial/stale writes.
-        let cur_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        let cur_aside = w.resource::<Editor>().doc.net_state(&NetKey::Aside(crate::collab::server::GROUPS.into()));
         apply_remote(
             &mut w,
             &[Item {
-                key: NetKey::Aside(super::server::GROUPS.into()),
+                key: NetKey::Aside(crate::collab::server::GROUPS.into()),
                 before: cur_aside,
                 after: NetState::Aside(Some("{\n  \"groups\": []\n}".into())),
             }],
@@ -4835,11 +4835,11 @@ mod tests {
             gr.add_groups(&ed.doc, &[vec![new_solid, new_prop, 10]]);
             gr.text(&ed.doc)
         };
-        let cur_aside2 = w.resource::<Editor>().doc.net_state(&NetKey::Aside(super::server::GROUPS.into()));
+        let cur_aside2 = w.resource::<Editor>().doc.net_state(&NetKey::Aside(crate::collab::server::GROUPS.into()));
         apply_remote(
             &mut w,
             &[Item {
-                key: NetKey::Aside(super::server::GROUPS.into()),
+                key: NetKey::Aside(crate::collab::server::GROUPS.into()),
                 before: cur_aside2,
                 after: NetState::Aside(Some(regrouped)),
             }],

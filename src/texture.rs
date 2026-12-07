@@ -31,6 +31,7 @@ pub struct TexData {
 /// Largest mip uploaded; bigger images drop their top levels.
 const MAX_DIM: u32 = 2048;
 
+#[derive(Debug)]
 pub enum TexError {
     Parse(String),
     Unsupported(ImageFormat),

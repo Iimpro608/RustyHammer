@@ -121,8 +121,19 @@ def made(ed, stem):
 
 
 def open_paint(ed):
-    ed.key('3', frames=4)
+    def in_paint():
+        u = ed.call(cmd='ui') or {}
+        return u.get('tool') == 'Terrain' and (u.get('terrain_tool') or {}).get('brush') == 'paint'
+    if in_paint():
+        return
+    ed.key('3', frames=6)
+    if in_paint():
+        return
+    # a non-paint last ground tool folds the group column; a second press unfolds it before clicking
+    if (ed.call(cmd='ui') or {}).get('tool') == 'Terrain':
+        ed.key('3', frames=6)
     ed.click('tool:Красить', frames=8)
+    until('paint brush active', in_paint, 10)
 
 
 def _dx95_applies(name):

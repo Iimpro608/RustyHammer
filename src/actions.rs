@@ -1874,21 +1874,29 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(crate::plainbuild::settings_json(world))
         }
-        Action::NewMap(r) => match crate::app::newmap::make(&r) {
-            Ok((_, info)) if r.dry => Ok(info),
-            Ok((path, _)) => {
-                world.resource_mut::<crate::app::Session>().new_map = false;
-                if r.relief.as_deref() == Some("image") {
-                    crate::heightmap::open_after_load();
+        Action::NewMap(r) => {
+            // reuse the loaded VFS only when the open project adds no extra mounts; ensure_own_in skips its project overlay
+            let has_mounts = world
+                .get_resource::<crate::app::project::ProjectState>()
+                .and_then(|p| p.get())
+                .is_some_and(|l| !l.proj.mounts.is_empty());
+            let vfs = (!has_mounts).then(|| world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone())).flatten();
+            match crate::app::newmap::make_with(&r, vfs.as_deref()) {
+                Ok((_, info)) if r.dry => Ok(info),
+                Ok((path, _)) => {
+                    world.resource_mut::<crate::app::Session>().new_map = false;
+                    if r.relief.as_deref() == Some("image") {
+                        crate::heightmap::open_after_load();
+                    }
+                    let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
+                    return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
                 }
-                let action = Action::App(crate::app::AppReq::Open { path, force: r.force });
-                return execute(world, Pending { action, reply: p.reply, from_view: p.from_view });
+                Err(e) => {
+                    world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
+                    Err(e)
+                }
             }
-            Err(e) => {
-                world.resource_mut::<crate::app::Session>().new_map_error = Some(e.clone());
-                Err(e)
-            }
-        },
+        }
         // a shared map is written by its server
         Action::Save { path: None } if crate::collab::active(world) => crate::collab::client::request_save(world),
         Action::Collab(r) => crate::collab::client::request(world, r),

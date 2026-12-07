@@ -573,7 +573,8 @@ pub fn vmt_fallbacks(text: &str) -> Vec<String> {
 }
 
 /// True when `material` (under `materials/`, no `.vmt`) is a generated companion `<base>_pbr` file whose
-/// text matches [`is_own_pbr_vmt`] and whose base `<base>.vmt` names it in `$fallbackmaterial` inside a
+/// text matches [`is_own_pbr_vmt_for`] (or a generated two-layer ground blend companion matching its canonical
+/// `WorldVertexTransition` base) and whose base `<base>.vmt` names it in `$fallbackmaterial` inside a
 /// DirectX-level conditional block. Such files are part files of their base material and must not be shown
 /// to the user as materials of their own.
 pub fn is_pbr_part(material: &str, mut read_vmt: impl FnMut(&str) -> Option<String>) -> bool {
@@ -587,10 +588,10 @@ pub fn is_pbr_part(material: &str, mut read_vmt: impl FnMut(&str) -> Option<Stri
     let Some(pbr_text) = read_vmt(&m) else {
         return false;
     };
-    if !is_own_pbr_vmt_for(base, &pbr_text) {
-        return false;
+    if is_own_pbr_vmt_for(base, &pbr_text) {
+        return read_vmt(base).is_some_and(|text| vmt_dx_fallbacks(&text).iter().any(|f| f == &m));
     }
-    read_vmt(base).is_some_and(|text| vmt_dx_fallbacks(&text).iter().any(|f| f == &m))
+    crate::paint::is_own_pbr_blend_for(&m, &pbr_text, || read_vmt(base))
 }
 
 // ------------------------------------------------------------------------------------------ the plan
@@ -4637,6 +4638,72 @@ mod tests {
         let mut rw = std::fs::metadata(&dst_wav).unwrap().permissions();
         rw.set_readonly(false);
         let _ = std::fs::set_permissions(&dst_wav, rw);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ground_pbr_companion_hides_only_exact_canonical_pair_and_never_grants_ownership() {
+        let mut la = crate::paint::BlendLayer::plain("mine/a", "rock");
+        la.transform = Some("center .5 .5 scale 2 2 rotate 0 translate 0 0".into());
+        la.bump = Some("mine/a_normal".into());
+        la.pbr_bump = Some("mine/a_normalh".into());
+        la.mrao = Some("mine/a_mrao".into());
+        let lb = crate::paint::BlendLayer::plain("nature/grass", "grass");
+        let out = crate::paint::blend_vmt_of(&la, &lb, Some("rh_demo/flat_normal"), Some("rh_demo/blend_a_b_pbr"));
+        let stock = out.text;
+        let pbr = out.pbr.expect("ground blend with PBR layer writes companion");
+
+        let check = |s: &str, p: &str| {
+            is_pbr_part("rh_demo/blend_a_b_pbr", |name| match name {
+                "rh_demo/blend_a_b" => Some(s.to_string()),
+                "rh_demo/blend_a_b_pbr" => Some(p.to_string()),
+                _ => None,
+            })
+        };
+
+        // Canonical CRLF and LF-only ground blend companions are hidden from the picker
+        assert!(check(&stock, &pbr));
+        assert!(check(&stock.replace("\r\n", "\n"), &pbr.replace("\r\n", "\n")));
+
+        // Manual comment in companion stays visible
+        let commented = pbr.replacen("\t\"$envmap\"", "\t// hand tuned\r\n\t\"$envmap\"", 1);
+        assert!(!check(&stock, &commented));
+
+        // Extra or edited key in companion stays visible
+        let extra_key = pbr.replacen("}\r\n", "\t\"$parallax\" \"1\"\r\n}\r\n", 1);
+        assert!(!check(&stock, &extra_key));
+        let edited_env = pbr.replace("\"env_cubemap\"", "\"custom_cubemap\"");
+        assert!(!check(&stock, &edited_env));
+        let edited_non_pbr_bump = pbr.replace("\"rh_demo/flat_normal\"", "\"mine/other_normal\"");
+        assert!(!check(&stock, &edited_non_pbr_bump));
+
+        // Reordered fields in companion stay visible
+        let reordered = pbr.replace(
+            "\t\"$mraotexture\" \"mine/a_mrao\"\r\n\t\"$mraotexture2\" \"dev/default_mrao\"\r\n",
+            "\t\"$mraotexture2\" \"dev/default_mrao\"\r\n\t\"$mraotexture\" \"mine/a_mrao\"\r\n",
+        );
+        assert!(!check(&stock, &reordered));
+
+        // Foreign mismatch (different layer texture, different fallback name, or hand-edited stock blend) stays visible
+        let mismatch_tex = pbr.replace("\"nature/grass\"", "\"nature/sand\"");
+        assert!(!check(&stock, &mismatch_tex));
+        let wrong_fb = stock.replace("rh_demo/blend_a_b_pbr", "rh_demo/other_pbr");
+        assert!(!check(&wrong_fb, &pbr));
+        let hand_stock = stock.replacen("\t\">=DX120\"", "\t\"$detail\" \"detail/custom\"\r\n\t\">=DX120\"", 1);
+        assert!(!check(&hand_stock, &pbr));
+
+        // Destructive single-layer ownership never claims the ground companion or its shared layer maps
+        assert!(!is_own_pbr_vmt(&pbr));
+        assert!(!is_own_pbr_vmt_for("rh_demo/blend_a_b", &pbr));
+        let dir = std::env::temp_dir().join(format!("rh_import_ground_pbr_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("materials/rh_demo")).unwrap();
+        std::fs::write(dir.join("materials/rh_demo/blend_a_b.vmt"), &stock).unwrap();
+        std::fs::write(dir.join("materials/rh_demo/blend_a_b_pbr.vmt"), &pbr).unwrap();
+        assert!(!owns_pbr_companion(&dir, "rh_demo/blend_a_b"));
+        assert!(!owns(&dir, "rh_demo/blend_a_b", "rh_demo/blend_a_b_pbr"));
+        assert!(!owns(&dir, "rh_demo/blend_a_b", "mine/a_normalh"));
+        assert!(!owns(&dir, "rh_demo/blend_a_b", "mine/a_mrao"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

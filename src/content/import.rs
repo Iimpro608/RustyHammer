@@ -1931,15 +1931,24 @@ fn other_material_uses(home: &Path, extra_roots: &[PathBuf], material: &str, own
         }
     }
 
-    let skip_pbr = owns_old_pbr && pbr_user.is_none();
     let mut textures = BTreeMap::new();
     for (is_home, root, name, text) in &vmts {
-        if *is_home && (name == &mat_norm || (skip_pbr && name == &pbr_norm)) {
+        if *is_home && (name == &mat_norm || (owns_old_pbr && name == &pbr_norm)) {
             continue;
         }
         let has = |r: &str| root.join(r).is_file() || home.join(r).is_file();
         for t in vmt_pack_refs(text, has, has).all_tex() {
             textures.entry(t.clone()).or_insert_with(|| name.clone());
+        }
+    }
+    if owns_old_pbr {
+        if let Some(by) = &pbr_user {
+            if let Some((_, root, _, text)) = vmts.iter().find(|(is_home, _, name, _)| *is_home && name == &pbr_norm) {
+                let has = |r: &str| root.join(r).is_file() || home.join(r).is_file();
+                for t in vmt_pack_refs(text, has, has).all_tex() {
+                    textures.entry(t.clone()).or_insert_with(|| by.clone());
+                }
+            }
         }
     }
     OtherUses { textures, pbr_user }
@@ -2398,6 +2407,9 @@ fn write_material(root: &Path, home: &Path, other: Option<&OtherUses>, job: &Mat
             let from_maps = set_paths.roughness.is_some() || set_paths.metal.is_some() || set_paths.arm.is_some();
             // Sets with a normal, height (normal derived from height), roughness, metal or ARM map get the DX12 companion.
             let has_pbr = set_paths.normal.is_some() || set_paths.height.is_some() || from_maps;
+            if has_pbr {
+                part_free(&format!("{tex_a}_pbr"))?;
+            }
             let (mw, mh) = if has_mrao_maps {
                 (cw.min(super::vtf::MRAO_MAX_SIDE), ch.min(super::vtf::MRAO_MAX_SIDE))
             } else {
@@ -2532,8 +2544,6 @@ fn write_material(root: &Path, home: &Path, other: Option<&OtherUses>, job: &Mat
                     normalh_name = Some(nh);
                 }
 
-                let pbr_name = format!("{tex_a}_pbr");
-                part_free(&pbr_name)?;
                 let normal_ref = names.normal.as_deref().unwrap_or("");
                 let (block, pbr_vmt) = dx12_pbr_vmt(&tex_a, &job.surface, normal_ref, &mrao_name, normalh_name.as_deref());
                 dx12 = Some((block, Some(pbr_vmt)));
@@ -3524,16 +3534,20 @@ mod tests {
             "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"mytex_t/base\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"mytex_t/base_pbr\"\r\n\t}\r\n}\r\n",
         )
         .unwrap();
+        let before_vmt = std::fs::read(dir.join("materials/mytex_t/base.vmt")).unwrap();
         let before_pbr = std::fs::read(dir.join("materials/mytex_t/base_pbr.vmt")).unwrap();
         let before_nor = std::fs::read(dir.join("materials/mytex_t/base_normal.vtf")).unwrap();
         let before_mrao = std::fs::read(dir.join("materials/mytex_t/base_mrao.vtf")).unwrap();
 
-        // Remake with set (would overwrite shared companion) is refused
+        // Remake with set (would overwrite shared companion) is refused, naming companion and the foreign material
         j.image = remake_source(&dir, "mytex_t/base").unwrap();
         j.surface = "brick".into();
         let err = remake_material(&dir, &j).unwrap_err();
-        assert!(err.contains("base_pbr.vmt") && err.contains("mytex_t/other"), "{err}");
+        assert!(err.contains("base_pbr.vmt") && err.contains("mytex_t/other") && !err.contains("(mytex_t/base_pbr)"), "{err}");
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/base.vmt")).unwrap(), before_vmt);
         assert_eq!(std::fs::read(dir.join("materials/mytex_t/base_pbr.vmt")).unwrap(), before_pbr);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/base_normal.vtf")).unwrap(), before_nor);
+        assert_eq!(std::fs::read(dir.join("materials/mytex_t/base_mrao.vtf")).unwrap(), before_mrao);
 
         // Clearing the set keeps the shared companion and the textures it relies on
         j.set = None;
@@ -3598,17 +3612,23 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&src_dir).unwrap();
 
-        let link = proj.join("materials/escaped");
+        let link = proj.join("materials").join("escaped");
         #[cfg(windows)]
         let linked = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(&outside)
-            .status()
-            .is_ok_and(|s| s.success());
+            .output()
+            .is_ok_and(|o| o.status.success());
         #[cfg(unix)]
         let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
-        assert!(linked, "failed to create test link at {}", link.display());
+        #[cfg(not(any(windows, unix)))]
+        let linked = false;
+        if !linked {
+            eprintln!("skipping copy_all_refuses_destination_traversing_link_outside_project: could not create link at {}", link.display());
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
 
         let payload = src_dir.join("evil.vtf");
         std::fs::write(&payload, b"payload").unwrap();

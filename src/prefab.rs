@@ -148,6 +148,8 @@ fn solid_box(text: &str) -> Option<(V3, V3)> {
 pub(crate) struct Parts {
     pub points: Vec<(u64, Ent)>,
     pub solids: Vec<(String, Option<u64>)>,
+    /// Source solid id for each entry in `solids`, in the same order.
+    pub solid_ids: Vec<u64>,
     pub owners: BTreeMap<u64, Head>,
 }
 
@@ -167,6 +169,7 @@ impl Parts {
                 p.owners.entry(e).or_insert_with(|| Head { kv: doc.owner_kv(o).unwrap_or_default().into_iter().filter(|(k, _)| k != "id").collect(), conn: doc.owner_conn(o) });
             }
             p.solids.push((t.to_string(), owner));
+            p.solid_ids.push(*id);
         }
         // a built part taken in part is a plain brush in the piece: its recipe would rebuild the whole of it
         for (e, h) in p.owners.iter_mut() {
@@ -266,7 +269,7 @@ impl Parts {
             })
             .collect();
         let solids = self.solids.iter().map(|(t, o)| (move_start(&brushedit::transform(t, m), m), *o)).collect();
-        Parts { points, solids, owners }
+        Parts { points, solids, solid_ids: self.solid_ids.clone(), owners }
     }
 
     pub(crate) fn text(&self, nl: &str) -> String {
@@ -678,7 +681,7 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
     }
     // ends on things of the piece go on their copies, the rest hang free
     crate::rope::copied_with(&mut names, &mut ents, &things);
-    for (t, o) in &parts.solids {
+    for ((t, o), src_sid) in parts.solids.iter().zip(&parts.solid_ids) {
         let (fresh, first) = brushedit::renumber(t, || doc.alloc_id());
         let owner = match o {
             None => SolidOwner::World,
@@ -688,6 +691,7 @@ pub(crate) fn plan(doc: &mut Doc, src: &Doc, m: &Rigid, next_group: u64, keep_na
                 SolidOwner::New { id, kv: h.kv.clone(), conn: h.conn.clone() }
             }
         };
+        ids.insert(*src_sid, first);
         solids.push((first, Some(fresh), owner));
         new_solids.push(first);
     }

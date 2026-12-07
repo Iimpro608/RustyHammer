@@ -591,6 +591,11 @@ impl UiState {
             mode_note: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
 }
 
 pub fn add(app: &mut App) {
@@ -736,7 +741,13 @@ pub fn ent_matches(id: u64, e: &Ent, q: &str) -> bool {
 
 // ------------------------------------------------------------------------------------------ input
 
-fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
+fn apply_tool_req(
+    mut actions: ResMut<Actions>,
+    mut ui: ResMut<UiState>,
+    mut face_sel: ResMut<crate::faces::FaceSel>,
+    mut face_view: ResMut<crate::faces::FaceView>,
+    mut face_ui: ResMut<crate::faces::FaceUi>,
+) {
     // Esc or another tool: the screen stays without a camera, and the next screen starts afresh
     if ui.tool != Tool::Thing && ui.thing.camera_for.is_some() {
         ui.thing.camera_for = None;
@@ -745,6 +756,7 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
         ui.browser.replace_for = false;
     }
     if let Some(t) = actions.tool_req.take() {
+        let was_faces = ui.tool == Tool::Faces;
         ui.grips.slope = matches!(t, ToolReq::Slope);
         ui.tool = match t {
             ToolReq::Select => Tool::Select,
@@ -796,6 +808,9 @@ fn apply_tool_req(mut actions: ResMut<Actions>, mut ui: ResMut<UiState>) {
                 Tool::Block
             }
         };
+        if was_faces && ui.tool != Tool::Faces {
+            crate::faces::leave_res(&mut face_sel, &mut face_view, &mut face_ui);
+        }
     }
 }
 
@@ -1080,13 +1095,13 @@ fn hotkeys(
     set: Res<Settings>,
     finder: Res<Finder>,
     (bsel, gsel): (Option<Res<crate::brushes::BrushSel>>, Option<Res<crate::groundsel::GroundSel>>),
-    faces: (ResMut<crate::faces::FaceUi>, Res<crate::faces::FaceSel>, Option<ResMut<crate::buildjob::BuildUi>>),
+    faces: (ResMut<crate::faces::FaceUi>, ResMut<crate::faces::FaceSel>, ResMut<crate::faces::FaceView>, Option<ResMut<crate::buildjob::BuildUi>>),
     mm: Option<Res<crate::minimap::Minimap>>,
     drawing: Option<Res<crate::disp_new::TerrainDraw>>,
     mut world_ui: ResMut<crate::world::WorldUi>,
     shape: Option<Res<crate::shape::ShapeDraw>>,
 ) {
-    let (mut face_ui, face_sel, mut build) = faces;
+    let (mut face_ui, mut face_sel, mut face_view, mut build) = faces;
     ui.esc_done = false;
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
@@ -1118,7 +1133,7 @@ fn hotkeys(
         return;
     }
     let jp = |k| keys.just_pressed(k);
-    let has_sel = !sel.ids.is_empty() || bsel.is_some_and(|b| !b.ids.is_empty()) || gsel.as_ref().is_some_and(|g| !g.ids.is_empty());
+    let has_sel = !sel.ids.is_empty() || bsel.as_ref().is_some_and(|b| !b.ids.is_empty()) || gsel.as_ref().is_some_and(|g| !g.ids.is_empty());
     // drawing by points takes Enter, Backspace and Esc before anything else on the map
     if shape.is_some_and(|s| s.armed) && !ctrl && !alt && !ui.popup_open && ui.extra.ctx.is_none() {
         let op = if jp(KeyCode::Escape) {
@@ -1159,21 +1174,26 @@ fn hotkeys(
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
             b.dialog = false;
+        } else if ui.extra.confirm_delete.is_some() || bsel.as_ref().is_some_and(|b| b.ask_delete.is_some()) {
+            // its modal answers Esc itself
+        } else if ui.settings_open {
+            ui.settings_open = false;
         } else if face_ui.browser {
             face_ui.browser = false;
-        } else if face_sel.paint.is_some() {
-            actions.push(Action::Face(crate::faces::FaceReq { op: "paint_mode".into(), on: Some(false), ..Default::default() }));
-        } else if ui.tool == Tool::Faces && (face_sel.eyedrop || !face_sel.faces.is_empty()) {
-            let op = if face_sel.eyedrop { "eyedrop" } else { "clear" };
-            actions.push(Action::Face(crate::faces::FaceReq { op: op.into(), on: Some(false), ..Default::default() }));
-        } else if ui.extra.confirm_delete.is_some() {
-            // its window answers Esc itself
         } else if ui.overlay.pick.is_some() {
             ui.overlay.pick = None;
         } else if ui.browser.replace_for {
             ui.browser.replace_for = false;
-        } else if ui.settings_open {
-            ui.settings_open = false;
+        } else if face_sel.paint.is_some() {
+            face_sel.paint = None;
+            face_view.paint = None;
+            actions.push(Action::Face(crate::faces::FaceReq { op: "paint_mode".into(), on: Some(false), ..Default::default() }));
+        } else if ui.tool == Tool::Faces && face_sel.eyedrop {
+            face_sel.eyedrop = false;
+            face_view.eyedrop = false;
+            actions.push(Action::Face(crate::faces::FaceReq { op: "eyedrop".into(), on: Some(false), ..Default::default() }));
+        } else if ui.tool == Tool::Faces && !face_sel.faces.is_empty() {
+            crate::faces::clear_sel(&mut face_sel, &mut face_view);
         } else if ui.tab == Tab::World {
             // the open choice of sky or colour table first, then a zone being placed, then the tab
             if world_ui.sky_pick || world_ui.lut_pick {
@@ -1209,6 +1229,9 @@ fn hotkeys(
         } else if ui.tool == Tool::Terrain && ui.terrain.brush == crate::sculpt::Brush::Trail && !ui.terrain.path_pts.is_empty() {
             ui.terrain.path_clear = true;
         } else if !matches!(ui.tool, Tool::Select) {
+            if ui.tool == Tool::Faces {
+                crate::faces::leave_res(&mut face_sel, &mut face_view, &mut face_ui);
+            }
             ui.tool = Tool::Select;
         } else if finder.active() {
             actions.push(Action::Where { ids: None, model: None, class: None, step: None, select_all: false, clear: true, exact: false, tag: None, site: None, layer: None, expr: None });
@@ -3637,7 +3660,6 @@ fn ui_system(
             ui.spacing_mut().item_spacing.y = 2.0;
             let t = u.tool.clone();
             let set = &u.icons;
-            let mut pick = None;
             let to_catalog = false;
             let mut run: Vec<Cmd> = Vec::new();
             let st = &*settings;
@@ -3679,7 +3701,7 @@ fn ui_system(
                 let before = ui.cursor().min;
                 u.extra.marks.insert("tile:select", egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), h)));
                 if theme::tool_tile_key(ui, set, if simple { Icon::Move } else { Icon::Select }, label, &tip, t == Tool::Select, true, h, keycap::cmd(Cmd::ToolSelect).as_deref()) {
-                    pick = Some(Tool::Select);
+                    run.push(Cmd::ToolSelect);
                 }
                 theme::rule(ui);
                 if in_mode {
@@ -3707,7 +3729,7 @@ fn ui_system(
                             None => more::tool_of(d.cmd).is_some_and(|tl| same(&tl)),
                         };
                         // dimmed, without its key, while it has nothing to work on
-                        let n = if sel.ids.is_empty() && cmds::brush_verb(d.cmd) { brush_count } else { sel.ids.len() };
+                        let n = if cmds::brush_verb(d.cmd) { sel.ids.len() + brush_count } else { sel.ids.len() };
                         let props = ed.as_ref().map_or(0, |e| sel.ids.iter().filter(|id| e.doc.get(**id).and_then(crate::scene::prop_model).is_some()).count());
                         let ok = cmds::enabled(d.cmd, ready, n, props);
                         if theme::tool_tile_key(ui, set, d.icon, label, &cmds::tip(d.cmd, st), active, ok, h, keycap::cmd(d.cmd).as_deref()) {
@@ -3754,9 +3776,6 @@ fn ui_system(
                 u.more_open = !u.more_open;
             }
             u.extra.cmds.extend(run);
-            if let Some(t) = pick {
-                u.tool = t;
-            }
             if to_catalog {
                 u.tab = Tab::Browser;
                 u.browser.source = browser::Source::Catalog;
@@ -4591,6 +4610,7 @@ fn ui_system(
         actions.ui_report["work_mode"] = serde_json::json!(view.mode.def().code);
         actions.ui_report["mode_tools"] = serde_json::json!(if view.mode == crate::modes::Mode::All { Vec::new() } else { crate::modes::tools(view.mode, simple && !u.mode_more).iter().map(|d| d.id).collect::<Vec<_>>() });
         actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
+        actions.ui_report["faces"] = serde_json::json!({"count": face_view.count, "polys": face_view.polys.len(), "hover": face_view.hover.is_some(), "eyedrop": face_view.eyedrop, "paint": face_view.paint.is_some()});
         actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
     }
 

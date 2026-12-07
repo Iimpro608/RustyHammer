@@ -7,7 +7,7 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 SB = os.environ.get('RH_SANDBOX') or os.path.join(os.environ.get('TEMP', '.'), 'rh-server-checks').replace('\\', '/')
 EXE = os.environ.get('RH_SERVER_EXE') or 'C:/Users/user/Desktop/RustyHammer/target-server/debug/rh-server.exe'
 PORTS = range(42200, 42240)
-PROTO = 4
+PROTO = 5
 FAILS = []
 
 

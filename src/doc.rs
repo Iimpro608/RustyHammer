@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+#[path = "ground_net.rs"]
+pub mod ground;
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ent {
     /// Keyvalues in file order, `id` included.
@@ -409,14 +412,24 @@ pub enum NetKey {
     Aside(String),
     /// The build areas: the whole `cordons` block, edited in place in the file's text.
     Cordons,
+    /// Displacement numbers and side materials of a brush, only those a change touched (see `ground`).
+    Ground(u64),
 }
 
 impl NetKey {
     /// The thing a person can hold: entities and brushes by id; world keys are nobody's.
     pub fn held_id(&self) -> Option<u64> {
         match self {
-            NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) => Some(*id),
+            NetKey::Ent(id) | NetKey::Solid(id) | NetKey::Head(id) | NetKey::Ground(id) => Some(*id),
             NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => None,
+        }
+    }
+
+    /// The key whose state stands for this one as a whole: a ground change is part of its brush.
+    pub fn whole(&self) -> NetKey {
+        match self {
+            NetKey::Ground(id) => NetKey::Solid(*id),
+            k => k.clone(),
         }
     }
 }
@@ -431,6 +444,8 @@ pub enum NetState {
     Head(Option<Head>),
     Aside(Option<String>),
     Cordons(Option<String>),
+    /// Some numbers of a brush (none: the key has no state of its own, its brush has).
+    Ground(Option<ground::Cells>),
 }
 
 impl NetState {
@@ -450,6 +465,7 @@ impl NetState {
             NetState::Head(h) => h.is_some(),
             NetState::Aside(t) => t.is_some(),
             NetState::Cordons(t) => t.is_some(),
+            NetState::Ground(c) => c.is_some(),
         }
     }
 
@@ -458,7 +474,7 @@ impl NetState {
         matches!(
             (key, self),
             (NetKey::Ent(_), NetState::Ent(_)) | (NetKey::Solid(_), NetState::Solid(..)) | (NetKey::World(_), NetState::World(_)) | (NetKey::Head(_), NetState::Head(_)) | (NetKey::Aside(_), NetState::Aside(_))
-                | (NetKey::Cordons, NetState::Cordons(_))
+                | (NetKey::Cordons, NetState::Cordons(_)) | (NetKey::Ground(_), NetState::Ground(Some(_)))
         )
     }
 }
@@ -954,14 +970,24 @@ impl Doc {
             NetKey::Head(id) => NetState::Head(if self.get(*id).is_some() { None } else { self.head(*id) }),
             NetKey::Aside(k) => NetState::Aside(self.asides.get(k).cloned()),
             NetKey::Cordons => NetState::Cordons(self.cordons_text()),
+            NetKey::Ground(_) => NetState::Ground(None),
         }
     }
 
     /// Puts one thing into `state` without noting it as a change of this editor. Returns the brushes whose
     /// drawing it touched (a brush itself, or the brushes of a brush entity whose keys changed).
     pub fn apply_net(&mut self, key: &NetKey, state: &NetState) -> Result<Vec<u64>, String> {
-        let saved = self.net.take();
+        let mut saved = self.net.take();
         let r = self.apply_net_inner(key, state);
+        // others' ground numbers go into the noted state of the brush too, or this editor's next change of it
+        // would carry them as its own
+        if let (Ok(_), NetKey::Ground(id), NetState::Ground(Some(c)), Some(m)) = (&r, key, state, saved.as_mut()) {
+            if let Some(NetState::Solid(Some(t), _)) = m.get_mut(&NetKey::Solid(*id)) {
+                if let Ok(n) = ground::apply(t, c) {
+                    *t = n;
+                }
+            }
+        }
         self.net = saved;
         r
     }
@@ -1028,6 +1054,15 @@ impl Doc {
                 }
                 Ok(Vec::new())
             }
+            (NetKey::Ground(id), NetState::Ground(Some(c))) => {
+                let text = self.solid(*id).ok_or_else(|| format!("brush {id}: not in the map"))?;
+                let t = ground::apply(text, c)?;
+                if t != text {
+                    self.put_solid(*id, Some(t))?;
+                }
+                Ok(vec![*id])
+            }
+            (NetKey::Ground(_), NetState::Ground(None)) => Ok(Vec::new()),
             _ => Err(format!("{key:?}: a state of another kind")),
         }
     }

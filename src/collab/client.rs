@@ -19,13 +19,20 @@ use serde_json::{Value, json};
 
 use super::proto::{self, AdminAct, Fact, Frame, Item, JournalEntry, Login, Mode, Peer, People, Role, ToClient, ToServer};
 use super::tls;
-use crate::doc::NetKey;
+use crate::doc::{ground, NetKey, NetState};
 use crate::editor::{self, Editor, Selection};
 use crate::objhist::{self, Key, ObjHist};
 use crate::settings::{SavedServer, Settings};
 
 /// Local changes go out at most this often; a drag shows to others at this rate.
 const FLUSH_EVERY: Duration = Duration::from_millis(100);
+/// While a ground brush is held, its numbers go out in batches this far apart, the rest when it is let go:
+/// every batch is a line of the server's journal.
+const STROKE_EVERY: Duration = Duration::from_secs(1);
+/// How often things whose state here may be stale are asked of the server again.
+const FACTS_AGAIN: Duration = Duration::from_secs(2);
+/// Asks for one thing after which its state here is left as it is (and logged) until the next map.
+const FACTS_TRIES: u8 = 5;
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 /// The drag of held things goes to the others this often.
 const MOVE_EVERY: Duration = Duration::from_millis(125);
@@ -130,6 +137,7 @@ impl JournalView {
                 NetKey::World(key) => format!("Настройка мира {}", sanitize(key, 60)),
                 NetKey::Aside(_) => "Группы".into(),
                 NetKey::Cordons => "Области сборки".into(),
+                NetKey::Ground(id) => format!("Рельеф {id}"),
             };
             proto::ThingRef { key: it.key.clone(), label }
         }).collect();
@@ -211,6 +219,10 @@ pub struct Collab {
     pub holds: HashMap<u64, u32>,
     my_holds: BTreeSet<u64>,
     line: String,
+    /// Set on Welcome when the server's line matches this editor's and it may edit.
+    keep_undo: bool,
+    /// Undo and redo lists put aside while a fresh copy of the map opens.
+    kept_undo: Option<editor::History>,
     pub seq: u64,
     next_op: u64,
     sent: VecDeque<Sent>,
@@ -220,6 +232,8 @@ pub struct Collab {
     sent_keys: HashMap<NetKey, u32>,
     // A catch-up starting at seq can omit a peer edit skipped behind an unconfirmed local edit.
     need_facts: BTreeSet<NetKey>,
+    facts_asked: Option<Instant>,
+    facts_tries: BTreeMap<NetKey, u8>,
     /// Who last changed each thing, for «X changed it after you».
     pub last_by: HashMap<u64, u32>,
     link: Option<Link>,
@@ -301,6 +315,8 @@ impl Default for Collab {
             holds: HashMap::new(),
             my_holds: BTreeSet::new(),
             line: String::new(),
+            keep_undo: false,
+            kept_undo: None,
             seq: 0,
             next_op: 1,
             sent: VecDeque::new(),
@@ -308,6 +324,8 @@ impl Default for Collab {
             viewer_undo: (0, 0),
             sent_keys: HashMap::new(),
             need_facts: BTreeSet::new(),
+            facts_asked: None,
+            facts_tries: BTreeMap::new(),
             last_by: HashMap::new(),
             link: None,
             connecting: None,
@@ -375,7 +393,7 @@ impl Collab {
     }
 
     fn ask_facts(&self, keys: impl Iterator<Item = NetKey>) {
-        let keys: Vec<_> = keys.collect();
+        let keys: Vec<_> = keys.map(|k| k.whole()).collect();
         for batch in keys.chunks(proto::MAX_ITEMS) {
             self.send(&ToServer::Facts { keys: batch.to_vec() });
         }
@@ -577,14 +595,15 @@ pub fn shared() -> bool {
 
 /// What the server does not carry: new ground made at once (megabytes in one change) and decals. Either, made here,
 /// would leave the others with a different map, so both are refused. Own textures travel as the map's shared content,
-/// like models. Sculpting and painting existing ground travel: a stroke changes only the displacements it touched.
+/// like models. Sculpting and painting existing ground travel as the numbers a stroke changed (`NetKey::Ground`).
 pub fn unshared_cmd(c: crate::cmds::Cmd) -> Option<&'static str> {
     use crate::cmds::Cmd;
     if !shared() {
         return None;
     }
     match c {
-        Cmd::TerrainNew | Cmd::TerrainImage => Some("Рельеф"),
+        Cmd::TerrainNew => Some("Новый рельеф"),
+        Cmd::TerrainImage => Some("Рельеф из картинки"),
         Cmd::GroundAdd => Some("Добавить землю"),
         Cmd::ToolDecal => Some("Наклейка"),
         _ => None,
@@ -709,13 +728,16 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         Action::Decal(r) if !matches!(r.op.as_str(), "info" | "materials") => Some("Наклейка"),
         // taking a window puts it in the hand of «Наклейка»
         Action::Assets(crate::content::AssetsReq::Windows { take: true }) => Some("Наклейка"),
-        Action::Disp(r) if !matches!(r.op.as_str(), "" | "info" | "auto" | "shapes" | "path" | "seams") => Some("Рельеф"),
+        // a path, a ramp or a stamp laid over existing ground goes as a stroke does; new ground and ground made
+        // from blocks do not travel
+        Action::Disp(r) if matches!(r.op.as_str(), "new" | "replace") || (r.op == "draw" && r.on != Some(false)) => Some("Новый рельеф"),
+        Action::Disp(r) if matches!(r.op.as_str(), "make" | "remove" | "sew") => Some("Рельеф из блоков"),
         Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
         Action::GroundSel(r) if r.op == "add" && !r.dry => Some("Добавить землю"),
         Action::GroundSel(r) if r.op == "size" => Some("Размер земли"),
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
-        Action::Heightmap(r) if r.op == "create" => Some("Рельеф"),
+        Action::Heightmap(r) if r.op == "create" => Some("Рельеф из картинки"),
         _ => None,
     }
 }
@@ -1263,6 +1285,17 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
     }
     for s in &g.solids {
         let want = if redo { &s.before } else { &s.after };
+        // a ground stroke goes back whoever holds the ground and whatever others did to it since, as long as the
+        // brush is of the same make-up: only its own numbers are put back
+        if let (Some(b), Some(a)) = (s.before.as_deref(), s.after.as_deref()) {
+            if ground::diff(b, a).is_some_and(|(_, ca)| !ca.is_empty()) {
+                let now = ed.doc.solid(s.id);
+                if now == want.as_deref() || now.is_some_and(|n| ground_step(n, Some(b), Some(a), redo).is_some()) {
+                    continue;
+                }
+                return Some(blame(s.id));
+            }
+        }
         if c.holds.contains_key(&s.id) || ed.doc.solid(s.id) != want.as_deref() {
             return Some(blame(s.id));
         }
@@ -1296,7 +1329,6 @@ pub fn pump(world: &mut World) {
         // a tool whose work the server does not carry is put down on joining
         if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
             if let Some(what) = match u.tool {
-                crate::ui::Tool::Terrain => Some("Рельеф"),
                 crate::ui::Tool::Decal => Some("Наклейка"),
                 _ => None,
             } {
@@ -1582,6 +1614,15 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
             c.server_build = Some(build.clone());
             c.server_name = sanitize(&server_name, 32);
             c.map_name = sanitize(&map, 80);
+            if p < proto::PROTO {
+                let text = if mode == Mode::Code {
+                    format!("У хозяина комнаты Rusty Hammer старее вашего ({build}): он не принимает новые виды правок, например рельеф. Чтобы не испортить общую карту, подключение остановлено. Нужна версия {} или новее.", proto::build())
+                } else {
+                    format!("Сервер карт старее вашего редактора ({build}): он не принимает новые виды правок, например рельеф. Чтобы не испортить общую карту, подключение остановлено. Попросите хозяина сервера обновить его до версии {}.", proto::build())
+                };
+                c.refuse(text);
+                return;
+            }
             if p != proto::PROTO {
                 c.refuse(version_refusal(&build));
                 return;
@@ -1647,6 +1688,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 }
                 c.holds = holds.into_iter().filter(|(p, _)| *p != you.id).flat_map(|(p, ids)| ids.into_iter().map(move |i| (i, p))).collect();
                 c.my_holds.clear();
+                c.keep_undo = !c.line.is_empty() && c.line == line && you.role.can_edit();
                 c.line = line;
                 c.lease = (lease != [0, 0]).then_some(lease);
                 c.awaiting_edit_lease = false;
@@ -1696,6 +1738,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                     let mut c = world.resource_mut::<Collab>();
                     c.map_seq = Some(seq);
                     c.need_facts.clear();
+                    c.facts_tries.clear();
                     // Until the replacement arrives the document still belongs to the previous line.
                     c.doc_epoch = None;
                 }
@@ -1722,6 +1765,9 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 let s = c.sent.remove(pos).unwrap();
                 c.untrack(&s.items);
                 c.rejected += 1;
+                // the facts that come with a refusal skip what this editor still has on the way: once nothing is,
+                // the server's state is asked again
+                c.need_facts.extend(s.items.iter().map(|it| it.key.whole()));
                 if why != "role" {
                     let line = format!("не прошло: {} — {}", describe(&s.items), sanitize(&text, 300));
                     if why != "old" { c.note(line.clone()); }
@@ -1929,7 +1975,8 @@ fn ack(world: &mut World, op: u64, seq: u64) {
     if let Some(pos) = c.sent.iter().position(|s| s.op == op) {
         let s = c.sent.remove(pos).unwrap();
         c.untrack(&s.items);
-        for it in &s.items { c.need_facts.remove(&it.key); }
+        // an answer to ground numbers says nothing of the rest of the brush, which an earlier refusal may have left stale
+        for it in s.items.iter().filter(|it| !matches!(it.key, NetKey::Ground(_))) { c.need_facts.remove(&it.key); }
         c.accepted += 1;
         if c.mode == Mode::Accounts {
             let user = sanitize(c.author(), 32);
@@ -1942,17 +1989,22 @@ fn ack(world: &mut World, op: u64, seq: u64) {
 fn describe(items: &[Item]) -> String {
     let mut ents = 0;
     let mut solids = 0;
+    let mut ground = 0;
     let mut other = 0;
     for it in items {
         match it.key {
             NetKey::Ent(_) => ents += 1,
             NetKey::Solid(_) => solids += 1,
+            NetKey::Ground(_) => ground += 1,
             _ => other += 1,
         }
     }
     let mut v = Vec::new();
     if ents > 0 {
         v.push(format!("вещей {ents}"));
+    }
+    if ground > 0 {
+        v.push(format!("рельеф: кусков земли {ground}"));
     }
     if solids > 0 {
         v.push(format!("блоков {solids}"));
@@ -2004,30 +2056,62 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
     let mut brushes = Vec::new();
     let mut errors = Vec::new();
     let mut resolved = Vec::new();
+    let mut ground_in: Vec<(u64, ground::Cells)> = Vec::new();
+    let mut deferred: Vec<NetKey> = Vec::new();
     {
+        // a ground change goes in less the numbers this editor has changes of its own on the way for: those come
+        // to the server after it and win there too
+        let mut ground_left: Vec<Option<Item>> = vec![None; items.len()];
         let skip: Vec<bool> = {
             let c = world.resource::<Collab>();
             let ed = world.resource::<Editor>();
-            items.iter().map(|it| source != Source::Rollback && (c.sent_keys.contains_key(&it.key) || ed.doc.net_touched(&it.key))).collect()
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    if source == Source::Rollback {
+                        return false;
+                    }
+                    match (&it.key, &it.after) {
+                        (NetKey::Ground(id), NetState::Ground(Some(cells))) => match my_ground(c, &ed.doc, *id) {
+                            None => true,
+                            Some(mine) if mine.is_empty() => false,
+                            Some(mine) => {
+                                let rest = cells.without(&mine);
+                                let empty = rest.is_empty();
+                                ground_left[i] = Some(Item { key: it.key.clone(), before: it.before.clone(), after: NetState::Ground(Some(rest)) });
+                                empty
+                            }
+                        },
+                        (NetKey::Solid(id), _) => c.sent_keys.contains_key(&it.key) || c.sent_keys.contains_key(&NetKey::Ground(*id)) || ed.doc.net_touched(&it.key),
+                        _ => c.sent_keys.contains_key(&it.key) || ed.doc.net_touched(&it.key),
+                    }
+                })
+                .collect()
         };
         let mut ed = world.resource_mut::<Editor>();
         // brushes before keys: a brush entity made in the editor lives in its brushes
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by_key(|i| match items[*i].key {
-            NetKey::Solid(_) => 0,
+            NetKey::Solid(_) | NetKey::Ground(_) => 0,
             NetKey::Ent(_) => 1,
             NetKey::Head(_) => 2,
             NetKey::World(_) | NetKey::Aside(_) | NetKey::Cordons => 3,
         });
         for i in order {
-            let it = &items[i];
+            let it = ground_left[i].as_ref().unwrap_or(&items[i]);
             if skip[i] {
+                // another's change of a brush this editor has ground of its own on the way for: what the server has
+                // is asked once that settles, else a change that leaves the brush make-up as it was is lost here
+                if matches!(it.key, NetKey::Solid(_)) { deferred.push(it.key.clone()); }
                 continue;
             }
-            let before = crate::objhist::history_state(&ed.doc, &it.key);
+            // a ground change is history of its brush
+            let hkey = it.key.whole();
+            let before = crate::objhist::history_state(&ed.doc, &hkey);
             // A missing independent head carries no edit: a file entity can still have its own keys.
             if before.same(&it.after) || matches!((&it.key, &it.after), (NetKey::Head(_), crate::doc::NetState::Head(None))) {
-                if source == Source::Facts { resolved.push(&it.key); }
+                if source == Source::Facts { resolved.push(&items[i].key); }
                 continue;
             }
             // the server checks the same; a server of another build might not
@@ -2039,7 +2123,10 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
             }
             match ed.doc.apply_net(&it.key, &it.after) {
                 Ok(t) => {
-                    if source == Source::Facts { resolved.push(&it.key); }
+                    if source == Source::Facts { resolved.push(&items[i].key); }
+                    if let (NetKey::Ground(id), NetState::Ground(Some(cells))) = (&it.key, &it.after) {
+                        ground_in.push((*id, cells.clone()));
+                    }
                     brushes.extend(t);
                     if source == Source::Rollback && !it.after.exists() {
                         ed.doc.discard_refused_slot(&it.key);
@@ -2050,7 +2137,7 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
                         }
                         ents.push(id);
                     }
-                    done.push((it.key.clone(), before, crate::objhist::history_state(&ed.doc, &it.key)));
+                    done.push((hkey.clone(), before, crate::objhist::history_state(&ed.doc, &hkey)));
                 }
                 Err(e) => errors.push(e),
             }
@@ -2059,10 +2146,17 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
             ed.revision += 1;
         }
     }
+    if !deferred.is_empty() {
+        world.resource_mut::<Collab>().need_facts.extend(deferred);
+    }
     if !resolved.is_empty() {
         let mut c = world.resource_mut::<Collab>();
-        for key in resolved { c.need_facts.remove(key); }
+        for key in resolved {
+            c.need_facts.remove(key);
+            c.facts_tries.remove(key);
+        }
     }
+    take_into_stroke(world, &ground_in);
     if let Source::Peer(by) = source {
         let mut c = world.resource_mut::<Collab>();
         for it in items {
@@ -2125,6 +2219,9 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
 fn ensure_materials(world: &mut World, items: &[Item]) {
     let mut mats: BTreeSet<String> = BTreeSet::new();
     for it in items {
+        if let NetState::Ground(Some(c)) = &it.after {
+            mats.extend(c.materials().map(str::to_string));
+        }
         if let crate::doc::NetState::Solid(Some(t), _) = &it.after {
             for line in t.lines() {
                 if let Some((_, k, v, _)) = crate::brushedit::kv_parts(line) {
@@ -2201,9 +2298,10 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         c.sent_keys.clear();
         c.history.clear();
     }
+    put_aside_undo(world);
     if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for (key, before, after) in ed.doc.take_net() {
-            replay.push(Item { key, before, after });
+            replay.push(net_item(key, before, after));
         }
     }
     let line = world.resource::<Collab>().line.clone();
@@ -2219,6 +2317,25 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
         c.waiting.clear();
         c.writing = Some(Mutex::new(rx));
     }
+}
+
+fn put_aside_undo(world: &mut World) {
+    let keep = std::mem::take(&mut world.resource_mut::<Collab>().keep_undo);
+    let kept = if keep {
+        world.get_resource_mut::<editor::History>().map(|mut h| std::mem::take(&mut *h))
+    } else {
+        None
+    };
+    world.resource_mut::<Collab>().kept_undo = kept;
+}
+
+fn bring_back_undo(world: &mut World) {
+    let Some(kept) = world.resource_mut::<Collab>().kept_undo.take() else { return };
+    let Some(mut h) = world.get_resource_mut::<editor::History>() else { return };
+    h.undo = kept.undo;
+    h.redo = kept.redo;
+    h.branch = kept.branch;
+    h.failed = None;
 }
 
 /// Once the map from the server is open: ranges and change keeping on, what came meanwhile applied.
@@ -2290,6 +2407,7 @@ fn after_load(world: &mut World) {
         c.flushed = Instant::now();
         (std::mem::take(&mut c.waiting), std::mem::take(&mut c.replay))
     };
+    bring_back_undo(world);
     for m in waiting {
         on_msg(world, m);
     }
@@ -2302,12 +2420,34 @@ fn after_load(world: &mut World) {
         {
             let mut ed = world.resource_mut::<Editor>();
             for it in &replay {
-                if !ed.doc.net_state(&it.key).same(&it.before) {
-                    lost_n += 1;
+                // ground numbers go back only where the fresh map still has what they were made over: where it has
+                // them already the server took them, where it has a third value someone worked there since
+                let mut after = it.after.clone();
+                let fits = match (&it.key, &it.before, &it.after) {
+                    (NetKey::Ground(id), NetState::Ground(Some(b)), NetState::Ground(Some(a))) => match ed.doc.solid(*id) {
+                        Some(t) => {
+                            let (rest, lost) = ground::rebase(t, b, a);
+                            lost_n += lost.min(1);
+                            let any = !rest.is_empty();
+                            after = NetState::Ground(Some(rest));
+                            any
+                        }
+                        None => {
+                            lost_n += 1;
+                            false
+                        }
+                    },
+                    _ => {
+                        let same = ed.doc.net_state(&it.key).same(&it.before);
+                        lost_n += (!same) as usize;
+                        same
+                    }
+                };
+                if !fits {
                     continue;
                 }
                 // through the noted path, so they go out again as a change of this editor
-                match ed.doc.apply_noted(&it.key, &it.after) {
+                match ed.doc.apply_noted(&it.key, &after) {
                     Ok(t) => {
                         brushes.extend(t);
                         if let NetKey::Ent(id) = it.key {
@@ -2345,7 +2485,7 @@ fn rollback_items(world: &mut World, items: Vec<Item>, same_map: bool) {
         if c.phase == Phase::Live {
             c.ask_facts(items.iter().map(|it| it.key.clone()));
         }
-        c.need_facts.extend(items.into_iter().map(|it| it.key));
+        c.need_facts.extend(items.into_iter().map(|it| it.key.whole()));
     }
 }
 
@@ -2409,17 +2549,131 @@ pub(crate) fn observe_history(world: &mut World) {
     world.resource_mut::<Collab>().history.extend(before);
 }
 
+/// One change of this editor as it goes out: a brush whose text differs only in displacement numbers and side
+/// materials goes as those numbers, so another person's stroke on the same ground does not make it stale.
+fn net_item(key: NetKey, before: NetState, after: NetState) -> Item {
+    if let (NetKey::Solid(id), NetState::Solid(Some(b), ob), NetState::Solid(Some(a), oa)) = (&key, &before, &after) {
+        if ob == oa {
+            if let Some((cb, ca)) = ground::diff(b, a).filter(|(_, ca)| !ca.is_empty()) {
+                return Item { key: NetKey::Ground(*id), before: NetState::Ground(Some(cb)), after: NetState::Ground(Some(ca)) };
+            }
+        }
+    }
+    Item { key, before, after }
+}
+
+/// The numbers of brush `id` this editor changed that the server has not answered yet, sent or not sent so far.
+/// None: a change of the whole brush is on its way, and the server's answer to it settles the brush.
+fn my_ground(c: &Collab, doc: &crate::doc::Doc, id: u64) -> Option<BTreeSet<ground::Spot>> {
+    if c.sent_keys.contains_key(&NetKey::Solid(id)) {
+        return None;
+    }
+    let mut mine = BTreeSet::new();
+    if c.sent_keys.contains_key(&NetKey::Ground(id)) {
+        for s in &c.sent {
+            for it in s.items.iter().filter(|it| it.key == NetKey::Ground(id)) {
+                if let NetState::Ground(Some(cells)) = &it.after {
+                    mine.extend(cells.spots());
+                }
+            }
+        }
+    }
+    if let Some((_, before)) = doc.net_before().find(|(k, _)| **k == NetKey::Solid(id)) {
+        let NetState::Solid(Some(b), _) = before else { return None };
+        let (_, a) = ground::diff(b, doc.solid(id)?)?;
+        mine.extend(a.spots());
+    }
+    Some(mine)
+}
+
+/// Others' ground numbers that came in while this editor's stroke is held go into both ends of the stroke's
+/// undo step, away from the places the stroke itself changed: its undo then puts back only its own numbers.
+fn take_into_stroke(world: &mut World, came: &[(u64, ground::Cells)]) {
+    if came.is_empty() {
+        return;
+    }
+    let Some(sid) = world.get_resource::<crate::sculpt::Stroke>().and_then(|s| s.id) else { return };
+    let Some(mut h) = world.get_resource_mut::<editor::History>() else { return };
+    let Some(g) = h.undo.last_mut().filter(|g| g.stroke == Some(sid)) else { return };
+    for (id, cells) in came {
+        for s in g.solids.iter_mut().filter(|s| s.id == *id) {
+            let (Some(b), Some(a)) = (s.before.as_deref(), s.after.as_deref()) else { continue };
+            let Some((_, own)) = ground::diff(b, a) else { continue };
+            let rest = cells.without(&own.spots());
+            if let (Ok(nb), Ok(na)) = (ground::apply(b, &rest), ground::apply(a, &rest)) {
+                s.before = Some(nb);
+                s.after = Some(na);
+            }
+        }
+    }
+}
+
+/// What an undo or redo of a ground stroke puts in a brush that others have worked on since: only the numbers
+/// the stroke changed go back, theirs stay. None when the step is not a ground stroke or the brush was moved
+/// or rebuilt since.
+pub fn ground_step(now: &str, before: Option<&str>, after: Option<&str>, redo: bool) -> Option<String> {
+    let (cb, ca) = ground::diff(before?, after?)?;
+    if ca.is_empty() {
+        return None;
+    }
+    ground::apply(now, if redo { &ca } else { &cb }).ok()
+}
+
+/// Asks the server again for things whose state here may be stale (a refused change) once this editor has no
+/// change of them on the way; the answer goes in as facts.
+fn ask_settled(world: &mut World) {
+    let Some(ed) = world.get_resource::<Editor>() else { return };
+    let c = world.resource::<Collab>();
+    if c.need_facts.is_empty() || c.phase != Phase::Live || c.facts_asked.is_some_and(|t| t.elapsed() < FACTS_AGAIN) {
+        return;
+    }
+    let idle: Vec<NetKey> = c
+        .need_facts
+        .iter()
+        .filter(|k| {
+            let ground = match k {
+                NetKey::Solid(id) => c.sent_keys.contains_key(&NetKey::Ground(*id)),
+                _ => false,
+            };
+            !ground && !c.sent_keys.contains_key(*k) && !ed.doc.net_touched(k)
+        })
+        .cloned()
+        .collect();
+    if idle.is_empty() {
+        return;
+    }
+    let mut c = world.resource_mut::<Collab>();
+    c.facts_asked = Some(Instant::now());
+    for k in &idle {
+        let n = c.facts_tries.entry(k.clone()).or_insert(0);
+        *n += 1;
+        if *n > FACTS_TRIES {
+            crate::wlog!("Онлайн: {k:?} не сходится с сервером после {FACTS_TRIES} запросов, оставлено до новой карты");
+            c.need_facts.remove(k);
+            c.facts_tries.remove(k);
+        }
+    }
+    let idle: Vec<NetKey> = idle.into_iter().filter(|k| c.need_facts.contains(k)).collect();
+    if idle.is_empty() {
+        return;
+    }
+    c.ask_facts(idle.into_iter());
+}
+
 /// Sends what changed here since the last time, as one change.
 fn flush(world: &mut World, now: bool) {
     if viewer(world) {
         rollback_viewer(world);
         return;
     }
-    let due = now || world.resource::<Collab>().flushed.elapsed() >= FLUSH_EVERY;
+    let stroking = world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some());
+    let every = if stroking { STROKE_EVERY } else { FLUSH_EVERY };
+    let due = now || world.resource::<Collab>().flushed.elapsed() >= every;
     if !due {
         return;
     }
     world.resource_mut::<Collab>().flushed = Instant::now();
+    ask_settled(world);
     if world.get_resource::<Editor>().is_some_and(|e| e.doc.net_touched_any() != 0) { observe_history(world); }
     let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
     let low = ed.doc.lease_left().is_some_and(|n| n < LEASE_LOW) && !ed.doc.has_lease_next();
@@ -2434,7 +2688,7 @@ fn flush(world: &mut World, now: bool) {
         c.base = None;
         return;
     }
-    let items: Vec<Item> = changes.into_iter().map(|(key, before, after)| Item { key, before, after }).collect();
+    let items: Vec<Item> = changes.into_iter().map(|(key, before, after)| net_item(key, before, after)).collect();
     let op = c.next_op;
     c.next_op += 1;
     for it in &items {
@@ -3014,6 +3268,159 @@ mod tests {
         assert!(status(&w)["admin_done"].get("invite").is_none());
     }
 
+    const GROUND_MAP: &str = "world\n{\n\t\"id\" \"1\"\n\tsolid\n\t{\n\t\t\"id\" \"7\"\n\t\tside\n\t\t{\n\t\t\t\"id\" \"8\"\n\t\t\t\"plane\" \"(0 0 0) (0 64 0) (64 64 0)\"\n\t\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"power\" \"2\"\n\t\t\t\tdistances\n\t\t\t\t{\n\t\t\t\t\t\"row0\" \"0 0 0 0 0\"\n\t\t\t\t\t\"row1\" \"0 0 0 0 0\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
+
+    /// The brush text with one row line changed.
+    fn rows(t: &str, from: &str, to: &str) -> String {
+        let r = t.replacen(&format!("\"{from}\""), &format!("\"{to}\""), 1);
+        assert_ne!(r, t);
+        r
+    }
+
+    fn ground_item(t: &str, after: &str) -> Item {
+        let (b, a) = ground::diff(t, after).unwrap();
+        Item { key: NetKey::Ground(7), before: NetState::Ground(Some(b)), after: NetState::Ground(Some(a)) }
+    }
+
+    fn ops(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
+        out.try_iter().filter_map(|b| match proto::read_frame::<ToServer>(&mut b.as_slice(), proto::MAX_FRAME_UP).ok()? {
+            Frame::Msg(m) => Some(m),
+            _ => None,
+        }).collect()
+    }
+
+    fn sent_ground(m: &ToServer) -> Option<ground::Cells> {
+        let ToServer::Op { items, .. } = m else { return None };
+        items.iter().find_map(|it| match &it.after {
+            NetState::Ground(Some(c)) => Some(c.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn others_ground_numbers_do_not_go_out_as_mine() {
+        // A sends row0 = 1, then row0 = 2; B, between them, changes another place of the same piece
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let mine = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(mine.clone())).unwrap();
+        let a1 = ground_item(&t0, &rows(&t0, "row0\" \"0 0 0 0 0", "row0\" \"1 0 0 0 0"));
+        on_msg(&mut w, ToClient::Applied { seq: 2, by: 2, items: vec![a1], user: "А".into(), at: 1 });
+        flush(&mut w, true);
+        let sent: Vec<_> = ops(&out).iter().filter_map(sent_ground).collect();
+        assert_eq!(sent.len(), 1);
+        let spots = sent[0].spots();
+        assert!(spots.iter().all(|s| s.2 == 1), "B sends only its own row: {spots:?}");
+        let t1 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        assert!(t1.contains("\"row0\" \"1 0 0 0 0\"") && t1.contains("\"row1\" \"0 0 0 0 5\""), "{t1}");
+        // A's second number lands after B's batch on the server and in B
+        let a2 = ground_item(&t0, &rows(&t0, "row0\" \"0 0 0 0 0", "row0\" \"2 0 0 0 0"));
+        on_msg(&mut w, ToClient::Applied { seq: 4, by: 2, items: vec![a2], user: "А".into(), at: 1 });
+        assert!(w.resource::<Editor>().doc.solid(7).unwrap().contains("\"row0\" \"2 0 0 0 0\""));
+    }
+
+    #[test]
+    fn undo_of_a_held_stroke_keeps_others_numbers() {
+        let mut w = live_editor(GROUND_MAP);
+        let _out = test_link(&mut w);
+        w.init_resource::<crate::sculpt::Stroke>();
+        w.resource_mut::<crate::sculpt::Stroke>().id = Some(3);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let dab1 = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(dab1.clone())).unwrap();
+        w.resource_mut::<editor::History>().undo.push(editor::Group {
+            label: "Лепить".into(),
+            solids: vec![editor::SolidChange { id: 7, before: Some(t0.clone()), after: Some(dab1), owner: crate::doc::SolidOwner::World }],
+            stroke: Some(3),
+            ..Default::default()
+        });
+        // A's number comes in while the stroke is held, then the next dab writes the whole text as the step's end
+        let a = ground_item(&t0, &rows(&t0, "row0\" \"0 0 0 0 0", "row0\" \"1 0 0 0 0"));
+        on_msg(&mut w, ToClient::Applied { seq: 2, by: 2, items: vec![a], user: "А".into(), at: 1 });
+        let now = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let dab2 = rows(&now, "row1\" \"0 0 0 0 5", "row1\" \"0 0 0 6 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(dab2.clone())).unwrap();
+        let g = w.resource_mut::<editor::History>().undo[0].solids[0].clone();
+        let after = editor::SolidChange { after: Some(dab2.clone()), ..g };
+        let undone = ground_step(&dab2, after.before.as_deref(), after.after.as_deref(), false).unwrap();
+        assert!(undone.contains("\"row0\" \"1 0 0 0 0\""), "A's number stays: {undone}");
+        assert!(undone.contains("\"row1\" \"0 0 0 0 0\""), "B's stroke goes: {undone}");
+    }
+
+    #[test]
+    fn a_refused_ground_batch_is_asked_again_once_nothing_is_on_the_way() {
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let first = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(first.clone())).unwrap();
+        flush(&mut w, true);
+        let op1 = w.resource::<Collab>().sent.back().unwrap().op;
+        // the stroke goes on while the first batch is refused: the facts that come with it are skipped
+        let second = rows(&first, "row1\" \"0 0 0 0 5", "row1\" \"0 0 0 7 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(second)).unwrap();
+        let fact = Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(t0.clone()), crate::doc::SolidOwner::World) };
+        on_msg(&mut w, ToClient::Reject { op: op1, why: "bad".into(), text: "нет".into(), facts: vec![fact.clone()] });
+        assert!(w.resource::<Editor>().doc.solid(7).unwrap().contains("0 0 0 7 5"));
+        flush(&mut w, true);
+        let op2 = w.resource::<Collab>().sent.back().unwrap().op;
+        on_msg(&mut w, ToClient::Ack { op: op2, seq: 3 });
+        let _ = ops(&out);
+        w.resource_mut::<Collab>().flushed = Instant::now() - FLUSH_EVERY;
+        flush(&mut w, false);
+        let asked = ops(&out);
+        assert!(asked.iter().any(|m| matches!(m, ToServer::Facts { keys } if keys.contains(&NetKey::Solid(7)))), "the brush is asked again");
+        on_msg(&mut w, ToClient::Facts { facts: vec![fact] });
+        assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), t0);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn a_whole_brush_from_another_skipped_for_own_ground_is_asked_later() {
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        let t0 = w.resource::<Editor>().doc.solid(7).unwrap().to_string();
+        let mine = rows(&t0, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        w.resource_mut::<Editor>().doc.put_solid(7, Some(mine)).unwrap();
+        // the whole brush from someone else, its make-up unchanged, while own numbers wait to go
+        let theirs = rows(&t0, "row0\" \"0 0 0 0 0", "row0\" \"8 0 0 0 0");
+        let whole = Item {
+            key: NetKey::Solid(7),
+            before: NetState::Solid(Some(t0.clone()), crate::doc::SolidOwner::World),
+            after: NetState::Solid(Some(theirs.clone()), crate::doc::SolidOwner::World),
+        };
+        on_msg(&mut w, ToClient::Applied { seq: 2, by: 2, items: vec![whole], user: "А".into(), at: 1 });
+        assert!(!w.resource::<Editor>().doc.solid(7).unwrap().contains("\"row0\" \"8 0 0 0 0\""));
+        assert!(w.resource::<Collab>().need_facts.contains(&NetKey::Solid(7)));
+        flush(&mut w, true);
+        let op = w.resource::<Collab>().sent.back().unwrap().op;
+        on_msg(&mut w, ToClient::Ack { op, seq: 3 });
+        let _ = ops(&out);
+        w.resource_mut::<Collab>().flushed = Instant::now() - FLUSH_EVERY;
+        flush(&mut w, false);
+        assert!(ops(&out).iter().any(|m| matches!(m, ToServer::Facts { keys } if keys.contains(&NetKey::Solid(7)))));
+        let server = rows(&theirs, "row1\" \"0 0 0 0 0", "row1\" \"0 0 0 0 5");
+        on_msg(&mut w, ToClient::Facts { facts: vec![Fact { key: NetKey::Solid(7), state: NetState::Solid(Some(server.clone()), crate::doc::SolidOwner::World) }] });
+        assert_eq!(w.resource::<Editor>().doc.solid(7).unwrap(), server);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
+    #[test]
+    fn facts_that_never_settle_are_not_asked_forever() {
+        let mut w = live_editor(GROUND_MAP);
+        let out = test_link(&mut w);
+        w.resource_mut::<Collab>().need_facts.insert(NetKey::Solid(7));
+        let mut asked = 0;
+        for _ in 0..10 {
+            w.resource_mut::<Collab>().facts_asked = None;
+            ask_settled(&mut w);
+            asked += ops(&out).iter().filter(|m| matches!(m, ToServer::Facts { .. })).count();
+        }
+        assert_eq!(asked, FACTS_TRIES as usize);
+        assert!(w.resource::<Collab>().need_facts.is_empty());
+    }
+
     #[test]
     fn viewer_retries_unanswered_facts_after_catch_up() {
         use crate::doc::NetState;
@@ -3388,5 +3795,50 @@ mod tests {
         c.cache = Some(path);
         join(&mut w, next()).unwrap();
         assert_eq!(w.resource::<Collab>().phase, Phase::Connecting);
+    }
+
+    #[test]
+    fn undo_survives_a_fresh_copy_of_the_same_map() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = w.resource_mut::<Collab>().me.take().unwrap();
+        w.resource_mut::<Collab>().line = "same-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+    }
+
+    #[test]
+    fn a_replaced_map_drops_undo() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = w.resource_mut::<Collab>().me.take().unwrap();
+        w.resource_mut::<Collab>().line = "old-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "new-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert!(w.resource::<editor::History>().undo.is_empty());
+    }
+
+    #[test]
+    fn a_viewer_keeps_no_undo() {
+        let mut w = live_editor("world\n{\n\t\"id\" \"1\"\n}\n");
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day".into()).unwrap();
+        let you = Peer { role: Role::Viewer, ..w.resource_mut::<Collab>().me.take().unwrap() };
+        w.resource_mut::<Collab>().line = "same-line".into();
+        on_msg(&mut w, ToClient::Welcome {
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+        });
+        put_aside_undo(&mut w);
+        w.insert_resource(editor::History::default());
+        bring_back_undo(&mut w);
+        assert!(w.resource::<editor::History>().undo.is_empty());
     }
 }

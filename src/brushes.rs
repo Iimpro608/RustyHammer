@@ -1620,7 +1620,9 @@ pub fn ensure_material(world: &mut World, material: &str) -> bool {
 
 fn ensure_material_inner(world: &mut World, material: &str, force: bool) -> bool {
     let n = crate::vfs::normalize(material);
-    if !force && world.resource::<Brushes>().ctx.known.contains(&n) {
+    // no brushes drawn yet (a map still opening): nothing to make usable
+    let Some(b) = world.get_resource::<Brushes>() else { return false };
+    if !force && b.ctx.known.contains(&n) {
         return true;
     }
     let (vfs, mut have_m, have_t, relief) = {

@@ -3580,7 +3580,22 @@ fn ui_system(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fps = diag.get(&FrameTimeDiagnosticsPlugin::FPS).and_then(|d| d.smoothed()).unwrap_or(0.0);
                 if !simple {
-                    ui.label(theme::faint(format!("{fps:.0} к/с")));
+                    // constant width so changing proportional digits do not shift the items left of it
+                    let key = egui::Id::new(("status_fps_w", ui.ctx().pixels_per_point().to_bits(), crate::lang::en()));
+                    let w = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or_else(|| {
+                        let font = egui::FontId::proportional(12.0);
+                        let w = (0u32..=9).map(|d| ui.painter().layout_no_wrap(format!("{:03} к/с", d * 111), font.clone(), theme::TEXT_FAINT).size().x).fold(0.0f32, f32::max).ceil();
+                        ui.ctx().data_mut(|d| d.insert_temp(key, w));
+                        w
+                    });
+                    ui.allocate_ui_with_layout(egui::vec2(w, ui.available_height()), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.label(theme::faint(format!("{fps:.0} к/с")));
+                        let rem = ui.available_width();
+                        if rem > 0.0 {
+                            ui.allocate_space(egui::vec2(rem, 0.0));
+                        }
+                    });
                 }
                 if let Some(t) = autosave.last_written {
                     ui.label(theme::faint(format!("автокопия {} мин назад", t.elapsed().as_secs() / 60)));

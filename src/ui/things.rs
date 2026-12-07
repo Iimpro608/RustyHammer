@@ -193,7 +193,8 @@ fn link_matches(l: &Link, words: &[String]) -> bool {
 /// A row of a class of the game: its Russian name when there is one, its name in the engine, the first words
 /// of its description. True when pressed.
 fn class_row(ui: &mut egui::Ui, c: &crate::fgd::Class, on: bool, mark: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    // 2 pt slack so rounding cannot push the row past the panel edge
+    let (r, resp) = ui.allocate_exact_size(vec2((ui.available_width() - 2.0).max(0.0), 32.0), Sense::click());
     let p = ui.painter();
     p.rect_filled(r, theme::RADIUS, if on { theme::ACCENT_BG } else if resp.hovered() { theme::SURFACE_HI } else { theme::SURFACE });
     let ru = crate::names::class_ru(&c.name);
@@ -234,7 +235,8 @@ fn metres(v: f32) -> String {
 /// game's other classes for those who know them.
 pub fn tool_panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, vfs: &Arc<Vfs>, playing: Option<&str>) {
     super::prop::title(ui, "Объекты игры");
-    let tile_w = ((ui.available_width() - 6.0) / 2.0).floor();
+    // 2 pt slack: rounding a full-width row makes the resizable panel grow by a point and shrink back every frame
+    let tile_w = ((ui.available_width() - 6.0 - 2.0) / 2.0).floor();
     let set = &u.icons;
     let t = &mut u.thing;
     ui.horizontal(|ui| {

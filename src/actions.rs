@@ -2118,15 +2118,22 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                     e.set("skin", s.to_string());
                 }
                 if let Some(kv) = &kv {
+                    let mut class_changed = false;
                     for (k, v) in kv {
                         if k.eq_ignore_ascii_case("id") {
                             return Err("id cannot be set".into());
+                        }
+                        if k.eq_ignore_ascii_case("classname") {
+                            class_changed = true;
                         }
                         if v.is_null() {
                             e.remove(k);
                         } else {
                             e.set(k, val_str(v));
                         }
+                    }
+                    if class_changed {
+                        editor::fix_scale_key(&mut e);
                     }
                 }
                 // swapped materials name the textures of the old model: another model starts with its own

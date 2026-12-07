@@ -1561,4 +1561,48 @@ mod tests {
         let g = Group { label: String::new(), changes: Vec::new(), solids: Vec::new(), stroke: None, forget: Vec::new(), world: Vec::new(), heads: vec![(1, h.clone(), h.clone())], cordons: None, shells: vec![(1, h, "y".repeat(500))] };
         assert!(g.bytes() >= 3500, "{}", g.bytes());
     }
+
+    #[test]
+    fn prop_scale_key_moves_cleanly_across_class_changes() {
+        let mut e = Ent {
+            kv: vec![
+                ("classname".into(), "prop_static".into()),
+                ("origin".into(), "10 20 30".into()),
+                ("uniformscale".into(), "1.5".into()),
+            ],
+            subs: String::new(),
+        };
+        assert_eq!(scale_key(&e), "uniformscale");
+        assert!((ent_scale(&e) - 1.5).abs() < 1e-6);
+        assert!((ent_transform(&e).scale.x - 1.5).abs() < 1e-6);
+
+        // prop_static -> prop_dynamic moves uniformscale to modelscale and removes stale uniformscale
+        e.set("classname", "prop_dynamic");
+        fix_scale_key(&mut e);
+        assert_eq!(scale_key(&e), "modelscale");
+        assert_eq!(e.get("modelscale"), Some("1.5"));
+        assert_eq!(e.get("uniformscale"), None);
+        assert!((ent_scale(&e) - 1.5).abs() < 1e-6);
+
+        // rescaling as prop_dynamic updates modelscale, then switching back to prop_static moves it back
+        let mut tf = ent_transform(&e);
+        tf.scale = Vec3::splat(2.25);
+        set_transform(&mut e, &tf);
+        assert_eq!(e.get("modelscale"), Some("2.25"));
+        assert_eq!(e.get("uniformscale"), None);
+
+        e.set("classname", "prop_static");
+        fix_scale_key(&mut e);
+        assert_eq!(e.get("uniformscale"), Some("2.25"));
+        assert_eq!(e.get("modelscale"), None);
+        assert!((ent_scale(&e) - 2.25).abs() < 1e-6);
+
+        // prop_physics reads modelscale and rejects invalid <= 0 scale
+        e.set("classname", "prop_physics");
+        fix_scale_key(&mut e);
+        assert_eq!(e.get("modelscale"), Some("2.25"));
+        assert_eq!(e.get("uniformscale"), None);
+        e.set("modelscale", "0");
+        assert_eq!(ent_scale(&e), 1.0);
+    }
 }

@@ -17,7 +17,7 @@ struct WfParams {
     extra: vec4<f32>,
     // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
     motion: vec4<f32>,
-    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a)
+    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5)
     anim: vec4<f32>,
 };
 
@@ -30,6 +30,8 @@ struct WfParams {
 @group(#{MATERIAL_BIND_GROUP}) @binding(10) var s3: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(11) var t4: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(12) var s4: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(13) var t5: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(14) var s5: sampler;
 // light data shared by every map material, laid out by lit.rs (flat f32 addressing)
 @group(#{MATERIAL_BIND_GROUP}) @binding(5) var<storage, read> L: array<vec4<f32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(6) var lm_tex: texture_2d_array<f32>;
@@ -272,6 +274,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
     let relief_a = relief_s.a;
     let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+    let env_mask = textureSample(t5, s5, uv1).rgb;
     let dp1 = dpdx(in.world_position.xyz);
     let dp2 = dpdy(in.world_position.xyz);
     let duv1 = dpdx(uv1);
@@ -413,11 +416,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.extra.w > 0.0 && !game_overlay) {
         // $envmap / model $phong: the game adds what the nearest reflection point saw; here the sky above and
         // the ground below, as bright as the light on the surface, stronger at a grazing look
-        var smask = 1.0;
-        if (p.anim.z > 1.5) {
-            smask = base_a;
+        var smask = vec3<f32>(1.0);
+        if (p.anim.z > 3.5) {
+            smask = env_mask;
+        } else if (p.anim.z > 2.5) {
+            smask = vec3<f32>(1.0 - base_a);
+        } else if (p.anim.z > 1.5) {
+            smask = vec3<f32>(base_a);
         } else if (p.anim.z > 0.5) {
-            smask = relief_a;
+            smask = vec3<f32>(relief_a);
         }
         let eye = normalize(view.world_position - in.world_position.xyz);
         let r = reflect(-eye, n);
@@ -457,6 +464,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.x < -1.5) {
         // additive: the pipeline blends premultiplied, so a zero alpha keeps what is behind
         out = vec4<f32>(out.rgb, 0.0);
+    } else if (p.flags.x == 0.0) {
+        // opaque materials never let base alpha drive framebuffer opacity (e.g. $basealphaenvmapmask)
+        out = vec4<f32>(out.rgb, 1.0);
     }
     return out;
 }

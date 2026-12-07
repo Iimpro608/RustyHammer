@@ -31,7 +31,7 @@ pub struct WfParams {
     /// second about its middle (own materials' Proxies)
     pub motion: Vec4,
     /// x: frames stacked in the base texture (1 = still), y: frames a second,
-    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha)
+    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha, 3 = 1 - tex1 alpha, 4 = tex5)
     pub anim: Vec4,
 }
 
@@ -62,6 +62,10 @@ pub struct WfMaterial {
     #[texture(11)]
     #[sampler(12)]
     pub tex4: Handle<Image>,
+    /// Separate reflection mask ($envmapmask), uploaded linear; white when none.
+    #[texture(13)]
+    #[sampler(14)]
+    pub tex5: Handle<Image>,
     pub mode: AlphaMode,
 }
 

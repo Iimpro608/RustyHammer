@@ -180,5 +180,8 @@ fn busy(world: &World) -> Option<&'static str> {
     if world.get_resource::<crate::brushes::Brushes>().is_some_and(|b| b.working()) {
         return Some("brushes");
     }
+    if world.get_resource::<crate::assets::Lib>().is_some_and(|l| l.relief_busy()) {
+        return Some("relief");
+    }
     (crate::buildjob::busy() || crate::buildjob::running(world)).then_some("build")
 }

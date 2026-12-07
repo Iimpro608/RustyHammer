@@ -1275,11 +1275,12 @@ fn start_slot(world: &mut World, k: usize) {
         let vfs = lib.vfs.clone();
         let have_m = lib.have_mats();
         let have_t = lib.have_tex();
+        let relief = lib.relief_applied;
         let tx = world.resource::<Catalog>().tx.clone();
         let paths = need_load;
         crate::bg::spawn(move || {
             let mut st = scene::Stats::default();
-            let b = scene::build_assets(&vfs, &paths, &[], &have_m, &have_t, None, &mut st);
+            let b = scene::build_assets(&vfs, &paths, &[], &have_m, &have_t, relief, None, &mut st);
             let _ = tx.send((paths, b));
         });
         return;

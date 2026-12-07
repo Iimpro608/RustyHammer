@@ -845,6 +845,11 @@ fn refresh(world: &mut World) {
     if arrived.iter().any(|f| f.starts_with("materials/")) && world.contains_resource::<crate::paint::Palette>() {
         crate::paint::invalidate(world);
     }
+    if arrived.iter().any(|f| f.ends_with(".vtf")) {
+        if let Some(mut lib) = world.get_resource_mut::<Lib>() {
+            lib.invalidate_tex_files(|f| arrived.contains(f));
+        }
+    }
     let Some(r) = world.get_resource::<Editor>().map(|e| crate::content::refs(&e.doc)) else { return };
     let pending = pending_paths(world.resource::<Xfer>());
     let touches = |files: &[String]| files.iter().any(|f| arrived.contains(f));
@@ -859,9 +864,8 @@ fn refresh(world: &mut World) {
         if !touches(&files) {
             continue;
         }
-        forget_material(world, m);
         mats_done.push(m.clone());
-        if crate::brushes::ensure_material(world, m) {
+        if crate::brushes::reload_material(world, m) {
             let solids: Vec<u64> = {
                 let ed = world.resource::<Editor>();
                 ids.iter().copied().filter(|id| ed.doc.solid(*id).is_some()).collect()
@@ -897,7 +901,7 @@ fn refresh(world: &mut World) {
         for f in files.iter().filter(|f| f.ends_with(".vmt")) {
             let name = f.trim_start_matches("materials/").trim_end_matches(".vmt");
             if !mats_done.iter().any(|d| d == name) {
-                forget_material(world, name);
+                reload_model_material(world, name);
             }
         }
         world.resource_mut::<Lib>().models.remove(m);
@@ -906,14 +910,20 @@ fn refresh(world: &mut World) {
     }
 }
 
-/// Drops a material from the loaded ones, with the marked copy models use.
-fn forget_material(world: &mut World, m: &str) {
+/// Reloads a cached material in place so existing handles on live models and brushes stay valid.
+fn reload_model_material(world: &mut World, m: &str) {
     crate::brushes::forget_material(world, m);
-    let mut lib = world.resource_mut::<Lib>();
-    let keys: Vec<String> = lib.mats.keys().filter(|k| *k == m || k.strip_prefix(m).is_some_and(|rest| rest.starts_with('\u{1}'))).cloned().collect();
-    for k in keys {
-        lib.mats.remove(&k);
+    if !world.resource::<Lib>().mats.contains_key(m) {
+        return;
     }
+    world.resource_scope(|world, mut lib: Mut<Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<crate::render::WfMaterial>>();
+                lib.reload_one(m, &mut images, &mut meshes, &mut mats);
+            });
+        });
+    });
 }
 
 fn respawn(world: &mut World, ids: &[u64]) {
@@ -983,7 +993,7 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
     };
     let mut batch = crate::scene::AssetBatch { models: vec![(m.to_string(), crate::scene::ModelEntry { parts: vec![(mesh, vec![LOADING_MAT.to_string()])], info, bvh })], ..Default::default() };
     if !world.resource::<Lib>().mats.contains_key(LOADING_MAT) {
-        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
+        batch.materials.push((LOADING_MAT.to_string(), crate::scene::MatCpu { tex1: crate::scene::TexRef::White, tex2: None, tint: [0.45, 0.72, 1.0, 1.0], mode: crate::scene::Mode::Opaque, xf1: crate::scene::IDENT, xf2: crate::scene::IDENT, unlit: false, multiply2: false, nofog: false, bump: None, envmap_mask: None, detail: None, shine: 0.0, shine_mask: crate::material::ShineMask::None, relief_spec: None, glow: false, motion: [0.0; 3], anim: [1.0, 0.0] }));
     }
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {

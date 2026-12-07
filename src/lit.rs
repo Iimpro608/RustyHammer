@@ -272,7 +272,6 @@ impl Default for Lit {
             Some("baked") => Some(Mode::Baked),
             _ => None,
         };
-        let base = if LDR_VIEW { (1.0, 1.0) } else { TONEMAP_DEFAULT };
         Lit {
             mode: Mode::Flat,
             want,
@@ -311,9 +310,9 @@ impl Default for Lit {
             illum: HashMap::new(),
             illum_vfs: 0,
             loaded_at: None,
-            exposure: base.1,
-            exposure_range: base,
-            exposure_aim: base.1,
+            exposure: 1.0,
+            exposure_range: TONEMAP_DEFAULT,
+            exposure_aim: 1.0,
             exposure_probe: None,
             exposure_job: None,
             exposure_view: 0,
@@ -326,7 +325,7 @@ impl Default for Lit {
             brighter: false,
             farz: None,
             map_farz: None,
-            exposure_base: base,
+            exposure_base: TONEMAP_DEFAULT,
             unlit: false,
         }
     }
@@ -1202,7 +1201,8 @@ fn rebuild_buffer(world: &mut World) {
     };
     {
         let mut l = world.resource_mut::<Lit>();
-        l.set_exposure_base(range);
+        l.exposure_base = range;
+        l.exposure_range = l.work_range();
     }
     let mut buf = vec![0.0f32; HEADER];
     // world lights for the fast view
@@ -1861,16 +1861,6 @@ impl Lit {
         }
     }
 
-    /// Updates the game's exposure range and clamps current exposure into the resulting bounds so a
-    /// narrower range (such as LDR's 1..1) takes effect immediately instead of fading over a second.
-    fn set_exposure_base(&mut self, range: (f32, f32)) {
-        self.exposure_base = range;
-        self.exposure_range = self.work_range();
-        let (lo, hi) = self.exposure_range;
-        self.exposure = self.exposure.clamp(lo, hi);
-        self.exposure_aim = self.exposure_aim.clamp(lo, hi);
-    }
-
     /// The exposure range in view: the work light lifts up to four stops over the game, aimed like the engine's
     /// auto exposure.
     fn work_range(&self) -> (f32, f32) {
@@ -2077,22 +2067,5 @@ mod tests {
         // Source (x, y, z) -> Bevy (x, z, -y)
         assert_eq!(illum_position(&b), Some(Vec3::new(1.5, 3.25, 2.0)));
         assert_eq!(illum_position(b"MDLX"), None);
-    }
-
-    #[test]
-    fn ldr_game_light_starts_at_unit_exposure_without_fading() {
-        let mut world = World::new();
-        world.insert_resource(Lit::default());
-        set_mode(&mut world, Mode::Fast);
-        let l = world.resource::<Lit>();
-        assert_eq!(l.exposure, 1.0);
-        assert_eq!(l.exposure_aim, 1.0);
-        assert!(!l.adapting());
-        let mut l = world.resource_mut::<Lit>();
-        l.exposure = 2.0;
-        l.exposure_aim = 2.0;
-        l.set_exposure_base((1.0, 1.0));
-        assert_eq!((l.exposure, l.exposure_aim), (1.0, 1.0));
-        assert!(!l.adapting());
     }
 }

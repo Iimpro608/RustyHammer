@@ -9,7 +9,7 @@ build = "build.rs"
 
 [workspace]
 # the standing server: shares the map and protocol code, links no graphics
-members = [".", "server"]
+members = [".", "server", "scripts/qa_prop_variant"]
 
 [features]
 # frame trace for finding slow systems: writes trace-*.json (chrome://tracing / Perfetto)
@@ -29,6 +29,7 @@ ttf-parser = "0.25"
 source-vpk = "0.6.1"
 source-vtf = "0.6.1"
 source-mdl = "0.6.1"
+qa-prop-variant = { path = "scripts/qa_prop_variant" }
 rayon = "1"
 anyhow = "1"
 texture2ddecoder = "0.1"

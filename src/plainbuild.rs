@@ -17,6 +17,9 @@ use crate::app::project::{Located, MountKind, ProjectState};
 use crate::buildjob::{BuildUi, CompileReq, Job, JobState};
 use crate::editor::Editor;
 
+#[path = "plainbuild_scale.rs"]
+mod scale;
+
 /// Threads each compiler gets: the machine stays usable while it builds.
 const THREADS: &str = "6";
 const BELOW_NORMAL: u32 = 0x0000_4000;
@@ -2176,29 +2179,50 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             };
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(None) => -1,
-                Ok(Some(scaled_static_props)) => {
-                    setup.scaled_static_props = scaled_static_props;
-                    if let Some(v) = vfs.as_deref() {
-                        match crate::content::glow::write_beside(&base, v) {
-                            Ok(g) if !g.is_empty() => {
-                                let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
-                                st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
+                Ok(Some(_scaled_static_props)) => {
+                    let mut packed_extra = slot_files;
+                    match scale::preflight_scaled_static_props(
+                        &st,
+                        &mut setup,
+                        &work,
+                        &base,
+                        gentle,
+                        &own,
+                        &slot_props,
+                        vfs.as_deref(),
+                        &held,
+                        &mut packed_extra,
+                    ) {
+                        Ok(None) => -1,
+                        Ok(Some(scaled_static_props)) => {
+                            setup.scaled_static_props = scaled_static_props;
+                            if let Some(v) = vfs.as_deref() {
+                                match crate::content::glow::write_beside(&base, v) {
+                                    Ok(g) if !g.is_empty() => {
+                                        let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
+                                        st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        crate::wlog!("свечение своих текстур: {e}");
+                                        let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
+                                        let mut s = st.lock().unwrap();
+                                        s.lines.push(line.clone());
+                                        s.note = Some((line, true));
+                                    }
+                                }
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                crate::wlog!("свечение своих текстур: {e}");
-                                let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
-                                let mut s = st.lock().unwrap();
-                                s.lines.push(line.clone());
-                                s.note = Some((line, true));
-                            }
+                            // removed when dropped, also if the build panics
+                            let view = stand_in(&st, &mut setup, &work);
+                            let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows);
+                            drop(view);
+                            code
+                        }
+                        Err(e) => {
+                            st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
+                            1
                         }
                     }
-                    // removed when dropped, also if the build panics
-                    let view = stand_in(&st, &mut setup, &work);
-                    let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &slot_files, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows);
-                    drop(view);
-                    code
                 }
                 Err(e) => {
                     st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
@@ -2519,10 +2543,10 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
         st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
         return 1;
     }
-    // the model copies of «Материалы модели» go in first: the walk below reads them from the map itself and brings
-    // what they name, the swapped materials and the copied model's own
+    // the model copies of «Материалы модели» and generated scaled static prop variants go in first: the walk below
+    // reads them from the map itself and brings what they name, the swapped materials and the model's own
     if let Err(e) = crate::content::pak::add(&bsp, slot_files) {
-        st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Модели с заменёнными материалами не упаковались в карту: {e}"), "line": e}));
+        st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": format!("Подготовленные модели не упаковались в карту: {e}"), "line": e}));
         return 1;
     }
     if st.lock().unwrap().cancelled {

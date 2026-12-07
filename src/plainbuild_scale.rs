@@ -1,0 +1,1577 @@
+//! Narrow preflight for `plainbuild`: when the prepared staged VMF contains eligible
+//! `prop_static` entities (`solid=6`, `uniformscale` in `[0.1, 1.0)`), builds verified scaled
+//! MDL/VVD/DX90.VTX/PHY variants via an isolated local `studiomdl++.exe` run so in-game
+//! collision matches visual scale. Any unsupported model, unreadable/unverified material,
+//! missing/broken compiler, or failed verification falls back cleanly to the unchanged staged
+//! prop with a plain Russian build note.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use qa_prop_variant::{
+    CompiledModelBytes, MAX_MDL_BYTES, MAX_PHY_BYTES, MAX_SCALE_INCLUSIVE, MAX_VTX_BYTES,
+    MAX_VVD_BYTES, MIN_SCALE, PreparedVariantSource, SourceModelBytes, check_studiomdl_output,
+    prepare_editor_variant_source, verify_compiled_variant,
+};
+
+use crate::buildjob::JobState;
+use crate::doc::{Doc, Ent};
+use crate::vfs::{Origin, Vfs, normalize, safe_rel};
+
+/// Maximum number of newly compiled scaled variants per build.
+pub(super) const MAX_NEW_VARIANTS: usize = 16;
+const MAX_VMT_BYTES: u64 = 1024 * 1024;
+const MAX_LOG_STREAM_BYTES: usize = 2 * 1024 * 1024;
+const STUDIOMDL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const STAGED_MODELS_DIR: &str = ".rh_scaled_props";
+const COMPILER_WORK_DIR: &str = ".rh_studiomdl";
+const SCALED_PREFIX: &str = "models/rh_scaled/";
+const SLOTS_PREFIX: &str = "models/rh_slots/";
+
+const MISSING_COMPILER_NOTE: &str = "Не найден studiomdl++.exe: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
+const MISSING_VFS_NOTE: &str = "Нет доступа к файлам контента: уменьшенные статические модели (prop_static) оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
+const CAP_REACHED_NOTE: &str = "Достигнут предел в 16 масштабированных вариантов моделей за сборку: остальные уменьшенные статические модели оставлены в исходном виде — в игре у них сохранятся исходные размеры коллизии.";
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Candidate {
+    pub id: u64,
+    pub model: String,
+    pub scale: f64,
+}
+
+/// Candidate filter for scaled static prop collision baking:
+/// - `prop_static` point entity only
+/// - explicit `solid = 6`
+/// - valid `uniformscale` in `[0.1, 1.0)` (0.1 inclusive, 1.0 exclusive)
+/// - never reinterprets `modelscale` or dynamic/physics prop classes
+pub(super) fn candidate_of(id: u64, ent: &Ent) -> Option<Candidate> {
+    if ent.has_solids() || !ent.class().eq_ignore_ascii_case("prop_static") {
+        return None;
+    }
+    if ent.get("solid").map(str::trim) != Some("6") {
+        return None;
+    }
+    let raw_scale = ent.get("uniformscale")?;
+    if !super::is_scaled_static_value(raw_scale) {
+        return None;
+    }
+    let scale = raw_scale.trim().parse::<f64>().ok()?;
+    if !scale.is_finite() || scale < MIN_SCALE || scale >= MAX_SCALE_INCLUSIVE {
+        return None;
+    }
+    let model = ent.get("model").map(str::trim).filter(|m| !m.is_empty())?.to_string();
+    Some(Candidate { id, model, scale })
+}
+
+/// Finds `studiomdl++.exe` beside the selected `vbsp++` or in the existing known `tools++` folder.
+/// Never searches PATH or arbitrary external paths.
+pub(super) fn detect_studiomdl_pp(vbsp_exe: &Path) -> Option<PathBuf> {
+    if super::is_pp(vbsp_exe) {
+        if let Some(p) = vbsp_exe
+            .parent()
+            .map(|d| d.join("studiomdl++.exe"))
+            .filter(|p| p.is_file())
+        {
+            return Some(super::tidy(p));
+        }
+    }
+    super::tools_pp()
+        .map(|d| d.join("studiomdl++.exe"))
+        .filter(|p| p.is_file())
+        .map(super::tidy)
+}
+
+/// Deterministic SHA-256 hex digest over normalized model path, exact scale bits, and all four
+/// bounded source companion byte slices (via existing `ring::digest::SHA256`).
+pub(super) fn variant_digest_hex(
+    norm_model_path: &str,
+    scale: f64,
+    src: &SourceModelBytes<'_>,
+) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"rh-scaled-static-prop-v1\0");
+    ctx.update(norm_model_path.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(&scale.to_bits().to_le_bytes());
+    for (tag, bytes) in [
+        (b"mdl\0".as_slice(), src.mdl),
+        (b"vvd\0".as_slice(), src.vvd),
+        (b"vtx\0".as_slice(), src.dx90_vtx),
+        (b"phy\0".as_slice(), src.phy),
+    ] {
+        ctx.update(tag);
+        ctx.update(&(bytes.len() as u64).to_le_bytes());
+        ctx.update(bytes);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(64);
+    for b in digest.as_ref() {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn fmt_pct(scale: f64) -> String {
+    let pct = (scale * 1000.0).round() / 10.0;
+    if (pct - pct.round()).abs() < 1e-6 {
+        format!("{pct:.0}")
+    } else {
+        format!("{pct:.1}").replace('.', ",")
+    }
+}
+
+fn push_note(st: &Arc<Mutex<JobState>>, note: String) {
+    let mut s = st.lock().unwrap();
+    if !s.notes.contains(&note) {
+        s.lines.push(format!("внимание: {note}"));
+        s.notes.push(note);
+    }
+}
+
+/// Frozen per-build asset view: prefers the build's `own` snapshot and caches any VFS read once
+/// so disk edits during the build cannot desynchronize validation from compilation.
+struct FrozenSource<'a> {
+    vfs: &'a Vfs,
+    own: HashMap<String, Result<&'a [u8], &'a str>>,
+    cache: HashMap<String, Option<Vec<u8>>>,
+}
+
+impl<'a> FrozenSource<'a> {
+    fn new(vfs: &'a Vfs, own_snap: &'a super::Snapshot) -> Self {
+        let mut own = HashMap::with_capacity(own_snap.len());
+        for (rel, res) in own_snap {
+            own.insert(
+                normalize(rel),
+                match res {
+                    Ok(b) => Ok(b.as_slice()),
+                    Err(e) => Err(e.as_str()),
+                },
+            );
+        }
+        Self {
+            vfs,
+            own,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn exists(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        if let Some(r) = self.own.get(&key) {
+            return r.is_ok();
+        }
+        self.vfs.exists(&key)
+    }
+
+    fn is_own(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        if let Some(r) = self.own.get(&key) {
+            return r.is_ok();
+        }
+        matches!(self.vfs.source_of(&key), Some(Origin::Own { .. }))
+    }
+
+    fn read_bounded(&mut self, rel: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+        let key = normalize(rel);
+        if !safe_rel(&key) {
+            return Err(format!("недопустимый путь файла {key}"));
+        }
+        if let Some(r) = self.own.get(&key) {
+            let b = (*r).map_err(|e| format!("не удалось прочитать {key}: {e}"))?;
+            if b.is_empty() {
+                return Err(format!("пустой файл {key}"));
+            }
+            if (b.len() as u64) > max_bytes {
+                return Err(format!("файл {key} превышает допустимый размер"));
+            }
+            return Ok(b.to_vec());
+        }
+        if !self.cache.contains_key(&key) {
+            if let Some(Origin::Own { bytes, .. }) = self.vfs.source_of(&key) {
+                if bytes > max_bytes {
+                    return Err(format!("файл {key} превышает допустимый размер"));
+                }
+            }
+            let data = self.vfs.read(&key);
+            self.cache.insert(key.clone(), data);
+        }
+        let Some(b) = self.cache.get(&key).and_then(Option::as_ref) else {
+            return Err(format!("не найден файл {key}"));
+        };
+        if b.is_empty() {
+            return Err(format!("пустой файл {key}"));
+        }
+        if (b.len() as u64) > max_bytes {
+            return Err(format!("файл {key} превышает допустимый размер"));
+        }
+        Ok(b.clone())
+    }
+
+    fn verify_vtf(&self, rel: &str) -> Result<(), String> {
+        let key = normalize(rel);
+        if !safe_rel(&key) {
+            return Err(format!("недопустимый путь текстуры {key}"));
+        }
+        if let Some(r) = self.own.get(&key) {
+            let b = (*r).map_err(|_| format!("не удалось прочитать текстуру {key}"))?;
+            if b.len() < 64 || b.get(0..4) != Some(b"VTF\0".as_slice()) {
+                return Err(format!("повреждённая текстура {key}"));
+            }
+            return Ok(());
+        }
+        if !self.vfs.exists(&key) {
+            return Err(format!("нет текстуры {key}"));
+        }
+        if self
+            .vfs
+            .origin(&key)
+            .is_some_and(|p| std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()))
+        {
+            return Err(format!("текстура {key} — ссылка на другой путь"));
+        }
+        match self.vfs.source_of(&key) {
+            Some(Origin::Base) => Ok(()),
+            Some(Origin::Own { bytes, .. }) if bytes >= 64 => Ok(()),
+            _ => Err(format!("некорректная текстура {key}")),
+        }
+    }
+}
+
+fn is_dx_block(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    let rest = ["<=", ">=", "==", "<", ">"]
+        .iter()
+        .find_map(|o| k.strip_prefix(o))
+        .unwrap_or(k.as_str());
+    let Some(digits) = rest.strip_prefix("dx") else {
+        return false;
+    };
+    let num = digits.strip_suffix("_20b").unwrap_or(digits);
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Detects Source platform conditional suffixes such as `[$WIN32]`, `[$X360]`, `[!$OSX]`
+/// outside quoted strings and `//` line comments.
+fn has_platform_conditional(text: &str) -> bool {
+    for line in text.lines() {
+        let b = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_quote = false;
+        while i < b.len() {
+            match b[i] {
+                b'"' => {
+                    in_quote = !in_quote;
+                    i += 1;
+                }
+                b'/' if !in_quote && b.get(i + 1) == Some(&b'/') => break,
+                b'[' if !in_quote => {
+                    let mut j = i + 1;
+                    while j < b.len() && matches!(b[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if matches!(b.get(j), Some(b'$' | b'!')) {
+                        return true;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    false
+}
+
+fn unsafe_vmt_path(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with(['/', '\\']) || Path::new(t).is_absolute() {
+        return true;
+    }
+    if t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':' {
+        return true;
+    }
+    t.replace('\\', "/").split('/').any(|p| p == "..")
+}
+
+fn check_vmt_nodes(nodes: &[crate::kv::Node]) -> Result<(), String> {
+    const CHECKED_PATH_KEYS: &[&str] = &[
+        "include",
+        "$basetexture",
+        "$basetexture2",
+        "$bumpmap",
+        "$bumpmap2",
+        "$normalmap",
+        "$envmapmask",
+        "$detail",
+        "$blendmodulatetexture",
+        "$phongexponenttexture",
+        "$lightwarptexture",
+        "$selfillummask",
+        "$bottommaterial",
+        "$underwateroverlay",
+        "$crackmaterial",
+        "$fallbackmaterial",
+    ];
+    fn walk(n: &crate::kv::Node, root: bool) -> Result<(), String> {
+        if !root && is_dx_block(&n.key) {
+            return Err("условный DirectX-материал не поддерживается".into());
+        }
+        for c in n.children() {
+            if let Some(v) = c.str() {
+                let k = c.key.to_ascii_lowercase();
+                if CHECKED_PATH_KEYS.contains(&k.as_str()) && unsafe_vmt_path(v) {
+                    return Err(format!("небезопасный путь в материале ({k})"));
+                }
+            } else {
+                walk(c, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    let Some(root) = nodes
+        .iter()
+        .find(|n| matches!(n.value, crate::kv::Value::Block(_)))
+    else {
+        return Err("не удалось разобрать файл материала (.vmt)".into());
+    };
+    let shader = root.key.to_ascii_lowercase();
+    if shader.starts_with("pbr") {
+        return Err("PBR-материал не поддерживается".into());
+    }
+    walk(root, true)
+}
+
+fn verify_vmt_closure(
+    frozen: &mut FrozenSource<'_>,
+    mat: &str,
+    depth: u32,
+    stack: &mut HashSet<String>,
+    verified: &mut HashSet<String>,
+) -> Result<(), String> {
+    if depth > 8 {
+        return Err("слишком глубокая вложенность материалов".into());
+    }
+    let clean = normalize(mat)
+        .trim_start_matches("materials/")
+        .trim_end_matches(".vmt")
+        .to_string();
+    let rel = format!("materials/{clean}.vmt");
+    if clean.is_empty() || !safe_rel(&rel) {
+        return Err(format!("недопустимое имя материала {mat}"));
+    }
+    if verified.contains(&clean) {
+        return Ok(());
+    }
+    if !stack.insert(clean.clone()) {
+        return Err(format!("циклическая ссылка в материале {clean}"));
+    }
+
+    let res = (|| -> Result<(), String> {
+        let bytes = frozen.read_bounded(&rel, MAX_VMT_BYTES)?;
+        if bytes.contains(&0) {
+            return Err(format!("повреждённый файл материала {rel}"));
+        }
+        let raw_text =
+            std::str::from_utf8(&bytes).map_err(|_| format!("нечитаемая кодировка материала {rel}"))?;
+        let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+        if has_platform_conditional(text) {
+            return Err(format!("условный материал {clean} не поддерживается"));
+        }
+        let nodes = crate::kv::parse(text);
+        check_vmt_nodes(&nodes)?;
+
+        let refs = crate::content::import::vmt_pack_refs(
+            text,
+            |r| frozen.exists(r),
+            |r| frozen.is_own(r),
+        );
+        if !refs.dx_tex.is_empty() {
+            return Err(format!("условный DirectX-материал {clean} не поддерживается"));
+        }
+        for t in &refs.tex {
+            frozen.verify_vtf(&format!("materials/{t}.vtf"))?;
+        }
+        if let Some(inc) = refs.include {
+            verify_vmt_closure(frozen, &inc, depth + 1, stack, verified)?;
+        }
+        for sub_mat in crate::content::import::vmt_materials(text) {
+            verify_vmt_closure(frozen, &sub_mat, depth + 1, stack, verified)?;
+        }
+        Ok(())
+    })();
+
+    stack.remove(&clean);
+    if res.is_ok() {
+        verified.insert(clean);
+    }
+    res
+}
+
+/// Certifies that every material referenced by `model` resolves cleanly to a readable VMT and
+/// complete VTF/include closure in the frozen build sources, without silently redefining PBR or
+/// conditional materials.
+fn verify_model_material_closure(
+    frozen: &mut FrozenSource<'_>,
+    model: &qa_prop_variant::validate::ValidatedModel,
+) -> Result<(), String> {
+    if model.material_candidates.is_empty() {
+        return Err("у модели нет материалов".into());
+    }
+    let mut stack = HashSet::new();
+    let mut verified = HashSet::new();
+    for (raw_name, cands) in &model.material_candidates {
+        let resolved = cands.iter().find_map(|cand| {
+            let clean = normalize(cand)
+                .trim_start_matches("materials/")
+                .trim_end_matches(".vmt")
+                .to_string();
+            let rel = format!("materials/{clean}.vmt");
+            (safe_rel(&rel) && frozen.exists(&rel)).then_some(clean)
+        });
+        let Some(mat) = resolved else {
+            return Err(format!("не найден материал «{raw_name}»"));
+        };
+        verify_vmt_closure(frozen, &mat, 0, &mut stack, &mut verified)?;
+    }
+    Ok(())
+}
+
+fn write_new_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_bounded_disk(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = f.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err(format!("отсутствует или пуст файл {}", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("файл {} превышает допустимый размер", path.display()));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = f.take(max_bytes + 1);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!("файл {} превысил допустимый размер при чтении", path.display()));
+    }
+    Ok(buf)
+}
+
+fn read_pipe_bounded(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = MAX_LOG_STREAM_BYTES.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+#[derive(Debug)]
+enum VariantBuildOutcome {
+    /// Compiled, verified companion files: `(normalized_game_path, bytes)` plus the variant `.mdl` game path.
+    Built {
+        model_path: String,
+        files: Vec<(String, Vec<u8>)>,
+    },
+    /// Safe fallback with plain Russian explanation.
+    Fallback(String),
+    /// Build was cancelled by user while running.
+    Cancelled,
+}
+
+/// Runs `studiomdl++.exe` in an isolated work directory with local-only `gameinfo.txt`,
+/// checks exit status and diagnostics, reads all four compiled companions, and verifies them
+/// strictly against `prepared`.
+fn compile_variant_isolated(
+    st: &Arc<Mutex<JobState>>,
+    studiomdl_exe: &Path,
+    work: &Path,
+    job_idx: usize,
+    gentle: bool,
+    prepared: &PreparedVariantSource,
+) -> VariantBuildOutcome {
+    let job_dir = work.join(COMPILER_WORK_DIR).join(format!("v{job_idx}"));
+    let game_dir = job_dir.join("game");
+    let src_dir = job_dir.join("src");
+    let out_mdl_rel = normalize(&prepared.out_name.game_path);
+    let Some(out_stem_rel) = out_mdl_rel.strip_suffix(".mdl") else {
+        return VariantBuildOutcome::Fallback("некорректное имя выходной модели".into());
+    };
+    if !out_mdl_rel.starts_with(SCALED_PREFIX) || !safe_rel(&out_mdl_rel) {
+        return VariantBuildOutcome::Fallback("небезопасный путь выходной модели".into());
+    }
+
+    let gameinfo = "\"GameInfo\"\n{\n\tgame\t\"RustyHammerScaledProp\"\n\tFileSystem\n\t{\n\t\tSteamAppId\t4000\n\t\tSearchPaths\n\t\t{\n\t\t\tGame\t|gameinfo_path|.\n\t\t}\n\t}\n}\n";
+    if let Err(e) = write_new_bytes(&game_dir.join("gameinfo.txt"), gameinfo.as_bytes()) {
+        crate::wlog!("scaled prop gameinfo: {e}");
+        return VariantBuildOutcome::Fallback("не удалось подготовить рабочую папку компиляции".into());
+    }
+    if let Some(model_parent) = game_dir.join(&out_mdl_rel).parent() {
+        if let Err(e) = std::fs::create_dir_all(model_parent) {
+            crate::wlog!("scaled prop models dir: {e}");
+            return VariantBuildOutcome::Fallback("не удалось подготовить папку модели".into());
+        }
+    }
+
+    let qc_path = src_dir.join(&prepared.qc_filename);
+    let ref_path = src_dir.join(&prepared.ref_smd_filename);
+    let phys_path = src_dir.join(&prepared.phys_smd_filename);
+    for (p, text) in [
+        (&ref_path, &prepared.ref_smd),
+        (&phys_path, &prepared.phys_smd),
+        (&qc_path, &prepared.qc_text),
+    ] {
+        if let Err(e) = write_new_bytes(p, text.as_bytes()) {
+            crate::wlog!("scaled prop write {}: {e}", p.display());
+            return VariantBuildOutcome::Fallback("не удалось записать исходники модели".into());
+        }
+    }
+
+    let mut cmd = Command::new(studiomdl_exe);
+    cmd.args([
+        "-game",
+        &game_dir.display().to_string(),
+        "-nop4",
+        &qc_path.display().to_string(),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if let Some(d) = studiomdl_exe.parent() {
+        cmd.current_dir(d);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(super::NO_WINDOW | if gentle { super::IDLE } else { super::BELOW_NORMAL });
+    }
+    #[cfg(not(windows))]
+    let _ = gentle;
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            crate::wlog!("studiomdl++ spawn failed: {e}");
+            return VariantBuildOutcome::Fallback("не удалось запустить studiomdl++.exe".into());
+        }
+    };
+    super::CURRENT.store(child.id(), Ordering::Relaxed);
+    let out_handle = read_pipe_bounded(child.stdout.take().unwrap());
+    let err_handle = read_pipe_bounded(child.stderr.take().unwrap());
+
+    let t0 = Instant::now();
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(-1),
+            Ok(None) => {
+                if st.lock().unwrap().cancelled {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    super::CURRENT.store(0, Ordering::Relaxed);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return VariantBuildOutcome::Cancelled;
+                }
+                if t0.elapsed() > STUDIOMDL_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    super::CURRENT.store(0, Ordering::Relaxed);
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return VariantBuildOutcome::Fallback(
+                        "превышено время компиляции модели".into(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                super::CURRENT.store(0, Ordering::Relaxed);
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                crate::wlog!("studiomdl++ wait failed: {e}");
+                return VariantBuildOutcome::Fallback("ошибка ожидания studiomdl++.exe".into());
+            }
+        }
+    };
+    super::CURRENT.store(0, Ordering::Relaxed);
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    let mut combined_log = Vec::with_capacity(stdout_bytes.len() + stderr_bytes.len() + 32);
+    combined_log.extend_from_slice(&stdout_bytes);
+    if !stderr_bytes.is_empty() {
+        combined_log.extend_from_slice(b"\n--- stderr ---\n");
+        combined_log.extend_from_slice(&stderr_bytes);
+    }
+    let _ = std::fs::write(job_dir.join("studiomdl.log"), &combined_log);
+
+    let lines: Vec<String> = String::from_utf8_lossy(&stdout_bytes)
+        .lines()
+        .chain(String::from_utf8_lossy(&stderr_bytes).lines())
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if let Err(diag) = check_studiomdl_output(
+        exit_code,
+        &lines,
+        &prepared.source_model.material_smd_names,
+    ) {
+        crate::wlog!("studiomdl++ rejected {}: {diag}", prepared.out_name.game_path);
+        return VariantBuildOutcome::Fallback(
+            "компилятор модели сообщил об ошибке или предупреждении геометрии".into(),
+        );
+    }
+
+    let comp_rels = [
+        (format!("{out_stem_rel}.mdl"), MAX_MDL_BYTES),
+        (format!("{out_stem_rel}.vvd"), MAX_VVD_BYTES),
+        (format!("{out_stem_rel}.dx90.vtx"), MAX_VTX_BYTES),
+        (format!("{out_stem_rel}.phy"), MAX_PHY_BYTES),
+    ];
+    let mut comp_bytes = Vec::with_capacity(4);
+    for (rel, limit) in &comp_rels {
+        match read_bounded_disk(&game_dir.join(rel), *limit) {
+            Ok(b) => comp_bytes.push((rel.clone(), b)),
+            Err(e) => {
+                crate::wlog!("studiomdl++ missing companion {rel}: {e}");
+                return VariantBuildOutcome::Fallback(
+                    "компилятор не создал полный набор файлов модели".into(),
+                );
+            }
+        }
+    }
+
+    let compiled = CompiledModelBytes {
+        mdl: &comp_bytes[0].1,
+        vvd: &comp_bytes[1].1,
+        dx90_vtx: &comp_bytes[2].1,
+        phy: &comp_bytes[3].1,
+    };
+    if let Err(e) = verify_compiled_variant(prepared, &compiled) {
+        crate::wlog!("scaled prop verify failed for {}: {e}", prepared.out_name.game_path);
+        return VariantBuildOutcome::Fallback(
+            "собранная модель не прошла проверку геометрии и коллизии".into(),
+        );
+    }
+
+    VariantBuildOutcome::Built {
+        model_path: out_mdl_rel,
+        files: comp_bytes,
+    }
+}
+
+/// Full production pipeline for one distinct `(norm_model, scale)` candidate:
+/// frozen bounded read -> strict validation & in-memory QC/SMD -> VFS material closure ->
+/// preexisting path check -> isolated StudioMDL++ compile -> strict companion/geometry verification.
+#[allow(clippy::too_many_arguments)]
+fn build_verified_variant(
+    st: &Arc<Mutex<JobState>>,
+    studiomdl_exe: &Path,
+    work: &Path,
+    job_idx: usize,
+    gentle: bool,
+    frozen: &mut FrozenSource<'_>,
+    packed_keys: &BTreeSet<String>,
+    norm_model: &str,
+    scale: f64,
+) -> VariantBuildOutcome {
+    let Some(stem) = norm_model.strip_suffix(".mdl") else {
+        return VariantBuildOutcome::Fallback("неподдерживаемый путь модели".into());
+    };
+    let mdl = match frozen.read_bounded(norm_model, MAX_MDL_BYTES) {
+        Ok(b) => b,
+        Err(e) => return VariantBuildOutcome::Fallback(e),
+    };
+    let vvd = match frozen.read_bounded(&format!("{stem}.vvd"), MAX_VVD_BYTES) {
+        Ok(b) => b,
+        Err(e) => return VariantBuildOutcome::Fallback(e),
+    };
+    let dx90_vtx = match frozen.read_bounded(&format!("{stem}.dx90.vtx"), MAX_VTX_BYTES) {
+        Ok(b) => b,
+        Err(e) => return VariantBuildOutcome::Fallback(e),
+    };
+    let phy = match frozen.read_bounded(&format!("{stem}.phy"), MAX_PHY_BYTES) {
+        Ok(b) => b,
+        Err(e) => return VariantBuildOutcome::Fallback(e),
+    };
+
+    let src_bytes = SourceModelBytes {
+        mdl: &mdl,
+        vvd: &vvd,
+        dx90_vtx: &dx90_vtx,
+        phy: &phy,
+    };
+    let digest_hex = variant_digest_hex(norm_model, scale, &src_bytes);
+    let prepared = match prepare_editor_variant_source(&src_bytes, norm_model, scale, &digest_hex) {
+        Ok(p) => p,
+        Err(e) => {
+            crate::wlog!("scaled prop rejected {norm_model} @ {scale}: {e}");
+            return VariantBuildOutcome::Fallback(
+                "модель не относится к поддерживаемым жёстким статическим пропам".into(),
+            );
+        }
+    };
+
+    if let Err(e) = verify_model_material_closure(frozen, &prepared.source_model) {
+        crate::wlog!("scaled prop material closure failed for {norm_model}: {e}");
+        return VariantBuildOutcome::Fallback(format!("не удалось проверить материалы ({e})"));
+    }
+
+    let out_mdl_rel = normalize(&prepared.out_name.game_path);
+    let Some(out_stem_rel) = out_mdl_rel.strip_suffix(".mdl") else {
+        return VariantBuildOutcome::Fallback("некорректное имя выходной модели".into());
+    };
+    let stage_root = work.join(STAGED_MODELS_DIR);
+    for ext in [".mdl", ".vvd", ".dx90.vtx", ".phy"] {
+        let rel = format!("{out_stem_rel}{ext}");
+        if frozen.exists(&rel) || packed_keys.contains(&rel) || stage_root.join(&rel).exists() {
+            return VariantBuildOutcome::Fallback(
+                "путь сгенерированного варианта уже занят".into(),
+            );
+        }
+    }
+
+    compile_variant_isolated(st, studiomdl_exe, work, job_idx, gentle, &prepared)
+}
+
+fn stage_variant_files(stage_root: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let mut written: Vec<PathBuf> = Vec::with_capacity(files.len());
+    for (rel, bytes) in files {
+        let norm = normalize(rel);
+        if !norm.starts_with(SCALED_PREFIX) || !safe_rel(&norm) {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(format!("недопустимый путь сгенерированного файла {norm}"));
+        }
+        let target = stage_root.join(&norm);
+        if let Err(e) = write_new_bytes(&target, bytes) {
+            for p in written {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        written.push(target);
+    }
+    Ok(())
+}
+
+/// Core preflight orchestration, decoupled from the process spawner for deterministic unit testing.
+/// Reads and mutates ONLY `staged_vmf` in `work`. Returns:
+/// - `Ok(None)` when cancelled
+/// - `Ok(Some(has_scaled))` with `has_scaled_static_prop` recomputed from the actual staged VMF text
+/// - `Err(msg)` only if reading/writing the staged VMF itself fails
+#[allow(clippy::too_many_arguments)]
+fn preflight_with_builder<F>(
+    st: &Arc<Mutex<JobState>>,
+    setup: &mut super::Setup,
+    work: &Path,
+    staged_vmf: &Path,
+    own: &super::Snapshot,
+    slot_props: &[(u64, Ent)],
+    vfs: Option<&Vfs>,
+    held: &BTreeSet<String>,
+    packed_extra: &mut Vec<(String, Vec<u8>)>,
+    has_compiler: bool,
+    mut build_one: F,
+) -> Result<Option<bool>, String>
+where
+    F: FnMut(usize, &mut FrozenSource<'_>, &BTreeSet<String>, &str, f64) -> VariantBuildOutcome,
+{
+    let cancelled = || st.lock().unwrap().cancelled;
+    if cancelled() {
+        return Ok(None);
+    }
+
+    let staged_text =
+        std::fs::read_to_string(staged_vmf).map_err(|e| format!("{}: {e}", staged_vmf.display()))?;
+    let mut doc = Doc::from_text(staged_vmf.to_path_buf(), staged_text.clone())?;
+
+    let mut candidates: Vec<(Candidate, Ent)> = doc
+        .points()
+        .filter_map(|(id, ent)| candidate_of(id, ent).map(|c| (c, ent.clone())))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+    }
+    candidates.sort_by_key(|(c, _)| c.id);
+
+    let Some(vfs) = vfs else {
+        push_note(st, MISSING_VFS_NOTE.to_string());
+        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+    };
+    if !has_compiler {
+        push_note(st, MISSING_COMPILER_NOTE.to_string());
+        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+    }
+
+    let slot_retargeted_ids: HashSet<u64> = slot_props
+        .iter()
+        .filter(|(_, e)| {
+            e.get("model")
+                .map(normalize)
+                .is_some_and(|m| m.starts_with(SLOTS_PREFIX))
+        })
+        .map(|(id, _)| *id)
+        .collect();
+
+    let mut frozen = FrozenSource::new(vfs, own);
+    let mut packed_keys: BTreeSet<String> = packed_extra
+        .iter()
+        .map(|(rel, _)| normalize(rel))
+        .collect();
+    let mut dedup: HashMap<(String, u64), Result<String, ()>> = HashMap::new();
+    let mut staged_pak: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut mutations: Vec<(u64, Ent)> = Vec::new();
+    let mut new_variants_built = 0usize;
+    let mut next_job_idx = 0usize;
+    let mut cap_noted = false;
+    let stage_root = work.join(STAGED_MODELS_DIR);
+
+    for (cand, ent) in candidates {
+        if cancelled() {
+            return Ok(None);
+        }
+        let norm_model = normalize(&cand.model);
+        let pct = fmt_pct(cand.scale);
+
+        if slot_retargeted_ids.contains(&cand.id) {
+            push_note(
+                st,
+                format!(
+                    "Модель «{}» ({pct}%): у моделей с заменёнными материалами коллизия не пересобирается — в игре останутся исходные размеры коллизии.",
+                    cand.model
+                ),
+            );
+            continue;
+        }
+        if let Some(skin) = ent.get("skin").map(str::trim).filter(|s| !s.is_empty()) {
+            if skin != "0" {
+                push_note(
+                    st,
+                    format!(
+                        "Модель «{}» ({pct}%): выбран нестандартный скин ({skin}) — в игре останутся исходные размеры коллизии.",
+                        cand.model
+                    ),
+                );
+                continue;
+            }
+        }
+        if !norm_model.starts_with("models/")
+            || !norm_model.ends_with(".mdl")
+            || norm_model.starts_with(SCALED_PREFIX)
+            || !safe_rel(&norm_model)
+        {
+            push_note(
+                st,
+                format!(
+                    "Модель «{}» ({pct}%): неподдерживаемый путь модели — в игре останутся исходные размеры коллизии.",
+                    cand.model
+                ),
+            );
+            continue;
+        }
+        if held.contains(&norm_model) {
+            push_note(
+                st,
+                format!(
+                    "Модель «{}» ({pct}%): модель отмечена как «Не вкладывать» — в игре останутся исходные размеры коллизии.",
+                    cand.model
+                ),
+            );
+            continue;
+        }
+
+        let key = (norm_model.clone(), cand.scale.to_bits());
+        if let Some(prev) = dedup.get(&key) {
+            if let Ok(variant_path) = prev {
+                let mut updated = ent;
+                updated.set("model", variant_path.clone());
+                updated.set("uniformscale", "1");
+                mutations.push((cand.id, updated));
+            }
+            continue;
+        }
+
+        if new_variants_built >= MAX_NEW_VARIANTS {
+            if !cap_noted {
+                push_note(st, CAP_REACHED_NOTE.to_string());
+                cap_noted = true;
+            }
+            dedup.insert(key, Err(()));
+            continue;
+        }
+
+        let job_idx = next_job_idx;
+        next_job_idx += 1;
+        match build_one(job_idx, &mut frozen, &packed_keys, &norm_model, cand.scale) {
+            VariantBuildOutcome::Cancelled => return Ok(None),
+            VariantBuildOutcome::Fallback(why) => {
+                push_note(
+                    st,
+                    format!(
+                        "Модель «{}» ({pct}%): масштабированная коллизия не собрана ({why}) — в игре останутся исходные размеры коллизии.",
+                        cand.model
+                    ),
+                );
+                dedup.insert(key, Err(()));
+            }
+            VariantBuildOutcome::Built { model_path, files } => {
+                let norm_out = normalize(&model_path);
+                let any_dup = files.iter().any(|(r, _)| packed_keys.contains(&normalize(r)));
+                if any_dup || !norm_out.starts_with(SCALED_PREFIX) || !safe_rel(&norm_out) {
+                    push_note(
+                        st,
+                        format!(
+                            "Модель «{}» ({pct}%): сгенерированный путь уже занят — в игре останутся исходные размеры коллизии.",
+                            cand.model
+                        ),
+                    );
+                    dedup.insert(key, Err(()));
+                    continue;
+                }
+                if let Err(e) = stage_variant_files(&stage_root, &files) {
+                    crate::wlog!("scaled prop stage failed for {norm_out}: {e}");
+                    push_note(
+                        st,
+                        format!(
+                            "Модель «{}» ({pct}%): не удалось записать временные файлы модели — в игре останутся исходные размеры коллизии.",
+                            cand.model
+                        ),
+                    );
+                    dedup.insert(key, Err(()));
+                    continue;
+                }
+
+                for (rel, bytes) in files {
+                    let nr = normalize(&rel);
+                    if packed_keys.insert(nr.clone()) {
+                        staged_pak.push((nr, bytes));
+                    }
+                }
+                new_variants_built += 1;
+                dedup.insert(key, Ok(norm_out.clone()));
+
+                let mut updated = ent;
+                updated.set("model", norm_out);
+                updated.set("uniformscale", "1");
+                mutations.push((cand.id, updated));
+            }
+        }
+    }
+
+    if cancelled() {
+        return Ok(None);
+    }
+
+    if mutations.is_empty() {
+        return Ok(Some(super::has_scaled_static_prop(&staged_text)));
+    }
+
+    let mutated_count = mutations.len();
+    for (id, ent) in mutations {
+        doc.put(id, Some(ent))?;
+    }
+    let new_text = doc.render();
+    std::fs::write(staged_vmf, &new_text).map_err(|e| format!("{}: {e}", staged_vmf.display()))?;
+
+    setup.search.push(stage_root);
+    packed_extra.extend(staged_pak);
+    st.lock().unwrap().lines.push(format!(
+        "Собрана масштабированная коллизия статических моделей: вариантов {new_variants_built}, экземпляров {mutated_count}"
+    ));
+
+    Ok(Some(super::has_scaled_static_prop(&new_text)))
+}
+
+/// Product preflight hook run by `plainbuild::begin` strictly after `prepare` and before
+/// `stand_in`/`build`. Reads and mutates ONLY `base.with_extension("vmf")` in `work`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preflight_scaled_static_props(
+    st: &Arc<Mutex<JobState>>,
+    setup: &mut super::Setup,
+    work: &Path,
+    base: &Path,
+    gentle: bool,
+    own: &super::Snapshot,
+    slot_props: &[(u64, Ent)],
+    vfs: Option<&Vfs>,
+    held: &BTreeSet<String>,
+    packed_extra: &mut Vec<(String, Vec<u8>)>,
+) -> Result<Option<bool>, String> {
+    let staged_vmf = base.with_extension("vmf");
+    let studiomdl = detect_studiomdl_pp(&setup.tools[0]);
+    let has_compiler = studiomdl.is_some();
+    preflight_with_builder(
+        st,
+        setup,
+        work,
+        &staged_vmf,
+        own,
+        slot_props,
+        vfs,
+        held,
+        packed_extra,
+        has_compiler,
+        |job_idx, frozen, packed_keys, norm_model, scale| {
+            let exe = studiomdl.as_deref().unwrap();
+            build_verified_variant(
+                st,
+                exe,
+                work,
+                job_idx,
+                gentle,
+                frozen,
+                packed_keys,
+                norm_model,
+                scale,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ent_kv(kv: &[(&str, &str)]) -> Ent {
+        Ent {
+            kv: kv.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            subs: String::new(),
+        }
+    }
+
+    fn dummy_setup(work: &Path) -> super::super::Setup {
+        super::super::Setup {
+            game: work.join("garrysmod"),
+            tools: ["vbsp++.exe", "vvis++.exe", "vrad++.exe"].map(|n| work.join(n)),
+            search: Vec::new(),
+            skipped: Vec::new(),
+            out: work.join("out"),
+            name: "test".into(),
+            tie_key: String::new(),
+            view: None,
+            attics: false,
+            scaled_static_props: false,
+        }
+    }
+
+    fn vmf_with_props(entities: &[(&str, &[(&str, &str)])]) -> String {
+        let mut s = String::from("world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n");
+        for (i, (class, kvs)) in entities.iter().enumerate() {
+            s.push_str("entity\n{\n");
+            s.push_str(&format!("\t\"id\" \"{}\"\n", i + 2));
+            s.push_str(&format!("\t\"classname\" \"{class}\"\n"));
+            for (k, v) in *kvs {
+                s.push_str(&format!("\t\"{k}\" \"{v}\"\n"));
+            }
+            s.push_str("}\n");
+        }
+        s
+    }
+
+    fn fake_variant_files(stem: &str) -> (String, Vec<(String, Vec<u8>)>) {
+        let mdl = format!("models/rh_scaled/{stem}.mdl");
+        let files = vec![
+            (mdl.clone(), b"IDST_FAKE_MDL".to_vec()),
+            (format!("models/rh_scaled/{stem}.vvd"), b"IDSV_FAKE_VVD".to_vec()),
+            (format!("models/rh_scaled/{stem}.dx90.vtx"), b"FAKE_VTX".to_vec()),
+            (format!("models/rh_scaled/{stem}.phy"), b"FAKE_PHY".to_vec()),
+        ];
+        (mdl, files)
+    }
+
+    #[test]
+    fn candidate_filter_accepts_only_explicit_solid6_static_props_in_0_1_to_1_exclusive() {
+        let ok = ent_kv(&[
+            ("classname", "prop_static"),
+            ("model", "models/props/rope.mdl"),
+            ("solid", "6"),
+            ("uniformscale", "0.5"),
+        ]);
+        let c = candidate_of(10, &ok).expect("0.5 must be candidate");
+        assert_eq!(c.id, 10);
+        assert_eq!(c.model, "models/props/rope.mdl");
+        assert!((c.scale - 0.5).abs() < 1e-12);
+
+        // Inclusive lower bound 0.1
+        let lo = ent_kv(&[
+            ("classname", "PROP_STATIC"),
+            ("model", "models/props/rope.mdl"),
+            ("solid", " 6 "),
+            ("uniformscale", "0.1"),
+        ]);
+        assert!(candidate_of(11, &lo).is_some());
+
+        // Exclusive upper bound 1.0 and scales > 1.0 or < 0.1 rejected
+        for bad_scale in ["1", "1.0", "0.99995", "1.5", "2", "0.0999", "0", "-0.5", "NaN", "inf", "abc"] {
+            let e = ent_kv(&[
+                ("classname", "prop_static"),
+                ("model", "models/props/rope.mdl"),
+                ("solid", "6"),
+                ("uniformscale", bad_scale),
+            ]);
+            assert!(candidate_of(1, &e).is_none(), "scale {bad_scale:?} must not match");
+        }
+
+        // Missing or non-6 solid rejected
+        for solid in [None, Some(""), Some("0"), Some("2")] {
+            let mut kv = vec![
+                ("classname", "prop_static"),
+                ("model", "models/props/rope.mdl"),
+                ("uniformscale", "0.5"),
+            ];
+            if let Some(s) = solid {
+                kv.push(("solid", s));
+            }
+            assert!(candidate_of(1, &ent_kv(&kv)).is_none(), "solid {solid:?} must not match");
+        }
+
+        // Dynamic/physics classes and modelscale never reinterpreted
+        for (class, key) in [
+            ("prop_dynamic", "uniformscale"),
+            ("prop_dynamic", "modelscale"),
+            ("prop_physics", "modelscale"),
+            ("prop_static", "modelscale"),
+        ] {
+            let e = ent_kv(&[
+                ("classname", class),
+                ("model", "models/props/rope.mdl"),
+                ("solid", "6"),
+                (key, "0.5"),
+            ]);
+            assert!(candidate_of(1, &e).is_none(), "{class}/{key} must not match");
+        }
+    }
+
+    #[test]
+    fn staged_only_mutation_deduplicates_pairs_preserves_other_keys_and_leaves_source_untouched() {
+        let root = std::env::temp_dir().join(format!("rh_scale_dedup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let source_vmf = root.join("source.vmf");
+        let staged_vmf = work.join("test.vmf");
+        let vmf = vmf_with_props(&[
+            (
+                "prop_static",
+                &[
+                    ("model", "models/rh_slots/nw_harbour_rope_01_e8f6be18a117.mdl"),
+                    ("solid", "6"),
+                    ("uniformscale", "0.5"),
+                    ("origin", "10 20 30"),
+                    ("angles", "0 90 0"),
+                    ("disableshadows", "1"),
+                    ("skin", "0"),
+                ],
+            ),
+            (
+                "prop_static",
+                &[
+                    ("model", "MODELS\\rh_slots\\NW_Harbour_Rope_01_E8F6BE18A117.mdl"),
+                    ("solid", "6"),
+                    ("uniformscale", "0.50"),
+                    ("origin", "40 50 60"),
+                    ("angles", "5 15 25"),
+                ],
+            ),
+            (
+                "prop_static",
+                &[
+                    ("model", "models/props/slot_override.mdl"),
+                    ("solid", "6"),
+                    ("uniformscale", "0.5"),
+                ],
+            ),
+        ]);
+        std::fs::write(&source_vmf, &vmf).unwrap();
+        // Simulate pre-staged slot override retargeting on entity #4
+        let staged_initial = vmf.replace(
+            "models/props/slot_override.mdl",
+            "models/rh_slots/slot_override_deadbeef0001.mdl",
+        );
+        std::fs::write(&staged_vmf, &staged_initial).unwrap();
+
+        let vfs = Vfs::build(&[]);
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let mut setup = dummy_setup(&work);
+        let mut packed_extra = vec![(
+            "models/rh_slots/slot_override_deadbeef0001.mdl".to_string(),
+            b"SLOT".to_vec(),
+        )];
+        let slot_props = vec![(
+            4u64,
+            ent_kv(&[
+                ("id", "4"),
+                ("classname", "prop_static"),
+                ("model", "models/rh_slots/slot_override_deadbeef0001.mdl"),
+            ]),
+        )];
+
+        let mut built_models: Vec<String> = Vec::new();
+        let has_scaled = preflight_with_builder(
+            &st,
+            &mut setup,
+            &work,
+            &staged_vmf,
+            &Vec::new(),
+            &slot_props,
+            Some(&vfs),
+            &BTreeSet::new(),
+            &mut packed_extra,
+            true,
+            |job_idx, _, _, norm_model, scale| {
+                built_models.push(norm_model.to_string());
+                assert_eq!(
+                    norm_model,
+                    "models/rh_slots/nw_harbour_rope_01_e8f6be18a117.mdl"
+                );
+                assert!((scale - 0.5).abs() < 1e-12);
+                let (model_path, files) = fake_variant_files(&format!("rope_{job_idx:016x}"));
+                VariantBuildOutcome::Built { model_path, files }
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // Identical (normalized path, scale) compiled and packed ONCE, applied to BOTH entities #2 and #3;
+        // already-existing models under models/rh_slots/ reach build_one, while freshly slot-retargeted #4 does not.
+        assert_eq!(
+            built_models,
+            vec!["models/rh_slots/nw_harbour_rope_01_e8f6be18a117.mdl".to_string()],
+            "already-existing models/rh_slots/ rope must reach build_one once and deduplicate; slot-retargeted #4 must be skipped"
+        );
+        assert_eq!(
+            packed_extra
+                .iter()
+                .filter(|(p, _)| p.starts_with("models/rh_scaled/"))
+                .count(),
+            4,
+            "four companion files packed exactly once"
+        );
+        assert_eq!(setup.search, vec![work.join(STAGED_MODELS_DIR)]);
+        assert!(work.join(STAGED_MODELS_DIR).join("models/rh_scaled/rope_0000000000000000.mdl").is_file());
+
+        // Original source VMF bytes completely untouched
+        assert_eq!(std::fs::read_to_string(&source_vmf).unwrap(), vmf);
+
+        // Staged VMF: entities #2 and #3 updated ONLY on model + uniformscale=1; #4 untouched (slot override)
+        let after = std::fs::read_to_string(&staged_vmf).unwrap();
+        let doc = Doc::from_text(staged_vmf.clone(), after).unwrap();
+        let e2 = doc.get(2).unwrap();
+        assert_eq!(e2.get("model"), Some("models/rh_scaled/rope_0000000000000000.mdl"));
+        assert_eq!(e2.get("uniformscale"), Some("1"));
+        assert_eq!(e2.get("solid"), Some("6"));
+        assert_eq!(e2.get("origin"), Some("10 20 30"));
+        assert_eq!(e2.get("angles"), Some("0 90 0"));
+        assert_eq!(e2.get("disableshadows"), Some("1"));
+        assert_eq!(e2.get("skin"), Some("0"));
+
+        let e3 = doc.get(3).unwrap();
+        assert_eq!(e3.get("model"), Some("models/rh_scaled/rope_0000000000000000.mdl"));
+        assert_eq!(e3.get("uniformscale"), Some("1"));
+        assert_eq!(e3.get("origin"), Some("40 50 60"));
+
+        let e4 = doc.get(4).unwrap();
+        assert_eq!(e4.get("model"), Some("models/rh_slots/slot_override_deadbeef0001.mdl"));
+        assert_eq!(e4.get("uniformscale"), Some("0.5"));
+        assert_eq!(e4.get("solid"), Some("6"));
+
+        // Because entity #4 stayed unbaked at uniformscale=0.5, has_scaled_static_prop stays true (v11 preserved)
+        assert!(has_scaled);
+        let notes = &st.lock().unwrap().notes;
+        assert!(
+            notes.iter().any(|n| {
+                n.contains("slot_override_deadbeef0001.mdl")
+                    && n.contains("заменёнными материалами")
+                    && n.contains("исходные размеры коллизии")
+            }),
+            "{notes:?}"
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.contains("nw_harbour_rope_01_e8f6be18a117.mdl")),
+            "already-existing models/rh_slots/ asset must not be skipped as a current-build slot retarget: {notes:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_and_missing_compiler_retain_exact_entity_and_recompute_v11_flag() {
+        let root = std::env::temp_dir().join(format!("rh_scale_fb_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let staged_vmf = work.join("test.vmf");
+        let vmf = vmf_with_props(&[(
+            "prop_static",
+            &[
+                ("model", "models/props/crate.mdl"),
+                ("solid", "6"),
+                ("uniformscale", "0.5"),
+                ("origin", "1 2 3"),
+            ],
+        )]);
+        std::fs::write(&staged_vmf, &vmf).unwrap();
+        let vfs = Vfs::build(&[]);
+
+        // 1. Missing compiler: exact staged VMF unchanged, Russian note shown, v11 flag still true
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let mut setup = dummy_setup(&work);
+        let mut packed = Vec::new();
+        let has_scaled = preflight_with_builder(
+            &st,
+            &mut setup,
+            &work,
+            &staged_vmf,
+            &Vec::new(),
+            &[],
+            Some(&vfs),
+            &BTreeSet::new(),
+            &mut packed,
+            false,
+            |_, _, _, _, _| panic!("compiler must not run when missing"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(has_scaled);
+        assert_eq!(std::fs::read_to_string(&staged_vmf).unwrap(), vmf);
+        assert!(setup.search.is_empty() && packed.is_empty());
+        assert!(st.lock().unwrap().notes.iter().any(|n| n.contains("studiomdl++.exe") && n.contains("исходные размеры коллизии")));
+
+        // 2. Variant build fails: exact entity model/scale/solid retained + Russian note + v11 flag true
+        let st2 = Arc::new(Mutex::new(JobState::default()));
+        let mut setup2 = dummy_setup(&work);
+        let mut packed2 = Vec::new();
+        let has_scaled2 = preflight_with_builder(
+            &st2,
+            &mut setup2,
+            &work,
+            &staged_vmf,
+            &Vec::new(),
+            &[],
+            Some(&vfs),
+            &BTreeSet::new(),
+            &mut packed2,
+            true,
+            |_, _, _, _, _| VariantBuildOutcome::Fallback("нет .phy".into()),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(has_scaled2);
+        assert_eq!(std::fs::read_to_string(&staged_vmf).unwrap(), vmf);
+        assert!(setup2.search.is_empty() && packed2.is_empty());
+        assert!(st2.lock().unwrap().notes.iter().any(|n| n.contains("нет .phy") && n.contains("исходные размеры коллизии")));
+
+        // 3. When all scaled static props bake cleanly, recomputed has_scaled_static_prop becomes false (v10)
+        let st3 = Arc::new(Mutex::new(JobState::default()));
+        let mut setup3 = dummy_setup(&work);
+        let mut packed3 = Vec::new();
+        let has_scaled3 = preflight_with_builder(
+            &st3,
+            &mut setup3,
+            &work,
+            &staged_vmf,
+            &Vec::new(),
+            &[],
+            Some(&vfs),
+            &BTreeSet::new(),
+            &mut packed3,
+            true,
+            |_, _, _, _, _| {
+                let (model_path, files) = fake_variant_files("crate_0123456789abcdef");
+                VariantBuildOutcome::Built { model_path, files }
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!has_scaled3, "all scaled static props baked to 1 => v10 format suffices");
+        let after = std::fs::read_to_string(&staged_vmf).unwrap();
+        assert!(after.contains("\"uniformscale\" \"1\""));
+        assert!(after.contains("\"solid\" \"6\""));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn variant_cap_of_16_stops_compiling_more_and_retains_remaining_props() {
+        let root = std::env::temp_dir().join(format!("rh_scale_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let models: Vec<String> = (0..18).map(|i| format!("models/props/p{i}.mdl")).collect();
+        let mut s = String::from("world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n");
+        for (i, m) in models.iter().enumerate() {
+            s.push_str(&format!(
+                "entity\n{{\n\t\"id\" \"{}\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{m}\"\n\t\"solid\" \"6\"\n\t\"uniformscale\" \"0.5\"\n}}\n",
+                i + 2
+            ));
+        }
+        let staged_vmf = work.join("cap.vmf");
+        std::fs::write(&staged_vmf, &s).unwrap();
+
+        let vfs = Vfs::build(&[]);
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let mut setup = dummy_setup(&work);
+        let mut packed = Vec::new();
+        let mut calls = 0usize;
+        let has_scaled = preflight_with_builder(
+            &st,
+            &mut setup,
+            &work,
+            &staged_vmf,
+            &Vec::new(),
+            &[],
+            Some(&vfs),
+            &BTreeSet::new(),
+            &mut packed,
+            true,
+            |job_idx, _, _, _, _| {
+                calls += 1;
+                let (model_path, files) = fake_variant_files(&format!("p{job_idx}_{job_idx:016x}"));
+                VariantBuildOutcome::Built { model_path, files }
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(calls, MAX_NEW_VARIANTS);
+        assert_eq!(packed.len(), MAX_NEW_VARIANTS * 4);
+        assert!(has_scaled, "2 entities past cap stayed unbaked at 0.5");
+        let doc = Doc::from_text(staged_vmf.clone(), std::fs::read_to_string(&staged_vmf).unwrap()).unwrap();
+        assert_eq!(doc.get(17).unwrap().get("uniformscale"), Some("1"));
+        assert_eq!(doc.get(18).unwrap().get("uniformscale"), Some("0.5"));
+        assert_eq!(doc.get(18).unwrap().get("model"), Some("models/props/p16.mdl"));
+        assert_eq!(doc.get(19).unwrap().get("uniformscale"), Some("0.5"));
+        assert!(st.lock().unwrap().notes.iter().any(|n| n.contains("предел в 16")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn material_closure_rejects_missing_vtf_pbr_and_conditional_materials() {
+        let root = std::env::temp_dir().join(format!("rh_scale_mat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mat_dir = root.join("materials/models/test");
+        std::fs::create_dir_all(&mat_dir).unwrap();
+
+        let mut valid_vtf = vec![0u8; 64];
+        valid_vtf[0..4].copy_from_slice(b"VTF\0");
+        std::fs::write(mat_dir.join("ok.vtf"), &valid_vtf).unwrap();
+        std::fs::write(
+            mat_dir.join("ok.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/ok\"\n\t\"$color\" \"[1 1 1]\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("miss_vtf.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/nope\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("pbr.vmt"),
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/ok\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("dxcond.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/ok\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/test/pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("platcond.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/ok\" [$WIN32]\n}\n",
+        )
+        .unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        let snap: super::super::Snapshot = Vec::new();
+        let mut frozen = FrozenSource::new(&vfs, &snap);
+        let mut stack = HashSet::new();
+        let mut verified = HashSet::new();
+
+        assert!(verify_vmt_closure(&mut frozen, "models/test/ok", 0, &mut stack, &mut verified).is_ok());
+        assert!(verify_vmt_closure(&mut frozen, "models/test/miss_vtf", 0, &mut stack, &mut verified).is_err());
+        assert!(verify_vmt_closure(&mut frozen, "models/test/pbr", 0, &mut stack, &mut verified).is_err());
+        assert!(verify_vmt_closure(&mut frozen, "models/test/dxcond", 0, &mut stack, &mut verified).is_err());
+        assert!(verify_vmt_closure(&mut frozen, "models/test/platcond", 0, &mut stack, &mut verified).is_err());
+        assert!(verify_vmt_closure(&mut frozen, "models/test/does_not_exist", 0, &mut stack, &mut verified).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn digest_and_studiomdl_detection_are_deterministic_and_local() {
+        let s1 = SourceModelBytes {
+            mdl: b"IDST_A",
+            vvd: b"IDSV_A",
+            dx90_vtx: b"VTX_A",
+            phy: b"PHY_A",
+        };
+        let s2 = SourceModelBytes {
+            mdl: b"IDST_B",
+            ..s1
+        };
+        let h1 = variant_digest_hex("models/props/rope.mdl", 0.5, &s1);
+        let h1_again = variant_digest_hex("models/props/rope.mdl", 0.5, &s1);
+        let h_scale = variant_digest_hex("models/props/rope.mdl", 0.25, &s1);
+        let h_path = variant_digest_hex("models/props/other.mdl", 0.5, &s1);
+        let h_bytes = variant_digest_hex("models/props/rope.mdl", 0.5, &s2);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h1_again);
+        assert_ne!(h1, h_scale);
+        assert_ne!(h1, h_path);
+        assert_ne!(h1, h_bytes);
+
+        let root = std::env::temp_dir().join(format!("rh_scale_exe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vbsp_pp = root.join("vbsp++.exe");
+        let smdl_pp = root.join("studiomdl++.exe");
+        std::fs::write(&vbsp_pp, b"").unwrap();
+        std::fs::write(&smdl_pp, b"").unwrap();
+        assert_eq!(detect_studiomdl_pp(&vbsp_pp), Some(super::super::tidy(smdl_pp)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -33,6 +33,7 @@ pub mod matrow;
 pub(crate) mod ladder;
 pub(crate) mod rope;
 mod decal;
+mod steady;
 pub(crate) mod flyhold;
 mod grips;
 mod nudge;
@@ -3083,6 +3084,7 @@ fn ui_system(
     let mm_tex = mm.image.as_ref().map(|h| contexts.add_image(EguiTextureHandle::Weak(h.id())));
     let ctx = contexts.ctx_mut()?.clone();
     ui_st.extra.rects = theme::take_marks(&ctx);
+    steady::track(&ctx, &ui_st.extra.rects);
     (ui_st.extra.key_caps, ui_st.extra.menu_keys) = keycap::take(&ctx);
     keycap::set_frame(key_ctx(&ui_st, &view, &settings), settings.key_caps);
     if !ui_st.fonts_set {
@@ -4527,6 +4529,7 @@ fn ui_system(
         });
         actions.ui_report["brush_card"] = brush_card.unwrap_or_default();
         actions.ui_report["simple"] = serde_json::json!(u.simple);
+        actions.ui_report["steady"] = steady::json();
         // key caps drawn last frame by the mark of their button, and the keys menu rows show
         let pairs = |v: &[(String, String)]| v.iter().map(|(k, t)| (k.clone(), serde_json::Value::from(t.clone()))).collect::<serde_json::Map<String, serde_json::Value>>();
         actions.ui_report["key_caps"] = serde_json::Value::Object(pairs(&u.extra.key_caps));

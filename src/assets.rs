@@ -14,10 +14,61 @@ use crate::render::{self, WfMaterial, WfParams};
 use crate::scene::{self, AssetBatch, MatCpu, Mode, ModelInfo, ReliefSpec, TexRef};
 use crate::vfs::Vfs;
 
+pub struct ModelPoseRt {
+    pub parts: Vec<(Handle<Mesh>, Aabb)>,
+    pub min: Vec3,
+    pub max: Vec3,
+    pub rest_lift: f32,
+    pub bvh: Arc<Bvh>,
+}
+
+pub enum Seq0Cache {
+    Identical,
+    Ready(ModelPoseRt),
+    Fallback,
+}
+
 pub struct ModelRt {
     pub parts: Vec<(Handle<Mesh>, Aabb, Vec<Handle<WfMaterial>>)>,
     pub info: ModelInfo,
     pub bvh: Arc<Bvh>,
+    /// Lazily populated only when an entity spawns in stationary override mode (`ModelPose::Seq0`).
+    pub seq0: Option<Seq0Cache>,
+}
+
+impl ModelRt {
+    pub fn pose_rt(&self, pose: crate::model::ModelPose) -> Option<&ModelPoseRt> {
+        match pose {
+            crate::model::ModelPose::Rest => None,
+            crate::model::ModelPose::Seq0 => match self.seq0.as_ref() {
+                Some(Seq0Cache::Ready(p)) => Some(p),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn bounds_for(&self, pose: crate::model::ModelPose) -> (Vec3, Vec3) {
+        match self.pose_rt(pose) {
+            Some(p) => (p.min, p.max),
+            None => (self.info.min, self.info.max),
+        }
+    }
+
+    pub fn bvh_for(&self, pose: crate::model::ModelPose) -> &Arc<Bvh> {
+        match self.pose_rt(pose) {
+            Some(p) => &p.bvh,
+            None => &self.bvh,
+        }
+    }
+
+    pub fn mesh_part(&self, pose: crate::model::ModelPose, index: usize) -> Option<(Handle<Mesh>, Aabb)> {
+        if let Some(p) = self.pose_rt(pose) {
+            if let Some((m, aabb)) = p.parts.get(index) {
+                return Some((m.clone(), *aabb));
+            }
+        }
+        self.parts.get(index).map(|(m, aabb, _)| (m.clone(), *aabb))
+    }
 }
 
 /// Max relief/mask images uploaded to `Assets<Image>` per frame when applying a background relief load.
@@ -881,7 +932,7 @@ impl Lib {
                 let handles: Vec<Handle<WfMaterial>> = mat_names.iter().map(|n| self.model_mat(n, mats)).collect();
                 parts.push((meshes.add(mesh), aabb, handles));
             }
-            self.models.insert(path, ModelRt { parts, info: entry.info, bvh: entry.bvh });
+            self.models.insert(path, ModelRt { parts, info: entry.info, bvh: entry.bvh, seq0: None });
         }
 
         // Missing relief/mask textures from a late batch (or dropped due to invalidation) load off the main thread.
@@ -910,6 +961,55 @@ impl Lib {
         let mut st = scene::Stats::default();
         let batch = scene::build_assets(&self.vfs, &need, &[], &self.have_mats(), &self.have_tex(), self.relief_applied, None, &mut st);
         self.upload(batch, images, meshes, mats);
+    }
+
+    /// Lazily builds and caches the sequence-0 frame-0 geometry variant for one already-loaded model,
+    /// without mutating its shared rest mesh/BVH or duplicating uploads across props, skins or materials.
+    pub fn ensure_seq0(&mut self, path: &str, meshes: &mut Assets<Mesh>) {
+        let (already, ok, part_count) = match self.models.get(path) {
+            Some(rt) => (rt.seq0.is_some(), rt.info.ok, rt.parts.len()),
+            None => return,
+        };
+        if already {
+            return;
+        }
+        if !ok {
+            if let Some(rt) = self.models.get_mut(path) {
+                rt.seq0 = Some(Seq0Cache::Fallback);
+                rt.info.pose_preview = crate::model::PosePreview::Fallback;
+            }
+            return;
+        }
+        let built = scene::build_model_seq0(&self.vfs, path);
+        let Some(rt) = self.models.get_mut(path) else { return };
+        match built {
+            scene::ModelPoseBuild::Identical => {
+                rt.seq0 = Some(Seq0Cache::Identical);
+                rt.info.pose_preview = crate::model::PosePreview::Identical;
+            }
+            scene::ModelPoseBuild::Posed(entry) if entry.parts.len() == part_count => {
+                let parts = entry
+                    .parts
+                    .into_iter()
+                    .map(|mesh| {
+                        let (mesh, aabb) = render::make_mesh(mesh);
+                        (meshes.add(mesh), aabb)
+                    })
+                    .collect();
+                rt.seq0 = Some(Seq0Cache::Ready(ModelPoseRt {
+                    parts,
+                    min: entry.min,
+                    max: entry.max,
+                    rest_lift: entry.rest_lift,
+                    bvh: entry.bvh,
+                }));
+                rt.info.pose_preview = crate::model::PosePreview::Matched;
+            }
+            scene::ModelPoseBuild::Posed(_) | scene::ModelPoseBuild::Fallback => {
+                rt.seq0 = Some(Seq0Cache::Fallback);
+                rt.info.pose_preview = crate::model::PosePreview::Fallback;
+            }
+        }
     }
 
     /// The model-lit material `name`, loaded on the calling thread when the library does not have it yet.

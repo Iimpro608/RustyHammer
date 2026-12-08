@@ -715,7 +715,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
         .spawn(move || {
             let t0 = Instant::now();
             let r = (|| -> Result<HoleTest, String> {
-                let (text, _) = seal_under(&source, text)?;
+                let (text, _) = seal_under(&source, strip_still_marker(&crate::shape::strip_records(&text)))?;
                 setup.scaled_static_props = has_scaled_static_prop(&text);
                 let requested_v11 = setup.scaled_static_props && is_pp(&setup.tools[0]);
                 let base = work.join(&setup.name);
@@ -2443,6 +2443,33 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
+/// Removes editor-only `rh_still` keyvalue lines from staged VMF text before compilers run,
+/// preserving all runtime keys and line endings.
+fn strip_still_marker(text: &str) -> String {
+    let key = crate::things::STILL_KEY.as_bytes();
+    if !text.as_bytes().windows(key.len()).any(|w| w.eq_ignore_ascii_case(key)) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let is_still = trimmed.strip_prefix('"').and_then(|rest| {
+            let (k, tail) = rest.split_once('"')?;
+            if !k.eq_ignore_ascii_case(crate::things::STILL_KEY) {
+                return None;
+            }
+            let tail = tail.trim_start().strip_prefix('"')?;
+            let (_, after) = tail.split_once('"')?;
+            let after = after.trim();
+            Some(after.is_empty() || after.starts_with("//"))
+        }) == Some(true);
+        if !is_still {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. `None` when the
 /// build was cancelled meanwhile: nothing is written then. Otherwise whether the staged VMF has scaled static props.
 fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<(Vec<[f32; 6]>, [f32; 3])>, base: &Path) -> Result<Option<bool>, String> {
@@ -2451,7 +2478,7 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
     if cancelled() {
         return Ok(None);
     }
-    let (text, lowered) = seal_under(source, crate::shape::strip_records(&text))?;
+    let (text, lowered) = seal_under(source, strip_still_marker(&crate::shape::strip_records(&text)))?;
     let mut text = crate::build::with_light_covers(source, text)?;
     if lowered != Under::Fine {
         crate::wlog!("дно карты для сборки: {lowered:?}");
@@ -5097,5 +5124,30 @@ mod tests {
         assert!(plain_expected.models.is_empty() && plain_expected.pak_entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_still_marker_removes_only_editor_marker_and_keeps_runtime_keys() {
+        let vmf = "world\r\n{\r\n\t\"id\" \"1\"\r\n\t\"classname\" \"worldspawn\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"2\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/barrel.mdl\"\r\n\t\"origin\" \"10 20 30\"\r\n\t\"angles\" \"0 90 0\"\r\n\
+\t\"modelscale\" \"1.25\"\r\n\t\"skin\" \"1\"\r\n\t\"body\" \"2\"\r\n\t\"SetBodyGroup\" \"1\"\r\n\t\"solid\" \"6\"\r\n\
+\t\"RandomAnimation\" \"0\"\r\n\t\"rh_still\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"3\"\r\n\t\"classname\" \"info_target\"\r\n\t\"targetname\" \"rh_still\"\r\n\t\"RH_STILL\" \"1\" // note\r\n}\r\n";
+        let out = strip_still_marker(vmf);
+        assert!(!out.contains("\"rh_still\" \"1\""));
+        assert!(!out.contains("\"RH_STILL\" \"1\""));
+        assert!(out.contains("\"classname\" \"prop_dynamic_override\""));
+        assert!(out.contains("\"origin\" \"10 20 30\""));
+        assert!(out.contains("\"angles\" \"0 90 0\""));
+        assert!(out.contains("\"modelscale\" \"1.25\""));
+        assert!(out.contains("\"skin\" \"1\""));
+        assert!(out.contains("\"body\" \"2\""));
+        assert!(out.contains("\"SetBodyGroup\" \"1\""));
+        assert!(out.contains("\"solid\" \"6\""));
+        assert!(!out.contains("\"DefaultAnim\""));
+        assert!(out.contains("\"RandomAnimation\" \"0\""));
+        assert!(out.contains("\"targetname\" \"rh_still\""));
+        assert_eq!(strip_still_marker("entity\n{\n\t\"id\" \"1\"\n}\n"), "entity\n{\n\t\"id\" \"1\"\n}\n");
     }
 }

@@ -1367,38 +1367,38 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
 
 // ------------------------------------------------------------------------------------------ model kind
 
-/// How a model behaves in the game: three choices, each refused when the model cannot do it.
+/// How a model behaves in the game: three choices, each refused when the model or entity cannot do it.
 pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo) {
     let class = e.class().to_ascii_lowercase();
-    let now = if class == "prop_static" {
-        0
-    } else if class.starts_with("prop_physics") {
-        1
-    } else {
-        2
-    };
+    let now = things::model_kind_now(e);
     let phy = u.thing.phy.get(m).copied();
     theme::section(ui, "Как ведёт себя в игре");
-    let no_static = if !info.static_prop {
-        Some("Модель не умеет стоять неподвижной: в игре она встанет не в той позе")
-    } else if info.physics_only {
-        Some("Модель сделана, чтобы её толкали: неподвижной игра её просто уберёт")
+    let native_static = things::can_native_static_ent(e, info);
+    let legacy_bad_static = class == "prop_static" && info.ok && !things::can_native_static(info);
+    let conflict = things::still_conflict(e);
+    let no_static = if !info.ok {
+        Some("Модель не загрузилась: неподвижный режим недоступен")
     } else {
-        None
+        conflict.map(things::StillConflict::reason)
+    };
+    let still_desc = if native_static {
+        "Стоит намертво, тень запечена в карту. Дешевле всего для игры."
+    } else {
+        "Стоит на месте, не падает и сам не проигрывает анимацию."
     };
     let no_phys = (phy == Some(false)).then_some("У модели нет формы для столкновений: в игре её не сдвинуть");
-    let rows: [(&str, &str, &str, Option<&str>); 3] = [
-        ("Неподвижная", "Стоит намертво, тень запечена в карту. Дешевле всего для игры.", "prop_static", no_static),
-        ("Можно толкать", "Падает, катится, её двигают игроки и физган.", "prop_physics", no_phys),
-        ("Подвижная", "Стоит на месте, но может играть движение (дверь, мельница).", "prop_dynamic", None),
+    let rows: [(&str, &str, Option<&str>); 3] = [
+        ("Неподвижная", still_desc, no_static),
+        ("Можно толкать", "Падает, катится, её двигают игроки и физган.", no_phys),
+        ("Подвижная", "Стоит на месте, но может играть движение (дверь, мельница).", None),
     ];
-    for (i, (label, what, cls, why_not)) in rows.iter().enumerate() {
+    for (i, (label, what, why_not)) in rows.iter().enumerate() {
         let on = now == i;
         let enabled = why_not.is_none() || on;
         let w = ui.available_width();
         let line = match why_not {
             Some(n) if !on => format!("Нельзя: {}", n.to_lowercase()),
-            _ => what.to_string(),
+            _ => (*what).to_string(),
         };
         let g = ui.painter().layout(line, egui::FontId::proportional(11.5), if enabled { TEXT_DIM } else { theme::TEXT_FAINT }, w - 34.0);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0 + g.size().y), if enabled { Sense::click() } else { Sense::hover() });
@@ -1415,20 +1415,41 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
         p.galley(egui::pos2(r.left() + 28.0, r.top() + 22.0), g, TEXT_DIM);
         theme::mark(ui.ctx(), format!("card:kind:{i}"), r);
         if resp.clicked() && enabled && !on {
-            let f = things::flags(e);
-            let nf = things::prop_flags_after(f, &class, cls);
-            let kv = (nf != f).then(|| {
-                let mut kv = serde_json::Map::new();
-                kv.insert("spawnflags".into(), serde_json::Value::String(nf.to_string()));
-                kv
-            });
-            actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(cls.to_string()), kv });
+            if let Ok(plan) = things::model_kind_plan(e, info, phy, i) {
+                actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
+            }
         }
     }
-    if let Some(w) = [no_static.filter(|_| now == 0), no_phys.filter(|_| now == 1)].into_iter().flatten().next() {
+    if legacy_bad_static {
+        let msg = if !info.static_prop {
+            "Сейчас стоит как prop_static, но модель этого не поддерживает: в игре она встанет не в той позе."
+        } else {
+            "Сейчас стоит как prop_static, но модель сделана для физики: сборка её уберёт."
+        };
+        ui.colored_label(theme::ERROR, msg);
+        if conflict.is_none() && ui.small_button("Сделать неподвижной безопасно").clicked() {
+            if let Ok(plan) = things::model_kind_plan(e, info, phy, 0) {
+                actions.push(Action::Set { ids: None, model: None, skin: None, class: Some(plan.class), kv: plan.kv });
+            }
+        }
+    } else if let Some(w) = no_phys.filter(|_| now == 1) {
         ui.colored_label(theme::ERROR, w);
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
+    }
+    if now == 0 && things::is_still_override(e) && info.pose_preview == crate::model::PosePreview::Fallback {
+        ui.label(
+            egui::RichText::new("В редакторе показана исходная поза модели, а в игре она может встать в начальный кадр первой анимации (без движения).")
+                .size(12.0)
+                .color(WARN),
+        );
+    }
+    if things::has_nondefault_bodygroup(e) {
+        ui.label(
+            egui::RichText::new("У модели задана группа деталей (body/SetBodyGroup): она сохраняется для игры, но в редакторе показан вариант по умолчанию.")
+                .size(12.0)
+                .color(TEXT_DIM),
+        );
     }
     if now == 1 {
         physics_options(ui, actions, e);

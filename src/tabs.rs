@@ -1056,6 +1056,45 @@ pub fn execute(world: &mut World, req: TabsReq) -> Out {
 }
 
 #[cfg(test)]
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TabsTestGuard {
+    _lock: MutexGuard<'static, ()>,
+    pub(crate) dir: PathBuf,
+}
+
+#[cfg(test)]
+impl TabsTestGuard {
+    pub(crate) fn new(name: &str) -> Self {
+        let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("rh_tabs_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tabs_dir = dir.join("tabs");
+        std::fs::create_dir_all(&tabs_dir).unwrap();
+        *TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(tabs_dir);
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State { owner: Some(true), ..Default::default() });
+        Self { _lock: lock, dir }
+    }
+
+    pub(crate) fn set_tabs(&self, tabs: Vec<Tab>) {
+        with(|st| {
+            st.saved.tabs = tabs;
+            store(st);
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for TabsTestGuard {
+    fn drop(&mut self) {
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1137,34 +1176,6 @@ mod tests {
         let changed = doc::Doc::from_text(map.clone(), std::fs::read_to_string(&map).unwrap()).unwrap();
         assert!(matches!(crashcopy::load(&parked, &changed), crashcopy::Kept::Other { .. }));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    struct TabsTestGuard {
-        _lock: MutexGuard<'static, ()>,
-        dir: PathBuf,
-    }
-
-    impl TabsTestGuard {
-        fn new(name: &str) -> Self {
-            let lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let dir = std::env::temp_dir().join(format!("rh_tabs_{name}_{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            let tabs_dir = dir.join("tabs");
-            std::fs::create_dir_all(&tabs_dir).unwrap();
-            *TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(tabs_dir);
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State { owner: Some(true), ..Default::default() });
-            Self { _lock: lock, dir }
-        }
-    }
-
-    impl Drop for TabsTestGuard {
-        fn drop(&mut self) {
-            *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *TEST_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
     }
 
     fn vmf_with_marker(marker: &str) -> String {

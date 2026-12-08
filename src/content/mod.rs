@@ -839,18 +839,19 @@ pub fn watch() {
     shared().watched = Some(Instant::now());
 }
 
+fn path_key(p: &Path) -> String {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = p.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    let s = s.trim_start_matches("//?/").to_ascii_lowercase();
+    s.trim_end_matches('/').to_string()
+}
+
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    let norm = |p: &Path| {
-        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let s = p.to_string_lossy().replace('\\', "/");
-        #[cfg(windows)]
-        let s = s.trim_start_matches("//?/").to_ascii_lowercase();
-        s.trim_end_matches('/').to_string()
-    };
-    norm(a) == norm(b)
+    path_key(a) == path_key(b)
 }
 
 /// Lightweight snapshot of the active project's own `Kind::Material` entries for the material picker.
@@ -2716,6 +2717,10 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             let entries = shared().entries.clone();
             let extra_roots: Vec<PathBuf> = library::packs().into_iter().map(|p| p.dir).collect();
             let keep = keep_on_remove(&root, &extra_roots, &entries, &e);
+            if e.kind == Kind::Material {
+                let planned: BTreeSet<String> = e.files.iter().filter(|f| !keep.contains(*f)).cloned().collect();
+                check_project_material_unused_in_other_maps(world, &vfs, &root, &e, &planned)?;
+            }
             let mut removed_vtfs = Vec::new();
             for f in e.files.iter().filter(|f| !keep.contains(*f)) {
                 let p = root.join(f);
@@ -3107,6 +3112,186 @@ fn keep_on_remove(root: &Path, extra_roots: &[PathBuf], entries: &[Entry], remov
         }
     }
     keep
+}
+
+fn map_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "карта".into())
+}
+
+fn doc_uses_planned_material(vfs: &Vfs, doc: &crate::doc::Doc, e: &Entry, planned: &BTreeSet<String>) -> bool {
+    if planned.is_empty() {
+        return false;
+    }
+    let r = refs(doc);
+    if planned.contains(&e.rel) && r.materials.contains_key(&e.name) {
+        return true;
+    }
+    let mut needed = BTreeSet::new();
+    for m in r.materials.keys() {
+        if m.starts_with("tools/") || m.is_empty() {
+            continue;
+        }
+        if vfs.exists(&format!("materials/{m}.vmt")) {
+            material_files(vfs, m, &mut needed, 0);
+        }
+    }
+    for m in r.models.keys() {
+        if vfs.exists(m) {
+            model_files(vfs, m, &mut needed);
+        }
+    }
+    planned.iter().any(|f| needed.contains(f))
+}
+
+/// Read-only guard for `AssetsReq::Remove` on `Kind::Material`: refuses deletion before any filesystem mutation
+/// if any known local VMF sharing this exact project content folder (open/parked tabs, maps registered in the
+/// active project, or immediate `.vmf` siblings of the active map) still uses any planned-to-be-deleted file or
+/// cannot be read/parsed/verified.
+fn check_project_material_unused_in_other_maps(
+    world: &World,
+    vfs: &Vfs,
+    root: &Path,
+    e: &Entry,
+    planned: &BTreeSet<String>,
+) -> Result<(), String> {
+    if planned.is_empty() {
+        return Ok(());
+    }
+    let active_map = world.get_resource::<Editor>().map(|ed| ed.doc.path.clone());
+    let fallback_paths;
+    let app_paths = match world.get_resource::<crate::AppPaths>() {
+        Some(p) => &p.0,
+        None => {
+            fallback_paths = crate::scene::default_paths();
+            &fallback_paths
+        }
+    };
+
+    struct Candidate {
+        path: PathBuf,
+        parked: bool,
+        from_tab: bool,
+        from_sibling: bool,
+    }
+
+    let mut candidates: BTreeMap<String, Candidate> = BTreeMap::new();
+    let mut register = |path: PathBuf, parked: bool, from_tab: bool, from_sibling: bool| {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        if active_map.as_deref().is_some_and(|cur| same_path(cur, &path)) {
+            return;
+        }
+        let key = path_key(&path);
+        candidates
+            .entry(key)
+            .and_modify(|c| {
+                c.parked |= parked;
+                c.from_tab |= from_tab;
+                c.from_sibling |= from_sibling;
+            })
+            .or_insert(Candidate { path, parked, from_tab, from_sibling });
+    };
+
+    for tab in crate::tabs::list() {
+        if tab.shared_map.is_some() || crate::collab::client::is_server_cache_path(&tab.path) {
+            continue;
+        }
+        register(tab.path, tab.parked, true, false);
+    }
+
+    let located_proj = world
+        .get_resource::<ProjectState>()
+        .and_then(|p| p.cur.clone())
+        .or_else(|| {
+            active_map
+                .as_deref()
+                .map(|m| crate::app::project::locate(app_paths, m))
+                .filter(|l| same_path(&l.content_dir(), root))
+        });
+    if let Some(proj) = &located_proj {
+        for key in proj.proj.maps.keys() {
+            if key.trim().is_empty() {
+                continue;
+            }
+            register(proj.abs(key), false, false, false);
+        }
+    }
+
+    if let Some(dir) = active_map.as_deref().and_then(Path::parent).filter(|d| !d.as_os_str().is_empty()) {
+        if dir.is_dir() {
+            match std::fs::read_dir(dir) {
+                Ok(rd) => {
+                    for item in rd {
+                        match item {
+                            Ok(ent) => {
+                                let p = ent.path();
+                                if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vmf")) {
+                                    register(p, false, false, true);
+                                }
+                            }
+                            Err(err) => {
+                                crate::wlog!("ресурсы: не удалось прочитать папку карты {}: {err}", dir.display());
+                                return Err("Не удалось проверить соседние карты проекта — удаление отменено".into());
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    crate::wlog!("ресурсы: не удалось прочитать папку карты {}: {err}", dir.display());
+                    return Err("Не удалось проверить соседние карты проекта — удаление отменено".into());
+                }
+            }
+        }
+    }
+
+    for cand in candidates.values() {
+        let cand_root = crate::app::project::locate(app_paths, &cand.path).content_dir();
+        if !same_path(&cand_root, root) {
+            continue;
+        }
+        let name = map_display_name(&cand.path);
+        let text = match std::fs::read_to_string(&cand.path) {
+            Ok(t) => t,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !cand.from_tab && !cand.parked && !cand.from_sibling => {
+                continue;
+            }
+            Err(err) => {
+                crate::wlog!("ресурсы: не удалось прочитать карту {}: {err}", cand.path.display());
+                return Err(format!("Не удалось проверить карту «{name}» — удаление отменено"));
+            }
+        };
+        let base_doc = match crate::doc::Doc::from_text(cand.path.clone(), text) {
+            Ok(d) => d,
+            Err(err) => {
+                crate::wlog!("ресурсы: не удалось разобрать карту {}: {err}", cand.path.display());
+                return Err(format!("Не удалось проверить карту «{name}» — удаление отменено"));
+            }
+        };
+        if doc_uses_planned_material(vfs, &base_doc, e, planned) {
+            return Err(format!("Материал используется в карте «{name}». Сначала уберите его оттуда"));
+        }
+        if cand.parked {
+            let parked_path = crate::tabs::parked_file(&cand.path);
+            match crate::crashcopy::load(&parked_path, &base_doc) {
+                crate::crashcopy::Kept::Same(parked_doc, _) => {
+                    if doc_uses_planned_material(vfs, &parked_doc, e, planned) {
+                        return Err(format!(
+                            "Материал используется в карте «{name}» (в несохранённых правках вкладки). Сначала уберите его оттуда"
+                        ));
+                    }
+                }
+                crate::crashcopy::Kept::Other { .. } | crate::crashcopy::Kept::Unreadable => {
+                    crate::wlog!("ресурсы: не удалось проверить отложенные правки карты {}", cand.path.display());
+                    return Err(format!("Не удалось проверить отложенные правки карты «{name}» — удаление отменено"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3640,6 +3825,423 @@ mod tests {
             s.usage.key = None;
         }
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn vmf_with_face(material: &str) -> String {
+        format!(
+            "versioninfo\n{{\n}}\nworld\n{{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\nsolid\n{{\n\"id\" \"5\"\nside\n{{\n\"id\" \"6\"\n\"plane\" \"(0 64 64) (128 64 64) (128 0 64)\"\n\"material\" \"{material}\"\n\"uaxis\" \"[1 0 0 0] 0.25\"\n\"vaxis\" \"[0 -1 0 0] 0.25\"\n}}\n}}\n}}\n"
+        )
+    }
+
+    fn vmf_with_slot(material: &str) -> String {
+        format!(
+            "versioninfo\n{{\n}}\nworld\n{{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\n}}\nentity\n{{\n\"id\" \"10\"\n\"classname\" \"prop_static\"\n\"model\" \"models/props/crate.mdl\"\n\"rh_mat0\" \"models/props/crate>{material}\"\n}}\n"
+        )
+    }
+
+    fn isolated_app_paths(dir: &Path) -> crate::AppPaths {
+        crate::AppPaths(crate::scene::Paths {
+            wf: dir.join("wf"),
+            vmf: dir.join("wf/edit/none.vmf"),
+            mount_cfg: dir.join("wf/mount.cfg"),
+            gmod: dir.join("gmod"),
+            python: PathBuf::from("python"),
+            edits_py: dir.join("wf/edits.py"),
+            edit_dir: dir.join("wf/edit"),
+            map_name: "none".into(),
+            shots_json: dir.join("wf/shots.json"),
+        })
+    }
+
+    fn make_remove_world(dir: &Path, active_vmf: &Path, content_root: &Path) -> World {
+        let app_paths = isolated_app_paths(dir);
+        let located = crate::app::project::locate(&app_paths.0, active_vmf);
+        let vfs = std::sync::Arc::new(Vfs::build(&[]));
+        vfs.set_project(Some(content_root.to_path_buf()));
+        vfs.set_library(library::mounted());
+
+        let text = std::fs::read_to_string(active_vmf).unwrap();
+        let doc = crate::doc::Doc::from_text(active_vmf.to_path_buf(), text).unwrap();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mats = Assets::<crate::render::WfMaterial>::default();
+        let lib = crate::assets::Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats);
+        world.insert_resource(images);
+        world.insert_resource(meshes);
+        world.insert_resource(mats);
+        world.insert_resource(lib);
+        world.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 1,
+            saved_revision: 1,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        world.insert_resource(ProjectState {
+            cur: Some(located.clone()),
+            shared: Mutex::new(Some(located)),
+            ..Default::default()
+        });
+        world.insert_resource(app_paths);
+        world.insert_resource(crate::ui::UiState::new_for_test());
+        world.init_resource::<crate::paint::Palette>();
+        world.init_resource::<crate::faces::FaceUi>();
+        world.init_resource::<crate::faces::FaceSel>();
+        world.init_resource::<crate::faces::FaceView>();
+        world.insert_resource(Actions::new(std::time::Duration::ZERO));
+
+        {
+            let mut s = shared();
+            s.root = Some(content_root.to_path_buf());
+            s.entries = group(&vfs.project_files());
+            s.usage.key = None;
+        }
+        world
+    }
+
+    fn clear_shared_state() {
+        let mut s = shared();
+        s.root = None;
+        s.entries.clear();
+        s.usage.key = None;
+    }
+
+    fn assert_no_abs_path(err: &str, dir: &Path) {
+        let d1 = dir.display().to_string();
+        let d2 = d1.replace('\\', "/");
+        assert!(!err.contains(&d1) && !err.contains(&d2), "error leaked absolute path: {err}");
+        assert!(!err.contains(":\\") && !err.contains(":/"), "error leaked drive path: {err}");
+    }
+
+    #[test]
+    fn project_material_remove_blocks_closed_same_root_sibling_and_registered_map() {
+        let d = std::env::temp_dir().join(format!("rh_mat_rem_sibling_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _lib_guard = library::test_hold_root(d.join("lib"));
+        let _tabs_guard = crate::tabs::TabsTestGuard::new("mat_rem_sibling");
+
+        let proj_dir = d.join("proj");
+        let content_dir = proj_dir.join("content");
+        let sub_dir = proj_dir.join("sub");
+        std::fs::create_dir_all(content_dir.join("materials/qbdel")).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let proj = crate::app::project::Project {
+            name: "SiblingProj".into(),
+            maps: BTreeMap::from([("sub/registered_map.vmf".into(), Default::default())]),
+            ..Default::default()
+        };
+        std::fs::write(proj_dir.join("project.rhproj"), serde_json::to_string_pretty(&proj).unwrap()).unwrap();
+
+        let working = proj_dir.join("working_map.vmf");
+        let closed_sibling = proj_dir.join("old_archived_map.vmf");
+        let registered = sub_dir.join("registered_map.vmf");
+        std::fs::write(&working, vmf_with_face("dev/dev_measuregeneric01")).unwrap();
+        std::fs::write(
+            &closed_sibling,
+            "versioninfo\n{\n}\nworld\n{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\nsolid\n{\n\"id\" \"5\"\nside\n{\n\"id\" \"6\"\n\"plane\" \"(0 64 64) (128 64 64) (128 0 64)\"\n\"material\" \"qbdel/project_remove_plain\"\n\"uaxis\" \"[1 0 0 0] 0.25\"\n\"vaxis\" \"[0 -1 0 0] 0.25\"\n}\nside\n{\n\"id\" \"7\"\n\"plane\" \"(0 0 0) (128 0 0) (128 64 0)\"\n\"material\" \"qbdel/used_by_sibling\"\n\"uaxis\" \"[1 0 0 0] 0.25\"\n\"vaxis\" \"[0 -1 0 0] 0.25\"\n}\n}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(&registered, vmf_with_slot("qbdel/slot_only")).unwrap();
+
+        let write_mat = |name: &str, tex: &str| {
+            std::fs::write(
+                content_dir.join(format!("materials/{name}.vmt")),
+                format!("\"LightmappedGeneric\" {{ \"$basetexture\" \"{tex}\" }}"),
+            )
+            .unwrap();
+        };
+        write_mat("qbdel/project_remove_plain", "qbdel/project_remove_plain");
+        std::fs::write(content_dir.join("materials/qbdel/project_remove_plain.vtf"), b"plain_vtf").unwrap();
+        write_mat("qbdel/slot_only", "qbdel/slot_only");
+        std::fs::write(content_dir.join("materials/qbdel/slot_only.vtf"), b"slot_vtf").unwrap();
+        write_mat("qbdel/used_by_sibling", "qbdel/shared");
+        write_mat("qbdel/shared_tex_unused", "qbdel/shared");
+        std::fs::write(content_dir.join("materials/qbdel/shared.vtf"), b"shared_vtf").unwrap();
+        write_mat("qbdel/truly_unused", "qbdel/truly_unused");
+        std::fs::write(content_dir.join("materials/qbdel/truly_unused.vtf"), b"unused_vtf").unwrap();
+
+        let mut world = make_remove_world(&d, &working, &content_dir);
+
+        // Closed same-root sibling face reference blocks removal before deleting anything.
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/project_remove_plain.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("old_archived_map.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/project_remove_plain.vmt").is_file());
+        assert!(content_dir.join("materials/qbdel/project_remove_plain.vtf").is_file());
+
+        // Registered same-root map (in subdirectory via proj.maps) model-slot reference blocks removal.
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/slot_only.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("registered_map.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/slot_only.vmt").is_file());
+        assert!(content_dir.join("materials/qbdel/slot_only.vtf").is_file());
+
+        // Unused material sharing a VTF with a sibling-used material is allowed; keep_on_remove retains shared.vtf.
+        execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/shared_tex_unused.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap();
+        assert!(!content_dir.join("materials/qbdel/shared_tex_unused.vmt").exists());
+        assert_eq!(std::fs::read(content_dir.join("materials/qbdel/shared.vtf")).unwrap(), b"shared_vtf");
+
+        // Truly unused material deletes cleanly along with its unshared VTF.
+        execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/truly_unused.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap();
+        assert!(!content_dir.join("materials/qbdel/truly_unused.vmt").exists());
+        assert!(!content_dir.join("materials/qbdel/truly_unused.vtf").exists());
+
+        clear_shared_state();
+        drop(_tabs_guard);
+        drop(_lib_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn project_material_remove_checks_parked_tabs_and_refuses_unverifiable_parked() {
+        let d = std::env::temp_dir().join(format!("rh_mat_rem_parked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _lib_guard = library::test_hold_root(d.join("lib"));
+        let tabs_guard = crate::tabs::TabsTestGuard::new("mat_rem_parked");
+
+        let proj_dir = d.join("proj");
+        let content_dir = proj_dir.join("content");
+        let other_sub = proj_dir.join("other_sub");
+        std::fs::create_dir_all(content_dir.join("materials/qbdel")).unwrap();
+        std::fs::create_dir_all(&other_sub).unwrap();
+        std::fs::write(proj_dir.join("project.rhproj"), serde_json::to_string_pretty(&crate::app::project::Project::default()).unwrap()).unwrap();
+
+        let working = proj_dir.join("working_map.vmf");
+        let parked_adds = other_sub.join("parked_adds.vmf");
+        let parked_removes = other_sub.join("parked_removes.vmf");
+        let parked_stale = other_sub.join("parked_stale.vmf");
+
+        std::fs::write(&working, vmf_with_face("dev/dev_measuregeneric01")).unwrap();
+        std::fs::write(&parked_adds, vmf_with_face("dev/dev_measuregeneric01")).unwrap();
+        std::fs::write(&parked_removes, vmf_with_face("qbdel/saved_only")).unwrap();
+        std::fs::write(&parked_stale, vmf_with_face("dev/dev_measuregeneric01")).unwrap();
+
+        let park_with_material = |map: &Path, old_mat: &str, new_mat: &str| {
+            let text = std::fs::read_to_string(map).unwrap();
+            let mut doc = crate::doc::Doc::from_text(map.to_path_buf(), text).unwrap();
+            doc.disk = crate::doc::stamp(map);
+            let old_solid = doc.solid(5).unwrap().to_string();
+            assert!(old_solid.contains(old_mat), "{old_solid}");
+            let updated = old_solid.replace(old_mat, new_mat);
+            doc.put_solid(5, Some(updated)).unwrap();
+            crate::crashcopy::park(&doc, &crate::tabs::parked_file(map)).unwrap();
+        };
+
+        park_with_material(&parked_adds, "dev/dev_measuregeneric01", "qbdel/parked_only");
+        park_with_material(&parked_removes, "qbdel/saved_only", "dev/dev_measuregeneric01");
+        park_with_material(&parked_stale, "dev/dev_measuregeneric01", "dev/dev_measuregeneric02");
+
+        for m in ["qbdel/parked_only", "qbdel/saved_only", "qbdel/unused_mat"] {
+            std::fs::write(content_dir.join(format!("materials/{m}.vmt")), format!("\"LightmappedGeneric\" {{ \"$basetexture\" \"{m}\" }}")).unwrap();
+            std::fs::write(content_dir.join(format!("materials/{m}.vtf")), b"vtf").unwrap();
+        }
+
+        tabs_guard.set_tabs(vec![
+            crate::tabs::Tab { path: working.clone(), parked: false, ..Default::default() },
+            crate::tabs::Tab { path: parked_adds.clone(), parked: true, ..Default::default() },
+            crate::tabs::Tab { path: parked_removes.clone(), parked: true, ..Default::default() },
+            crate::tabs::Tab { path: parked_stale.clone(), parked: true, ..Default::default() },
+        ]);
+
+        let mut world = make_remove_world(&d, &working, &content_dir);
+
+        // Parked snapshot adds material usage that is not yet saved on disk -> blocked.
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/parked_only.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("parked_adds.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/parked_only.vmt").is_file());
+
+        // Saved file uses material even though parked snapshot removed it -> still blocked (unsaved work can be discarded).
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/saved_only.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("parked_removes.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/saved_only.vmt").is_file());
+
+        // Base map changed on disk -> parked snapshot becomes Kept::Other -> unverifiable refusal.
+        std::fs::write(&parked_stale, vmf_with_face("dev/dev_measuregeneric03")).unwrap();
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/unused_mat.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("parked_stale.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/unused_mat.vmt").is_file());
+
+        // Corrupt parked file (invalid UTF-8) -> Kept::Unreadable -> unverifiable refusal.
+        std::fs::write(crate::tabs::parked_file(&parked_stale), [0xffu8, 0xfe, 0x00]).unwrap();
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/unused_mat.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("parked_stale.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_dir.join("materials/qbdel/unused_mat.vmt").is_file());
+
+        // Re-park cleanly against current disk state (neither saved nor parked uses unused_mat) -> deletion succeeds.
+        park_with_material(&parked_stale, "dev/dev_measuregeneric03", "dev/dev_measuregeneric02");
+        execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/unused_mat.vmt".into(), root: Some(content_dir.clone()) },
+        )
+        .unwrap();
+        assert!(!content_dir.join("materials/qbdel/unused_mat.vmt").exists());
+        assert!(!content_dir.join("materials/qbdel/unused_mat.vtf").exists());
+
+        clear_shared_state();
+        drop(tabs_guard);
+        drop(_lib_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn project_material_remove_ignores_different_project_root_and_refuses_unreadable_same_root() {
+        let d = std::env::temp_dir().join(format!("rh_mat_rem_roots_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let _lib_guard = library::test_hold_root(d.join("lib"));
+        let tabs_guard = crate::tabs::TabsTestGuard::new("mat_rem_roots");
+
+        let proj_a = d.join("proj_a");
+        let content_a = proj_a.join("content");
+        let sub_same = proj_a.join("sub_same");
+        let sub_other = proj_a.join("sub_other");
+        let proj_b = d.join("proj_b");
+        std::fs::create_dir_all(content_a.join("materials/qbdel")).unwrap();
+        std::fs::create_dir_all(&sub_same).unwrap();
+        std::fs::create_dir_all(&sub_other).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let proj_a_cfg = crate::app::project::Project {
+            name: "ProjA".into(),
+            maps: BTreeMap::from([
+                ("sub_other/other_root_map.vmf".into(), Default::default()),
+                ("sub_same/official_bad.vmf".into(), Default::default()),
+                ("ghost_deleted.vmf".into(), Default::default()),
+            ]),
+            ..Default::default()
+        };
+        std::fs::write(proj_a.join("project.rhproj"), serde_json::to_string_pretty(&proj_a_cfg).unwrap()).unwrap();
+        std::fs::write(sub_other.join("sub.rhproj"), serde_json::to_string_pretty(&crate::app::project::Project::default()).unwrap()).unwrap();
+        std::fs::write(proj_b.join("project.rhproj"), serde_json::to_string_pretty(&crate::app::project::Project::default()).unwrap()).unwrap();
+
+        let working = proj_a.join("working_map.vmf");
+        let foreign_tab = proj_b.join("foreign_map.vmf");
+        let sub_other_map = sub_other.join("other_root_map.vmf");
+        let official_bad = sub_same.join("official_bad.vmf");
+
+        std::fs::write(&working, vmf_with_face("dev/dev_measuregeneric01")).unwrap();
+        // Foreign maps reference the same material name AND foreign_tab even has a corrupt parked copy,
+        // but both resolve to different content roots and must not block ProjA.
+        std::fs::write(&foreign_tab, vmf_with_face("qbdel/shared_name")).unwrap();
+        std::fs::write(crate::tabs::parked_file(&foreign_tab), "corrupt parked foreign").unwrap();
+        std::fs::write(&sub_other_map, vmf_with_face("qbdel/shared_name")).unwrap();
+
+        for m in ["qbdel/shared_name", "qbdel/kept_on_err"] {
+            std::fs::write(content_a.join(format!("materials/{m}.vmt")), format!("\"LightmappedGeneric\" {{ \"$basetexture\" \"{m}\" }}")).unwrap();
+            std::fs::write(content_a.join(format!("materials/{m}.vtf")), b"vtf").unwrap();
+        }
+
+        tabs_guard.set_tabs(vec![
+            crate::tabs::Tab { path: working.clone(), parked: false, ..Default::default() },
+            crate::tabs::Tab { path: foreign_tab.clone(), parked: true, ..Default::default() },
+        ]);
+
+        let mut world = make_remove_world(&d, &working, &content_a);
+
+        // Different project roots (open/parked foreign tab and nested .rhproj in proj.maps) + stale deleted proj.maps key do not block.
+        execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/shared_name.vmt".into(), root: Some(content_a.clone()) },
+        )
+        .unwrap();
+        assert!(!content_a.join("materials/qbdel/shared_name.vmt").exists());
+        assert!(!content_a.join("materials/qbdel/shared_name.vtf").exists());
+
+        // Unparseable same-root immediate sibling refuses deletion read-only.
+        let broken_sibling = proj_a.join("broken_sibling.vmf");
+        std::fs::write(&broken_sibling, "world\n{\n\t\"id\" \"1\"\n").unwrap();
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/kept_on_err.vmt".into(), root: Some(content_a.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("broken_sibling.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_a.join("materials/qbdel/kept_on_err.vmt").is_file());
+        assert!(content_a.join("materials/qbdel/kept_on_err.vtf").is_file());
+
+        // Unreadable (invalid UTF-8) same-root immediate sibling refuses deletion read-only.
+        std::fs::write(&broken_sibling, [0xffu8, 0xfe, 0x00]).unwrap();
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/kept_on_err.vmt".into(), root: Some(content_a.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("broken_sibling.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_a.join("materials/qbdel/kept_on_err.vmt").is_file());
+        std::fs::remove_file(&broken_sibling).unwrap();
+
+        // Corrupt official same-root map known only via project.proj.maps refuses deletion read-only.
+        std::fs::write(&official_bad, "not a vmf at all").unwrap();
+        let err = execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/kept_on_err.vmt".into(), root: Some(content_a.clone()) },
+        )
+        .unwrap_err();
+        assert!(err.contains("official_bad.vmf"), "{err}");
+        assert_no_abs_path(&err, &d);
+        assert!(content_a.join("materials/qbdel/kept_on_err.vmt").is_file());
+
+        // Once the unreadable same-root map is removed, unused material deletes cleanly.
+        std::fs::remove_file(&official_bad).unwrap();
+        execute(
+            &mut world,
+            AssetsReq::Remove { rel: "materials/qbdel/kept_on_err.vmt".into(), root: Some(content_a.clone()) },
+        )
+        .unwrap();
+        assert!(!content_a.join("materials/qbdel/kept_on_err.vmt").exists());
+        assert!(!content_a.join("materials/qbdel/kept_on_err.vtf").exists());
+
+        clear_shared_state();
+        drop(tabs_guard);
+        drop(_lib_guard);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -715,7 +715,8 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
         .spawn(move || {
             let t0 = Instant::now();
             let r = (|| -> Result<HoleTest, String> {
-                let (text, _) = seal_under(&source, strip_still_marker(&crate::shape::strip_records(&text)))?;
+                let text = stage_still_props(&source, crate::shape::strip_records(&text))?;
+                let (text, _) = seal_under(&source, text)?;
                 setup.scaled_static_props = has_scaled_static_prop(&text);
                 let requested_v11 = setup.scaled_static_props && is_pp(&setup.tools[0]);
                 let base = work.join(&setup.name);
@@ -2443,31 +2444,48 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
     Ok(json!({"started": true, "mode": mode, "plain": true, "install": install, "launch": launch, "area": cut}))
 }
 
-/// Removes editor-only `rh_still` keyvalue lines from staged VMF text before compilers run,
-/// preserving all runtime keys and line endings.
-fn strip_still_marker(text: &str) -> String {
+/// Sandbox per-entity physgun policy key (`GM:EntityKeyValue` checks exact lowercase `"gmod_allowphysgun"`).
+const GMOD_ALLOWPHYSGUN_KEY: &str = "gmod_allowphysgun";
+
+/// Prepares staged VMF text for stationary fallback props before compilers run:
+/// - Fast no-marker path skips parsing when `rh_still` does not appear.
+/// - For staged point entities carrying `rh_still` (case-insensitive):
+///   - Valid `things::is_still_override` rows receive a single exact lowercase
+///     `gmod_allowphysgun` = `"0"` (removing any prior casing/duplicate aliases) and have
+///     `rh_still` stripped.
+///   - Invalid, stale, or conflicted rows carrying `rh_still` only have `rh_still` stripped
+///     without adding or modifying `gmod_allowphysgun`.
+/// - All other entities, comments, connections, `editor` subblocks, and `gmod_allowtools`
+///   remain untouched.
+fn stage_still_props(path: &Path, text: String) -> Result<String, String> {
     let key = crate::things::STILL_KEY.as_bytes();
     if !text.as_bytes().windows(key.len()).any(|w| w.eq_ignore_ascii_case(key)) {
-        return text.to_string();
+        return Ok(text);
     }
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        let is_still = trimmed.strip_prefix('"').and_then(|rest| {
-            let (k, tail) = rest.split_once('"')?;
-            if !k.eq_ignore_ascii_case(crate::things::STILL_KEY) {
+    let mut doc = crate::doc::Doc::from_text(path.to_path_buf(), text)?;
+    let updates: Vec<(u64, crate::doc::Ent)> = doc
+        .points()
+        .filter_map(|(id, ent)| {
+            if !ent.kv.iter().any(|(k, _)| k.eq_ignore_ascii_case(crate::things::STILL_KEY)) {
                 return None;
             }
-            let tail = tail.trim_start().strip_prefix('"')?;
-            let (_, after) = tail.split_once('"')?;
-            let after = after.trim();
-            Some(after.is_empty() || after.starts_with("//"))
-        }) == Some(true);
-        if !is_still {
-            out.push_str(line);
-        }
+            let still_override = crate::things::is_still_override(ent);
+            let mut next = ent.clone();
+            next.remove(crate::things::STILL_KEY);
+            if still_override {
+                next.remove(GMOD_ALLOWPHYSGUN_KEY);
+                next.set(GMOD_ALLOWPHYSGUN_KEY, "0");
+            }
+            Some((id, next))
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(doc.source().to_string());
     }
-    out
+    for (id, ent) in updates {
+        doc.put(id, Some(ent))?;
+    }
+    Ok(doc.render())
 }
 
 /// The copy of the map the compilers get: the floor lowered under dug ground, the area cut out. `None` when the
@@ -2478,7 +2496,8 @@ fn prepare(st: &Arc<Mutex<JobState>>, source: &Path, text: String, area: Option<
     if cancelled() {
         return Ok(None);
     }
-    let (text, lowered) = seal_under(source, strip_still_marker(&crate::shape::strip_records(&text)))?;
+    let text = stage_still_props(source, crate::shape::strip_records(&text))?;
+    let (text, lowered) = seal_under(source, text)?;
     let mut text = crate::build::with_light_covers(source, text)?;
     if lowered != Under::Fine {
         crate::wlog!("дно карты для сборки: {lowered:?}");
@@ -5127,27 +5146,214 @@ mod tests {
     }
 
     #[test]
-    fn strip_still_marker_removes_only_editor_marker_and_keeps_runtime_keys() {
+    fn stage_still_props_applies_sandbox_physgun_lock_only_to_valid_marked_fallbacks() {
         let vmf = "world\r\n{\r\n\t\"id\" \"1\"\r\n\t\"classname\" \"worldspawn\"\r\n}\r\n\
+// \"rh_still\" \"1\" comment outside entities must stay verbatim\r\n\
 entity\r\n{\r\n\t\"id\" \"2\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
 \t\"model\" \"models/props/barrel.mdl\"\r\n\t\"origin\" \"10 20 30\"\r\n\t\"angles\" \"0 90 0\"\r\n\
-\t\"modelscale\" \"1.25\"\r\n\t\"skin\" \"1\"\r\n\t\"body\" \"2\"\r\n\t\"SetBodyGroup\" \"1\"\r\n\t\"solid\" \"6\"\r\n\
+\t\"modelscale\" \"1.25\"\r\n\t\"skin\" \"1\"\r\n\t\"body\" \"2\"\r\n\t\"SetBodyGroup\" \"1\"\r\n\
+\t\"solid\" \"6\"\r\n\t\"disableshadows\" \"0\"\r\n\t\"rh_mat0\" \"barrel>brick/wall\"\r\n\
+\t\"spawnflags\" \"16\"\r\n\t\"RandomAnimation\" \"0\"\r\n\t\"rh_still\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"3\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/chair.mdl\"\r\n\t\"origin\" \"40 50 60\"\r\n\
+\t\"gmod_allowphysgun\" \"1\"\r\n\t\"gmod_allowtools\" \"weld color\"\r\n\
 \t\"RandomAnimation\" \"0\"\r\n\t\"rh_still\" \"1\"\r\n}\r\n\
-entity\r\n{\r\n\t\"id\" \"3\"\r\n\t\"classname\" \"info_target\"\r\n\t\"targetname\" \"rh_still\"\r\n\t\"RH_STILL\" \"1\" // note\r\n}\r\n";
-        let out = strip_still_marker(vmf);
-        assert!(!out.contains("\"rh_still\" \"1\""));
-        assert!(!out.contains("\"RH_STILL\" \"1\""));
-        assert!(out.contains("\"classname\" \"prop_dynamic_override\""));
-        assert!(out.contains("\"origin\" \"10 20 30\""));
-        assert!(out.contains("\"angles\" \"0 90 0\""));
-        assert!(out.contains("\"modelscale\" \"1.25\""));
-        assert!(out.contains("\"skin\" \"1\""));
-        assert!(out.contains("\"body\" \"2\""));
-        assert!(out.contains("\"SetBodyGroup\" \"1\""));
-        assert!(out.contains("\"solid\" \"6\""));
-        assert!(!out.contains("\"DefaultAnim\""));
-        assert!(out.contains("\"RandomAnimation\" \"0\""));
-        assert!(out.contains("\"targetname\" \"rh_still\""));
-        assert_eq!(strip_still_marker("entity\n{\n\t\"id\" \"1\"\n}\n"), "entity\n{\n\t\"id\" \"1\"\n}\n");
+entity\r\n{\r\n\t\"id\" \"4\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/table.mdl\"\r\n\t\"origin\" \"70 80 90\"\r\n\
+\t\"Gmod_AllowPhysgun\" \"1\"\r\n\t\"GMOD_ALLOWPHYSGUN\" \"1\"\r\n\t\"gmod_allowphysgun\" \"1\"\r\n\
+\t\"RandomAnimation\" \"0\"\r\n\t\"RH_STILL\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"5\"\r\n\t\"classname\" \"prop_dynamic\"\r\n\
+\t\"model\" \"models/props/fan.mdl\"\r\n\t\"origin\" \"100 0 0\"\r\n\
+\t\"Gmod_AllowPhysgun\" \"1\"\r\n\t\"gmod_allowtools\" \"axis\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"6\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/crate.mdl\"\r\n\t\"origin\" \"120 0 0\"\r\n\
+\t\"Gmod_AllowPhysgun\" \"1\"\r\n\t\"GMOD_ALLOWPHYSGUN\" \"1\"\r\n\
+\teditor\r\n\t{\r\n\t\t\"rh_still\" \"1\"\r\n\t}\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"7\"\r\n\t\"classname\" \"prop_physics\"\r\n\
+\t\"model\" \"models/props/box.mdl\"\r\n\t\"origin\" \"140 0 0\"\r\n\t\"gmod_allowphysgun\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"8\"\r\n\t\"classname\" \"prop_door_rotating\"\r\n\
+\t\"model\" \"models/props/door.mdl\"\r\n\t\"origin\" \"160 0 0\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"9\"\r\n\t\"classname\" \"prop_static\"\r\n\
+\t\"model\" \"models/props/rock.mdl\"\r\n\t\"origin\" \"180 0 0\"\r\n\t\"uniformscale\" \"1.5\"\r\n\t\"disableshadows\" \"0\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"10\"\r\n\t\"classname\" \"prop_static\"\r\n\
+\t\"model\" \"models/props/post.mdl\"\r\n\t\"origin\" \"200 0 0\"\r\n\t\"rh_still\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"11\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/flag.mdl\"\r\n\t\"origin\" \"220 0 0\"\r\n\
+\t\"DefaultAnim\" \"idle\"\r\n\t\"gmod_allowphysgun\" \"1\"\r\n\t\"rh_still\" \"1\"\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"12\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/lever.mdl\"\r\n\t\"origin\" \"240 0 0\"\r\n\t\"rh_still\" \"1\"\r\n\
+\tconnections\r\n\t{\r\n\t\t\"OnBreak\" \"relay,Trigger,rh_still,0,-1\"\r\n\t}\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"13\"\r\n\t\"classname\" \"info_target\"\r\n\
+\t\"targetname\" \"rh_still\"\r\n\t\"RH_STILL\" \"1\" // note\r\n}\r\n\
+entity\r\n{\r\n\t\"id\" \"14\"\r\n\t\"classname\" \"prop_dynamic_override\"\r\n\
+\t\"model\" \"models/props/sign.mdl\"\r\n\t\"origin\" \"260 0 0\"\r\n\t\"rh_still\" \"0\"\r\n}\r\n";
+
+        let out = stage_still_props(Path::new("m.vmf"), vmf.to_string()).unwrap();
+        assert!(out.contains("// \"rh_still\" \"1\" comment outside entities must stay verbatim"));
+
+        let doc = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), out).unwrap();
+        let physgun_entries = |id: u64| -> Vec<(String, String)> {
+            doc.get(id)
+                .unwrap()
+                .kv
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(GMOD_ALLOWPHYSGUN_KEY))
+                .cloned()
+                .collect()
+        };
+
+        // 2: Legacy already-marked VMF gets exact lowercase lock, marker stripped, runtime keys intact, no gmod_allowtools generated.
+        let e2 = doc.get(2).unwrap();
+        assert_eq!(e2.class(), "prop_dynamic_override");
+        assert_eq!(e2.get(crate::things::STILL_KEY), None);
+        assert_eq!(physgun_entries(2), vec![(GMOD_ALLOWPHYSGUN_KEY.to_string(), "0".to_string())]);
+        assert_eq!(e2.get("gmod_allowtools"), None);
+        assert_eq!(e2.get("origin"), Some("10 20 30"));
+        assert_eq!(e2.get("angles"), Some("0 90 0"));
+        assert_eq!(e2.get("modelscale"), Some("1.25"));
+        assert_eq!(e2.get("skin"), Some("1"));
+        assert_eq!(e2.get("body"), Some("2"));
+        assert_eq!(e2.get("SetBodyGroup"), Some("1"));
+        assert_eq!(e2.get("solid"), Some("6"));
+        assert_eq!(e2.get("disableshadows"), Some("0"));
+        assert_eq!(e2.get("rh_mat0"), Some("barrel>brick/wall"));
+        assert_eq!(e2.get("spawnflags"), Some("16"));
+        assert_eq!(e2.get("RandomAnimation"), Some("0"));
+        assert_eq!(e2.get("DefaultAnim"), None);
+
+        // 3: Active marked point with authored gmod_allowphysgun=1 + gmod_allowtools whitelist.
+        let e3 = doc.get(3).unwrap();
+        assert_eq!(e3.class(), "prop_dynamic_override");
+        assert_eq!(e3.get(crate::things::STILL_KEY), None);
+        assert_eq!(physgun_entries(3), vec![(GMOD_ALLOWPHYSGUN_KEY.to_string(), "0".to_string())]);
+        assert_eq!(e3.get("gmod_allowtools"), Some("weld color"));
+
+        // 4: Case-insensitive duplicate physical keys collapsed to a single exact lowercase key=0.
+        let e4 = doc.get(4).unwrap();
+        assert_eq!(e4.get(crate::things::STILL_KEY), None);
+        assert_eq!(physgun_entries(4), vec![(GMOD_ALLOWPHYSGUN_KEY.to_string(), "0".to_string())]);
+
+        // 5: Untouched ordinary prop_dynamic control.
+        let e5 = doc.get(5).unwrap();
+        assert_eq!(e5.class(), "prop_dynamic");
+        assert_eq!(physgun_entries(5), vec![("Gmod_AllowPhysgun".to_string(), "1".to_string())]);
+        assert_eq!(e5.get("gmod_allowtools"), Some("axis"));
+
+        // 6: Untouched unmarked prop_dynamic_override keeps case-insensitive duplicates and editor subblock.
+        let e6 = doc.get(6).unwrap();
+        assert_eq!(e6.class(), "prop_dynamic_override");
+        assert_eq!(
+            physgun_entries(6),
+            vec![
+                ("Gmod_AllowPhysgun".to_string(), "1".to_string()),
+                ("GMOD_ALLOWPHYSGUN".to_string(), "1".to_string()),
+            ]
+        );
+        assert!(e6.subs.contains("\"rh_still\" \"1\""));
+
+        // 7 & 8: Physics and door props untouched.
+        let e7 = doc.get(7).unwrap();
+        assert_eq!(e7.class(), "prop_physics");
+        assert_eq!(physgun_entries(7), vec![(GMOD_ALLOWPHYSGUN_KEY.to_string(), "1".to_string())]);
+        let e8 = doc.get(8).unwrap();
+        assert_eq!(e8.class(), "prop_door_rotating");
+        assert!(physgun_entries(8).is_empty());
+
+        // 9 & 10: Native prop_static unchanged; stale marker on prop_static stripped without lock.
+        let e9 = doc.get(9).unwrap();
+        assert_eq!(e9.class(), "prop_static");
+        assert_eq!(e9.get("uniformscale"), Some("1.5"));
+        assert_eq!(e9.get("disableshadows"), Some("0"));
+        assert!(physgun_entries(9).is_empty());
+        let e10 = doc.get(10).unwrap();
+        assert_eq!(e10.class(), "prop_static");
+        assert_eq!(e10.get(crate::things::STILL_KEY), None);
+        assert!(physgun_entries(10).is_empty());
+
+        // 11 & 12: Conflicted markers stripped without lock; authored keys and connections preserved.
+        let e11 = doc.get(11).unwrap();
+        assert_eq!(e11.get(crate::things::STILL_KEY), None);
+        assert_eq!(e11.get("DefaultAnim"), Some("idle"));
+        assert_eq!(physgun_entries(11), vec![(GMOD_ALLOWPHYSGUN_KEY.to_string(), "1".to_string())]);
+        let e12 = doc.get(12).unwrap();
+        assert_eq!(e12.get(crate::things::STILL_KEY), None);
+        assert!(physgun_entries(12).is_empty());
+        assert!(e12.conn().contains("\"OnBreak\" \"relay,Trigger,rh_still,0,-1\""));
+
+        // 13 & 14: Stale non-prop marker and invalid value marker stripped without lock.
+        let e13 = doc.get(13).unwrap();
+        assert_eq!(e13.get(crate::things::STILL_KEY), None);
+        assert_eq!(e13.get("targetname"), Some("rh_still"));
+        assert!(physgun_entries(13).is_empty());
+        let e14 = doc.get(14).unwrap();
+        assert_eq!(e14.get(crate::things::STILL_KEY), None);
+        assert!(physgun_entries(14).is_empty());
+    }
+
+    #[test]
+    fn stage_still_props_fast_path_editor_immutability_and_prepare_entrypoints() {
+        // Fast no-marker path skips Doc parsing altogether.
+        let unparsed = "not even a valid vmf { unclosed".to_string();
+        assert_eq!(stage_still_props(Path::new("m.vmf"), unparsed.clone()), Ok(unparsed));
+
+        // Mentioning rh_still only in comments/values leaves text untouched byte-for-byte.
+        let mention_only = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n// \"rh_still\" \"1\"\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"info_target\"\n\t\"targetname\" \"rh_still\"\n}\n".to_string();
+        assert_eq!(stage_still_props(Path::new("m.vmf"), mention_only.clone()), Ok(mention_only));
+
+        // Editor Doc stays unmutated; switching out of fixed mode exports the user's original preference.
+        let initial = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"2\"\n\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"models/props/chair.mdl\"\n\t\"origin\" \"0 0 64\"\n\t\"gmod_allowphysgun\" \"1\"\n\t\"gmod_allowtools\" \"weld\"\n\t\"RandomAnimation\" \"0\"\n\t\"rh_still\" \"1\"\n}\n".to_string();
+        let mut editor_doc = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), initial).unwrap();
+        let staged_fixed = stage_still_props(Path::new("m.vmf"), editor_doc.render()).unwrap();
+        let staged_doc = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), staged_fixed).unwrap();
+        assert_eq!(staged_doc.get(2).unwrap().get(GMOD_ALLOWPHYSGUN_KEY), Some("0"));
+        assert_eq!(staged_doc.get(2).unwrap().get("gmod_allowtools"), Some("weld"));
+        assert_eq!(staged_doc.get(2).unwrap().get(crate::things::STILL_KEY), None);
+        // Editor doc still has original user keys + marker.
+        assert_eq!(editor_doc.get(2).unwrap().get(GMOD_ALLOWPHYSGUN_KEY), Some("1"));
+        assert_eq!(editor_doc.get(2).unwrap().get(crate::things::STILL_KEY), Some("1"));
+
+        // Switch out of fixed mode: clear rh_still and switch back to prop_dynamic.
+        let mut switched = editor_doc.get(2).unwrap().clone();
+        switched.set("classname", "prop_dynamic");
+        switched.remove(crate::things::STILL_KEY);
+        editor_doc.put(2, Some(switched)).unwrap();
+        let staged_after = stage_still_props(Path::new("m.vmf"), editor_doc.render()).unwrap();
+        let after_doc = crate::doc::Doc::from_text(PathBuf::from("m.vmf"), staged_after).unwrap();
+        assert_eq!(after_doc.get(2).unwrap().class(), "prop_dynamic");
+        assert_eq!(after_doc.get(2).unwrap().get(GMOD_ALLOWPHYSGUN_KEY), Some("1"));
+        assert_eq!(after_doc.get(2).unwrap().get("gmod_allowtools"), Some("weld"));
+
+        // Verify prepare writes staged policy for both full and area builds.
+        let dir = std::env::temp_dir().join(format!("pb_still_policy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Arc::new(Mutex::new(JobState::default()));
+        let map = with_kv(
+            &no_ground(),
+            "prop_dynamic_override",
+            "64 0 64",
+            &[
+                ("model", "models/props/chair.mdl"),
+                ("RandomAnimation", "0"),
+                ("rh_still", "1"),
+                ("gmod_allowtools", "color"),
+            ],
+            &[],
+        );
+        for (name, area) in [("full", None), ("area", Some((vec![AREA], [0.0, 0.0, 64.0])))] {
+            let base = dir.join(name);
+            assert_eq!(prepare(&st, Path::new("m.vmf"), map.clone(), area, &base), Ok(Some(false)));
+            let written = std::fs::read_to_string(base.with_extension("vmf")).unwrap();
+            let d = crate::doc::Doc::from_text(base.with_extension("vmf"), written).unwrap();
+            let prop = d
+                .points()
+                .map(|(_, e)| e)
+                .find(|e| e.class().eq_ignore_ascii_case("prop_dynamic_override"))
+                .expect("marked fallback prop present in staged VMF");
+            assert_eq!(prop.get(crate::things::STILL_KEY), None);
+            assert_eq!(prop.get(GMOD_ALLOWPHYSGUN_KEY), Some("0"));
+            assert_eq!(prop.get("gmod_allowtools"), Some("color"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

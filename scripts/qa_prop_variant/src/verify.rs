@@ -265,6 +265,12 @@ pub fn verify_validated_pair(
             out_model.mdl_flags, src_model.mdl_flags
         ));
     }
+    if out_model.empty_explicit_hitbox_set != src_model.empty_explicit_hitbox_set {
+        return Err(format!(
+            "compiled MDL empty hitbox set {:?} differs from source {:?}",
+            out_model.empty_explicit_hitbox_set, src_model.empty_explicit_hitbox_set
+        ));
+    }
 
     // 2. Surfaceprop agreement
     if !out_phy.surfaceprop.eq_ignore_ascii_case(&src_phy.surfaceprop) {
@@ -716,6 +722,7 @@ mod tests {
         let src_model = ValidatedModel {
             checksum: 0x1111,
             mdl_flags: 0x11,
+            empty_explicit_hitbox_set: None,
             original_name: "props/rope.mdl".to_owned(),
             bone_name: "static_prop".to_owned(),
             bodypart_name: "body".to_owned(),
@@ -770,6 +777,7 @@ mod tests {
         let out_model = ValidatedModel {
             checksum: 0x2222,
             mdl_flags: 0x11,
+            empty_explicit_hitbox_set: None,
             original_name: "rh_scaled/rope_0123456789abcdef.mdl".to_owned(),
             bone_name: "static_prop".to_owned(),
             bodypart_name: "body".to_owned(),
@@ -824,6 +832,27 @@ mod tests {
         let (sm, sp, mut om, op) = sample_pair(0.5);
         om.mdl_flags = 0x10;
         assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+
+        // Matching non-auto flags + identical empty explicit hitbox set passes; any drift fails.
+        let (mut sm, sp, mut om, op) = sample_pair(0.5);
+        sm.mdl_flags = 0x10;
+        om.mdl_flags = 0x10;
+        sm.empty_explicit_hitbox_set = Some("cstrike".to_owned());
+        om.empty_explicit_hitbox_set = Some("cstrike".to_owned());
+        verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op)
+            .expect("matching 0x10 flags and empty hitbox set name must pass");
+
+        let mut om_other_name = om.clone();
+        om_other_name.empty_explicit_hitbox_set = Some("default".to_owned());
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om_other_name, &op).is_err());
+
+        let mut om_missing_set = om.clone();
+        om_missing_set.empty_explicit_hitbox_set = None;
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om_missing_set, &op).is_err());
+
+        let mut om_bad_flags = om.clone();
+        om_bad_flags.mdl_flags = 0x11;
+        assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om_bad_flags, &op).is_err());
 
         let (sm, sp, om, mut op) = sample_pair(0.5);
         op.surfaceprop = "wood".to_owned();

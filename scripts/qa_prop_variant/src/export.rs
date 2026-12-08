@@ -165,6 +165,10 @@ pub fn build_qc_with_lods(
     for dir in &model.cdmaterials {
         let _ = writeln!(out, "$cdmaterials \"{dir}\"");
     }
+    if let Some(ref hboxset) = model.empty_explicit_hitbox_set {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "$hboxset \"{hboxset}\"");
+    }
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -427,6 +431,7 @@ mod tests {
         let single_model = ValidatedModel {
             checksum: 1,
             mdl_flags: 0x11,
+            empty_explicit_hitbox_set: None,
             original_name: "props/st_bochka_wood1_01.mdl".to_owned(),
             bone_name: "static_prop".to_owned(),
             bodypart_name: "body".to_owned(),
@@ -453,6 +458,20 @@ mod tests {
         );
         assert!(!qc1.contains("$lod"));
         assert!(!qc1.contains("replacemodel"));
+        assert!(!qc1.contains("$hboxset"));
+
+        let mut hbox_model = single_model.clone();
+        hbox_model.mdl_flags = 0x10;
+        hbox_model.empty_explicit_hitbox_set = Some("cstrike".to_owned());
+        let qc_hbox = build_qc(
+            &hbox_model,
+            &phy,
+            &out_name,
+            "st_bochka_wood1_01_0123456789abcdef_ref.smd",
+            "st_bochka_wood1_01_0123456789abcdef_phys.smd",
+        );
+        assert!(qc_hbox.contains("$hboxset \"cstrike\"\n"));
+        assert!(!qc_hbox.contains("$hbox "));
 
         let mut multi_model = single_model;
         multi_model.lods.push(RenderLod {

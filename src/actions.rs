@@ -1573,21 +1573,36 @@ fn model_static(world: &mut World, model: &str) -> Result<(bool, bool), String> 
     Ok((info.static_prop, info.physics_only))
 }
 
-/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
-/// vbsp keeps for physics only, is refused.
-pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
-    let (st, phys) = model_static(world, model)?;
+fn prop_class_for(model: &str, st: bool, phys: bool, wanted: Option<&str>) -> Result<String, String> {
     match wanted {
-        Some("prop_static") if !st => Err(format!(
+        Some(c) if c.eq_ignore_ascii_case("prop_static") && !st => Err(format!(
             "{model} has no $staticprop: as prop_static it would stand in its bind pose in game; use prop_dynamic"
         )),
-        Some("prop_static") if phys => Err(format!(
+        Some(c) if c.eq_ignore_ascii_case("prop_static") && phys => Err(format!(
             "{model} is a physics model (prop_data): vbsp deletes it as prop_static; use prop_physics"
         )),
         Some(c) => Ok(c.to_string()),
         None if phys => Ok("prop_physics".to_string()),
         None => Ok(if st { "prop_static" } else { "prop_dynamic" }.to_string()),
     }
+}
+
+/// Promotes a marked stationary `prop_dynamic_override` to native `prop_static` on model
+/// replacement only when both the new model and the entity's per-instance fields are native-static
+/// compatible.
+fn maybe_promote_still_override(e: &mut Ent, info: &scene::ModelInfo) {
+    if crate::things::is_still_override(e) && crate::things::can_native_static_ent(e, info) {
+        e.set("classname", "prop_static".to_string());
+        e.remove(crate::things::STILL_KEY);
+        editor::fix_scale_key(e);
+    }
+}
+
+/// The class a prop of this model may use; asking for prop_static on a model without $staticprop, or on one
+/// vbsp keeps for physics only, is refused.
+pub(crate) fn prop_class(world: &mut World, model: &str, wanted: Option<&str>) -> Result<String, String> {
+    let (st, phys) = model_static(world, model)?;
+    prop_class_for(model, st, phys, wanted)
 }
 
 /// Where the view centre meets the ground, in Bevy space.
@@ -2211,6 +2226,10 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                             e.set("classname", c);
                             editor::fix_scale_key(&mut e);
                         }
+                    } else if crate::things::is_still_override(&e) {
+                        if let Some(info) = editor::model_info(world, &m) {
+                            maybe_promote_still_override(&mut e, &info);
+                        }
                     }
                     if skin.is_none() {
                         let have: usize = e.get("skin").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -2250,6 +2269,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
                         editor::fix_scale_key(&mut e);
                     }
                 }
+                crate::things::sanitize_still_marker(&mut e);
                 // swapped materials name the textures of the old model: another model starts with its own
                 if before.1.as_deref().map(crate::vfs::normalize) != e.get("model").map(crate::vfs::normalize) {
                     for k in crate::slots::keys_of(&e) {
@@ -3676,5 +3696,77 @@ mod map_change_tests {
         // the tabs request needs no map, the control port's command is the check's own
         assert_eq!(a.queue.len(), 2);
         assert!(a.queue.iter().all(|p| !(p.from_view && matches!(p.action, Action::Delete { .. }))));
+    }
+
+    #[test]
+    fn prop_class_keeps_strict_static_guard_and_allows_dynamic_override() {
+        assert!(prop_class_for("models/anim.mdl", false, false, Some("prop_static")).is_err());
+        assert!(prop_class_for("models/barrel.mdl", true, true, Some("prop_static")).is_err());
+        assert_eq!(
+            prop_class_for("models/anim.mdl", false, false, Some("prop_dynamic_override")).as_deref(),
+            Ok("prop_dynamic_override")
+        );
+        assert_eq!(
+            prop_class_for("models/barrel.mdl", true, true, Some("prop_dynamic_override")).as_deref(),
+            Ok("prop_dynamic_override")
+        );
+        assert_eq!(
+            prop_class_for("models/rock.mdl", true, false, Some("prop_static")).as_deref(),
+            Ok("prop_static")
+        );
+        assert_eq!(prop_class_for("models/rock.mdl", true, false, None).as_deref(), Ok("prop_static"));
+        assert_eq!(prop_class_for("models/barrel.mdl", true, true, None).as_deref(), Ok("prop_physics"));
+    }
+
+    #[test]
+    fn model_replacement_keeps_still_override_when_instance_has_nonstatic_exception() {
+        let static_info = scene::ModelInfo {
+            ok: true,
+            static_prop: true,
+            physics_only: false,
+            pose_preview: crate::model::PosePreview::Pending,
+            skins: 1,
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            rest_lift: 0.0,
+            tris: 12,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        };
+
+        let mut with_body = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/new.mdl".into()),
+                ("modelscale".into(), "1.5".into()),
+                ("body".into(), "2".into()),
+                (crate::things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        maybe_promote_still_override(&mut with_body, &static_info);
+        assert_eq!(with_body.class(), "prop_dynamic_override");
+        assert_eq!(with_body.get(crate::things::STILL_KEY), Some("1"));
+        assert_eq!(with_body.get("body"), Some("2"));
+        assert_eq!(with_body.get("modelscale"), Some("1.5"));
+
+        let mut plain = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/new.mdl".into()),
+                ("modelscale".into(), "1.5".into()),
+                ("skin".into(), "1".into()),
+                (crate::things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        maybe_promote_still_override(&mut plain, &static_info);
+        assert_eq!(plain.class(), "prop_static");
+        assert_eq!(plain.get(crate::things::STILL_KEY), None);
+        assert_eq!(plain.get("uniformscale"), Some("1.5"));
+        assert_eq!(plain.get("modelscale"), None);
     }
 }

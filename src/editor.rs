@@ -75,6 +75,9 @@ pub enum Kind {
     Marker([u8; 3]),
 }
 
+#[derive(Component, Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct EntPose(pub crate::model::ModelPose);
+
 #[derive(Component)]
 pub struct WorldPart(pub Layer);
 
@@ -101,6 +104,8 @@ pub struct Ents {
     pub thing: HashMap<u64, crate::modes::Thing>,
     /// Helpers a card stands for (the counter of «По счёту»): never drawn or picked in the view.
     pub backstage: HashSet<u64>,
+    /// Active non-rest skeleton pose per spawned model entity (for raycasts and bounds).
+    pub poses: HashMap<u64, crate::model::ModelPose>,
 }
 
 #[derive(Resource, Default)]
@@ -414,21 +419,40 @@ pub fn kind_of(e: &Ent) -> Kind {
     }
 }
 
+pub fn pose_of(e: &Ent) -> crate::model::ModelPose {
+    if crate::things::is_still_override(e) {
+        crate::model::ModelPose::Seq0
+    } else {
+        crate::model::ModelPose::Rest
+    }
+}
+
 /// Spawns the visual of one model at a transform; returns the root. Used for map props, the placement
 /// preview and catalogue thumbnails.
 pub fn spawn_model(world: &mut World, path: &str, skin: usize, tf: Transform, layers: Option<RenderLayers>) -> Entity {
-    spawn_model_with(world, path, skin, &[], (tf, Visibility::default()), layers)
+    spawn_model_with(world, path, skin, &[], crate::model::ModelPose::Rest, (tf, Visibility::default()), layers)
 }
 
 /// [`spawn_model`] with the root's own components given at once, so the root is not moved between
 /// archetypes as they are added one by one. `swaps` put other materials on the parts of some textures.
-fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::slots::Swap], root: impl Bundle, layers: Option<RenderLayers>) -> Entity {
+fn spawn_model_with(
+    world: &mut World,
+    path: &str,
+    skin: usize,
+    swaps: &[crate::slots::Swap],
+    pose: crate::model::ModelPose,
+    root: impl Bundle,
+    layers: Option<RenderLayers>,
+) -> Entity {
     world.resource_scope(|world, mut lib: Mut<Lib>| {
         let mut over: Vec<(usize, Handle<WfMaterial>)> = Vec::new();
         world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
                 world.resource_scope(|_, mut mats: Mut<Assets<WfMaterial>>| {
                     lib.ensure(&[path.to_string()], &mut images, &mut meshes, &mut mats);
+                    if pose == crate::model::ModelPose::Seq0 {
+                        lib.ensure_seq0(path, &mut meshes);
+                    }
                     // a swap made for another state of the model is not drawn: the build leaves it out too
                     let fit: Vec<&crate::slots::Swap> = swaps.iter().filter(|s| crate::slots::fits(s, &lib.models[path].info.textures)).collect();
                     for s in fit {
@@ -444,10 +468,11 @@ fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::
             .iter()
             .enumerate()
             .map(|(i, (m, aabb, skins))| {
+                let (m, aabb) = rt.mesh_part(pose, i).unwrap_or_else(|| (m.clone(), *aabb));
                 let tex = rt.info.part_tex.get(i).and_then(|t| t.get(skin).or_else(|| t.first())).copied();
                 let own = skins.get(skin).or_else(|| skins.first()).cloned().unwrap();
                 let mat = tex.and_then(|t| over.iter().find(|(k, _)| *k == t)).map(|(_, h)| h.clone()).unwrap_or(own);
-                (m.clone(), *aabb, mat)
+                (m, aabb, mat)
             })
             .collect();
         let root = world.spawn(root).id();
@@ -467,23 +492,24 @@ fn spawn_model_with(world: &mut World, path: &str, skin: usize, swaps: &[crate::
 fn spawn_ent(world: &mut World, id: u64, e: &Ent) -> Entity {
     let tf = ent_transform(e);
     let kind = kind_of(e);
+    let pose = pose_of(e);
     let vis = if world.resource::<ViewState>().hidden.contains(&id) { Visibility::Hidden } else { Visibility::default() };
-    let bundle = (tf, vis, EntRoot { id }, kind.clone());
+    let bundle = (tf, vis, EntRoot { id }, kind.clone(), EntPose(pose));
     let root = match &kind {
-        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, bundle, None),
+        Kind::Model { path, skin, mats } => spawn_model_with(world, path, *skin, mats, pose, bundle, None),
         // drawn as icons over the view; the pick box stands in for the body
         Kind::Marker(_) => world.spawn(bundle).id(),
     };
-    update_pick(world, id, &tf, &kind);
+    update_pick(world, id, &tf, &kind, pose);
     root
 }
 
-fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
+fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind, pose: crate::model::ModelPose) {
     let (model, lmin, lmax) = match kind {
         Kind::Model { path, .. } => {
             let lib = world.resource::<Lib>();
-            let info = &lib.models[path].info;
-            (Some(path.clone()), info.min, info.max)
+            let (lo, hi) = lib.models[path].bounds_for(pose);
+            (Some(path.clone()), lo, hi)
         }
         Kind::Marker(_) => {
             let (lo, hi) = world.resource::<Editor>().doc.get(id).map_or((Vec3::splat(-8.0), Vec3::splat(8.0)), |e| crate::things::marker_bounds(e.class()));
@@ -503,6 +529,11 @@ fn update_pick(world: &mut World, id: u64, tf: &Transform, kind: &Kind) {
     let marker = model.is_none();
     let mut ents = world.resource_mut::<Ents>();
     ents.pick.insert(id, PickInfo { world_from_local: m, model, lo, hi, local_min: lmin, local_max: lmax });
+    if !marker && pose != crate::model::ModelPose::Rest {
+        ents.poses.insert(id, pose);
+    } else {
+        ents.poses.remove(&id);
+    }
     ents.layer.insert(id, layer);
     ents.thing.insert(id, thing);
     if mine {
@@ -558,15 +589,18 @@ pub fn sync(world: &mut World, id: u64) {
             ents.mine.remove(&id);
             ents.markers.remove(&id);
             ents.backstage.remove(&id);
+            ents.poses.remove(&id);
         }
         (have, Some(e)) => {
             let kind = kind_of(&e);
+            let pose = pose_of(&e);
             if let Some(root) = have {
-                let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false);
+                let same = world.get::<Kind>(root).map(|k| *k == kind).unwrap_or(false)
+                    && world.get::<EntPose>(root).map(|p| p.0 == pose).unwrap_or(false);
                 if same {
                     let tf = ent_transform(&e);
                     world.entity_mut(root).insert(tf);
-                    update_pick(world, id, &tf, &kind);
+                    update_pick(world, id, &tf, &kind, pose);
                     return;
                 }
                 world.entity_mut(root).despawn();
@@ -1391,8 +1425,9 @@ pub fn cast(world: &World, o: Vec3, d: Vec3, skip: &HashSet<u64>, with_entities:
             break;
         }
         let p = &ents.pick[&id];
+        let pose = ents.poses.get(&id).copied().unwrap_or(crate::model::ModelPose::Rest);
         let hit: Option<Hit> = match &p.model {
-            Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(&rt.bvh, &p.world_from_local, o, d, 1e7)),
+            Some(m) => lib.models.get(m).and_then(|rt| pick::ray_model(rt.bvh_for(pose), &p.world_from_local, o, d, 1e7)),
             None => Some(Hit { t: t0, normal: -d, along: false }),
         };
         if let Some(h) = hit {
@@ -1753,5 +1788,157 @@ mod tests {
         assert_eq!(e.get("uniformscale"), None);
         e.set("modelscale", "0");
         assert_eq!(ent_scale(&e), 1.0);
+    }
+
+    #[test]
+    fn still_dynamic_override_scale_key_and_undo_roundtrip() {
+        let vmf = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\nentity\n{\n\t\"id\" \"20\"\n\t\"classname\" \"prop_physics\"\n\t\"model\" \"models/props/barrel.mdl\"\n\t\"origin\" \"10 20 30\"\n\t\"angles\" \"0 45 0\"\n\t\"modelscale\" \"1.75\"\n\t\"solid\" \"6\"\n}\n";
+        let mut w = live(Doc::from_text("x.vmf".into(), vmf.into()).unwrap());
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let lib = Lib::new(std::sync::Arc::new(crate::vfs::Vfs::build(&[])), &mut images, &mut meshes, &mut mats);
+        w.insert_resource(ViewState::default());
+        w.insert_resource(images);
+        w.insert_resource(meshes);
+        w.insert_resource(mats);
+        w.insert_resource(lib);
+        let mut frozen = w.resource::<Editor>().doc.get(20).cloned().unwrap();
+        frozen.set("classname", "prop_dynamic_override");
+        fix_scale_key(&mut frozen);
+        frozen.set(crate::things::STILL_KEY, "1");
+        frozen.set("RandomAnimation", "0");
+        assert_eq!(scale_key(&frozen), "modelscale");
+        assert_eq!(frozen.get("modelscale"), Some("1.75"));
+
+        apply_mixed(&mut w, "Свойства", vec![(20, Some(frozen))], Vec::new()).unwrap();
+        save(&mut w);
+        let cur = w.resource::<Editor>().doc.get(20).unwrap();
+        assert!(crate::things::is_still_override(cur));
+        assert_eq!(cur.get("origin"), Some("10 20 30"));
+        assert_eq!(cur.get("angles"), Some("0 45 0"));
+        assert_eq!(cur.get("modelscale"), Some("1.75"));
+
+        undo(&mut w, false);
+        assert_eq!(w.resource::<History>().failed, None);
+        let back = w.resource::<Editor>().doc.get(20).unwrap();
+        assert_eq!(back.class(), "prop_physics");
+        assert_eq!(back.get(crate::things::STILL_KEY), None);
+        assert_eq!(back.get("modelscale"), Some("1.75"));
+
+        undo(&mut w, true);
+        assert_eq!(w.resource::<History>().failed, None);
+        let redone = w.resource::<Editor>().doc.get(20).unwrap();
+        assert!(crate::things::is_still_override(redone));
+        assert_eq!(redone.get("DefaultAnim"), None);
+        assert_eq!(redone.get("RandomAnimation"), Some("0"));
+    }
+
+    #[test]
+    fn still_override_uses_seq0_mesh_bounds_and_bvh_while_ordinary_and_spawn_model_keep_rest() {
+        let path = "models/test/posed.mdl";
+        let vmf = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n\
+             entity\n{{\n\t\"id\" \"10\"\n\t\"classname\" \"prop_dynamic\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n}}\n\
+             entity\n{{\n\t\"id\" \"11\"\n\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"{path}\"\n\t\"origin\" \"0 0 0\"\n\t\"rh_still\" \"1\"\n}}\n"
+        );
+        let mut w = live(Doc::from_text("x.vmf".into(), vmf).unwrap());
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(std::sync::Arc::new(crate::vfs::Vfs::build(&[])), &mut images, &mut meshes, &mut mats);
+        let mat_h = lib.mats[scene::MISSING_MODEL_MAT].clone();
+
+        let mut tri_mesh = |x0: f32| -> (Handle<Mesh>, bevy::camera::primitives::Aabb, std::sync::Arc<Bvh>, Vec3, Vec3) {
+            let p0 = [x0, 0.0, 0.0];
+            let p1 = [x0 + 10.0, 0.0, 0.0];
+            let p2 = [x0, 10.0, 2.0];
+            let cpu = scene::MeshCpu {
+                pos: vec![p0, p1, p2],
+                nrm: vec![[0.0, 0.0, 1.0]; 3],
+                uv: vec![[0.0, 0.0]; 3],
+                color: None,
+                idx: vec![0, 1, 2],
+            };
+            let (m, aabb) = crate::render::make_mesh(cpu);
+            let h = meshes.add(m);
+            let bvh = std::sync::Arc::new(Bvh::new(vec![[Vec3::from_array(p0), Vec3::from_array(p1), Vec3::from_array(p2)]]));
+            (h, aabb, bvh, Vec3::new(x0, 0.0, 0.0), Vec3::new(x0 + 10.0, 10.0, 2.0))
+        };
+        let (rest_h, rest_aabb, rest_bvh, rest_min, rest_max) = tri_mesh(0.0);
+        let (seq0_h, seq0_aabb, seq0_bvh, seq0_min, seq0_max) = tri_mesh(100.0);
+        lib.models.insert(
+            path.to_string(),
+            crate::assets::ModelRt {
+                parts: vec![(rest_h.clone(), rest_aabb, vec![mat_h.clone()])],
+                info: scene::ModelInfo {
+                    ok: true,
+                    static_prop: false,
+                    physics_only: false,
+                    pose_preview: crate::model::PosePreview::Matched,
+                    skins: 1,
+                    min: rest_min,
+                    max: rest_max,
+                    rest_lift: 0.0,
+                    tris: 1,
+                    lods: 1,
+                    card_share: 0.0,
+                    error: None,
+                    textures: vec![],
+                    part_tex: vec![vec![0]],
+                },
+                bvh: rest_bvh,
+                seq0: Some(crate::assets::Seq0Cache::Ready(crate::assets::ModelPoseRt {
+                    parts: vec![(seq0_h.clone(), seq0_aabb)],
+                    min: seq0_min,
+                    max: seq0_max,
+                    rest_lift: 0.0,
+                    bvh: seq0_bvh,
+                })),
+            },
+        );
+        w.insert_resource(ViewState::default());
+        w.insert_resource(images);
+        w.insert_resource(meshes);
+        w.insert_resource(mats);
+        w.insert_resource(lib);
+
+        spawn_all(&mut w);
+        let child_mesh_and_mat = |w: &mut World, root: Entity| -> (Handle<Mesh>, Handle<WfMaterial>) {
+            let mut q = w.query::<(&ChildOf, &Mesh3d, &MeshMaterial3d<WfMaterial>)>();
+            q.iter(w)
+                .find_map(|(ChildOf(p), Mesh3d(m), MeshMaterial3d(mat))| (*p == root).then(|| (m.clone(), mat.clone())))
+                .unwrap()
+        };
+
+        let root10 = w.resource::<Ents>().roots[&10];
+        let root11 = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root10), (rest_h.clone(), mat_h.clone()));
+        assert_eq!(child_mesh_and_mat(&mut w, root11), (seq0_h.clone(), mat_h.clone()));
+        assert_eq!(w.resource::<Ents>().pick[&10].local_min, rest_min);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+
+        // Raycasts hit entity 10 in Rest pose and entity 11 in Seq0 pose
+        let ray_dir = Vec3::new(0.01, 0.01, -1.0).normalize();
+        let hit_rest = cast(&w, Vec3::new(2.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap();
+        let hit_seq0 = cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap();
+        assert_eq!(hit_rest.id, Some(10));
+        assert_eq!(hit_seq0.id, Some(11));
+
+        // Common spawn_model (thumbnails/ghosts) always stays in Rest pose
+        let thumb_root = spawn_model(&mut w, path, 0, Transform::IDENTITY, None);
+        assert_eq!(child_mesh_and_mat(&mut w, thumb_root).0, rest_h);
+
+        // Switching entity 11 out of stationary override invalidates mesh/bounds/BVH back to Rest; undo restores Seq0
+        let mut back_dyn = w.resource::<Editor>().doc.get(11).cloned().unwrap();
+        back_dyn.set("classname", "prop_dynamic");
+        back_dyn.remove(crate::things::STILL_KEY);
+        apply(&mut w, "Свойства", vec![(11, Some(back_dyn))]).unwrap();
+        let root11_rest = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_rest).0, rest_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, rest_min);
+        assert!(cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).is_none());
+
+        undo(&mut w, false);
+        let root11_seq0 = w.resource::<Ents>().roots[&11];
+        assert_eq!(child_mesh_and_mat(&mut w, root11_seq0).0, seq0_h);
+        assert_eq!(w.resource::<Ents>().pick[&11].local_min, seq0_min);
+        assert_eq!(cast(&w, Vec3::new(102.0, 2.0, 20.0), ray_dir, &HashSet::new(), true).unwrap().id, Some(11));
     }
 }

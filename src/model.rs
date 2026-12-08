@@ -140,6 +140,7 @@ const MIN_STUDIOHDR_SIZE: usize = 360;
 const STUDIOHDR_V48_SIZE: usize = 408;
 const MSTUDIOBONE_SIZE: usize = 216;
 const MSTUDIOSEQDESC_SIZE: usize = 212;
+const SEQ_WEIGHTLISTINDEX_OFF: usize = 156;
 const MSTUDIOANIMDESC_SIZE: usize = 100;
 const MSTUDIOANIMDESC_MIN_SIZE: usize = 80;
 
@@ -165,6 +166,10 @@ const ANIM_FLAGS_ALLOWED: i32 = 0x0001 // STUDIO_LOOPING
 
 fn i32_at(b: &[u8], o: usize) -> Option<i32> {
     b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn f32_at(b: &[u8], o: usize) -> Option<f32> {
+    b.get(o..o.checked_add(4)?).map(|s| f32::from_le_bytes(s.try_into().unwrap()))
 }
 
 fn read_model_files(vfs: &Vfs, path: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), ModelError> {
@@ -251,10 +256,43 @@ fn meshes_identical(rest: &[SubMesh], posed: &[SubMesh]) -> bool {
     })
 }
 
+/// Requires an explicit, in-bounds per-bone weightlist for sequence 0 with exact `1.0` for every bone.
+fn check_seq0_weights(mdl: &[u8], data_len: usize, seqs_start: usize, numbones: usize) -> Result<(), &'static str> {
+    if numbones == 0 {
+        return Err("missing sequence weights");
+    }
+    let data = mdl.get(..data_len).ok_or("truncated sequence weights")?;
+    if seqs_start.checked_add(MSTUDIOSEQDESC_SIZE).is_none_or(|e| e > data.len()) {
+        return Err("truncated sequence weights");
+    }
+    let weightlistindex = i32_at(data, seqs_start + SEQ_WEIGHTLISTINDEX_OFF).ok_or("truncated sequence weights")?;
+    if weightlistindex == 0 {
+        return Err("missing sequence weights");
+    }
+    if weightlistindex < MSTUDIOSEQDESC_SIZE as i32 {
+        return Err("invalid sequence weights");
+    }
+    let weights_start = seqs_start.checked_add(weightlistindex as usize).ok_or("truncated sequence weights")?;
+    let weights_end = numbones
+        .checked_mul(4)
+        .and_then(|n| weights_start.checked_add(n))
+        .ok_or("truncated sequence weights")?;
+    if weights_end > data.len() {
+        return Err("truncated sequence weights");
+    }
+    for i in 0..numbones {
+        let w = f32_at(data, weights_start + i * 4).ok_or("truncated sequence weights")?;
+        if !w.is_finite() || w.to_bits() != 1.0_f32.to_bits() {
+            return Err("non-full sequence weights");
+        }
+    }
+    Ok(())
+}
+
 /// Conservative gate for exact sequence-0 frame-0 preview: accepts only models whose sequence 0
-/// has a sole local single-blend `[1, 1]` animation with absolute tracks and no external/included
-/// sequences, pose parameters, bone controllers, procedural bones, IK, autolayers, autoplay,
-/// movements, or flags conflicting with simple frame-0 evaluation.
+/// has a sole local single-blend `[1, 1]` animation with absolute tracks, full bone weights, and
+/// no external/included sequences, pose parameters, bone controllers, procedural bones, IK,
+/// autolayers, autoplay, movements, or flags conflicting with simple frame-0 evaluation.
 fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static str> {
     if mdl.len() < MIN_STUDIOHDR_SIZE || mdl.get(0..4) != Some(b"IDST") {
         return Err("invalid mdl header");
@@ -361,6 +399,7 @@ fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static 
     if i32_at(mdl, seqs_start + 164) != Some(0) {
         return Err("sequence ik locks");
     }
+    check_seq0_weights(mdl, data_len, seqs_start, numbones as usize)?;
 
     // Parsed sequence 0 from source-mdl
     let seq0 = sm.mdl().sequences.first().ok_or("missing parsed sequence 0")?;
@@ -548,5 +587,43 @@ mod tests {
         assert!(!meshes_identical(&[moved], &[mesh(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![0, 1, 2])]));
         assert!(!all_finite(&[nan]));
         assert!(matches!(load_seq0_bytes(b"NOT_MDL", b"", b""), Seq0Load::Unsupported(_)));
+    }
+
+    #[test]
+    fn seq0_weights_require_in_bounds_finite_full_weights() {
+        let make = |weightlistindex: i32, weights: &[f32]| {
+            let seqs_start = STUDIOHDR_V48_SIZE;
+            let mut buf = vec![0u8; seqs_start + MSTUDIOSEQDESC_SIZE];
+            buf[seqs_start + SEQ_WEIGHTLISTINDEX_OFF..seqs_start + SEQ_WEIGHTLISTINDEX_OFF + 4]
+                .copy_from_slice(&weightlistindex.to_le_bytes());
+            for w in weights {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            buf
+        };
+        let s = STUDIOHDR_V48_SIZE;
+        let rel = MSTUDIOSEQDESC_SIZE as i32;
+
+        let full1 = make(rel, &[1.0]);
+        assert_eq!(check_seq0_weights(&full1, full1.len(), s, 1), Ok(()));
+        let full2 = make(rel, &[1.0, 1.0]);
+        assert_eq!(check_seq0_weights(&full2, full2.len(), s, 2), Ok(()));
+
+        let frac = make(rel, &[1.0, 0.5]);
+        assert_eq!(check_seq0_weights(&frac, frac.len(), s, 2), Err("non-full sequence weights"));
+
+        let nan = make(rel, &[1.0, f32::NAN]);
+        assert_eq!(check_seq0_weights(&nan, nan.len(), s, 2), Err("non-full sequence weights"));
+        let inf = make(rel, &[f32::INFINITY]);
+        assert_eq!(check_seq0_weights(&inf, inf.len(), s, 1), Err("non-full sequence weights"));
+
+        let missing = make(0, &[1.0]);
+        assert_eq!(check_seq0_weights(&missing, missing.len(), s, 1), Err("missing sequence weights"));
+        let neg = make(-4, &[1.0]);
+        assert_eq!(check_seq0_weights(&neg, neg.len(), s, 1), Err("invalid sequence weights"));
+
+        let trunc = make(rel, &[1.0]);
+        assert_eq!(check_seq0_weights(&trunc, trunc.len(), s, 2), Err("truncated sequence weights"));
+        assert_eq!(check_seq0_weights(&full2, full2.len() - 4, s, 2), Err("truncated sequence weights"));
     }
 }

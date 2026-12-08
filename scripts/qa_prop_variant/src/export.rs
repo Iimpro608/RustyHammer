@@ -1,7 +1,8 @@
 use std::fmt::Write;
 
+use crate::LodSmdAsset;
 use crate::phy::ValidatedPhy;
-use crate::validate::{Aabb, OutputModelName, ValidatedModel};
+use crate::validate::{Aabb, OutputModelName, RenderTriangle, ValidatedModel};
 
 fn clean_zero(v: f64) -> f64 {
     if v.abs() < 1e-12 { 0.0 } else { v }
@@ -54,10 +55,19 @@ fn write_smd_header(out: &mut String, bone_name: &str) {
     let _ = writeln!(out, "triangles");
 }
 
-pub fn build_reference_smd(model: &ValidatedModel, scale: f64) -> String {
-    let mut out = String::with_capacity(model.triangles.len() * 240 + 256);
-    write_smd_header(&mut out, &model.bone_name);
-    for tri in &model.triangles {
+pub fn format_switchpoint(switch_point: f64) -> String {
+    let sp = switch_point as f32;
+    if sp == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{sp}")
+    }
+}
+
+pub fn build_lod_smd(bone_name: &str, triangles: &[RenderTriangle], scale: f64) -> String {
+    let mut out = String::with_capacity(triangles.len() * 240 + 256);
+    write_smd_header(&mut out, bone_name);
+    for tri in triangles {
         let _ = writeln!(out, "{}", tri.material_smd_name);
         for v in &tri.verts {
             let p = source_pos_to_smd(v.pos, scale);
@@ -72,6 +82,28 @@ pub fn build_reference_smd(model: &ValidatedModel, scale: f64) -> String {
     }
     let _ = writeln!(out, "end");
     out
+}
+
+pub fn build_reference_smd(model: &ValidatedModel, scale: f64) -> String {
+    build_lod_smd(&model.bone_name, &model.triangles, scale)
+}
+
+pub fn build_extra_lod_smds(
+    model: &ValidatedModel,
+    out_name: &OutputModelName,
+    scale: f64,
+) -> Vec<LodSmdAsset> {
+    model
+        .lods
+        .iter()
+        .skip(1)
+        .map(|lod| LodSmdAsset {
+            lod_index: lod.lod_index,
+            switch_point: lod.switch_point,
+            filename: format!("{}_lod{}.smd", out_name.file_stem, lod.lod_index),
+            smd_text: build_lod_smd(&model.bone_name, &lod.triangles, scale),
+        })
+        .collect()
 }
 
 pub fn build_collision_smd(model: &ValidatedModel, phy: &ValidatedPhy, scale: f64) -> String {
@@ -98,14 +130,15 @@ pub fn build_collision_smd(model: &ValidatedModel, phy: &ValidatedPhy, scale: f6
     out
 }
 
-pub fn build_qc(
+pub fn build_qc_with_lods(
     model: &ValidatedModel,
     phy: &ValidatedPhy,
     out_name: &OutputModelName,
     ref_smd_filename: &str,
     phys_smd_filename: &str,
+    lod_smds: &[LodSmdAsset],
 ) -> String {
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(512 + lod_smds.len() * 128);
     let _ = writeln!(out, "$modelname \"{}\"", out_name.qc_modelname);
     let _ = writeln!(out);
     let _ = writeln!(out, "$staticprop");
@@ -115,6 +148,17 @@ pub fn build_qc(
         "$body \"{}\" \"{ref_smd_filename}\"",
         model.bodypart_name
     );
+    for lod in lod_smds {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "$lod {}", format_switchpoint(lod.switch_point));
+        let _ = writeln!(out, "{{");
+        let _ = writeln!(
+            out,
+            "\treplacemodel \"{ref_smd_filename}\" \"{}\"",
+            lod.filename
+        );
+        let _ = writeln!(out, "}}");
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "$surfaceprop \"{}\"", phy.surfaceprop);
     let _ = writeln!(out);
@@ -134,6 +178,34 @@ pub fn build_qc(
     let _ = writeln!(out, "\t$maxconvexpieces {}", phy.hulls.len());
     let _ = writeln!(out, "}}");
     out
+}
+
+pub fn build_qc(
+    model: &ValidatedModel,
+    phy: &ValidatedPhy,
+    out_name: &OutputModelName,
+    ref_smd_filename: &str,
+    phys_smd_filename: &str,
+) -> String {
+    let default_lods: Vec<LodSmdAsset> = model
+        .lods
+        .iter()
+        .skip(1)
+        .map(|lod| LodSmdAsset {
+            lod_index: lod.lod_index,
+            switch_point: lod.switch_point,
+            filename: format!("{}_lod{}.smd", out_name.file_stem, lod.lod_index),
+            smd_text: String::new(),
+        })
+        .collect();
+    build_qc_with_lods(
+        model,
+        phy,
+        out_name,
+        ref_smd_filename,
+        phys_smd_filename,
+        &default_lods,
+    )
 }
 
 fn fmt_aabb(b: Aabb) -> String {
@@ -173,10 +245,24 @@ pub fn build_report(
     let _ = writeln!(out, "checksum:          0x{:08x} (MDL/VVD/VTX/PHY matched)", model.checksum as u32);
     let _ = writeln!(out, "scale:             {scale:.6}");
     let _ = writeln!(out, "output_modelname:  {} (game path: {})", out_name.qc_modelname, out_name.game_path);
-    let _ = writeln!(out, "output_files:      {qc_filename}, {ref_smd_filename}, {phys_smd_filename}");
+    let mut output_files = vec![
+        qc_filename.to_owned(),
+        ref_smd_filename.to_owned(),
+        phys_smd_filename.to_owned(),
+    ];
+    for lod in model.lods.iter().skip(1) {
+        output_files.push(format!("{}_lod{}.smd", out_name.file_stem, lod.lod_index));
+    }
+    let _ = writeln!(out, "output_files:      {}", output_files.join(", "));
     let _ = writeln!(out);
     let _ = writeln!(out, "class_metadata:");
-    let _ = writeln!(out, "  static_prop:     true (1 bone: {}, 1 bodypart: {}, 1 skin, 1 LOD, idle bind)", model.bone_name, model.bodypart_name);
+    let _ = writeln!(
+        out,
+        "  static_prop:     true (1 bone: {}, 1 bodypart: {}, 1 skin, {} LOD(s), idle bind)",
+        model.bone_name,
+        model.bodypart_name,
+        model.lods.len()
+    );
     let _ = writeln!(
         out,
         "  surfaceprop:     {} (PHY text; MDL header: {})",
@@ -207,6 +293,19 @@ pub fn build_report(
     let _ = writeln!(out, "  mdl_hull_bounds: {}", fmt_aabb(model.mdl_hull_bounds));
     let _ = writeln!(out, "  bounds_orig:     {}", fmt_aabb(model.render_bounds));
     let _ = writeln!(out, "  bounds_scaled:   {}", fmt_aabb(render_scaled));
+    if model.lods.len() > 1 {
+        let _ = writeln!(out, "  lods ({}):", model.lods.len());
+        for lod in &model.lods {
+            let _ = writeln!(
+                out,
+                "    [LOD {}] switchpoint={} tris={} bounds_scaled={}",
+                lod.lod_index,
+                format_switchpoint(lod.switch_point),
+                lod.triangles.len(),
+                fmt_aabb(lod.render_bounds.scaled(scale))
+            );
+        }
+    }
     let _ = writeln!(out);
     let _ = writeln!(out, "collision_mesh:");
     let _ = writeln!(out, "  convex_hulls:    {} (maxconvexpieces={})", phy.hulls.len(), phy.hulls.len());
@@ -265,5 +364,133 @@ mod tests {
                 assert!((dx * dx + dy * dy).sqrt() > 0.15);
             }
         }
+    }
+
+    #[test]
+    fn single_lod_retains_plain_qc_and_multi_lod_emits_replacemodel_blocks() {
+        use crate::phy::ConvexHull;
+        use crate::validate::{RenderLod, RenderVertex};
+
+        let make_tri = |z: f64| RenderTriangle {
+            material_smd_name: "st_bochka_wood1_01".to_owned(),
+            verts: [
+                RenderVertex {
+                    pos: [0.0, 0.0, z],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [10.0, 0.0, z],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [0.0, 10.0, z],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.0, 1.0],
+                },
+            ],
+        };
+        let bounds = Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 20.0],
+        };
+        let phy = ValidatedPhy {
+            checksum: 1,
+            hulls: vec![ConvexHull {
+                verts: vec![[0.0, 0.0, 0.0]; 4],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                tris: vec![[0, 1, 2]],
+                bounds,
+                volume: 100.0,
+                was_flipped: false,
+            }],
+            bounds,
+            surfaceprop: "wood".to_owned(),
+            mass: Some(25.0),
+            total_triangles: 1,
+        };
+        let out_name = OutputModelName {
+            qc_modelname: "rh_scaled/st_bochka_wood1_01_0123456789abcdef.mdl".to_owned(),
+            game_path: "models/rh_scaled/st_bochka_wood1_01_0123456789abcdef.mdl".to_owned(),
+            file_stem: "st_bochka_wood1_01_0123456789abcdef".to_owned(),
+        };
+
+        let lod0 = RenderLod {
+            lod_index: 0,
+            switch_point: 0.0,
+            triangles: vec![make_tri(0.0)],
+            render_bounds: bounds,
+            winding_agreed: 1,
+            winding_checked: 1,
+        };
+        let single_model = ValidatedModel {
+            checksum: 1,
+            mdl_flags: 0x11,
+            original_name: "props/st_bochka_wood1_01.mdl".to_owned(),
+            bone_name: "static_prop".to_owned(),
+            bodypart_name: "body".to_owned(),
+            sequence_name: "idle".to_owned(),
+            mdl_surfaceprop: Some("wood".to_owned()),
+            mdl_hull_bounds: bounds,
+            cdmaterials: vec!["models/props/".to_owned()],
+            material_smd_names: vec!["st_bochka_wood1_01".to_owned()],
+            material_flags: vec![0],
+            material_candidates: vec![],
+            triangles: lod0.triangles.clone(),
+            render_bounds: bounds,
+            winding_agreed: 1,
+            winding_checked: 1,
+            lods: vec![lod0.clone()],
+        };
+        assert!(build_extra_lod_smds(&single_model, &out_name, 0.89).is_empty());
+        let qc1 = build_qc(
+            &single_model,
+            &phy,
+            &out_name,
+            "st_bochka_wood1_01_0123456789abcdef_ref.smd",
+            "st_bochka_wood1_01_0123456789abcdef_phys.smd",
+        );
+        assert!(!qc1.contains("$lod"));
+        assert!(!qc1.contains("replacemodel"));
+
+        let mut multi_model = single_model;
+        multi_model.lods.push(RenderLod {
+            lod_index: 1,
+            switch_point: 15.5,
+            triangles: vec![make_tri(10.0)],
+            render_bounds: bounds,
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+        multi_model.lods.push(RenderLod {
+            lod_index: 2,
+            switch_point: 40.0,
+            triangles: vec![make_tri(20.0)],
+            render_bounds: bounds,
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+
+        let extra = build_extra_lod_smds(&multi_model, &out_name, 0.89);
+        assert_eq!(extra.len(), 2);
+        assert_eq!(extra[0].lod_index, 1);
+        assert_eq!(extra[0].filename, "st_bochka_wood1_01_0123456789abcdef_lod1.smd");
+        assert!(extra[0].smd_text.contains("st_bochka_wood1_01"));
+        assert!(extra[0].smd_text.contains("8.900000")); // 10.0 * 0.89
+        assert_eq!(extra[1].lod_index, 2);
+        assert_eq!(extra[1].filename, "st_bochka_wood1_01_0123456789abcdef_lod2.smd");
+        assert!(extra[1].smd_text.contains("17.800000")); // 20.0 * 0.89
+
+        let qc3 = build_qc_with_lods(
+            &multi_model,
+            &phy,
+            &out_name,
+            "st_bochka_wood1_01_0123456789abcdef_ref.smd",
+            "st_bochka_wood1_01_0123456789abcdef_phys.smd",
+            &extra,
+        );
+        assert!(qc3.contains("$lod 15.5\n{\n\treplacemodel \"st_bochka_wood1_01_0123456789abcdef_ref.smd\" \"st_bochka_wood1_01_0123456789abcdef_lod1.smd\"\n}"));
+        assert!(qc3.contains("$lod 40\n{\n\treplacemodel \"st_bochka_wood1_01_0123456789abcdef_ref.smd\" \"st_bochka_wood1_01_0123456789abcdef_lod2.smd\"\n}"));
     }
 }

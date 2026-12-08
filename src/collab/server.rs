@@ -986,7 +986,7 @@ impl Core {
             }
             // a viewer holds nothing and drags nothing; asking is not an error worth a word
             (ToServer::Hold { .. } | ToServer::Moving { .. } | ToServer::Lease | ToServer::Save, Some(_)) if !role.can_edit() => {}
-            (ToServer::Op { op, items, base }, Some(p)) => self.on_op(id, p, op, items, base),
+            (ToServer::Op { op, items, base, strict_base }, Some(p)) => self.on_op(id, p, op, items, base, strict_base),
             (ToServer::Hold { ids }, Some(p)) => self.on_hold(id, p, ids),
             (ToServer::Look { pos, ang }, Some(p)) => {
                 let c = self.conns.get_mut(&id).unwrap();
@@ -1238,7 +1238,7 @@ impl Core {
         let holds: Vec<(u32, Vec<u64>)> = self.held.iter().map(|(p, ids)| (*p, ids.iter().copied().collect())).collect();
         let snapshot = caught_up.is_none();
         let caught_n = caught_up.as_ref().map_or(0, |c| c.missed.len());
-        self.send(id, &ToClient::Welcome { you: peer.clone(), line: self.state.line.clone(), seq: self.seq, lease, peers: self.peers(), holds, packs: Vec::new(), caught_up });
+        self.send(id, &ToClient::Welcome { you: peer.clone(), line: self.state.line.clone(), seq: self.seq, lease, peers: self.peers(), holds, packs: Vec::new(), caught_up, caps: proto::Caps { ground_size: true } });
         if snapshot {
             let text = self.doc.render();
             let name = self.map.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -1347,7 +1347,7 @@ impl Core {
         }
     }
 
-    fn on_op(&mut self, id: u32, p: Peer, op: u64, items: Vec<Item>, base: u64) {
+    fn on_op(&mut self, id: u32, p: Peer, op: u64, items: Vec<Item>, base: u64, strict_base: bool) {
         let session = self.conns[&id].session.clone().unwrap_or_default();
         let max_op = self.state.sessions.get(&session).map_or(0, |s| s.max_op);
         let facts = |doc: &Doc, items: &[Item]| items.iter().map(|i| Fact { key: i.key.whole(), state: doc.net_state(&i.key.whole()) }).collect::<Vec<_>>();
@@ -1361,7 +1361,7 @@ impl Core {
             return self.send(id, &ToClient::Reject { op, why: "old".into(), text: "Это изменение уже было обработано".into(), facts: f });
         }
         let leases = self.state.sessions.get(&session).map(|s| s.leases.clone()).unwrap_or_default();
-        let verdict = self.judge(p.id, &session, base, &leases, &items);
+        let verdict = self.judge(p.id, &session, base, strict_base, &leases, &items);
         if let Err((why, text)) = verdict {
             let f = facts(&self.doc, &items);
             if let Some(rec) = self.state.sessions.get_mut(&session) {
@@ -1831,14 +1831,22 @@ impl Core {
 
     /// Whether a change may go in: nobody else holds what it touches, the sender saw the current state of
     /// every thing, and new things take ids of the sender's ranges (or ids that existed before).
-    fn judge(&self, peer: u32, session: &str, base: u64, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
+    /// When `strict_base` is true, the server also requires `self.seq == base` and full solid states
+    /// (no `NetKey::Ground` cell diffs) so structural topology edits stay atomic across concurrent peers.
+    fn judge(&self, peer: u32, session: &str, base: u64, strict_base: bool, leases: &[[u64; 2]], items: &[Item]) -> Result<(), (String, String)> {
         if items.is_empty() || items.len() > proto::MAX_ITEMS {
             return Err(("bad".into(), "Пустое или слишком большое изменение".into()));
+        }
+        if strict_base && self.seq != base {
+            return Err(("stale".into(), "Карта на сервере уже изменилась — повторите изменение размера земли".into()));
         }
         let mut seen = HashSet::new();
         for it in items {
             if !seen.insert(&it.key) || !it.before.fits(&it.key) || !it.after.fits(&it.key) {
                 return Err(("bad".into(), "Изменение составлено с ошибкой".into()));
+            }
+            if strict_base && matches!(it.key, NetKey::Ground(_)) {
+                return Err(("bad".into(), "Изменение размера земли должно передавать блоки целиком".into()));
             }
             // ground: the numbers of the last stroke taken win, whoever holds the piece or changed other numbers
             // of it meanwhile; only a brush moved or rebuilt since refuses them
@@ -2266,15 +2274,15 @@ mod tests {
         let mut moved = doc.get(5).unwrap().clone();
         moved.set("origin", "9 9 9");
         let ok = vec![Item { key: NetKey::Ent(5), before: cur.clone(), after: NetState::Ent(Some(moved.clone())) }];
-        assert!(core.judge(1, "s", 0, &[], &ok).is_ok());
+        assert!(core.judge(1, "s", 0, false, &[], &ok).is_ok());
         let stale = vec![Item { key: NetKey::Ent(5), before: NetState::Ent(Some(lamp("0 0 0"))), after: NetState::Ent(Some(moved)) }];
-        assert_eq!(core.judge(1, "s", 0, &[], &stale).unwrap_err().0, "stale");
+        assert_eq!(core.judge(1, "s", 0, false, &[], &stale).unwrap_err().0, "stale");
         let new_far = vec![Item { key: NetKey::Ent(900), before: NetState::Ent(None), after: NetState::Ent(Some(lamp("0 0 0"))) }];
-        assert_eq!(core.judge(1, "s", 0, &[[10, 20]], &new_far).unwrap_err().0, "ids");
+        assert_eq!(core.judge(1, "s", 0, false, &[[10, 20]], &new_far).unwrap_err().0, "ids");
         let new_mine = vec![Item { key: NetKey::Ent(12), before: NetState::Ent(None), after: NetState::Ent(Some(lamp("0 0 0"))) }];
-        assert!(core.judge(1, "s", 0, &[[10, 20]], &new_mine).is_ok());
+        assert!(core.judge(1, "s", 0, false, &[[10, 20]], &new_mine).is_ok());
         let bad_solid = vec![Item { key: NetKey::Solid(13), before: NetState::Solid(None, crate::doc::SolidOwner::World), after: NetState::Solid(Some("solid\n{\n\"id\" \"13\"\n".into()), crate::doc::SolidOwner::World) }];
-        assert_eq!(core.judge(1, "s", 0, &[[10, 20]], &bad_solid).unwrap_err().0, "bad");
+        assert_eq!(core.judge(1, "s", 0, false, &[[10, 20]], &bad_solid).unwrap_err().0, "bad");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2297,14 +2305,14 @@ mod tests {
         let a = stroke("\"row0\" \"0 0 0 0 0\"", "\"row0\" \"9 0 0 0 0\"");
         let b = stroke("\"row1\" \"0 0 0 0 0\"", "\"row1\" \"0 0 0 0 5\"");
         for (s, items) in [("sa", a.clone()), ("sb", b)] {
-            core.judge(1, s, 0, &[], &items).unwrap();
+            core.judge(1, s, 0, false, &[], &items).unwrap();
             core.commit(None, s, 1, items, s.into(), None).unwrap();
         }
         let now = core.doc.solid(7).unwrap().to_string();
         assert!(now.contains("\"row0\" \"9 0 0 0 0\"") && now.contains("\"row1\" \"0 0 0 0 5\""), "{now}");
         // the same spot again: the last one taken wins
         let a2 = stroke("\"row0\" \"0 0 0 0 0\"", "\"row0\" \"4 0 0 0 0\"");
-        core.judge(1, "sb", 0, &[], &a2).unwrap();
+        core.judge(1, "sb", 0, false, &[], &a2).unwrap();
         core.commit(None, "sb", 2, a2, "sb".into(), None).unwrap();
         assert!(core.doc.solid(7).unwrap().contains("\"row0\" \"4 0 0 0 0\""));
         // the brush moved since: its numbers no longer fit
@@ -2313,16 +2321,16 @@ mod tests {
             before: core.doc.net_state(&NetKey::Solid(7)),
             after: NetState::Solid(Some(core.doc.solid(7).unwrap().replace("(0 0 0) (0 64 0) (64 64 0)", "(8 0 0) (8 64 0) (72 64 0)")), crate::doc::SolidOwner::World),
         }];
-        core.judge(1, "sa", 0, &[], &moved).unwrap();
+        core.judge(1, "sa", 0, false, &[], &moved).unwrap();
         core.commit(None, "sa", 2, moved, "sa".into(), None).unwrap();
-        assert_eq!(core.judge(1, "sa", 0, &[], &a).unwrap_err().0, "stale");
+        assert_eq!(core.judge(1, "sa", 0, false, &[], &a).unwrap_err().0, "stale");
         // a brush and its ground numbers in one change is no change an editor makes
         let cur = core.doc.solid(7).unwrap().to_string();
         let (cb, ca) = crate::doc::ground::diff(&cur, &cur.replacen("\"row1\" \"0 0 0 0 5\"", "\"row1\" \"1 0 0 0 5\"", 1)).unwrap();
         let fresh = Item { key: NetKey::Ground(7), before: NetState::Ground(Some(cb)), after: NetState::Ground(Some(ca)) };
-        assert!(core.judge(1, "sa", 0, &[], std::slice::from_ref(&fresh)).is_ok());
+        assert!(core.judge(1, "sa", 0, false, &[], std::slice::from_ref(&fresh)).is_ok());
         let both = vec![fresh, Item { key: NetKey::Solid(7), before: core.doc.net_state(&NetKey::Solid(7)), after: core.doc.net_state(&NetKey::Solid(7)) }];
-        assert_eq!(core.judge(1, "sa", 0, &[], &both).unwrap_err().0, "bad");
+        assert_eq!(core.judge(1, "sa", 0, false, &[], &both).unwrap_err().0, "bad");
         // the journal brings all of it back after a restart
         let want = core.doc.solid(7).unwrap().to_string();
         drop(core);
@@ -2358,7 +2366,7 @@ mod tests {
         lie.frame = "ffffffffffffffff".into();
         lie.sides[0].rows.get_mut("distances").unwrap()[0].2 = "1\" }".into();
         let items = vec![Item { key: NetKey::Ground(7), before: NetState::Ground(Some(lie)), after: NetState::Ground(Some(a)) }];
-        core.judge(1, "sa", 0, &[], &items).unwrap();
+        core.judge(1, "sa", 0, false, &[], &items).unwrap();
         let mine = core.own_numbers(&items).unwrap();
         let NetState::Ground(Some(b)) = &mine[0].before else { panic!() };
         assert_eq!(b.frame, crate::doc::ground::frame(&text));
@@ -2475,7 +2483,7 @@ mod tests {
         copy.set("targetname", "vorota");
         let new = vec![Item { key: NetKey::Ent(12), before: NetState::Ent(None), after: NetState::Ent(Some(copy)) }];
         // made before the journal's change reached that editor
-        assert_eq!(core.judge(2, "s2", 0, &[[10, 20]], &new).unwrap_err().0, "name");
+        assert_eq!(core.judge(2, "s2", 0, false, &[[10, 20]], &new).unwrap_err().0, "name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2569,5 +2577,152 @@ y".into()))).is_err());
         assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(64 64 64)")))).is_ok());
         assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(inf 64 64)")))).is_err());
         assert!(valid_state(&NetKey::Cordons, &NetState::Cordons(Some(area("(64 64 50000)")))).is_err());
+    }
+
+    fn test_conn(core: &mut Core, id: u32, peer: Option<Peer>, session: Option<String>) -> Receiver<Arc<Vec<u8>>> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        core.conns.insert(
+            id,
+            Conn {
+                tx,
+                queued: Arc::new(AtomicUsize::new(0)),
+                stream,
+                ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                authed: Arc::new(AtomicBool::new(peer.is_some())),
+                limit: Arc::new(Gauge::default()),
+                since: Instant::now(),
+                seen: Instant::now(),
+                peer,
+                session,
+                looks: (Instant::now(), 0),
+                closing: false,
+            },
+        );
+        rx
+    }
+
+    fn drain_msgs(rx: &Receiver<Arc<Vec<u8>>>) -> Vec<ToClient> {
+        rx.try_iter()
+            .filter_map(|b| proto::read_frame::<ToClient>(&mut b.as_slice(), proto::MAX_FRAME_DOWN).ok())
+            .filter_map(|f| match f {
+                Frame::Msg(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tile_solid(id: u64, side_id: u64) -> String {
+        format!(
+            "\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{side_id}\"\n\t\t\t\"plane\" \"(512 0 0) (512 512 0) (1024 512 0)\"\n\t\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t}}\n\t}}\n"
+        )
+    }
+
+    #[test]
+    fn strict_base_blocks_concurrent_overlap_race_enforces_viewer_and_preserves_retry() {
+        let dir = std::env::temp_dir().join(format!("rh_strict_base_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("m.vmf");
+        std::fs::write(&map, ground_map()).unwrap();
+        let mut core = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+
+        // Two editors join via on_hello and receive Welcome with caps.ground_size == true and distinct leases.
+        let rx_a = test_conn(&mut core, 1, None, None);
+        let rx_b = test_conn(&mut core, 2, None, None);
+        let hello = |name: &str, session: &str| ToServer::Hello {
+            proto: proto::PROTO,
+            build: proto::build(),
+            name: name.into(),
+            proof: String::new(),
+            session: session.into(),
+            resume: None,
+            login: None,
+        };
+        core.on_msg(1, hello("Алиса", "session_aaaa"), Some(Verdict::Code(true)));
+        core.on_msg(2, hello("Борис", "session_bbbb"), Some(Verdict::Code(true)));
+        let welcome_a = drain_msgs(&rx_a).into_iter().find(|m| matches!(m, ToClient::Welcome { .. })).unwrap();
+        let welcome_b = drain_msgs(&rx_b).into_iter().find(|m| matches!(m, ToClient::Welcome { .. })).unwrap();
+        let (lease_a, caps_a) = match welcome_a {
+            ToClient::Welcome { lease, caps, .. } => (lease, caps),
+            _ => unreachable!(),
+        };
+        let (lease_b, caps_b) = match welcome_b {
+            ToClient::Welcome { lease, caps, .. } => (lease, caps),
+            _ => unreachable!(),
+        };
+        assert!(caps_a.ground_size && caps_b.ground_size, "server advertises ground_size capability");
+
+        // Both clients independently plan adding a tile into the same empty cell at seq 0 with distinct leased IDs.
+        let id_a = lease_a[0];
+        let id_b = lease_b[0];
+        assert_ne!(id_a, id_b);
+        let item_a = Item {
+            key: NetKey::Solid(id_a),
+            before: NetState::Solid(None, crate::doc::SolidOwner::World),
+            after: NetState::Solid(Some(tile_solid(id_a, id_a + 1)), crate::doc::SolidOwner::World),
+        };
+        let item_b = Item {
+            key: NetKey::Solid(id_b),
+            before: NetState::Solid(None, crate::doc::SolidOwner::World),
+            after: NetState::Solid(Some(tile_solid(id_b, id_b + 1)), crate::doc::SolidOwner::World),
+        };
+
+        // Editor A commits first at base == 0 -> accepted atomically as seq 1.
+        core.on_msg(1, ToServer::Op { op: 1, items: vec![item_a.clone()], base: 0, strict_base: true }, None);
+        assert_eq!(core.seq, 1);
+        assert!(core.doc.solid(id_a).is_some());
+        assert!(drain_msgs(&rx_a).iter().any(|m| matches!(m, ToClient::Ack { op: 1, seq: 1 })));
+        assert!(drain_msgs(&rx_b).iter().any(|m| matches!(m, ToClient::Applied { seq: 1, .. })));
+
+        // Editor B arrives with base == 0 and distinct leased IDs -> strict_base rejects atomically with zero mutation.
+        let snap = core.doc.render();
+        core.on_msg(2, ToServer::Op { op: 1, items: vec![item_b.clone()], base: 0, strict_base: true }, None);
+        assert_eq!(core.seq, 1);
+        assert!(core.doc.solid(id_b).is_none());
+        assert_eq!(core.doc.render(), snap);
+        let msgs_b = drain_msgs(&rx_b);
+        assert!(msgs_b.iter().any(|m| matches!(m, ToClient::Reject { op: 1, why, .. } if why == "stale")), "{msgs_b:?}");
+
+        // Strict op rejects NetKey::Ground cell diffs (must send full NetKey::Solid).
+        let cur7 = core.doc.solid(7).unwrap().to_string();
+        let (gb, ga) = cells(&cur7, "\"row0\" \"0 0 0 0 0\"", "\"row0\" \"5 0 0 0 0\"");
+        let ground_item = Item { key: NetKey::Ground(7), before: NetState::Ground(Some(gb)), after: NetState::Ground(Some(ga)) };
+        core.on_msg(2, ToServer::Op { op: 2, items: vec![ground_item], base: 1, strict_base: true }, None);
+        let msgs_b2 = drain_msgs(&rx_b);
+        assert!(msgs_b2.iter().any(|m| matches!(m, ToClient::Reject { op: 2, why, .. } if why == "bad")), "{msgs_b2:?}");
+        assert_eq!(core.seq, 1);
+
+        // Normal op advances seq to 2; duplicate retry of Editor A's strict op 1 still receives idempotent Ack { op: 1, seq: 1 }.
+        let mut moved = core.doc.get(5).unwrap().clone();
+        moved.set("origin", "9 9 9");
+        let normal_item = Item { key: NetKey::Ent(5), before: core.doc.net_state(&NetKey::Ent(5)), after: NetState::Ent(Some(moved)) };
+        core.on_msg(2, ToServer::Op { op: 3, items: vec![normal_item], base: 1, strict_base: false }, None);
+        assert_eq!(core.seq, 2);
+        let _ = drain_msgs(&rx_a);
+        core.on_msg(1, ToServer::Op { op: 1, items: vec![item_a], base: 0, strict_base: true }, None);
+        let retry_a = drain_msgs(&rx_a);
+        assert!(retry_a.iter().any(|m| matches!(m, ToClient::Ack { op: 1, seq: 1 })), "{retry_a:?}");
+        assert_eq!(core.seq, 2);
+
+        // Viewer sending a strict_base op at exact current seq is rejected by server role guard with zero mutation.
+        let viewer_peer = Peer { id: 99, name: "Зритель".into(), color: [0; 3], user: "v".into(), role: Role::Viewer };
+        let rx_v = test_conn(&mut core, 3, Some(viewer_peer), Some("session_view".into()));
+        let before_v = core.doc.render();
+        core.on_msg(3, ToServer::Op { op: 1, items: vec![item_b], base: 2, strict_base: true }, None);
+        let msgs_v = drain_msgs(&rx_v);
+        assert!(msgs_v.iter().any(|m| matches!(m, ToClient::Reject { op: 1, why, .. } if why == "role")), "{msgs_v:?}");
+        assert_eq!(core.seq, 2);
+        assert_eq!(core.doc.render(), before_v);
+
+        // Restart replays journal with only accepted tile A and never rejected tile B.
+        drop(core);
+        let reopened = Core::open(map.clone(), dir.clone(), room_opts(&map, &dir)).unwrap();
+        assert_eq!(reopened.seq, 2);
+        assert!(reopened.doc.solid(id_a).is_some());
+        assert!(reopened.doc.solid(id_b).is_none());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

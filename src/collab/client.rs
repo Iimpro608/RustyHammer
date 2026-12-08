@@ -178,10 +178,19 @@ pub struct PeerView {
 
 type HistoryRows = HashMap<Key, Vec<objhist::Entry>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrictHistory {
+    Push(u64),
+    Undo(u64),
+    Redo(u64),
+}
+
 struct Sent {
     op: u64,
     items: Vec<Item>,
     base: u64,
+    strict_base: bool,
+    strict_history: Option<StrictHistory>,
     history: HistoryRows,
 }
 
@@ -270,6 +279,7 @@ pub struct Collab {
     pub saved: Option<(u64, bool, String, String)>,
     pub refusal: Option<String>,
     pub server_build: Option<String>,
+    pub caps: proto::Caps,
     heard: Instant,
     pinged: Instant,
     flushed: Instant,
@@ -363,6 +373,7 @@ impl Default for Collab {
             saved: None,
             refusal: None,
             server_build: None,
+            caps: proto::Caps::default(),
             heard: now,
             pinged: now,
             flushed: now,
@@ -416,7 +427,10 @@ impl Collab {
     fn resend(&self) {
         if self.role.can_edit() {
             for s in &self.sent {
-                self.send(&ToServer::Op { op: s.op, items: s.items.clone(), base: s.base });
+                if s.strict_base && !self.caps.ground_size {
+                    continue;
+                }
+                self.send(&ToServer::Op { op: s.op, items: s.items.clone(), base: s.base, strict_base: s.strict_base });
             }
         }
     }
@@ -478,6 +492,7 @@ impl Collab {
         self.connecting = None;
         self.retry_at = None;
         self.phase = Phase::Refused;
+        self.caps = proto::Caps::default();
         self.login = None;
         self.admin_requests.clear();
         self.after_password.clear();
@@ -489,6 +504,7 @@ impl Collab {
         self.link = None;
         self.connecting = None;
         self.phase = Phase::Lost;
+        self.caps = proto::Caps::default();
         self.lost_since.get_or_insert_with(Instant::now);
         self.retry_at = Some(Instant::now() + delay);
         self.peers.clear();
@@ -861,7 +877,6 @@ pub fn unshared_action(a: &crate::actions::Action) -> Option<&'static str> {
         Action::Disp(r) if matches!(r.op.as_str(), "make" | "remove" | "sew") => Some("Рельеф из блоков"),
         Action::GroundSel(r) if r.op == "lay" => Some("Положить землю"),
         Action::GroundSel(r) if r.op == "add" && !r.dry => Some("Добавить землю"),
-        Action::GroundSel(r) if r.op == "size" => Some("Размер земли"),
         // the blend is a file in this map's resources folder: the others' maps would show it missing
         Action::GroundSel(r) if r.op == "material" && r.own_blend() => Some("Песок и снег"),
         Action::Heightmap(r) if r.op == "create" => Some("Рельеф из картинки"),
@@ -1386,6 +1401,7 @@ pub fn status(world: &World) -> Value {
         "saved": c.saved.as_ref().map(|s| json!({"seq": s.0, "ok": s.1, "file": s.2, "text": s.3})),
         "refusal": c.refusal,
         "server_build": c.server_build,
+        "caps": c.caps,
         "map_name": c.map_name,
         "moving": c.peers.values().filter_map(|p| p.moving.as_ref().filter(|(_, t)| t.elapsed() < MOVE_STALE).map(|(m, _)| json!({"peer": p.peer.id, "t": m.t, "angle": m.angle}))).collect::<Vec<_>>(),
         "room": world.get_resource::<super::room::Room>().map(|r| r.json()),
@@ -1413,6 +1429,9 @@ pub fn status(world: &World) -> Value {
 pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<String> {
     if !active(world) {
         return None;
+    }
+    if g.strict_ground_size {
+        return strict_undo_refusal(world, g, redo);
     }
     let c = world.resource::<Collab>();
     let ed = world.resource::<Editor>();
@@ -1485,6 +1504,348 @@ pub fn undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<Stri
             if !ok {
                 return Some(format!("Нельзя {what} «{}»: группу уже изменили после вас", g.label));
             }
+        }
+    }
+    None
+}
+
+pub(crate) fn current_seq(world: &World) -> u64 {
+    world.get_resource::<Collab>().map_or(0, |c| c.seq)
+}
+
+pub(crate) fn shared_line(world: &World) -> String {
+    world.get_resource::<Collab>().map(|c| c.line.clone()).unwrap_or_default()
+}
+
+/// Preflight check for «Размер земли» and strict undo/redo in Online mode.
+/// Returns `Ok(None)` for local maps, `Ok(Some(base_seq))` when Online is live, synced, capable,
+/// and idle with zero pending/unsent work, or `Err(reason)` explaining why it is refused.
+pub(crate) fn ground_size_preflight(world: &World) -> Result<Option<u64>, String> {
+    if !active(world) {
+        return Ok(None);
+    }
+    if viewer(world) {
+        return Err(VIEWER_TEXT.into());
+    }
+    let c = world.resource::<Collab>();
+    if c.phase != Phase::Live || c.link.is_none() {
+        return Err("«Размер земли» в режиме «Онлайн» требует живой связи с сервером — дождитесь переподключения".into());
+    }
+    if !c.caps.ground_size {
+        return Err("Этот сервер не поддерживает «Размер земли» в режиме «Онлайн» (нужен обновлённый сервер). Обычное редактирование работает как прежде.".into());
+    }
+    let Some(ed) = world.get_resource::<Editor>() else {
+        return Err("карта ещё не открыта".into());
+    };
+    if !on_current_shared_doc(world) || c.doc_epoch != Some(ed.doc.epoch) {
+        return Err("Дождитесь полной загрузки общей карты с сервера".into());
+    }
+    if world.get_resource::<crate::sculpt::Stroke>().is_some_and(|s| s.id.is_some()) {
+        return Err("Сначала завершите мазок кистью рельефа".into());
+    }
+    if !c.sent.is_empty() || ed.doc.net_touched_any() > 0 || !c.need_facts.is_empty() || !c.replay.is_empty() {
+        return Err("Подождите секунду: завершается синхронизация предыдущих правок с сервером".into());
+    }
+    Ok(Some(c.seq))
+}
+
+/// Verifies lease capacity (`lease + lease_next`) for `need` new ids before planning or mutating.
+/// Requests a fresh lease from the server when possible and returns a short retry message.
+pub(crate) fn ensure_lease_for(world: &mut World, need: u64) -> Result<(), String> {
+    if !active(world) || need == 0 {
+        return Ok(());
+    }
+    let (cap, has_next) = {
+        let ed = world.resource::<Editor>();
+        (ed.doc.lease_capacity(), ed.doc.has_lease_next())
+    };
+    if cap >= need {
+        return Ok(());
+    }
+    if !has_next {
+        let mut c = world.resource_mut::<Collab>();
+        if !c.lease_asked {
+            c.lease_asked = true;
+            c.send(&ToServer::Lease);
+        }
+        return Err(format!("Недостаточно свободных номеров для новых кусков земли (нужно {need}, доступно {cap}): запросили запас у сервера — повторите через секунду"));
+    }
+    Err(format!("Для этого шага «Размер земли» нужно {need} номеров, а в выданном запасе только {cap}. Увеличивайте землю меньшими шагами."))
+}
+
+/// Returns a refusal sentence if any solid/entity in `ids` is currently held by another peer.
+pub(crate) fn peer_holds_any(world: &World, ids: impl IntoIterator<Item = u64>) -> Option<String> {
+    if !active(world) {
+        return None;
+    }
+    let c = world.resource::<Collab>();
+    for id in ids {
+        if let Some(p) = c.holds.get(&id) {
+            return Some(format!("Нельзя изменить размер земли: один из затрагиваемых блоков сейчас держит {}", c.name_of(*p)));
+        }
+    }
+    None
+}
+
+/// Validates item count, state syntax/numbers, and serialized frame size against server limits.
+pub(crate) fn validate_strict_items(items: &[Item], base: u64) -> Result<(), String> {
+    if items.is_empty() {
+        return Err("Нет изменений для отправки на сервер".into());
+    }
+    if items.len() > proto::MAX_ITEMS {
+        return Err(format!("Слишком большое изменение ({} элементов, предел {}): меняйте размер земли меньшими шагами", items.len(), proto::MAX_ITEMS));
+    }
+    for it in items {
+        if let Err(e) = super::server::valid_state(&it.key, &it.after) {
+            return Err(format!("Изменение не прошло проверку: {e}"));
+        }
+    }
+    let probe = ToServer::Op { op: u64::MAX, items: items.to_vec(), base, strict_base: true };
+    let len = proto::json_frame_len(&probe).ok_or_else(|| "Не удалось подготовить изменение для отправки".to_string())?;
+    if len > proto::MAX_FRAME_UP as usize {
+        return Err(format!(
+            "Изменение слишком велико для одного пакета ({} МБ при пределе {} МБ): меняйте размер земли меньшими шагами",
+            (len >> 20).max(1),
+            proto::MAX_FRAME_UP >> 20
+        ));
+    }
+    Ok(())
+}
+
+/// Immediately flushes a strict ground-size transaction as a single atomic `Op` with `strict_base: true`
+/// and full `NetKey::Solid` payloads (never downgraded to `NetKey::Ground` cell diffs).
+pub(crate) fn flush_strict(world: &mut World, base: u64, strict_history: Option<StrictHistory>) {
+    if !active(world) || viewer(world) {
+        return;
+    }
+    if world.get_resource::<Editor>().is_some_and(|e| e.doc.net_touched_any() != 0) {
+        observe_history(world);
+    }
+    let Some(mut ed) = world.get_resource_mut::<Editor>() else { return };
+    let low = ed.doc.lease_left().is_some_and(|n| n < LEASE_LOW) && !ed.doc.has_lease_next();
+    let changes = ed.doc.take_net();
+    let mut c = world.resource_mut::<Collab>();
+    let history = std::mem::take(&mut c.history);
+    c.flushed = Instant::now();
+    c.base = None;
+    if (low || c.awaiting_edit_lease) && !c.lease_asked {
+        c.lease_asked = true;
+        c.send(&ToServer::Lease);
+    }
+    if changes.is_empty() || !c.caps.ground_size {
+        return;
+    }
+    let items: Vec<Item> = changes.into_iter().map(|(key, before, after)| Item { key, before, after }).collect();
+    let op = c.next_op;
+    c.next_op += 1;
+    for it in &items {
+        *c.sent_keys.entry(it.key.clone()).or_default() += 1;
+    }
+    c.send(&ToServer::Op { op, items: items.clone(), base, strict_base: true });
+    c.sent.push_back(Sent { op, items, base, strict_base: true, strict_history, history });
+}
+
+fn unwind_strict_history_on(h: &mut editor::History, sh: StrictHistory) {
+    match sh {
+        StrictHistory::Push(id) => {
+            h.undo.retain(|g| g.strict_id != Some(id));
+            h.redo.retain(|g| g.strict_id != Some(id));
+        }
+        StrictHistory::Undo(id) => {
+            if let Some(pos) = h.redo.iter().rposition(|g| g.strict_id == Some(id)) {
+                let g = h.redo.remove(pos);
+                h.undo.push(g);
+            }
+        }
+        StrictHistory::Redo(id) => {
+            if let Some(pos) = h.undo.iter().rposition(|g| g.strict_id == Some(id)) {
+                let g = h.undo.remove(pos);
+                h.redo.push(g);
+            }
+        }
+    }
+}
+
+fn strict_undo_refusal(world: &World, g: &editor::Group, redo: bool) -> Option<String> {
+    let what = if redo { "вернуть" } else { "отменить" };
+    let base_seq = match ground_size_preflight(world) {
+        Ok(Some(seq)) => seq,
+        Ok(None) => return None,
+        Err(why) => return Some(why),
+    };
+    let c = world.resource::<Collab>();
+    let ed = world.resource::<Editor>();
+    let blame = |id: u64| -> String {
+        if let Some(p) = c.holds.get(&id) {
+            return format!("Нельзя {what} «{}»: это сейчас держит {}", g.label, c.name_of(*p));
+        }
+        match c.last_by.get(&id) {
+            Some(p) => format!("Нельзя {what} «{}»: {} уже изменил(а) это после вас", g.label, c.name_of(*p)),
+            None => format!("Нельзя {what} «{}»: это уже изменили после вас", g.label),
+        }
+    };
+    // Exact state and hold check for every touched solid/entity (never use ground_step partial merge).
+    for s in &g.solids {
+        let want = if redo { &s.before } else { &s.after };
+        if c.holds.contains_key(&s.id) || ed.doc.solid(s.id) != want.as_deref() {
+            return Some(blame(s.id));
+        }
+    }
+    for ch in &g.changes {
+        let want = if redo { &ch.before } else { &ch.after };
+        if c.holds.contains_key(&ch.id) || ed.doc.get(ch.id) != want.as_ref() {
+            return Some(blame(ch.id));
+        }
+    }
+    let mut removing: HashSet<u64> = HashSet::new();
+    let mut restoring: Vec<(u64, &str)> = Vec::new();
+    let mut modifying: HashMap<u64, &str> = HashMap::new();
+    for s in &g.solids {
+        let cur = ed.doc.solid(s.id);
+        let target = if redo { s.after.as_deref() } else { s.before.as_deref() };
+        match (cur, target) {
+            (Some(_), None) => {
+                removing.insert(s.id);
+            }
+            (None, Some(t)) => {
+                restoring.push((s.id, t));
+            }
+            (Some(_), Some(t)) => {
+                modifying.insert(s.id, t);
+            }
+            (None, None) => {}
+        }
+    }
+    if !restoring.is_empty() {
+        let mut live_ids: HashSet<u64> = HashSet::new();
+        for (id, _) in ed.doc.points() {
+            live_ids.insert(id);
+        }
+        for (id, _) in ed.doc.heads() {
+            live_ids.insert(id);
+        }
+        for (sid, _) in ed.doc.solids() {
+            if removing.contains(&sid) {
+                continue;
+            }
+            live_ids.insert(sid);
+            if let Some(t) = ed.doc.solid(sid) {
+                live_ids.extend(crate::doc::text_ids(t));
+            }
+        }
+        let mut batch_ids: HashSet<u64> = HashSet::new();
+        for &(sid, text) in &restoring {
+            if live_ids.contains(&sid) || !batch_ids.insert(sid) {
+                return Some(format!("Нельзя {what} «{}»: номер блока {sid} уже занят на карте", g.label));
+            }
+            for inner in crate::doc::text_ids(text) {
+                if inner != sid && (live_ids.contains(&inner) || !batch_ids.insert(inner)) {
+                    return Some(format!("Нельзя {what} «{}»: номер стороны {inner} уже занят на карте", g.label));
+                }
+            }
+        }
+    }
+    let mut cache = crate::bounds::InfoCache::new();
+    let f = crate::bounds::find(&ed.doc, &mut cache);
+    const EPS: f64 = 0.5;
+    let tile_step = crate::disp_make::TILE;
+    for &(_, text) in &restoring {
+        let Some(info) = crate::bounds::parse(text) else { continue };
+        if !info.disp {
+            continue;
+        }
+        let ci = ((info.lo[0] / tile_step).round() as i64, (info.lo[1] / tile_step).round() as i64);
+        let overlap = f.tiles.iter().any(|t| {
+            !removing.contains(&t.id)
+                && t.lo[2] < info.hi[2] - EPS
+                && t.hi[2] > info.lo[2] + EPS
+                && ((t.lo[0] / tile_step).round() as i64, (t.lo[1] / tile_step).round() as i64) == ci
+        });
+        if overlap {
+            return Some(format!("Нельзя {what} «{}»: клетка восстанавливаемой земли уже занята другим куском", g.label));
+        }
+    }
+    let removed_tiles: Vec<&crate::bounds::Tile> = f.tiles.iter().filter(|t| removing.contains(&t.id)).collect();
+    let mut target_shell: Option<(&crate::bounds::Shell, [f64; 2], [f64; 2])> = None;
+    for sh in &f.shells {
+        let slab_ids = sh.slab_ids();
+        if slab_ids.iter().any(|id| modifying.contains_key(id)) {
+            let mut x_thin: Vec<(f64, f64)> = Vec::new();
+            let mut y_thin: Vec<(f64, f64)> = Vec::new();
+            for sid in &slab_ids {
+                let Some(t) = modifying.get(sid).copied().or_else(|| ed.doc.solid(*sid)) else { continue };
+                let Some(info) = crate::bounds::parse(t) else { continue };
+                let dx = info.hi[0] - info.lo[0];
+                let dy = info.hi[1] - info.lo[1];
+                let dz = info.hi[2] - info.lo[2];
+                if dx < dy && dx < dz {
+                    x_thin.push((info.lo[0], info.hi[0]));
+                } else if dy < dx && dy < dz {
+                    y_thin.push((info.lo[1], info.hi[1]));
+                }
+            }
+            if x_thin.len() == 2 && y_thin.len() == 2 {
+                x_thin.sort_by(|a, b| a.0.total_cmp(&b.0));
+                y_thin.sort_by(|a, b| a.0.total_cmp(&b.0));
+                target_shell = Some((sh, [x_thin[0].1, y_thin[0].1], [x_thin[1].0, y_thin[1].0]));
+                break;
+            }
+        }
+    }
+    if !removed_tiles.is_empty() || target_shell.is_some() {
+        let removing_ents: HashSet<u64> = g.changes.iter().filter(|ch| if redo { ch.after.is_none() } else { ch.before.is_none() }).map(|ch| ch.id).collect();
+        let piece_shell = target_shell.map(|(sh, _, _)| sh).or_else(|| {
+            let t = removed_tiles.first()?;
+            let mid = [(t.lo[0] + t.hi[0]) / 2.0, (t.lo[1] + t.hi[1]) / 2.0, t.hi[2]];
+            f.shells.iter().find(|s| s.holds(mid))
+        });
+        let top = piece_shell.map_or_else(|| removed_tiles.iter().map(|t| t.hi[2]).fold(f64::MIN, f64::max) + 4096.0, |sh| sh.hi[2]);
+        let mut stranded = Vec::new();
+        for it in &f.items {
+            if it.ground {
+                continue;
+            }
+            if (it.solid && removing.contains(&it.id)) || (!it.solid && removing_ents.contains(&it.id)) {
+                continue;
+            }
+            let mid = [(it.lo[0] + it.hi[0]) / 2.0, (it.lo[1] + it.hi[1]) / 2.0, (it.lo[2] + it.hi[2]) / 2.0];
+            if let Some(sh) = piece_shell {
+                if !sh.holds(mid) {
+                    continue;
+                }
+            }
+            let over = removed_tiles.iter().any(|t| mid[0] >= t.lo[0] && mid[0] <= t.hi[0] && mid[1] >= t.lo[1] && mid[1] <= t.hi[1] && mid[2] >= t.lo[2] - EPS && mid[2] <= top);
+            let outside = target_shell.is_some_and(|(_, nlo, nhi)| mid[0] < nlo[0] || mid[0] > nhi[0] || mid[1] < nlo[1] || mid[1] > nhi[1]);
+            if over || outside {
+                stranded.push(it.clone());
+            }
+        }
+        if !stranded.is_empty() {
+            let (_, words) = crate::groundsize::things_words(&ed.doc, &stranded);
+            return Some(format!("Нельзя {what} «{}»: на убираемом участке стоят объекты ({words}) — сначала уберите или перенесите их", g.label));
+        }
+    }
+    let mut preview: Vec<Item> = Vec::with_capacity(g.solids.len() + g.changes.len());
+    for s in &g.solids {
+        let before = ed.doc.net_state(&NetKey::Solid(s.id));
+        let target = if redo { s.after.clone() } else { s.before.clone() };
+        let owner = ed.doc.solid_owner(s.id).cloned().unwrap_or_else(|| s.owner.clone());
+        let after = NetState::Solid(target, owner);
+        if !before.same(&after) {
+            preview.push(Item { key: NetKey::Solid(s.id), before, after });
+        }
+    }
+    for ch in &g.changes {
+        let before = ed.doc.net_state(&NetKey::Ent(ch.id));
+        let target = if redo { ch.after.clone() } else { ch.before.clone() };
+        let after = NetState::Ent(target);
+        if !before.same(&after) {
+            preview.push(Item { key: NetKey::Ent(ch.id), before, after });
+        }
+    }
+    if !preview.is_empty() {
+        if let Err(why) = validate_strict_items(&preview, base_seq) {
+            return Some(why);
         }
     }
     None
@@ -2163,7 +2524,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 }
             }
         }
-        ToClient::Welcome { you, line, seq, lease, peers, holds, packs, caught_up } => {
+        ToClient::Welcome { you, line, seq, lease, peers, holds, packs, caught_up, caps } => {
             logged_in(world);
             let you = clean_peer(you);
             let c = world.resource::<Collab>();
@@ -2173,6 +2534,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
             }
             {
                 let mut c = world.resource_mut::<Collab>();
+                c.caps = caps;
                 c.me = Some(you.clone());
                 c.role = you.role;
                 c.peers = peers.into_iter().filter(|p| p.id != you.id).map(clean_peer).map(|p| (p.id, PeerView { peer: p, look: None, moving: None, shown: Vec::new() })).collect();
@@ -2209,6 +2571,37 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                     }
                     // A missed acknowledgement can confirm part of the stroke being rolled back.
                     if you.role == Role::Viewer { enter_viewer(world, true, demoted); }
+                    // If the server after catch-up does not advertise ground_size, drop any unconfirmed strict ops cleanly.
+                    let dropped_strict: Vec<Sent> = if !caps.ground_size {
+                        let mut c = world.resource_mut::<Collab>();
+                        let mut dropped = Vec::new();
+                        let mut kept = VecDeque::new();
+                        for s in std::mem::take(&mut c.sent) {
+                            if s.strict_base {
+                                c.untrack(&s.items);
+                                c.need_facts.extend(s.items.iter().map(|it| it.key.whole()));
+                                dropped.push(s);
+                            } else {
+                                kept.push_back(s);
+                            }
+                        }
+                        c.sent = kept;
+                        dropped
+                    } else {
+                        Vec::new()
+                    };
+                    for s in dropped_strict {
+                        let undo_items: Vec<Item> = s.items.into_iter().map(|mut it| { std::mem::swap(&mut it.before, &mut it.after); it }).collect();
+                        rollback_items(world, undo_items, true);
+                        if !s.history.is_empty() {
+                            objhist::forget_steps(world, s.history);
+                        }
+                        if let Some(sh) = s.strict_history {
+                            if let Some(mut h) = world.get_resource_mut::<editor::History>() {
+                                unwind_strict_history_on(&mut h, sh);
+                            }
+                        }
+                    }
                     let lease = {
                         let mut c = world.resource_mut::<Collab>();
                         c.seq = c.seq.max(seq);
@@ -2254,7 +2647,7 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
         }
         ToClient::Ack { op, seq } => ack(world, op, seq),
         ToClient::Reject { op, why, text, facts } => {
-            {
+            let (strict_base, strict_hist, obj_hist) = {
                 let mut c = world.resource_mut::<Collab>();
                 let Some(pos) = c.sent.iter().position(|s| s.op == op) else { return };
                 let s = c.sent.remove(pos).unwrap();
@@ -2271,11 +2664,32 @@ pub(super) fn on_msg(world: &mut World, m: ToClient) {
                 if c.refused.len() > 50 {
                     c.refused.remove(0);
                 }
-            }
+                (s.strict_base, s.strict_history, s.history)
+            };
             if why == "role" {
                 viewer_refusal(world);
             }
             apply_facts(world, &facts);
+            if strict_base || strict_hist.is_some() {
+                if !obj_hist.is_empty() {
+                    objhist::forget_steps(world, obj_hist);
+                }
+                if let Some(sh) = strict_hist {
+                    if let Some(mut h) = world.get_resource_mut::<editor::History>() {
+                        unwind_strict_history_on(&mut h, sh);
+                    }
+                }
+                if world.contains_resource::<crate::groundsel::GroundSel>() && world.contains_resource::<crate::terrain::Terrain>() {
+                    let cur = world.resource::<crate::groundsel::GroundSel>().ids.clone();
+                    if !cur.is_empty() {
+                        crate::groundsel::reselect(world, cur);
+                    }
+                    if why != "role" && why != "old" {
+                        crate::groundsel::say_note(world, format!("Размер земли не применён: {}", sanitize(&text, 240)));
+                    }
+                }
+                crate::groundsize::invalidate_cache(world);
+            }
         }
         ToClient::Holds { peer, ids } => {
             {
@@ -2626,7 +3040,7 @@ fn apply_states(world: &mut World, items: &[Item], source: Source) -> Vec<(NetKe
                         ground_in.push((*id, cells.clone()));
                     }
                     brushes.extend(t);
-                    if source == Source::Rollback && !it.after.exists() {
+                    if (source == Source::Rollback || source == Source::Facts) && !it.after.exists() {
                         ed.doc.discard_refused_slot(&it.key);
                     }
                     if let NetKey::Ent(id) = it.key {
@@ -2780,17 +3194,38 @@ fn on_map(world: &mut World, bytes: Vec<u8>) {
             })
             .ok();
     }
-    // changes of this editor the server has not confirmed go back onto the fresh map after it opens
+    // changes of this editor the server has not confirmed go back onto the fresh map after it opens;
+    // strict ground-size transactions are never replayed as non-strict ops after a full snapshot reload
     let mut replay = std::mem::take(&mut world.resource_mut::<Collab>().replay);
+    let mut dropped_strict: Vec<StrictHistory> = Vec::new();
+    let mut dropped_strict_any = false;
     {
         let mut c = world.resource_mut::<Collab>();
         for s in std::mem::take(&mut c.sent) {
+            if s.strict_base {
+                dropped_strict_any = true;
+                if let Some(sh) = s.strict_history {
+                    dropped_strict.push(sh);
+                }
+                continue;
+            }
             replay.extend(s.items);
         }
         c.sent_keys.clear();
         c.history.clear();
     }
     put_aside_undo(world);
+    if dropped_strict_any {
+        let mut c = world.resource_mut::<Collab>();
+        if let Some(h) = c.kept_undo.as_mut() {
+            for sh in dropped_strict {
+                unwind_strict_history_on(h, sh);
+            }
+        }
+        let msg = "Неподтверждённое изменение размера земли отменено при полной загрузке карты — повторите при необходимости".to_string();
+        c.refused.push(msg.clone());
+        c.note(msg);
+    }
     if let Some(mut ed) = world.get_resource_mut::<Editor>() {
         for (key, before, after) in ed.doc.take_net() {
             replay.push(net_item(key, before, after));
@@ -3201,8 +3636,8 @@ fn flush(world: &mut World, now: bool) {
         *c.sent_keys.entry(it.key.clone()).or_default() += 1;
     }
     let base = c.base.take().unwrap_or(c.seq);
-    c.send(&ToServer::Op { op, items: items.clone(), base });
-    c.sent.push_back(Sent { op, items, base, history });
+    c.send(&ToServer::Op { op, items: items.clone(), base, strict_base: false });
+    c.sent.push_back(Sent { op, items, base, strict_base: false, strict_history: None, history });
 }
 
 /// Selected things are held: others see them as taken and cannot change them.
@@ -3466,7 +3901,7 @@ mod tests {
         let mut world = World::new();
         let mut c = Collab { mode: Mode::Accounts, name: "Ирина".into(), ..Default::default() };
         let item = Item { key: NetKey::Ent(84), before: crate::doc::NetState::Ent(None), after: crate::doc::NetState::Ent(None) };
-        c.sent.push_back(Sent { op: 3, base: 0, items: vec![item.clone()], history: Default::default() });
+        c.sent.push_back(Sent { op: 3, base: 0, strict_base: false, strict_history: None, items: vec![item.clone()], history: Default::default() });
         world.insert_resource(c);
         ack(&mut world, 3, 1);
         ack(&mut world, 3, 1);
@@ -3628,7 +4063,7 @@ mod tests {
         editor::apply_world_key(&mut w, "Небо", "skyname", "local".into()).unwrap();
         w.resource_mut::<Collab>().phase = Phase::Hello;
         on_msg(&mut w, ToClient::Welcome {
-            you, line: "map".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+            you, line: "map".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None, caps: proto::Caps::default(),
         });
         assert_eq!(w.resource::<editor::History>().undo.len(), 1);
         assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("local"));
@@ -3963,7 +4398,7 @@ mod tests {
         let you = w.resource::<Collab>().me.clone().unwrap();
         on_msg(&mut w, ToClient::Welcome {
             you, line: "map".into(), seq: 3, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![],
-            caught_up: Some(proto::CatchUp { missed: vec![] }),
+            caught_up: Some(proto::CatchUp { missed: vec![] }), caps: proto::Caps::default(),
         });
         let frame = proto::read_frame::<ToServer>(&mut out.try_recv().unwrap().as_slice(), proto::MAX_FRAME_UP).unwrap();
         assert!(matches!(frame, Frame::Msg(ToServer::Facts { keys }) if keys == [key.clone()]));
@@ -3985,7 +4420,7 @@ mod tests {
         let mut head = doc.head(9).unwrap();
         head.set("targetname", "door");
         world.init_resource::<ObjHist>();
-        world.resource_mut::<Collab>().sent.push_back(Sent { op: 1, base: 0, items: Vec::new(), history: Default::default() });
+        world.resource_mut::<Collab>().sent.push_back(Sent { op: 1, base: 0, strict_base: false, strict_history: None, items: Vec::new(), history: Default::default() });
         let facts = vec![Fact { key, state: NetState::Head(Some(head)) }];
         let now = || crate::app::time::unix(std::time::SystemTime::now());
         let start = now();
@@ -4130,7 +4565,7 @@ mod tests {
         let you = Peer { id: 1, name: "Ян".into(), color: [0; 3], user: "Ян".into(), role: Role::Viewer };
         on_msg(&mut world, ToClient::Welcome {
             you, line: "map".into(), seq: 1, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![],
-            caught_up: None,
+            caught_up: None, caps: proto::Caps::default(),
         });
         let mut c = world.resource_mut::<Collab>();
         assert_eq!(c.phase, Phase::Hello);
@@ -4218,7 +4653,7 @@ mod tests {
     fn changed_certificate_stops_retry_with_unsent_work() {
         let mut world = World::new();
         let mut c = Collab { mode: Mode::Accounts, phase: Phase::Lost, fingerprint: Some("ab".repeat(32)), lost_since: Some(Instant::now()), ..Default::default() };
-        c.sent.push_back(Sent { op: 9, base: 1, items: Vec::new(), history: Default::default() });
+        c.sent.push_back(Sent { op: 9, base: 1, strict_base: false, strict_history: None, items: Vec::new(), history: Default::default() });
         let (tx, rx) = mpsc::channel();
         tx.send(Ok(Connected::Trust { fingerprint: "cd".repeat(32), changed_from: c.fingerprint.clone() })).ok().unwrap();
         c.connecting = Some(Mutex::new(rx));
@@ -4329,7 +4764,7 @@ mod tests {
         let you = w.resource_mut::<Collab>().me.take().unwrap();
         w.resource_mut::<Collab>().line = "same-line".into();
         on_msg(&mut w, ToClient::Welcome {
-            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None, caps: proto::Caps::default(),
         });
         put_aside_undo(&mut w);
         w.insert_resource(editor::History::default());
@@ -4344,7 +4779,7 @@ mod tests {
         let you = w.resource_mut::<Collab>().me.take().unwrap();
         w.resource_mut::<Collab>().line = "old-line".into();
         on_msg(&mut w, ToClient::Welcome {
-            you, line: "new-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+            you, line: "new-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None, caps: proto::Caps::default(),
         });
         put_aside_undo(&mut w);
         w.insert_resource(editor::History::default());
@@ -4359,7 +4794,7 @@ mod tests {
         let you = Peer { role: Role::Viewer, ..w.resource_mut::<Collab>().me.take().unwrap() };
         w.resource_mut::<Collab>().line = "same-line".into();
         on_msg(&mut w, ToClient::Welcome {
-            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None,
+            you, line: "same-line".into(), seq: 0, lease: [0, 0], peers: vec![], holds: vec![], packs: vec![], caught_up: None, caps: proto::Caps::default(),
         });
         put_aside_undo(&mut w);
         w.insert_resource(editor::History::default());
@@ -4852,5 +5287,459 @@ mod tests {
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn online_groundsize_world(caps_ground_size: bool) -> (World, Receiver<Vec<u8>>, [f64; 2], [f64; 2]) {
+        use crate::app::newmap::{NewMapReq, Spec, vmf_text};
+        let text = vmf_text(&Spec::of(&NewMapReq::default()).unwrap()).unwrap();
+        let mut w = live_editor(&text);
+        let out = test_link(&mut w);
+        w.init_resource::<crate::brushes::BrushSel>();
+        w.init_resource::<crate::groundsel::GroundSel>();
+        w.init_resource::<crate::groundsize::SizeUi>();
+        let (path, epoch, piece) = {
+            let mut ed = w.resource_mut::<Editor>();
+            ed.doc.path = PathBuf::from("shared_groundsize.vmf");
+            ed.doc.give_lease(50_000, 50_200);
+            let f = crate::bounds::find(&ed.doc, &mut crate::bounds::InfoCache::new());
+            let p = crate::groundsize::pieces(&f).remove(0);
+            (ed.doc.path.clone(), ed.doc.epoch, p)
+        };
+        w.resource_mut::<crate::groundsel::GroundSel>().ids = piece.ids.iter().copied().collect();
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.cache = Some(path);
+            c.doc_epoch = Some(epoch);
+            c.line = "gs-line".into();
+            c.seq = 5;
+            c.caps = proto::Caps { ground_size: caps_ground_size };
+        }
+        (w, out, piece.lo, piece.hi)
+    }
+
+    fn drain_sent_msgs(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
+        out.try_iter()
+            .filter_map(|b| proto::read_frame::<ToServer>(&mut b.as_slice(), proto::MAX_FRAME_UP).ok())
+            .filter_map(|f| match f {
+                Frame::Msg(m) => Some(m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drain_sent_ops(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
+        drain_sent_msgs(out)
+            .into_iter()
+            .filter(|m| matches!(m, ToServer::Op { .. }))
+            .collect()
+    }
+
+    #[test]
+    fn online_groundsize_capability_viewer_and_preflight_guards() {
+        let step = crate::disp_make::TILE;
+        // 1) Older v5 server (caps.ground_size == false) refuses only groundsize even with matching build string.
+        let (mut w, out, lo, hi) = online_groundsize_world(false);
+        w.resource_mut::<Collab>().server_build = Some(proto::build());
+        let snap = w.resource::<Editor>().doc.render();
+        let cap_before = w.resource::<Editor>().doc.lease_capacity();
+        let err = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap_err();
+        assert!(err.contains("не поддерживает «Размер земли»"), "{err}");
+        assert_eq!(w.resource::<Editor>().doc.render(), snap);
+        assert_eq!(w.resource::<Editor>().doc.lease_capacity(), cap_before);
+        assert!(drain_sent_msgs(&out).is_empty());
+        // Ordinary editing keeps working on an older v5 server and sends normal Op (strict_base == false).
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day02_01".into()).unwrap();
+        flush(&mut w, true);
+        let ops = drain_sent_ops(&out);
+        assert!(matches!(ops.as_slice(), [ToServer::Op { strict_base: false, .. }]), "{ops:?}");
+        ack(&mut w, 1, 6);
+
+        // 2) Viewer is refused cleanly with zero mutations and zero wire messages.
+        let (mut w, out, lo, hi) = online_groundsize_world(true);
+        w.resource_mut::<Collab>().role = Role::Viewer;
+        let act = crate::actions::Action::GroundSel(crate::groundsel::GroundReq { op: "size".into(), lo: Some(lo), hi: Some([hi[0] + step, hi[1]]), ..Default::default() });
+        assert!(viewer_action(&w, &act));
+        let err = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap_err();
+        assert_eq!(err, VIEWER_TEXT);
+        assert!(drain_sent_msgs(&out).is_empty());
+
+        // 3) Offline / pending / unsent / active sculpt stroke all refuse before mutating or merging.
+        let (mut w, out, lo, hi) = online_groundsize_world(true);
+        w.resource_mut::<Collab>().phase = Phase::Lost;
+        assert!(crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).is_err());
+        w.resource_mut::<Collab>().phase = Phase::Live;
+        w.init_resource::<crate::sculpt::Stroke>();
+        w.resource_mut::<crate::sculpt::Stroke>().id = Some(9);
+        assert!(crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).is_err());
+        w.resource_mut::<crate::sculpt::Stroke>().id = None;
+        editor::apply_world_key(&mut w, "Небо", "skyname", "sky_unsent".into()).unwrap();
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 1);
+        assert!(crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).is_err());
+        assert!(drain_sent_msgs(&out).is_empty(), "must not flush or merge unrelated unsent work");
+    }
+
+    #[test]
+    fn online_groundsize_lease_occupied_cut_reconnect_retry_and_reject_convergence() {
+        let step = crate::disp_make::TILE;
+        let (mut w, out, lo, hi) = online_groundsize_world(true);
+        // Shrink lease to 10 ids (< 56 needed for +1 east column of 8 tiles): refuses and asks server for Lease.
+        {
+            let mut ed = w.resource_mut::<Editor>();
+            let mut p = ed.doc.id_preview(true);
+            for _ in 0..190 {
+                p.next_id().unwrap();
+            }
+            ed.doc.commit_id_preview(p);
+            assert_eq!(ed.doc.lease_capacity(), 10);
+        }
+        let err = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap_err();
+        assert!(err.contains("Недостаточно свободных номеров"), "{err}");
+        assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 10, "no live ids consumed on refusal");
+        let lease_msgs = drain_sent_msgs(&out);
+        assert!(lease_msgs.iter().any(|m| matches!(m, ToServer::Lease)), "{lease_msgs:?}");
+        assert!(!lease_msgs.iter().any(|m| matches!(m, ToServer::Op { .. })), "low lease refusal must emit no Op: {lease_msgs:?}");
+
+        // Occupied cut (over spawn at 0 0 8) is refused in Online even when drop == true, never opens local ask modal.
+        let err = crate::groundsize::resize(&mut w, Some([512.0, lo[1]]), Some(hi), None, true).unwrap_err();
+        assert!(err.contains("нельзя обрезать землю"), "{err}");
+        assert!(w.resource::<crate::groundsize::SizeUi>().ask.is_none());
+        assert!(drain_sent_msgs(&out).is_empty(), "occupied cut refusal must emit no wire messages");
+
+        // Deliver next lease so lease (10) + lease_next (100) covers 56 ids across the boundary.
+        on_msg(&mut w, ToClient::Lease { range: [60_000, 60_100] });
+        assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 110);
+        let orig_render = w.resource::<Editor>().doc.render();
+        let orig_sky = w.resource::<Editor>().doc.net_state(&NetKey::World("skyname".into()));
+        let orig_states: HashMap<NetKey, NetState> = {
+            let doc = &w.resource::<Editor>().doc;
+            doc.solids().map(|(id, _)| (NetKey::Solid(id), doc.net_state(&NetKey::Solid(id)))).collect()
+        };
+
+        // Grow east by +1 column: emits ONE immediate strict_base Op with full NetKey::Solid items only.
+        let res = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap();
+        assert_eq!(res["added"], 8);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        assert!(w.resource::<editor::History>().undo[0].strict_ground_size);
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0, "flushed immediately");
+        let sent_ops = drain_sent_ops(&out);
+        assert_eq!(sent_ops.len(), 1, "{sent_ops:?}");
+        let (sent_op, sent_items, sent_base, sent_strict) = match &sent_ops[0] {
+            ToServer::Op { op, items, base, strict_base } => (*op, items.clone(), *base, *strict_base),
+            other => panic!("expected strict Op, got {other:?}"),
+        };
+        assert_eq!((sent_op, sent_base, sent_strict), (1, 5, true));
+        assert!(sent_items.iter().all(|it| matches!(it.key, NetKey::Solid(_))), "must only send full NetKey::Solid");
+        assert_eq!(sent_items.len(), 8 + 5, "8 new tiles + 5 changed sky slabs (west wall unchanged on east grow) in one atomic transaction");
+
+        // Reconnect catch-up advances server seq (5 -> 6) with a real missed peer update;
+        // retransmitted strict op must retain original base (5, NOT rebased to 6), strict_base == true, and full payload.
+        let peer_prop = crate::doc::Ent {
+            kv: vec![
+                ("id".into(), "920000".into()),
+                ("classname".into(), "info_target".into()),
+                ("origin".into(), "128 64 32".into()),
+            ],
+            subs: String::new(),
+        };
+        let peer_missed_items = vec![
+            Item {
+                key: NetKey::World("skyname".into()),
+                before: orig_sky,
+                after: NetState::World(Some("sky_peer_missed".into())),
+            },
+            Item {
+                key: NetKey::Ent(920_000),
+                before: NetState::Ent(None),
+                after: NetState::Ent(Some(peer_prop)),
+            },
+        ];
+        let expected_accepted_render = {
+            let mut expected_doc = crate::doc::Doc::from_text(PathBuf::from("expected_groundsize.vmf"), orig_render.clone()).unwrap();
+            for it in &peer_missed_items {
+                expected_doc.apply_net(&it.key, &it.after).unwrap();
+            }
+            expected_doc.render()
+        };
+
+        lost(&mut w, "drop");
+        let out2 = test_link(&mut w);
+        let you = w.resource::<Collab>().me.clone().unwrap();
+        on_msg(&mut w, ToClient::Welcome {
+            you,
+            line: "gs-line".into(),
+            seq: 6,
+            lease: [0, 0],
+            peers: vec![],
+            holds: vec![],
+            packs: vec![],
+            caught_up: Some(proto::CatchUp {
+                missed: vec![(6, 2, "peer-session".into(), 1, peer_missed_items)],
+            }),
+            caps: proto::Caps { ground_size: true },
+        });
+        assert_eq!(w.resource::<Collab>().seq, 6);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        assert_eq!(w.resource::<Collab>().sent[0].base, 5, "strict op must retain original base 5 across catch-up to seq 6");
+        let resent_ops = drain_sent_ops(&out2);
+        assert_eq!(resent_ops.len(), 1, "{resent_ops:?}");
+        match &resent_ops[0] {
+            ToServer::Op { op, items, base, strict_base } => {
+                assert_eq!((*op, *base, *strict_base), (1, 5, true));
+                assert_eq!(items, &sent_items, "retransmitted strict op must retain full payload");
+            }
+            other => panic!("expected retransmitted strict Op, got {other:?}"),
+        }
+
+        // Server rejects stale op (base 5 != server seq 6) with facts -> client converges to the updated accepted map
+        // preserving peer changes, discards refused slots, and leaves ZERO phantom undo.
+        let facts: Vec<Fact> = sent_items
+            .iter()
+            .map(|it| Fact {
+                key: it.key.clone(),
+                state: orig_states.get(&it.key).cloned().unwrap_or(NetState::Solid(None, crate::doc::SolidOwner::World)),
+            })
+            .collect();
+        on_msg(&mut w, ToClient::Reject { op: 1, why: "stale".into(), text: "Карта на сервере уже изменилась".into(), facts });
+        assert_eq!(w.resource::<Editor>().doc.render(), expected_accepted_render);
+        assert_ne!(expected_accepted_render, orig_render);
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("sky_peer_missed"), "peer world edit preserved");
+        assert!(w.resource::<Editor>().doc.get(920_000).is_some(), "peer entity preserved");
+        assert!(w.resource::<editor::History>().undo.is_empty(), "no phantom undo step after server reject");
+        assert!(w.resource::<editor::History>().redo.is_empty());
+        assert!(w.resource::<Collab>().sent.is_empty());
+        for it in &sent_items {
+            if let NetKey::Solid(id) = it.key {
+                if !orig_states.contains_key(&it.key) {
+                    assert!(w.resource::<Editor>().doc.solid_owner(id).is_none(), "refused new tile slot {id} discarded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn online_groundsize_undo_redo_and_peer_conflict_refusals() {
+        let step = crate::disp_make::TILE;
+        let (mut w, out, lo, hi) = online_groundsize_world(true);
+        let orig_render = w.resource::<Editor>().doc.render();
+
+        // Grow east by 1 column (8 tiles + 6 sky slabs) and confirm at seq 6.
+        crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap();
+        let grown_render = w.resource::<Editor>().doc.render();
+        let grown_ops = drain_sent_ops(&out);
+        assert_eq!(grown_ops.len(), 1, "{grown_ops:?}");
+        let grown_items = match grown_ops.into_iter().next().unwrap() {
+            ToServer::Op { op: 1, items, base: 5, strict_base: true } => items,
+            other => panic!("unexpected {other:?}"),
+        };
+        let added_ids: Vec<u64> = grown_items
+            .iter()
+            .filter_map(|it| match (&it.key, &it.before, &it.after) {
+                (NetKey::Solid(id), NetState::Solid(None, _), NetState::Solid(Some(_), _)) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(added_ids.len(), 8);
+        ack(&mut w, 1, 6);
+
+        // Undo sends one immediate strict Op; if server rejects it, state converges back to grown AND step returns to undo stack.
+        let grown_facts: Vec<Fact> = grown_items
+            .iter()
+            .map(|it| Fact { key: it.key.clone(), state: w.resource::<Editor>().doc.net_state(&it.key) })
+            .collect();
+        assert_eq!(editor::undo(&mut w, false).as_deref(), Some("Размер земли"));
+        let undo_msgs = drain_sent_ops(&out);
+        assert!(matches!(undo_msgs.as_slice(), [ToServer::Op { op: 2, base: 6, strict_base: true, .. }]), "{undo_msgs:?}");
+        on_msg(&mut w, ToClient::Reject { op: 2, why: "stale".into(), text: "stale".into(), facts: grown_facts });
+        assert_eq!(w.resource::<Editor>().doc.render(), grown_render);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1, "rejected undo restored to undo stack");
+        assert!(w.resource::<editor::History>().redo.is_empty());
+
+        // Undo succeeds and confirms at seq 7 -> doc matches original.
+        assert_eq!(editor::undo(&mut w, false).as_deref(), Some("Размер земли"));
+        assert!(matches!(drain_sent_ops(&out).as_slice(), [ToServer::Op { op: 3, base: 6, strict_base: true, .. }]));
+        ack(&mut w, 3, 7);
+        assert_eq!(w.resource::<Editor>().doc.render(), orig_render);
+
+        // Peer adds an overlapping tile with distinct brush and side ids at one of the removed east cells -> Redo refused.
+        let sample_added_text = match &grown_items.iter().find(|it| it.key == NetKey::Solid(added_ids[0])).unwrap().after {
+            NetState::Solid(Some(t), _) => t.clone(),
+            _ => unreachable!(),
+        };
+        let peer_tile_id = 900_000u64;
+        let mut peer_tile_text = sample_added_text.replacen(&format!("\"id\" \"{}\"", added_ids[0]), &format!("\"id\" \"{peer_tile_id}\""), 1);
+        for (k, old_side) in crate::groundsize::side_ids(&sample_added_text).into_iter().enumerate() {
+            peer_tile_text = peer_tile_text.replacen(&format!("\"id\" \"{old_side}\""), &format!("\"id\" \"{}\"", peer_tile_id + 1 + k as u64), 1);
+        }
+        let peer_add = Item {
+            key: NetKey::Solid(peer_tile_id),
+            before: NetState::Solid(None, crate::doc::SolidOwner::World),
+            after: NetState::Solid(Some(peer_tile_text.clone()), crate::doc::SolidOwner::World),
+        };
+        on_msg(&mut w, ToClient::Applied { seq: 8, by: 2, items: vec![peer_add.clone()], user: "Б".into(), at: 10 });
+        assert!(editor::undo(&mut w, true).is_none());
+        assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("уже занята другим куском")));
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+        assert!(drain_sent_msgs(&out).is_empty());
+
+        // Peer removes the overlapping tile -> Redo now succeeds and confirms at seq 10.
+        let peer_rm = Item { key: NetKey::Solid(peer_tile_id), before: peer_add.after, after: NetState::Solid(None, crate::doc::SolidOwner::World) };
+        on_msg(&mut w, ToClient::Applied { seq: 9, by: 2, items: vec![peer_rm], user: "Б".into(), at: 11 });
+        assert_eq!(editor::undo(&mut w, true).as_deref(), Some("Размер земли"));
+        assert!(matches!(drain_sent_ops(&out).as_slice(), [ToServer::Op { op: 4, base: 9, strict_base: true, .. }]));
+        ack(&mut w, 4, 10);
+        assert_eq!(w.resource::<Editor>().doc.render(), grown_render);
+
+        // Peer sculpts one of the newly added tiles -> Undo must be refused (never clobbers peer sculpture).
+        let added0 = added_ids[0];
+        let before_sculpt = w.resource::<Editor>().doc.solid(added0).unwrap().to_string();
+        let after_sculpt = before_sculpt.replacen("\"row0\" \"0 0 0 0 0 0 0 0 0\"", "\"row0\" \"32 0 0 0 0 0 0 0 0\"", 1);
+        let (gb, ga) = ground::diff(&before_sculpt, &after_sculpt).unwrap();
+        on_msg(&mut w, ToClient::Applied {
+            seq: 11,
+            by: 2,
+            items: vec![Item { key: NetKey::Ground(added0), before: NetState::Ground(Some(gb)), after: NetState::Ground(Some(ga)) }],
+            user: "Б".into(),
+            at: 12,
+        });
+        assert!(editor::undo(&mut w, false).is_none(), "peer sculpt must block strict undo");
+        assert_eq!(w.resource::<Editor>().doc.solid(added0), Some(after_sculpt.as_str()));
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+        assert!(drain_sent_msgs(&out).is_empty());
+
+        // Restore un-sculpted tile, then peer places a prop over the added east strip -> Undo refused due to occupied cut.
+        on_msg(&mut w, ToClient::Applied {
+            seq: 12,
+            by: 2,
+            items: vec![Item {
+                key: NetKey::Solid(added0),
+                before: NetState::Solid(Some(after_sculpt), crate::doc::SolidOwner::World),
+                after: NetState::Solid(Some(before_sculpt), crate::doc::SolidOwner::World),
+            }],
+            user: "Б".into(),
+            at: 13,
+        });
+        let prop = crate::doc::Ent {
+            kv: vec![
+                ("id".into(), "910000".into()),
+                ("classname".into(), "prop_static".into()),
+                ("origin".into(), format!("{} {} 32", hi[0] + step * 0.5, (lo[1] + hi[1]) * 0.5)),
+            ],
+            subs: String::new(),
+        };
+        on_msg(&mut w, ToClient::Applied {
+            seq: 13,
+            by: 2,
+            items: vec![Item { key: NetKey::Ent(910_000), before: NetState::Ent(None), after: NetState::Ent(Some(prop)) }],
+            user: "Б".into(),
+            at: 14,
+        });
+        assert!(editor::undo(&mut w, false).is_none(), "peer prop on removed strip must block strict undo");
+        assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("стоят объекты")));
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+        assert!(drain_sent_msgs(&out).is_empty());
+    }
+
+    #[test]
+    fn online_groundsize_full_map_reload_drops_unconfirmed_strict_op() {
+        let step = crate::disp_make::TILE;
+        let (mut w, _out, lo, hi) = online_groundsize_world(true);
+        crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap();
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        assert_eq!(w.resource::<editor::History>().undo.len(), 1);
+        {
+            let mut c = w.resource_mut::<Collab>();
+            c.session = format!("gs_reload_{}", std::process::id());
+            c.keep_undo = true;
+            c.map_seq = Some(9);
+        }
+        on_map(&mut w, b"world\n{\n\t\"id\" \"1\"\n}\n".to_vec());
+        let c = w.resource::<Collab>();
+        assert!(c.replay.is_empty(), "strict ground-size op must never replay as non-strict after full map reload");
+        assert!(c.kept_undo.as_ref().is_none_or(|h| h.undo.is_empty()), "unconfirmed strict step stripped from kept_undo");
+        let _ = std::fs::remove_dir_all(crate::app::data::dir().join("together").join(&c.session));
+    }
+
+    #[test]
+    fn online_groundsize_stale_drag_refuses_without_rebase_or_mutation() {
+        let step = crate::disp_make::TILE;
+        let (mut w, out, lo, hi) = online_groundsize_world(true);
+
+        // 1) Handle press captures synced (doc_epoch, line, seq = 5).
+        let drag_base = crate::groundsize::capture_drag_base(&w).unwrap();
+        assert_eq!(drag_base.doc_epoch, w.resource::<Editor>().doc.epoch);
+        assert_eq!(drag_base.online, Some(("gs-line".into(), 5)));
+        w.resource_mut::<crate::groundsize::SizeUi>().draft = Some((lo, [hi[0] + step, hi[1]]));
+
+        // Shrink lease below the 56 ids needed for +1 east column to prove the stale-drag check runs
+        // BEFORE lease calculation / ToServer::Lease request as well as before plan/mutation/undo.
+        {
+            let mut ed = w.resource_mut::<Editor>();
+            let mut p = ed.doc.id_preview(true);
+            for _ in 0..190 {
+                p.next_id().unwrap();
+            }
+            ed.doc.commit_id_preview(p);
+            assert_eq!(ed.doc.lease_capacity(), 10);
+        }
+
+        // 2) Peer commits an edit (seq 5 -> 6) while drag is held or queued before dequeue.
+        let old_sky = w.resource::<Editor>().doc.net_state(&NetKey::World("skyname".into()));
+        on_msg(&mut w, ToClient::Applied {
+            seq: 6,
+            by: 2,
+            items: vec![Item {
+                key: NetKey::World("skyname".into()),
+                before: old_sky,
+                after: NetState::World(Some("sky_peer_change".into())),
+            }],
+            user: "Б".into(),
+            at: 20,
+        });
+        assert_eq!(w.resource::<Collab>().seq, 6);
+        let snap_after_peer = w.resource::<Editor>().doc.render();
+
+        // 3) Dequeueing the queued drag resize with the captured base=5 must refuse cleanly:
+        // zero lease request, zero mutation, zero undo step, zero wire op, and stale draft cleared.
+        let err = crate::groundsize::resize_with_base(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false, Some(drag_base.clone())).unwrap_err();
+        assert!(err.contains("Карта изменилась") && err.contains("перетаскивания"), "{err}");
+        assert!(w.resource::<crate::groundsize::SizeUi>().draft.is_none(), "stale draft cleared");
+        assert_eq!(w.resource::<Editor>().doc.render(), snap_after_peer);
+        assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 10);
+        assert!(w.resource::<editor::History>().undo.is_empty());
+        assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
+        assert!(drain_sent_msgs(&out).is_empty(), "stale drag must not submit, rebase, or request lease");
+
+        // 4) Same seq (6) but mismatched shared line or doc_epoch also refuses without mutating.
+        let wrong_line = crate::groundsize::DragBase { doc_epoch: drag_base.doc_epoch, online: Some(("other-line".into(), 6)) };
+        assert!(crate::groundsize::resize_with_base(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false, Some(wrong_line)).is_err());
+        let wrong_epoch = crate::groundsize::DragBase { doc_epoch: drag_base.doc_epoch + 1, online: Some(("gs-line".into(), 6)) };
+        assert!(crate::groundsize::resize_with_base(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false, Some(wrong_epoch)).is_err());
+        assert_eq!(w.resource::<Editor>().doc.render(), snap_after_peer);
+        assert!(drain_sent_msgs(&out).is_empty());
+
+        // 5) Control-port JSON never sets internal drag_base (#[serde(skip)]).
+        let parsed: crate::groundsel::GroundReq = serde_json::from_value(json!({"op": "size", "lo": lo, "hi": [hi[0] + step, hi[1]]})).unwrap();
+        assert!(parsed.drag_base.is_none());
+
+        // 6) Starting a fresh gesture on the updated map (seq = 6) with sufficient lease succeeds with base = 6,
+        // and reconnect retry preserves Sent.base = 6 unchanged.
+        on_msg(&mut w, ToClient::Lease { range: [60_000, 60_200] });
+        let fresh_base = crate::groundsize::capture_drag_base(&w).unwrap();
+        assert_eq!(fresh_base.online, Some(("gs-line".into(), 6)));
+        let res = crate::groundsize::resize_with_base(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false, Some(fresh_base)).unwrap();
+        assert_eq!(res["added"], 8);
+        let sent = drain_sent_ops(&out);
+        assert!(matches!(sent.as_slice(), [ToServer::Op { op: 1, base: 6, strict_base: true, .. }]), "{sent:?}");
+        assert_eq!(w.resource::<Collab>().sent[0].base, 6);
+
+        // 7) Unchanged local drag (Collab off) stays natural; changed doc_epoch refuses.
+        let (mut lw, _, llo, lhi) = online_groundsize_world(true);
+        lw.resource_mut::<Collab>().phase = Phase::Off;
+        let local_base = crate::groundsize::capture_drag_base(&lw).unwrap();
+        assert_eq!(local_base.online, None);
+        let stale_local = crate::groundsize::DragBase { doc_epoch: local_base.doc_epoch + 1, online: None };
+        assert!(crate::groundsize::resize_with_base(&mut lw, Some(llo), Some([lhi[0] + step, lhi[1]]), None, false, Some(stale_local)).is_err());
+        let lres = crate::groundsize::resize_with_base(&mut lw, Some(llo), Some([lhi[0] + step, lhi[1]]), None, false, Some(local_base)).unwrap();
+        assert_eq!(lres["added"], 8);
     }
 }

@@ -44,6 +44,8 @@ pub struct RopeUi {
     pub drag: Option<Drag>,
     /// The sag being dragged on the card: (first node, slack), drawn before it is written.
     pub slack_drag: Option<(u64, f32)>,
+    /// Cached provisional drop for `slack_drag` on the card: (first node, slack bits, metres-unit drop).
+    sag_preview: Option<(u64, u32, f64)>,
     pub width_edit: Option<(u64, f32)>,
     pub last: Option<String>,
     /// An own material for the next rope, over its kind's; empty for the kind's.
@@ -61,6 +63,7 @@ impl RopeUi {
         self.last_click = None;
         self.drag = None;
         self.slack_drag = None;
+        self.sag_preview = None;
         self.width_edit = None;
     }
 
@@ -325,8 +328,36 @@ fn place(world: &mut World, ray: Option<(Vec2, Ray3d)>, over_ui: bool, buttons: 
     true
 }
 
+#[derive(Default)]
+pub struct LivePreview {
+    key: Option<LiveKey>,
+    pieces: Vec<Vec<[f64; 3]>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum LiveKey {
+    Place {
+        pts: Vec<[u64; 3]>,
+        slack_bits: u64,
+    },
+    KnotDrag {
+        start: u64,
+        idx: usize,
+        spans: Vec<(usize, [u64; 3], [u64; 3])>,
+    },
+    SlackDrag {
+        start: u64,
+        slack_bits: u32,
+        pts: Vec<[u64; 3]>,
+    },
+}
+
+fn pt_bits(p: [f64; 3]) -> [u64; 3] {
+    [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]
+}
+
 /// The rope being put down, the selected one's points, a dragged point or sag, drawn over the view.
-pub fn draw(mut g: Gizmos<crate::mech::MechGizmos>, u: Res<UiState>, d: Res<Drawn>, sel: Res<Selection>) {
+pub fn draw(mut g: Gizmos<crate::mech::MechGizmos>, u: Res<UiState>, d: Res<Drawn>, sel: Res<Selection>, mut live: Local<LivePreview>) {
     let pale = Color::srgba(1.0, 0.82, 0.2, 0.9);
     let line = |g: &mut Gizmos<crate::mech::MechGizmos>, c: &[[f64; 3]], col: Color| {
         g.linestrip(c.iter().map(|p| Vec3::from_array(to_bevy(*p))), col);
@@ -334,6 +365,7 @@ pub fn draw(mut g: Gizmos<crate::mech::MechGizmos>, u: Res<UiState>, d: Res<Draw
     if placing(&u) {
         let k = u.rope.kind();
         let mut pts = u.rope.pts.clone();
+        let has_hover = u.rope.hover.is_some();
         if let Some((h, _)) = u.rope.hover {
             pts.push(h);
             g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(h))), 4.0, pale);
@@ -342,29 +374,102 @@ pub fn draw(mut g: Gizmos<crate::mech::MechGizmos>, u: Res<UiState>, d: Res<Draw
             g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.0, pale);
         }
         if pts.len() >= 2 {
-            line(&mut g, &rope::curve(&pts, &vec![k.slack; pts.len()]), pale);
+            let key = LiveKey::Place { pts: pts.iter().copied().map(pt_bits).collect(), slack_bits: k.slack.to_bits() };
+            if live.key.as_ref() != Some(&key) {
+                let spec = rope::SpanSpec::editor_default(k.slack);
+                let last_span = pts.len() - 2;
+                live.pieces = pts
+                    .windows(2)
+                    .enumerate()
+                    .map(|(si, w)| {
+                        if has_hover && si == last_span {
+                            rope::span_provisional(w[0], w[1], spec, false)
+                        } else {
+                            rope::span_with(w[0], w[1], spec)
+                        }
+                    })
+                    .collect();
+                live.key = Some(key);
+            }
+            for piece in &live.pieces {
+                line(&mut g, piece, pale);
+            }
+        } else {
+            live.key = None;
+            live.pieces.clear();
         }
         return;
     }
-    let Some(i) = d.ropes.iter().position(|r| r.ids.iter().any(|id| sel.ids.contains(id))) else { return };
+    let Some(i) = d.ropes.iter().position(|r| r.ids.iter().any(|id| sel.ids.contains(id))) else {
+        live.key = None;
+        live.pieces.clear();
+        return;
+    };
     let r = &d.ropes[i];
     let accent = Color::srgb(0.45, 0.8, 1.0);
-    if r.odd {
-        for piece in r.pieces() {
-            line(&mut g, &piece, accent);
+    if !r.odd {
+        if let Some(dr) = u.rope.drag.as_ref().filter(|dr| dr.start == r.ids[0]) {
+            let moved: Vec<(usize, usize, usize)> = r
+                .spans
+                .iter()
+                .enumerate()
+                .filter(|&(_, &(a, b))| (a == dr.idx || b == dr.idx) && a < dr.pts.len() && b < dr.pts.len())
+                .map(|(si, &(a, b))| (si, a, b))
+                .collect();
+            let key = LiveKey::KnotDrag {
+                start: r.ids[0],
+                idx: dr.idx,
+                spans: moved.iter().map(|&(si, a, b)| (si, pt_bits(dr.pts[a]), pt_bits(dr.pts[b]))).collect(),
+            };
+            if live.key.as_ref() != Some(&key) {
+                live.pieces = moved.iter().map(|&(_, a, b)| rope::span_provisional(dr.pts[a], dr.pts[b], r.span_spec(a), false)).collect();
+                live.key = Some(key);
+            }
+            // Unchanged spans come straight from Drawn's settled strips; only the 1-2 spans touching the dragged knot simulate.
+            for (si, &(a, b)) in r.spans.iter().enumerate() {
+                if a == dr.idx || b == dr.idx {
+                    continue;
+                }
+                if let Some(piece) = d.curves.get(i).and_then(|c| c.get(si)) {
+                    line(&mut g, piece, accent);
+                }
+            }
+            for piece in &live.pieces {
+                line(&mut g, piece, accent);
+            }
+            for p in &dr.pts {
+                g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.5, accent);
+            }
+            return;
         }
-        for p in &r.pts {
-            g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.5, accent);
+        if let Some((_, s)) = u.rope.slack_drag.filter(|(id, _)| *id == r.ids[0]) {
+            let key = LiveKey::SlackDrag { start: r.ids[0], slack_bits: s.to_bits(), pts: r.pts.iter().copied().map(pt_bits).collect() };
+            if live.key.as_ref() != Some(&key) {
+                let fast = r.spans.len() > rope::PROVISIONAL_FULL_LIMIT;
+                live.pieces = r
+                    .spans
+                    .iter()
+                    .map(|&(a, b)| rope::span_provisional(r.pts[a], r.pts[b], rope::SpanSpec { slack: s as f64, ..r.span_spec(a) }, fast))
+                    .collect();
+                live.key = Some(key);
+            }
+            for piece in &live.pieces {
+                line(&mut g, piece, accent);
+            }
+            for p in &r.pts {
+                g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.5, accent);
+            }
+            return;
         }
-        return;
     }
-    let (pts, slacks) = match (&u.rope.drag, u.rope.slack_drag) {
-        (Some(dr), _) if dr.start == r.ids[0] => (dr.pts.clone(), r.slacks.clone()),
-        (_, Some((id, s))) if id == r.ids[0] => (r.pts.clone(), vec![s as f64; r.pts.len()]),
-        _ => (r.pts.clone(), r.slacks.clone()),
-    };
-    line(&mut g, &rope::curve(&pts, &slacks), accent);
-    for p in &pts {
+    live.key = None;
+    live.pieces.clear();
+    if let Some(pieces) = d.curves.get(i) {
+        for piece in pieces {
+            line(&mut g, piece, accent);
+        }
+    }
+    for p in &r.pts {
         g.sphere(Isometry3d::from_translation(Vec3::from_array(to_bevy(*p))), 3.5, accent);
     }
 }
@@ -425,8 +530,10 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
     let k = r.kind();
     super::prop::title(ui, k.map_or("Верёвка", |k| k.label));
     let len = r.length();
-    let deep = r.sags().into_iter().fold(0.0, f64::max);
-    let r1 = ui.label(theme::dim(format!("{} точки · {} · провисает на {}", r.pts.len(), metres(len), metres(deep))));
+    let deep = r.max_sag();
+    let r1 = ui
+        .label(theme::dim(format!("{} точки · {} · провис ≈ {}", r.pts.len(), metres(len), metres(deep))))
+        .on_hover_text("Примерный провис в покое под силой тяжести (без ветра и столкновений)");
     theme::mark(ui.ctx(), "rope:summary", r1.rect);
     if r.odd {
         let n = ui.label(egui::RichText::new(rope::ODD_NOTE).color(theme::WARN));
@@ -457,19 +564,50 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
             Some((i, s)) if i == id => s,
             _ => r.slack() as f32,
         };
-        let resp = ui.horizontal(|ui| {
-            let resp = ui.add(egui::Slider::new(&mut s, 0.0..=400.0).show_value(false)).on_hover_text("Сколько верёвки лишнего сверх натянутой: потяните вправо — провиснет ниже");
-            // what the slack does, not the slack: how low the longest span hangs
-            let span = r.pts.windows(2).map(|w| rope::dist(w[0], w[1])).fold(0.0, f64::max);
-            ui.label(theme::dim(format!("на {}", metres(rope::sag_depth(span, s as f64)))));
-            resp
-        }).inner;
+        let rigid = r.is_rigid();
+        let est_drop = if rigid {
+            0.0
+        } else if let Some((_, v)) = u.rope.slack_drag.filter(|(i, _)| *i == id) {
+            let bits = v.to_bits();
+            match u.rope.sag_preview {
+                Some((pi, pb, val)) if pi == id && pb == bits => val,
+                _ => {
+                    let val = r.max_sag_with_slack(v as f64);
+                    u.rope.sag_preview = Some((id, bits, val));
+                    val
+                }
+            }
+        } else {
+            u.rope.sag_preview = None;
+            deep
+        };
+        let tip = if rigid {
+            "Эта верёвка жёсткая, поэтому она остаётся прямой и не провисает. Ползунок на её форму не влияет."
+        } else {
+            "Насколько сильно верёвка провисает: потяните вправо — провис станет больше. Рядом показан примерный провис в покое (без ветра и столкновений)."
+        };
+        let resp = ui
+            .vertical(|ui| {
+                let resp = ui
+                    .horizontal(|ui| {
+                        let resp = ui.add(egui::Slider::new(&mut s, 0.0..=400.0).show_value(false)).on_hover_text(tip);
+                        ui.label(theme::dim(format!("≈ {}", metres(est_drop)))).on_hover_text(tip);
+                        resp
+                    })
+                    .inner;
+                if rigid {
+                    ui.add(egui::Label::new(theme::faint("жёсткая — остаётся прямой")).wrap()).on_hover_text(tip);
+                }
+                resp
+            })
+            .inner;
         theme::mark(ui.ctx(), "rope:slack", resp.rect);
         if resp.dragged() || resp.changed() {
             u.rope.slack_drag = Some((id, s));
         }
         if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
             u.rope.slack_drag = None;
+            u.rope.sag_preview = None;
             if (s as f64 - r.slack()).abs() > 0.01 {
                 actions.push(Action::Mech(MechReq::RopeSet { id, slack: Some(s.round() as f64), width: None, kind: None, wind: None, material: None }));
             }
@@ -500,11 +638,14 @@ pub fn card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, r: &rope:
         ui.end_row();
     });
     let mut wind = r.wind;
-    let resp = ui.checkbox(&mut wind, "Качается на ветру").on_hover_text("В игре верёвка слегка колышется; снимите галочку для натянутого троса");
+    let resp = ui
+        .checkbox(&mut wind, "Качается на ветру")
+        .on_hover_text("В игре верёвка слегка колышется; снимите галочку для натянутого троса. В редакторе показан примерный вид в покое (без ветра и столкновений).");
     theme::mark(ui.ctx(), "rope:wind", resp.rect);
     if wind != r.wind {
         actions.push(Action::Mech(MechReq::RopeSet { id, slack: None, width: None, kind: None, wind: Some(wind), material: None }));
     }
+    super::prop::note(ui, "В редакторе показан примерный вид в покое — без ветра и столкновений в игре.");
     let on = r.on.iter().filter(|o| o.is_some()).count();
     if on > 0 {
         ui.label(theme::faint(format!("Концов на вещах: {on}. Подвиньте вещь — конец пойдёт за ней.")));

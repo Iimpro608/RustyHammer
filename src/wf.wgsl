@@ -272,7 +272,8 @@ fn perturb_normal(n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
 // Bounded parallax occlusion mapping for single-layer opaque DX12 PBR materials.
 // Normal map alpha stores height in [0, 1]; `depth` is dimensionless in material UV and `center_raw` sits in [0, 1].
 // Derives the cotangent frame from screen-space position and UV derivatives (already V-flip, mirror and transform aware)
-// and samples only via explicit `textureSampleGrad` with unmodified surface derivatives.
+// and samples height only via explicit `textureSampleGrad` whose footprint floors the pre-parallax surface derivatives
+// at the bounded ray-layer UV step in texels (leaving final albedo/normal/MRAO lookups on unmodified surface derivatives).
 fn parallax_uv(
     uv0: vec2<f32>,
     n_geo: vec3<f32>,
@@ -338,14 +339,49 @@ fn parallax_uv(
     }
 
     let center = clamp(center_raw, 0.0, 1.0);
-    let max_steps = u32(round(mix(16.0, 8.0, clamp(ndv, 0.0, 1.0))));
-    let step_h = 1.0 / f32(max_steps);
+    // Continuous layer step across view angles avoids rounded layer-count boundary shimmer,
+    // while keeping the hard 16-step (max 17 alpha taps) budget and guaranteed height-0 traversal.
+    let layers = mix(16.0, 8.0, clamp(ndv, 0.0, 1.0));
+    let step_h = 1.0 / layers;
+    let max_steps = 16u;
+
+    // Height-only explicit gradients: start from the continuous pre-parallax footprint ellipse in texel space
+    // and floor both principal axes at the bounded ray-layer UV step (in texels) only where undersampling (> 1 texel).
+    // This suppresses height frequencies above the step Nyquist for both isotropic and anisotropic samplers.
+    let tex_dim = max(vec2<f32>(textureDimensions(t3)), vec2<f32>(1.0));
+    let inv_tex_dim = vec2<f32>(1.0) / tex_dim;
+    let g1 = duv1 * tex_dim;
+    let g2 = duv2 * tex_dim;
+    let cxx = g1.x * g1.x + g2.x * g2.x;
+    let cyy = g1.y * g1.y + g2.y * g2.y;
+    let cxy = g1.x * g1.y + g2.x * g2.y;
+    let mid = 0.5 * (cxx + cyy);
+    let half_diff = 0.5 * (cxx - cyy);
+    let disc = sqrt(max(half_diff * half_diff + cxy * cxy, 0.0));
+    let lam_max = mid + disc;
+    let g_det = g1.x * g2.y - g1.y * g2.x;
+    let lam_min = clamp((g_det * g_det) / max(lam_max, 1e-12), 0.0, max(lam_max, 0.0));
+    let step_tex_raw = length((total_off * step_h) * tex_dim);
+    let max_step_tex = 16.0;
+    let step_foot = select(0.0, min(step_tex_raw, max_step_tex), step_tex_raw > 0.0 && step_tex_raw < 1e12);
+    var h_duv1 = duv1;
+    var h_duv2 = duv2;
+    if (lam_max >= 0.0 && lam_max < 1e16 && step_foot > 1.0) {
+        let foot_max = max(sqrt(lam_max), step_foot);
+        let foot_min = max(sqrt(lam_min), step_foot);
+        let ev = select(vec2<f32>(cxy, disc - half_diff), vec2<f32>(half_diff + disc, cxy), half_diff >= 0.0);
+        let ev_len2 = dot(ev, ev);
+        let e1 = select(vec2<f32>(1.0, 0.0), ev * inverseSqrt(max(ev_len2, 1e-20)), ev_len2 > 1e-20 && disc > 1e-6 * lam_max);
+        let e2 = vec2<f32>(-e1.y, e1.x);
+        h_duv1 = (e1 * foot_max) * inv_tex_dim;
+        h_duv2 = (e2 * foot_min) * inv_tex_dim;
+    }
 
     // Search from height 1 down to 0 along the eye ray through (uv0, center):
     // at a positive-U eye ray, heights above center shift +U and heights below center shift -U.
     var layer_h = 1.0;
     var cur_uv = uv0 + (1.0 - center) * total_off;
-    var cur_h = textureSampleGrad(t3, s3, cur_uv, duv1, duv2).a;
+    var cur_h = textureSampleGrad(t3, s3, cur_uv, h_duv1, h_duv2).a;
     if (cur_h >= layer_h) {
         return cur_uv;
     }
@@ -358,8 +394,8 @@ fn parallax_uv(
         prev_h = cur_h;
         layer_h = select(max(1.0 - f32(step) * step_h, 0.0), 0.0, step == max_steps);
         cur_uv = uv0 + (layer_h - center) * total_off;
-        cur_h = textureSampleGrad(t3, s3, cur_uv, duv1, duv2).a;
-        if (cur_h >= layer_h) {
+        cur_h = textureSampleGrad(t3, s3, cur_uv, h_duv1, h_duv2).a;
+        if (cur_h >= layer_h || layer_h <= 0.0) {
             break;
         }
     }

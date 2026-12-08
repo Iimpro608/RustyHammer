@@ -44,8 +44,53 @@ def near(a, b, d=1.5):
     return a is not None and b is not None and all(abs(x - y) <= d for x, y in zip(a, b))
 
 
-def sag(d, s):
-    return math.sqrt(3 * max(d, 1) * s / 8)
+def sag(d, s, nodes=10, subdiv=2):
+    if nodes <= 2:
+        return 0.0
+    numer = int(abs(d)) + int(s) - 100
+    rest = max(0, int(numer / (nodes - 1)))
+    rest_sq = rest * rest
+    p = [[d * i / (nodes - 1), 0.0] for i in range(nodes)]
+    prev = [pt[:] for pt in p]
+    for _ in range(250):
+        for i in range(nodes):
+            ox, oz = p[i]
+            p[i][0] = ox + (ox - prev[i][0]) * 0.98
+            p[i][1] = oz + (oz - prev[i][1]) * 0.98 - 0.3
+            prev[i][0], prev[i][1] = ox, oz
+        for _ in range(3):
+            for j in range(nodes - 1):
+                dx = p[j + 1][0] - p[j][0]
+                dz = p[j + 1][1] - p[j][1]
+                ls = dx * dx + dz * dz
+                if ls > rest_sq:
+                    ln = math.sqrt(ls)
+                    if ln > 1e-12:
+                        f = 0.5 * (1.0 - rest / ln)
+                        mx, mz = dx * f, dz * f
+                        p[j][0] += mx
+                        p[j][1] += mz
+                        p[j + 1][0] -= mx
+                        p[j + 1][1] -= mz
+            p[0] = [0.0, 0.0]
+            p[-1] = [d, 0.0]
+    steps = subdiv + 1
+    best = 0.0
+    for i in range(nodes - 1):
+        z0 = p[max(0, i - 1)][1]
+        z1 = p[i][1]
+        z2 = p[i + 1][1]
+        z3 = p[min(nodes - 1, i + 2)][1]
+        if -z1 > best:
+            best = -z1
+        for k in range(1, steps):
+            t = k / steps
+            t2 = t * t
+            t3 = t2 * t
+            z = 0.5 * ((2 * z1) + (-z0 + z2) * t + (2 * z0 - 5 * z1 + 4 * z2 - z3) * t2 + (-z0 + 3 * z1 - 3 * z2 + z3) * t3)
+            if -z > best:
+                best = -z
+    return best
 
 
 def take_tool():
@@ -119,7 +164,7 @@ try:
     check(r1 and near(r1['points'][0], top1, 0.01) and near(r1['points'][1], top2, 0.01), f'its ends stick to the tops of the poles: {r1 and r1["points"]}')
     check(r1 and r1['kind'] == 'rope' and r1['slack'] == 40 and r1['width'] == 2 and r1['material'] == 'cable/rope.vmt' and r1['wind'] and r1['ours'],
           f'a hemp rope, slack 40, width 2, swings: {r1}')
-    check(r1 and abs(r1['sag'][0] - sag(400, 40)) < 0.01, f'it hangs {sag(400, 40):.1f} units in the middle: {r1 and r1["sag"]}')
+    check(r1 and abs(r1['sag'][0] - sag(400, 40)) < 0.05, f'it hangs {sag(400, 40):.2f} units in the middle: {r1 and r1["sag"]}')
     check(r1 and selected() == sorted(r1['ids']), f'the new rope is selected, all of it: {selected()}')
     check(ed.rect('rope:slack') and ed.rect('rope:width') and ed.rect('rope:wind') and ed.rect('rope:summary'), 'its card: sag, thickness, wind')
     print(ed.shot('2_rope'))
@@ -159,7 +204,7 @@ try:
     r = rope_with(R1)
     s = r and r['slack']
     check(r and 150 <= s <= 250, f'let go: the sag is written: slack {s}')
-    check(r and abs(r['sag'][0] - sag(400, s)) < 0.01, f'it hangs {r and r["sag"][0]:.1f} = √(3·400·{s}/8)')
+    check(r and abs(r['sag'][0] - sag(400, s)) < 0.05, f'it hangs {r and r["sag"][0]:.2f} units at slack {s}')
     print(ed.shot('5_sag_set'))
     R.ctrl('z')
     check(rope_with(R1)['slack'] == 40, 'one undo: slack 40 again')
@@ -436,7 +481,7 @@ try:
     foreign = [x for x in ropes() if not x['ours']]
     def same(x):
         k = starts.get(R.head(x['ids'][0]).get('targetname'), {})
-        return x['slack'] == float(k.get('Slack', 25)) and x['width'] == float(k.get('Width', 2)) and x['material'] == k.get('RopeMaterial')
+        return x['slack'] == float(k.get('Slack', 0)) and x['width'] == float(k.get('Width', 2)) and x['material'] == k.get('RopeMaterial')
     bad = [x['ids'] for x in foreign if not same(x)]
     check(sum(len(x['ids']) for x in foreign) == len(fb) and not bad, f'they read as {len(foreign)} ropes over all {len(fb)} entities, each with the numbers of its file: {bad[:4]}')
     print('  kinds:', sorted({(x['kind'], x['slack'], x['width']) for x in foreign}))

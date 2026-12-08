@@ -118,6 +118,20 @@ struct NightParams {
     fog: Option<([f32; 3], f32, f32, f32)>,
 }
 
+/// Light travel direction in Bevy space: vrad's `SetupLightNormalFromProps` for a map's
+/// `light_environment`, or the flat «Ночь» fallback direction when the map has none.
+fn moon_ray(le: Option<&crate::doc::Ent>) -> Vec3 {
+    match le {
+        Some(e) => {
+            let angles = e.vec3("angles").filter(|a| a.iter().all(|v| v.is_finite())).unwrap_or([0.0; 3]);
+            let num = |k: &str| e.get(k).and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0);
+            let n = crate::litbake::light_normal(angles, num("angle"), num("pitch"));
+            Vec3::from_array(scene::to_bevy32(n.to_array()))
+        }
+        None => scene::view_dir(0.0, 35.0),
+    }
+}
+
 /// The light the map sets. Without a light_environment the game has no sun and no ambient, so a game view
 /// gets none; the flat «Ночь» preview falls back to a plain moonlit night.
 fn read_params(ed: &Editor, game: bool) -> NightParams {
@@ -126,10 +140,7 @@ fn read_params(ed: &Editor, game: bool) -> NightParams {
     let off = if game && le.is_none() { Some([0.0, 0.0, 0.0, 0.0]) } else { None };
     let fogc = crate::world::fog_controller(&ed.doc).map(|(_, e)| e.clone());
     let get = |e: &Option<crate::doc::Ent>, k: &str| e.as_ref().and_then(|e| e.get(k).map(|s| s.to_string()));
-    let ang = le.as_ref().and_then(|e| e.vec3("angles")).unwrap_or([0.0, 35.0, 0.0]);
-    // light_environment: negative pitch points down; the separate pitch key wins over angles
-    let pitch = get(&le, "pitch").and_then(|p| p.trim().parse::<f32>().ok()).unwrap_or(ang[0]);
-    let ray = scene::view_dir(-pitch, ang[1]);
+    let ray = moon_ray(le.as_ref());
     let moon = off.unwrap_or_else(|| rgb(get(&le, "_light"), [170.0, 185.0, 215.0, 180.0]));
     let ambient = off.unwrap_or_else(|| rgb(get(&le, "_ambient"), [105.0, 120.0, 150.0, 50.0]));
     let fog = fogc.as_ref().filter(|e| e.get("fogenable").map(|v| v.trim() != "0").unwrap_or(true)).map(|e| {
@@ -446,4 +457,81 @@ pub fn copy_view_env(world: &World, from: Entity) -> (Option<DistanceFog>, Optio
 pub fn sky_brightness(dim: bool) -> f32 {
     let k = 1.0 / bevy::camera::Exposure::default().exposure();
     if dim { k * 0.22 } else { k }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ent(kv: &[(&str, &str)]) -> crate::doc::Ent {
+        let mut pairs = vec![("classname".to_string(), "light_environment".to_string())];
+        pairs.extend(kv.iter().map(|&(k, v)| (k.to_string(), v.to_string())));
+        crate::doc::Ent { kv: pairs, subs: String::new() }
+    }
+
+    fn assert_env_ray(kv: &[(&str, &str)], expected_source_ray: Vec3) {
+        let e = ent(kv);
+        let ray = moon_ray(Some(&e));
+        let got_source_ray = Vec3::from_array(scene::to_source(ray));
+        assert!(
+            (got_source_ray - expected_source_ray).length() < 1e-4,
+            "kv={kv:?}: source ray {got_source_ray:?} != {expected_source_ray:?}"
+        );
+        // `env::sync` publishes `to_source(-ray)` as the direction toward the light, matching `litbake::parse_sun`
+        let get = |k: &str| e.get(k).map(|s| s.to_string());
+        let sun = crate::litbake::parse_sun(&get);
+        let got_to_light = Vec3::from_array(scene::to_source(-ray));
+        assert!(
+            (got_to_light - sun.dir_to_light).length() < 1e-6,
+            "kv={kv:?}: to_light {got_to_light:?} != {:?}",
+            sun.dir_to_light
+        );
+    }
+
+    #[test]
+    fn moon_ray_matches_vrad_light_environment_rules() {
+        // explicit angle overrides angles yaw
+        assert_env_ray(
+            &[("angles", "-40 0 0"), ("angle", "135"), ("pitch", "-40")],
+            Vec3::new(-0.541675, 0.541675, -0.642788),
+        );
+        // explicit zero angle and pitch fall back to angles yaw/pitch
+        assert_env_ray(
+            &[("angles", "-40 35 0"), ("angle", "0"), ("pitch", "0")],
+            Vec3::new(0.627507, 0.439385, -0.642788),
+        );
+        // conventional non-conflicting angles + pitch
+        assert_env_ray(
+            &[("angles", "0 35 0"), ("pitch", "-38")],
+            Vec3::new(0.64550066, 0.45198444, -0.6156615),
+        );
+        // vrad specials: -1 = straight up (+Z), -2 = straight down (-Z), ignoring angles/pitch
+        assert_env_ray(
+            &[("angles", "-40 35 0"), ("angle", "-1"), ("pitch", "-40")],
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        assert_env_ray(
+            &[("angles", "-40 35 0"), ("angle", "-2"), ("pitch", "-40")],
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        // present light_environment with omitted direction keys defaults to [0 0 0] -> +X ray
+        assert_env_ray(&[], Vec3::new(1.0, 0.0, 0.0));
+        // absent light_environment preserves the flat night preview fallback direction
+        assert_eq!(moon_ray(None), scene::view_dir(0.0, 35.0));
+    }
+
+    #[test]
+    fn moon_ray_ignores_nonfinite_angle() {
+        let conventional = ent(&[("angles", "0 35 0"), ("pitch", "-38")]);
+        let with_nan_angle = ent(&[("angles", "0 35 0"), ("angle", "NaN"), ("pitch", "-38")]);
+        let ray = moon_ray(Some(&with_nan_angle));
+        assert!(ray.is_finite(), "non-finite ray: {ray:?}");
+        assert_eq!(ray, moon_ray(Some(&conventional)));
+        let got_source_ray = Vec3::from_array(scene::to_source(ray));
+        let expected_source_ray = Vec3::new(0.64550066, 0.45198444, -0.6156615);
+        assert!(
+            (got_source_ray - expected_source_ray).length() < 1e-4,
+            "source ray {got_source_ray:?} != {expected_source_ray:?}"
+        );
+    }
 }

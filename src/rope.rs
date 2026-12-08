@@ -7,7 +7,8 @@
 //! follows in the same undo step. On a thing that moves in the game (a door, a lift) the end is also parented
 //! to it, so the rope goes along in the game.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bevy::prelude::*;
 use serde_json::{Value, json};
@@ -60,6 +61,21 @@ pub fn is_node(e: &Ent) -> bool {
     e.class().eq_ignore_ascii_case(START) || e.class().eq_ignore_ascii_case(NODE)
 }
 
+/// Per-span physics and subdivision parameters from its starting node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanSpec {
+    pub slack: f64,
+    pub nodes: usize,
+    pub subdiv: usize,
+}
+
+impl SpanSpec {
+    /// Default parameters of a rope created by this editor (`Type 0` -> 10 nodes, `Subdiv 2`).
+    pub const fn editor_default(slack: f64) -> Self {
+        Self { slack, nodes: MAX_NODES, subdiv: DEFAULT_SUBDIV }
+    }
+}
+
 /// One rope: its nodes in order and what they say.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
@@ -67,6 +83,10 @@ pub struct Rope {
     pub pts: Vec<[f64; 3]>,
     /// The sag of the span that starts at each node, in engine units of extra length.
     pub slacks: Vec<f64>,
+    /// Physics node count of the span starting at each node (`Type`: omitted->5, 0->10, 1->4, else->2).
+    pub nodes: Vec<usize>,
+    /// Render subdivisions per segment of the span starting at each node (`Subdiv`: omitted->2, clamped 0..=8).
+    pub subdivs: Vec<usize>,
     pub width: f64,
     pub material: String,
     pub wind: bool,
@@ -85,7 +105,7 @@ pub const ODD_NOTE: &str = "Эту верёвку сделали в другом
 
 impl Rope {
     pub fn slack(&self) -> f64 {
-        self.slacks.first().copied().unwrap_or(25.0)
+        self.slacks.first().copied().unwrap_or(0.0)
     }
 
     pub fn kind(&self) -> Option<&'static Kind> {
@@ -96,23 +116,108 @@ impl Rope {
         self.spans.iter().map(|(a, b)| dist(self.pts[*a], self.pts[*b])).fold(0.0, |a, b| a + b)
     }
 
-    /// How low each span hangs in its middle.
-    pub fn sags(&self) -> Vec<f64> {
-        self.spans.iter().map(|(a, b)| sag_depth(dist(self.pts[*a], self.pts[*b]), self.slacks[*a])).collect()
+    /// Parameters of the span starting at node `i`.
+    pub fn span_spec(&self, i: usize) -> SpanSpec {
+        SpanSpec {
+            slack: self.slacks.get(i).copied().unwrap_or(0.0),
+            nodes: self.nodes.get(i).copied().unwrap_or(DEFAULT_NODES),
+            subdiv: self.subdivs.get(i).copied().unwrap_or(DEFAULT_SUBDIV),
+        }
     }
 
-    /// The rope as it hangs: one line for a plain chain, a line a span otherwise.
+    /// True when every span of this rope is rigid (`nodes <= 2`, e.g. `Type 2`).
+    pub fn is_rigid(&self) -> bool {
+        !self.spans.is_empty() && self.spans.iter().all(|(a, _)| self.span_spec(*a).nodes <= 2)
+    }
+
+    /// How low each span hangs below its straight chord, from the common resting strip model.
+    pub fn sags(&self) -> Vec<f64> {
+        self.spans.iter().map(|&(a, b)| span_sag(self.pts[a], self.pts[b], self.span_spec(a))).collect()
+    }
+
+    /// Deepest vertical drop across all spans of this rope.
+    pub fn max_sag(&self) -> f64 {
+        self.sags().into_iter().fold(0.0, f64::max)
+    }
+
+    /// Deepest vertical drop if every span used `slack` while keeping each span's endpoints, `Type`, and `Subdiv`.
+    /// Uses the uncached provisional path so live slider drags never pollute the settled shape cache.
+    pub fn max_sag_with_slack(&self, slack: f64) -> f64 {
+        let fast = self.spans.len() > PROVISIONAL_FULL_LIMIT;
+        self.spans
+            .iter()
+            .map(|&(a, b)| span_sag_provisional(self.pts[a], self.pts[b], SpanSpec { slack, ..self.span_spec(a) }, fast))
+            .fold(0.0, f64::max)
+    }
+
+    /// The rope as it hangs: one strip per span, shared by mesh, picking, overlays, and summary.
     pub fn pieces(&self) -> Vec<Vec<[f64; 3]>> {
-        if self.odd {
-            self.spans.iter().map(|(a, b)| span(self.pts[*a], self.pts[*b], self.slacks[*a])).collect()
-        } else {
-            vec![curve(&self.pts, &self.slacks)]
-        }
+        self.spans.iter().map(|&(a, b)| span_with(self.pts[a], self.pts[b], self.span_spec(a))).collect()
     }
 }
 
 fn num(e: &Ent, k: &str, or: f64) -> f64 {
     e.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(or)
+}
+
+/// Deterministic C-style leading-integer parsing (matching `atoi` for Source keyvalues).
+fn parse_c_int(s: &str) -> i32 {
+    let s = s.trim_start();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let mut val: i64 = 0;
+    let mut any = false;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() {
+            any = true;
+            val = val.saturating_mul(10).saturating_add((b - b'0') as i64);
+            if val > (i32::MAX as i64) + 1 {
+                val = (i32::MAX as i64) + 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return 0;
+    }
+    if neg {
+        (-val).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    } else {
+        val.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
+}
+
+/// Source `Type` keyvalue mapped to physics node count: omitted -> 5, 0 -> 10, 1 -> 4, else -> 2.
+pub fn nodes_from_type(raw: Option<&str>) -> usize {
+    match raw {
+        None => DEFAULT_NODES,
+        Some(v) => match parse_c_int(v) {
+            0 => MAX_NODES,
+            1 => 4,
+            _ => 2,
+        },
+    }
+}
+
+/// Source `Subdiv` keyvalue mapped to render subdivisions per segment: omitted -> 2, clamped to `0..=8`.
+pub fn subdiv_from_raw(raw: Option<&str>) -> usize {
+    match raw {
+        None => DEFAULT_SUBDIV,
+        Some(v) => parse_c_int(v).clamp(0, MAX_SUBDIV as i32) as usize,
+    }
+}
+
+fn slack_of(e: &Ent) -> f64 {
+    match e.get("Slack") {
+        None => 0.0,
+        Some(v) => v.trim().parse::<f64>().ok().filter(|x| x.is_finite()).unwrap_or_else(|| parse_c_int(v) as f64),
+    }
 }
 
 fn origin(e: &Ent) -> [f64; 3] {
@@ -217,7 +322,9 @@ pub fn ropes(doc: &Doc) -> Vec<Rope> {
         let first = nodes[order[0]].1;
         out.push(Rope {
             pts: order.iter().map(|i| origin(nodes[*i].1)).collect(),
-            slacks: order.iter().map(|i| num(nodes[*i].1, "Slack", 25.0)).collect(),
+            slacks: order.iter().map(|i| slack_of(nodes[*i].1)).collect(),
+            nodes: order.iter().map(|i| nodes_from_type(nodes[*i].1.get("Type"))).collect(),
+            subdivs: order.iter().map(|i| subdiv_from_raw(nodes[*i].1.get("Subdiv"))).collect(),
             width: num(first, "Width", 2.0),
             material: first.get("RopeMaterial").unwrap_or("cable/cable.vmt").to_string(),
             wind: num(first, "NoWind", 0.0) == 0.0,
@@ -243,32 +350,355 @@ pub fn selected(doc: &Doc, ids: &std::collections::BTreeSet<u64>) -> Option<Rope
     rope_of(doc, first).filter(|r| r.ids.len() == ids.len() && r.ids.iter().all(|i| ids.contains(i)))
 }
 
-/// How deep a span of straight length `d` with `slack` extra length hangs in the middle: a parabola of that length.
+// Resting gravity-only rope solver matching Source's fixed-step Verlet integration (50 Hz, damp 0.98,
+// gravity -1500 u/s^2 -> -0.3 Z per step, 3 forward spring-clipping sweeps pinning outer anchors after each
+// sweep, 250 steps for 5 s) followed by endpoint-duplicated Catmull-Rom subdivision.
+//
+// Because gravity acts strictly along -Z and springs depend only on Euclidean distance, every 3D span
+// `a -> b` reduces exactly to a 2D problem in its vertical plane `(0, 0) -> (horiz, dz)` (with `horiz >= 0`).
+// This makes the settled shape cache strictly invariant under 3D translation and horizontal rotation (including
+// horizontal reversals), while signed `dz` preserves asymmetry for unequal heights and forward sweeps.
+const DAMP: f64 = 0.98;
+const GRAVITY_STEP: f64 = 0.3;
+const CONSTRAINT_SWEEPS: usize = 3;
+const SETTLE_STEPS: usize = 250;
+const PROVISIONAL_STEPS: usize = 80;
+const PROVISIONAL_DAMP: f64 = 0.88;
+const MAX_NODES: usize = 10;
+const DEFAULT_NODES: usize = 5;
+const DEFAULT_SUBDIV: usize = 2;
+const MAX_SUBDIV: usize = 8;
+const MAX_CACHE_ENTRIES: usize = 2048;
+/// Above this many simultaneously moving spans, live provisional previews use the bounded fast step budget.
+pub const PROVISIONAL_FULL_LIMIT: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SpanShapeKey {
+    horiz: u64,
+    dz: u64,
+    slack: i64,
+    nodes: u8,
+    subdiv: u8,
+}
+
+#[derive(Clone, Debug)]
+struct CachedShape {
+    /// Subdivided 2D points `[r, z]` relative to endpoint `a`, from `(0, 0)` to `(horiz, dz)`.
+    pts: Vec<[f64; 2]>,
+    /// Derived maximum vertical drop below the straight chord `(0, 0) -> (horiz, dz)`.
+    sag: f64,
+}
+
+#[derive(Default)]
+struct ShapeCache {
+    map: HashMap<SpanShapeKey, Arc<CachedShape>>,
+    order: VecDeque<SpanShapeKey>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl ShapeCache {
+    fn get(&mut self, key: &SpanShapeKey) -> Option<Arc<CachedShape>> {
+        let hit = self.map.get(key).cloned()?;
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some(hit)
+    }
+
+    fn get_or_insert(&mut self, key: SpanShapeKey, build: impl FnOnce() -> CachedShape) -> Arc<CachedShape> {
+        if let Some(hit) = self.get(&key) {
+            return hit;
+        }
+        let shape = Arc::new(build());
+        while self.map.len() >= MAX_CACHE_ENTRIES {
+            let Some(old) = self.order.pop_front() else { break };
+            self.map.remove(&old);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, shape.clone());
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        shape
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+fn shape_cache() -> &'static Mutex<ShapeCache> {
+    static CACHE: OnceLock<Mutex<ShapeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ShapeCache::default()))
+}
+
+/// Drops cached settled rope shapes (called when switching maps).
+pub fn clear_cache() {
+    if let Ok(mut c) = shape_cache().lock() {
+        c.clear();
+    }
+}
+
+fn canon_f64(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn slack_to_i64(slack: f64) -> i64 {
+    if slack.is_finite() { slack.clamp(-1.0e9, 1.0e9).trunc() as i64 } else { 0 }
+}
+
+/// Spring rest length per segment: `max(0, (trunc(|b - a|) + trunc(slack) - 100) / (nodes - 1))`
+/// using signed integer division toward zero.
+pub fn spring_rest(d: f64, slack: f64, nodes: usize) -> f64 {
+    if nodes < 2 || !d.is_finite() {
+        return 0.0;
+    }
+    let int_dist = d.abs().min(1.0e9).trunc() as i64;
+    let int_slack = slack_to_i64(slack);
+    let numer = int_dist.saturating_add(int_slack).saturating_sub(100);
+    (numer / (nodes - 1) as i64).max(0) as f64
+}
+
+fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+fn subdivide_2d(nodes: &[[f64; 2]], subdiv: usize) -> Vec<[f64; 2]> {
+    let n = nodes.len();
+    if n <= 2 {
+        return nodes.to_vec();
+    }
+    let steps = subdiv.min(MAX_SUBDIV) + 1;
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    for i in 0..n - 1 {
+        let p0 = nodes[i.saturating_sub(1)];
+        let p1 = nodes[i];
+        let p2 = nodes[i + 1];
+        let p3 = nodes[(i + 2).min(n - 1)];
+        out.push(p1);
+        for s in 1..steps {
+            let t = s as f64 / steps as f64;
+            out.push([catmull_rom(p0[0], p1[0], p2[0], p3[0], t), catmull_rom(p0[1], p1[1], p2[1], p3[1], t)]);
+        }
+    }
+    out.push(nodes[n - 1]);
+    out
+}
+
+/// Vertical drop of a 2D span strip below its straight chord `(0, 0) -> (horiz, dz)`.
+fn sag_of_2d(horiz: f64, dz: f64, pts: &[[f64; 2]]) -> f64 {
+    if pts.len() <= 2 {
+        return 0.0;
+    }
+    let len_sq = horiz * horiz + dz * dz;
+    let use_horiz = horiz > 1e-3 && horiz >= dz.abs();
+    let mut best = 0.0f64;
+    for &[r, z] in pts {
+        if !r.is_finite() || !z.is_finite() {
+            continue;
+        }
+        let chord_z = if use_horiz {
+            dz * (r / horiz).clamp(0.0, 1.0)
+        } else if len_sq > 1e-12 && len_sq.is_finite() {
+            dz * ((r * horiz + z * dz) / len_sq).clamp(0.0, 1.0)
+        } else {
+            dz.min(0.0)
+        };
+        let drop = chord_z - z;
+        if drop > best {
+            best = drop;
+        }
+    }
+    best
+}
+
+fn compute_shape_2d(horiz: f64, dz: f64, slack_i: i64, nodes: usize, subdiv: usize, steps: usize, damp: f64) -> CachedShape {
+    let n = nodes.clamp(2, MAX_NODES);
+    let end = [horiz, dz];
+    if n <= 2 || !horiz.is_finite() || !dz.is_finite() {
+        return CachedShape { pts: vec![[0.0, 0.0], end], sag: 0.0 };
+    }
+    let d = horiz.hypot(dz);
+    if !d.is_finite() {
+        return CachedShape { pts: vec![[0.0, 0.0], end], sag: 0.0 };
+    }
+    let int_dist = d.abs().min(1.0e9).trunc() as i64;
+    let rest = (int_dist.saturating_add(slack_i).saturating_sub(100) / (n - 1) as i64).max(0) as f64;
+    let rest_sq = rest * rest;
+
+    let mut p = [[0.0f64; 2]; MAX_NODES];
+    let mut prev = [[0.0f64; 2]; MAX_NODES];
+    let inv = 1.0 / (n - 1) as f64;
+    for i in 0..n {
+        let t = i as f64 * inv;
+        p[i] = [horiz * t, dz * t];
+        prev[i] = p[i];
+    }
+
+    for _ in 0..steps {
+        for i in 0..n {
+            let old = p[i];
+            p[i][0] = old[0] + (old[0] - prev[i][0]) * damp;
+            p[i][1] = old[1] + (old[1] - prev[i][1]) * damp - GRAVITY_STEP;
+            prev[i] = old;
+        }
+        for _ in 0..CONSTRAINT_SWEEPS {
+            for j in 0..n - 1 {
+                let dr = p[j + 1][0] - p[j][0];
+                let dz_s = p[j + 1][1] - p[j][1];
+                let len_sq = dr * dr + dz_s * dz_s;
+                let len = if len_sq.is_finite() {
+                    if len_sq <= rest_sq {
+                        continue;
+                    }
+                    len_sq.sqrt()
+                } else {
+                    let l = dr.hypot(dz_s);
+                    if !l.is_finite() || l <= rest {
+                        continue;
+                    }
+                    l
+                };
+                if len > 1e-12 {
+                    let f = 0.5 * (1.0 - rest / len);
+                    let mr = dr * f;
+                    let mz = dz_s * f;
+                    p[j][0] += mr;
+                    p[j][1] += mz;
+                    p[j + 1][0] -= mr;
+                    p[j + 1][1] -= mz;
+                }
+            }
+            p[0] = [0.0, 0.0];
+            p[n - 1] = end;
+        }
+    }
+
+    let pts = subdivide_2d(&p[..n], subdiv.min(MAX_SUBDIV));
+    let sag = sag_of_2d(horiz, dz, &pts);
+    CachedShape { pts, sag }
+}
+
+fn span_2d_params(a: [f64; 3], b: [f64; 3], spec: SpanSpec) -> Option<(f64, f64, SpanShapeKey)> {
+    if !a.iter().chain(b.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let horiz = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let dz = b[2] - a[2];
+    if !horiz.is_finite() || !dz.is_finite() {
+        return None;
+    }
+    let key = SpanShapeKey {
+        horiz: canon_f64(horiz).to_bits(),
+        dz: canon_f64(dz).to_bits(),
+        slack: slack_to_i64(spec.slack),
+        nodes: spec.nodes.clamp(2, MAX_NODES) as u8,
+        subdiv: spec.subdiv.min(MAX_SUBDIV) as u8,
+    };
+    Some((horiz, dz, key))
+}
+
+fn settled_shape_2d(horiz: f64, dz: f64, key: SpanShapeKey) -> Arc<CachedShape> {
+    if let Ok(mut cache) = shape_cache().lock() {
+        if let Some(hit) = cache.get(&key) {
+            return hit;
+        }
+    }
+    let built = compute_shape_2d(horiz, dz, key.slack, key.nodes as usize, key.subdiv as usize, SETTLE_STEPS, DAMP);
+    if let Ok(mut cache) = shape_cache().lock() {
+        cache.get_or_insert(key, || built)
+    } else {
+        Arc::new(built)
+    }
+}
+
+fn lift_2d(a: [f64; 3], b: [f64; 3], horiz: f64, pts: &[[f64; 2]]) -> Vec<[f64; 3]> {
+    let (ux, uy) = if horiz > 1e-12 && horiz.is_finite() { ((b[0] - a[0]) / horiz, (b[1] - a[1]) / horiz) } else { (0.0, 0.0) };
+    let mut out: Vec<[f64; 3]> = pts.iter().map(|&[r, z]| [a[0] + ux * r, a[1] + uy * r, a[2] + z]).collect();
+    if let Some(first) = out.first_mut() {
+        *first = a;
+    }
+    if let Some(last) = out.last_mut() {
+        *last = b;
+    }
+    out
+}
+
+/// Resting vertical drop of a span `a -> b` with parameters `spec`, using the settled shape cache.
+pub fn span_sag(a: [f64; 3], b: [f64; 3], spec: SpanSpec) -> f64 {
+    let Some((horiz, dz, key)) = span_2d_params(a, b, spec) else { return 0.0 };
+    if key.nodes <= 2 {
+        return 0.0;
+    }
+    settled_shape_2d(horiz, dz, key).sag
+}
+
+/// Provisional vertical drop of a span without writing into the settled shape cache.
+pub fn span_sag_provisional(a: [f64; 3], b: [f64; 3], spec: SpanSpec, fast: bool) -> f64 {
+    let Some((horiz, dz, key)) = span_2d_params(a, b, spec) else { return 0.0 };
+    if key.nodes <= 2 {
+        return 0.0;
+    }
+    let (steps, damp) = if fast { (PROVISIONAL_STEPS, PROVISIONAL_DAMP) } else { (SETTLE_STEPS, DAMP) };
+    compute_shape_2d(horiz, dz, key.slack, key.nodes as usize, key.subdiv as usize, steps, damp).sag
+}
+
+/// Settled 3D strip along one span `a -> b` with parameters `spec`, backed by the invariant shape cache.
+pub fn span_with(a: [f64; 3], b: [f64; 3], spec: SpanSpec) -> Vec<[f64; 3]> {
+    let Some((horiz, dz, key)) = span_2d_params(a, b, spec) else {
+        return if a.iter().chain(b.iter()).all(|v| v.is_finite()) { vec![a, b] } else { Vec::new() };
+    };
+    if key.nodes <= 2 {
+        return vec![a, b];
+    }
+    let shape = settled_shape_2d(horiz, dz, key);
+    lift_2d(a, b, horiz, &shape.pts)
+}
+
+/// Provisional 3D strip along one span during interactive drags without polluting the settled shape cache.
+pub fn span_provisional(a: [f64; 3], b: [f64; 3], spec: SpanSpec, fast: bool) -> Vec<[f64; 3]> {
+    let Some((horiz, dz, key)) = span_2d_params(a, b, spec) else {
+        return if a.iter().chain(b.iter()).all(|v| v.is_finite()) { vec![a, b] } else { Vec::new() };
+    };
+    if key.nodes <= 2 {
+        return vec![a, b];
+    }
+    let (steps, damp) = if fast { (PROVISIONAL_STEPS, PROVISIONAL_DAMP) } else { (SETTLE_STEPS, DAMP) };
+    let shape = compute_shape_2d(horiz, dz, key.slack, key.nodes as usize, key.subdiv as usize, steps, damp);
+    lift_2d(a, b, horiz, &shape.pts)
+}
+
+/// Resting drop of a horizontal span of length `d` with editor defaults (`Type 0`, `Subdiv 2`) and `slack`.
 pub fn sag_depth(d: f64, slack: f64) -> f64 {
-    (3.0 * d.max(1.0) * slack.max(0.0) / 8.0).sqrt()
+    if !d.is_finite() {
+        return 0.0;
+    }
+    span_sag([0.0, 0.0, 0.0], [d.max(0.0), 0.0, 0.0], SpanSpec::editor_default(slack))
 }
 
-/// Points along one span as it hangs.
+/// Points along one span as it hangs at rest with editor defaults (`Type 0`, `Subdiv 2`).
 pub fn span(a: [f64; 3], b: [f64; 3], slack: f64) -> Vec<[f64; 3]> {
-    let d = dist(a, b);
-    let h = sag_depth(d, slack);
-    // even, so the lowest point is one of them
-    let n = ((d / 24.0).ceil() as usize).clamp(6, 32).next_multiple_of(2);
-    (0..=n)
-        .map(|i| {
-            let t = i as f64 / n as f64;
-            let drop = 4.0 * h * t * (1.0 - t);
-            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t - drop]
-        })
-        .collect()
+    span_with(a, b, SpanSpec::editor_default(slack))
 }
 
-/// The whole rope as it hangs, every span after the other.
+/// The whole rope as it hangs, every span after the other (editor defaults).
 pub fn curve(pts: &[[f64; 3]], slacks: &[f64]) -> Vec<[f64; 3]> {
     let mut out: Vec<[f64; 3]> = Vec::new();
     for (i, w) in pts.windows(2).enumerate() {
-        let s = span(w[0], w[1], slacks.get(i).copied().unwrap_or(25.0));
-        out.extend(if out.is_empty() { &s[..] } else { &s[1..] });
+        let s = span(w[0], w[1], slacks.get(i).copied().unwrap_or(0.0));
+        if out.is_empty() {
+            out.extend_from_slice(&s);
+        } else if s.len() > 1 {
+            out.extend_from_slice(&s[1..]);
+        }
     }
     out
 }
@@ -814,15 +1244,18 @@ pub fn follow(world: &mut World, mut seen: Local<u64>) {
 
 // ------------------------------------------------------------------------------------------------ drawing
 
-/// The ropes as drawn: one mesh per material, and each rope's curve for picking and handles.
+/// The ropes as drawn: one mesh per material, and each rope's per-span strips for picking and handles.
 #[derive(Resource, Default)]
 pub struct Drawn {
-    rev: u64,
+    epoch: Option<u64>,
+    opened: Option<u64>,
+    heads_rev: u64,
+    hidden: HashSet<u64>,
     parts: Vec<Entity>,
     pub ropes: Vec<Rope>,
-    /// Each rope's lines as it hangs (one for a plain chain, one a span otherwise).
+    /// Each rope's strips as it hangs: one strip per span in `Rope::spans`.
     pub curves: Vec<Vec<Vec<[f64; 3]>>>,
-    /// Ropes shown, built at `rev`; rebuild time in ms, for the perf check.
+    /// Ropes shown, built at the last change; rebuild time in ms, for the perf check.
     pub build_ms: f32,
 }
 
@@ -864,14 +1297,33 @@ fn tube(c: &[[f64; 3]], w: f64, m: &mut crate::scene::MeshCpu) {
 
 pub fn refresh(world: &mut World) {
     let Some(ed) = world.get_resource::<Editor>() else { return };
-    let rev = ed.revision + 1;
-    if world.resource::<Drawn>().rev == rev {
+    let epoch = ed.doc.epoch;
+    let opened = ed.doc.opened;
+    let heads_rev = ed.doc.heads_rev();
+    let (same, map_changed) = {
+        let d = world.resource::<Drawn>();
+        let h = &world.resource::<crate::editor::ViewState>().hidden;
+        let same = d.epoch == Some(epoch) && d.heads_rev == heads_rev && d.hidden == *h;
+        let map_changed = d.opened.is_some_and(|o| o != opened);
+        (same, map_changed)
+    };
+    if same {
         return;
+    }
+    if map_changed {
+        clear_cache();
     }
     let t0 = std::time::Instant::now();
     let hidden = world.resource::<crate::editor::ViewState>().hidden.clone();
-    let ropes: Vec<Rope> = ropes(&world.resource::<Editor>().doc).into_iter().filter(|r| !r.ids.iter().any(|i| hidden.contains(i))).collect();
-    let curves: Vec<Vec<Vec<[f64; 3]>>> = ropes.iter().map(Rope::pieces).collect();
+    let new_ropes: Vec<Rope> = ropes(&world.resource::<Editor>().doc).into_iter().filter(|r| !r.ids.iter().any(|i| hidden.contains(i))).collect();
+    if !map_changed && world.resource::<Drawn>().opened == Some(opened) && new_ropes == world.resource::<Drawn>().ropes {
+        let mut d = world.resource_mut::<Drawn>();
+        d.epoch = Some(epoch);
+        d.heads_rev = heads_rev;
+        d.hidden = hidden;
+        return;
+    }
+    let curves: Vec<Vec<Vec<[f64; 3]>>> = new_ropes.iter().map(Rope::pieces).collect();
     let old = std::mem::take(&mut world.resource_mut::<Drawn>().parts);
     for e in old {
         if let Ok(e) = world.get_entity_mut(e) {
@@ -879,7 +1331,7 @@ pub fn refresh(world: &mut World) {
         }
     }
     let mut by_mat: HashMap<String, crate::scene::MeshCpu> = HashMap::new();
-    for (r, c) in ropes.iter().zip(&curves) {
+    for (r, c) in new_ropes.iter().zip(&curves) {
         let m = crate::vfs::normalize(r.material.trim().trim_end_matches(".vmt"));
         let mesh = by_mat.entry(m).or_insert_with(|| crate::scene::MeshCpu { pos: Vec::new(), nrm: Vec::new(), uv: Vec::new(), color: None, idx: Vec::new() });
         for piece in c {
@@ -898,9 +1350,12 @@ pub fn refresh(world: &mut World) {
     }
     let mut d = world.resource_mut::<Drawn>();
     d.parts = parts;
-    d.ropes = ropes;
+    d.ropes = new_ropes;
     d.curves = curves;
-    d.rev = rev;
+    d.epoch = Some(epoch);
+    d.opened = Some(opened);
+    d.heads_rev = heads_rev;
+    d.hidden = hidden;
     d.build_ms = t0.elapsed().as_secs_f32() * 1000.0;
 }
 
@@ -948,15 +1403,207 @@ mod tests {
     }
 
     #[test]
-    fn it_hangs_by_its_slack() {
-        let s = span([0.0, 0.0, 100.0], [200.0, 0.0, 100.0], 50.0);
-        let low = s.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
-        let h = sag_depth(200.0, 50.0);
-        assert!((100.0 - low - h).abs() < 0.5, "{low} {h}");
-        // the parabola's length is the straight length and the slack
-        let len: f64 = s.windows(2).map(|w| dist(w[0], w[1])).sum();
-        assert!((len - 250.0).abs() < 10.0, "{len}");
-        assert_eq!(span([0.0; 3], [100.0, 0.0, 0.0], 0.0).iter().map(|p| p[2]).fold(0.0, f64::min), 0.0);
+    fn source_sdk_reference_sags_match() {
+        // 400 u horizontal, Type 0 (10 nodes), Subdiv 2: gravity-only 5 s reference values.
+        let a = [0.0, 0.0, 200.0];
+        let b = [400.0, 0.0, 200.0];
+        let s0 = span_sag(a, b, SpanSpec::editor_default(0.0));
+        let s40 = span_sag(a, b, SpanSpec::editor_default(40.0));
+        let s60 = span_sag(a, b, SpanSpec::editor_default(60.0));
+        let s160 = span_sag(a, b, SpanSpec::editor_default(160.0));
+        assert!((s0 - 4.41).abs() < 0.75, "slack 0: {s0}");
+        assert!((s40 - 6.73).abs() < 1.0, "hemp slack 40: {s40}");
+        assert!((s60 - 11.08).abs() < 1.5, "wire slack 60: {s60}");
+        assert!((s160 - 103.62).abs() < 4.0, "slack 160: {s160}");
+        assert!(s0 < s40 && s40 < s60 && s60 < s160);
+
+        // Strip geometry and summary sag agree on the exact same drop.
+        let strip = span_with(a, b, SpanSpec::editor_default(160.0));
+        assert_eq!(strip.first().copied(), Some(a));
+        assert_eq!(strip.last().copied(), Some(b));
+        let low = strip.iter().map(|p| p[2]).fold(f64::MAX, f64::min);
+        assert!(((a[2] - low) - s160).abs() < 1e-9, "{low} vs {s160}");
+
+        // Rigid Type 2 (2 locked nodes): exact zero sag regardless of Slack.
+        let rigid_doc = doc_of(&[
+            node(2, START, "a", "b", "0 0 200", "\t\"Slack\" \"160\"\n\t\"Type\" \"2\"\n"),
+            node(3, NODE, "b", "", "400 0 200", ""),
+        ]);
+        let rigid = &ropes(&rigid_doc)[0];
+        assert!(rigid.is_rigid());
+        assert_eq!(rigid.sags(), vec![0.0]);
+        assert_eq!(rigid.max_sag(), 0.0);
+        assert_eq!(rigid.max_sag_with_slack(300.0), 0.0);
+        assert_eq!(rigid.pieces(), vec![vec![a, b]]);
+
+        // Unequal Type 1 (4 nodes) from (425, 300, 330) to (425, 685, 300), Slack 150.
+        let unequal_doc = doc_of(&[
+            node(2, START, "a", "b", "425 300 330", "\t\"Slack\" \"150\"\n\t\"Type\" \"1\"\n"),
+            node(3, NODE, "b", "", "425 685 300", ""),
+        ]);
+        let unequal = &ropes(&unequal_doc)[0];
+        assert_eq!(unequal.nodes[0], 4);
+        let u_sag = unequal.sags()[0];
+        assert!((u_sag - 90.86).abs() < 3.0, "unequal Type 1: {u_sag}");
+        let u_strip = &unequal.pieces()[0];
+        assert_eq!(u_strip.first().copied(), Some([425.0, 300.0, 330.0]));
+        assert_eq!(u_strip.last().copied(), Some([425.0, 685.0, 300.0]));
+
+        // Omitted Slack/Type/Subdiv on 260 u horizontal: native defaults Slack=0, 5 nodes, Subdiv=2.
+        let omitted_doc = doc_of(&[
+            node(2, START, "a", "b", "0 0 100", ""),
+            node(3, NODE, "b", "", "260 0 100", ""),
+        ]);
+        let omitted = &ropes(&omitted_doc)[0];
+        assert_eq!((omitted.slack(), omitted.nodes[0], omitted.subdivs[0]), (0.0, 5, 2));
+        let o_sag = omitted.sags()[0];
+        assert!((o_sag - 0.64).abs() < 0.35, "omitted keys 260 u: {o_sag}");
+    }
+
+    #[test]
+    fn no_next_key_does_not_simulate_and_both_classes_match() {
+        // Standalone move_rope or keyframe_rope with no NextKey produces no rope/span.
+        let lonely = doc_of(&[
+            node(2, START, "a", "", "0 0 100", "\t\"Slack\" \"200\"\n\t\"Type\" \"0\"\n"),
+            node(3, NODE, "b", "", "100 0 100", "\t\"Slack\" \"200\"\n\t\"Type\" \"0\"\n"),
+        ]);
+        assert!(ropes(&lonely).is_empty());
+
+        // Tail node without NextKey does not simulate or override the starter's span.
+        let mv = doc_of(&[
+            node(2, START, "a", "b", "0 0 200", "\t\"Slack\" \"40\"\n\t\"Type\" \"0\"\n"),
+            node(3, NODE, "b", "", "400 0 200", "\t\"Slack\" \"500\"\n\t\"Type\" \"2\"\n"),
+        ]);
+        let kf = doc_of(&[
+            node(2, NODE, "a", "b", "0 0 200", "\t\"Slack\" \"40\"\n\t\"Type\" \"0\"\n"),
+            node(3, START, "b", "", "400 0 200", "\t\"Slack\" \"500\"\n\t\"Type\" \"2\"\n"),
+        ]);
+        let rm = &ropes(&mv)[0];
+        let rk = &ropes(&kf)[0];
+        assert_eq!(rm.spans, vec![(0, 1)]);
+        assert_eq!(rm.pieces().len(), 1);
+        assert_eq!(rm.sags(), rk.sags());
+        assert_eq!(rm.pieces(), rk.pieces());
+    }
+
+    #[test]
+    fn vertical_coincident_and_extreme_spans_stay_finite() {
+        for (a, b, slack) in [
+            ([0.0, 0.0, 100.0], [0.0, 0.0, 500.0], 160.0),
+            ([0.0, 0.0, 500.0], [0.0, 0.0, 100.0], 160.0),
+            ([10.0, 20.0, 30.0], [10.0, 20.0, 30.0], 0.0),
+            ([10.0, 20.0, 30.0], [10.0, 20.0, 30.0], 200.0),
+            ([0.0, 0.0, 0.0], [1e-5, 0.0, 0.0], 40.0),
+            ([0.0, 0.0, 0.0], [1e6, 0.0, 0.0], 1e6),
+            ([0.0, 0.0, 100.0], [400.0, 0.0, 100.0], -10000.0),
+            ([0.0, 0.0, 100.0], [400.0, 0.0, 100.0], f64::NAN),
+        ] {
+            let spec = SpanSpec::editor_default(slack);
+            let pts = span_with(a, b, spec);
+            assert!(pts.len() >= 2);
+            assert_eq!(pts.first().copied(), Some(a));
+            assert_eq!(pts.last().copied(), Some(b));
+            assert!(pts.iter().flatten().all(|v| v.is_finite()), "{a:?}->{b:?} slack={slack}: {pts:?}");
+            let s = span_sag(a, b, spec);
+            assert!(s.is_finite() && s >= 0.0, "{a:?}->{b:?} slack={slack}: sag={s}");
+        }
+        // Negative rest clamps to zero cleanly (50 + (-20) - 100 = -70 -> 0).
+        assert_eq!(spring_rest(50.0, -20.0, 10), 0.0);
+        // C++ integer division toward zero + decimal truncation.
+        assert_eq!(spring_rest(400.9, 140.9, 10), 48.0);
+    }
+
+    #[test]
+    fn multi_span_per_node_parameters_and_foreign_fields() {
+        let d = doc_of(&[
+            node(2, START, "a", "b", "0 0 200", "\t\"SLACK\" \"160\"\n\t\"TYPE\" \"0\"\n\t\"SUBDIV\" \"2\"\n"),
+            node(3, NODE, "b", "c", "400 0 200", "\t\"Slack\" \"160\"\n\t\"Type\" \"2\"\n"),
+            node(4, NODE, "c", "d", "800 0 200", "\t\"Slack\" \"140.9\"\n\t\"Type\" \"0\"\n"),
+            node(5, NODE, "d", "e", "1200 0 200", "\t\"Slack\" \"-20\"\n\t\"Type\" \"abc\"\n\t\"Subdiv\" \"bad\"\n"),
+            node(6, NODE, "e", "", "1600 0 200", "\t\"Slack\" \"999\"\n"),
+        ]);
+        let r = &ropes(&d)[0];
+        assert_eq!(r.spans, vec![(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(r.slacks, vec![160.0, 160.0, 140.9, -20.0, 999.0]);
+        assert_eq!(r.nodes, vec![10, 2, 10, 10, 5]);
+        assert_eq!(r.subdivs, vec![2, 2, 2, 0, 2]);
+        let sags = r.sags();
+        assert_eq!(sags.len(), 4);
+        assert!((sags[0] - 103.62).abs() < 4.0, "span 0 Type 0 Slack 160: {}", sags[0]);
+        assert_eq!(sags[1], 0.0, "span 1 rigid Type 2 must stay 0");
+        // Decimal 140.9 truncates toward zero to 140 identically to integer 140.
+        assert_eq!(sags[2], span_sag([800.0, 0.0, 200.0], [1200.0, 0.0, 200.0], SpanSpec::editor_default(140.0)));
+        assert!(sags[3].is_finite() && sags[3] >= 0.0);
+        assert_eq!(r.pieces().len(), 4);
+        assert_eq!(r.pieces()[1], vec![[400.0, 0.0, 200.0], [800.0, 0.0, 200.0]]);
+    }
+
+    #[test]
+    fn preview_never_mutates_document() {
+        let d = doc_of(&[
+            node(2, START, "a", "b", "0 0 200", "\t\"SLACK\" \"-20\"\n\t\"TYPE\" \"0\"\n\t\"parentname\" \"mover\"\n"),
+            node(3, NODE, "b", "c", "400 0 200", "\t\"Slack\" \"140.9\"\n"),
+            node(4, NODE, "c", "", "660 0 200", ""),
+        ]);
+        let before_digest = d.digest();
+        let rs = ropes(&d);
+        assert_eq!(rs.len(), 1);
+        let r = &rs[0];
+        let _ = r.pieces();
+        let _ = r.sags();
+        let _ = r.max_sag();
+        let _ = r.max_sag_with_slack(200.0);
+        let _ = rope_json(r);
+        assert!(!d.is_dirty());
+        assert_eq!(d.digest(), before_digest);
+        assert_eq!(d.get(2).and_then(|e| e.get("Slack")), Some("-20"));
+        assert_eq!(d.get(3).and_then(|e| e.get("Slack")), Some("140.9"));
+        assert_eq!(d.get(3).and_then(|e| e.get("Type")), None);
+        assert_eq!(d.get(4).and_then(|e| e.get("Slack")), None);
+    }
+
+    #[test]
+    fn shape_cache_is_invariant_and_bounded() {
+        let spec = SpanSpec::editor_default(60.0);
+        let base_a = [0.0, 0.0, 100.0];
+        let base_b = [400.0, 0.0, 100.0];
+        let shift = [1234.0, -567.0, 250.0];
+        let shifted_a = [base_a[0] + shift[0], base_a[1] + shift[1], base_a[2] + shift[2]];
+        let shifted_b = [base_b[0] + shift[0], base_b[1] + shift[1], base_b[2] + shift[2]];
+        let p_base = span_with(base_a, base_b, spec);
+        let p_shift = span_with(shifted_a, shifted_b, spec);
+        assert_eq!(p_base.len(), p_shift.len());
+        for (u, v) in p_base.iter().zip(&p_shift) {
+            for k in 0..3 {
+                assert!((u[k] + shift[k] - v[k]).abs() < 1e-9);
+            }
+        }
+        // Horizontal rotation and reversal share the same 2D shape key and sag.
+        let mut local = ShapeCache::default();
+        let (_, _, k0) = span_2d_params(base_a, base_b, spec).unwrap();
+        let (_, _, k_shift) = span_2d_params(shifted_a, shifted_b, spec).unwrap();
+        let (_, _, k_rot) = span_2d_params([0.0, 0.0, 100.0], [0.0, 400.0, 100.0], spec).unwrap();
+        let (_, _, k_rev) = span_2d_params(base_b, base_a, spec).unwrap();
+        assert_eq!(k0, k_shift);
+        assert_eq!(k0, k_rot);
+        assert_eq!(k0, k_rev);
+        let _ = local.get_or_insert(k0, || compute_shape_2d(400.0, 0.0, 60, 10, 2, SETTLE_STEPS, DAMP));
+        let _ = local.get_or_insert(k_shift, || panic!("translated span should hit cache"));
+        let _ = local.get_or_insert(k_rot, || panic!("rotated span should hit cache"));
+        let _ = local.get_or_insert(k_rev, || panic!("reversed horizontal span should hit cache"));
+        assert_eq!((local.misses, local.hits), (1, 3));
+        // Unequal heights with reversed endpoints keep distinct signed dz keys.
+        let (_, _, k_down) = span_2d_params([0.0, 0.0, 330.0], [385.0, 0.0, 300.0], SpanSpec { slack: 150.0, nodes: 4, subdiv: 2 }).unwrap();
+        let (_, _, k_up) = span_2d_params([385.0, 0.0, 300.0], [0.0, 0.0, 330.0], SpanSpec { slack: 150.0, nodes: 4, subdiv: 2 }).unwrap();
+        assert_ne!(k_down, k_up);
+        // Bounding evicts oldest entries cleanly without exceeding MAX_CACHE_ENTRIES.
+        for i in 0..(MAX_CACHE_ENTRIES + 32) {
+            let k = SpanShapeKey { horiz: (100.0 + i as f64).to_bits(), dz: 0.0f64.to_bits(), slack: 0, nodes: 5, subdiv: 2 };
+            let _ = local.get_or_insert(k, || CachedShape { pts: vec![[0.0, 0.0], [100.0, 0.0]], sag: 0.0 });
+        }
+        assert!(local.map.len() <= MAX_CACHE_ENTRIES);
+        local.clear();
+        assert!(local.map.is_empty());
     }
 
     fn node(id: u32, class: &str, name: &str, next: &str, at: &str, more: &str) -> String {

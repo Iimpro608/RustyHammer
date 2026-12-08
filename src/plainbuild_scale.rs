@@ -23,6 +23,9 @@ use crate::buildjob::JobState;
 use crate::doc::{Doc, Ent};
 use crate::vfs::{Origin, Vfs, normalize, safe_rel};
 
+#[path = "plainbuild_scale/staged_slot_dx12.rs"]
+mod staged_slot_dx12;
+
 /// Maximum number of newly compiled scaled variants per build.
 pub(super) const MAX_NEW_VARIANTS: usize = 16;
 const MAX_VMT_BYTES: u64 = 1024 * 1024;
@@ -43,6 +46,7 @@ const LEGACY_WIN_MAX_DIR_PATH: usize = 247;
 const BSP_SPRP_MAX_NAME_BYTES: usize = 127;
 const SCALED_PREFIX: &str = "models/rh_scaled/";
 const SLOTS_PREFIX: &str = "models/rh_slots/";
+const SLOTS_MATS_PREFIX: &str = "materials/models/rh_slots/";
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_SEARCH_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -171,6 +175,7 @@ fn push_note(st: &Arc<Mutex<JobState>>, note: String) {
 struct FrozenSource<'a> {
     vfs: &'a Vfs,
     own: HashMap<String, Result<&'a [u8], &'a str>>,
+    staged_slot_mats: HashSet<String>,
     cache: HashMap<String, Option<Vec<u8>>>,
 }
 
@@ -189,12 +194,14 @@ impl<'a> FrozenSource<'a> {
         Self {
             vfs,
             own,
+            staged_slot_mats: HashSet::new(),
             cache: HashMap::new(),
         }
     }
 
     fn stage_slot_bytes(&mut self, files: &'a [(String, Vec<u8>)]) -> Result<(), String> {
-        const SLOTS_MATS_PREFIX: &str = "materials/models/rh_slots/";
+        let mut pending_own: HashMap<String, &'a [u8]> = HashMap::new();
+        let mut pending_mats: HashSet<String> = HashSet::new();
         for (rel, bytes) in files {
             let key = normalize(rel);
             if !key.starts_with(SLOTS_PREFIX) && !key.starts_with(SLOTS_MATS_PREFIX) {
@@ -223,12 +230,39 @@ impl<'a> FrozenSource<'a> {
                         "конфликт сгенерированного файла слота {key} с нечитаемым файлом контента: {e}"
                     ));
                 }
-                None => {
-                    self.own.insert(key, Ok(bytes.as_slice()));
-                }
+                None => match pending_own.get(&key) {
+                    Some(existing) if *existing == bytes.as_slice() => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "конфликт сгенерированного файла слота {key} с уже существующим файлом контента"
+                        ));
+                    }
+                    None => {
+                        pending_own.insert(key.clone(), bytes.as_slice());
+                    }
+                },
+            }
+            if key.starts_with(SLOTS_MATS_PREFIX) && key.ends_with(".vmt") {
+                pending_mats.insert(key);
             }
         }
+        for (key, bytes) in pending_own {
+            self.own.insert(key, Ok(bytes));
+        }
+        self.staged_slot_mats.extend(pending_mats);
         Ok(())
+    }
+
+    fn is_staged_slot_mat(&self, rel: &str) -> bool {
+        let key = normalize(rel);
+        key.as_str() == rel
+            && key.starts_with(SLOTS_MATS_PREFIX)
+            && key.ends_with(".vmt")
+            && safe_rel(&key)
+            && Path::new(&key)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && self.staged_slot_mats.contains(&key)
     }
 
     fn exists(&self, rel: &str) -> bool {
@@ -457,7 +491,22 @@ fn verify_vmt_closure(
             return Err(format!("условный материал {clean} не поддерживается"));
         }
         let nodes = crate::kv::parse(text);
-        check_vmt_nodes(&nodes)?;
+        let staged_dx12 = if frozen.is_staged_slot_mat(&rel)
+            && staged_slot_dx12::has_any_dx_block(&nodes)
+        {
+            let pair =
+                staged_slot_dx12::parse_staged_dx12_slot_source(frozen, &clean, &rel, text)?;
+            if depth + 1 > 8 {
+                return Err("слишком глубокая вложенность материалов".into());
+            }
+            if stack.contains(&pair.companion_clean) {
+                return Err(format!("циклическая ссылка в материале {}", pair.companion_clean));
+            }
+            Some(pair)
+        } else {
+            check_vmt_nodes(&nodes)?;
+            None
+        };
 
         let refs = crate::content::import::vmt_pack_refs(
             text,
@@ -470,10 +519,21 @@ fn verify_vmt_closure(
         for t in &refs.tex {
             frozen.verify_vtf(&format!("materials/{t}.vtf"))?;
         }
+        if let Some(pair) = &staged_dx12 {
+            let pbr_vtf_refs =
+                staged_slot_dx12::parse_staged_pbr_model_companion(frozen, &pair.companion_rel)?;
+            for t in &pbr_vtf_refs {
+                frozen.verify_vtf(&format!("materials/{t}.vtf"))?;
+            }
+        }
         if let Some(inc) = refs.include {
             verify_vmt_closure(frozen, &inc, depth + 1, stack, verified)?;
         }
-        for sub_mat in crate::content::import::vmt_materials(text) {
+        let sub_mats = match &staged_dx12 {
+            Some(pair) => staged_slot_dx12::stock_vmt_materials(&pair.stock_nodes),
+            None => crate::content::import::vmt_materials(text),
+        };
+        for sub_mat in sub_mats {
             verify_vmt_closure(frozen, &sub_mat, depth + 1, stack, verified)?;
         }
         Ok(())
@@ -2414,6 +2474,309 @@ mod tests {
         assert!(verify_vmt_closure(&mut frozen, "models/test/dxcond", 0, &mut stack, &mut verified).is_err());
         assert!(verify_vmt_closure(&mut frozen, "models/test/platcond", 0, &mut stack, &mut verified).is_err());
         assert!(verify_vmt_closure(&mut frozen, "models/test/does_not_exist", 0, &mut stack, &mut verified).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_dx12_slot_pair_verifies_and_requires_explicit_stage_marker() {
+        let root = std::env::temp_dir().join(format!("rh_scale_dx12_ok_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tex_dir = root.join("materials/models/test");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+
+        let mut valid_vtf = vec![0u8; 64];
+        valid_vtf[0..4].copy_from_slice(b"VTF\0");
+        for name in ["base.vtf", "normh.vtf", "mrao.vtf", "env.vtf"] {
+            std::fs::write(tex_dir.join(name), &valid_vtf).unwrap();
+        }
+
+        let src_rel = "materials/models/rh_slots/box_1234/mat.vmt".to_string();
+        let comp_rel = "materials/models/rh_slots/_dx12/mat_pbr.vmt".to_string();
+        let src_bytes = b"\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$bumpmap\" \"models/test/normh\"\n\t\"$surfaceprop\" \"concrete\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n".to_vec();
+        let comp_bytes = b"\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$bumpmap\" \"models/test/normh\"\n\t\"$mraotexture\" \"models/test/mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$basetexturetransform\" \"center .5 .5 scale 1 1 rotate 0 translate 0 0\"\n\t\"$bumptransform\" \"center 0.5 0.5 scale 2 2 rotate 0 translate 0 0\"\n\t\"$color2\" \"[0.9 0.9 0.9]\"\n\t\"$envmaptint\" \"[0.5 0.5 0.5]\"\n\t\"$surfaceprop\" \"concrete\"\n\t\"$alphatest\" \"1\"\n\t\"$alphatestreference\" \"0.5\"\n\t\"$nocull\" \"1\"\n\t\"$nodecal\" \"1\"\n\t\"$nofog\" \"1\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.03\"\n\t\"$parallaxcenter\" \"0.5\"\n}\n".to_vec();
+
+        let src2_rel = "materials/models/rh_slots/box_1234/mat2.vmt".to_string();
+        let comp2_rel = "materials/models/rh_slots/_dx12/mat2_pbr.vmt".to_string();
+        let src2_bytes = b"\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=dx120\"\n\t{\n\t\t\"$FallbackMaterial\" \"models/rh_slots/_dx12/mat2_pbr\"\n\t}\n}\n".to_vec();
+        let comp2_bytes = b"\"pbr_model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$normaltexture\" \"models/test/normh\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n\t\"$envmap\" \"models/test/env\"\n}\n".to_vec();
+
+        // Also write a copy on disk under materials/models/rh_slots/ (with companion under _dx12/) to prove VFS prefix alone is rejected.
+        let disk_slot_dir = root.join("materials/models/rh_slots/disk_only");
+        let disk_dx12_dir = root.join("materials/models/rh_slots/_dx12");
+        std::fs::create_dir_all(&disk_slot_dir).unwrap();
+        std::fs::create_dir_all(&disk_dx12_dir).unwrap();
+        std::fs::write(
+            disk_slot_dir.join("mat.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/disk_mat_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(disk_dx12_dir.join("disk_mat_pbr.vmt"), &comp_bytes).unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+
+        // 1. Legal staged pairs pass; bare verify on companion PBR_Model is still rejected even with same verified set.
+        let staged_files = vec![
+            (src_rel.clone(), src_bytes.clone()),
+            (comp_rel.clone(), comp_bytes.clone()),
+            (src2_rel.clone(), src2_bytes.clone()),
+            (comp2_rel.clone(), comp2_bytes.clone()),
+        ];
+        {
+            let snap: super::super::Snapshot = Vec::new();
+            let mut frozen = FrozenSource::new(&vfs, &snap);
+            frozen.stage_slot_bytes(&staged_files).unwrap();
+            let mut stack = HashSet::new();
+            let mut verified = HashSet::new();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 0, &mut stack, &mut verified)
+                    .is_ok()
+            );
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat2", 0, &mut stack, &mut verified)
+                    .is_ok()
+            );
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/_dx12/mat_pbr", 0, &mut stack, &mut verified)
+                    .is_err(),
+                "bare verify call on PBR_Model companion must always be rejected"
+            );
+            // Max depth check preserved (depth 8 would put companion at 9 > 8; depth 7 puts companion at 8).
+            let mut verified_depth = HashSet::new();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 8, &mut stack, &mut verified_depth)
+                    .is_err()
+            );
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 7, &mut stack, &mut verified_depth)
+                    .is_ok()
+            );
+        }
+
+        // 2. Byte-equal duplicate already in own_snapshot still gets marked staged when stage_slot_bytes succeeds.
+        {
+            let snap: super::super::Snapshot = vec![
+                (src_rel.clone(), Ok(src_bytes.clone())),
+                (comp_rel.clone(), Ok(comp_bytes.clone())),
+            ];
+            let mut frozen = FrozenSource::new(&vfs, &snap);
+            frozen.stage_slot_bytes(&staged_files[..2]).unwrap();
+            let mut stack = HashSet::new();
+            let mut verified = HashSet::new();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 0, &mut stack, &mut verified)
+                    .is_ok()
+            );
+        }
+
+        // 3. No stage marker: own_snapshot only, VFS disk only, or partially staged pair must all be rejected.
+        {
+            let snap: super::super::Snapshot = vec![
+                (src_rel.clone(), Ok(src_bytes.clone())),
+                (comp_rel.clone(), Ok(comp_bytes.clone())),
+            ];
+            let mut frozen = FrozenSource::new(&vfs, &snap);
+            let mut stack = HashSet::new();
+            let mut verified = HashSet::new();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 0, &mut stack, &mut verified)
+                    .is_err(),
+                "own_snapshot path without stage_slot_bytes must be rejected"
+            );
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/disk_only/mat", 0, &mut stack, &mut verified)
+                    .is_err(),
+                "VFS path under materials/models/rh_slots/ without stage_slot_bytes must be rejected"
+            );
+            // Stage only source, leaving companion only in own_snapshot -> rejected.
+            frozen.stage_slot_bytes(&staged_files[..1]).unwrap();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 0, &mut stack, &mut verified)
+                    .is_err(),
+                "companion present only in own_snapshot without stage marker must be rejected"
+            );
+        }
+
+        // 4. Failed stage_slot_bytes must not leave any staged marker behind.
+        {
+            let conflict_files = vec![
+                (src_rel.clone(), src_bytes.clone()),
+                (comp_rel.clone(), comp_bytes.clone()),
+                ("materials/models/rh_slots/box_1234/conflict.vmt".to_string(), b"NEW".to_vec()),
+            ];
+            let snap: super::super::Snapshot = vec![
+                (src_rel.clone(), Ok(src_bytes.clone())),
+                (comp_rel.clone(), Ok(comp_bytes.clone())),
+                ("materials/models/rh_slots/box_1234/conflict.vmt".to_string(), Ok(b"OLD".to_vec())),
+            ];
+            let mut frozen = FrozenSource::new(&vfs, &snap);
+            assert!(frozen.stage_slot_bytes(&conflict_files).is_err());
+            let mut stack = HashSet::new();
+            let mut verified = HashSet::new();
+            assert!(
+                verify_vmt_closure(&mut frozen, "models/rh_slots/box_1234/mat", 0, &mut stack, &mut verified)
+                    .is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_dx12_slot_rejects_missing_companion_dependency_disallowed_shader_and_malformed_blocks() {
+        let root = std::env::temp_dir().join(format!("rh_scale_dx12_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tex_dir = root.join("materials/models/test");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+
+        let mut valid_vtf = vec![0u8; 64];
+        valid_vtf[0..4].copy_from_slice(b"VTF\0");
+        std::fs::write(tex_dir.join("base.vtf"), &valid_vtf).unwrap();
+        std::fs::write(tex_dir.join("norm.vtf"), &valid_vtf).unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        fn check_staged(vfs: &Vfs, files: &[(String, Vec<u8>)], mat: &str) -> Result<(), String> {
+            let snap: super::super::Snapshot = Vec::new();
+            let mut frozen = FrozenSource::new(vfs, &snap);
+            frozen.stage_slot_bytes(files)?;
+            let mut stack = HashSet::new();
+            let mut verified = HashSet::new();
+            verify_vmt_closure(&mut frozen, mat, 0, &mut stack, &mut verified)
+        }
+
+        let src_rel = "materials/models/rh_slots/box/mat.vmt".to_string();
+        let comp_rel = "materials/models/rh_slots/_dx12/mat_pbr.vmt".to_string();
+        let valid_src = "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n";
+        let valid_comp = "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n}\n";
+
+        // Missing companion
+        assert!(check_staged(&vfs, &[(src_rel.clone(), valid_src.as_bytes().to_vec())], "models/rh_slots/box/mat").is_err());
+
+        // Companion outside reserved materials/models/rh_slots/_dx12/ namespace must be rejected even when explicitly staged
+        let alias_root_comp_src = "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/box/mat_pbr\"\n\t}\n}\n";
+        assert!(
+            check_staged(
+                &vfs,
+                &[
+                    (src_rel.clone(), alias_root_comp_src.as_bytes().to_vec()),
+                    ("materials/models/rh_slots/box/mat_pbr.vmt".to_string(), valid_comp.as_bytes().to_vec()),
+                ],
+                "models/rh_slots/box/mat",
+            )
+            .is_err(),
+            "companion in per-model alias root instead of _dx12/ must be rejected"
+        );
+        let near_miss_comp_src = "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12_other/mat_pbr\"\n\t}\n}\n";
+        assert!(
+            check_staged(
+                &vfs,
+                &[
+                    (src_rel.clone(), near_miss_comp_src.as_bytes().to_vec()),
+                    ("materials/models/rh_slots/_dx12_other/mat_pbr.vmt".to_string(), valid_comp.as_bytes().to_vec()),
+                ],
+                "models/rh_slots/box/mat",
+            )
+            .is_err(),
+            "companion in near-miss _dx12_other/ prefix must be rejected"
+        );
+        assert!(
+            check_staged(
+                &vfs,
+                &[
+                    ("materials/models/rh_slots/_dx12/src_mat.vmt".to_string(), valid_src.as_bytes().to_vec()),
+                    (comp_rel.clone(), valid_comp.as_bytes().to_vec()),
+                ],
+                "models/rh_slots/_dx12/src_mat",
+            )
+            .is_err(),
+            "source material inside reserved _dx12/ companion namespace must be rejected"
+        );
+
+        // Missing dependencies (stock or PBR companion) and misused sentinel
+        let bad_companions = [
+            // Missing companion $basetexture VTF
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/missing\"\n}\n",
+            // Missing companion $normaltexture VTF
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$normaltexture\" \"models/test/missing\"\n}\n",
+            // Missing non-sentinel $mraotexture VTF
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$mraotexture\" \"models/test/missing_mrao\"\n}\n",
+            // dev/default_mrao sentinel rejected on non-$mraotexture parameter
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"dev/default_mrao\"\n}\n",
+            // Missing $envmap VTF
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$envmap\" \"models/test/missing_env\"\n}\n",
+            // Disallowed companion shader: PBR_Brush
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"models/test/base\"\n}\n",
+            // Disallowed companion shader: VertexLitGeneric chain
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n}\n",
+            // Chaining or unsupported keys inside companion
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$fallbackmaterial\" \"models/rh_slots/box/mat\"\n}\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"include\" \"materials/models/test/other.vmt\"\n}\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$detail\" \"models/test/base\"\n}\n",
+            // Invalid non-numeric $nodecal flag
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$nodecal\" \"yes\"\n}\n",
+            // Nested block inside companion
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"Proxies\"\n\t{\n\t}\n}\n",
+            // Missing required $basetexture
+            "\"PBR_Model\"\n{\n\t\"$bumpmap\" \"models/test/norm\"\n}\n",
+            // Conflicting $normaltexture and $bumpmap
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$normaltexture\" \"models/test/norm\"\n\t\"$bumpmap\" \"models/test/norm\"\n}\n",
+            // Duplicate $basetexture / $mraotexture
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$basetexture\" \"models/test/base\"\n}\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n}\n",
+            // Blank or unsafe texture reference
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"\"\n}\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"../models/test/base\"\n}\n",
+            // Malformed companion VMT (unclosed brace, dangling key, platform conditional)
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$nocull\"\n}\n",
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/base\" [$WIN32]\n}\n",
+        ];
+        for (idx, bad_comp) in bad_companions.iter().enumerate() {
+            let files = vec![
+                (src_rel.clone(), valid_src.as_bytes().to_vec()),
+                (comp_rel.clone(), bad_comp.as_bytes().to_vec()),
+            ];
+            assert!(
+                check_staged(&vfs, &files, "models/rh_slots/box/mat").is_err(),
+                "bad companion case #{idx} must be rejected: {bad_comp}"
+            );
+        }
+
+        // Disallowed source shaders, malformed >=DX120 blocks, missing stock VTF, self-loop, path escape
+        let bad_sources = [
+            // Missing stock VTF
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/missing\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Disallowed source shader: LightmappedGeneric
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Empty >=DX120 block
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t}\n}\n",
+            // Extra key in >=DX120 block
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t\t\"$nocull\" \"1\"\n\t}\n}\n",
+            // Wrong DX block condition
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX90\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Duplicate >=DX120 blocks
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Extra Proxies child block on generated branch
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"Proxies\"\n\t{\n\t}\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Unclosed brace in source >=DX120
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n",
+            // Self-referencing $fallbackmaterial (source == target)
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/box/mat\"\n\t}\n}\n",
+            // Path escape in $fallbackmaterial
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"../models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+            // Top-level $fallbackmaterial pointing to PBR_Model must still be rejected
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/base\"\n\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/rh_slots/_dx12/mat_pbr\"\n\t}\n}\n",
+        ];
+        for (idx, bad_src) in bad_sources.iter().enumerate() {
+            let files = vec![
+                (src_rel.clone(), bad_src.as_bytes().to_vec()),
+                (comp_rel.clone(), valid_comp.as_bytes().to_vec()),
+            ];
+            assert!(
+                check_staged(&vfs, &files, "models/rh_slots/box/mat").is_err(),
+                "bad source case #{idx} must be rejected: {bad_src}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

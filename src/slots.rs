@@ -10,7 +10,7 @@
 //! the swapped ones come from there and the rest as before. Only the folder list of the MDL changes: VVD, VTX and
 //! PHY share its checksum and are copied as they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::doc::Ent;
@@ -19,6 +19,10 @@ use crate::vfs::{Vfs, normalize, safe_rel};
 pub const KEY: &str = "rh_mat";
 /// Where the copies and their materials go, under models/ and materials/models/.
 pub const DIR: &str = "models/rh_slots";
+/// Dedicated namespace under `materials/models/rh_slots/` for generated `PBR_Model` DX12 companions.
+/// Kept disjoint from per-copy `<stem>_<12hex>/` folders so a companion never collides with any
+/// model texture slot (such as `foo_pbr` or an alias basename) and stays short for Windows staging.
+const DX12_DIR: &str = "models/rh_slots/_dx12";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Swap {
@@ -172,7 +176,11 @@ pub fn first_dir(mdl: &[u8], dir: &str) -> Result<Vec<u8>, String> {
 /// Shaders made for brushes: on a model they want a lightmap the model does not have and draw wrong.
 pub fn brush_shader(shader: &str) -> bool {
     let s = shader.to_ascii_lowercase();
-    s.starts_with("lightmapped") || s.starts_with("worldvertextransition") || s == "worldtwotextureblend" || s == "lightmappedreflective"
+    s.starts_with("lightmapped")
+        || s.starts_with("worldvertextransition")
+        || s == "worldtwotextureblend"
+        || s == "lightmappedreflective"
+        || s == "pbr_brush"
 }
 
 /// Materials that never go on a model: water, the sky, see-through glass that bends the view, the tool textures.
@@ -199,27 +207,307 @@ const KEEP: &[&str] = &[
     "$selfillumtint", "$detail", "$detailscale", "$detailblendmode", "$detailblendfactor", "$nodecal", "$color",
 ];
 
-/// The text of the material that stands for `mat` in a copy's folder: the material's own file when it is made for
-/// models (its paths are all from materials/, so it reads the same from another folder), or a VertexLitGeneric with
-/// its pictures when it is made for brushes. Err with a plain reason when `mat` cannot go on a model.
-pub fn stand_in(vfs: &Vfs, mat: &str) -> Result<(Vec<u8>, bool), String> {
-    let Some((shader, params)) = crate::material::shader_params(vfs, mat) else { return Err(format!("материал {mat} не найден")) };
+fn is_true(v: Option<&str>) -> bool {
+    match v {
+        Some(s) => {
+            let s = s.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.parse::<f32>().map(|f| f != 0.0).unwrap_or(false)
+        }
+        None => false,
+    }
+}
+
+fn is_translucent_alpha(v: Option<&str>) -> bool {
+    let Some(s) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    s.parse::<f32>().map_or(true, |a| !a.is_finite() || a < 1.0)
+}
+
+fn clean_vmt_val(v: &str) -> Option<&str> {
+    let t = v.trim();
+    (!t.is_empty() && !t.chars().any(|c| c == '"' || c.is_control())).then_some(t)
+}
+
+fn has_nonempty<'a>(get: impl Fn(&str) -> Option<&'a str>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| get(k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Builds a validated `PBR_Model` companion VMT for a single-layer lit brush material that already
+/// has a verified DX12 PBR companion (or is itself a single-layer `PBR_Brush`). Fails closed (`None`)
+/// on missing/unsafe VTFs, two-layer blends, alpha-blended/additive/refractive surfaces, cycles,
+/// broken patches, or unsupported companion shaders so the ordinary converted `VertexLitGeneric`
+/// stays intact without any dangling `$fallbackmaterial`.
+///
+/// Any retained normal/height map VTF (preferring `$bumpmap`, then deprecated `$normaltexture`, then
+/// `$normalmap`) is emitted via modern `$bumpmap`. Already-authored enabled `$parallax` and finite
+/// `$parallaxdepth` / `$parallaxcenter` scalars are preserved only when that single-layer normal/height
+/// VTF is retained and valid; parallax is never invented when unauthored or without a valid normal map.
+fn build_dx12_pbr_model(vfs: &Vfs, mat: &str, base_params: &[(String, String)]) -> Option<Vec<u8>> {
+    let base_get = |k: &str| {
+        base_params
+            .iter()
+            .rev()
+            .find(|(a, _)| a.as_str() == k)
+            .map(|(_, v)| v.as_str())
+    };
+    const BASE_MULTI_KEYS: &[&str] = &[
+        "$basetexture2",
+        "$basetexture3",
+        "$basetexture4",
+        "$blendmodulatetexture",
+    ];
+    if has_nonempty(&base_get, BASE_MULTI_KEYS)
+        || is_true(base_get("$translucent"))
+        || is_true(base_get("$additive"))
+        || is_translucent_alpha(base_get("$alpha"))
+        || has_nonempty(&base_get, &["$refractamount", "$refracttint"])
+    {
+        return None;
+    }
+
+    let raw = crate::material::load_dx12_companion(vfs, mat)?;
+    let single_lit_brush = raw.base_shader == "lightmappedgeneric"
+        || raw.base_shader.starts_with("lightmappedgeneric_")
+        || raw.base_shader == "pbr_brush";
+    if !single_lit_brush {
+        return None;
+    }
+
+    let get = |k: &str| {
+        raw.params
+            .iter()
+            .rev()
+            .find(|n| n.key.eq_ignore_ascii_case(k))
+            .and_then(|n| n.str())
+    };
+    const COMP_MULTI_KEYS: &[&str] = &[
+        "$basetexture2",
+        "$basetexture3",
+        "$basetexture4",
+        "$bumpmap2",
+        "$bumpmap3",
+        "$bumpmap4",
+        "$mraotexture2",
+        "$mraotexture3",
+        "$mraotexture4",
+        "$blendmodulatetexture",
+    ];
+    if has_nonempty(&get, COMP_MULTI_KEYS)
+        || is_true(get("$translucent"))
+        || is_true(get("$additive"))
+        || is_translucent_alpha(get("$alpha"))
+        || has_nonempty(&get, &["$refractamount", "$refracttint"])
+    {
+        return None;
+    }
+
+    let base_rel = crate::material::safe_rel_ref(get("$basetexture")?, ".vtf")?;
+    if base_rel == "_rt_camera"
+        || base_rel == "engine/camerarendertarget"
+        || !vfs.exists(&format!("materials/{base_rel}.vtf"))
+    {
+        return None;
+    }
+
+    let raw_xf = get("$basetexturetransform").and_then(clean_vmt_val);
+    let parsed_xf = raw_xf.and_then(crate::material::parse_transform);
+    let base_xf = parsed_xf.and(raw_xf);
+
+    let proxies = raw
+        .params
+        .iter()
+        .rev()
+        .find(|n| n.key.eq_ignore_ascii_case("proxies"));
+    let ssbump = is_true(get("$ssbump"));
+    let bump_mismatch = crate::material::transform_differs(get("$bumptransform"), parsed_xf)
+        || crate::material::nonzero_frame(get("$bumpframe"), proxies, "$bumpframe");
+    let raw_norm = get("$bumpmap")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| get("$normaltexture").map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| get("$normalmap").map(str::trim).filter(|s| !s.is_empty()));
+    let normal = if !ssbump && !bump_mismatch {
+        match raw_norm {
+            Some(v) => {
+                let rel = crate::material::safe_rel_ref(v, ".vtf")?;
+                if !vfs.exists(&format!("materials/{rel}.vtf")) {
+                    return None;
+                }
+                Some(rel)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let parallax = normal.is_some()
+        && get("$parallax").is_some_and(|v| {
+            let s = v.trim();
+            s == "1"
+                || s.eq_ignore_ascii_case("true")
+                || s.parse::<f32>().is_ok_and(|f| f.is_finite() && f != 0.0)
+        });
+    let parallax_depth = if parallax {
+        get("$parallaxdepth")
+            .and_then(clean_vmt_val)
+            .filter(|v| v.parse::<f32>().is_ok_and(|f| f.is_finite()))
+    } else {
+        None
+    };
+    let parallax_center = if parallax {
+        get("$parallaxcenter")
+            .and_then(clean_vmt_val)
+            .filter(|v| v.parse::<f32>().is_ok_and(|f| f.is_finite()))
+    } else {
+        None
+    };
+
+    let mrao = match get("$mraotexture").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            let rel = crate::material::safe_rel_ref(v, ".vtf")?;
+            if rel.eq_ignore_ascii_case(crate::material::DEFAULT_MRAO) {
+                Some(crate::material::DEFAULT_MRAO.to_string())
+            } else {
+                if !vfs.exists(&format!("materials/{rel}.vtf")) {
+                    return None;
+                }
+                Some(rel)
+            }
+        }
+        None => None,
+    };
+
+    let envmap = get("$envmap").and_then(clean_vmt_val).and_then(|v| {
+        if v.eq_ignore_ascii_case("env_cubemap") {
+            Some("env_cubemap".to_string())
+        } else {
+            let rel = crate::material::safe_rel_ref(v, ".vtf")?;
+            vfs.exists(&format!("materials/{rel}.vtf")).then_some(rel)
+        }
+    });
+
+    let surfaceprop = get("$surfaceprop")
+        .or_else(|| base_get("$surfaceprop"))
+        .and_then(clean_vmt_val);
+
+    let (alphatest, raw_aref) = match get("$alphatest") {
+        Some(v) => (is_true(Some(v)), get("$alphatestreference")),
+        None => (is_true(base_get("$alphatest")), base_get("$alphatestreference")),
+    };
+    let alphatest_ref = if alphatest {
+        raw_aref.and_then(clean_vmt_val).filter(|v| {
+            v.parse::<f32>()
+                .is_ok_and(|f| f.is_finite() && f > 0.0 && f < 1.0)
+        })
+    } else {
+        None
+    };
+
+    let nocull = match get("$nocull") {
+        Some(v) => is_true(Some(v)),
+        None => is_true(base_get("$nocull")),
+    };
+    let nofog = is_true(get("$nofog"));
+    let nodecal = is_true(get("$nodecal"));
+
+    let raw_tint = if raw.shader == "pbr_model" {
+        get("$color2").or_else(|| get("$color"))
+    } else {
+        get("$color")
+    };
+    let color2 = raw_tint
+        .and_then(clean_vmt_val)
+        .filter(|v| crate::material::parse_color(v).is_some());
+
+    let mut out = String::from("\"PBR_Model\"\n{\n");
+    out.push_str(&format!("\t\"$basetexture\"\t\"{base_rel}\"\n"));
+    if let Some(xf) = base_xf {
+        out.push_str(&format!("\t\"$basetexturetransform\"\t\"{xf}\"\n"));
+    }
+    if let Some(norm) = normal {
+        out.push_str(&format!("\t\"$bumpmap\"\t\"{norm}\"\n"));
+    }
+    if let Some(m) = mrao {
+        out.push_str(&format!("\t\"$mraotexture\"\t\"{m}\"\n"));
+    }
+    if let Some(env) = envmap {
+        out.push_str(&format!("\t\"$envmap\"\t\"{env}\"\n"));
+    }
+    if let Some(sp) = surfaceprop {
+        out.push_str(&format!("\t\"$surfaceprop\"\t\"{sp}\"\n"));
+    }
+    if alphatest {
+        out.push_str("\t\"$alphatest\"\t\"1\"\n");
+        if let Some(r) = alphatest_ref {
+            out.push_str(&format!("\t\"$alphatestreference\"\t\"{r}\"\n"));
+        }
+    }
+    if nocull {
+        out.push_str("\t\"$nocull\"\t\"1\"\n");
+    }
+    if nofog {
+        out.push_str("\t\"$nofog\"\t\"1\"\n");
+    }
+    if nodecal {
+        out.push_str("\t\"$nodecal\"\t\"1\"\n");
+    }
+    if let Some(tint) = color2 {
+        out.push_str(&format!("\t\"$color2\"\t\"{tint}\"\n"));
+    }
+    if parallax {
+        out.push_str("\t\"$parallax\"\t\"1\"\n");
+        if let Some(d) = parallax_depth {
+            out.push_str(&format!("\t\"$parallaxdepth\"\t\"{d}\"\n"));
+        }
+        if let Some(c) = parallax_center {
+            out.push_str(&format!("\t\"$parallaxcenter\"\t\"{c}\"\n"));
+        }
+    }
+    out.push_str("}\n");
+    Some(out.into_bytes())
+}
+
+enum PreparedStandIn {
+    Copied(Vec<u8>),
+    Converted {
+        base_body: String,
+        pbr_model: Option<Vec<u8>>,
+    },
+}
+
+fn stand_in_prepared(vfs: &Vfs, mat: &str) -> Result<PreparedStandIn, String> {
+    let Some((shader, params)) = crate::material::shader_params(vfs, mat) else {
+        return Err(format!("материал {mat} не найден"));
+    };
     if let Some(why) = refused(mat, &shader) {
         return Err(why.into());
     }
     if !brush_shader(&shader) {
-        return vfs.read(&crate::material::vmt_path(mat)).map(|b| (b, false)).ok_or_else(|| format!("материал {mat} не найден"));
+        return vfs
+            .read(&crate::material::vmt_path(mat))
+            .map(PreparedStandIn::Copied)
+            .ok_or_else(|| format!("материал {mat} не найден"));
     }
     // an SSBump picture is not a normal map: a model would light it wrong, so it is left off
     let ssbump = params.iter().any(|(k, v)| k == "$ssbump" && v.trim() != "0");
     let mut out = String::from("\"VertexLitGeneric\"\n{\n");
     let mut have = Vec::new();
     for (k, v) in &params {
-        // a brush's normal map is $bumpmap or, in newer games, $normalmap; models read $bumpmap
-        let k = if k == "$normalmap" { "$bumpmap" } else { k.as_str() };
+        // a brush's normal map is $bumpmap or, in newer games, $normalmap (or $normaltexture on PBR_Brush);
+        // models read $bumpmap
+        let k = if k == "$normalmap" || (shader == "pbr_brush" && k == "$normaltexture") {
+            "$bumpmap"
+        } else {
+            k.as_str()
+        };
         // a model tints with $color2; $color on a model tints its lighting too
         let k = if k == "$color" { "$color2" } else { k };
-        if !KEEP.contains(&k) && k != "$color2" || have.contains(&k.to_string()) || (ssbump && (k == "$bumpmap" || k == "$bumptransform")) {
+        if !KEEP.contains(&k) && k != "$color2"
+            || have.contains(&k.to_string())
+            || (ssbump && (k == "$bumpmap" || k == "$bumptransform"))
+        {
             continue;
         }
         if v.contains(['"', '\n', '\r']) {
@@ -231,8 +519,53 @@ pub fn stand_in(vfs: &Vfs, mat: &str) -> Result<(Vec<u8>, bool), String> {
     if !have.iter().any(|k| k == "$basetexture") {
         return Err("у материала нет картинки".into());
     }
-    out.push_str("}\n");
-    Ok((out.into_bytes(), true))
+    let pbr_model = build_dx12_pbr_model(vfs, mat, &params);
+    Ok(PreparedStandIn::Converted { base_body: out, pbr_model })
+}
+
+fn finish_converted(mut base_body: String, fallback_mat: Option<&str>) -> Vec<u8> {
+    if let Some(fb) = fallback_mat {
+        base_body.push_str(&format!("\t\">=DX120\"\n\t{{\n\t\t\"$fallbackmaterial\"\t\"{fb}\"\n\t}}\n"));
+    }
+    base_body.push_str("}\n");
+    base_body.into_bytes()
+}
+
+/// Deterministic, short, collision-free material name and `materials/...vmt` path for a generated
+/// `PBR_Model` DX12 companion. Never collides with any slot path, model texture, existing VFS file,
+/// or other generated file in the build.
+fn pick_companion_name(
+    vfs: &Vfs,
+    model: &str,
+    s: &Swap,
+    local_used: &BTreeSet<String>,
+    external_used: &BTreeSet<String>,
+) -> Option<(String, String)> {
+    let key = format!("{model}\0{}\0{}\0{}", s.index, s.orig, s.mat);
+    let hash = format!("{:016x}", fnv(&key));
+    for n in 0..64u32 {
+        let stem = if n == 0 {
+            hash.clone()
+        } else {
+            format!("{hash}_{n}")
+        };
+        let mat = format!("{DX12_DIR}/{stem}");
+        let rel = format!("materials/{mat}.vmt");
+        if safe_rel(&rel) && !local_used.contains(&rel) && !external_used.contains(&rel) && !vfs.exists(&rel) {
+            return Some((mat, rel));
+        }
+    }
+    None
+}
+
+/// The text of the material that stands for `mat` in a copy's folder: the material's own file when it is made for
+/// models (its paths are all from materials/, so it reads the same from another folder), or a VertexLitGeneric with
+/// its pictures when it is made for brushes. Err with a plain reason when `mat` cannot go on a model.
+pub fn stand_in(vfs: &Vfs, mat: &str) -> Result<(Vec<u8>, bool), String> {
+    match stand_in_prepared(vfs, mat)? {
+        PreparedStandIn::Copied(b) => Ok((b, false)),
+        PreparedStandIn::Converted { base_body, .. } => Ok((finish_converted(base_body, None), true)),
+    }
 }
 
 /// One model copy a build makes: its files by path in the game and the original it stands for.
@@ -245,6 +578,16 @@ pub struct Copy {
 /// The copy of `src` with `swaps` read through `vfs`. Swaps that no longer fit the model or name a material that
 /// cannot go on it are left out and said in `notes`; with none left there is no copy, the notes still are.
 pub fn make_copy(vfs: &Vfs, src: &str, swaps: &[Swap], notes: &mut Vec<String>) -> Result<Option<Copy>, String> {
+    make_copy_in(vfs, src, swaps, notes, &BTreeSet::new())
+}
+
+fn make_copy_in(
+    vfs: &Vfs,
+    src: &str,
+    swaps: &[Swap],
+    notes: &mut Vec<String>,
+    external_used: &BTreeSet<String>,
+) -> Result<Option<Copy>, String> {
     let src = normalize(src);
     let mdl = vfs.read(&src).ok_or_else(|| format!("модель {src} не найдена"))?;
     let head = crate::content::import::mdl_head(&mdl)?;
@@ -268,10 +611,10 @@ pub fn make_copy(vfs: &Vfs, src: &str, swaps: &[Swap], notes: &mut Vec<String>) 
             notes.push(format!("{src}: {} не встал вместо «{}» — {}", s.mat, s.orig, "у этой части модели имя, которое нельзя заменить"));
             continue;
         }
-        match stand_in(vfs, &s.mat) {
-            Ok((text, _)) => {
+        match stand_in_prepared(vfs, &s.mat) {
+            Ok(prepared) => {
                 good.push(s.clone());
-                mats.push((file, text));
+                mats.push((s.clone(), file, prepared));
             }
             Err(e) => notes.push(format!("{src}: {} не встал вместо «{}» — {e}", s.mat, s.orig)),
         }
@@ -287,8 +630,34 @@ pub fn make_copy(vfs: &Vfs, src: &str, swaps: &[Swap], notes: &mut Vec<String>) 
             files.push((format!("{to}.{p}"), b));
         }
     }
-    for (file, text) in mats {
-        files.push((format!("materials/{dir}{file}.vmt"), text));
+    let mut local_used: BTreeSet<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
+    for t in &head.names {
+        let f = t.strip_suffix(".vmt").unwrap_or(t);
+        if !f.is_empty() {
+            local_used.insert(format!("materials/{dir}{f}.vmt"));
+        }
+    }
+    for (_, file, _) in &mats {
+        local_used.insert(format!("materials/{dir}{file}.vmt"));
+    }
+    for (s, file, prepared) in mats {
+        let slot_rel = format!("materials/{dir}{file}.vmt");
+        match prepared {
+            PreparedStandIn::Copied(bytes) => {
+                files.push((slot_rel, bytes));
+            }
+            PreparedStandIn::Converted { base_body, pbr_model } => {
+                if let Some(pbr_bytes) = pbr_model {
+                    if let Some((comp_mat, comp_rel)) = pick_companion_name(vfs, &model, &s, &local_used, external_used) {
+                        local_used.insert(comp_rel.clone());
+                        files.push((slot_rel, finish_converted(base_body, Some(&comp_mat))));
+                        files.push((comp_rel, pbr_bytes));
+                        continue;
+                    }
+                }
+                files.push((slot_rel, finish_converted(base_body, None)));
+            }
+        }
     }
     Ok(Some(Copy { model, src, files }))
 }
@@ -314,6 +683,7 @@ pub fn write(root: &Path, copies: &[Copy]) -> Result<(), String> {
 /// (their swap keys gone) for the compilers' copy of the map.
 pub fn for_build(vfs: &Vfs, ents: &[(u64, Ent)]) -> (Vec<Copy>, Vec<(u64, Ent)>, Vec<String>) {
     let mut copies: BTreeMap<String, Copy> = BTreeMap::new();
+    let mut used_paths: BTreeSet<String> = BTreeSet::new();
     let mut changed = Vec::new();
     let mut notes = Vec::new();
     // what each asked set of swaps came to: the copy is named by the swaps that took, which may be fewer than asked
@@ -336,10 +706,15 @@ pub fn for_build(vfs: &Vfs, ents: &[(u64, Ent)]) -> (Vec<Copy>, Vec<(u64, Ent)>,
         let made = match asked.get(&(src.clone(), sw.clone())) {
             Some(m) => m.clone(),
             None => {
-                let m = match make_copy(vfs, &src, &sw, &mut notes) {
+                let m = match make_copy_in(vfs, &src, &sw, &mut notes, &used_paths) {
                     Ok(Some(c)) => {
                         let m = c.model.clone();
-                        copies.entry(m.clone()).or_insert(c);
+                        if !copies.contains_key(&m) {
+                            for (rel, _) in &c.files {
+                                used_paths.insert(rel.clone());
+                            }
+                            copies.insert(m.clone(), c);
+                        }
                         Some(m)
                     }
                     Ok(None) => None,
@@ -532,5 +907,591 @@ mod tests {
         assert!(out.contains("\"model\" \"models/rh_slots/a_1.mdl\""));
         assert!(!out.contains("rh_mat0"));
         assert_eq!(out.matches("\"model\" \"models/a.mdl\"").count(), 1);
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rh_slots_{tag}_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put_file(root: &Path, rel: &str, bytes: &[u8]) {
+        let p = root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    fn synth_mdl(name: &str, dir: &str, textures: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8; 408];
+        b[0..4].copy_from_slice(b"IDST");
+        b[4..8].copy_from_slice(&48i32.to_le_bytes());
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(63);
+        b[12..12 + nlen].copy_from_slice(&nb[..nlen]);
+        let ti = b.len();
+        b.resize(ti + 64 * textures.len(), 0);
+        let ci = b.len();
+        b.resize(ci + 4, 0);
+        let mut names = Vec::new();
+        for (k, t) in textures.iter().enumerate() {
+            let at = ti + k * 64;
+            let o = b.len() + names.len() - at;
+            b[at..at + 4].copy_from_slice(&(o as i32).to_le_bytes());
+            names.extend(t.as_bytes());
+            names.push(0);
+        }
+        b.extend(names);
+        let d = b.len();
+        b.extend(dir.as_bytes());
+        b.push(0);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b[ci..ci + 4].copy_from_slice(&(d as i32).to_le_bytes());
+        b[204..208].copy_from_slice(&(textures.len() as i32).to_le_bytes());
+        b[208..212].copy_from_slice(&(ti as i32).to_le_bytes());
+        b[212..216].copy_from_slice(&1i32.to_le_bytes());
+        b[216..220].copy_from_slice(&(ci as i32).to_le_bytes());
+        let len = b.len() as i32;
+        b[76..80].copy_from_slice(&len.to_le_bytes());
+        b
+    }
+
+    fn put_model(root: &Path, rel_mdl: &str, mat_dir: &str, textures: &[&str]) {
+        let stem = rel_mdl.trim_end_matches(".mdl");
+        put_file(root, rel_mdl, &synth_mdl(rel_mdl, mat_dir, textures));
+        put_file(root, &format!("{stem}.vvd"), b"IDSV_stub");
+        put_file(root, &format!("{stem}.dx90.vtx"), b"vtx_stub");
+        put_file(root, &format!("{stem}.phy"), b"phy_stub");
+    }
+
+    fn synth_bsp(path: &Path, entities: &str) {
+        let mut b = vec![0u8; 1036];
+        b[0..4].copy_from_slice(b"VBSP");
+        b[4..8].copy_from_slice(&20i32.to_le_bytes());
+        let at = b.len() as u32;
+        let ent_bytes = entities.as_bytes();
+        b.extend(ent_bytes);
+        b[8..12].copy_from_slice(&at.to_le_bytes());
+        b[12..16].copy_from_slice(&(ent_bytes.len() as u32).to_le_bytes());
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn find_file<'a>(copy: &'a Copy, rel: &str) -> Option<&'a [u8]> {
+        copy.files.iter().find(|(p, _)| p == rel).map(|(_, b)| b.as_slice())
+    }
+
+    #[test]
+    fn brush_with_verified_pbr_companion_generates_pbr_model_and_dx12_fallback() {
+        let root = temp_root("pbr_ok");
+        let vtf = b"VTF\0stub";
+        put_model(&root, "models/props/barrel.mdl", "models/props/", &["body"]);
+        for t in [
+            "materials/my/brick.vtf",
+            "materials/my/brick_normal.vtf",
+            "materials/my/brick_normalh.vtf",
+            "materials/my/brick_mrao.vtf",
+            "materials/my/other.vtf",
+        ] {
+            put_file(&root, t, vtf);
+        }
+        put_file(
+            &root,
+            "materials/my/brick.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normal\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$surfaceprop\" \"brick\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\n\t}\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/brick_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$basetexturetransform\" \"center .5 .5 scale 2 2 rotate 0 translate 0 0\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$surfaceprop\" \"brick\"\n\t\"$alphatest\" \"1\"\n\t\"$alphatestreference\" \"0.4\"\n\t\"$nocull\" \"1\"\n\t\"$color\" \"[.9 .8 .7]\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.03\"\n\t\"$parallaxcenter\" \"0.5\"\n}\n",
+        );
+        // Patch inheriting DX12 (surfaceprop only) vs Patch overriding $basetexture without its own DX12 branch
+        put_file(
+            &root,
+            "materials/my/brick_patch_ok.vmt",
+            b"\"Patch\"\n{\n\t\"include\" \"materials/my/brick.vmt\"\n\t\"insert\"\n\t{\n\t\t\"$surfaceprop\" \"concrete\"\n\t}\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/brick_patch_recolor.vmt",
+            b"\"Patch\"\n{\n\t\"include\" \"materials/my/brick.vmt\"\n\t\"replace\"\n\t{\n\t\t\"$basetexture\" \"my/other\"\n\t}\n}\n",
+        );
+        // Direct PBR_Brush source material (must convert to VertexLitGeneric + PBR_Model, never emit PBR_Brush)
+        put_file(
+            &root,
+            "materials/my/direct_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normal\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$surfaceprop\" \"brick\"\n}\n",
+        );
+        // ==DX120 source block with shaderapidx12's dev/default_mrao sentinel
+        put_file(
+            &root,
+            "materials/my/default_mrao_wall.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"==DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/default_mrao_pbr\"\n\t}\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/default_mrao_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normal\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n}\n",
+        );
+        // Normal map key precedence ($bumpmap > $normaltexture > $normalmap) and parallax guards
+        put_file(
+            &root,
+            "materials/my/bump_precedence.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$normaltexture\" \"my/brick_normal\"\n\t\"$normalmap\" \"my/other\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/legacy_normtex.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$normaltexture\" \"my/brick_normal\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/synonym_normmap.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$normalmap\" \"my/brick_normal\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/parallax_no_normal.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.03\"\n\t\"$parallaxcenter\" \"0.5\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/parallax_disabled.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$parallax\" \"0\"\n\t\"$parallaxdepth\" \"0.03\"\n\t\"$parallaxcenter\" \"0.5\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/parallax_nonfinite.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"NaN\"\n\t\"$parallaxcenter\" \"inf\"\n}\n",
+        );
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+
+        // 1. Standard LightmappedGeneric -> >=DX120 PBR_Brush wall material
+        let mut notes = Vec::new();
+        let sw = vec![Swap { index: 0, orig: "body".into(), mat: "my/brick".into() }];
+        let copy = make_copy(&vfs, "models/props/barrel.mdl", &sw, &mut notes).unwrap().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let (_, dir) = copy_name("models/props/barrel.mdl", &sw);
+        let slot_rel = format!("materials/{dir}body.vmt");
+        let slot_text = std::str::from_utf8(find_file(&copy, &slot_rel).unwrap()).unwrap();
+        let slot_nodes = crate::kv::parse(slot_text);
+        assert_eq!(slot_nodes[0].key, "VertexLitGeneric");
+        assert_eq!(slot_nodes[0].get("$basetexture"), Some("my/brick"));
+        assert_eq!(slot_nodes[0].get("$bumpmap"), Some("my/brick_normal"));
+        assert_eq!(slot_nodes[0].get("$envmap"), Some("env_cubemap"));
+        assert_eq!(slot_nodes[0].get("$surfaceprop"), Some("brick"));
+        let dx12 = slot_nodes[0].block(">=DX120").expect("must emit >=DX120 block");
+        let comp_mat = dx12.get("$fallbackmaterial").expect("must emit $fallbackmaterial");
+        assert!(comp_mat.starts_with("models/rh_slots/_dx12/"), "{comp_mat}");
+        assert_ne!(comp_mat, "my/brick_pbr");
+        let comp_rel = format!("materials/{comp_mat}.vmt");
+        let comp_text = std::str::from_utf8(find_file(&copy, &comp_rel).unwrap()).unwrap();
+        let comp_nodes = crate::kv::parse(comp_text);
+        assert_eq!(comp_nodes[0].key, "PBR_Model");
+        assert!(!comp_text.to_ascii_lowercase().contains("pbr_brush"));
+        assert_eq!(comp_nodes[0].get("$basetexture"), Some("my/brick"));
+        assert_eq!(comp_nodes[0].get("$bumpmap"), Some("my/brick_normalh"));
+        assert!(comp_nodes[0].get("$normaltexture").is_none());
+        assert_eq!(comp_nodes[0].get("$mraotexture"), Some("my/brick_mrao"));
+        assert_eq!(comp_nodes[0].get("$envmap"), Some("env_cubemap"));
+        assert_eq!(comp_nodes[0].get("$surfaceprop"), Some("brick"));
+        assert_eq!(comp_nodes[0].get("$basetexturetransform"), Some("center .5 .5 scale 2 2 rotate 0 translate 0 0"));
+        assert_eq!(comp_nodes[0].get("$color2"), Some("[.9 .8 .7]"));
+        assert_eq!(comp_nodes[0].get("$alphatest"), Some("1"));
+        assert_eq!(comp_nodes[0].get("$alphatestreference"), Some("0.4"));
+        assert_eq!(comp_nodes[0].get("$nocull"), Some("1"));
+        assert_eq!(comp_nodes[0].get("$parallax"), Some("1"));
+        assert_eq!(comp_nodes[0].get("$parallaxdepth"), Some("0.03"));
+        assert_eq!(comp_nodes[0].get("$parallaxcenter"), Some("0.5"));
+
+        // Round-trip through stock resolve and resolve_dx12 after staging
+        let staged = temp_root("pbr_ok_stage");
+        write(&staged, &[copy]).unwrap();
+        let combined = Vfs::build(&[
+            crate::vfs::Source::Folder(staged.clone()),
+            crate::vfs::Source::Folder(root.clone()),
+        ]);
+        let slot_mat = format!("{dir}body");
+        let stock = crate::material::resolve(&combined, &slot_mat);
+        assert_eq!(stock.shader, "vertexlitgeneric");
+        assert_eq!(stock.base.as_deref(), Some("materials/my/brick.vtf"));
+        assert_eq!(stock.bump.as_deref(), Some("materials/my/brick_normal.vtf"));
+        let dx = crate::material::resolve_dx12(&combined, &slot_mat).expect("generated slot material must resolve via resolve_dx12");
+        assert_eq!(dx.shader, "pbr_model");
+        assert_eq!(dx.base, "materials/my/brick.vtf");
+        assert_eq!(dx.bump.as_deref(), Some("materials/my/brick_normalh.vtf"));
+        assert_eq!(dx.mrao.as_deref(), Some("materials/my/brick_mrao.vtf"));
+        assert_eq!(dx.alphatest, Some(0.4));
+        assert!(dx.xf1.is_some_and(|xf| (xf[0] - 2.0).abs() < 1e-5));
+        assert!((dx.tint[0] - 0.9).abs() < 1e-5);
+
+        // 2. Patch inheriting DX12 generates PBR_Model; Patch changing $basetexture drops stale DX12
+        let sw_patch_ok = vec![Swap { index: 0, orig: "body".into(), mat: "my/brick_patch_ok".into() }];
+        let copy_patch_ok = make_copy(&vfs, "models/props/barrel.mdl", &sw_patch_ok, &mut notes).unwrap().unwrap();
+        assert!(copy_patch_ok.files.iter().any(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")));
+
+        let sw_patch_recolor = vec![Swap { index: 0, orig: "body".into(), mat: "my/brick_patch_recolor".into() }];
+        let copy_patch_recolor = make_copy(&vfs, "models/props/barrel.mdl", &sw_patch_recolor, &mut notes).unwrap().unwrap();
+        assert!(!copy_patch_recolor.files.iter().any(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")));
+        let (_, dir_r) = copy_name("models/props/barrel.mdl", &sw_patch_recolor);
+        let recolor_text = std::str::from_utf8(find_file(&copy_patch_recolor, &format!("materials/{dir_r}body.vmt")).unwrap()).unwrap();
+        assert!(!recolor_text.contains("$fallbackmaterial"), "{recolor_text}");
+        assert!(recolor_text.contains("my/other"), "{recolor_text}");
+
+        // 3. Direct PBR_Brush converts to VertexLitGeneric + PBR_Model (never PBR_Brush)
+        let sw_direct = vec![Swap { index: 0, orig: "body".into(), mat: "my/direct_pbr".into() }];
+        let copy_direct = make_copy(&vfs, "models/props/barrel.mdl", &sw_direct, &mut notes).unwrap().unwrap();
+        let (_, dir_d) = copy_name("models/props/barrel.mdl", &sw_direct);
+        let direct_slot = std::str::from_utf8(find_file(&copy_direct, &format!("materials/{dir_d}body.vmt")).unwrap()).unwrap();
+        let direct_nodes = crate::kv::parse(direct_slot);
+        assert_eq!(direct_nodes[0].key, "VertexLitGeneric");
+        let direct_fb = direct_nodes[0].block(">=DX120").and_then(|b| b.get("$fallbackmaterial")).unwrap();
+        let direct_comp = std::str::from_utf8(find_file(&copy_direct, &format!("materials/{direct_fb}.vmt")).unwrap()).unwrap();
+        let direct_comp_nodes = crate::kv::parse(direct_comp);
+        assert_eq!(direct_comp_nodes[0].key, "PBR_Model");
+        assert_eq!(direct_comp_nodes[0].get("$bumpmap"), Some("my/brick_normal"));
+        assert!(direct_comp_nodes[0].get("$normaltexture").is_none());
+        assert!(direct_comp_nodes[0].get("$parallax").is_none());
+        assert!(direct_comp_nodes[0].get("$parallaxdepth").is_none());
+        assert!(direct_comp_nodes[0].get("$parallaxcenter").is_none());
+
+        // 4. ==DX120 with dev/default_mrao sentinel
+        let sw_def = vec![Swap { index: 0, orig: "body".into(), mat: "my/default_mrao_wall".into() }];
+        let copy_def = make_copy(&vfs, "models/props/barrel.mdl", &sw_def, &mut notes).unwrap().unwrap();
+        let comp_def_bytes = copy_def.files.iter().find(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")).unwrap().1.as_slice();
+        let comp_def_nodes = crate::kv::parse(std::str::from_utf8(comp_def_bytes).unwrap());
+        assert_eq!(comp_def_nodes[0].key, "PBR_Model");
+        assert_eq!(comp_def_nodes[0].get("$bumpmap"), Some("my/brick_normal"));
+        assert!(comp_def_nodes[0].get("$normaltexture").is_none());
+        assert_eq!(comp_def_nodes[0].get("$mraotexture"), Some("dev/default_mrao"));
+        assert!(comp_def_nodes[0].get("$parallax").is_none());
+
+        // 5. Normal map key precedence ($bumpmap > $normaltexture > $normalmap) always emits $bumpmap
+        let companion_text = |mat: &str| -> String {
+            let mut local_notes = Vec::new();
+            let sw = vec![Swap { index: 0, orig: "body".into(), mat: mat.into() }];
+            let copy = make_copy(&vfs, "models/props/barrel.mdl", &sw, &mut local_notes).unwrap().unwrap();
+            assert!(local_notes.is_empty(), "{mat}: {local_notes:?}");
+            let comp_bytes = copy
+                .files
+                .iter()
+                .find(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/"))
+                .unwrap_or_else(|| panic!("{mat}: expected generated DX12 companion"))
+                .1
+                .as_slice();
+            std::str::from_utf8(comp_bytes).unwrap().to_string()
+        };
+        for (mat, want_bump) in [
+            ("my/bump_precedence", "my/brick_normalh"),
+            ("my/legacy_normtex", "my/brick_normal"),
+            ("my/synonym_normmap", "my/brick_normal"),
+        ] {
+            let text = companion_text(mat);
+            let nodes = crate::kv::parse(&text);
+            assert_eq!(nodes[0].key, "PBR_Model", "{mat}");
+            assert_eq!(nodes[0].get("$bumpmap"), Some(want_bump), "{mat}");
+            assert!(nodes[0].get("$normaltexture").is_none(), "{mat}");
+            assert!(nodes[0].get("$normalmap").is_none(), "{mat}");
+            assert!(nodes[0].get("$parallax").is_none(), "{mat}");
+        }
+
+        // 6. Parallax is never invented without a retained normal or enabled $parallax, and rejects non-finite scalars
+        let no_norm_text = companion_text("my/parallax_no_normal");
+        let no_norm_nodes = crate::kv::parse(&no_norm_text);
+        assert!(no_norm_nodes[0].get("$bumpmap").is_none());
+        assert!(no_norm_nodes[0].get("$parallax").is_none());
+        assert!(no_norm_nodes[0].get("$parallaxdepth").is_none());
+        assert!(no_norm_nodes[0].get("$parallaxcenter").is_none());
+
+        let disabled_text = companion_text("my/parallax_disabled");
+        let disabled_nodes = crate::kv::parse(&disabled_text);
+        assert_eq!(disabled_nodes[0].get("$bumpmap"), Some("my/brick_normalh"));
+        assert!(disabled_nodes[0].get("$parallax").is_none());
+        assert!(disabled_nodes[0].get("$parallaxdepth").is_none());
+        assert!(disabled_nodes[0].get("$parallaxcenter").is_none());
+
+        let nonfinite_text = companion_text("my/parallax_nonfinite");
+        let nonfinite_nodes = crate::kv::parse(&nonfinite_text);
+        assert_eq!(nonfinite_nodes[0].get("$bumpmap"), Some("my/brick_normalh"));
+        assert_eq!(nonfinite_nodes[0].get("$parallax"), Some("1"));
+        assert!(nonfinite_nodes[0].get("$parallaxdepth").is_none());
+        assert!(nonfinite_nodes[0].get("$parallaxcenter").is_none());
+
+        let _ = std::fs::remove_dir_all(&staged);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_missing_and_unsupported_companions_fall_back_to_ordinary_vertexlit() {
+        let root = temp_root("pbr_fail_closed");
+        let vtf = b"VTF\0stub";
+        put_model(&root, "models/props/crate.mdl", "models/props/", &["side"]);
+        for t in [
+            "materials/t/a.vtf",
+            "materials/t/b.vtf",
+            "materials/t/a_n.vtf",
+            "materials/t/a_mrao.vtf",
+        ] {
+            put_file(&root, t, vtf);
+        }
+        let cases: &[(&str, &str)] = &[
+            // Ordinary wall material without any DX12 block
+            ("t/plain", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" }\n"),
+            // Missing companion VMT
+            ("t/missing_comp", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/no_such_pbr\" } }\n"),
+            // Missing companion base VTF
+            ("t/missing_base", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/missing_base_pbr\" } }\n"),
+            // Missing companion normal VTF
+            ("t/missing_norm", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/missing_norm_pbr\" } }\n"),
+            // Missing companion MRAO VTF
+            ("t/missing_mrao", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/missing_mrao_pbr\" } }\n"),
+            // Unsafe traversal path
+            ("t/unsafe_fb", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"../outside\" } }\n"),
+            // Self-cycle
+            ("t/self_cycle", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/self_cycle\" } }\n"),
+            // Chained 2-hop fallback
+            ("t/chain1", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/chain2\" } }\n"),
+            // Unsupported companion shader
+            ("t/bad_shader", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/unlit_comp\" } }\n"),
+            // Two-layer ground blend (WorldVertexTransition)
+            ("t/wvt", "\"WorldVertexTransition\" { \"$basetexture\" \"t/a\" \"$basetexture2\" \"t/b\" \">=DX120\" { \"$fallbackmaterial\" \"t/wvt_pbr\" } }\n"),
+            // Translucent base
+            ("t/translucent_base", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$translucent\" \"1\" \">=DX120\" { \"$fallbackmaterial\" \"t/valid_pbr\" } }\n"),
+            // Alpha < 1 base
+            ("t/alpha_base", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$alpha\" \"0.5\" \">=DX120\" { \"$fallbackmaterial\" \"t/valid_pbr\" } }\n"),
+            // Additive base
+            ("t/additive_base", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \"$additive\" \"1\" \">=DX120\" { \"$fallbackmaterial\" \"t/valid_pbr\" } }\n"),
+            // Translucent companion
+            ("t/translucent_comp", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/trans_pbr\" } }\n"),
+            // Additive companion
+            ("t/additive_comp", "\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/add_pbr\" } }\n"),
+        ];
+        for (mat, vmt) in cases {
+            put_file(&root, &format!("materials/{mat}.vmt"), vmt.as_bytes());
+        }
+        put_file(&root, "materials/t/valid_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/a_n\" \"$mraotexture\" \"t/a_mrao\" }\n");
+        put_file(&root, "materials/t/missing_base_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/nope\" \"$mraotexture\" \"t/a_mrao\" }\n");
+        put_file(&root, "materials/t/missing_norm_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$bumpmap\" \"t/nope_n\" \"$mraotexture\" \"t/a_mrao\" }\n");
+        put_file(&root, "materials/t/missing_mrao_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$mraotexture\" \"t/nope_mrao\" }\n");
+        put_file(&root, "materials/t/chain2.vmt", b"\"LightmappedGeneric\" { \"$basetexture\" \"t/a\" \">=DX120\" { \"$fallbackmaterial\" \"t/valid_pbr\" } }\n");
+        put_file(&root, "materials/t/unlit_comp.vmt", b"\"UnlitGeneric\" { \"$basetexture\" \"t/a\" }\n");
+        put_file(&root, "materials/t/wvt_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$basetexture2\" \"t/b\" \"$mraotexture\" \"t/a_mrao\" \"$mraotexture2\" \"dev/default_mrao\" }\n");
+        put_file(&root, "materials/t/trans_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$translucent\" \"1\" \"$mraotexture\" \"t/a_mrao\" }\n");
+        put_file(&root, "materials/t/add_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"t/a\" \"$additive\" \"1\" \"$mraotexture\" \"t/a_mrao\" }\n");
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        for (mat, _) in cases {
+            let mut notes = Vec::new();
+            let sw = vec![Swap { index: 0, orig: "side".into(), mat: (*mat).into() }];
+            let copy = make_copy(&vfs, "models/props/crate.mdl", &sw, &mut notes)
+                .unwrap_or_else(|e| panic!("{mat}: {e}"))
+                .unwrap_or_else(|| panic!("{mat}: expected ordinary converted copy"));
+            assert!(notes.is_empty(), "{mat}: unexpected notes {notes:?}");
+            assert!(
+                !copy.files.iter().any(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")),
+                "{mat}: must not emit companion file"
+            );
+            let (_, dir) = copy_name("models/props/crate.mdl", &sw);
+            let slot_bytes = find_file(&copy, &format!("materials/{dir}side.vmt")).unwrap();
+            let slot_text = std::str::from_utf8(slot_bytes).unwrap();
+            let nodes = crate::kv::parse(slot_text);
+            assert_eq!(nodes[0].key, "VertexLitGeneric", "{mat}: {slot_text}");
+            assert_eq!(nodes[0].get("$basetexture"), Some("t/a"), "{mat}: {slot_text}");
+            assert!(!slot_text.contains("$fallbackmaterial"), "{mat}: must not have dangling fallback: {slot_text}");
+            assert!(!slot_text.contains(">=DX120"), "{mat}: {slot_text}");
+            let (plain_bytes, conv) = stand_in(&vfs, mat).unwrap();
+            assert!(conv && plain_bytes == slot_bytes, "{mat}: must match ordinary stand_in");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proper_model_material_with_fallback_is_copied_verbatim() {
+        let root = temp_root("model_verbatim");
+        let vtf = b"VTF\0stub";
+        put_model(&root, "models/props/barrel.mdl", "models/props/", &["body"]);
+        for t in [
+            "materials/models/my/prop.vtf",
+            "materials/models/my/prop_n.vtf",
+            "materials/models/my/prop_mrao.vtf",
+        ] {
+            put_file(&root, t, vtf);
+        }
+        let orig_vlg = b"// custom comment preserved\r\n\"VertexLitGeneric\"\r\n{\r\n\t\"$basetexture\" \"models/my/prop\"\r\n\t\"$phong\" \"1\"\r\n\t\">=DX120\"\r\n\t{\r\n\t\t\"$fallbackmaterial\" \"models/my/prop_pbr\"\r\n\t}\r\n}\r\n";
+        let orig_pbr = b"// direct PBR_Model preserved\n\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/my/prop\"\n\t\"$normaltexture\" \"models/my/prop_n\"\n\t\"$mraotexture\" \"models/my/prop_mrao\"\n}\n";
+        put_file(&root, "materials/models/my/prop.vmt", orig_vlg);
+        put_file(&root, "materials/models/my/prop_pbr.vmt", orig_pbr);
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        let mut notes = Vec::new();
+        for (mat, want_bytes) in [
+            ("models/my/prop", orig_vlg.as_slice()),
+            ("models/my/prop_pbr", orig_pbr.as_slice()),
+        ] {
+            let sw = vec![Swap { index: 0, orig: "body".into(), mat: mat.into() }];
+            let copy = make_copy(&vfs, "models/props/barrel.mdl", &sw, &mut notes).unwrap().unwrap();
+            let (_, dir) = copy_name("models/props/barrel.mdl", &sw);
+            assert_eq!(find_file(&copy, &format!("materials/{dir}body.vmt")), Some(want_bytes));
+            assert!(
+                !copy.files.iter().any(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")),
+                "{mat}: proper model material must not generate an extra companion"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn companion_names_are_deterministic_short_and_collision_free() {
+        let root = temp_root("pbr_names");
+        let vtf = b"VTF\0stub";
+        // Model whose own texture slots include `foo`, `foo_pbr`, and `_dx12/x`
+        put_model(&root, "models/props/multi.mdl", "models/props/", &["foo", "foo_pbr", "_dx12/x"]);
+        for name in ["a", "b"] {
+            put_file(&root, &format!("materials/w/{name}.vtf"), vtf);
+            put_file(&root, &format!("materials/w/{name}_n.vtf"), vtf);
+            put_file(&root, &format!("materials/w/{name}_mrao.vtf"), vtf);
+            put_file(
+                &root,
+                &format!("materials/w/{name}.vmt"),
+                format!("\"LightmappedGeneric\" {{ \"$basetexture\" \"w/{name}\" \">=DX120\" {{ \"$fallbackmaterial\" \"w/{name}_pbr\" }} }}\n").as_bytes(),
+            );
+            put_file(
+                &root,
+                &format!("materials/w/{name}_pbr.vmt"),
+                format!("\"PBR_Brush\" {{ \"$basetexture\" \"w/{name}\" \"$bumpmap\" \"w/{name}_n\" \"$mraotexture\" \"w/{name}_mrao\" }}\n").as_bytes(),
+            );
+        }
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+
+        // Swapping only `foo` must not touch or shadow unswapped `foo_pbr`
+        let sw_one = vec![Swap { index: 0, orig: "foo".into(), mat: "w/a".into() }];
+        let mut notes = Vec::new();
+        let c1 = make_copy(&vfs, "models/props/multi.mdl", &sw_one, &mut notes).unwrap().unwrap();
+        let c1_again = make_copy(&vfs, "models/props/multi.mdl", &sw_one, &mut notes).unwrap().unwrap();
+        assert_eq!(c1.files, c1_again.files, "make_copy must be deterministic");
+        let (_, dir1) = copy_name("models/props/multi.mdl", &sw_one);
+        assert!(find_file(&c1, &format!("materials/{dir1}foo_pbr.vmt")).is_none());
+        let comp1 = c1.files.iter().find(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")).unwrap().0.clone();
+        assert!(comp1.len() <= 60, "companion path must stay short: {comp1}");
+
+        // Swapping both `foo` and `foo_pbr` produces distinct, collision-free companions
+        let sw_both = vec![
+            Swap { index: 0, orig: "foo".into(), mat: "w/a".into() },
+            Swap { index: 1, orig: "foo_pbr".into(), mat: "w/b".into() },
+        ];
+        let c_both = make_copy(&vfs, "models/props/multi.mdl", &sw_both, &mut notes).unwrap().unwrap();
+        let both_paths: Vec<&str> = c_both.files.iter().map(|(p, _)| p.as_str()).collect();
+        let unique: BTreeSet<&str> = both_paths.iter().copied().collect();
+        assert_eq!(both_paths.len(), unique.len(), "no duplicate file paths: {both_paths:?}");
+        let comps: Vec<&str> = both_paths.iter().copied().filter(|p| p.starts_with("materials/models/rh_slots/_dx12/")).collect();
+        assert_eq!(comps.len(), 2, "{comps:?}");
+
+        // Existing VFS file occupying the default companion path must not be overwritten or collided with
+        put_file(&root, &comp1, b"\"PBR_Model\" { \"$basetexture\" \"w/b\" }\n");
+        let vfs_taken = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        let c_avoid = make_copy(&vfs_taken, "models/props/multi.mdl", &sw_one, &mut notes).unwrap().unwrap();
+        let comp_avoid = c_avoid.files.iter().find(|(p, _)| p.starts_with("materials/models/rh_slots/_dx12/")).unwrap().0.as_str();
+        assert_ne!(comp_avoid, comp1, "must advance past occupied VFS path");
+        assert!(comp_avoid.ends_with("_1.vmt"), "{comp_avoid}");
+
+        // for_build deduplicates identical props and keeps distinct swaps completely disjoint
+        let e1 = ent(&[("classname", "prop_static"), ("model", "models/props/multi.mdl"), ("rh_mat0", "foo>w/a")]);
+        let e2 = ent(&[("classname", "prop_static"), ("model", "models/props/multi.mdl"), ("rh_mat0", "foo>w/a")]);
+        let e3 = ent(&[("classname", "prop_static"), ("model", "models/props/multi.mdl"), ("rh_mat0", "foo>w/b")]);
+        let (copies, changed, build_notes) = for_build(&vfs, &[(1, e1), (2, e2), (3, e3)]);
+        assert!(build_notes.is_empty(), "{build_notes:?}");
+        assert_eq!(copies.len(), 2);
+        assert_eq!(changed[0].1.get("model"), changed[1].1.get("model"));
+        assert_ne!(changed[0].1.get("model"), changed[2].1.get("model"));
+        let mut all_paths = BTreeSet::new();
+        for c in &copies {
+            for (rel, bytes) in &c.files {
+                assert!(!bytes.is_empty(), "{rel}");
+                assert_eq!(normalize(rel), *rel, "{rel}");
+                assert!(safe_rel(rel), "{rel}");
+                assert!(rel.starts_with("models/rh_slots/") || rel.starts_with("materials/models/rh_slots/"), "{rel}");
+                assert!(all_paths.insert(rel.clone()), "collision across copies: {rel}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sendpack_reaches_generated_dx12_companion_and_packs_its_pbr_vtfs() {
+        let root = temp_root("pbr_sendpack");
+        let vtf = b"VTF\0stub_payload";
+        put_model(&root, "models/props/box.mdl", "models/props/", &["mat0"]);
+        for t in [
+            "materials/my/brick.vtf",
+            "materials/my/brick_normal.vtf",
+            "materials/my/brick_normalh.vtf",
+            "materials/my/brick_mrao.vtf",
+            "materials/models/my/prop.vtf",
+            "materials/models/my/prop_n.vtf",
+            "materials/models/my/prop_mrao.vtf",
+        ] {
+            put_file(&root, t, vtf);
+        }
+        put_file(
+            &root,
+            "materials/my/brick.vmt",
+            b"\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normal\"\n\t\"$envmap\" \"env_cubemap\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"my/brick_pbr\"\n\t}\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/my/brick_pbr.vmt",
+            b"\"PBR_Brush\"\n{\n\t\"$basetexture\" \"my/brick\"\n\t\"$bumpmap\" \"my/brick_normalh\"\n\t\"$mraotexture\" \"my/brick_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/models/my/prop.vmt",
+            b"\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/my/prop\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/my/prop_pbr\"\n\t}\n}\n",
+        );
+        put_file(
+            &root,
+            "materials/models/my/prop_pbr.vmt",
+            b"\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/my/prop\"\n\t\"$normaltexture\" \"models/my/prop_n\"\n\t\"$mraotexture\" \"models/my/prop_mrao\"\n}\n",
+        );
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        let mut notes = Vec::new();
+        let c_wall = make_copy(&vfs, "models/props/box.mdl", &[Swap { index: 0, orig: "mat0".into(), mat: "my/brick".into() }], &mut notes).unwrap().unwrap();
+        let c_model = make_copy(&vfs, "models/props/box.mdl", &[Swap { index: 0, orig: "mat0".into(), mat: "models/my/prop".into() }], &mut notes).unwrap().unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+
+        let bsp = root.join("testmap.bsp");
+        let ents = format!(
+            "{{\n\"classname\" \"worldspawn\"\n}}\n{{\n\"classname\" \"prop_dynamic\"\n\"model\" \"{}\"\n}}\n{{\n\"classname\" \"prop_dynamic\"\n\"model\" \"{}\"\n}}\n",
+            c_wall.model, c_model.model
+        );
+        synth_bsp(&bsp, &ents);
+        let mut slot_files = c_wall.files.clone();
+        slot_files.extend(c_model.files.clone());
+        crate::content::pak::add(&bsp, &slot_files).unwrap();
+
+        let plan = crate::content::sendpack::plan(&vfs, &bsp, "testmap").unwrap();
+        assert!(plan.missing.is_empty(), "sendpack reported missing files: {:?}", plan.missing);
+        let packed_items: BTreeSet<&str> = plan.items.iter().map(|i| i.rel.as_str()).collect();
+        for want in [
+            "materials/my/brick.vtf",
+            "materials/my/brick_normal.vtf",
+            "materials/my/brick_normalh.vtf",
+            "materials/my/brick_mrao.vtf",
+            "materials/models/my/prop_pbr.vmt",
+            "materials/models/my/prop.vtf",
+            "materials/models/my/prop_n.vtf",
+            "materials/models/my/prop_mrao.vtf",
+        ] {
+            assert!(packed_items.contains(want), "sendpack must pack {want}, got: {packed_items:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

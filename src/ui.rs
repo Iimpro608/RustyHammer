@@ -3842,7 +3842,7 @@ fn ui_system(
                 }
             };
             let mut out = Vec::new();
-            toolgroups::step_strip(&ctx, at, u.tool == Tool::Rotate, &view, brush_count > 0 && !has_sel, &settings, &mut out);
+            toolgroups::step_strip(&ctx, at, u.tool == Tool::Rotate, &view, brush_count > 0 && (u.tool == Tool::Rotate || !has_sel), &settings, &mut out);
             for a in out {
                 actions.push(a);
             }

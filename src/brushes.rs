@@ -5335,8 +5335,8 @@ pub fn drag_end(world: &mut World, pivot: Vec3, rot: Quat, t: Vec3, commit: bool
     }
     let view = world.resource::<ViewState>();
     let (snap, grid) = (view.snap, view.block_grid() as f64);
-    // the ring only turns about the vertical: an f64 turn by the shown angle instead of the f32 quaternion,
-    // whose noise would tilt the brushes by a hair
+    // turns about the vertical keep the specialized exact f64 angle math so f32 quaternion noise
+    // does not tilt them off level; other axes convert through the full 3D matrix
     let (axis, angle) = rot.to_axis_angle();
     let r = if angle.abs() < 1e-6 {
         bevy_quat_to_src_m3(Quat::IDENTITY)

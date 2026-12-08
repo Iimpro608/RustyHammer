@@ -2719,6 +2719,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             let keep = keep_on_remove(&root, &extra_roots, &entries, &e);
             if e.kind == Kind::Material {
                 let planned: BTreeSet<String> = e.files.iter().filter(|f| !keep.contains(*f)).cloned().collect();
+                check_project_material_unused_in_saved_active_map(world, &vfs, &e, &planned)?;
                 check_project_material_unused_in_other_maps(world, &vfs, &root, &e, &planned)?;
             }
             let mut removed_vtfs = Vec::new();
@@ -3144,6 +3145,58 @@ fn doc_uses_planned_material(vfs: &Vfs, doc: &crate::doc::Doc, e: &Entry, planne
         }
     }
     planned.iter().any(|f| needed.contains(f))
+}
+
+/// Read-only guard for `AssetsReq::Remove` on `Kind::Material`: when the active local VMF has unsaved edits,
+/// refuses deletion before any filesystem mutation if its last saved file on disk still uses any planned-to-be-deleted
+/// file or exists on disk but cannot be read/parsed.
+fn check_project_material_unused_in_saved_active_map(
+    world: &World,
+    vfs: &Vfs,
+    e: &Entry,
+    planned: &BTreeSet<String>,
+) -> Result<(), String> {
+    if planned.is_empty() || crate::collab::client::shared() {
+        return Ok(());
+    }
+    let Some(ed) = world.get_resource::<Editor>() else {
+        return Ok(());
+    };
+    if !ed.doc.is_dirty() {
+        return Ok(());
+    }
+    let path = &ed.doc.path;
+    if path.as_os_str().is_empty() || crate::collab::client::is_server_cache_path(path) {
+        return Ok(());
+    }
+    if crate::tabs::list()
+        .into_iter()
+        .any(|tab| tab.shared_map.is_some() && !tab.path.as_os_str().is_empty() && same_path(&tab.path, path))
+    {
+        return Ok(());
+    }
+    let name = map_display_name(path);
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            crate::wlog!("ресурсы: не удалось прочитать карту {}: {err}", path.display());
+            return Err(format!("Не удалось проверить карту «{name}» — удаление отменено"));
+        }
+    };
+    let saved_doc = match crate::doc::Doc::from_text(path.clone(), text) {
+        Ok(d) => d,
+        Err(err) => {
+            crate::wlog!("ресурсы: не удалось разобрать карту {}: {err}", path.display());
+            return Err(format!("Не удалось проверить карту «{name}» — удаление отменено"));
+        }
+    };
+    if doc_uses_planned_material(vfs, &saved_doc, e, planned) {
+        return Err(format!(
+            "Материал ещё используется в сохранённой версии карты «{name}». Сначала сохраните изменения, убирающие его последнее использование"
+        ));
+    }
+    Ok(())
 }
 
 /// Read-only guard for `AssetsReq::Remove` on `Kind::Material`: refuses deletion before any filesystem mutation

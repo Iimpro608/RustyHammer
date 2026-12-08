@@ -44,7 +44,7 @@ pub enum Part {
     Centre,
     /// The ring about the vertical (yaw).
     Ring,
-    /// The ring about the thing's own side axis (pitch) and about its forward axis (roll).
+    /// The pitch and roll rings: world Source Y/X for blocks, local side/forward axes for point things.
     Pitch,
     Roll,
     Body,
@@ -251,24 +251,70 @@ fn camera(world: &mut World) -> Option<(Camera, GlobalTransform)> {
     q.iter(world).next().map(|(c, g)| (c.clone(), *g))
 }
 
-/// Source angles of the thing the tilt rings follow, or none when only the turn about the vertical is
-/// offered: blocks (tilted, they leave the grid and open cracks), things whose direction lives in a
-/// separate `pitch` key the rings would not change (spot lights, the sun), and player starts, which the
-/// game stands upright anyway.
-fn tilt_frame(world: &World) -> Option<[f32; 3]> {
+/// Which ring axes Tool::Rotate offers for the current selection.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RingFrame {
+    /// Only the turn about the vertical (yaw).
+    YawOnly,
+    /// Three stable world axes: roll about Source X, pitch about Source Y, yaw about Source Z.
+    World,
+    /// Three rings following the selected point thing's Source Euler angles.
+    Local([f32; 3]),
+}
+
+/// Point things that only turn about the vertical: spot lights and the sun (separate `pitch` key the
+/// rings would not change), and player starts (which the game stands upright anyway).
+fn yaw_only_ent(e: &crate::doc::Ent) -> bool {
+    e.get("pitch").is_some() || e.class().to_ascii_lowercase().starts_with("info_player")
+}
+
+/// Ring frame for the current selection:
+/// - ordinary brush-bearing selections get the three world axes (Source X/Y/Z), staying yaw-only when
+///   they include displacements, water, point-driven shapes, mirrors/screens, or transformed yaw-only
+///   point things;
+/// - point-entity-only selections follow the first selected thing's Source angles unless any selected
+///   thing is yaw-only.
+fn ring_frame(world: &World) -> RingFrame {
+    let Some(ed) = world.get_resource::<editor::Editor>() else { return RingFrame::YawOnly };
     if crate::brushes::handle_pivot(world).is_some() {
-        return None;
+        if world.get_resource::<crate::brushes::BrushView>().is_some_and(|v| v.water.is_some() || v.road.is_some() || !v.whole.is_empty() || v.mirror.is_some() || v.screen.is_some()) {
+            return RingFrame::YawOnly;
+        }
+        let brushes = world.get_resource::<crate::brushes::Brushes>();
+        let bsel = world.get_resource::<crate::brushes::BrushSel>();
+        if let Some(s) = bsel {
+            for id in s.ids.iter().chain(&s.carried_solids).take(4000) {
+                let yaw_only = brushes
+                    .and_then(|b| b.info.get(id))
+                    .map_or_else(|| ed.doc.solid(*id).is_some_and(crate::brushedit::has_disp), |i| i.geo.disp || i.geo.water);
+                if yaw_only {
+                    return RingFrame::YawOnly;
+                }
+            }
+        }
+        let view = world.get_resource::<ViewState>();
+        let sel_ents = world.get_resource::<Selection>().into_iter().flat_map(|s| s.ids.iter());
+        let carried_ents = bsel.into_iter().flat_map(|s| s.carried.iter());
+        for id in sel_ents.chain(carried_ents).take(4000) {
+            if view.is_some_and(|v| v.hidden.contains(id)) || !ed.doc.is_point(*id) {
+                continue;
+            }
+            if ed.doc.get(*id).is_some_and(yaw_only_ent) {
+                return RingFrame::YawOnly;
+            }
+        }
+        return RingFrame::World;
     }
-    let ed = world.resource::<editor::Editor>();
+    let Some(sel) = world.get_resource::<Selection>() else { return RingFrame::YawOnly };
     let mut first = None;
-    for id in world.resource::<Selection>().ids.iter().take(4000) {
+    for id in sel.ids.iter().take(4000) {
         let Some(e) = ed.doc.get(*id) else { continue };
-        if e.get("pitch").is_some() || e.class().to_ascii_lowercase().starts_with("info_player") {
-            return None;
+        if yaw_only_ent(e) {
+            return RingFrame::YawOnly;
         }
         first.get_or_insert_with(|| e.vec3("angles").unwrap_or([0.0; 3]));
     }
-    first
+    first.map_or(RingFrame::YawOnly, RingFrame::Local)
 }
 
 fn pivot(world: &World) -> Option<Vec3> {
@@ -291,22 +337,41 @@ fn pivot(world: &World) -> Option<Vec3> {
     (n > 0).then(|| sum / n as f32)
 }
 
+/// Turning point for rotation rings: explicit pivot first, then the snapped brush turn pivot
+/// (matching `brushes::drag_end`) for brush-bearing selections, else the usual selection pivot.
+fn rotate_pivot(world: &World) -> Option<Vec3> {
+    if let Some(p) = crate::pivot::get(world) {
+        return Some(p);
+    }
+    if crate::brushes::handle_pivot(world).is_some() {
+        if let Some(c) = crate::brushes::turn_pivot(world) {
+            return Some(Vec3::from_array(crate::scene::to_bevy32([c[0] as f32, c[1] as f32, c[2] as f32])));
+        }
+    }
+    pivot(world)
+}
+
 /// The drawing frame of each ring: its axis in the 3D view, and two directions across it. The yaw ring
 /// starts from +Z of the view so that its angle is the one the drag has always measured.
-fn ring_basis(tilt: Option<[f32; 3]>) -> [(Vec3, Vec3, Vec3); 3] {
+fn ring_basis(frame: RingFrame) -> [(Vec3, Vec3, Vec3); 3] {
     let yaw = (Vec3::Y, Vec3::Z, Vec3::X);
-    let Some(a) = tilt else { return [yaw; 3] };
-    // pitch turns about the side axis after the yaw, roll about the forward axis after yaw and pitch
-    let pitch_n = (crate::scene::angles_to_quat(0.0, a[1], 0.0) * axis(1)).normalize();
-    let roll_n = (crate::scene::angles_to_quat(a[0], a[1], 0.0) * Vec3::X).normalize();
-    let frame = |n: Vec3, hint: Vec3| {
+    let make = |n: Vec3, hint: Vec3| {
         let u = (hint - n * hint.dot(n)).normalize_or(n.any_orthonormal_vector());
         (n, u, n.cross(u))
     };
-    [frame(roll_n, Vec3::Y), frame(pitch_n, Vec3::Y), yaw]
+    match frame {
+        RingFrame::YawOnly => [yaw; 3],
+        RingFrame::World => [make(axis(0), Vec3::Y), make(axis(1), Vec3::Y), yaw],
+        RingFrame::Local(a) => {
+            // pitch turns about the side axis after the yaw, roll about the forward axis after yaw and pitch
+            let pitch_n = (crate::scene::angles_to_quat(0.0, a[1], 0.0) * axis(1)).normalize();
+            let roll_n = (crate::scene::angles_to_quat(a[0], a[1], 0.0) * Vec3::X).normalize();
+            [make(roll_n, Vec3::Y), make(pitch_n, Vec3::Y), yaw]
+        }
+    }
 }
 
-fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32, tilt: Option<[f32; 3]>, only: Option<usize>) -> Option<Shape> {
+fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f32, frame: RingFrame, only: Option<usize>) -> Option<Shape> {
     let fwd = gt.forward().as_vec3();
     if (pivot - gt.translation()).dot(fwd) < 8.0 {
         return None;
@@ -322,12 +387,12 @@ fn shape(cam: &Camera, gt: &GlobalTransform, pivot: Vec3, rotate: bool, zoom: f3
     // world units for one window pixel at the pivot
     let unit = 1.0 / px;
     let k = zoom * unit;
-    let basis = ring_basis(tilt);
+    let basis = ring_basis(frame);
     let mut s = Shape { pivot, centre: c, tips: [None; 3], planes: [None; 3], rings: Default::default(), basis, unit, z_on_screen: false, z_from: 0.22 };
     if rotate {
         let r = RING * k;
         for (i, (_, u, v)) in basis.iter().enumerate() {
-            let shown = if tilt.is_some() { only.is_none_or(|o| o == i) } else { i == 2 };
+            let shown = if frame != RingFrame::YawOnly { only.is_none_or(|o| o == i) } else { i == 2 };
             if !shown {
                 continue;
             }
@@ -605,10 +670,10 @@ pub fn update(world: &mut World) {
             drag_to(world, r, p, &keys);
         }
         let (piv, only) = world.resource::<UiState>().hd.drag.as_ref().map(|d| (Some(d.pivot + d.t), ring_of(d.part))).unwrap_or((None, None));
-        let tilt = if rotate { tilt_frame(world) } else { None };
-        let s = match (piv.or_else(|| pivot(world)), cam.as_ref()) {
+        let frame = if rotate { ring_frame(world) } else { RingFrame::YawOnly };
+        let s = match (piv.or_else(|| if rotate { rotate_pivot(world) } else { pivot(world) }), cam.as_ref()) {
             // while a ring is dragged only that ring is drawn
-            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, tilt, only.or(Some(3))).map(|mut s| {
+            (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, only.or(Some(3))).map(|mut s| {
                 clear_z(world, &mut s, c, gt, k);
                 s
             }),
@@ -619,9 +684,10 @@ pub fn update(world: &mut World) {
     }
 
     let on = matches!(tool, Tool::Select | Tool::Move | Tool::Rotate);
-    let tilt = if rotate { tilt_frame(world) } else { None };
-    let s = match (on.then(|| pivot(world)).flatten(), cam.as_ref()) {
-        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, tilt, None).map(|mut s| {
+    let frame = if rotate { ring_frame(world) } else { RingFrame::YawOnly };
+    let pv = on.then(|| if rotate { rotate_pivot(world) } else { pivot(world) }).flatten();
+    let s = match (pv, cam.as_ref()) {
+        (Some(pv), Some((c, gt))) => shape(c, gt, pv, rotate, k, frame, None).map(|mut s| {
             if crate::brushes::handle_pivot(world).is_none() {
                 clear_z(world, &mut s, c, gt, k);
             }
@@ -769,6 +835,7 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
     };
     let pivot = match &target {
         Target::Ents(v) if part == Part::Body => v.iter().map(|x| x.2.translation).sum::<Vec3>() / v.len().max(1) as f32,
+        Target::Brushes if ring_of(part).is_some() => rotate_pivot(world).unwrap_or(Vec3::ZERO),
         _ => pivot(world).unwrap_or(Vec3::ZERO),
     };
     // the pointer's travel stands for height only on the Z arrow drawn up the screen when the real one
@@ -781,7 +848,13 @@ fn start(world: &mut World, part: Part, ray: Ray3d, ids: Option<Vec<u64>>, at: O
         .as_ref()
         .map(|s| (s.z_on_screen, s.unit, s.tips[2].map(|t| (t - s.centre).normalize_or(Vec2::NEG_Y)).unwrap_or(Vec2::NEG_Y)))
         .unwrap_or((steep(ray), 1.0, Vec2::NEG_Y));
-    let (basis, centre_px) = world.resource::<UiState>().hd.shape.as_ref().map(|s| (s.basis, s.centre)).unwrap_or((ring_basis(None), Vec2::ZERO));
+    let (basis, centre_px) = world
+        .resource::<UiState>()
+        .hd
+        .shape
+        .as_ref()
+        .map(|s| (s.basis, s.centre))
+        .unwrap_or_else(|| (ring_basis(if ring_of(part).is_some() { ring_frame(world) } else { RingFrame::YawOnly }), Vec2::ZERO));
     let mut d = Drag {
         part,
         pivot,
@@ -1534,7 +1607,7 @@ mod tests {
             tips: [Some(c + Vec2::X * ARM), Some(c - Vec2::Y * ARM), Some(c + Vec2::new(-0.3, 0.3) * ARM)],
             planes: [Some(sq(Vec2::X, -Vec2::Y)), None, None],
             rings: Default::default(),
-            basis: ring_basis(None),
+            basis: ring_basis(RingFrame::YawOnly),
             unit: 1.0,
             z_on_screen: false,
             z_from: 0.22,
@@ -1599,7 +1672,7 @@ mod tests {
     fn rings_change_their_own_angle() {
         let a0 = [10.0, 40.0, 5.0];
         let q0 = crate::scene::angles_to_quat(a0[0], a0[1], a0[2]);
-        let basis = ring_basis(Some(a0));
+        let basis = ring_basis(RingFrame::Local(a0));
         for i in 0..3 {
             let q = Quat::from_axis_angle(basis[i].0, 30f32.to_radians()) * q0;
             let got = quat_to_angles(q);
@@ -1611,6 +1684,192 @@ mod tests {
         }
         // the yaw ring's frame is the one the drag has always measured in
         assert_eq!(basis[2], (Vec3::Y, Vec3::Z, Vec3::X));
+    }
+
+    #[test]
+    fn brush_world_rings_are_distinct_source_axes_with_existing_yaw_origin() {
+        let basis = ring_basis(RingFrame::World);
+        let want_src = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (i, (n, u, v)) in basis.iter().enumerate() {
+            let s = to_source(*n);
+            for k in 0..3 {
+                assert!((s[k] - want_src[i][k]).abs() < 1e-6, "ring {i}: {s:?} vs {:?}", want_src[i]);
+            }
+            assert!((u.length() - 1.0).abs() < 1e-6 && (v.length() - 1.0).abs() < 1e-6);
+            assert!(u.dot(*v).abs() < 1e-6 && u.cross(*v).distance(*n) < 1e-6);
+        }
+        // mutually independent axes, identical to zero-angle basis, and exact existing yaw origin
+        assert!(basis[0].0.dot(basis[1].0).abs() < 1e-6);
+        assert!(basis[1].0.dot(basis[2].0).abs() < 1e-6);
+        assert!(basis[0].0.dot(basis[2].0).abs() < 1e-6);
+        assert_eq!(basis[2], (Vec3::Y, Vec3::Z, Vec3::X));
+        let zero = ring_basis(RingFrame::Local([0.0; 3]));
+        for i in 0..3 {
+            assert!(basis[i].0.distance(zero[i].0) < 1e-6);
+            assert!(basis[i].1.distance(zero[i].1) < 1e-6);
+            assert!(basis[i].2.distance(zero[i].2) < 1e-6);
+        }
+        assert_eq!(ring_basis(RingFrame::YawOnly), [(Vec3::Y, Vec3::Z, Vec3::X); 3]);
+    }
+
+    fn ring_test_world() -> World {
+        let mut nid = 9u64;
+        let plain = crate::brushedit::box_solid([0.0, 0.0, 0.0], [64.0, 32.0, 16.0], "DEV/X", || {
+            nid += 1;
+            nid
+        });
+        let mut wid = 19u64;
+        let water = crate::brushedit::box_solid([128.0, 0.0, 0.0], [192.0, 64.0, 16.0], "NATURE/WATER_COAST01", || {
+            wid += 1;
+            wid
+        });
+        let mut did = 29u64;
+        let disp_box = crate::brushedit::box_solid([256.0, 0.0, 0.0], [320.0, 64.0, 16.0], "DEV/X", || {
+            did += 1;
+            did
+        });
+        let disp = disp_box.replacen(
+            "\t\t\t\"smoothing_groups\" \"0\"\n",
+            "\t\t\t\"smoothing_groups\" \"0\"\n\t\t\tdispinfo\n\t\t\t{\n\t\t\t\t\"power\" \"2\"\n\t\t\t\t\"startposition\" \"[256 64 16]\"\n\t\t\t}\n",
+            1,
+        );
+        let vmf = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{plain}{water}{disp}}}\n\
+             entity\n{{\n\t\"id\" \"40\"\n\t\"classname\" \"prop_static\"\n\t\"origin\" \"200 100 0\"\n\t\"angles\" \"10 40 5\"\n}}\n\
+             entity\n{{\n\t\"id\" \"41\"\n\t\"classname\" \"light_spot\"\n\t\"origin\" \"200 100 64\"\n\t\"angles\" \"0 90 0\"\n\t\"pitch\" \"-45\"\n}}\n\
+             entity\n{{\n\t\"id\" \"42\"\n\t\"classname\" \"info_player_start\"\n\t\"origin\" \"300 0 0\"\n\t\"angles\" \"0 180 0\"\n}}\n"
+        );
+        let doc = crate::doc::Doc::from_text(std::path::PathBuf::from("__test_handles_rings.vmf"), vmf).unwrap();
+        let geo = [(plain.as_str(), false), (water.as_str(), false), (disp_box.as_str(), true)]
+            .into_iter()
+            .map(|(text, is_disp)| {
+                let solid = crate::brushedit::parse(text).unwrap();
+                let mut g = crate::scene::solid_geo(&solid);
+                g.disp = is_disp;
+                (g, crate::brushedit::key(text), crate::doc::SolidOwner::World)
+            })
+            .collect();
+        let mut world = World::new();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        world.insert_resource(editor::Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 0,
+            saved_revision: 0,
+            touched: std::collections::HashSet::new(),
+            found: std::collections::HashMap::new(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: std::collections::HashSet::new(),
+            opened_recorded: None,
+        });
+        world.insert_resource(crate::AppPaths(crate::scene::default_paths()));
+        world.insert_resource(Settings::default());
+        world.insert_resource(UiState::new());
+        world.insert_resource(ViewState { snap: true, grid: 16.0, ..Default::default() });
+        world.init_resource::<Ents>();
+        world.init_resource::<Selection>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<crate::brushes::BrushSel>();
+        world.init_resource::<crate::brushes::BrushView>();
+        crate::brushes::install(&mut world, crate::scene::BrushSet { ctx: Default::default(), pieces: Vec::new(), static_tris: Vec::new(), geo });
+        let prop_pos = Vec3::from_array(crate::scene::to_bevy32([200.0, 100.0, 0.0]));
+        let prop_e = world.spawn(Transform::from_translation(prop_pos)).id();
+        {
+            let mut ents = world.resource_mut::<Ents>();
+            ents.roots.insert(40, prop_e);
+            ents.pick.insert(40, editor::PickInfo {
+                world_from_local: Mat4::from_translation(prop_pos),
+                model: None,
+                lo: prop_pos - Vec3::splat(16.0),
+                hi: prop_pos + Vec3::splat(16.0),
+                local_min: Vec3::splat(-16.0),
+                local_max: Vec3::splat(16.0),
+            });
+        }
+        world
+    }
+
+    #[test]
+    fn ring_frame_separates_brushes_props_and_yaw_only_exclusions() {
+        let mut world = ring_test_world();
+
+        // props-only keeps exact local Euler frame
+        world.resource_mut::<Selection>().ids.insert(40);
+        assert_eq!(ring_frame(&world), RingFrame::Local([10.0, 40.0, 5.0]));
+
+        // pitch-key light and player start stay yaw-only (alone and mixed with a prop)
+        world.resource_mut::<Selection>().ids = [41].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<Selection>().ids = [42].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<Selection>().ids = [40, 41].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+
+        // ordinary brush alone gets world axes
+        world.resource_mut::<Selection>().ids.clear();
+        world.resource_mut::<crate::brushes::BrushSel>().ids.insert(10);
+        assert_eq!(ring_frame(&world), RingFrame::World);
+
+        // ordinary mixed brush + prop gets world axes (not the prop's local Euler angles)
+        world.resource_mut::<Selection>().ids.insert(40);
+        assert_eq!(ring_frame(&world), RingFrame::World);
+
+        // mixed brush + yaw-only point entity (selected or auto-carried) stays yaw-only
+        world.resource_mut::<Selection>().ids = [41].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<Selection>().ids = [42].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<Selection>().ids.clear();
+        world.resource_mut::<crate::brushes::BrushSel>().carried = vec![41];
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<crate::brushes::BrushSel>().carried.clear();
+
+        // water, displacement, and point-driven shapes stay yaw-only
+        world.resource_mut::<crate::brushes::BrushSel>().ids = [20].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<crate::brushes::BrushSel>().ids = [30].into_iter().collect();
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+        world.resource_mut::<crate::brushes::BrushSel>().ids = [10].into_iter().collect();
+        world.resource_mut::<crate::brushes::BrushView>().whole = vec![("Дорога", 2)];
+        assert_eq!(ring_frame(&world), RingFrame::YawOnly);
+    }
+
+    #[test]
+    fn mixed_brush_prop_rotation_uses_snapped_turn_pivot_without_moving_translation_gizmo() {
+        let mut world = ring_test_world();
+        world.resource_mut::<crate::brushes::BrushSel>().ids.insert(10);
+        world.resource_mut::<Selection>().ids.insert(40);
+        {
+            let mut v = world.resource_mut::<crate::brushes::BrushView>();
+            v.lo = [0.0, 0.0, 0.0];
+            v.hi = [64.0, 32.0, 16.0];
+        }
+        let turn = crate::brushes::turn_pivot(&world).unwrap();
+        let want_rot = Vec3::from_array(crate::scene::to_bevy32([turn[0] as f32, turn[1] as f32, turn[2] as f32]));
+        // translation gizmo stays on the mixed AABB bottom, while rotation rings use snapped turn_pivot
+        let move_piv = pivot(&world).unwrap();
+        assert!(move_piv.distance(want_rot) > 10.0, "{move_piv:?} vs {want_rot:?}");
+        assert_eq!(rotate_pivot(&world), Some(want_rot));
+
+        // starting a pitch ring drag takes the exact same pivot and Source Y axis
+        let ray = Ray3d::new(want_rot + Vec3::new(0.0, 0.0, 200.0), Dir3::NEG_Z);
+        start(&mut world, Part::Pitch, ray, None, None, false);
+        {
+            let d = world.resource::<UiState>().hd.drag.as_ref().unwrap();
+            assert_eq!(d.pivot, want_rot);
+            assert_eq!(d.axis, Vec3::NEG_Z);
+        }
+        world.resource_mut::<UiState>().hd.drag = None;
+
+        // remembered brush turn pivot is retained on rotate_pivot
+        crate::brushes::set_turn_pivot(&mut world, Some([16.0, 8.0, 0.0]));
+        assert_eq!(rotate_pivot(&world), Some(Vec3::from_array(crate::scene::to_bevy32([16.0, 8.0, 0.0]))));
+
+        // model-only selection keeps exact usual pivot
+        world.resource_mut::<crate::brushes::BrushSel>().ids.clear();
+        assert_eq!(rotate_pivot(&world), pivot(&world));
     }
 
     #[test]

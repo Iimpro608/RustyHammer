@@ -138,14 +138,25 @@ pub fn physics_only(mdl: &[u8]) -> bool {
 
 const MIN_STUDIOHDR_SIZE: usize = 360;
 const STUDIOHDR_V48_SIZE: usize = 408;
+const HDR_NUMLOCALPOSEPARAMETERS_OFF: usize = 300;
+const HDR_LOCALPOSEPARAMINDEX_OFF: usize = 304;
 const MSTUDIOBONE_SIZE: usize = 216;
+const MSTUDIOPOSEPARAMDESC_SIZE: usize = 20;
 const MSTUDIOSEQDESC_SIZE: usize = 212;
+const SEQ_FLAGS_OFF: usize = 12;
+const SEQ_GROUPSIZE0_OFF: usize = 68;
+const SEQ_GROUPSIZE1_OFF: usize = 72;
+const SEQ_PARAMINDEX0_OFF: usize = 76;
+const SEQ_PARAMINDEX1_OFF: usize = 80;
+const SEQ_PARAMPARENT_OFF: usize = 100;
 const SEQ_WEIGHTLISTINDEX_OFF: usize = 156;
+const SEQ_POSEKEYINDEX_OFF: usize = 160;
 const MSTUDIOANIMDESC_SIZE: usize = 100;
 const MSTUDIOANIMDESC_MIN_SIZE: usize = 80;
 
 const STUDIO_AUTOPLAY: i32 = 0x0008;
 const STUDIO_ALLZEROS: i32 = 0x0020;
+const STUDIO_CYCLEPOSE: i32 = 0x0080;
 
 const SEQ_FLAGS_ALLOWED: i32 = 0x0001 // STUDIO_LOOPING
     | 0x0002 // STUDIO_SNAP
@@ -289,10 +300,70 @@ fn check_seq0_weights(mdl: &[u8], data_len: usize, seqs_start: usize, numbones: 
     Ok(())
 }
 
+/// Permits declared local pose parameters only when the pose-parameter table is valid and in bounds
+/// and sequence 0 does not reference any pose parameter.
+fn check_seq0_pose_params(
+    mdl: &[u8],
+    data_len: usize,
+    min_hdr: usize,
+    seqs_start: usize,
+) -> Result<(), &'static str> {
+    if min_hdr < MIN_STUDIOHDR_SIZE {
+        return Err("invalid mdl header");
+    }
+    let data = mdl.get(..data_len).ok_or("invalid mdl length")?;
+    if data.len() < min_hdr {
+        return Err("invalid mdl header");
+    }
+    let numposeparams = i32_at(data, HDR_NUMLOCALPOSEPARAMETERS_OFF).ok_or("invalid mdl header")?;
+    if numposeparams == 0 {
+        return Ok(());
+    }
+    if numposeparams < 0 {
+        return Err("invalid pose parameter table");
+    }
+    let poseparamindex = i32_at(data, HDR_LOCALPOSEPARAMINDEX_OFF).ok_or("invalid mdl header")?;
+    if poseparamindex < min_hdr as i32 {
+        return Err("invalid pose parameter table");
+    }
+    let pose_start = poseparamindex as usize;
+    let pose_end = (numposeparams as usize)
+        .checked_mul(MSTUDIOPOSEPARAMDESC_SIZE)
+        .and_then(|n| pose_start.checked_add(n))
+        .ok_or("invalid pose parameter table")?;
+    if pose_end > data.len() {
+        return Err("invalid pose parameter table");
+    }
+    if seqs_start < min_hdr || seqs_start.checked_add(MSTUDIOSEQDESC_SIZE).is_none_or(|e| e > data.len()) {
+        return Err("invalid sequence table");
+    }
+    let seq0_flags = i32_at(data, seqs_start + SEQ_FLAGS_OFF).ok_or("invalid seq0")?;
+    if (seq0_flags & STUDIO_CYCLEPOSE) != 0 {
+        return Err("pose parameters");
+    }
+    if i32_at(data, seqs_start + SEQ_GROUPSIZE0_OFF) != Some(1)
+        || i32_at(data, seqs_start + SEQ_GROUPSIZE1_OFF) != Some(1)
+    {
+        return Err("pose parameters");
+    }
+    if i32_at(data, seqs_start + SEQ_PARAMINDEX0_OFF) != Some(-1)
+        || i32_at(data, seqs_start + SEQ_PARAMINDEX1_OFF) != Some(-1)
+    {
+        return Err("pose parameters");
+    }
+    if i32_at(data, seqs_start + SEQ_PARAMPARENT_OFF) != Some(0)
+        || i32_at(data, seqs_start + SEQ_POSEKEYINDEX_OFF) != Some(0)
+    {
+        return Err("pose parameters");
+    }
+    Ok(())
+}
+
 /// Conservative gate for exact sequence-0 frame-0 preview: accepts only models whose sequence 0
 /// has a sole local single-blend `[1, 1]` animation with absolute tracks, full bone weights, and
-/// no external/included sequences, pose parameters, bone controllers, procedural bones, IK,
-/// autolayers, autoplay, movements, or flags conflicting with simple frame-0 evaluation.
+/// no external/included sequences, active pose parameters on sequence 0, bone controllers,
+/// procedural bones, IK, autolayers, autoplay, movements, or flags conflicting with simple frame-0
+/// evaluation.
 fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static str> {
     if mdl.len() < MIN_STUDIOHDR_SIZE || mdl.get(0..4) != Some(b"IDST") {
         return Err("invalid mdl header");
@@ -320,9 +391,6 @@ fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static 
     }
     if i32_at(mdl, 284).unwrap_or(0) != 0 {
         return Err("ik chains");
-    }
-    if i32_at(mdl, 300).unwrap_or(0) != 0 {
-        return Err("pose parameters");
     }
     if i32_at(mdl, 320).unwrap_or(0) != 0 {
         return Err("ik autoplay locks");
@@ -383,11 +451,13 @@ fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static 
             return Err("autoplay sequence");
         }
     }
-    let seq0_flags = i32_at(mdl, seqs_start + 12).ok_or("invalid seq0")?;
+    let seq0_flags = i32_at(mdl, seqs_start + SEQ_FLAGS_OFF).ok_or("invalid seq0")?;
     if (seq0_flags & !SEQ_FLAGS_ALLOWED) != 0 {
         return Err("unsupported sequence flags");
     }
-    if i32_at(mdl, seqs_start + 68) != Some(1) || i32_at(mdl, seqs_start + 72) != Some(1) {
+    if i32_at(mdl, seqs_start + SEQ_GROUPSIZE0_OFF) != Some(1)
+        || i32_at(mdl, seqs_start + SEQ_GROUPSIZE1_OFF) != Some(1)
+    {
         return Err("multi-blend sequence");
     }
     if i32_at(mdl, seqs_start + 144) != Some(0) {
@@ -399,6 +469,7 @@ fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static 
     if i32_at(mdl, seqs_start + 164) != Some(0) {
         return Err("sequence ik locks");
     }
+    check_seq0_pose_params(mdl, data_len, min_hdr, seqs_start)?;
     check_seq0_weights(mdl, data_len, seqs_start, numbones as usize)?;
 
     // Parsed sequence 0 from source-mdl
@@ -625,5 +696,68 @@ mod tests {
         let trunc = make(rel, &[1.0]);
         assert_eq!(check_seq0_weights(&trunc, trunc.len(), s, 2), Err("truncated sequence weights"));
         assert_eq!(check_seq0_weights(&full2, full2.len() - 4, s, 2), Err("truncated sequence weights"));
+    }
+
+    #[test]
+    fn seq0_pose_params_allow_unused_declarations_and_reject_active_or_invalid() {
+        fn put_i32(buf: &mut [u8], off: usize, v: i32) {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let s = STUDIOHDR_V48_SIZE;
+        let pose_off = s + MSTUDIOSEQDESC_SIZE;
+        let make = |numpose: i32, params: [i32; 2]| {
+            let pose_bytes = numpose.max(0) as usize * MSTUDIOPOSEPARAMDESC_SIZE;
+            let mut buf = vec![0u8; pose_off + pose_bytes];
+            put_i32(&mut buf, HDR_NUMLOCALPOSEPARAMETERS_OFF, numpose);
+            if numpose > 0 {
+                put_i32(&mut buf, HDR_LOCALPOSEPARAMINDEX_OFF, pose_off as i32);
+            }
+            put_i32(&mut buf, s + SEQ_GROUPSIZE0_OFF, 1);
+            put_i32(&mut buf, s + SEQ_GROUPSIZE1_OFF, 1);
+            put_i32(&mut buf, s + SEQ_PARAMINDEX0_OFF, params[0]);
+            put_i32(&mut buf, s + SEQ_PARAMINDEX1_OFF, params[1]);
+            buf
+        };
+
+        let none = make(0, [-1, -1]);
+        assert_eq!(check_seq0_pose_params(&none, none.len(), s, s), Ok(()));
+        let none_zero_params = make(0, [0, 0]);
+        assert_eq!(check_seq0_pose_params(&none_zero_params, none_zero_params.len(), s, s), Ok(()));
+
+        let declared_unused = make(2, [-1, -1]);
+        assert_eq!(check_seq0_pose_params(&declared_unused, declared_unused.len(), s, s), Ok(()));
+
+        for active in [[0, -1], [-1, 1], [0, 1], [-2, -1]] {
+            let buf = make(2, active);
+            assert_eq!(check_seq0_pose_params(&buf, buf.len(), s, s), Err("pose parameters"));
+        }
+
+        let mut cyclepose = make(2, [-1, -1]);
+        put_i32(&mut cyclepose, s + SEQ_FLAGS_OFF, STUDIO_CYCLEPOSE);
+        assert_eq!(check_seq0_pose_params(&cyclepose, cyclepose.len(), s, s), Err("pose parameters"));
+
+        let mut multiblend = make(2, [-1, -1]);
+        put_i32(&mut multiblend, s + SEQ_GROUPSIZE0_OFF, 2);
+        assert_eq!(check_seq0_pose_params(&multiblend, multiblend.len(), s, s), Err("pose parameters"));
+
+        let mut paramparent = make(2, [-1, -1]);
+        put_i32(&mut paramparent, s + SEQ_PARAMPARENT_OFF, 1);
+        assert_eq!(check_seq0_pose_params(&paramparent, paramparent.len(), s, s), Err("pose parameters"));
+
+        let mut posekey = make(2, [-1, -1]);
+        put_i32(&mut posekey, s + SEQ_POSEKEYINDEX_OFF, MSTUDIOSEQDESC_SIZE as i32);
+        assert_eq!(check_seq0_pose_params(&posekey, posekey.len(), s, s), Err("pose parameters"));
+
+        let neg = make(-1, [-1, -1]);
+        assert_eq!(check_seq0_pose_params(&neg, neg.len(), s, s), Err("invalid pose parameter table"));
+
+        let mut bad_idx = make(2, [-1, -1]);
+        put_i32(&mut bad_idx, HDR_LOCALPOSEPARAMINDEX_OFF, (s - 4) as i32);
+        assert_eq!(check_seq0_pose_params(&bad_idx, bad_idx.len(), s, s), Err("invalid pose parameter table"));
+
+        assert_eq!(
+            check_seq0_pose_params(&declared_unused, declared_unused.len() - 4, s, s),
+            Err("invalid pose parameter table")
+        );
     }
 }

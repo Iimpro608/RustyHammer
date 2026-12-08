@@ -72,7 +72,7 @@ pub struct Dx12MatDesc {
 }
 
 /// Sentinel MRAO path shipped by shaderapidx12 and absent from map/project files.
-const DEFAULT_MRAO: &str = "dev/default_mrao";
+pub(crate) const DEFAULT_MRAO: &str = "dev/default_mrao";
 
 /// Fixed modest shine used for DX12 PBR shaders whose MRAO map is not loaded by the viewport.
 const PBR_DEFAULT_SHINE: f32 = 0.22;
@@ -245,7 +245,7 @@ pub fn parse_transform(v: &str) -> Option<[f32; 6]> {
 }
 
 /// True when `$bumptransform` is set and does not match `$basetexturetransform`.
-fn transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
+pub(crate) fn transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool {
     let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -272,7 +272,7 @@ fn mask_transform_differs(val: Option<&str>, base_xf: Option<[f32; 6]>) -> bool 
 }
 
 /// True when a frame parameter selects a non-zero frame or an AnimatedTexture proxy animates it.
-fn nonzero_frame(val: Option<&str>, proxies: Option<&Node>, var: &str) -> bool {
+pub(crate) fn nonzero_frame(val: Option<&str>, proxies: Option<&Node>, var: &str) -> bool {
     if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
         if v.parse::<f32>().map_or(true, |f| !f.is_finite() || f != 0.0) {
             return true;
@@ -639,7 +639,7 @@ fn is_dx12_block(key: &str) -> bool {
 }
 
 /// Validates a VMT or VTF reference relative to `materials/` without allowing traversal or external paths.
-fn safe_rel_ref(raw: &str, ext: &str) -> Option<String> {
+pub(crate) fn safe_rel_ref(raw: &str, ext: &str) -> Option<String> {
     let t = raw.trim();
     if t.is_empty()
         || t.starts_with('/')
@@ -742,19 +742,27 @@ fn load_vmt_dx12_safe(vfs: &Vfs, path: &str, visited: &mut Vec<String>) -> Optio
     Some((shader, for_this_hardware(root.children().to_vec())))
 }
 
-/// Resolves an editor-only DX12-mod PBR preview branch when the material is directly `PBR_Brush` / `PBR_Model`
-/// or a lit stock shader with a safe `>=DX120` / `==DX120` / `>=DX110` `$fallbackmaterial` pointing to one.
-/// Fails closed (`None`) on missing companions, unsupported shaders, unsafe paths, cycles, broken includes,
-/// or missing required VTF files so callers keep the ordinary appearance.
-pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
+/// Safely resolved raw DX12 PBR source for a material before VTF validation.
+pub(crate) struct Dx12RawCompanion {
+    pub base_shader: String,
+    pub companion: String,
+    pub shader: String,
+    pub params: Vec<Node>,
+}
+
+/// Resolves a material's DX12 PBR source (direct `PBR_Brush` / `PBR_Model`, or a single-hop
+/// `>=DX120` / `==DX120` / `DX120` / `>=DX110` `$fallbackmaterial` from a lit stock shader),
+/// following safe `Patch` includes with cycle/depth protection and dropping stale inherited DX12
+/// blocks when a `Patch` overrides surface keys without its own DX12 branch.
+pub(crate) fn load_dx12_companion(vfs: &Vfs, name: &str) -> Option<Dx12RawCompanion> {
     let self_norm = safe_rel_ref(name, ".vmt")?;
     let self_path = format!("materials/{self_norm}.vmt");
     let mut visited = Vec::new();
     let (base_shader, raw) = load_raw_dx12_safe(vfs, &self_path, &mut visited)?;
 
-    let (companion, shader, params, expect_blend) = if base_shader == "pbr_brush" || base_shader == "pbr_model" {
+    let (companion, shader, params) = if base_shader == "pbr_brush" || base_shader == "pbr_model" {
         let (sh, params) = load_vmt_dx12_safe(vfs, &self_path, &mut Vec::new())?;
-        (self_norm, sh, params, false)
+        (self_norm, sh, params)
     } else if base_shader == "lightmappedgeneric"
         || base_shader.starts_with("lightmappedgeneric_")
         || base_shader.contains("worldvertextransition")
@@ -780,10 +788,21 @@ pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
         if sh != "pbr_brush" && sh != "pbr_model" {
             return None;
         }
-        (fallback, sh, params, base_shader.contains("worldvertextransition"))
+        (fallback, sh, params)
     } else {
         return None;
     };
+
+    Some(Dx12RawCompanion { base_shader, companion, shader, params })
+}
+
+/// Resolves an editor-only DX12-mod PBR preview branch when the material is directly `PBR_Brush` / `PBR_Model`
+/// or a lit stock shader with a safe `>=DX120` / `==DX120` / `>=DX110` `$fallbackmaterial` pointing to one.
+/// Fails closed (`None`) on missing companions, unsupported shaders, unsafe paths, cycles, broken includes,
+/// or missing required VTF files so callers keep the ordinary appearance.
+pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
+    let Dx12RawCompanion { base_shader, companion, shader, params } = load_dx12_companion(vfs, name)?;
+    let expect_blend = base_shader.contains("worldvertextransition");
 
     let get = |k: &str| {
         params

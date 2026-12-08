@@ -180,7 +180,7 @@ pub fn short(path: &str) -> String {
 /// "Вещь: корыто", "Звук окружения: widowsfield.yard", "Свет". `display` gives the owner's Russian name of a model.
 pub fn title(e: &Ent, display: impl Fn(&str) -> Option<String>) -> (String, String) {
     let class = e.class();
-    let kind = class_ru(class);
+    let kind = if crate::things::is_still_prop(e) { "Вещь".to_string() } else { class_ru(class) };
     let c = class.to_ascii_lowercase();
     let detail = if let Some(m) = e.get("model").filter(|m| m.ends_with(".mdl")) {
         display(&crate::vfs::normalize(m)).unwrap_or_else(|| short(m))
@@ -267,6 +267,7 @@ pub fn key_ru(key: &str) -> Option<&'static str> {
         "effect_name" => "Эффект",
         "start_active" => "Сразу включено",
         "wf_edit" => "Правка владельца",
+        "rh_still" => "Неподвижная (режим)",
         _ => return None,
     })
 }

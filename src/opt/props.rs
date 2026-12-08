@@ -159,7 +159,7 @@ pub fn changes(doc: &Doc, facts: &HashMap<String, Facts>, kind: Kind) -> Vec<(u6
 /// A prop_dynamic nothing drives: no name, parent, outputs, animation or render effects, and a model built as static.
 /// Physics props stay as they are even with motion off: in Garry's Mod the physics gun picks them up and moves them.
 fn still(e: &Ent, class: &str, f: &Facts) -> bool {
-    if class != "prop_dynamic" || !f.static_prop || has_outputs(&e.subs) {
+    if class != "prop_dynamic" || !f.static_prop || has_outputs(&e.subs) || e.get(crate::things::STILL_KEY).is_some() {
         return false;
     }
     let busy = |k: &str| e.get(k).is_some_and(|v| !v.trim().is_empty());
@@ -309,5 +309,17 @@ mod tests {
         let ch = changes(&d, &facts(), Kind::Static);
         // the physics gun moves a prop with motion off, so none of them is still
         assert!(ch.is_empty());
+    }
+
+    #[test]
+    fn frozen_incompatible_dynamic_override_never_becomes_prop_static() {
+        let d = map(&[
+            "\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"models/door.mdl\"\n\t\"rh_still\" \"1\"\n\t\"DefaultAnim\" \"\"\n\t\"RandomAnimation\" \"0\"\n",
+            "\t\"classname\" \"prop_dynamic_override\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"rh_still\" \"1\"\n\t\"DefaultAnim\" \"\"\n\t\"RandomAnimation\" \"0\"\n",
+            "\t\"classname\" \"prop_dynamic\"\n\t\"model\" \"models/door.mdl\"\n\t\"DefaultAnim\" \"\"\n\t\"RandomAnimation\" \"0\"\n",
+            "\t\"classname\" \"prop_dynamic\"\n\t\"model\" \"models/barrel.mdl\"\n\t\"rh_still\" \"1\"\n",
+        ]);
+        let ch = changes(&d, &facts(), Kind::Static);
+        assert!(ch.is_empty(), "optimizer must never convert frozen override or non-static props to prop_static: {ch:?}");
     }
 }

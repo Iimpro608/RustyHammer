@@ -532,9 +532,10 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     theme::rule(ui);
     transform(ui, u, actions, id, e, ed.revision, model.is_some());
     let lc = e.class().to_ascii_lowercase();
-    // a working door is what it is; «decoration or movable» would only turn it into a still one
     let door = lc == "prop_door_rotating";
-    if let (Some(m), Some(info), false) = (&model, &info, door) {
+    // specialized props (doors, ragdolls, vehicles, detail props...) keep their own class and behavior
+    let regular_prop = crate::things::is_regular_prop_class(&lc);
+    if let (Some(m), Some(info), true) = (&model, &info, regular_prop) {
         theme::rule(ui);
         super::things::model_kind(ui, u, actions, e, m, info);
     }

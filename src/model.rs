@@ -1,8 +1,43 @@
-//! Studio model geometry through source-mdl, in model space as stored in the VVD (rest pose).
+//! Studio model geometry through source-mdl, in model space as stored in the VVD (rest pose),
+//! plus a conservative lazy sequence-0 frame-0 pose path for marked stationary overrides.
 
 use source_mdl::{GeometryOptions, StudioModel};
 
 use crate::vfs::Vfs;
+
+/// Which skeleton pose of a model is shown and picked in the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ModelPose {
+    /// VVD bind/rest pose (default for all non-stationary modes, thumbnails, ghosts).
+    #[default]
+    Rest,
+    /// Cached sequence 0, frame 0 pose for marked stationary overrides (`rh_still`).
+    Seq0,
+}
+
+/// Preview state of a model's sequence-0 frame-0 pose when used in stationary override mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PosePreview {
+    /// Not yet evaluated (no stationary override of this model has been spawned).
+    #[default]
+    Pending,
+    /// Sequence 0 frame 0 is reliably identical to the VVD rest pose (reuses rest geometry).
+    Identical,
+    /// Sequence 0 frame 0 differs from rest and is actively previewed with cached posed geometry.
+    Matched,
+    /// Unsupported sequence/skeleton features or parse failure: falls back to rest pose.
+    Fallback,
+}
+
+/// Outcome of lazily extracting sequence-0 frame-0 geometry for a model.
+pub enum Seq0Load {
+    /// Reliably identical to the VVD rest pose; no duplicate geometry needed.
+    Identical,
+    /// Distinct supported sequence-0 frame-0 geometry (one `SubMesh` per non-empty mesh part).
+    Posed(Vec<SubMesh>),
+    /// Conservatively unsupported or failed; caller falls back to rest geometry.
+    Unsupported(&'static str),
+}
 
 pub struct SubMesh {
     pub pos: Vec<[f32; 3]>,
@@ -101,7 +136,38 @@ pub fn physics_only(mdl: &[u8]) -> bool {
     !allow.windows(2).any(|w| w[0] == "allowstatic" && (w[1] == "1" || w[1] == "true"))
 }
 
-pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
+const MIN_STUDIOHDR_SIZE: usize = 360;
+const STUDIOHDR_V48_SIZE: usize = 408;
+const MSTUDIOBONE_SIZE: usize = 216;
+const MSTUDIOSEQDESC_SIZE: usize = 212;
+const MSTUDIOANIMDESC_SIZE: usize = 100;
+const MSTUDIOANIMDESC_MIN_SIZE: usize = 80;
+
+const STUDIO_AUTOPLAY: i32 = 0x0008;
+const STUDIO_ALLZEROS: i32 = 0x0020;
+
+const SEQ_FLAGS_ALLOWED: i32 = 0x0001 // STUDIO_LOOPING
+    | 0x0002 // STUDIO_SNAP
+    | STUDIO_ALLZEROS
+    | 0x0200 // STUDIO_LOCAL
+    | 0x1000 // STUDIO_ACTIVITY
+    | 0x2000 // STUDIO_EVENT
+    | 0x8000; // STUDIO_NOFORCELOOP
+
+const ANIM_FLAGS_ALLOWED: i32 = 0x0001 // STUDIO_LOOPING
+    | 0x0002 // STUDIO_SNAP
+    | STUDIO_ALLZEROS
+    | 0x0040 // STUDIO_FRAMEANIM (still gated by anim.unsupported.is_none())
+    | 0x0200 // STUDIO_LOCAL
+    | 0x1000 // STUDIO_ACTIVITY
+    | 0x2000 // STUDIO_EVENT
+    | 0x8000; // STUDIO_NOFORCELOOP
+
+fn i32_at(b: &[u8], o: usize) -> Option<i32> {
+    b.get(o..o + 4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn read_model_files(vfs: &Vfs, path: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), ModelError> {
     let base = path.strip_suffix(".mdl").unwrap_or(path);
     let mdl = vfs.read(path).ok_or(ModelError::Missing("mdl"))?;
     let vvd = vfs.read(&format!("{base}.vvd")).ok_or(ModelError::Missing("vvd"))?;
@@ -109,10 +175,297 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
         .iter()
         .find_map(|e| vfs.read(&format!("{base}.{e}")))
         .ok_or(ModelError::Missing("vtx"))?;
+    Ok((mdl, vvd, vtx))
+}
+
+macro_rules! extract_meshes {
+    ($sm:expr, $opts:expr, $per_skin:expr) => {{
+        match $sm.geometry($opts) {
+            Err(e) => Err(ModelError::Parse(e.to_string())),
+            Ok(raw) => {
+                let geo = raw.into_ccw();
+                let per_skin: &[Vec<(usize, Vec<String>)>] = $per_skin;
+                let mut meshes = Vec::new();
+                let mut tris = 0usize;
+                for (mi, gm) in geo.meshes.iter().enumerate() {
+                    if gm.indices.is_empty() {
+                        continue;
+                    }
+                    let mut remap = std::collections::HashMap::<u32, u32>::new();
+                    let mut m = SubMesh { pos: vec![], nrm: vec![], uv: vec![], idx: vec![], materials: vec![], tex: vec![] };
+                    for &i in &gm.indices {
+                        let ni = *remap.entry(i).or_insert_with(|| {
+                            let v = &geo.vertices[i as usize];
+                            m.pos.push(v.position);
+                            m.nrm.push(v.normal);
+                            m.uv.push(v.uv);
+                            (m.pos.len() - 1) as u32
+                        });
+                        m.idx.push(ni);
+                    }
+                    tris += m.idx.len() / 3;
+                    for s in per_skin {
+                        let (i, c) = s.get(mi).cloned().unwrap_or_else(|| (gm.material.index, gm.material.path_candidates.clone()));
+                        m.materials.push(c);
+                        m.tex.push(i);
+                    }
+                    if m.materials.is_empty() {
+                        m.materials.push(gm.material.path_candidates.clone());
+                        m.tex.push(gm.material.index);
+                    }
+                    meshes.push(m);
+                }
+                Ok::<(Vec<SubMesh>, usize), ModelError>((meshes, tris))
+            }
+        }
+    }};
+}
+
+fn all_finite(meshes: &[SubMesh]) -> bool {
+    meshes.iter().all(|m| {
+        m.pos.iter().all(|p| p.iter().all(|c| c.is_finite()))
+            && m.nrm.iter().all(|n| n.iter().all(|c| c.is_finite()))
+    })
+}
+
+fn meshes_identical(rest: &[SubMesh], posed: &[SubMesh]) -> bool {
+    if rest.len() != posed.len() {
+        return false;
+    }
+    const POS_EPS: f32 = 1e-4;
+    const NRM_EPS: f32 = 1e-3;
+    rest.iter().zip(posed.iter()).all(|(a, b)| {
+        a.pos.len() == b.pos.len()
+            && a.nrm.len() == b.nrm.len()
+            && a.idx == b.idx
+            && a.pos.iter().zip(b.pos.iter()).all(|(pa, pb)| {
+                (pa[0] - pb[0]).abs() <= POS_EPS
+                    && (pa[1] - pb[1]).abs() <= POS_EPS
+                    && (pa[2] - pb[2]).abs() <= POS_EPS
+            })
+            && a.nrm.iter().zip(b.nrm.iter()).all(|(na, nb)| {
+                (na[0] - nb[0]).abs() <= NRM_EPS
+                    && (na[1] - nb[1]).abs() <= NRM_EPS
+                    && (na[2] - nb[2]).abs() <= NRM_EPS
+            })
+    })
+}
+
+/// Conservative gate for exact sequence-0 frame-0 preview: accepts only models whose sequence 0
+/// has a sole local single-blend `[1, 1]` animation with absolute tracks and no external/included
+/// sequences, pose parameters, bone controllers, procedural bones, IK, autolayers, autoplay,
+/// movements, or flags conflicting with simple frame-0 evaluation.
+fn check_seq0_supported(mdl: &[u8], sm: &StudioModel) -> Result<usize, &'static str> {
+    if mdl.len() < MIN_STUDIOHDR_SIZE || mdl.get(0..4) != Some(b"IDST") {
+        return Err("invalid mdl header");
+    }
+    let version = i32_at(mdl, 4).unwrap_or(0);
+    if !(44..=49).contains(&version) {
+        return Err("unsupported mdl version");
+    }
+    let min_hdr = if version >= 48 { STUDIOHDR_V48_SIZE } else { MIN_STUDIOHDR_SIZE };
+    if mdl.len() < min_hdr {
+        return Err("invalid mdl header");
+    }
+    let length = i32_at(mdl, 76).unwrap_or(0);
+    if length < min_hdr as i32 || (length as usize) > mdl.len() {
+        return Err("invalid mdl length");
+    }
+    let data_len = length as usize;
+    let numbones = i32_at(mdl, 156).unwrap_or(0);
+    let boneindex = i32_at(mdl, 160).unwrap_or(0);
+    if numbones < 1 || numbones as usize != sm.mdl().bones.len() {
+        return Err("invalid bone count");
+    }
+    if i32_at(mdl, 164).unwrap_or(0) != 0 {
+        return Err("bone controllers");
+    }
+    if i32_at(mdl, 284).unwrap_or(0) != 0 {
+        return Err("ik chains");
+    }
+    if i32_at(mdl, 300).unwrap_or(0) != 0 {
+        return Err("pose parameters");
+    }
+    if i32_at(mdl, 320).unwrap_or(0) != 0 {
+        return Err("ik autoplay locks");
+    }
+    if i32_at(mdl, 336).unwrap_or(0) != 0 {
+        return Err("included models");
+    }
+    let szanimblocknameindex = i32_at(mdl, 348).unwrap_or(0);
+    let numanimblocks = i32_at(mdl, 352).unwrap_or(0);
+    if numanimblocks > 1 {
+        return Err("external anim blocks");
+    }
+    if szanimblocknameindex > 0 {
+        match mdl.get(szanimblocknameindex as usize) {
+            Some(0) => {}
+            _ => return Err("external ani file"),
+        }
+    }
+
+    // Procedural bones (mstudiobone_t +164 proctype, +168 procindex)
+    if boneindex < min_hdr as i32 {
+        return Err("invalid bone table");
+    }
+    let bones_start = boneindex as usize;
+    let bones_end = (numbones as usize)
+        .checked_mul(MSTUDIOBONE_SIZE)
+        .and_then(|n| bones_start.checked_add(n))
+        .ok_or("invalid bone table")?;
+    if bones_end > data_len {
+        return Err("invalid bone table");
+    }
+    for i in 0..numbones as usize {
+        let off = bones_start + i * MSTUDIOBONE_SIZE;
+        if i32_at(mdl, off + 164) != Some(0) || i32_at(mdl, off + 168) != Some(0) {
+            return Err("procedural bones");
+        }
+    }
+
+    // Local sequences (mstudioseqdesc_t, 212 bytes)
+    let numlocalseq = i32_at(mdl, 188).unwrap_or(0);
+    let localseqindex = i32_at(mdl, 192).unwrap_or(0);
+    if numlocalseq < 1 || localseqindex < min_hdr as i32 {
+        return Err("no local sequences");
+    }
+    let seqs_start = localseqindex as usize;
+    let seqs_end = (numlocalseq as usize)
+        .checked_mul(MSTUDIOSEQDESC_SIZE)
+        .and_then(|n| seqs_start.checked_add(n))
+        .ok_or("invalid sequence table")?;
+    if seqs_end > data_len {
+        return Err("invalid sequence table");
+    }
+    // Any autoplay sequence in the model layers on top of sequence 0 at spawn.
+    for i in 0..numlocalseq as usize {
+        let off = seqs_start + i * MSTUDIOSEQDESC_SIZE;
+        let flags = i32_at(mdl, off + 12).ok_or("invalid sequence flags")?;
+        if (flags & STUDIO_AUTOPLAY) != 0 {
+            return Err("autoplay sequence");
+        }
+    }
+    let seq0_flags = i32_at(mdl, seqs_start + 12).ok_or("invalid seq0")?;
+    if (seq0_flags & !SEQ_FLAGS_ALLOWED) != 0 {
+        return Err("unsupported sequence flags");
+    }
+    if i32_at(mdl, seqs_start + 68) != Some(1) || i32_at(mdl, seqs_start + 72) != Some(1) {
+        return Err("multi-blend sequence");
+    }
+    if i32_at(mdl, seqs_start + 144) != Some(0) {
+        return Err("sequence ik rules");
+    }
+    if i32_at(mdl, seqs_start + 148) != Some(0) {
+        return Err("sequence autolayers");
+    }
+    if i32_at(mdl, seqs_start + 164) != Some(0) {
+        return Err("sequence ik locks");
+    }
+
+    // Parsed sequence 0 from source-mdl
+    let seq0 = sm.mdl().sequences.first().ok_or("missing parsed sequence 0")?;
+    if (seq0.flags & !SEQ_FLAGS_ALLOWED) != 0 {
+        return Err("unsupported sequence flags");
+    }
+    if seq0.blend_size != [1, 1] || seq0.animations.len() != 1 {
+        return Err("multi-blend sequence");
+    }
+    let anim_idx = seq0.animations[0];
+
+    // Local animation referenced by sequence 0 (mstudioanimdesc_t: 100 bytes in v48-v49;
+    // for v44-v47 only index 0 is validated against the shared leading 80-byte layout).
+    let numlocalanim = i32_at(mdl, 180).unwrap_or(0);
+    let localanimindex = i32_at(mdl, 184).unwrap_or(0);
+    if numlocalanim < 1 || localanimindex < min_hdr as i32 || anim_idx >= numlocalanim as usize {
+        return Err("invalid local animation");
+    }
+    if anim_idx > 0 && version < 48 {
+        return Err("unsupported animdesc layout");
+    }
+    let anim_min_size = if version >= 48 { MSTUDIOANIMDESC_SIZE } else { MSTUDIOANIMDESC_MIN_SIZE };
+    let anim_off = anim_idx
+        .checked_mul(MSTUDIOANIMDESC_SIZE)
+        .and_then(|n| (localanimindex as usize).checked_add(n))
+        .ok_or("invalid anim table")?;
+    if anim_off.checked_add(anim_min_size).is_none_or(|e| e > data_len) {
+        return Err("invalid anim table");
+    }
+    let anim_flags = i32_at(mdl, anim_off + 12).ok_or("invalid anim flags")?;
+    if (anim_flags & !ANIM_FLAGS_ALLOWED) != 0 {
+        return Err("unsupported animation flags");
+    }
+    if i32_at(mdl, anim_off + 16).unwrap_or(0) < 1 {
+        return Err("empty animation");
+    }
+    if i32_at(mdl, anim_off + 20) != Some(0) {
+        return Err("animation root movement");
+    }
+    if i32_at(mdl, anim_off + 52) != Some(0) {
+        return Err("external animation block");
+    }
+    if i32_at(mdl, anim_off + 60) != Some(0) {
+        return Err("animation ik rules");
+    }
+    if i32_at(mdl, anim_off + 72) != Some(0) {
+        return Err("animation local hierarchy");
+    }
+
+    // Parsed animation from source-mdl
+    let anim0 = sm.mdl().animations.get(anim_idx).ok_or("missing parsed animation")?;
+    if anim0.unsupported.is_some() {
+        return Err("unsupported animation encoding");
+    }
+    if anim0.frame_count == 0 {
+        return Err("empty animation");
+    }
+    if anim0.tracks.iter().any(|t| t.delta) {
+        return Err("delta bone track");
+    }
+    Ok(anim_idx)
+}
+
+pub(crate) fn load_seq0_bytes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Seq0Load {
+    let Ok(sm) = StudioModel::from_bytes(mdl, vvd, vtx) else {
+        return Seq0Load::Unsupported("parse failed");
+    };
+    if let Err(why) = check_seq0_supported(mdl, &sm) {
+        return Seq0Load::Unsupported(why);
+    }
+    let Ok(pose) = source_mdl::Pose::from_sequence(sm.mdl(), 0, 0) else {
+        return Seq0Load::Unsupported("pose unavailable");
+    };
+    let skinning = pose.skinning(sm.mdl());
+    if skinning.len() != sm.mdl().bones.len() {
+        return Seq0Load::Unsupported("skinning bone count mismatch");
+    }
+    let Ok((rest_meshes, _)) = extract_meshes!(&sm, &GeometryOptions::default(), &[]) else {
+        return Seq0Load::Unsupported("rest geometry failed");
+    };
+    let opts = GeometryOptions { skinning, ..Default::default() };
+    let Ok((posed_meshes, _)) = extract_meshes!(&sm, &opts, &[]) else {
+        return Seq0Load::Unsupported("posed geometry failed");
+    };
+    if posed_meshes.len() != rest_meshes.len() || !all_finite(&posed_meshes) {
+        return Seq0Load::Unsupported("invalid posed geometry");
+    }
+    if meshes_identical(&rest_meshes, &posed_meshes) {
+        return Seq0Load::Identical;
+    }
+    Seq0Load::Posed(posed_meshes)
+}
+
+/// Lazily extracts sequence-0 frame-0 geometry for a model when supported.
+pub fn load_seq0(vfs: &Vfs, path: &str) -> Seq0Load {
+    let Ok((mdl, vvd, vtx)) = read_model_files(vfs, path) else {
+        return Seq0Load::Unsupported("missing files");
+    };
+    load_seq0_bytes(&mdl, &vvd, &vtx)
+}
+
+pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
+    let (mdl, vvd, vtx) = read_model_files(vfs, path)?;
     let sm = StudioModel::from_bytes(&mdl, &vvd, &vtx).map_err(|e| ModelError::Parse(e.to_string()))?;
 
-    let opts = GeometryOptions::default();
-    let geo = sm.geometry(&opts).map_err(|e| ModelError::Parse(e.to_string()))?.into_ccw();
     let skins = sm.mdl().skins.len().max(1);
     let mut per_skin: Vec<Vec<(usize, Vec<String>)>> = Vec::new();
     for s in 0..skins {
@@ -122,38 +475,10 @@ pub fn load(vfs: &Vfs, path: &str) -> Result<ModelData, ModelError> {
             Err(_) => break,
         }
     }
-    let textures = (0..sm.mdl().materials.len()).map(|i| (sm.mdl().materials[i].name.clone(), sm.mdl().material_path_candidates(i).unwrap_or_default())).collect();
-
-    let mut meshes = Vec::new();
-    let mut tris = 0;
-    for (mi, gm) in geo.meshes.iter().enumerate() {
-        if gm.indices.is_empty() {
-            continue;
-        }
-        let mut remap = std::collections::HashMap::<u32, u32>::new();
-        let mut m = SubMesh { pos: vec![], nrm: vec![], uv: vec![], idx: vec![], materials: vec![], tex: vec![] };
-        for &i in &gm.indices {
-            let ni = *remap.entry(i).or_insert_with(|| {
-                let v = &geo.vertices[i as usize];
-                m.pos.push(v.position);
-                m.nrm.push(v.normal);
-                m.uv.push(v.uv);
-                (m.pos.len() - 1) as u32
-            });
-            m.idx.push(ni);
-        }
-        tris += m.idx.len() / 3;
-        for s in &per_skin {
-            let (i, c) = s.get(mi).cloned().unwrap_or_else(|| (gm.material.index, gm.material.path_candidates.clone()));
-            m.materials.push(c);
-            m.tex.push(i);
-        }
-        if m.materials.is_empty() {
-            m.materials.push(gm.material.path_candidates.clone());
-            m.tex.push(gm.material.index);
-        }
-        meshes.push(m);
-    }
+    let textures = (0..sm.mdl().materials.len())
+        .map(|i| (sm.mdl().materials[i].name.clone(), sm.mdl().material_path_candidates(i).unwrap_or_default()))
+        .collect();
+    let (meshes, tris) = extract_meshes!(&sm, &GeometryOptions::default(), &per_skin)?;
     Ok(ModelData {
         card_share: card_share(&meshes),
         meshes,
@@ -211,5 +536,17 @@ mod tests {
         let mut both = trunk(40);
         both.push(cards(40));
         assert!((card_share(&both) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seq0_helpers_detect_distinct_pose_and_reject_bad_bytes_conservatively() {
+        let a = mesh(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![0, 1, 2]);
+        let same = mesh(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![0, 1, 2]);
+        let moved = mesh(vec![[0.0, 0.0, 12.0], [10.0, 0.0, 12.0], [0.0, 10.0, 12.0]], vec![0, 1, 2]);
+        let nan = mesh(vec![[f32::NAN, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![0, 1, 2]);
+        assert!(meshes_identical(&[a], &[same]));
+        assert!(!meshes_identical(&[moved], &[mesh(vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]], vec![0, 1, 2])]));
+        assert!(!all_finite(&[nan]));
+        assert!(matches!(load_seq0_bytes(b"NOT_MDL", b"", b""), Seq0Load::Unsupported(_)));
     }
 }

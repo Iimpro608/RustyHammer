@@ -206,9 +206,107 @@ fn check_static_prop_format(bsp: &Path) -> Option<String> {
     None
 }
 
-/// When preflight generated scaled static prop variants, verify VBSP wrote every expected model
-/// path and instance count into the compiled BSP's `sprp` lump. Does nothing when `expected_models`
-/// is empty.
+/// Generated active material-slot bundle metadata captured before `preflight_scaled_static_props`
+/// so post-mutation BSP static-prop counts and final pak checks cover only the actual generated
+/// slot models and companion files of this build.
+#[derive(Clone, Debug, Default)]
+struct SlotExpectations {
+    /// Normalized `models/rh_slots/...mdl` paths actually generated in this build.
+    models: BTreeSet<String>,
+    /// Normalized relative paths of all generated slot files (models + companion materials).
+    pak_entries: Vec<String>,
+}
+
+impl SlotExpectations {
+    fn from_files(files: &[(String, Vec<u8>)]) -> Self {
+        let mut models = BTreeSet::new();
+        let mut pak_entries = Vec::with_capacity(files.len());
+        let mut seen = BTreeSet::new();
+        for (rel, _) in files {
+            let norm = crate::vfs::normalize(rel);
+            if norm.ends_with(".mdl") {
+                models.insert(norm.clone());
+            }
+            if seen.insert(norm.clone()) {
+                pak_entries.push(norm);
+            }
+        }
+        Self { models, pak_entries }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.pak_entries.is_empty()
+    }
+}
+
+/// After all staged VMF mutations (`slots::retarget`, `prepare`/`cut_area`, and
+/// `scale::preflight_scaled_static_props`), merges expected BSP `prop_static` counts for still-active
+/// generated slot aliases and generated slot pak paths into `expected`.
+fn merge_slot_expectations(
+    staged_vmf: &Path,
+    slot_expect: &SlotExpectations,
+    packed_extra: &[(String, Vec<u8>)],
+    expected: &mut scale::ScaledExpectations,
+) -> Result<(), String> {
+    if slot_expect.is_empty() {
+        return Ok(());
+    }
+    let mut staged_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    if !slot_expect.models.is_empty() {
+        let text = std::fs::read_to_string(staged_vmf)
+            .map_err(|e| format!("{}: {e}", staged_vmf.display()))?;
+        let doc = crate::doc::Doc::from_text(staged_vmf.to_path_buf(), text)
+            .map_err(|e| format!("{}: {e}", staged_vmf.display()))?;
+        for (_, ent) in doc.points() {
+            if !ent
+                .get("classname")
+                .is_some_and(|c| c.eq_ignore_ascii_case("prop_static"))
+            {
+                continue;
+            }
+            if let Some(raw_model) = ent.get("model") {
+                let norm = crate::vfs::normalize(raw_model.trim());
+                if slot_expect.models.contains(&norm) {
+                    *staged_counts.entry(norm).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let staged_stems: BTreeSet<String> = staged_counts
+        .keys()
+        .map(|m| m.trim_end_matches(".mdl").to_string())
+        .collect();
+    for (model, count) in staged_counts {
+        if count > 0 {
+            expected.models.insert(model, count);
+        }
+    }
+    let packed_keys: BTreeSet<String> = packed_extra
+        .iter()
+        .map(|(rel, _)| crate::vfs::normalize(rel))
+        .collect();
+    let mut seen_pak: BTreeSet<String> = expected
+        .pak_entries
+        .iter()
+        .map(|p| crate::vfs::normalize(p))
+        .collect();
+    for rel in &slot_expect.pak_entries {
+        let include = packed_keys.contains(rel)
+            || rel.starts_with("materials/")
+            || staged_stems
+                .iter()
+                .any(|stem| rel.strip_prefix(stem.as_str()).is_some_and(|rest| rest.starts_with('.')));
+        if include && seen_pak.insert(rel.clone()) {
+            expected.pak_entries.push(rel.clone());
+        }
+    }
+    Ok(())
+}
+
+/// When preflight generated scaled static prop variants or active material-slot aliases, verify VBSP
+/// wrote every expected model path and instance count into the compiled BSP's `sprp` lump. Does
+/// nothing when `expected_models` is empty.
 fn check_scaled_static_props(
     bsp: &Path,
     expected_models: &std::collections::BTreeMap<String, usize>,
@@ -220,13 +318,13 @@ fn check_scaled_static_props(
         Ok(b) => b,
         Err(e) => {
             return Some(format!(
-                "Не удалось проверить масштабированные статические модели (prop_static) после сборки геометрии ({e}). Соберите карту снова или откройте журнал сборки (vbsp.log)."
+                "Не удалось проверить подготовленные статические модели (prop_static) после сборки геометрии ({e}). Соберите карту снова или откройте журнал сборки (vbsp.log)."
             ));
         }
     };
     let Some(props) = parsed.static_props() else {
         return Some(
-            "Программа сборки геометрии не записала статические модели (prop_static) в карту: сгенерированные масштабированные варианты потеряны. Откройте журнал сборки (vbsp.log) и соберите карту снова."
+            "Программа сборки геометрии не записала статические модели (prop_static) в карту: подготовленные модели потеряны. Откройте журнал сборки (vbsp.log) и соберите карту снова."
                 .to_string(),
         );
     };
@@ -238,16 +336,22 @@ fn check_scaled_static_props(
         let key = crate::vfs::normalize(model);
         let got = actual.get(&key).copied().unwrap_or(0);
         if got != want {
+            let kind = if key.starts_with("models/rh_slots/") {
+                "модель с заменёнными материалами"
+            } else {
+                "сгенерированную масштабированную модель"
+            };
             return Some(format!(
-                "Программа сборки геометрии не сохранила сгенерированную масштабированную модель «{key}»: ожидалось {want}, в карте оказалось {got}. Откройте журнал сборки (vbsp.log) и соберите карту снова."
+                "Программа сборки геометрии не сохранила {kind} «{key}»: ожидалось {want}, в карте оказалось {got}. Откройте журнал сборки (vbsp.log) и соберите карту снова."
             ));
         }
     }
     None
 }
 
-/// After all packing completes, verify every expected generated scaled companion file is present
-/// in the compiled BSP's pak lump (read-only). Does nothing when `expected_entries` is empty.
+/// After all packing completes, verify every expected generated scaled companion or material-slot
+/// file is present in the compiled BSP's pak lump (read-only). Does nothing when `expected_entries`
+/// is empty.
 fn check_scaled_pak_entries(bsp: &Path, expected_entries: &[String]) -> Option<String> {
     if expected_entries.is_empty() {
         return None;
@@ -256,7 +360,7 @@ fn check_scaled_pak_entries(bsp: &Path, expected_entries: &[String]) -> Option<S
         Ok(n) => n,
         Err(e) => {
             return Some(format!(
-                "Не удалось проверить упакованные файлы масштабированных моделей в карте ({e}). Соберите карту снова."
+                "Не удалось проверить упакованные файлы подготовленных моделей в карте ({e}). Соберите карту снова."
             ));
         }
     };
@@ -270,10 +374,15 @@ fn check_scaled_pak_entries(bsp: &Path, expected_entries: &[String]) -> Option<S
     }
     if let Some(first) = missing.first() {
         let more = missing.len().saturating_sub(1);
-        return Some(if more == 0 {
-            format!("В упаковке карты не хватает файла масштабированной модели «{first}». Соберите карту снова.")
+        let kind = if first.starts_with("models/rh_slots/") || first.starts_with("materials/models/rh_slots/") {
+            "модели с заменёнными материалами"
         } else {
-            format!("В упаковке карты не хватает файла масштабированной модели «{first}» и ещё {more}. Соберите карту снова.")
+            "масштабированной модели"
+        };
+        return Some(if more == 0 {
+            format!("В упаковке карты не хватает файла {kind} «{first}». Соберите карту снова.")
+        } else {
+            format!("В упаковке карты не хватает файла {kind} «{first}» и ещё {more}. Соберите карту снова.")
         });
     }
     None
@@ -2191,16 +2300,19 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             return Err(e);
         }
     }
-    let (slot_files, slot_props, slot_notes) = match slot_copies(world, &work.join(".rh_slots")) {
-        Ok(s) => s,
+    let (copies, slot_files, slot_props, slot_notes) = slot_copies(world);
+    let slot_search_lease = match stage_slot_copies(&setup, &source, work.path(), &copies, &slot_files) {
+        Ok(Some((root, lease))) => {
+            setup.search.push(root);
+            lease
+        }
+        Ok(None) => None,
         Err(e) => {
             close_work(work, &setup.out, &setup.name);
             return Err(e);
         }
     };
-    if !slot_files.is_empty() {
-        setup.search.push(work.join(".rh_slots"));
-    }
+    drop(copies);
     let own = crate::content::pack_files(world);
     let held = crate::content::workshop_held(world);
     let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
@@ -2246,6 +2358,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     s.error = Some(json!({"stage": "vbsp", "ru": format!("Модели с заменёнными материалами не подставились в карту: {e}"), "line": e}));
                     s.exit = Some(1);
                     drop(s);
+                    drop(slot_search_lease);
                     close_work(work, &setup.out, &setup.name);
                     return;
                 }
@@ -2253,6 +2366,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(None) => -1,
                 Ok(Some(_scaled_static_props)) => {
+                    let slot_expect = SlotExpectations::from_files(&slot_files);
                     let mut packed_extra = slot_files;
                     match scale::preflight_scaled_static_props(
                         &st,
@@ -2269,31 +2383,38 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     ) {
                         Ok(None) => -1,
                         Ok(Some(preflight)) => {
-                            let scale::PreflightResult { scaled_static_props, search_lease, expected } = preflight;
-                            setup.scaled_static_props = scaled_static_props;
-                            if let Some(v) = vfs.as_deref() {
-                                match crate::content::glow::write_beside(&base, v) {
-                                    Ok(g) if !g.is_empty() => {
-                                        let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
-                                        st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        crate::wlog!("свечение своих текстур: {e}");
-                                        let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
-                                        let mut s = st.lock().unwrap();
-                                        s.lines.push(line.clone());
-                                        s.note = Some((line, true));
+                            let scale::PreflightResult { scaled_static_props, search_lease, mut expected } = preflight;
+                            if let Err(e) = merge_slot_expectations(&base.with_extension("vmf"), &slot_expect, &packed_extra, &mut expected) {
+                                drop(search_lease);
+                                st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
+                                1
+                            } else {
+                                setup.scaled_static_props = scaled_static_props;
+                                if let Some(v) = vfs.as_deref() {
+                                    match crate::content::glow::write_beside(&base, v) {
+                                        Ok(g) if !g.is_empty() => {
+                                            let names: Vec<String> = g.iter().map(|g| crate::content::material_title(&g.material).unwrap_or_else(|| g.material.clone())).collect();
+                                            st.lock().unwrap().lines.push(format!("Светят вокруг: {}", names.join(", ")));
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            crate::wlog!("свечение своих текстур: {e}");
+                                            let line = format!("Светящиеся текстуры не будут освещать вокруг: {e}");
+                                            let mut s = st.lock().unwrap();
+                                            s.lines.push(line.clone());
+                                            s.note = Some((line, true));
+                                        }
                                     }
                                 }
+                                // removed when dropped, also if the build panics; `search_lease` and
+                                // `slot_search_lease` outlive `stand_in`, `build` (compilers + packing),
+                                // and `drop(view)` before being dropped
+                                let view = stand_in(&st, &mut setup, &work);
+                                let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows, &expected);
+                                drop(view);
+                                drop(search_lease);
+                                code
                             }
-                            // removed when dropped, also if the build panics; `search_lease` outlives `stand_in`,
-                            // `build` (compilers + packing), and `drop(view)` before being dropped
-                            let view = stand_in(&st, &mut setup, &work);
-                            let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows, &expected);
-                            drop(view);
-                            drop(search_lease);
-                            code
                         }
                         Err(e) => {
                             st.lock().unwrap().error = Some(json!({"stage": "vbsp", "ru": e, "line": ""}));
@@ -2306,6 +2427,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     1
                 }
             };
+            drop(slot_search_lease);
             close_work(work, &setup.out, &setup.name);
             let mut s = st.lock().unwrap();
             let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
@@ -2582,7 +2704,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 }
                 if k == 0 && !expected.models.is_empty() {
                     if let Some(ru) = check_scaled_static_props(&base.with_extension("bsp"), &expected.models) {
-                        crate::wlog!("масштабированные модели после vbsp: {ru}");
+                        crate::wlog!("подготовленные модели после vbsp: {ru}");
                         s.error = Some(json!({"stage": stage, "ru": ru, "line": ""}));
                         return 1;
                     }
@@ -2706,7 +2828,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     }
     if !expected.pak_entries.is_empty() {
         if let Some(ru) = check_scaled_pak_entries(&bsp, &expected.pak_entries) {
-            crate::wlog!("упаковка масштабированных моделей: {ru}");
+            crate::wlog!("упаковка подготовленных моделей: {ru}");
             st.lock().unwrap().error = Some(json!({"stage": "pack", "ru": ru, "line": ""}));
             return 1;
         }
@@ -2794,22 +2916,140 @@ fn nav_to_game(published: &Path, target: &Path) -> Value {
     }
 }
 
-/// «Материалы модели»: the copies of the swapped props' models written into `dir` (new, in the work folder, for the
-/// compilers' path), their files for the pak, the props pointed at them for the compilers' copy of the map, and
-/// what could not be swapped.
+/// «Материалы модели»: collects the copies of the swapped props' models without writing them to
+/// disk, their files for staging and pak, the props pointed at them for the compilers' copy of the
+/// map, and what could not be swapped.
 #[allow(clippy::type_complexity)]
-fn slot_copies(world: &World, dir: &Path) -> Result<(Vec<(String, Vec<u8>)>, Vec<(u64, crate::doc::Ent)>, Vec<String>), String> {
-    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else { return Ok(Default::default()) };
-    let ents: Vec<(u64, crate::doc::Ent)> = ed.doc.points().filter(|(_, e)| e.kv.iter().any(|(k, _)| crate::slots::index_of(k).is_some())).map(|(id, e)| (id, e.clone())).collect();
+fn slot_copies(
+    world: &World,
+) -> (
+    Vec<crate::slots::Copy>,
+    Vec<(String, Vec<u8>)>,
+    Vec<(u64, crate::doc::Ent)>,
+    Vec<String>,
+) {
+    let (Some(lib), Some(ed)) = (world.get_resource::<crate::assets::Lib>(), world.get_resource::<Editor>()) else {
+        return Default::default();
+    };
+    let ents: Vec<(u64, crate::doc::Ent)> = ed
+        .doc
+        .points()
+        .filter(|(_, e)| e.kv.iter().any(|(k, _)| crate::slots::index_of(k).is_some()))
+        .map(|(id, e)| (id, e.clone()))
+        .collect();
     if ents.is_empty() {
-        return Ok(Default::default());
+        return Default::default();
     }
     let (copies, props, notes) = crate::slots::for_build(&lib.vfs, &ents);
-    crate::slots::write(dir, &copies)?;
-    for c in &copies {
+    let files: Vec<(String, Vec<u8>)> = copies.iter().flat_map(|c| c.files.iter().cloned()).collect();
+    (copies, files, props, notes)
+}
+
+fn try_fallback_slot_root<FCheck>(
+    work: &Path,
+    fallback: &Path,
+    copies: &[crate::slots::Copy],
+    files: &[(String, Vec<u8>)],
+    temp_err: &str,
+    mut check_paths: FCheck,
+) -> Result<(PathBuf, Option<crate::gameview::Owned>), String>
+where
+    FCheck: FnMut(&Path, &[(String, Vec<u8>)]) -> Result<(), String>,
+{
+    crate::wlog!(
+        "короткая папка моделей с заменёнными материалами не подошла ({temp_err}), пробую {}",
+        fallback.display()
+    );
+    let check_res = match check_paths(fallback, files) {
+        Ok(()) => Ok(()),
+        Err(first_err) if std::fs::symlink_metadata(fallback).is_err() && crate::gameview::plain_dir(work) => {
+            if std::fs::create_dir(fallback).is_ok() {
+                match check_paths(fallback, files) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir(fallback);
+                        Err(e)
+                    }
+                }
+            } else {
+                Err(first_err)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if let Err(work_err) = check_res {
+        crate::wlog!(
+            "не удалось разместить модели с заменёнными материалами ни во временной папке ({temp_err}), ни в рабочей папке ({work_err})"
+        );
+        return Err(format!(
+            "Не удалось подготовить папку для моделей с заменёнными материалами: временная папка не подошла ({temp_err}), а путь в папке сборки недоступен или слишком длинный ({work_err}). Выберите более короткий путь папки сборки в «Настройки сборки» или освободите временную папку системы."
+        ));
+    }
+    if let Err(write_err) = crate::slots::write(fallback, copies) {
+        return Err(format!(
+            "Не удалось записать подготовленные модели с заменёнными материалами в {}: {write_err}",
+            fallback.display()
+        ));
+    }
+    Ok((fallback.to_path_buf(), None))
+}
+
+/// Chooses a compiler-safe search root for generated active material-slot copies and writes their
+/// exact bytes under it via `crate::slots::write`.
+///
+/// When `files` is empty, does nothing and returns `Ok(None)`.
+/// Otherwise prefers a protected short native root; if that fails, falls back to `work/.rh_slots`
+/// only when it passes `check_paths`; if neither is usable, returns a clear error before building.
+fn stage_slot_copies_with<FCreate, FCheck>(
+    work: &Path,
+    copies: &[crate::slots::Copy],
+    files: &[(String, Vec<u8>)],
+    create_short: FCreate,
+    check_paths: FCheck,
+) -> Result<Option<(PathBuf, Option<crate::gameview::Owned>)>, String>
+where
+    FCreate: FnOnce(&[(String, Vec<u8>)]) -> Result<crate::gameview::Owned, String>,
+    FCheck: FnMut(&Path, &[(String, Vec<u8>)]) -> Result<(), String>,
+{
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let fallback = work.join(".rh_slots");
+    let (chosen_root, lease) = match create_short(files) {
+        Ok(owned) => {
+            let root = owned.path().to_path_buf();
+            match crate::slots::write(&root, copies) {
+                Ok(()) => (root, Some(owned)),
+                Err(write_err) => {
+                    drop(owned);
+                    try_fallback_slot_root(work, &fallback, copies, files, &write_err, check_paths)?
+                }
+            }
+        }
+        Err(temp_err) => {
+            try_fallback_slot_root(work, &fallback, copies, files, &temp_err, check_paths)?
+        }
+    };
+    for c in copies {
         crate::wlog!("материалы модели: {} → {}", c.src, c.model);
     }
-    Ok((copies.into_iter().flat_map(|c| c.files).collect(), props, notes))
+    Ok(Some((chosen_root, lease)))
+}
+
+fn stage_slot_copies(
+    setup: &Setup,
+    source: &Path,
+    work: &Path,
+    copies: &[crate::slots::Copy],
+    files: &[(String, Vec<u8>)],
+) -> Result<Option<(PathBuf, Option<crate::gameview::Owned>)>, String> {
+    stage_slot_copies_with(
+        work,
+        copies,
+        files,
+        |f| scale::create_short_slot_search_dir(setup, source, work, f),
+        scale::check_slot_search_file_paths,
+    )
 }
 
 /// vbsp and vrad read static props from disk, and a model of a workshop or addons .gma is not on disk: the map's
@@ -4697,5 +4937,165 @@ mod tests {
         for p in [ok_bsp, short_bsp, zero_bsp, no_sprp] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn slot_staging_prefers_short_root_falls_back_to_work_and_errors_when_neither_usable() {
+        let root = std::env::temp_dir().join(format!("pb_slot_stage_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("work");
+        let short_parent = root.join("short");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&short_parent).unwrap();
+
+        let files = vec![
+            ("models/rh_slots/crate_0123456789ab.mdl".to_string(), b"IDST_SLOT_MDL".to_vec()),
+            ("models/rh_slots/crate_0123456789ab.vvd".to_string(), b"IDSV_SLOT_VVD".to_vec()),
+            (
+                "materials/models/rh_slots/crate_0123456789ab/wood.vmt".to_string(),
+                b"\"VertexLitGeneric\" { \"$basetexture\" \"brick/a\" }\n".to_vec(),
+            ),
+        ];
+        let copies = vec![crate::slots::Copy {
+            model: "models/rh_slots/crate_0123456789ab.mdl".to_string(),
+            src: "models/props/crate.mdl".to_string(),
+            files: files.clone(),
+        }];
+
+        // 1. Ordinary map without generated slot files: no side effects, no helpers called.
+        let none = stage_slot_copies_with(
+            &work,
+            &[],
+            &[],
+            |_| panic!("short root must not be created for empty slot files"),
+            |_, _| panic!("fallback check must not run for empty slot files"),
+        )
+        .unwrap();
+        assert!(none.is_none());
+        assert!(!work.join(".rh_slots").exists());
+
+        // 2. Non-empty slot files: prefers short native Owned root, leaves work/.rh_slots untouched,
+        //    writes exact bytes, and removes short dir when Owned lease is dropped.
+        let (chosen, lease) = stage_slot_copies_with(
+            &work,
+            &copies,
+            &files,
+            |_| crate::gameview::Owned::create(&short_parent, "sl0", ".rh_sl_mark").map_err(|e| e.to_string()),
+            |_, _| panic!("fallback check must not run when short root succeeds"),
+        )
+        .unwrap()
+        .expect("non-empty slot files must stage");
+        let lease = lease.expect("short root must return active Owned lease");
+        assert_eq!(chosen, lease.path());
+        assert!(!work.join(".rh_slots").exists(), "old long root must not be written when short root succeeds");
+        for (rel, want) in &files {
+            assert_eq!(std::fs::read(chosen.join(rel)).unwrap(), *want);
+        }
+        drop(lease);
+        assert!(!chosen.exists(), "short root must be cleaned up when Owned lease drops");
+
+        // 3. Temporary root fails, work/.rh_slots passes check: falls back to work/.rh_slots.
+        let mut checked_fallback = false;
+        let (fb_root, fb_lease) = stage_slot_copies_with(
+            &work,
+            &copies,
+            &files,
+            |_| Err("слишком длинный TMP".into()),
+            |r, f| {
+                assert_eq!(r, work.join(".rh_slots"));
+                assert_eq!(f.len(), files.len());
+                checked_fallback = true;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("fallback must stage when work/.rh_slots passes");
+        assert!(checked_fallback);
+        assert!(fb_lease.is_none());
+        assert_eq!(fb_root, work.join(".rh_slots"));
+        for (rel, want) in &files {
+            assert_eq!(std::fs::read(fb_root.join(rel)).unwrap(), *want);
+        }
+        let _ = std::fs::remove_dir_all(&fb_root);
+
+        // 4. Neither temporary root nor work/.rh_slots usable: clear error before building, nothing written.
+        let err = stage_slot_copies_with(
+            &work,
+            &copies,
+            &files,
+            |_| Err("TMP недоступна".into()),
+            |_, _| Err("слишком длинный путь файла".into()),
+        )
+        .err()
+        .expect("staging must fail when neither root is usable");
+        assert!(err.contains("TMP недоступна") && err.contains("слишком длинный путь файла"), "{err}");
+        assert!(!work.join(".rh_slots").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slot_static_prop_expectations_merge_with_scaled_and_ignore_unrelated_models() {
+        let root = std::env::temp_dir().join(format!("pb_slot_expect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let alias_a = "models/rh_slots/crate_aaaaaaaaaaaa.mdl";
+        let alias_b = "models/rh_slots/door_bbbbbbbbbbbb.mdl";
+        let scaled_v = "models/rh_scaled/crate_111111111111.mdl";
+        let unrelated_slot = "models/rh_slots/preexisting_cccccccccccc.mdl";
+
+        let slot_files = vec![
+            (alias_a.to_string(), b"MDL_A".to_vec()),
+            ("models/rh_slots/crate_aaaaaaaaaaaa.vvd".to_string(), b"VVD_A".to_vec()),
+            ("materials/models/rh_slots/crate_aaaaaaaaaaaa/mat.vmt".to_string(), b"VMT_A".to_vec()),
+            (alias_b.to_string(), b"MDL_B".to_vec()),
+            ("materials/models/rh_slots/door_bbbbbbbbbbbb/mat.vmt".to_string(), b"VMT_B".to_vec()),
+        ];
+        let slot_expect = SlotExpectations::from_files(&slot_files);
+
+        // Staged VMF after mutations:
+        // - 2 prop_static still referencing alias_a (one mixed case + backslashes)
+        // - 1 prop_static mutated to scaled_v (must NOT be counted as alias_a)
+        // - 1 prop_dynamic referencing alias_b (non-prop_static must NOT be counted in sprp)
+        // - 1 prop_static referencing unrelated_slot (not in generated bundle, must NOT be checked)
+        // - 1 prop_static with editor subblock mentioning alias_b (nested block must be ignored)
+        let staged_vmf = root.join("staged.vmf");
+        let vmf = format!(
+            "world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}}\n\
+             entity\n{{\n\t\"id\" \"2\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{alias_a}\"\n}}\n\
+             entity\n{{\n\t\"id\" \"3\"\n\t\"classname\" \"PROP_STATIC\"\n\t\"model\" \"MODELS\\\\rh_slots\\\\CRATE_AAAAAAAAAAAA.mdl\"\n}}\n\
+             entity\n{{\n\t\"id\" \"4\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{scaled_v}\"\n\t\"uniformscale\" \"1\"\n}}\n\
+             entity\n{{\n\t\"id\" \"5\"\n\t\"classname\" \"prop_dynamic\"\n\t\"model\" \"{alias_b}\"\n}}\n\
+             entity\n{{\n\t\"id\" \"6\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"{unrelated_slot}\"\n}}\n\
+             entity\n{{\n\t\"id\" \"7\"\n\t\"classname\" \"prop_static\"\n\t\"model\" \"models/props/other.mdl\"\n\teditor\n\t{{\n\t\t\"model\" \"{alias_b}\"\n\t}}\n}}\n"
+        );
+        std::fs::write(&staged_vmf, vmf).unwrap();
+
+        let mut packed_extra = slot_files.clone();
+        packed_extra.push((scaled_v.to_string(), b"SCALED_MDL".to_vec()));
+
+        let mut expected = scale::ScaledExpectations::default();
+        expected.models.insert(scaled_v.to_string(), 1);
+        expected.pak_entries.push(scaled_v.to_string());
+
+        merge_slot_expectations(&staged_vmf, &slot_expect, &packed_extra, &mut expected).unwrap();
+
+        assert_eq!(expected.models.len(), 2, "{:?}", expected.models);
+        assert_eq!(expected.models.get(alias_a), Some(&2));
+        assert_eq!(expected.models.get(scaled_v), Some(&1));
+        assert!(!expected.models.contains_key(alias_b), "prop_dynamic must not enter sprp gate");
+        assert!(!expected.models.contains_key(unrelated_slot), "unrelated model must not enter sprp gate");
+        assert!(expected.pak_entries.contains(&scaled_v.to_string()));
+        for (rel, _) in &slot_files {
+            assert!(expected.pak_entries.contains(rel), "missing slot pak expectation {rel}");
+        }
+
+        // Empty slot expectations leave expected untouched and do not read any file.
+        let mut plain_expected = scale::ScaledExpectations::default();
+        merge_slot_expectations(Path::new("no_such_staged.vmf"), &SlotExpectations::default(), &[], &mut plain_expected).unwrap();
+        assert!(plain_expected.models.is_empty() && plain_expected.pak_entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

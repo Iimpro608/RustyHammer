@@ -1367,6 +1367,21 @@ pub fn fgd_card(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u
 
 // ------------------------------------------------------------------------------------------ model kind
 
+fn still_kind_desc(native_static: bool) -> &'static str {
+    if native_static {
+        "Стоит намертво, может запекать тень в карту. Дешевле всего для игры."
+    } else {
+        "Стоит на месте и не падает, в обычном Sandbox не берётся физганом. Тень не запекается в карту, но может появляться в игре в зависимости от света и настроек."
+    }
+}
+
+fn still_fallback_pose_note(e: &Ent, info: &crate::scene::ModelInfo) -> Option<&'static str> {
+    (things::model_kind_now(e) == 0
+        && things::is_still_override(e)
+        && info.pose_preview == crate::model::PosePreview::Fallback)
+        .then_some("В редакторе показана исходная поза модели, а в игре она может встать в позу своей анимации по умолчанию; если в файле модели включено автопроигрывание, модель может двигаться.")
+}
+
 /// How a model behaves in the game: three choices, each refused when the model or entity cannot do it.
 pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, m: &str, info: &crate::scene::ModelInfo) {
     let class = e.class().to_ascii_lowercase();
@@ -1381,11 +1396,7 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
     } else {
         conflict.map(things::StillConflict::reason)
     };
-    let still_desc = if native_static {
-        "Стоит намертво, тень запечена в карту. Дешевле всего для игры."
-    } else {
-        "Стоит на месте, не падает и сам не проигрывает анимацию."
-    };
+    let still_desc = still_kind_desc(native_static);
     let no_phys = (phy == Some(false)).then_some("У модели нет формы для столкновений: в игре её не сдвинуть");
     let rows: [(&str, &str, Option<&str>); 3] = [
         ("Неподвижная", still_desc, no_static),
@@ -1437,12 +1448,8 @@ pub fn model_kind(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: 
     } else if phy == Some(false) {
         ui.label(egui::RichText::new("У модели нет формы для столкновений: сквозь неё можно пройти.").size(12.0).color(WARN));
     }
-    if now == 0 && things::is_still_override(e) && info.pose_preview == crate::model::PosePreview::Fallback {
-        ui.label(
-            egui::RichText::new("В редакторе показана исходная поза модели, а в игре она может встать в начальный кадр первой анимации (без движения).")
-                .size(12.0)
-                .color(WARN),
-        );
+    if let Some(note) = still_fallback_pose_note(e, info) {
+        ui.label(egui::RichText::new(note).size(12.0).color(WARN));
     }
     if things::has_nondefault_bodygroup(e) {
         ui.label(
@@ -1597,5 +1604,67 @@ pub fn refresh(world: &mut World) {
             let base = m.strip_suffix(".mdl").unwrap_or(&m);
             u.thing.phy.insert(m.clone(), vfs.exists(&format!("{base}.phy")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_model_info(pose_preview: crate::model::PosePreview) -> crate::scene::ModelInfo {
+        crate::scene::ModelInfo {
+            ok: true,
+            static_prop: false,
+            physics_only: false,
+            pose_preview,
+            skins: 1,
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            rest_lift: 0.0,
+            tris: 12,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        }
+    }
+
+    #[test]
+    fn still_kind_copy_explains_sandbox_physgun_shadow_and_autoplay_honestly() {
+        let native = still_kind_desc(true);
+        assert!(native.contains("может запекать тень в карту"), "{native}");
+        assert!(!native.contains("тень запечена в карту"), "{native}");
+
+        let fallback = still_kind_desc(false);
+        assert!(fallback.contains("Sandbox"), "{fallback}");
+        assert!(fallback.contains("не берётся физганом"), "{fallback}");
+        assert!(fallback.contains("не запекается в карту"), "{fallback}");
+        assert!(fallback.contains("света и настроек"), "{fallback}");
+        assert!(!fallback.contains("не проигрывает анимацию"), "{fallback}");
+        assert!(!fallback.contains("без движения"), "{fallback}");
+
+        let marked = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/flag.mdl".into()),
+                (things::STILL_KEY.into(), "1".into()),
+            ],
+            subs: String::new(),
+        };
+        let note = still_fallback_pose_note(&marked, &test_model_info(crate::model::PosePreview::Fallback))
+            .expect("fallback pose preview on active still override shows note");
+        assert!(note.contains("автопроигрывание"), "{note}");
+        assert!(!note.contains("без движения"), "{note}");
+
+        assert_eq!(still_fallback_pose_note(&marked, &test_model_info(crate::model::PosePreview::Matched)), None);
+        let ordinary = Ent {
+            kv: vec![
+                ("classname".into(), "prop_dynamic_override".into()),
+                ("model".into(), "models/props/flag.mdl".into()),
+            ],
+            subs: String::new(),
+        };
+        assert_eq!(still_fallback_pose_note(&ordinary, &test_model_info(crate::model::PosePreview::Fallback)), None);
     }
 }

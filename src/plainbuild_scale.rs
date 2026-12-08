@@ -193,6 +193,44 @@ impl<'a> FrozenSource<'a> {
         }
     }
 
+    fn stage_slot_bytes(&mut self, files: &'a [(String, Vec<u8>)]) -> Result<(), String> {
+        const SLOTS_MATS_PREFIX: &str = "materials/models/rh_slots/";
+        for (rel, bytes) in files {
+            let key = normalize(rel);
+            if !key.starts_with(SLOTS_PREFIX) && !key.starts_with(SLOTS_MATS_PREFIX) {
+                continue;
+            }
+            if key != *rel
+                || !safe_rel(&key)
+                || Path::new(&key)
+                    .components()
+                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            {
+                return Err(format!("недопустимый путь сгенерированного файла слота {rel}"));
+            }
+            if bytes.is_empty() {
+                return Err(format!("пустой сгенерированный файл слота {key}"));
+            }
+            match self.own.get(&key) {
+                Some(Ok(existing)) if *existing == bytes.as_slice() => {}
+                Some(Ok(_)) => {
+                    return Err(format!(
+                        "конфликт сгенерированного файла слота {key} с уже существующим файлом контента"
+                    ));
+                }
+                Some(Err(e)) => {
+                    return Err(format!(
+                        "конфликт сгенерированного файла слота {key} с нечитаемым файлом контента: {e}"
+                    ));
+                }
+                None => {
+                    self.own.insert(key, Ok(bytes.as_slice()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn exists(&self, rel: &str) -> bool {
         let key = normalize(rel);
         if let Some(r) = self.own.get(&key) {
@@ -1287,6 +1325,64 @@ fn create_scaled_search_dir(
     Err("не удалось создать временную папку моделей".into())
 }
 
+pub(super) fn create_short_slot_search_dir(
+    setup: &super::Setup,
+    source: &Path,
+    work: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<crate::gameview::Owned, String> {
+    let forbidden = forbidden_temp_roots(setup, source, work);
+    let lease = create_scaled_search_dir(&std::env::temp_dir(), &forbidden)?;
+    check_slot_search_file_paths(lease.path(), files)?;
+    Ok(lease)
+}
+
+pub(super) fn check_slot_search_file_paths(
+    root: &Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<(), String> {
+    const SLOTS_MATS_PREFIX: &str = "materials/models/rh_slots/";
+    check_search_root_path(root)?;
+    for (rel, _) in files {
+        let allowed = rel.starts_with(SLOTS_PREFIX) || rel.starts_with(SLOTS_MATS_PREFIX);
+        if !allowed
+            || normalize(rel) != *rel
+            || !safe_rel(rel)
+            || Path::new(rel)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("недопустимый путь сгенерированного файла слота {rel}"));
+        }
+        let mut cur = root.to_path_buf();
+        let mut parts = rel.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if part.is_empty() {
+                return Err(format!("недопустимый путь сгенерированного файла слота {rel}"));
+            }
+            cur.push(part);
+            if parts.peek().is_some()
+                && (cur.to_str().is_none() || native_path_len(&cur) > LEGACY_WIN_MAX_DIR_PATH)
+            {
+                return Err(
+                    "путь к папке моделей слотов нельзя использовать — он слишком длинный для компилятора карты"
+                        .into(),
+                );
+            }
+        }
+        if !super::within(&cur, root) || is_verbatim_path(&cur) || cur.to_str().is_none() {
+            return Err(format!("недопустимый путь сгенерированного файла слота {rel}"));
+        }
+        if native_path_len(&cur) > LEGACY_WIN_MAX_FILE_PATH {
+            return Err(
+                "путь к файлу модели слотов нельзя использовать — он слишком длинный для компилятора карты"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_variant_companions(
     norm_out: &str,
     files: Vec<(String, Vec<u8>)>,
@@ -1484,6 +1580,7 @@ where
         .collect();
 
     let mut frozen = FrozenSource::new(vfs, own);
+    frozen.stage_slot_bytes(packed_extra.as_slice())?;
     let mut packed_keys: BTreeSet<String> = packed_extra
         .iter()
         .map(|(rel, _)| normalize(rel))
@@ -1505,14 +1602,22 @@ where
         let pct = fmt_pct(cand.scale);
 
         if slot_retargeted_ids.contains(&cand.id) {
-            push_note(
-                st,
-                format!(
-                    "Модель «{}» ({pct}%): у моделей с заменёнными материалами коллизия не пересобирается — в игре останутся исходные размеры коллизии.",
-                    cand.model
-                ),
-            );
-            continue;
+            let complete_slot_bundle = norm_model.starts_with(SLOTS_PREFIX)
+                && norm_model.strip_suffix(".mdl").is_some_and(|stem| {
+                    [".mdl", ".vvd", ".dx90.vtx", ".phy"]
+                        .iter()
+                        .all(|ext| packed_keys.contains(&format!("{stem}{ext}")))
+                });
+            if !complete_slot_bundle {
+                push_note(
+                    st,
+                    format!(
+                        "Модель «{}» ({pct}%): у моделей с заменёнными материалами коллизия не пересобирается — в игре останутся исходные размеры коллизии.",
+                        cand.model
+                    ),
+                );
+                continue;
+            }
         }
         if let Some(skin) = ent.get("skin").map(str::trim).filter(|s| !s.is_empty()) {
             if skin != "0" {
@@ -1708,6 +1813,7 @@ where
     let search_lease =
         search_lease.expect("non-empty scaled prop mutations require an active search lease");
     setup.search.push(search_lease.path().to_path_buf());
+    drop(frozen);
     packed_extra.extend(staged_pak);
     st.lock().unwrap().lines.push(format!(
         "Собрана масштабированная коллизия статических моделей: вариантов {new_variants_built}, экземпляров {mutated_count}"

@@ -18,7 +18,7 @@ pub mod windows;
 pub mod colors;
 pub mod workshop;
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::Instant;
@@ -837,6 +837,59 @@ pub fn workshop_report() -> workshop::Report {
 /// Keeps the counts fresh while a window that shows them is open.
 pub fn watch() {
     shared().watched = Some(Instant::now());
+}
+
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let norm = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = p.to_string_lossy().replace('\\', "/");
+        #[cfg(windows)]
+        let s = s.trim_start_matches("//?/").to_ascii_lowercase();
+        s.trim_end_matches('/').to_string()
+    };
+    norm(a) == norm(b)
+}
+
+/// Lightweight snapshot of the active project's own `Kind::Material` entries for the material picker.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectMaterials {
+    pub root: Option<PathBuf>,
+    pub rev: u64,
+    /// Normalized material name -> (project rel path, advisory usage count).
+    pub by_name: HashMap<String, (String, usize)>,
+}
+
+/// Snapshots eligible local project `Kind::Material` entries once per frame without cloning full usage maps.
+pub fn project_materials_snapshot(vfs: &Vfs, expected_root: Option<&Path>) -> ProjectMaterials {
+    let Some(vfs_root) = vfs.project_root() else {
+        return ProjectMaterials::default();
+    };
+    if let Some(exp) = expected_root {
+        if !same_path(&vfs_root, exp) {
+            return ProjectMaterials::default();
+        }
+    }
+    let s = shared();
+    let Some(shared_root) = s.root.as_ref() else {
+        return ProjectMaterials::default();
+    };
+    if !same_path(&vfs_root, shared_root) {
+        return ProjectMaterials::default();
+    }
+    let mut by_name = HashMap::new();
+    for e in &s.entries {
+        if e.kind == Kind::Material && vfs.is_project(&e.rel) {
+            let used = match s.usage.used.get(&e.rel) {
+                Some(ids) => ids.len().max(1),
+                None => 0,
+            };
+            by_name.insert(e.name.clone(), (e.rel.clone(), used));
+        }
+    }
+    ProjectMaterials { root: Some(vfs_root), rev: s.rev, by_name }
 }
 
 /// «свои ресурсы: N файлов, M МБ» for the build dialog; nothing when the map uses none.
@@ -1840,6 +1893,7 @@ fn share_plan(world: &mut World, whole_mine: bool) -> Result<(share::Plan, Vec<S
         let Some(p) = all.iter().find(|p| &p.id == id) else { continue };
         let mut m = p.m.clone();
         m.on = true;
+        m.archived.clear();
         let partial = p.id == library::MINE && !whole_mine;
         let files: Vec<(String, PathBuf)> = if partial {
             let used = u.pack_files.get(id).cloned().unwrap_or_default();
@@ -2426,7 +2480,16 @@ pub enum AssetsReq {
         id: Option<u64>,
     },
     /// Takes a resource the map does not use out of the folder.
-    Remove { rel: String },
+    Remove {
+        rel: String,
+        #[serde(default)]
+        root: Option<PathBuf>,
+    },
+    /// Hides or restores a personal «Мои текстуры» material in the picker catalogue without deleting files.
+    ArchiveMine {
+        material: String,
+        archived: bool,
+    },
     /// Explorer at the folder or at one resource.
     Reveal {
         #[serde(default)]
@@ -2621,12 +2684,31 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             drop(s);
             Ok(state_json())
         }
-        AssetsReq::Remove { rel } => {
+        AssetsReq::Remove { rel, root: expected_root } => {
+            let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("Сначала откройте карту")?;
+            let vfs_root = vfs.project_root().ok_or("нет папки ресурсов")?;
+            if let Some(proj_dir) = world.get_resource::<ProjectState>().and_then(|p| p.cur.as_ref()).map(|l| l.content_dir()) {
+                if !same_path(&vfs_root, &proj_dir) {
+                    return Err("проект изменился — удаление отменено".into());
+                }
+            }
+            if let Some(want) = expected_root.as_deref() {
+                if !same_path(&vfs_root, want) {
+                    return Err("проект изменился — удаление отменено".into());
+                }
+            }
+            if !vfs.is_project(&rel) {
+                return Err("такого ресурса в папке проекта нет".into());
+            }
             refresh_usage(world, true);
             let (root, e, used) = {
                 let s = shared();
+                let root = s.root.clone().ok_or("нет папки ресурсов")?;
+                if !same_path(&vfs_root, &root) {
+                    return Err("проект изменился — удаление отменено".into());
+                }
                 let e = s.entries.iter().find(|e| e.rel == rel).cloned().ok_or("такого ресурса в папке нет")?;
-                (s.root.clone().ok_or("нет папки ресурсов")?, e, s.usage.used.contains_key(&rel))
+                (root, e, s.usage.used.contains_key(&rel))
             };
             if used {
                 return Err("Этот ресурс стоит на карте — сначала уберите его оттуда".into());
@@ -2634,12 +2716,50 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             let entries = shared().entries.clone();
             let extra_roots: Vec<PathBuf> = library::packs().into_iter().map(|p| p.dir).collect();
             let keep = keep_on_remove(&root, &extra_roots, &entries, &e);
+            let mut removed_vtfs = Vec::new();
             for f in e.files.iter().filter(|f| !keep.contains(*f)) {
                 let p = root.join(f);
                 std::fs::remove_file(&p).map_err(|er| format!("{}: {er}", p.display()))?;
+                if f.ends_with(".vtf") {
+                    removed_vtfs.push(f.clone());
+                }
             }
             rescan(world);
+            if e.kind == Kind::Material {
+                if !removed_vtfs.is_empty() {
+                    if let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() {
+                        lib.invalidate_tex_files(&removed_vtfs);
+                    }
+                }
+                let still_in_vfs = vfs.exists(&e.rel);
+                if still_in_vfs {
+                    redraw_material(world, &e.name);
+                }
+                crate::faces::on_material_removed(world, &e.name, still_in_vfs);
+            }
             Ok(state_json())
+        }
+        AssetsReq::ArchiveMine { material, archived } => {
+            let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("Сначала откройте карту")?;
+            let m = library::mine_material_key(&material).ok_or("некорректное имя материала")?;
+            let rel = format!("materials/{m}.vmt");
+            if vfs.library_pack(&rel).as_ref().map(|(id, _)| id.as_str()) != Some(library::MINE) {
+                return Err("убрать из каталога можно только материал из «Моих текстур»".into());
+            }
+            let changed = library::set_mine_archived(&m, archived)?;
+            if archived {
+                crate::faces::on_material_archived(world, &m);
+            }
+            if changed {
+                if let Some(mut a) = world.get_resource_mut::<Actions>() {
+                    a.last_ui = Some(if archived {
+                        "Материал убран из каталога — на картах ничего не изменится".into()
+                    } else {
+                        "Материал возвращён в каталог".into()
+                    });
+                }
+            }
+            Ok(json!({"material": m, "archived": archived, "changed": changed}))
         }
         AssetsReq::Reveal { rel } => {
             let root = shared().root.clone().ok_or("нет папки ресурсов")?;
@@ -3370,5 +3490,156 @@ mod tests {
         assert!(crate::content::import::make_held(&dir, &j).is_err());
         assert_eq!(std::fs::read(dir.join("sources/mytex_t/wall_2.set/normal.png")).unwrap(), b"kept set normal");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn assets_req_serde_accepts_archive_mine_and_remove_with_optional_root() {
+        let r1: AssetsReq = serde_json::from_str(r#"{"op":"remove","rel":"materials/own/a.vmt"}"#).unwrap();
+        assert!(matches!(r1, AssetsReq::Remove { ref rel, root: None } if rel == "materials/own/a.vmt"));
+        let r2: AssetsReq = serde_json::from_str(r#"{"op":"remove","rel":"materials/own/a.vmt","root":"proj/content"}"#).unwrap();
+        assert!(matches!(r2, AssetsReq::Remove { ref rel, root: Some(ref p) } if rel == "materials/own/a.vmt" && p == Path::new("proj/content")));
+        let a: AssetsReq = serde_json::from_str(r#"{"op":"archive_mine","material":"mytex_1/wall","archived":true}"#).unwrap();
+        assert!(matches!(a, AssetsReq::ArchiveMine { ref material, archived: true } if material == "mytex_1/wall"));
+        assert!(crate::collab::client::unshared_action(&crate::actions::Action::Assets(r1)).is_none());
+        assert!(crate::collab::client::unshared_action(&crate::actions::Action::Assets(a)).is_none());
+    }
+
+    #[test]
+    fn archive_mine_and_remove_backend_guards_persistence_and_usage() {
+        let d = std::env::temp_dir().join(format!("rh_content_mat_remove_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let lib_dir = d.join("lib");
+        let stock_dir = d.join("stock");
+        let proj_a = d.join("proj_a");
+        let proj_b = d.join("proj_b");
+        std::fs::create_dir_all(stock_dir.join("materials/stock")).unwrap();
+        std::fs::create_dir_all(proj_a.join("materials/own")).unwrap();
+        std::fs::create_dir_all(proj_b.join("materials/own")).unwrap();
+        let _guard = library::test_hold_root(lib_dir.clone());
+
+        let (mine, folder) = library::ensure_mine().unwrap();
+        let mine_used = format!("{folder}/brick_used");
+        let mine_shadowed = format!("{folder}/shadowed");
+        let write = |p: PathBuf, text: &str| {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, text).unwrap();
+        };
+        write(mine.dir.join(format!("materials/{mine_used}.vmt")), "\"LightmappedGeneric\" { \"$basetexture\" \"x\" }");
+        write(mine.dir.join(format!("materials/{mine_used}.vtf")), "mine_vtf");
+        write(mine.dir.join(format!("materials/{mine_shadowed}.vmt")), "\"LightmappedGeneric\" {}");
+        library::set_texture(library::MINE, &mine_used, library::TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+        library::set_texture(library::MINE, &mine_shadowed, library::TexNote { title: "Перекрыт".into(), ..Default::default() }).unwrap();
+
+        // Connected peer pack material must never be archivable.
+        let peer_dir = lib_dir.join("peer_pack");
+        write(peer_dir.join("materials/peer/tile.vmt"), "\"LightmappedGeneric\" {}");
+        let peer_m = library::Manifest { name: "Набор".into(), uid: "peer0001".into(), on: true, ..Default::default() };
+        std::fs::write(peer_dir.join(library::MANIFEST), serde_json::to_string_pretty(&peer_m).unwrap()).unwrap();
+        library::reload();
+
+        // Stock material, project unused material, project material used on a model slot, and project override of MINE id.
+        write(stock_dir.join("materials/stock/wall.vmt"), "\"LightmappedGeneric\" {}");
+        write(proj_a.join("materials/own/unused.vmt"), "\"LightmappedGeneric\" { \"$basetexture\" \"own/unused\" }");
+        write(proj_a.join("materials/own/unused.vtf"), "unused_vtf");
+        write(proj_a.join("materials/own/used_slot.vmt"), "\"LightmappedGeneric\" {}");
+        write(proj_a.join(format!("materials/{mine_shadowed}.vmt")), "\"LightmappedGeneric\" {}");
+
+        let vfs = std::sync::Arc::new(Vfs::build(&[crate::vfs::Source::Folder(stock_dir.clone())]));
+        vfs.set_project(Some(proj_a.clone()));
+        vfs.set_library(library::mounted());
+
+        let vmf = format!(
+            "versioninfo\n{{\n}}\nworld\n{{\n\"id\" \"1\"\n\"classname\" \"worldspawn\"\nsolid\n{{\n\"id\" \"5\"\nside\n{{\n\"id\" \"6\"\n\"plane\" \"(0 64 64) (128 64 64) (128 0 64)\"\n\"material\" \"{mine_used}\"\n\"uaxis\" \"[1 0 0 0] 0.25\"\n\"vaxis\" \"[0 -1 0 0] 0.25\"\n}}\n}}\n}}\nentity\n{{\n\"id\" \"10\"\n\"classname\" \"prop_static\"\n\"model\" \"models/props/crate.mdl\"\n\"rh_mat0\" \"models/props/crate>own/used_slot\"\n}}\n"
+        );
+        let doc = crate::doc::Doc::from_text(d.join("t.vmf"), vmf).unwrap();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mats = Assets::<crate::render::WfMaterial>::default();
+        let lib = crate::assets::Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats);
+        world.insert_resource(images);
+        world.insert_resource(meshes);
+        world.insert_resource(mats);
+        world.insert_resource(lib);
+        world.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 1,
+            saved_revision: 1,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        world.insert_resource(crate::ui::UiState::new_for_test());
+        world.init_resource::<crate::paint::Palette>();
+        world.init_resource::<crate::faces::FaceUi>();
+        world.init_resource::<crate::faces::FaceSel>();
+        world.init_resource::<crate::faces::FaceView>();
+        world.insert_resource(Actions::new(std::time::Duration::ZERO));
+
+        {
+            let mut s = shared();
+            s.root = Some(proj_a.clone());
+            s.entries = group(&vfs.project_files());
+            s.usage.key = None;
+        }
+        {
+            let mut f = world.resource_mut::<crate::faces::FaceUi>();
+            f.picked = Some(mine_used.clone());
+            f.replace_to = Some(mine_used.clone());
+        }
+        world.resource_mut::<crate::faces::FaceSel>().paint = Some(mine_used.clone());
+        world.resource_mut::<crate::ui::UiState>().block_material = mine_used.clone();
+
+        // Archiving a MINE texture that is used on the current map succeeds, cleans picker state, and keeps files & packing intact.
+        execute(&mut world, AssetsReq::ArchiveMine { material: mine_used.clone(), archived: true }).unwrap();
+        assert!(library::mine_catalog().archived.contains(&mine_used));
+        assert!(mine.dir.join(format!("materials/{mine_used}.vmt")).is_file());
+        assert!(mine.dir.join(format!("materials/{mine_used}.vtf")).is_file());
+        assert!(vfs.exists(&format!("materials/{mine_used}.vmt")));
+        assert!(world.resource::<crate::faces::FaceUi>().picked.is_none());
+        assert!(world.resource::<crate::faces::FaceUi>().replace_to.is_none());
+        assert!(world.resource::<crate::faces::FaceSel>().paint.is_none());
+        assert_eq!(world.resource::<crate::ui::UiState>().block_material, crate::brushes::BOX_MATERIAL);
+        assert!(world.resource::<Editor>().doc.solid(5).is_some_and(|s| s.contains(&mine_used)));
+        let u = usage(&vfs, &refs(&world.resource::<Editor>().doc), &shared().entries);
+        assert!(u.pack_files.get(library::MINE).is_some_and(|fs| fs.contains(&format!("materials/{mine_used}.vmt"))), "archived MINE texture still packs for maps");
+
+        // ArchiveMine refuses stock, connected peer pack, project material, and project-shadowed MINE id.
+        assert!(execute(&mut world, AssetsReq::ArchiveMine { material: "stock/wall".into(), archived: true }).is_err());
+        assert!(execute(&mut world, AssetsReq::ArchiveMine { material: "peer/tile".into(), archived: true }).is_err());
+        assert!(execute(&mut world, AssetsReq::ArchiveMine { material: "own/unused".into(), archived: true }).is_err());
+        assert!(execute(&mut world, AssetsReq::ArchiveMine { material: mine_shadowed.clone(), archived: true }).is_err());
+
+        // Project Remove refuses model-slot-used material and mismatched project root, then removes unused project material.
+        assert!(execute(&mut world, AssetsReq::Remove { rel: "materials/own/used_slot.vmt".into(), root: Some(proj_a.clone()) }).is_err());
+        assert!(proj_a.join("materials/own/used_slot.vmt").is_file());
+        assert!(execute(&mut world, AssetsReq::Remove { rel: "materials/own/unused.vmt".into(), root: Some(proj_b.clone()) }).is_err());
+        assert!(proj_a.join("materials/own/unused.vmt").is_file());
+
+        world.resource_mut::<crate::faces::FaceUi>().picked = Some("own/unused".into());
+        world.resource_mut::<crate::faces::FaceSel>().paint = Some("own/unused".into());
+        execute(&mut world, AssetsReq::Remove { rel: "materials/own/unused.vmt".into(), root: Some(proj_a.clone()) }).unwrap();
+        assert!(!proj_a.join("materials/own/unused.vmt").exists());
+        assert!(!proj_a.join("materials/own/unused.vtf").exists());
+        assert!(world.resource::<crate::faces::FaceUi>().picked.is_none());
+        assert!(world.resource::<crate::faces::FaceSel>().paint.is_none());
+
+        {
+            let mut s = shared();
+            s.root = None;
+            s.entries.clear();
+            s.usage.key = None;
+        }
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

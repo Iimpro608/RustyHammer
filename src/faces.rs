@@ -3,6 +3,7 @@
 //! Every change rewrites only the side keys it touches (material, uaxis, vaxis, rotation).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
 use bevy::prelude::*;
@@ -543,7 +544,26 @@ pub fn op(world: &mut World, r: FaceReq) -> ActionResult {
             // on with a material, on with the faces' own material or the last one used, or off
             let want = r.on.unwrap_or(true);
             let m = if want {
-                let m = r.material.clone().map(|m| crate::vfs::normalize(&m)).or_else(|| world.resource::<FaceView>().material.clone()).or_else(|| world.resource::<FaceUi>().recent.first().cloned());
+                let m = r
+                    .material
+                    .clone()
+                    .map(|m| crate::vfs::normalize(&m))
+                    .or_else(|| world.resource::<FaceView>().material.clone())
+                    .or_else(|| {
+                        let vfs = world.get_resource::<crate::assets::Lib>().map(|l| &l.vfs);
+                        let mine = crate::content::library::mine_catalog();
+                        world
+                            .resource::<FaceUi>()
+                            .recent
+                            .iter()
+                            .find(|n| {
+                                let r = format!("materials/{n}.vmt");
+                                let exists = vfs.is_none_or(|v| v.exists(&r));
+                                let archived = vfs.is_some_and(|v| is_archived_mine(v, &mine, n));
+                                exists && !archived
+                            })
+                            .cloned()
+                    });
                 let m = m.ok_or_else(|| crate::cmds::fill("Сначала выберите материал: «Сменить…» или Alt + {mouse:left} по грани"))?;
                 if !brushes::ensure_material(world, &m) {
                     return Err(format!("нет материала {m}"));
@@ -717,9 +737,7 @@ pub fn leave(world: &mut World) {
     }
     if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
         if !f.target {
-            f.browser = false;
-            f.paint_pick = false;
-            f.replace_pick = false;
+            f.close_browser();
         }
     }
 }
@@ -742,9 +760,94 @@ pub fn forget(world: &mut World) {
     if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
         f.replace_from = None;
         f.replace_to = None;
-        f.replace_pick = false;
-        f.paint_pick = false;
-        f.browser = false;
+        f.picked = None;
+        f.close_browser();
+    }
+}
+
+/// Clears any pending material-browser confirmation (called on map switch or close).
+pub fn clear_pending(world: &mut World) {
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        f.pending_action = None;
+    }
+}
+
+/// Refreshes material-picker state after a project material is removed.
+/// Always evicts the cached local thumbnail so any stock/library fallback re-reads live VFS.
+pub(crate) fn on_material_removed(world: &mut World, material: &str, still_in_vfs: bool) {
+    let m = crate::vfs::normalize(material);
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        f.thumbs.remove(&m);
+        f.all.clear();
+        if matches!(&f.pending_action, Some(PendingMatAction::RemoveProject { material, .. } | PendingMatAction::ArchiveMine { material, .. }) if *material == m) {
+            f.pending_action = None;
+        }
+        if !still_in_vfs {
+            f.recent.retain(|x| x != &m);
+            if f.picked.as_deref() == Some(m.as_str()) {
+                f.picked = None;
+            }
+            if f.replace_to.as_deref() == Some(m.as_str()) {
+                f.replace_to = None;
+            }
+            if f.replace_from.as_deref() == Some(m.as_str()) {
+                f.replace_from = None;
+            }
+        }
+    }
+    if !still_in_vfs {
+        if let Some(mut s) = world.get_resource_mut::<FaceSel>() {
+            if s.paint.as_deref() == Some(m.as_str()) {
+                s.paint = None;
+                s.stroke = None;
+                s.rev += 1;
+            }
+        }
+        if let Some(mut v) = world.get_resource_mut::<FaceView>() {
+            v.map_mats.retain(|x| x != &m);
+            if v.paint.as_deref() == Some(m.as_str()) {
+                v.paint = None;
+            }
+        }
+        if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+            if crate::vfs::normalize(&u.block_material) == m {
+                u.block_material = crate::brushes::BOX_MATERIAL.to_string();
+            }
+        }
+    }
+}
+
+/// Cleans stale picker candidates after a personal «Мои текстуры» material is archived.
+pub(crate) fn on_material_archived(world: &mut World, material: &str) {
+    let m = crate::vfs::normalize(material);
+    if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
+        f.recent.retain(|x| x != &m);
+        if f.picked.as_deref() == Some(m.as_str()) {
+            f.picked = None;
+        }
+        if f.replace_to.as_deref() == Some(m.as_str()) {
+            f.replace_to = None;
+        }
+        if matches!(&f.pending_action, Some(PendingMatAction::ArchiveMine { material, .. }) if *material == m) {
+            f.pending_action = None;
+        }
+    }
+    if let Some(mut s) = world.get_resource_mut::<FaceSel>() {
+        if s.paint.as_deref() == Some(m.as_str()) {
+            s.paint = None;
+            s.stroke = None;
+            s.rev += 1;
+        }
+    }
+    if let Some(mut v) = world.get_resource_mut::<FaceView>() {
+        if v.paint.as_deref() == Some(m.as_str()) {
+            v.paint = None;
+        }
+    }
+    if let Some(mut u) = world.get_resource_mut::<crate::ui::UiState>() {
+        if crate::vfs::normalize(&u.block_material) == m {
+            u.block_material = crate::brushes::BOX_MATERIAL.to_string();
+        }
     }
 }
 
@@ -923,6 +1026,56 @@ enum Thumb {
     None,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PickContext {
+    target: bool,
+    for_model: bool,
+    paint_pick: bool,
+    replace_pick: bool,
+    replace_from: Option<String>,
+    face_count: usize,
+    face_material: Option<String>,
+}
+
+impl PickContext {
+    fn now(f: &FaceUi, v: &FaceView) -> Self {
+        Self {
+            target: f.target,
+            for_model: f.for_model,
+            paint_pick: f.paint_pick,
+            replace_pick: f.replace_pick,
+            replace_from: f.replace_from.clone(),
+            face_count: v.count,
+            face_material: v.material.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingMatAction {
+    ArchiveMine {
+        material: String,
+        title: String,
+        vfs_ptr: usize,
+        pick_ctx: PickContext,
+    },
+    RemoveProject {
+        material: String,
+        rel: String,
+        title: String,
+        root: PathBuf,
+        vfs_ptr: usize,
+        pick_ctx: PickContext,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TileAction {
+    ArchiveMine,
+    RestoreMine,
+    RemoveProject { rel: String, used: usize },
+}
+
 /// The face card and the material browser: thumbnails, the material list, recent picks.
 #[derive(Resource, Default)]
 pub struct FaceUi {
@@ -956,12 +1109,54 @@ pub struct FaceUi {
     /// Materials shown by the browser right now (capped) and total count before capping.
     pub shown: Vec<String>,
     pub shown_total: usize,
+    /// Show archived personal «Мои текстуры» materials in the browser so they can be restored.
+    pub show_archived: bool,
+    /// Pending explicit confirmation modal for archiving a personal material or deleting a project material.
+    pending_action: Option<PendingMatAction>,
+    /// VFS pointer used for the cached list and thumbnail worker; changing map/project resets both.
+    vfs_ptr: usize,
+    /// Own materials seen on the previous revision, so removing a project override evicts its cached local thumbnail.
+    own_seen: HashSet<String>,
 }
 
 /// Folders of materials that never go on a brush.
 const NOT_BRUSH: &[&str] = &["models/", "decals/", "effects/", "particle/", "particles/", "sprites/", "vgui/", "console/", "hud/", "skybox/", "overlays/", "debug/", "editor/", "voice/", "engine/", "cable/", "shadertest/"];
 
 impl FaceUi {
+    pub fn confirm_open(&self) -> bool {
+        self.pending_action.is_some()
+    }
+
+    pub fn confirm_kind(&self) -> Option<&'static str> {
+        match &self.pending_action {
+            Some(PendingMatAction::ArchiveMine { .. }) => Some("archive_mine"),
+            Some(PendingMatAction::RemoveProject { .. }) => Some("remove_project"),
+            None => None,
+        }
+    }
+
+    pub fn close_browser(&mut self) {
+        self.browser = false;
+        self.target = false;
+        self.for_model = false;
+        self.paint_pick = false;
+        self.replace_pick = false;
+        self.pending_action = None;
+    }
+
+    fn sync_vfs(&mut self, vfs: &Vfs) {
+        let ptr = vfs as *const Vfs as usize;
+        if self.vfs_ptr != ptr {
+            self.vfs_ptr = ptr;
+            self.all.clear();
+            self.thumbs.clear();
+            self.own_seen.clear();
+            self.tx = None;
+            self.rx = None;
+            self.pending_action = None;
+        }
+    }
+
     fn remember(&mut self, name: &str) {
         let n = crate::vfs::normalize(name);
         self.recent.retain(|x| *x != n);
@@ -970,14 +1165,16 @@ impl FaceUi {
     }
 
     fn list(&mut self, vfs: &Vfs) -> &[String] {
-        // an import adds materials: the list is read again, and pictures of the project's own are redrawn
+        self.sync_vfs(vfs);
+        // an import or removal changes materials: the list is read again, and pictures of own/previously-own materials are redrawn
         let rev = crate::content::rev() ^ (crate::content::library::rev() << 32);
         if self.own_rev != rev {
             self.own_rev = rev;
             self.all.clear();
+            let prev_own = std::mem::take(&mut self.own_seen);
             self.thumbs.retain(|n, _| {
                 let r = format!("materials/{n}.vmt");
-                !(vfs.is_project(&r) || vfs.is_library(&r))
+                !(prev_own.contains(n) || vfs.is_project(&r) || vfs.is_library(&r))
             });
         }
         if self.all.is_empty() {
@@ -988,11 +1185,21 @@ impl FaceUi {
                 .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
                 .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
                 .collect();
+            self.own_seen = self
+                .all
+                .iter()
+                .filter(|n| {
+                    let r = format!("materials/{n}.vmt");
+                    vfs.is_project(&r) || vfs.is_library(&r)
+                })
+                .cloned()
+                .collect();
         }
         &self.all
     }
 
     pub fn thumb(&mut self, ctx: &egui::Context, vfs: &Arc<Vfs>, name: &str) -> Option<egui::TextureId> {
+        self.sync_vfs(vfs);
         if self.tx.is_none() {
             let (tx, rx) = mpsc::channel::<String>();
             let (btx, brx) = mpsc::channel();
@@ -1146,7 +1353,12 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
         let b = theme::chip(ui, set, Some(Icon::ToolFaces), "Кисть", None, on).on_hover_text(crate::cmds::fill("Красить по граням: каждое нажатие {mouse:left} по грани или {mouse:drag} по граням кладёт материал кисти. Alt + {mouse:left} берёт материал с грани в кисть. {key:edit.undo} отменяет весь мазок. Esc — выключить"));
         theme::mark(ui.ctx(), "face:paint", b.rect);
         if b.clicked() {
-            if !on && v.material.is_none() && f.recent.is_empty() {
+            let mine = crate::content::library::mine_catalog();
+            let has_recent = f.recent.iter().any(|n| {
+                let r = format!("materials/{n}.vmt");
+                vfs.exists(&r) && !is_archived_mine(vfs, &mine, n)
+            });
+            if !on && v.material.is_none() && !has_recent {
                 // nothing to paint with yet: the catalogue first, its tile loads the brush
                 f.browser = true;
                 f.paint_pick = true;
@@ -1302,19 +1514,183 @@ fn card_rows(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, v: &FaceVi
     }
 }
 
+fn is_archived_mine(vfs: &Vfs, mine: &crate::content::library::MineCatalog, name: &str) -> bool {
+    mine.on
+        && mine.archived.contains(name)
+        && vfs.library_pack(&format!("materials/{name}.vmt")).as_ref().map(|(id, _)| id.as_str()) == Some(crate::content::library::MINE)
+}
+
+fn tile_action(
+    name: &str,
+    vfs: &Vfs,
+    bare: bool,
+    viewer: bool,
+    mine: &crate::content::library::MineCatalog,
+    proj: &crate::content::ProjectMaterials,
+) -> Option<TileAction> {
+    if bare || viewer {
+        return None;
+    }
+    let r_vmt = format!("materials/{name}.vmt");
+    if vfs.library_pack(&r_vmt).as_ref().map(|(id, _)| id.as_str()) == Some(crate::content::library::MINE) {
+        if mine.on && mine.authored.contains(name) {
+            return Some(if mine.archived.contains(name) { TileAction::RestoreMine } else { TileAction::ArchiveMine });
+        }
+        return None;
+    }
+    if vfs.is_project(&r_vmt) && proj.root.is_some() {
+        if let Some((rel, used)) = proj.by_name.get(name) {
+            if *rel == r_vmt {
+                return Some(TileAction::RemoveProject { rel: rel.clone(), used: *used });
+            }
+        }
+    }
+    None
+}
+
+fn pending_valid(
+    pending: &PendingMatAction,
+    f: &FaceUi,
+    v: &FaceView,
+    vfs: &Vfs,
+    viewer: bool,
+    mine: &crate::content::library::MineCatalog,
+    proj: &crate::content::ProjectMaterials,
+) -> bool {
+    if !f.browser || f.bare || viewer {
+        return false;
+    }
+    let cur_vfs = vfs as *const Vfs as usize;
+    let cur_ctx = PickContext::now(f, v);
+    match pending {
+        PendingMatAction::ArchiveMine { material, vfs_ptr, pick_ctx, .. } => {
+            *vfs_ptr == cur_vfs
+                && *pick_ctx == cur_ctx
+                && tile_action(material, vfs, f.bare, viewer, mine, proj) == Some(TileAction::ArchiveMine)
+        }
+        PendingMatAction::RemoveProject { material, rel, root, vfs_ptr, pick_ctx, .. } => {
+            *vfs_ptr == cur_vfs
+                && *pick_ctx == cur_ctx
+                && proj.root.as_deref().is_some_and(|r| crate::content::same_path(r, root))
+                && matches!(tile_action(material, vfs, f.bare, viewer, mine, proj), Some(TileAction::RemoveProject { rel: cur_rel, used: 0 }) if cur_rel == *rel)
+        }
+    }
+}
+
+fn archived_badge(p: &egui::Painter, r: egui::Rect) {
+    p.rect_filled(r, 3.0, egui::Color32::from_black_alpha(135));
+    let g = p.layout_no_wrap("убран".into(), egui::FontId::proportional(10.5), theme::TEXT);
+    let rr = egui::Rect::from_min_size(r.left_top() + egui::vec2(3.0, 3.0), g.size() + egui::vec2(8.0, 2.0));
+    p.rect_filled(rr, 3.0, theme::SURFACE);
+    p.rect_stroke(rr, 3.0, egui::Stroke::new(1.0, theme::WARN), egui::StrokeKind::Inside);
+    p.galley(rr.min + egui::vec2(4.0, 1.0), g, theme::TEXT);
+}
+
+fn collect_browser_list(
+    f: &mut FaceUi,
+    v: &FaceView,
+    vfs: &Vfs,
+    mine: &crate::content::library::MineCatalog,
+    show_archived: bool,
+) -> (Vec<String>, Vec<String>, usize, usize) {
+    let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let pack = f.pack.clone();
+    let from = |n: &str| -> bool {
+        let r = format!("materials/{n}.vmt");
+        match pack.as_str() {
+            "" => true,
+            "game" => !vfs.is_project(&r) && !vfs.is_library(&r),
+            "project" => vfs.is_project(&r),
+            id => vfs.library_pack(&r).is_some_and(|(p, _)| p == id),
+        }
+    };
+    let for_model = f.for_model;
+    let hit = |n: &str| {
+        let r = format!("materials/{n}.vmt");
+        vfs.exists(&r)
+            && (show_archived || !is_archived_mine(vfs, mine, n))
+            && (for_model || !n.starts_with("models/"))
+            && words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str())))
+            && from(n)
+    };
+    let mut own: Vec<String> = f
+        .list(vfs)
+        .iter()
+        .filter(|n| {
+            let r = format!("materials/{n}.vmt");
+            vfs.is_project(&r) || vfs.is_library(&r)
+        })
+        .cloned()
+        .collect();
+    if show_archived {
+        // Put archived personal materials first so toggling «Показать убранные» reveals them immediately.
+        own.sort_by_key(|n| !is_archived_mine(vfs, mine, n));
+    }
+    let mut list: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for n in own.iter().chain(f.recent.iter()).chain(v.map_mats.iter()) {
+        if hit(n) && seen.insert(n.clone()) {
+            list.push(n.clone());
+        }
+    }
+    let first = list.len();
+    let n_own = own.iter().filter(|n| hit(n)).count();
+    if !f.only_map {
+        let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
+        list.extend(all);
+    }
+    (list, own, first, n_own)
+}
+
 /// The material browser window: this map's materials first, then everything the game has.
-pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) {
+pub fn browser(
+    ctx: &egui::Context,
+    v: &FaceView,
+    f: &mut FaceUi,
+    actions: &mut Actions,
+    vfs: &Arc<Vfs>,
+    viewer: bool,
+    project_root: Option<&Path>,
+) {
     if !f.browser {
         f.shown.clear();
         f.shown_total = 0;
+        f.pending_action = None;
         return;
+    }
+    if !f.bare {
+        crate::content::watch();
+    }
+    f.sync_vfs(vfs);
+    let mine = if f.bare {
+        Arc::new(crate::content::library::MineCatalog::default())
+    } else {
+        crate::content::library::mine_catalog()
+    };
+    let proj = if f.bare || viewer {
+        crate::content::ProjectMaterials::default()
+    } else {
+        crate::content::project_materials_snapshot(vfs, project_root)
+    };
+    if !f.bare {
+        f.recent.retain(|n| vfs.exists(&format!("materials/{n}.vmt")) && !is_archived_mine(vfs, &mine, n));
+        if f.picked.as_deref().is_some_and(|m| !vfs.exists(&format!("materials/{m}.vmt")) || is_archived_mine(vfs, &mine, m)) {
+            f.picked = None;
+        }
+        if f.replace_to.as_deref().is_some_and(|m| !vfs.exists(&format!("materials/{m}.vmt")) || is_archived_mine(vfs, &mine, m)) {
+            f.replace_to = None;
+        }
+    }
+    if viewer || f.bare || mine.archived.is_empty() {
+        f.show_archived = false;
     }
     let mut open = true;
     let mut pick: Option<String> = None;
     egui::Window::new("Материалы").constrain_to(crate::ui::theme::work_rect()).open(&mut open).default_size(crate::ui::theme::fit_size([620.0, 560.0])).collapsible(false).show(ctx, |ui| {
-        pick = browser_body(ui, v, f, actions, vfs);
+        pick = browser_body_with(ui, v, f, actions, vfs, viewer, &mine, &proj);
     });
     if let Some(n) = pick {
+        f.pending_action = None;
         if f.replace_pick {
             f.remember(&n);
             f.replace_to = Some(n);
@@ -1335,27 +1711,142 @@ pub fn browser(ctx: &egui::Context, v: &FaceView, f: &mut FaceUi, actions: &mut 
         }
     }
     if !open {
-        f.browser = false;
-        f.target = false;
-        f.for_model = false;
-        f.paint_pick = false;
-        f.replace_pick = false;
+        f.close_browser();
+    }
+    confirm_mat_action(ctx, v, f, actions, vfs, viewer, &mine, &proj);
+}
+
+fn confirm_mat_action(
+    ctx: &egui::Context,
+    v: &FaceView,
+    f: &mut FaceUi,
+    actions: &mut Actions,
+    vfs: &Arc<Vfs>,
+    viewer: bool,
+    mine: &crate::content::library::MineCatalog,
+    proj: &crate::content::ProjectMaterials,
+) {
+    let Some(pending) = f.pending_action.clone() else { return };
+    if !pending_valid(&pending, f, v, vfs, viewer, mine, proj) {
+        f.pending_action = None;
+        return;
+    }
+    let mut done = false;
+    egui::Modal::new(egui::Id::new("confirm_mat_action")).show(ctx, |ui| {
+        ui.set_max_width(420.0);
+        match &pending {
+            PendingMatAction::ArchiveMine { material, title, .. } => {
+                ui.label(egui::RichText::new("Убрать материал из каталога?").strong().size(16.0));
+                ui.add_space(4.0);
+                let shown = if title.eq_ignore_ascii_case(material) {
+                    format!("«{material}»")
+                } else {
+                    format!("«{title}» ({material})")
+                };
+                ui.label(shown);
+                ui.label(theme::dim("На картах, где материал уже использован, ничего не изменится. Файлы останутся на диске, а материал можно вернуть через «Показать убранные»."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let yes = ui.button("Убрать из каталога");
+                    theme::mark(ui.ctx(), "mat:archive:yes", yes.rect);
+                    if yes.clicked() {
+                        if pending_valid(&pending, f, v, vfs, viewer, mine, proj) {
+                            actions.push(Action::Assets(crate::content::AssetsReq::ArchiveMine {
+                                material: material.clone(),
+                                archived: true,
+                            }));
+                        }
+                        done = true;
+                    }
+                    let no = ui.button("Отмена");
+                    theme::mark(ui.ctx(), "mat:archive:no", no.rect);
+                    if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        done = true;
+                    }
+                });
+            }
+            PendingMatAction::RemoveProject { material, rel, title, root, .. } => {
+                ui.label(egui::RichText::new("Удалить материал?").strong().size(16.0));
+                ui.add_space(4.0);
+                let shown = if title.eq_ignore_ascii_case(material) {
+                    format!("«{material}»")
+                } else {
+                    format!("«{title}» ({material})")
+                };
+                ui.label(shown);
+                ui.label(theme::dim("Материал и его неиспользуемые файлы будут удалены из папки ресурсов проекта."));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let yes = ui.button(egui::RichText::new("Удалить материал").color(theme::ERROR));
+                    theme::mark(ui.ctx(), "mat:remove:yes", yes.rect);
+                    if yes.clicked() {
+                        if pending_valid(&pending, f, v, vfs, viewer, mine, proj) {
+                            actions.push(Action::Assets(crate::content::AssetsReq::Remove {
+                                rel: rel.clone(),
+                                root: Some(root.clone()),
+                            }));
+                        }
+                        done = true;
+                    }
+                    let no = ui.button("Отмена");
+                    theme::mark(ui.ctx(), "mat:remove:no", no.rect);
+                    if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        done = true;
+                    }
+                });
+            }
+        }
+    });
+    if done {
+        f.pending_action = None;
     }
 }
 
 /// What the material window holds: search, sources, the grid of pictures. Returns the material clicked. With
 /// `f.bare` there is no map and no project yet (the «Новая карта» card): nothing of a map or of importing.
 pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &mut Actions, vfs: &Arc<Vfs>) -> Option<String> {
+    let mine = Arc::new(crate::content::library::MineCatalog::default());
+    let proj = crate::content::ProjectMaterials::default();
+    browser_body_with(ui, v, f, actions, vfs, false, &mine, &proj)
+}
+
+fn browser_body_with(
+    ui: &mut egui::Ui,
+    v: &FaceView,
+    f: &mut FaceUi,
+    actions: &mut Actions,
+    vfs: &Arc<Vfs>,
+    viewer: bool,
+    mine: &crate::content::library::MineCatalog,
+    proj: &crate::content::ProjectMaterials,
+) -> Option<String> {
     let mut pick: Option<String> = None;
+    let show_archived_btn = !f.bare && !viewer && (!mine.archived.is_empty() || f.show_archived);
     {
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(300.0));
+            let search_w = if show_archived_btn { 240.0 } else { 300.0 };
+            let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("Поиск: кирпич, wood, stone…").desired_width(search_w));
             theme::mark(ui.ctx(), "mat:search", r.rect);
             if !f.bare {
                 let c = ui.selectable_label(f.only_map, "Только с этой карты");
                 theme::mark(ui.ctx(), "mat:only_map", c.rect);
                 if c.clicked() {
                     f.only_map = !f.only_map;
+                }
+                if show_archived_btn {
+                    let a = ui
+                        .selectable_label(f.show_archived, format!("Показать убранные ({})", mine.archived.len()))
+                        .on_hover_text("Показать скрытые материалы из «Моих текстур», чтобы вернуть их в каталог");
+                    theme::mark(ui.ctx(), "mat:show_archived", a.rect);
+                    if a.clicked() {
+                        f.show_archived = !f.show_archived;
+                        if f.show_archived {
+                            f.only_map = false;
+                            if !f.pack.is_empty() && f.pack != crate::content::library::MINE {
+                                f.pack.clear();
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -1426,50 +1917,18 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                 }
             }
         });
-        let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
-        let pack = f.pack.clone();
-        let from = |n: &str| -> bool {
-            let r = format!("materials/{n}.vmt");
-            match pack.as_str() {
-                "" => true,
-                "game" => !vfs.is_project(&r) && !vfs.is_library(&r),
-                "project" => vfs.is_project(&r),
-                id => vfs.library_pack(&r).is_some_and(|(p, _)| p == id),
-            }
-        };
-        let for_model = f.for_model;
-        let hit = |n: &str| (for_model || !n.starts_with("models/")) && words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str()))) && from(n);
-        let mut list: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let own: Vec<String> = f
-            .list(vfs)
-            .iter()
-            .filter(|n| {
-                let r = format!("materials/{n}.vmt");
-                vfs.is_project(&r) || vfs.is_library(&r)
-            })
-            .cloned()
-            .collect();
-        for n in own.iter().chain(f.recent.iter()).chain(v.map_mats.iter()) {
-            if hit(n) && seen.insert(n.clone()) {
-                list.push(n.clone());
-            }
-        }
-        let first = list.len();
-        if !f.only_map {
-            let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
-            list.extend(all);
-        }
+        let show_archived = !f.bare && !viewer && f.show_archived;
+        let (list, own, first, n_own) = collect_browser_list(f, v, vfs, mine, show_archived);
+        let own_set: HashSet<&str> = own.iter().map(String::as_str).collect();
         f.shown_total = list.len();
         f.shown = list.iter().take(64).cloned().collect();
-        let n_own = own.iter().filter(|n| hit(n)).count();
         let lead = if n_own > 0 { format!("{n_own} своих · ") } else { String::new() };
         if f.bare {
             ui.label(theme::faint(format!("{lead}всего {}", list.len())));
         } else {
             ui.label(theme::faint(format!("{lead}{} с карты и недавних · всего {}", first - n_own, list.len())));
         }
-        let tile = egui::vec2(112.0, 132.0);
+        let tile = egui::vec2(112.0, if show_archived { 160.0 } else { 132.0 });
         let cols = ((ui.available_width() / (tile.x + 6.0)).floor() as usize).max(1);
         let rows = list.len().div_ceil(cols);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, tile.y + 6.0, rows, |ui, range| {
@@ -1480,13 +1939,17 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                             ui.set_width(tile.x);
                             let tex = f.thumb(ui.ctx(), vfs, n);
                             let r = swatch(ui, tex, tile.x);
-                            if own.contains(n) {
+                            let act = tile_action(n, vfs, f.bare, viewer, mine, proj);
+                            let archived = matches!(act, Some(TileAction::RestoreMine));
+                            if archived {
+                                archived_badge(ui.painter(), r.rect);
+                            } else if own_set.contains(n.as_str()) {
                                 crate::ui::resources::own_badge(ui.painter(), r.rect);
                             }
                             theme::mark(ui.ctx(), format!("mat:{n}"), r.rect);
                             let title = crate::content::material_title(n);
                             let short = title.clone().unwrap_or_else(|| n.rsplit('/').next().unwrap_or(n).to_string());
-                            ui.add(egui::Label::new(theme::faint(short)).truncate());
+                            ui.add(egui::Label::new(theme::faint(short.as_str())).truncate());
                             let r_vmt = format!("materials/{n}.vmt");
                             let whence = match vfs.library_pack(&r_vmt) {
                                 Some((_, p)) => format!("набор «{p}»"),
@@ -1494,9 +1957,88 @@ pub fn browser_body(ui: &mut egui::Ui, v: &FaceView, f: &mut FaceUi, actions: &m
                                 None => "игра".into(),
                             };
                             let fit = crate::content::library::note_of(n).is_some_and(|x| x.fit);
-                            let tip = format!("{}{n}\nоткуда: {whence}{}", title.map(|t| format!("{t}\n")).unwrap_or_default(), if fit { "\nложится одной картинкой на всю грань" } else { "" });
-                            if r.on_hover_text(tip).clicked() {
+                            let hint = match &act {
+                                Some(TileAction::ArchiveMine) => Some(crate::cmds::fill("{mouse:right} — убрать из каталога")),
+                                Some(TileAction::RestoreMine) => Some(crate::cmds::fill("Убран из каталога · чтобы снова выбирать, нажмите «Вернуть в каталог» или {mouse:right}")),
+                                Some(TileAction::RemoveProject { used, .. }) if *used > 0 => Some(crate::cmds::fill("Используется на карте · {mouse:right} — ещё")),
+                                Some(TileAction::RemoveProject { .. }) => Some(crate::cmds::fill("{mouse:right} — удалить материал")),
+                                None => None,
+                            };
+                            let tip = format!(
+                                "{}{n}\nоткуда: {whence}{}{}",
+                                title.map(|t| format!("{t}\n")).unwrap_or_default(),
+                                if fit { "\nложится одной картинкой на всю грань" } else { "" },
+                                hint.map(|h| format!("\n{h}")).unwrap_or_default(),
+                            );
+                            let r = r.on_hover_text(tip);
+                            if let Some(act) = act {
+                                let mat_name = n.clone();
+                                let mat_title = short.clone();
+                                r.context_menu(|ui| match &act {
+                                    TileAction::ArchiveMine => {
+                                        let b = ui.button("Убрать из каталога");
+                                        theme::mark(ui.ctx(), "mat:menu:archive", b.rect);
+                                        if b.clicked() {
+                                            let pick_ctx = PickContext::now(f, v);
+                                            f.pending_action = Some(PendingMatAction::ArchiveMine {
+                                                material: mat_name.clone(),
+                                                title: mat_title.clone(),
+                                                vfs_ptr: Arc::as_ptr(vfs) as usize,
+                                                pick_ctx,
+                                            });
+                                            ui.close();
+                                        }
+                                    }
+                                    TileAction::RestoreMine => {
+                                        let b = ui.button("Вернуть в каталог");
+                                        theme::mark(ui.ctx(), "mat:menu:restore", b.rect);
+                                        if b.clicked() {
+                                            actions.push(Action::Assets(crate::content::AssetsReq::ArchiveMine {
+                                                material: mat_name.clone(),
+                                                archived: false,
+                                            }));
+                                            ui.close();
+                                        }
+                                    }
+                                    TileAction::RemoveProject { rel, used } => {
+                                        if *used > 0 {
+                                            let b = ui.add_enabled(false, egui::Button::new("Удалить материал")).on_disabled_hover_text("Материал используется на карте — сначала уберите его оттуда");
+                                            theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
+                                            let w = ui.label(egui::RichText::new("Используется на карте — сначала уберите со всех граней и моделей").size(12.0).color(theme::WARN));
+                                            theme::mark(ui.ctx(), "mat:menu:remove_used", w.rect);
+                                        } else {
+                                            let b = ui.button("Удалить материал");
+                                            theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
+                                            if b.clicked() {
+                                                if let Some(root) = proj.root.clone() {
+                                                    let pick_ctx = PickContext::now(f, v);
+                                                    f.pending_action = Some(PendingMatAction::RemoveProject {
+                                                        material: mat_name.clone(),
+                                                        rel: rel.clone(),
+                                                        title: mat_title.clone(),
+                                                        root,
+                                                        vfs_ptr: Arc::as_ptr(vfs) as usize,
+                                                        pick_ctx,
+                                                    });
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if !archived && f.pending_action.is_none() && r.clicked() {
                                 pick = Some(n.clone());
+                            }
+                            if archived && !viewer {
+                                let b = ui.add_sized([tile.x, 22.0], egui::Button::new(egui::RichText::new("Вернуть в каталог").size(11.0)));
+                                theme::mark(ui.ctx(), format!("mat:restore:{n}"), b.rect);
+                                if b.clicked() {
+                                    actions.push(Action::Assets(crate::content::AssetsReq::ArchiveMine {
+                                        material: n.clone(),
+                                        archived: false,
+                                    }));
+                                }
                             }
                         });
                     }
@@ -1711,6 +2253,171 @@ mod tests {
         assert!(list.iter().any(|n| n == "own/hand"), "{list:?}");
         assert!(list.iter().any(|n| n == "own/hand_pbr"), "hand-written _pbr must stay visible: {list:?}");
         assert!(list.iter().any(|n| n == "own/tuned_pbr"), "hand-tuned allowed-keys _pbr must stay visible: {list:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tile_action_and_pending_guards_cover_ownership_viewer_bare_and_stale_changes() {
+        let dir = std::env::temp_dir().join(format!("wf_faces_guards_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stock = dir.join("stock");
+        let proj_a = dir.join("proj_a");
+        let proj_b = dir.join("proj_b");
+        let mine_dir = dir.join("mine");
+        let peer_dir = dir.join("peer");
+        let srv_dir = dir.join("srv");
+        for p in [
+            stock.join("materials/game/wall.vmt"),
+            proj_a.join("materials/own/unused.vmt"),
+            proj_a.join("materials/own/used.vmt"),
+            proj_a.join("materials/mytex_1/shadowed.vmt"),
+            mine_dir.join("materials/mytex_1/card.vmt"),
+            mine_dir.join("materials/mytex_1/archived.vmt"),
+            mine_dir.join("materials/mytex_1/loose.vmt"),
+            mine_dir.join("materials/mytex_1/shadowed.vmt"),
+            peer_dir.join("materials/peer/mat.vmt"),
+            srv_dir.join("materials/srv/mat.vmt"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "\"LightmappedGeneric\" {}").unwrap();
+        }
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(stock.clone())]);
+        vfs.set_project(Some(proj_a.clone()));
+        vfs.set_library(vec![
+            (crate::content::library::MINE.into(), crate::content::library::MINE_NAME.into(), mine_dir.clone()),
+            ("peer_pack".into(), "Чужой набор".into(), peer_dir.clone()),
+            ("server-room1".into(), "Сервер".into(), srv_dir.clone()),
+        ]);
+
+        let mine = crate::content::library::MineCatalog {
+            rev: 1,
+            on: true,
+            authored: ["mytex_1/card", "mytex_1/archived", "mytex_1/shadowed"].into_iter().map(String::from).collect(),
+            archived: ["mytex_1/archived"].into_iter().map(String::from).collect(),
+        };
+        let mut proj = crate::content::ProjectMaterials {
+            root: Some(proj_a.clone()),
+            rev: 1,
+            by_name: HashMap::new(),
+        };
+        proj.by_name.insert("own/unused".into(), ("materials/own/unused.vmt".into(), 0));
+        proj.by_name.insert("own/used".into(), ("materials/own/used.vmt".into(), 2));
+        proj.by_name.insert("mytex_1/shadowed".into(), ("materials/mytex_1/shadowed.vmt".into(), 0));
+
+        // Eligibility checks
+        assert_eq!(tile_action("mytex_1/card", &vfs, false, false, &mine, &proj), Some(TileAction::ArchiveMine));
+        assert_eq!(tile_action("mytex_1/archived", &vfs, false, false, &mine, &proj), Some(TileAction::RestoreMine));
+        assert_eq!(tile_action("mytex_1/loose", &vfs, false, false, &mine, &proj), None);
+        assert_eq!(tile_action("peer/mat", &vfs, false, false, &mine, &proj), None);
+        assert_eq!(tile_action("srv/mat", &vfs, false, false, &mine, &proj), None);
+        assert_eq!(tile_action("game/wall", &vfs, false, false, &mine, &proj), None);
+        assert_eq!(tile_action("own/missing", &vfs, false, false, &mine, &proj), None);
+        assert_eq!(tile_action("own/unused", &vfs, false, false, &mine, &proj), Some(TileAction::RemoveProject { rel: "materials/own/unused.vmt".into(), used: 0 }));
+        assert_eq!(tile_action("own/used", &vfs, false, false, &mine, &proj), Some(TileAction::RemoveProject { rel: "materials/own/used.vmt".into(), used: 2 }));
+        // Project override of a MINE id resolves as project material, not MINE.
+        assert_eq!(tile_action("mytex_1/shadowed", &vfs, false, false, &mine, &proj), Some(TileAction::RemoveProject { rel: "materials/mytex_1/shadowed.vmt".into(), used: 0 }));
+        // Bare pre-project catalog and viewers never get actions.
+        assert_eq!(tile_action("mytex_1/card", &vfs, true, false, &mine, &proj), None);
+        assert_eq!(tile_action("own/unused", &vfs, true, false, &mine, &proj), None);
+        assert_eq!(tile_action("mytex_1/card", &vfs, false, true, &mine, &proj), None);
+        assert_eq!(tile_action("own/unused", &vfs, false, true, &mine, &proj), None);
+
+        // Stale pending-confirmation guards
+        let mut f = FaceUi { browser: true, ..Default::default() };
+        let mut v = FaceView::default();
+        let p_proj = PendingMatAction::RemoveProject {
+            material: "own/unused".into(),
+            rel: "materials/own/unused.vmt".into(),
+            title: "unused".into(),
+            root: proj_a.clone(),
+            vfs_ptr: &vfs as *const Vfs as usize,
+            pick_ctx: PickContext::now(&f, &v),
+        };
+        assert!(pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj));
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, true, &mine, &proj), "viewer invalidates confirmation");
+        f.browser = false;
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj), "closed browser invalidates confirmation");
+        f.browser = true;
+        f.target = true;
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj), "changed picker target invalidates confirmation");
+        f.target = false;
+        v.material = Some("game/wall".into());
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj), "changed face selection invalidates confirmation");
+        v.material = None;
+
+        let vfs_other = Vfs::build(&[]);
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs_other, false, &mine, &proj), "switched VFS invalidates confirmation");
+
+        let mut proj_repointed = proj.clone();
+        proj_repointed.root = Some(proj_b.clone());
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj_repointed), "repointed project root invalidates confirmation");
+
+        let mut proj_now_used = proj.clone();
+        proj_now_used.by_name.insert("own/unused".into(), ("materials/own/unused.vmt".into(), 1));
+        assert!(!pending_valid(&p_proj, &f, &v, &vfs, false, &mine, &proj_now_used), "newly used material invalidates confirmation");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_list_hides_archived_mine_and_stale_removed_and_evicts_stock_fallback_thumb() {
+        let dir = std::env::temp_dir().join(format!("wf_faces_list_arch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stock = dir.join("stock");
+        let proj = dir.join("proj");
+        let mine_dir = dir.join("mine");
+        for p in [
+            stock.join("materials/brick/wall.vmt"),
+            proj.join("materials/brick/wall.vmt"),
+            mine_dir.join("materials/mytex_1/kirpich.vmt"),
+            mine_dir.join("materials/mytex_1/kirpich_2.vmt"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "\"LightmappedGeneric\" {}").unwrap();
+        }
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(stock.clone())]);
+        vfs.set_project(Some(proj.clone()));
+        vfs.set_library(vec![(crate::content::library::MINE.into(), crate::content::library::MINE_NAME.into(), mine_dir.clone())]);
+
+        let mine = crate::content::library::MineCatalog {
+            rev: 1,
+            on: true,
+            authored: ["mytex_1/kirpich", "mytex_1/kirpich_2"].into_iter().map(String::from).collect(),
+            archived: ["mytex_1/kirpich"].into_iter().map(String::from).collect(),
+        };
+        let mut f = FaceUi::default();
+        f.recent = vec!["mytex_1/kirpich".into(), "own/deleted_missing".into()];
+        let v = FaceView { map_mats: vec!["mytex_1/kirpich".into(), "own/deleted_missing".into()], ..Default::default() };
+
+        // Normal list hides archived MINE card even when in recent & map_mats, hides deleted missing entries, keeps same-prefix id2.
+        let (list, _, _, _) = collect_browser_list(&mut f, &v, &vfs, &mine, false);
+        assert!(!list.iter().any(|n| n == "mytex_1/kirpich"), "archived card hidden in normal list: {list:?}");
+        assert!(!list.iter().any(|n| n == "own/deleted_missing"), "missing material hidden: {list:?}");
+        assert!(list.iter().any(|n| n == "mytex_1/kirpich_2"), "sibling MINE card stays visible: {list:?}");
+
+        // Search also hides archived card unless show_archived is enabled.
+        f.query = "kirpich".into();
+        let (q_normal, _, _, _) = collect_browser_list(&mut f, &v, &vfs, &mine, false);
+        assert_eq!(q_normal, vec!["mytex_1/kirpich_2".to_string()]);
+        let (q_arch, _, _, _) = collect_browser_list(&mut f, &v, &vfs, &mine, true);
+        assert_eq!(q_arch.first().map(String::as_str), Some("mytex_1/kirpich"));
+        assert!(q_arch.iter().any(|n| n == "mytex_1/kirpich_2"));
+
+        // Removing a project override of a stock material evicts its cached local thumbnail on revision change.
+        f.query.clear();
+        f.thumbs.insert("brick/wall".into(), Thumb::None);
+        let _ = f.list(&vfs);
+        assert!(f.own_seen.contains("brick/wall"));
+        std::fs::remove_file(proj.join("materials/brick/wall.vmt")).unwrap();
+        vfs.rescan_project();
+        assert!(!vfs.is_project("materials/brick/wall.vmt"));
+        assert!(vfs.exists("materials/brick/wall.vmt"), "stock fallback still exists in live VFS");
+        f.own_rev ^= 1;
+        let _ = f.list(&vfs);
+        assert!(!f.thumbs.contains_key("brick/wall"), "stale local thumbnail evicted so live stock thumbnail reloads");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

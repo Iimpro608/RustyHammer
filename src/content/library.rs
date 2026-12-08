@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,9 @@ pub struct Manifest {
     /// Material (under materials/, no extension) → its title and how it lies on a face.
     #[serde(default)]
     pub textures: BTreeMap<String, TexNote>,
+    /// Personal materials hidden from the material picker (files remain on disk so maps still read and pack them).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub archived: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -200,6 +203,94 @@ pub fn note_of(material: &str) -> Option<TexNote> {
     ensure_loaded();
     let m = normalize(material);
     CACHE.read().unwrap().packs.iter().filter(|p| p.m.on).find_map(|p| p.m.textures.get(&m).cloned())
+}
+
+/// Snapshot of authored «Мои текстуры» materials and which exact ids are hidden from the picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MineCatalog {
+    pub rev: u64,
+    pub on: bool,
+    pub authored: BTreeSet<String>,
+    pub archived: BTreeSet<String>,
+}
+
+/// Normalizes a material id inside «Мои текстуры» and refuses empty or traversal paths.
+pub(crate) fn mine_material_key(material: &str) -> Option<String> {
+    let m = normalize(material);
+    let m = m.trim_start_matches("materials/").trim_end_matches(".vmt");
+    if m.is_empty() || m.contains(':') || m.starts_with('/') || m.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
+    let rel = format!("materials/{m}.vmt");
+    crate::vfs::safe_rel(&rel).then(|| m.to_string())
+}
+
+/// Cheap per-frame snapshot of authored and archived personal «Мои текстуры» materials.
+pub fn mine_catalog() -> Arc<MineCatalog> {
+    static LAST: Mutex<Option<Arc<MineCatalog>>> = Mutex::new(None);
+    ensure_loaded();
+    let rev = CACHE.read().unwrap().rev;
+    if let Some(c) = LAST.lock().unwrap().as_ref() {
+        if c.rev == rev {
+            return c.clone();
+        }
+    }
+    let mut out = MineCatalog { rev, ..Default::default() };
+    let mine = CACHE.read().unwrap().packs.iter().find(|p| p.id == MINE).cloned();
+    if let Some(p) = mine {
+        out.on = p.m.on;
+        if p.m.on {
+            for k in p.m.textures.keys() {
+                if let Some(m) = mine_material_key(k) {
+                    let vmt = p.dir.join(format!("materials/{m}.vmt"));
+                    if vmt.is_file() && !is_link_or_junction(&vmt) {
+                        out.authored.insert(m);
+                    }
+                }
+            }
+            for k in &p.m.archived {
+                if let Some(m) = mine_material_key(k) {
+                    if out.authored.contains(&m) {
+                        out.archived.insert(m);
+                    }
+                }
+            }
+        }
+    }
+    let out = Arc::new(out);
+    *LAST.lock().unwrap() = Some(out.clone());
+    out
+}
+
+/// Hides or restores one genuine authored material of «Мои текстуры» in `pack.json`, leaving files on disk untouched.
+pub fn set_mine_archived(material: &str, archived: bool) -> Result<bool, String> {
+    let key = mine_material_key(material).ok_or("некорректное имя материала")?;
+    let p = get(MINE).ok_or("набор «Мои текстуры» не найден")?;
+    if !p.m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let _lock = lock_now(&p.dir)?;
+    let mut m = current(&p)?;
+    if !m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let vmt = p.dir.join(format!("materials/{key}.vmt"));
+    let authored = m.textures.keys().any(|k| mine_material_key(k).as_deref() == Some(key.as_str()));
+    if !vmt.is_file() || is_link_or_junction(&vmt) || !authored {
+        return Err("это не материал из «Моих текстур»".into());
+    }
+    let changed = if archived {
+        m.archived.insert(key)
+    } else {
+        let before = m.archived.len();
+        m.archived.retain(|k| mine_material_key(k).as_deref() != Some(key.as_str()));
+        m.archived.len() != before
+    };
+    if changed {
+        save_manifest(&p.dir, &m)?;
+        reload();
+    }
+    Ok(changed)
 }
 
 fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
@@ -486,7 +577,11 @@ pub fn remove(id: &str) -> Result<(), String> {
 
 pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String> {
     edit(id, |m| {
-        m.textures.insert(normalize(material), note);
+        let key = normalize(material);
+        m.textures.insert(key.clone(), note);
+        if id == MINE {
+            m.archived.remove(&key);
+        }
         m.changed = now();
     })?;
     Ok(())
@@ -496,7 +591,9 @@ pub fn set_texture(id: &str, material: &str, note: TexNote) -> Result<(), String
 pub fn note_held(dir: &Path, material: &str, note: TexNote) -> Result<(), String> {
     let p = dir.join(MANIFEST);
     let mut m = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Manifest>(&t).ok()).ok_or_else(|| format!("{}: не читается", p.display()))?;
-    m.textures.insert(normalize(material), note);
+    let key = normalize(material);
+    m.textures.insert(key.clone(), note);
+    m.archived.remove(&key);
     m.changed = now();
     count_into(&mut m, &files_of(dir));
     save_manifest(dir, &m)?;
@@ -861,12 +958,16 @@ fn install(root: &Path, stage: &Path, mut m: Manifest, unnamed: &str, mine_as: &
                 for (k, v) in &p.m.textures {
                     m.textures.entry(k.clone()).or_insert_with(|| v.clone());
                 }
+                m.archived = p.m.archived.clone();
                 m.name = p.m.name.clone();
+            } else {
+                m.archived.clear();
             }
             (p.id.clone(), true)
         }
         None => {
             m.on = true;
+            m.archived.clear();
             let base = crate::content::import::slug(&m.name);
             let mut id = base.clone();
             let mut k = 2;
@@ -1019,6 +1120,7 @@ pub fn export(id: &str, dest: &Path) -> Result<u64, String> {
     let p = get(id).ok_or("такого набора нет")?;
     let mut m = p.m.clone();
     m.on = true;
+    m.archived.clear();
     let manifest = serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?;
     let mut entries = vec![(MANIFEST.to_string(), ZipSrc::Bytes(manifest))];
     entries.extend(files_of(&p.dir).into_iter().filter(|(r, _)| r != MANIFEST).map(|(r, f)| (r, ZipSrc::File(f))));
@@ -1336,23 +1438,31 @@ pub fn off_pack_with(rel: &str) -> Option<Pack> {
 }
 
 #[cfg(test)]
+pub(crate) struct TestRootGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for TestRootGuard {
+    fn drop(&mut self) {
+        choose_root(None);
+    }
+}
+
+#[cfg(test)]
+static LIB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_hold_root(lib: PathBuf) -> TestRootGuard {
+    let g = LIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    choose_root(Some(lib));
+    TestRootGuard(g)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    static LIB_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    struct RootGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
-
-    impl Drop for RootGuard {
-        fn drop(&mut self) {
-            choose_root(None);
-        }
-    }
-
-    fn hold_root(lib: PathBuf) -> RootGuard {
-        let g = LIB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        choose_root(Some(lib));
-        RootGuard(g)
+    fn hold_root(lib: PathBuf) -> TestRootGuard {
+        test_hold_root(lib)
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -1788,6 +1898,86 @@ mod tests {
         let _ = std::fs::remove_dir(&link);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&link);
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn mine_archive_persists_by_exact_id_keeps_files_and_refuses_foreign_packs() {
+        let d = tmp("mine_archive");
+        let lib = d.join("lib");
+        let _guard = hold_root(lib.clone());
+
+        // Old pack.json without `archived` deserializes cleanly.
+        let legacy: Manifest = serde_json::from_str(r#"{"name":"Мои текстуры","uid":"u1"}"#).unwrap();
+        assert!(legacy.archived.is_empty());
+
+        let (mine, folder) = ensure_mine().unwrap();
+        let id1 = format!("{folder}/kirpich");
+        let id2 = format!("{folder}/kirpich_2");
+        let loose = format!("{folder}/loose");
+        write_file(&mine.dir, &format!("materials/{id1}.vmt"), b"\"LightmappedGeneric\" { \"$basetexture\" \"x\" }").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}.vtf"), b"vtf1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}_normal.vtf"), b"nor1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id1}_pbr.vmt"), b"pbr1").unwrap();
+        write_file(&mine.dir, &format!("materials/{id2}.vmt"), b"\"LightmappedGeneric\" { \"$basetexture\" \"y\" }").unwrap();
+        write_file(&mine.dir, &format!("materials/{loose}.vmt"), b"\"LightmappedGeneric\" {}").unwrap();
+        // Same display title for two separate exact material ids.
+        set_texture(MINE, &id1, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+        set_texture(MINE, &id2, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+
+        // Connected peer pack and online server pack beside MINE.
+        let s_peer = stage_with(&lib, &[("materials/peer/wall.vmt", "\"LightmappedGeneric\" {}")]);
+        let mut peer_m = Manifest { name: "Чужой".into(), uid: "peerpack01".into(), changed: 10, ..Default::default() };
+        peer_m.textures.insert("peer/wall".into(), TexNote { title: "Стена".into(), ..Default::default() });
+        merge_in(&s_peer, peer_m, "Карта").unwrap();
+        let srv_dir = lib.join("server-room1");
+        write_file(&srv_dir, "materials/srv/wall.vmt", b"\"LightmappedGeneric\" {}").unwrap();
+        let mut srv_m = Manifest { name: "Сервер".into(), uid: "srvpack01".into(), on: true, ..Default::default() };
+        srv_m.textures.insert("srv/wall".into(), TexNote { title: "Стена".into(), ..Default::default() });
+        save_manifest(&srv_dir, &srv_m).unwrap();
+        reload();
+
+        // Archive only id1: files remain untouched, MINE stays enabled, id2 stays visible, loose is not authored.
+        assert!(set_mine_archived(&id1, true).unwrap());
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}.vmt"))).unwrap(), b"\"LightmappedGeneric\" { \"$basetexture\" \"x\" }");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}.vtf"))).unwrap(), b"vtf1");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}_normal.vtf"))).unwrap(), b"nor1");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{id1}_pbr.vmt"))).unwrap(), b"pbr1");
+        assert!(get(MINE).unwrap().m.on);
+
+        // Fresh reload simulates a new process reading pack.json from disk.
+        reload();
+        let cat = mine_catalog();
+        assert!(cat.on);
+        assert!(cat.authored.contains(&id1) && cat.authored.contains(&id2));
+        assert!(!cat.authored.contains(&loose));
+        assert!(cat.archived.contains(&id1));
+        assert!(!cat.archived.contains(&id2));
+
+        // Foreign, server, stock, loose, and traversal ids are refused.
+        assert!(set_mine_archived("peer/wall", true).is_err());
+        assert!(set_mine_archived("srv/wall", true).is_err());
+        assert!(set_mine_archived("brick/stock", true).is_err());
+        assert!(set_mine_archived(&loose, true).is_err());
+        assert!(set_mine_archived("../evil", true).is_err());
+
+        // Export strips local archive flags from exported pack.json.
+        let z = d.join("mine.zip");
+        export(MINE, &z).unwrap();
+        let mut zr = Zip::open(&z).unwrap();
+        let me = zr.entries.iter().find(|e| e.name == MANIFEST).unwrap().clone();
+        let exported: Manifest = serde_json::from_slice(&zr.read(&me).unwrap()).unwrap();
+        assert!(exported.archived.is_empty());
+
+        // Explicit restore brings id1 back; re-saving via note_held also unarchives an archived id.
+        assert!(set_mine_archived(&id1, false).unwrap());
+        assert!(!mine_catalog().archived.contains(&id1));
+        assert!(set_mine_archived(&id1, true).unwrap());
+        assert!(mine_catalog().archived.contains(&id1));
+        note_held(&mine.dir, &id1, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
+        assert!(!mine_catalog().archived.contains(&id1));
+
         drop(_guard);
         let _ = std::fs::remove_dir_all(&d);
     }

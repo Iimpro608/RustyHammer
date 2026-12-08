@@ -31,13 +31,14 @@ pub struct WfParams {
     /// second about its middle (own materials' Proxies)
     pub motion: Vec4,
     /// x: frames stacked in the base texture (1 = still), y: frames a second,
-    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha, 3 = 1 - tex1 alpha, 4 = tex5)
+    /// z: shine mask source (0 = none, 1 = tex3 alpha, 2 = tex1 alpha, 3 = 1 - tex1 alpha, 4 = tex5),
+    /// w: DX12 PBR parallax center in [0, 1] when `pbr.w > 0` (0 otherwise)
     pub anim: Vec4,
     /// DX12 PBR preview parameters:
     /// x: 1 = DX12 PBR preview active (0 = ordinary stock shading),
     /// y: 1 = relief and shine stage enabled (`settings.material_relief`), 0 = color + AO only,
     /// z: 1 = layer 2 normal map bound in tex7 (2-layer `PBR_Brush` blend with relief on),
-    /// w: reserved (0)
+    /// w: DX12 PBR parallax depth in UV space (> 0 = single-layer opaque POM active via `tex3.a` and `anim.w` center; 0 = flat)
     pub pbr: Vec4,
 }
 

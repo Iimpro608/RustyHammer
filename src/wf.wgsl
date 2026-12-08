@@ -17,9 +17,11 @@ struct WfParams {
     extra: vec4<f32>,
     // x, y: scroll in picture widths a second along u and v, z: turn in degrees a second
     motion: vec4<f32>,
-    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5)
+    // x: stacked frames (1 = still), y: fps, z: shine mask (0 = none, 1 = t3.a, 2 = t1.a, 3 = 1 - t1.a, 4 = t5),
+    // w: DX12 parallax center in [0, 1] when pbr.w > 0
     anim: vec4<f32>,
-    // DX12 preview: x = active (0/1), y = relief & shine on (0/1), z = layer 2 normal in t7 (0/1), w = reserved
+    // DX12 preview: x = active (0/1), y = relief & shine on (0/1), z = layer 2 normal in t7 (0/1),
+    // w = single-layer opaque parallax depth in UV space (> 0 enables POM on t3.a; 0 = flat)
     pbr: vec4<f32>,
 };
 
@@ -267,6 +269,106 @@ fn perturb_normal(n_geo: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f
     let rz = select(relief.z, sqrt(max(1.0 - dot(relief.xy, relief.xy), 0.0)), relief.z < -0.9);
     return normalize(tu * inv * relief.x + tv * inv * relief.y + n_geo * max(rz, 0.05));
 }
+// Bounded parallax occlusion mapping for single-layer opaque DX12 PBR materials.
+// Normal map alpha stores height in [0, 1]; `depth` is dimensionless in material UV and `center_raw` sits in [0, 1].
+// Derives the cotangent frame from screen-space position and UV derivatives (already V-flip, mirror and transform aware)
+// and samples only via explicit `textureSampleGrad` with unmodified surface derivatives.
+fn parallax_uv(
+    uv0: vec2<f32>,
+    n_geo: vec3<f32>,
+    world_pos: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    depth: f32,
+    center_raw: f32,
+) -> vec2<f32> {
+    let to_eye = view.world_position - world_pos;
+    let eye_len2 = dot(to_eye, to_eye);
+    if (eye_len2 <= 1e-12) {
+        return uv0;
+    }
+    let eye = to_eye * inverseSqrt(eye_len2);
+    let ndv = dot(n_geo, eye);
+    if (ndv <= 1e-4) {
+        return uv0;
+    }
+    let g_n = cross(dp2, dp1);
+    let g_len2 = dot(g_n, g_n);
+    if (g_len2 <= 1e-20 || dot(n_geo, g_n) <= 1e-4 * sqrt(g_len2)) {
+        return uv0;
+    }
+    let duv_scale = length(duv1) * length(duv2);
+    let uv_det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if (duv_scale <= 1e-12 || abs(uv_det) <= 1e-4 * duv_scale) {
+        return uv0;
+    }
+    let dp2perp = cross(n_geo, dp2);
+    let dp1perp = cross(dp1, n_geo);
+    let tu = dp2perp * duv1.x + dp1perp * duv2.x;
+    let tv = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_t2 = max(dot(tu, tu), dot(tv, tv));
+    if (max_t2 <= 1e-20) {
+        return uv0;
+    }
+    let inv_t = inverseSqrt(max_t2);
+    let t_u = tu * inv_t;
+    let t_v = tv * inv_t;
+
+    let vt = vec2<f32>(dot(eye, t_u), dot(eye, t_v));
+    let vt_len = length(vt);
+    if (vt_len <= 1e-5) {
+        return uv0;
+    }
+    // Clamp extreme grazing slopes and fade smoothly to zero right at the silhouette edge.
+    let slope_raw = vt / max(ndv, 0.2);
+    let slope_len = length(slope_raw);
+    let max_slope = 2.5;
+    let slope = select(slope_raw, slope_raw * (max_slope / max(slope_len, 1e-5)), slope_len > max_slope);
+    let grazing_fade = smoothstep(0.0, 0.15, ndv);
+    var total_off = slope * (depth * grazing_fade);
+    let off_len = length(total_off);
+    if (off_len <= 1e-6) {
+        return uv0;
+    }
+    let max_off = 0.35;
+    if (off_len > max_off) {
+        total_off = total_off * (max_off / off_len);
+    }
+
+    let center = clamp(center_raw, 0.0, 1.0);
+    let max_steps = u32(round(mix(16.0, 8.0, clamp(ndv, 0.0, 1.0))));
+    let step_h = 1.0 / f32(max_steps);
+
+    // Search from height 1 down to 0 along the eye ray through (uv0, center):
+    // at a positive-U eye ray, heights above center shift +U and heights below center shift -U.
+    var layer_h = 1.0;
+    var cur_uv = uv0 + (1.0 - center) * total_off;
+    var cur_h = textureSampleGrad(t3, s3, cur_uv, duv1, duv2).a;
+    if (cur_h >= layer_h) {
+        return cur_uv;
+    }
+    var prev_uv = cur_uv;
+    var prev_layer_h = layer_h;
+    var prev_h = cur_h;
+    for (var step = 1u; step <= max_steps; step = step + 1u) {
+        prev_uv = cur_uv;
+        prev_layer_h = layer_h;
+        prev_h = cur_h;
+        layer_h = select(max(1.0 - f32(step) * step_h, 0.0), 0.0, step == max_steps);
+        cur_uv = uv0 + (layer_h - center) * total_off;
+        cur_h = textureSampleGrad(t3, s3, cur_uv, duv1, duv2).a;
+        if (cur_h >= layer_h) {
+            break;
+        }
+    }
+    let prev_gap = max(prev_layer_h - prev_h, 0.0);
+    let cur_gap = max(cur_h - layer_h, 0.0);
+    let denom = prev_gap + cur_gap;
+    let frac = select(1.0, clamp(prev_gap / max(denom, 1e-5), 0.0, 1.0), denom > 1e-5);
+    return mix(prev_uv, cur_uv, frac);
+}
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let uv = vec3<f32>(in.uv, 1.0);
@@ -281,22 +383,33 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         uv1 = vec2<f32>(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + vec2<f32>(0.5) + fract(p.motion.xy * globals.time);
     }
     let uv2 = vec2<f32>(dot(p.xf2a.xyz, uv), dot(p.xf2b.xyz, uv));
-    // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
-    let n1 = max(p.anim.x, 1.0);
-    var c = textureSampleGrad(t1, s1, framed(uv1, p.anim, globals.time), dpdx(uv1) * vec2<f32>(1.0, 1.0 / n1), dpdy(uv1) * vec2<f32>(1.0, 1.0 / n1));
-    let base_a = select(1.0, c.a, p.flags.y >= 0.5);
-    let c2 = textureSample(t2, s2, uv2);
-    // every sample and derivative before the first discard: they need all four pixels of a quad
-    let relief_s = textureSample(t3, s3, uv1);
-    let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
-    let relief_a = relief_s.a;
-    let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+    // every derivative and implicit-gradient sample before the first discard or non-uniform branch:
+    // they need all four pixels of a quad
     let dp1 = dpdx(in.world_position.xyz);
     let dp2 = dpdy(in.world_position.xyz);
     let duv1 = dpdx(uv1);
     let duv2 = dpdy(uv1);
     let duv2_x = dpdx(uv2);
     let duv2_y = dpdy(uv2);
+    let c2 = textureSample(t2, s2, uv2);
+    let det = textureSample(t4, s4, uv1 * max(p.extra.y, 0.001)).rgb;
+
+    let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
+    let pbr_on = p.pbr.x > 0.5;
+    let pbr_relief = p.pbr.y > 0.5;
+    let pom_on = pbr_on && pbr_relief && p.extra.x > 0.5 && p.pbr.w > 0.0 && p.flags.x == 0.0 && p.flags.z < 0.5;
+    var uv1_sample = uv1;
+    if (pom_on && dot(in.world_normal, in.world_normal) > 1e-20) {
+        uv1_sample = parallax_uv(uv1, n_geo, in.world_position.xyz, dp1, dp2, duv1, duv2, p.pbr.w, p.anim.w);
+    }
+
+    // the stacked frames sample with the plain picture's slopes: the jump at a frame's edge would pick the smallest mip
+    let n1 = max(p.anim.x, 1.0);
+    var c = textureSampleGrad(t1, s1, framed(uv1_sample, p.anim, globals.time), duv1 * vec2<f32>(1.0, 1.0 / n1), duv2 * vec2<f32>(1.0, 1.0 / n1));
+    let base_a = select(1.0, c.a, p.flags.y >= 0.5);
+    let relief_s = textureSampleGrad(t3, s3, uv1_sample, duv1, duv2);
+    let relief = relief_s.rgb * 2.0 - vec3<f32>(1.0);
+    let relief_a = relief_s.a;
     if (p.flags.y < 0.5) {
         c = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
@@ -318,18 +431,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
     if (p.flags.x > 0.0 && c.a < p.flags.x) {
         discard;
     }
-    let pbr_on = p.pbr.x > 0.5;
-    let pbr_relief = p.pbr.y > 0.5;
     var mrao = vec3<f32>(0.0, 0.8, 1.0);
     if (pbr_on) {
-        mrao = textureSampleGrad(t6, s3, uv1, duv1, duv2).rgb;
+        mrao = textureSampleGrad(t6, s3, uv1_sample, duv1, duv2).rgb;
         if (blend_w > 0.0) {
             let mrao2 = textureSampleGrad(t8, s3, uv2, duv2_x, duv2_y).rgb;
             mrao = mix(mrao, mrao2, blend_w);
         }
         mrao = clamp(mrao, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    let n_geo = select(-normalize(in.world_normal), normalize(in.world_normal), front);
     var n = n_geo;
     if (pbr_on) {
         if (pbr_relief) {

@@ -43,6 +43,20 @@ impl MaterialPreview {
     }
 }
 
+/// Default `$parallaxdepth` in shaderapidx12's PBR shaders when `$parallax 1` omits `$parallaxdepth`.
+pub const DEFAULT_DX12_PARALLAX_DEPTH: f32 = 0.0030;
+/// Default `$parallaxcenter` when `$parallax 1` omits `$parallaxcenter`.
+pub const DEFAULT_DX12_PARALLAX_CENTER: f32 = 0.5;
+/// Upper bound on authored `$parallaxdepth` (dimensionless in material UV); larger values are rejected.
+pub const MAX_DX12_PARALLAX_DEPTH: f32 = 0.25;
+
+/// Validated parallax height parameters for an eligible single-layer opaque DX12 PBR companion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dx12Parallax {
+    pub depth: f32,
+    pub center: f32,
+}
+
 /// Resolved DX12-mod preview description for a supported lit `PBR_Brush` / `PBR_Model` material.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dx12MatDesc {
@@ -69,6 +83,8 @@ pub struct Dx12MatDesc {
     pub mrao: Option<String>,
     /// Layer 2 linear MRAO VTF path for 2-layer `PBR_Brush` (`dev/default_mrao` resolves to `None`).
     pub mrao2: Option<String>,
+    /// Validated parallax height controls when single-layer opaque companion height is eligible.
+    pub parallax: Option<Dx12Parallax>,
 }
 
 /// Sentinel MRAO path shipped by shaderapidx12 and absent from map/project files.
@@ -796,6 +812,50 @@ pub(crate) fn load_dx12_companion(vfs: &Vfs, name: &str) -> Option<Dx12RawCompan
     Some(Dx12RawCompanion { base_shader, companion, shader, params })
 }
 
+fn parse_dx12_parallax_enabled(val: Option<&str>) -> bool {
+    let Some(s) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if s.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return false;
+    }
+    s.parse::<f32>().ok().is_some_and(|v| v.is_finite() && v == 1.0)
+}
+
+fn parse_dx12_parallax_controls(
+    parallax: Option<&str>,
+    depth: Option<&str>,
+    center: Option<&str>,
+) -> Option<Dx12Parallax> {
+    if !parse_dx12_parallax_enabled(parallax) {
+        return None;
+    }
+    let depth = match depth {
+        None => DEFAULT_DX12_PARALLAX_DEPTH,
+        Some(raw) => {
+            let v = raw.trim().parse::<f32>().ok()?;
+            if !v.is_finite() || v <= 0.0 || v > MAX_DX12_PARALLAX_DEPTH {
+                return None;
+            }
+            v
+        }
+    };
+    let center = match center {
+        None => DEFAULT_DX12_PARALLAX_CENTER,
+        Some(raw) => {
+            let v = raw.trim().parse::<f32>().ok()?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return None;
+            }
+            v
+        }
+    };
+    Some(Dx12Parallax { depth, center })
+}
+
 /// Resolves an editor-only DX12-mod PBR preview branch when the material is directly `PBR_Brush` / `PBR_Model`
 /// or a lit stock shader with a safe `>=DX120` / `==DX120` / `>=DX110` `$fallbackmaterial` pointing to one.
 /// Fails closed (`None`) on missing companions, unsupported shaders, unsafe paths, cycles, broken includes,
@@ -934,6 +994,93 @@ pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
     let mrao = read_mrao("$mraotexture")?;
     let mrao2 = if base2.is_some() { read_mrao("$mraotexture2")? } else { None };
 
+    let has_nonempty = |k: &str| get(k).map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_multilayer_keys = base2.is_some()
+        || [
+            "$basetexture2",
+            "$basetexture3",
+            "$basetexture4",
+            "$bumpmap2",
+            "$bumpmap3",
+            "$bumpmap4",
+            "$normalmap2",
+            "$normaltexture2",
+            "$mraotexture2",
+            "$mraotexture3",
+            "$mraotexture4",
+            "$basetexturetransform2",
+            "$basetexturetransform3",
+            "$basetexturetransform4",
+            "$bumptransform2",
+            "$bumptransform3",
+            "$bumptransform4",
+        ]
+        .iter()
+        .any(|k| has_nonempty(k));
+
+    let xf1_valid_for_parallax = match get("$basetexturetransform").map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(raw) => parse_transform_matrix(raw).is_some_and(|m| {
+            let det = m[0] * m[4] - m[1] * m[3];
+            det.is_finite() && det.abs() > 1e-6
+        }),
+    };
+
+    let bump_animated_proxy = proxies.is_some_and(|pr| {
+        pr.children().iter().any(|p| {
+            if p.key.eq_ignore_ascii_case("animatedtexture") {
+                let target_var = p.get("animatedtexturevar").map(str::trim);
+                let frame_var = p.get("animatedtextureframenumvar").map(str::trim);
+                target_var.is_some_and(|v| {
+                    v.eq_ignore_ascii_case("$bumpmap")
+                        || v.eq_ignore_ascii_case("$normalmap")
+                        || v.eq_ignore_ascii_case("$normaltexture")
+                        || v.eq_ignore_ascii_case("$bumpframe")
+                }) || frame_var.is_some_and(|v| v.eq_ignore_ascii_case("$bumpframe"))
+            } else if p.key.eq_ignore_ascii_case("texturescroll") {
+                p.get("texturescrollvar")
+                    .map(str::trim)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("$bumptransform"))
+            } else if p.key.eq_ignore_ascii_case("texturetransform") {
+                p.get("resultvar")
+                    .map(str::trim)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("$bumptransform"))
+            } else {
+                false
+            }
+        })
+    });
+
+    let alpha_raw_ok = match get("$alpha").map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(raw) => raw.parse::<f32>().ok().is_some_and(|a| a.is_finite() && a >= 1.0),
+    };
+
+    let parallax = if !has_multilayer_keys
+        && !translucent
+        && alphatest.is_none()
+        && alpha >= 1.0
+        && alpha_raw_ok
+        && !ssbump
+        && !bump1_mismatch
+        && !bump_animated_proxy
+        && xf1_valid_for_parallax
+    {
+        parse_dx12_parallax_controls(
+            get("$parallax"),
+            get("$parallaxdepth"),
+            get("$parallaxcenter"),
+        )
+        .filter(|_| {
+            bump.as_deref().is_some_and(|bump_path| {
+                vfs.read(bump_path)
+                    .is_some_and(|bytes| crate::texture::has_varying_height_alpha(&bytes))
+            })
+        })
+    } else {
+        None
+    };
+
     Some(Dx12MatDesc {
         companion,
         shader,
@@ -950,6 +1097,7 @@ pub fn resolve_dx12(vfs: &Vfs, name: &str) -> Option<Dx12MatDesc> {
         bump2,
         mrao,
         mrao2,
+        parallax,
     })
 }
 
@@ -1569,6 +1717,131 @@ mod tests {
         let ok_patch = resolve_dx12(&vfs, "t/patch_inherit_ok").expect("surfaceprop patch inherits DX12");
         assert_eq!(ok_patch.companion, "t/real_pbr");
         assert_eq!(ok_patch.mrao.as_deref(), Some("materials/t/a_mrao.vtf"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx12_parallax_parses_defaults_authored_and_rejects_bad_controls() {
+        // Disabled or invalid $parallax flag
+        assert_eq!(parse_dx12_parallax_controls(None, None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("0"), None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("false"), None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("-1"), None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("2"), None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("NaN"), None, None), None);
+        assert_eq!(parse_dx12_parallax_controls(Some("abc"), None, None), None);
+
+        // Enabled with omitted depth/center uses safe defaults (0.0030 and 0.5)
+        assert_eq!(
+            parse_dx12_parallax_controls(Some("1"), None, None),
+            Some(Dx12Parallax { depth: DEFAULT_DX12_PARALLAX_DEPTH, center: DEFAULT_DX12_PARALLAX_CENTER })
+        );
+        assert_eq!(
+            parse_dx12_parallax_controls(Some("true"), Some("0.03"), Some(".5")),
+            Some(Dx12Parallax { depth: 0.03, center: 0.5 })
+        );
+        assert_eq!(
+            parse_dx12_parallax_controls(Some("1"), Some("0.05"), Some("0")),
+            Some(Dx12Parallax { depth: 0.05, center: 0.0 })
+        );
+        assert_eq!(
+            parse_dx12_parallax_controls(Some("1"), Some("0.25"), Some("1")),
+            Some(Dx12Parallax { depth: 0.25, center: 1.0 })
+        );
+
+        // Malformed, zero/negative, non-finite or unreasonably large values reject without surprise substitution
+        for bad_depth in ["", "0", "-0.01", "0.5", "10", "NaN", "inf", "abc"] {
+            assert_eq!(
+                parse_dx12_parallax_controls(Some("1"), Some(bad_depth), Some("0.5")),
+                None,
+                "bad depth {bad_depth:?} must disable parallax"
+            );
+        }
+        for bad_center in ["", "-0.01", "1.01", "NaN", "inf", "abc"] {
+            assert_eq!(
+                parse_dx12_parallax_controls(Some("1"), Some("0.03"), Some(bad_center)),
+                None,
+                "bad center {bad_center:?} must disable parallax"
+            );
+        }
+    }
+
+    #[test]
+    fn dx12_parallax_eligibility_requires_single_layer_opaque_aligned_varying_vtf() {
+        let flat_n = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
+        let varying_h = [24u8, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232];
+        let const_h = [128u8; 16];
+        let base_vtf = crate::content::vtf::encode(&image::RgbaImage::from_pixel(4, 4, image::Rgba([140, 110, 90, 255]))).bytes;
+        let mrao_vtf = crate::content::vtf::encode_data(&image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 200, 255, 255]))).bytes;
+        let normalh_var = crate::content::vtf::encode_normal_map(&flat_n, false, Some(&varying_h)).bytes;
+        let normalh_const = crate::content::vtf::encode_normal_map(&flat_n, false, Some(&const_h)).bytes;
+        let normal_noalpha = crate::content::vtf::encode_normal(&flat_n, 2.0).bytes;
+
+        let (dir, vfs) = temp_vfs(
+            "parallax_elig",
+            &[
+                ("materials/p/base.vtf", &base_vtf),
+                ("materials/p/base2.vtf", &base_vtf),
+                ("materials/p/mrao.vtf", &mrao_vtf),
+                ("materials/p/nh_var.vtf", &normalh_var),
+                ("materials/p/nh_const.vtf", &normalh_const),
+                ("materials/p/n_noalpha.vtf", &normal_noalpha),
+                // Default depth/center on eligible PBR_Brush
+                ("materials/p/def.vmt", b"\"LightmappedGeneric\" { \"$basetexture\" \"p/base\" \">=DX120\" { \"$fallbackmaterial\" \"p/def_pbr\" } }\n"),
+                ("materials/p/def_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$mraotexture\" \"p/mrao\" \"$parallax\" \"1\" }\n"),
+                // Authored depth/center (as generated by content::import)
+                ("materials/p/auth_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$mraotexture\" \"p/mrao\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" \"$parallaxcenter\" \"0.5\" }\n"),
+                // Eligible PBR_Model with legacy $normaltexture and matching transform
+                ("materials/models/p/prop_pbr.vmt", b"\"PBR_Model\" { \"$basetexture\" \"p/base\" \"$basetexturetransform\" \"center .5 .5 scale 2 2\" \"$normaltexture\" \"p/nh_var\" \"$bumptransform\" \"center .5 .5 scale 2 2\" \"$mraotexture\" \"p/mrao\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.02\" \"$parallaxcenter\" \"0.4\" }\n"),
+                // Invalid depth keeps companion active but flat
+                ("materials/p/bad_depth_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0\" }\n"),
+                ("materials/p/huge_depth_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"2.0\" }\n"),
+                // Constant alpha and no-alpha bump stay flat
+                ("materials/p/const_a_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_const\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/no_a_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/n_noalpha\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                // Translucent, alpha-tested, ssbump, mismatched/degenerate transform, animated bump, multi-layer stay flat
+                ("materials/p/trans_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$translucent\" \"1\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/alpha_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$alpha\" \"0.5\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/cutout_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$alphatest\" \"1\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/ssbump_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$ssbump\" \"1\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/xf_mismatch_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$bumptransform\" \"scale 2 2\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/xf_degen_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexturetransform\" \"scale 0 1\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/anim_bump_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" \"Proxies\" { \"AnimatedTexture\" { \"animatedtexturevar\" \"$bumpmap\" \"animatedtextureframenumvar\" \"$bumpframe\" \"animatedtextureframerate\" \"10\" } } }\n"),
+                ("materials/p/two_layer_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture2\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/layer3_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexture3\" \"p/base2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+                ("materials/p/layer_xf_pbr.vmt", b"\"PBR_Brush\" { \"$basetexture\" \"p/base\" \"$basetexturetransform2\" \"scale 2 2\" \"$bumpmap\" \"p/nh_var\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n"),
+            ],
+        );
+
+        let def = resolve_dx12(&vfs, "p/def").expect("default parallax brush resolves");
+        assert_eq!(def.parallax, Some(Dx12Parallax { depth: DEFAULT_DX12_PARALLAX_DEPTH, center: DEFAULT_DX12_PARALLAX_CENTER }));
+
+        let auth = resolve_dx12(&vfs, "p/auth_pbr").expect("authored parallax brush resolves");
+        assert_eq!(auth.parallax, Some(Dx12Parallax { depth: 0.03, center: 0.5 }));
+
+        let prop = resolve_dx12(&vfs, "models/p/prop_pbr").expect("authored parallax model resolves");
+        assert_eq!(prop.parallax, Some(Dx12Parallax { depth: 0.02, center: 0.4 }));
+
+        for flat_name in [
+            "p/bad_depth_pbr",
+            "p/huge_depth_pbr",
+            "p/const_a_pbr",
+            "p/no_a_pbr",
+            "p/trans_pbr",
+            "p/alpha_pbr",
+            "p/cutout_pbr",
+            "p/ssbump_pbr",
+            "p/xf_mismatch_pbr",
+            "p/xf_degen_pbr",
+            "p/anim_bump_pbr",
+            "p/two_layer_pbr",
+            "p/layer3_pbr",
+            "p/layer_xf_pbr",
+        ] {
+            let desc = resolve_dx12(&vfs, flat_name).unwrap_or_else(|| panic!("{flat_name} should stay active companion"));
+            assert_eq!(desc.parallax, None, "{flat_name} must remain flat");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

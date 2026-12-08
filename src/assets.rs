@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 
-use crate::material::{Dx12MatDesc, MaterialPreview};
+use crate::material::{Dx12MatDesc, Dx12Parallax, MaterialPreview};
 use crate::pick::Bvh;
 use crate::render::{self, WfMaterial, WfParams};
 use crate::scene::{self, AssetBatch, MatCpu, Mode, ModelInfo, ReliefSpec, TexRef};
@@ -40,6 +40,7 @@ struct Dx12Spec {
     bump2: Option<String>,
     mrao: Option<String>,
     mrao2: Option<String>,
+    parallax: Option<Dx12Parallax>,
 }
 
 impl Dx12Spec {
@@ -58,6 +59,7 @@ impl Dx12Spec {
             bump2: d.bump2.map(|p| scene::data_key(&p, own)),
             mrao: d.mrao.map(|p| scene::data_key(&p, own)),
             mrao2: d.mrao2.map(|p| scene::data_key(&p, own)),
+            parallax: d.parallax,
         }
     }
 
@@ -609,6 +611,18 @@ impl Lib {
         };
         let lin = |c: f32| c.max(0.0).powf(2.2);
         let is_model = name == scene::MISSING_MODEL_MAT || name.starts_with("models/");
+        let parallax = (apply_relief
+            && has_bump1
+            && tex2.is_none()
+            && spec.alphatest.is_none()
+            && !spec.translucent
+            && spec.alpha >= 1.0)
+            .then_some(spec.parallax)
+            .flatten();
+        let (parallax_depth, parallax_center) = match parallax {
+            Some(px) => (px.depth, px.center),
+            None => (0.0, 0.0),
+        };
         let p = WfParams {
             tint: Vec4::new(lin(spec.tint[0]), lin(spec.tint[1]), lin(spec.tint[2]), spec.alpha),
             xf1a: Vec4::new(spec.xf1[0], spec.xf1[1], spec.xf1[2], if is_model { 1.0 } else { 0.0 }),
@@ -618,8 +632,8 @@ impl Lib {
             flags: Vec4::new(cutoff, 1.0, if tex2.is_some() { 1.0 } else { 0.0 }, if spec.nofog { -1.0 } else { 0.0 }),
             extra: Vec4::new(if has_bump1 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0),
             motion: Vec4::ZERO,
-            anim: Vec4::new(1.0, 0.0, 0.0, 0.0),
-            pbr: Vec4::new(1.0, if apply_relief { 1.0 } else { 0.0 }, if has_bump2 { 1.0 } else { 0.0 }, 0.0),
+            anim: Vec4::new(1.0, 0.0, 0.0, parallax_center),
+            pbr: Vec4::new(1.0, if apply_relief { 1.0 } else { 0.0 }, if has_bump2 { 1.0 } else { 0.0 }, parallax_depth),
         };
         Some(WfMaterial {
             params: p,
@@ -1018,7 +1032,9 @@ impl Lib {
                             || cur.tex7.id() != self.white.id()
                             || cur.params.extra.x != 0.0
                             || cur.params.pbr.y != 0.0
-                            || cur.params.pbr.z != 0.0)
+                            || cur.params.pbr.z != 0.0
+                            || cur.params.pbr.w != 0.0
+                            || cur.params.anim.w != 0.0)
                 });
                 if changed {
                     if let Some(mut dst) = mats.get_mut(h) {
@@ -1027,6 +1043,8 @@ impl Lib {
                         dst.params.extra.x = 0.0;
                         dst.params.pbr.y = 0.0;
                         dst.params.pbr.z = 0.0;
+                        dst.params.pbr.w = 0.0;
+                        dst.params.anim.w = 0.0;
                     }
                 }
             }
@@ -1253,6 +1271,7 @@ impl Lib {
         base_wf.tex6 = self.white.clone();
         base_wf.tex7 = self.white.clone();
         base_wf.tex8 = self.white.clone();
+        base_wf.params.anim.w = 0.0;
         base_wf.params.pbr = Vec4::ZERO;
         if let Some(h) = self.mats.get(name) {
             if let Some(mut dst) = mats.get_mut(h) {
@@ -2458,6 +2477,133 @@ mod tests {
         lib.drop_loose();
         assert!(!lib.dx12_specs.contains_key("test/late"));
         assert!(!lib.ordinary_backup.contains_key("test/late"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dx12_preview_carries_parallax_params_respects_relief_toggle_and_restores_ordinary() {
+        let dir = test_dir("dx12_parallax");
+        let mats_dir = dir.join("materials/test");
+
+        let flat_n = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
+        let varying_h = [24u8, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232, 24, 232];
+        let const_h = [180u8; 16];
+        let nh_var = crate::content::vtf::encode_normal_map(&flat_n, false, Some(&varying_h)).bytes;
+        let nh_const = crate::content::vtf::encode_normal_map(&flat_n, false, Some(&const_h)).bytes;
+
+        std::fs::write(mats_dir.join("par.vtf"), vtf_solid([150, 120, 100, 255])).unwrap();
+        std::fs::write(mats_dir.join("par_nh.vtf"), &nh_var).unwrap();
+        std::fs::write(mats_dir.join("flat_nh.vtf"), &nh_const).unwrap();
+        std::fs::write(mats_dir.join("par_mrao.vtf"), vtf_data([0, 180, 240])).unwrap();
+
+        std::fs::write(
+            mats_dir.join("par.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/par\" \">=DX120\" { \"$fallbackmaterial\" \"test/par_pbr\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("par_pbr.vmt"),
+            "\"PBR_Brush\" { \"$basetexture\" \"test/par\" \"$bumpmap\" \"test/par_nh\" \"$mraotexture\" \"test/par_mrao\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" \"$parallaxcenter\" \"0.5\" }\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            mats_dir.join("flat.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/par\" \">=DX120\" { \"$fallbackmaterial\" \"test/flat_pbr\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("flat_pbr.vmt"),
+            "\"PBR_Brush\" { \"$basetexture\" \"test/par\" \"$bumpmap\" \"test/flat_nh\" \"$mraotexture\" \"test/par_mrao\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" \"$parallaxcenter\" \"0.5\" }\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            mats_dir.join("cut.vmt"),
+            "\"LightmappedGeneric\" { \"$basetexture\" \"test/par\" \">=DX120\" { \"$fallbackmaterial\" \"test/cut_pbr\" } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mats_dir.join("cut_pbr.vmt"),
+            "\"PBR_Brush\" { \"$basetexture\" \"test/par\" \"$bumpmap\" \"test/par_nh\" \"$mraotexture\" \"test/par_mrao\" \"$alphatest\" \"1\" \"$parallax\" \"1\" \"$parallaxdepth\" \"0.03\" }\n",
+        )
+        .unwrap();
+
+        let vfs = Arc::new(Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]));
+        let (mut images, mut meshes, mut mats) = (Assets::<Image>::default(), Assets::<Mesh>::default(), Assets::<WfMaterial>::default());
+        let mut lib = Lib::new(vfs, &mut images, &mut meshes, &mut mats);
+        lib.relief_applied = true;
+        let mut st = scene::Stats::default();
+        let batch = scene::build_assets(
+            &lib.vfs,
+            &[],
+            &["test/par".into(), "test/flat".into(), "test/cut".into()],
+            &HashSet::new(),
+            &HashSet::new(),
+            true,
+            None,
+            &mut st,
+        );
+        lib.upload(batch, &mut images, &mut meshes, &mut mats);
+
+        let par_h = lib.mats["test/par"].clone();
+        let par_model_h = lib.model_mat("test/par", &mut mats);
+        let flat_h = lib.mats["test/flat"].clone();
+        let cut_h = lib.mats["test/cut"].clone();
+        let par_ord = mats.get(&par_h).unwrap().clone();
+        let par_model_ord = mats.get(&par_model_h).unwrap().clone();
+
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Dx12);
+        let par_dx = mats.get(&par_h).unwrap();
+        assert_eq!(par_dx.params.pbr.x, 1.0);
+        assert_eq!(par_dx.params.pbr.y, 1.0);
+        assert_eq!(par_dx.params.extra.x, 1.0);
+        assert!((par_dx.params.pbr.w - 0.03).abs() < 1e-6);
+        assert!((par_dx.params.anim.w - 0.5).abs() < 1e-6);
+
+        let par_model_dx = mats.get(&par_model_h).unwrap();
+        assert_eq!(par_model_dx.params.xf1a.w, 1.0);
+        assert!((par_model_dx.params.pbr.w - 0.03).abs() < 1e-6);
+        assert!((par_model_dx.params.anim.w - 0.5).abs() < 1e-6);
+
+        // Constant-alpha and alpha-tested companions stay active DX12 but flat (pbr.w == 0, anim.w == 0).
+        let flat_dx = mats.get(&flat_h).unwrap();
+        assert_eq!(flat_dx.params.pbr.x, 1.0);
+        assert_eq!(flat_dx.params.pbr.w, 0.0);
+        assert_eq!(flat_dx.params.anim.w, 0.0);
+        let cut_dx = mats.get(&cut_h).unwrap();
+        assert_eq!(cut_dx.params.pbr.x, 1.0);
+        assert_eq!(cut_dx.params.pbr.w, 0.0);
+        assert_eq!(cut_dx.params.anim.w, 0.0);
+
+        // Disabling material_relief disables parallax immediately on both brush and model copy.
+        set_relief(&mut lib, &mut images, &mut mats, false);
+        for h in [&par_h, &par_model_h] {
+            let m = mats.get(h).unwrap();
+            assert_eq!(m.params.pbr.x, 1.0);
+            assert_eq!(m.params.pbr.y, 0.0);
+            assert_eq!(m.params.pbr.w, 0.0);
+            assert_eq!(m.params.anim.w, 0.0);
+            assert_eq!(m.params.extra.x, 0.0);
+            assert_eq!(m.tex3.id(), lib.white.id());
+        }
+
+        // Re-enabling material_relief restores parallax params.
+        set_relief(&mut lib, &mut images, &mut mats, true);
+        lib.ensure_dx12_up_to_date(&mut mats);
+        drain_preview_jobs(&mut lib, &mut images, &mut mats);
+        for h in [&par_h, &par_model_h] {
+            let m = mats.get(h).unwrap();
+            assert_eq!(m.params.pbr.y, 1.0);
+            assert!((m.params.pbr.w - 0.03).abs() < 1e-6);
+            assert!((m.params.anim.w - 0.5).abs() < 1e-6);
+        }
+
+        // Switching back to Ordinary restores exact original materials.
+        set_preview(&mut lib, &mut images, &mut mats, MaterialPreview::Ordinary);
+        assert!(wf_mat_same(mats.get(&par_h).unwrap(), &par_ord));
+        assert!(wf_mat_same(mats.get(&par_model_h).unwrap(), &par_model_ord));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

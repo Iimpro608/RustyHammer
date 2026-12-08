@@ -5317,13 +5317,20 @@ mod tests {
         (w, out, piece.lo, piece.hi)
     }
 
-    fn drain_sent_ops(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
+    fn drain_sent_msgs(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
         out.try_iter()
             .filter_map(|b| proto::read_frame::<ToServer>(&mut b.as_slice(), proto::MAX_FRAME_UP).ok())
             .filter_map(|f| match f {
                 Frame::Msg(m) => Some(m),
                 _ => None,
             })
+            .collect()
+    }
+
+    fn drain_sent_ops(out: &Receiver<Vec<u8>>) -> Vec<ToServer> {
+        drain_sent_msgs(out)
+            .into_iter()
+            .filter(|m| matches!(m, ToServer::Op { .. }))
             .collect()
     }
 
@@ -5339,12 +5346,12 @@ mod tests {
         assert!(err.contains("не поддерживает «Размер земли»"), "{err}");
         assert_eq!(w.resource::<Editor>().doc.render(), snap);
         assert_eq!(w.resource::<Editor>().doc.lease_capacity(), cap_before);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
         // Ordinary editing keeps working on an older v5 server and sends normal Op (strict_base == false).
         editor::apply_world_key(&mut w, "Небо", "skyname", "sky_day02_01".into()).unwrap();
         flush(&mut w, true);
-        let msgs = drain_sent_ops(&out);
-        assert!(msgs.iter().any(|m| matches!(m, ToServer::Op { strict_base: false, .. })), "{msgs:?}");
+        let ops = drain_sent_ops(&out);
+        assert!(matches!(ops.as_slice(), [ToServer::Op { strict_base: false, .. }]), "{ops:?}");
         ack(&mut w, 1, 6);
 
         // 2) Viewer is refused cleanly with zero mutations and zero wire messages.
@@ -5354,7 +5361,7 @@ mod tests {
         assert!(viewer_action(&w, &act));
         let err = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap_err();
         assert_eq!(err, VIEWER_TEXT);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
 
         // 3) Offline / pending / unsent / active sculpt stroke all refuse before mutating or merging.
         let (mut w, out, lo, hi) = online_groundsize_world(true);
@@ -5368,7 +5375,7 @@ mod tests {
         editor::apply_world_key(&mut w, "Небо", "skyname", "sky_unsent".into()).unwrap();
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 1);
         assert!(crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).is_err());
-        assert!(drain_sent_ops(&out).is_empty(), "must not flush or merge unrelated unsent work");
+        assert!(drain_sent_msgs(&out).is_empty(), "must not flush or merge unrelated unsent work");
     }
 
     #[test]
@@ -5388,17 +5395,21 @@ mod tests {
         let err = crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap_err();
         assert!(err.contains("Недостаточно свободных номеров"), "{err}");
         assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 10, "no live ids consumed on refusal");
-        assert!(drain_sent_ops(&out).iter().any(|m| matches!(m, ToServer::Lease)));
+        let lease_msgs = drain_sent_msgs(&out);
+        assert!(lease_msgs.iter().any(|m| matches!(m, ToServer::Lease)), "{lease_msgs:?}");
+        assert!(!lease_msgs.iter().any(|m| matches!(m, ToServer::Op { .. })), "low lease refusal must emit no Op: {lease_msgs:?}");
 
         // Occupied cut (over spawn at 0 0 8) is refused in Online even when drop == true, never opens local ask modal.
         let err = crate::groundsize::resize(&mut w, Some([512.0, lo[1]]), Some(hi), None, true).unwrap_err();
         assert!(err.contains("нельзя обрезать землю"), "{err}");
         assert!(w.resource::<crate::groundsize::SizeUi>().ask.is_none());
+        assert!(drain_sent_msgs(&out).is_empty(), "occupied cut refusal must emit no wire messages");
 
         // Deliver next lease so lease (10) + lease_next (100) covers 56 ids across the boundary.
         on_msg(&mut w, ToClient::Lease { range: [60_000, 60_100] });
         assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 110);
         let orig_render = w.resource::<Editor>().doc.render();
+        let orig_sky = w.resource::<Editor>().doc.net_state(&NetKey::World("skyname".into()));
         let orig_states: HashMap<NetKey, NetState> = {
             let doc = &w.resource::<Editor>().doc;
             doc.solids().map(|(id, _)| (NetKey::Solid(id), doc.net_state(&NetKey::Solid(id)))).collect()
@@ -5410,35 +5421,77 @@ mod tests {
         assert_eq!(w.resource::<editor::History>().undo.len(), 1);
         assert!(w.resource::<editor::History>().undo[0].strict_ground_size);
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0, "flushed immediately");
-        let sent_msgs = drain_sent_ops(&out);
-        assert_eq!(sent_msgs.len(), 1);
-        let (sent_op, sent_items, sent_base, sent_strict) = match &sent_msgs[0] {
+        let sent_ops = drain_sent_ops(&out);
+        assert_eq!(sent_ops.len(), 1, "{sent_ops:?}");
+        let (sent_op, sent_items, sent_base, sent_strict) = match &sent_ops[0] {
             ToServer::Op { op, items, base, strict_base } => (*op, items.clone(), *base, *strict_base),
             other => panic!("expected strict Op, got {other:?}"),
         };
         assert_eq!((sent_op, sent_base, sent_strict), (1, 5, true));
         assert!(sent_items.iter().all(|it| matches!(it.key, NetKey::Solid(_))), "must only send full NetKey::Solid");
-        assert_eq!(sent_items.len(), 8 + 6, "8 new tiles + 6 sky slabs in one atomic transaction");
+        assert_eq!(sent_items.len(), 8 + 5, "8 new tiles + 5 changed sky slabs (west wall unchanged on east grow) in one atomic transaction");
 
-        // Reconnect catch-up preserves strict_base == true when resending unconfirmed op.
+        // Reconnect catch-up advances server seq (5 -> 6) with a real missed peer update;
+        // retransmitted strict op must retain original base (5, NOT rebased to 6), strict_base == true, and full payload.
+        let peer_prop = crate::doc::Ent {
+            kv: vec![
+                ("id".into(), "920000".into()),
+                ("classname".into(), "info_target".into()),
+                ("origin".into(), "128 64 32".into()),
+            ],
+            subs: String::new(),
+        };
+        let peer_missed_items = vec![
+            Item {
+                key: NetKey::World("skyname".into()),
+                before: orig_sky,
+                after: NetState::World(Some("sky_peer_missed".into())),
+            },
+            Item {
+                key: NetKey::Ent(920_000),
+                before: NetState::Ent(None),
+                after: NetState::Ent(Some(peer_prop)),
+            },
+        ];
+        let expected_accepted_render = {
+            let mut expected_doc = crate::doc::Doc::from_text(PathBuf::from("expected_groundsize.vmf"), orig_render.clone()).unwrap();
+            for it in &peer_missed_items {
+                expected_doc.apply_net(&it.key, &it.after).unwrap();
+            }
+            expected_doc.render()
+        };
+
         lost(&mut w, "drop");
         let out2 = test_link(&mut w);
         let you = w.resource::<Collab>().me.clone().unwrap();
         on_msg(&mut w, ToClient::Welcome {
             you,
             line: "gs-line".into(),
-            seq: 5,
+            seq: 6,
             lease: [0, 0],
             peers: vec![],
             holds: vec![],
             packs: vec![],
-            caught_up: Some(proto::CatchUp { missed: vec![] }),
+            caught_up: Some(proto::CatchUp {
+                missed: vec![(6, 2, "peer-session".into(), 1, peer_missed_items)],
+            }),
             caps: proto::Caps { ground_size: true },
         });
-        let resent = drain_sent_ops(&out2);
-        assert!(resent.iter().any(|m| matches!(m, ToServer::Op { op: 1, base: 5, strict_base: true, .. })), "{resent:?}");
+        assert_eq!(w.resource::<Collab>().seq, 6);
+        assert_eq!(w.resource::<Collab>().sent.len(), 1);
+        assert_eq!(w.resource::<Collab>().sent[0].base, 5, "strict op must retain original base 5 across catch-up to seq 6");
+        let resent_ops = drain_sent_ops(&out2);
+        assert_eq!(resent_ops.len(), 1, "{resent_ops:?}");
+        match &resent_ops[0] {
+            ToServer::Op { op, items, base, strict_base } => {
+                assert_eq!((*op, *base, *strict_base), (1, 5, true));
+                assert_eq!(items, &sent_items, "retransmitted strict op must retain full payload");
+            }
+            other => panic!("expected retransmitted strict Op, got {other:?}"),
+        }
 
-        // Server rejects stale op with facts -> client converges to server state, discards refused slots, and leaves ZERO phantom undo.
+        // Server rejects stale op (base 5 != server seq 6) with facts -> client converges to the updated accepted map
+        // preserving peer changes, discards refused slots, and leaves ZERO phantom undo.
         let facts: Vec<Fact> = sent_items
             .iter()
             .map(|it| Fact {
@@ -5447,9 +5500,13 @@ mod tests {
             })
             .collect();
         on_msg(&mut w, ToClient::Reject { op: 1, why: "stale".into(), text: "Карта на сервере уже изменилась".into(), facts });
-        assert_eq!(w.resource::<Editor>().doc.render(), orig_render);
+        assert_eq!(w.resource::<Editor>().doc.render(), expected_accepted_render);
+        assert_ne!(expected_accepted_render, orig_render);
+        assert_eq!(w.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("sky_peer_missed"), "peer world edit preserved");
+        assert!(w.resource::<Editor>().doc.get(920_000).is_some(), "peer entity preserved");
         assert!(w.resource::<editor::History>().undo.is_empty(), "no phantom undo step after server reject");
         assert!(w.resource::<editor::History>().redo.is_empty());
+        assert!(w.resource::<Collab>().sent.is_empty());
         for it in &sent_items {
             if let NetKey::Solid(id) = it.key {
                 if !orig_states.contains_key(&it.key) {
@@ -5468,7 +5525,9 @@ mod tests {
         // Grow east by 1 column (8 tiles + 6 sky slabs) and confirm at seq 6.
         crate::groundsize::resize(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false).unwrap();
         let grown_render = w.resource::<Editor>().doc.render();
-        let grown_items = match drain_sent_ops(&out).remove(0) {
+        let grown_ops = drain_sent_ops(&out);
+        assert_eq!(grown_ops.len(), 1, "{grown_ops:?}");
+        let grown_items = match grown_ops.into_iter().next().unwrap() {
             ToServer::Op { op: 1, items, base: 5, strict_base: true } => items,
             other => panic!("unexpected {other:?}"),
         };
@@ -5520,7 +5579,7 @@ mod tests {
         assert!(editor::undo(&mut w, true).is_none());
         assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("уже занята другим куском")));
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
 
         // Peer removes the overlapping tile -> Redo now succeeds and confirms at seq 10.
         let peer_rm = Item { key: NetKey::Solid(peer_tile_id), before: peer_add.after, after: NetState::Solid(None, crate::doc::SolidOwner::World) };
@@ -5545,7 +5604,7 @@ mod tests {
         assert!(editor::undo(&mut w, false).is_none(), "peer sculpt must block strict undo");
         assert_eq!(w.resource::<Editor>().doc.solid(added0), Some(after_sculpt.as_str()));
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
 
         // Restore un-sculpted tile, then peer places a prop over the added east strip -> Undo refused due to occupied cut.
         on_msg(&mut w, ToClient::Applied {
@@ -5577,7 +5636,7 @@ mod tests {
         assert!(editor::undo(&mut w, false).is_none(), "peer prop on removed strip must block strict undo");
         assert!(w.resource::<editor::History>().failed.as_deref().is_some_and(|e| e.contains("стоят объекты")));
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
     }
 
     #[test]
@@ -5648,7 +5707,7 @@ mod tests {
         assert_eq!(w.resource::<Editor>().doc.lease_capacity(), 10);
         assert!(w.resource::<editor::History>().undo.is_empty());
         assert_eq!(w.resource::<Editor>().doc.net_touched_any(), 0);
-        assert!(drain_sent_ops(&out).is_empty(), "stale drag must not submit, rebase, or request lease");
+        assert!(drain_sent_msgs(&out).is_empty(), "stale drag must not submit, rebase, or request lease");
 
         // 4) Same seq (6) but mismatched shared line or doc_epoch also refuses without mutating.
         let wrong_line = crate::groundsize::DragBase { doc_epoch: drag_base.doc_epoch, online: Some(("other-line".into(), 6)) };
@@ -5656,7 +5715,7 @@ mod tests {
         let wrong_epoch = crate::groundsize::DragBase { doc_epoch: drag_base.doc_epoch + 1, online: Some(("gs-line".into(), 6)) };
         assert!(crate::groundsize::resize_with_base(&mut w, Some(lo), Some([hi[0] + step, hi[1]]), None, false, Some(wrong_epoch)).is_err());
         assert_eq!(w.resource::<Editor>().doc.render(), snap_after_peer);
-        assert!(drain_sent_ops(&out).is_empty());
+        assert!(drain_sent_msgs(&out).is_empty());
 
         // 5) Control-port JSON never sets internal drag_base (#[serde(skip)]).
         let parsed: crate::groundsel::GroundReq = serde_json::from_value(json!({"op": "size", "lo": lo, "hi": [hi[0] + step, hi[1]]})).unwrap();

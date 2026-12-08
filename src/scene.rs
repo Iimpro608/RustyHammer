@@ -204,6 +204,8 @@ pub struct ModelInfo {
     pub static_prop: bool,
     /// vbsp deletes it as prop_static: it has to be prop_physics.
     pub physics_only: bool,
+    /// Preview state of the cached sequence-0 frame-0 pose when used in stationary override mode.
+    pub pose_preview: model::PosePreview,
     pub skins: usize,
     /// Bevy-space bounds of the rest pose.
     pub min: Vec3,
@@ -227,6 +229,60 @@ pub struct ModelEntry {
     pub parts: Vec<(MeshCpu, Vec<String>)>,
     pub info: ModelInfo,
     pub bvh: Arc<Bvh>,
+}
+
+/// Bevy-space geometry, bounds and picking BVH for an alternate model pose (sequence 0, frame 0).
+pub struct ModelPoseEntry {
+    pub parts: Vec<MeshCpu>,
+    pub min: Vec3,
+    pub max: Vec3,
+    pub rest_lift: f32,
+    pub bvh: Arc<Bvh>,
+}
+
+pub enum ModelPoseBuild {
+    Identical,
+    Posed(ModelPoseEntry),
+    Fallback,
+}
+
+/// Lazily builds Bevy-space sequence-0 frame-0 meshes, bounds and picking BVH for one model
+/// without reloading materials or textures.
+pub fn build_model_seq0(vfs: &Vfs, path: &str) -> ModelPoseBuild {
+    match model::load_seq0(vfs, path) {
+        model::Seq0Load::Identical => ModelPoseBuild::Identical,
+        model::Seq0Load::Unsupported(_) => ModelPoseBuild::Fallback,
+        model::Seq0Load::Posed(meshes) => {
+            let mut parts = Vec::with_capacity(meshes.len());
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            let mut tris = Vec::new();
+            let mut up_face = f32::MAX;
+            for sm in meshes {
+                let pos: Vec<[f32; 3]> = sm.pos.iter().map(|p| to_bevy32(*p)).collect();
+                let nrm: Vec<[f32; 3]> = sm.nrm.iter().map(|p| to_bevy32(*p)).collect();
+                for v in &pos {
+                    lo = lo.min(Vec3::from_array(*v));
+                    hi = hi.max(Vec3::from_array(*v));
+                }
+                for t in sm.idx.chunks_exact(3) {
+                    let [a, b, c] = [0, 1, 2].map(|k| Vec3::from_array(pos[t[k] as usize]));
+                    let up = (0..3).filter_map(|k| nrm.get(t[k] as usize)).map(|n| n[1]).sum::<f32>() / 3.0;
+                    if up > 0.5 {
+                        up_face = up_face.min(a.y.max(b.y).max(c.y));
+                    }
+                    tris.push([a, b, c]);
+                }
+                parts.push(MeshCpu { pos, nrm, uv: sm.uv, color: None, idx: sm.idx });
+            }
+            if lo.x > hi.x {
+                lo = Vec3::ZERO;
+                hi = Vec3::ZERO;
+            }
+            let rest_lift = crate::ground::rest_lift(up_face - lo.y);
+            ModelPoseBuild::Posed(ModelPoseEntry { parts, min: lo, max: hi, rest_lift, bvh: Arc::new(Bvh::new(tris)) })
+        }
+    }
 }
 
 pub const MISSING_MODEL_MAT: &str = "__missing_model";
@@ -1152,7 +1208,7 @@ pub fn build_assets(
                     hi = Vec3::ZERO;
                 }
                 let rest_lift = crate::ground::rest_lift(up_face - lo.y);
-                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None, textures, part_tex };
+                let info = ModelInfo { ok: true, static_prop: m.static_prop, physics_only: m.physics_only, pose_preview: model::PosePreview::Pending, skins: m.skins, min: lo, max: hi, rest_lift, tris: m.tris, lods: m.lods, card_share: m.card_share, error: None, textures, part_tex };
                 (path, ModelEntry { parts, info, bvh: Arc::new(Bvh::new(tris)) }, None)
             }
             Err(e) => {
@@ -1166,6 +1222,7 @@ pub fn build_assets(
                     ok: false,
                     static_prop: true,
                     physics_only: false,
+                    pose_preview: model::PosePreview::Pending,
                     skins: 1,
                     min: Vec3::new(-24.0, 0.0, -24.0),
                     max: Vec3::new(24.0, 48.0, 24.0),

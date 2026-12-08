@@ -1036,6 +1036,7 @@ fn put_box(world: &mut World, vfs: &Vfs, m: &str, ids: &[u64]) {
         ok: false,
         static_prop: true,
         physics_only: false,
+        pose_preview: crate::model::PosePreview::Pending,
         skins: 1,
         min,
         max,

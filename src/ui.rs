@@ -245,6 +245,7 @@ pub fn map_replaced(world: &mut World) {
         t.rect = None;
         t.ask = None;
     }
+    crate::faces::clear_pending(world);
 }
 
 /// Shows the card tab (the selection's settings).
@@ -1179,12 +1180,12 @@ fn hotkeys(
             ui.more_open = false;
         } else if let Some(b) = build.as_mut().filter(|b| b.dialog) {
             b.dialog = false;
-        } else if ui.extra.confirm_delete.is_some() || bsel.as_ref().is_some_and(|b| b.ask_delete.is_some()) {
+        } else if ui.extra.confirm_delete.is_some() || bsel.as_ref().is_some_and(|b| b.ask_delete.is_some()) || face_ui.confirm_open() {
             // its modal answers Esc itself
         } else if ui.settings_open {
             ui.settings_open = false;
         } else if face_ui.browser {
-            face_ui.browser = false;
+            face_ui.close_browser();
         } else if ui.overlay.pick.is_some() {
             ui.overlay.pick = None;
         } else if ui.browser.replace_for {
@@ -3086,7 +3087,7 @@ fn ui_system(
     mut exit: MessageWriter<AppExit>,
     more: MoreRes,
     stage: StageRes,
-    (mut session, paths, explain, mut world_ui, listen): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>),
+    (mut session, paths, explain, mut world_ui, listen, project): (ResMut<crate::app::Session>, Res<crate::AppPaths>, Res<explain::Explain>, ResMut<crate::world::WorldUi>, Option<Res<crate::listen::Listen>>, Option<Res<crate::app::project::ProjectState>>),
     (lit, tview, ggrid, cordon_ui, (shape_draw, water_draw, ground_draw)): (
         Res<crate::lit::Lit>,
         Option<Res<crate::terrain::TerrainView>>,
@@ -4434,7 +4435,8 @@ fn ui_system(
         let np = problems.items.iter().filter(|p| !problems.off.contains(&p.kind) && (!simple || ents.mine.contains(&p.id))).count();
         more::window(&ctx, u, cx.settings, np);
         if let Some(lib) = lib.as_deref() {
-            crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs);
+            let project_root = project.as_deref().and_then(|p| p.cur.as_ref()).map(|l| l.content_dir());
+            crate::faces::browser(&ctx, &face_view, &mut face_ui, cx.actions, &lib.vfs, collab.viewer(), project_root.as_deref());
             matrow::take(&mut face_ui, cx.actions);
             if u.block_pick {
                 if let Some(n) = face_ui.picked.take() {
@@ -4626,7 +4628,7 @@ fn ui_system(
         actions.ui_report["mode_note"] = serde_json::json!(u.mode_note.as_ref().map(|n| serde_json::json!({"text": n.text, "go": n.go.map(|m| m.def().code), "at": n.at().map(|p| [p.x, p.y])})));
         actions.ui_report["faces"] = serde_json::json!({"count": face_view.count, "polys": face_view.polys.len(), "hover": face_view.hover.is_some(), "eyedrop": face_view.eyedrop, "paint": face_view.paint.is_some()});
         actions.ui_report["tab"] = serde_json::json!(match u.tab { Tab::Browser => "browser", Tab::Props => "props", Tab::World => "world", Tab::Opt => "opt" });
-        actions.ui_report["mat_browser"] = serde_json::json!({"open": face_ui.browser, "query": face_ui.query, "total": face_ui.shown_total, "items": face_ui.shown});
+        actions.ui_report["mat_browser"] = serde_json::json!({"open": face_ui.browser, "query": face_ui.query, "total": face_ui.shown_total, "items": face_ui.shown, "show_archived": face_ui.show_archived, "confirm": face_ui.confirm_kind()});
     }
 
     let pos = ctx.input(|i| i.pointer.hover_pos());
@@ -4651,9 +4653,9 @@ fn ui_system(
     if !u.settings_open {
         u.extra.bind.stop();
     }
-    u.text_typing = ctx.text_edit_focused() && !u.confirm_exit && session.confirm.is_none();
+    u.text_typing = ctx.text_edit_focused() && !u.confirm_exit && session.confirm.is_none() && !face_ui.confirm_open();
     // without access the key screen covers the map: no key or click reaches it
-    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some() || !crate::license::ok();
+    u.typing = ctx.text_edit_focused() || u.confirm_exit || session.confirm.is_some() || u.extra.bind.wait.is_some() || face_ui.confirm_open() || !crate::license::ok();
     if !crate::license::ok() {
         u.over_ui = true;
     }

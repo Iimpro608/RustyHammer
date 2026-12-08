@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::phy::{ConvexHull, ValidatedPhy};
-use crate::validate::{Aabb, ValidatedModel, normalize_model_cmp};
+use crate::validate::{Aabb, RenderLod, ValidatedModel, normalize_model_cmp};
 use crate::{CompiledModelBytes, PreparedVariantSource, SourceModelBytes, validate_source_bytes};
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -88,6 +88,159 @@ fn hull_matches(src: &ConvexHull, out: &ConvexHull, scale: f64, pos_tol: f64) ->
     max_bipartite_matching(&adj, n) == n
 }
 
+fn verify_lod_geometry(
+    lod_idx: usize,
+    src_lod: &RenderLod,
+    out_lod: &RenderLod,
+    scale: f64,
+) -> Result<(), String> {
+    if src_lod.lod_index != lod_idx || out_lod.lod_index != lod_idx {
+        return Err(format!(
+            "LOD index metadata mismatch at position {lod_idx} (src={}, out={})",
+            src_lod.lod_index, out_lod.lod_index
+        ));
+    }
+    if lod_idx == 0 {
+        if out_lod.switch_point != 0.0 || src_lod.switch_point != 0.0 {
+            return Err(format!(
+                "LOD 0 switchPoint mismatch (src={}, out={})",
+                src_lod.switch_point, out_lod.switch_point
+            ));
+        }
+    } else {
+        let sp_tol = (src_lod.switch_point.abs() * 1e-5).max(1e-4);
+        if !out_lod.switch_point.is_finite()
+            || out_lod.switch_point <= 0.0
+            || (out_lod.switch_point - src_lod.switch_point).abs() > sp_tol
+        {
+            return Err(format!(
+                "compiled LOD {lod_idx} switchPoint {} differs from source {}",
+                out_lod.switch_point, src_lod.switch_point
+            ));
+        }
+    }
+
+    if out_lod.triangles.len() != src_lod.triangles.len() {
+        return Err(format!(
+            "compiled LOD {lod_idx} render triangle count {} differs from source {}",
+            out_lod.triangles.len(),
+            src_lod.triangles.len()
+        ));
+    }
+    let expected_render_bounds = src_lod.render_bounds.scaled(scale);
+    let pos_tol = (expected_render_bounds.max_extent() * 1e-4).max(2e-3);
+    let uv_tol = 2e-3;
+    let nrm_min_dot = 0.998;
+
+    if !aabb_close(out_lod.render_bounds, expected_render_bounds, pos_tol) {
+        return Err(format!(
+            "compiled LOD {lod_idx} render mesh bounds do not match expected scaled bounds"
+        ));
+    }
+
+    let cell = (pos_tol * 4.0).max(0.05);
+    let tri_cell = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> (i64, i64, i64) {
+        let cx = ((p0[0] + p1[0] + p2[0]) / (3.0 * cell)).floor() as i64;
+        let cy = ((p0[1] + p1[1] + p2[1]) / (3.0 * cell)).floor() as i64;
+        let cz = ((p0[2] + p1[2] + p2[2]) / (3.0 * cell)).floor() as i64;
+        (cx, cy, cz)
+    };
+
+    let mut grid: HashMap<(String, i64, i64, i64), Vec<usize>> =
+        HashMap::with_capacity(out_lod.triangles.len());
+    for (oi, ot) in out_lod.triangles.iter().enumerate() {
+        let c = tri_cell(ot.verts[0].pos, ot.verts[1].pos, ot.verts[2].pos);
+        grid.entry((ot.material_smd_name.to_ascii_lowercase(), c.0, c.1, c.2))
+            .or_default()
+            .push(oi);
+    }
+
+    let mut used = vec![false; out_lod.triangles.len()];
+    for (ti, st) in src_lod.triangles.iter().enumerate() {
+        let exp_pos = [
+            [
+                st.verts[0].pos[0] * scale,
+                st.verts[0].pos[1] * scale,
+                st.verts[0].pos[2] * scale,
+            ],
+            [
+                st.verts[1].pos[0] * scale,
+                st.verts[1].pos[1] * scale,
+                st.verts[1].pos[2] * scale,
+            ],
+            [
+                st.verts[2].pos[0] * scale,
+                st.verts[2].pos[1] * scale,
+                st.verts[2].pos[2] * scale,
+            ],
+        ];
+        let mat_key = st.material_smd_name.to_ascii_lowercase();
+        let (cx, cy, cz) = tri_cell(exp_pos[0], exp_pos[1], exp_pos[2]);
+
+        let mut best: Option<(usize, f64)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = grid.get(&(mat_key.clone(), cx + dx, cy + dy, cz + dz))
+                    else {
+                        continue;
+                    };
+                    for &oi in bucket {
+                        if used[oi] {
+                            continue;
+                        }
+                        let ot = &out_lod.triangles[oi];
+                        // Only cyclic rotations (0,1,2), (1,2,0), (2,0,1) preserve winding.
+                        for rot in 0..3 {
+                            let mut ok = true;
+                            let mut max_err = 0.0_f64;
+                            for k in 0..3 {
+                                let ov = &ot.verts[(k + rot) % 3];
+                                let sv = &st.verts[k];
+                                for a in 0..3 {
+                                    let e = (ov.pos[a] - exp_pos[k][a]).abs();
+                                    if e > pos_tol {
+                                        ok = false;
+                                        break;
+                                    }
+                                    if e > max_err {
+                                        max_err = e;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                if dot3(ov.nrm, sv.nrm) < nrm_min_dot {
+                                    ok = false;
+                                    break;
+                                }
+                                if (ov.uv[0] - sv.uv[0]).abs() > uv_tol
+                                    || (ov.uv[1] - sv.uv[1]).abs() > uv_tol
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && best.is_none_or(|(_, e)| max_err < e) {
+                                best = Some((oi, max_err));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let Some((matched_oi, _)) = best else {
+            return Err(format!(
+                "LOD {lod_idx} render triangle #{ti} (material {:?}) did not match compiled scaled geometry",
+                st.material_smd_name
+            ));
+        };
+        used[matched_oi] = true;
+    }
+
+    Ok(())
+}
+
 /// Pure structural and geometric verification of compiled output against the expected scaled source.
 pub fn verify_validated_pair(
     src_model: &ValidatedModel,
@@ -147,148 +300,102 @@ pub fn verify_validated_pair(
         ));
     }
 
-    if out_model.material_smd_names.len() != src_model.material_smd_names.len()
-        || out_model.material_flags.len() != src_model.material_flags.len()
+    if src_model.material_smd_names.is_empty()
+        || src_model.material_smd_names.len() != src_model.material_flags.len()
+    {
+        return Err("source model has invalid or empty material metadata".to_owned());
+    }
+    if out_model.material_smd_names.is_empty()
+        || out_model.material_smd_names.len() != out_model.material_flags.len()
+        || out_model.material_smd_names.len() > src_model.material_smd_names.len()
     {
         return Err(format!(
-            "compiled material count {} differs from source {}",
+            "compiled material count {} is incompatible with source count {}",
             out_model.material_smd_names.len(),
             src_model.material_smd_names.len()
         ));
     }
-    let src_mats: HashMap<String, i32> = src_model
+    let mut src_mats: HashMap<String, i32> =
+        HashMap::with_capacity(src_model.material_smd_names.len());
+    for (n, &f) in src_model
         .material_smd_names
         .iter()
         .zip(&src_model.material_flags)
-        .map(|(n, &f)| (n.to_ascii_lowercase(), f))
-        .collect();
-    let out_mats: HashMap<String, i32> = out_model
+    {
+        let key = n.to_ascii_lowercase();
+        if key.is_empty() || src_mats.insert(key, f).is_some() {
+            return Err(format!(
+                "source model contains empty or duplicate material name {n:?}"
+            ));
+        }
+    }
+    let mut out_mats: HashMap<String, i32> =
+        HashMap::with_capacity(out_model.material_smd_names.len());
+    for (n, &f) in out_model
         .material_smd_names
         .iter()
         .zip(&out_model.material_flags)
-        .map(|(n, &f)| (n.to_ascii_lowercase(), f))
-        .collect();
-    if src_mats != out_mats {
-        return Err(format!(
-            "compiled materials/flags {out_mats:?} differ from source {src_mats:?}"
-        ));
+    {
+        let key = n.to_ascii_lowercase();
+        if key.is_empty() || out_mats.insert(key, f).is_some() {
+            return Err(format!(
+                "compiled model contains empty or duplicate material name {n:?}"
+            ));
+        }
     }
-
-    // 4. Render mesh: exact triangle count, bounds, and 1-to-1 triangle comparison
-    //    (positions, materials, normals, UVs, and cyclic-only winding).
-    if out_model.triangles.len() != src_model.triangles.len() {
-        return Err(format!(
-            "compiled render triangle count {} differs from source {}",
-            out_model.triangles.len(),
-            src_model.triangles.len()
-        ));
-    }
-    let expected_render_bounds = src_model.render_bounds.scaled(scale);
-    let pos_tol = (expected_render_bounds.max_extent() * 1e-4).max(2e-3);
-    let uv_tol = 2e-3;
-    let nrm_min_dot = 0.998;
-
-    if !aabb_close(out_model.render_bounds, expected_render_bounds, pos_tol) {
-        return Err("compiled render mesh bounds do not match expected scaled bounds".to_owned());
-    }
-
-    let cell = (pos_tol * 4.0).max(0.05);
-    let tri_cell = |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]| -> (i64, i64, i64) {
-        let cx = ((p0[0] + p1[0] + p2[0]) / (3.0 * cell)).floor() as i64;
-        let cy = ((p0[1] + p1[1] + p2[1]) / (3.0 * cell)).floor() as i64;
-        let cz = ((p0[2] + p1[2] + p2[2]) / (3.0 * cell)).floor() as i64;
-        (cx, cy, cz)
-    };
-
-    let mut grid: HashMap<(String, i64, i64, i64), Vec<usize>> =
-        HashMap::with_capacity(out_model.triangles.len());
-    for (oi, ot) in out_model.triangles.iter().enumerate() {
-        let c = tri_cell(ot.verts[0].pos, ot.verts[1].pos, ot.verts[2].pos);
-        grid.entry((ot.material_smd_name.to_ascii_lowercase(), c.0, c.1, c.2))
-            .or_default()
-            .push(oi);
-    }
-
-    let mut used = vec![false; out_model.triangles.len()];
-    for (ti, st) in src_model.triangles.iter().enumerate() {
-        let exp_pos = [
-            [
-                st.verts[0].pos[0] * scale,
-                st.verts[0].pos[1] * scale,
-                st.verts[0].pos[2] * scale,
-            ],
-            [
-                st.verts[1].pos[0] * scale,
-                st.verts[1].pos[1] * scale,
-                st.verts[1].pos[2] * scale,
-            ],
-            [
-                st.verts[2].pos[0] * scale,
-                st.verts[2].pos[1] * scale,
-                st.verts[2].pos[2] * scale,
-            ],
-        ];
-        let mat_key = st.material_smd_name.to_ascii_lowercase();
-        let (cx, cy, cz) = tri_cell(exp_pos[0], exp_pos[1], exp_pos[2]);
-
-        let mut best: Option<(usize, f64)> = None;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let Some(bucket) = grid.get(&(mat_key.clone(), cx + dx, cy + dy, cz + dz)) else {
-                        continue;
-                    };
-                    for &oi in bucket {
-                        if used[oi] {
-                            continue;
-                        }
-                        let ot = &out_model.triangles[oi];
-                        // Only cyclic rotations (0,1,2), (1,2,0), (2,0,1) preserve winding.
-                        for rot in 0..3 {
-                            let mut ok = true;
-                            let mut max_err = 0.0_f64;
-                            for k in 0..3 {
-                                let ov = &ot.verts[(k + rot) % 3];
-                                let sv = &st.verts[k];
-                                for a in 0..3 {
-                                    let e = (ov.pos[a] - exp_pos[k][a]).abs();
-                                    if e > pos_tol {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if e > max_err {
-                                        max_err = e;
-                                    }
-                                }
-                                if !ok {
-                                    break;
-                                }
-                                if dot3(ov.nrm, sv.nrm) < nrm_min_dot {
-                                    ok = false;
-                                    break;
-                                }
-                                if (ov.uv[0] - sv.uv[0]).abs() > uv_tol
-                                    || (ov.uv[1] - sv.uv[1]).abs() > uv_tol
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                            if ok && best.is_none_or(|(_, e)| max_err < e) {
-                                best = Some((oi, max_err));
-                            }
-                        }
-                    }
-                }
+    for (name, &out_flags) in &out_mats {
+        match src_mats.get(name) {
+            Some(&src_flags) if src_flags == out_flags => {}
+            Some(&src_flags) => {
+                return Err(format!(
+                    "compiled material {name:?} flags 0x{out_flags:x} differ from source 0x{src_flags:x}"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "compiled model contains unexpected material {name:?} not declared in source"
+                ));
             }
         }
-        let Some((matched_oi, _)) = best else {
+    }
+    if src_model.lods.is_empty() {
+        return Err("source model has no LODs".to_owned());
+    }
+    let mut used_src_mats: HashSet<String> = HashSet::new();
+    for lod in &src_model.lods {
+        for tri in &lod.triangles {
+            let key = tri.material_smd_name.to_ascii_lowercase();
+            if !src_mats.contains_key(&key) {
+                return Err(format!(
+                    "source LOD {} triangle references undeclared material {:?}",
+                    lod.lod_index, tri.material_smd_name
+                ));
+            }
+            used_src_mats.insert(key);
+        }
+    }
+    if used_src_mats.is_empty() {
+        return Err("source model LODs reference no materials".to_owned());
+    }
+    for name in &used_src_mats {
+        if !out_mats.contains_key(name) {
             return Err(format!(
-                "render triangle #{ti} (material {:?}) did not match compiled scaled geometry",
-                st.material_smd_name
+                "compiled model dropped used source material {name:?}"
             ));
-        };
-        used[matched_oi] = true;
+        }
+    }
+
+    // 4. Render meshes across EVERY LOD: exact LOD count, switchpoints, triangle counts, bounds,
+    //    and 1-to-1 triangle comparison (positions, materials, normals, UVs, and cyclic-only winding).
+    if src_model.lods.is_empty() || out_model.lods.len() != src_model.lods.len() {
+        return Err(format!(
+            "compiled LOD count {} differs from source {}",
+            out_model.lods.len(),
+            src_model.lods.len()
+        ));
+    }
+    for (lod_idx, (src_lod, out_lod)) in src_model.lods.iter().zip(&out_model.lods).enumerate() {
+        verify_lod_geometry(lod_idx, src_lod, out_lod, scale)?;
     }
 
     // 5. PHY convex pieces: exact piece count, overall bounds, and bijective per-piece point-set matching.
@@ -598,6 +705,14 @@ mod tests {
                 },
             ],
         };
+        let src_tris = vec![
+            tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], "rope_a", 1.0),
+            tri([0.0, 0.0, 20.0], [10.0, 0.0, 20.0], [0.0, 10.0, 20.0], "rope_b", 1.0),
+        ];
+        let src_bounds = Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 20.0],
+        };
         let src_model = ValidatedModel {
             checksum: 0x1111,
             mdl_flags: 0x11,
@@ -614,16 +729,18 @@ mod tests {
             material_smd_names: vec!["rope_a".to_owned(), "rope_b".to_owned()],
             material_flags: vec![0, 0],
             material_candidates: vec![],
-            triangles: vec![
-                tri([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], "rope_a", 1.0),
-                tri([0.0, 0.0, 20.0], [10.0, 0.0, 20.0], [0.0, 10.0, 20.0], "rope_b", 1.0),
-            ],
-            render_bounds: Aabb {
-                min: [0.0, 0.0, 0.0],
-                max: [10.0, 10.0, 20.0],
-            },
+            triangles: src_tris.clone(),
+            render_bounds: src_bounds,
             winding_agreed: 2,
             winding_checked: 2,
+            lods: vec![RenderLod {
+                lod_index: 0,
+                switch_point: 0.0,
+                triangles: src_tris,
+                render_bounds: src_bounds,
+                winding_agreed: 2,
+                winding_checked: 2,
+            }],
         };
         let src_phy = ValidatedPhy {
             checksum: 0x1111,
@@ -648,6 +765,8 @@ mod tests {
         h0.verts.reverse();
         let h1 = make_box_hull([0.0, 0.0, 0.0], [10.0 * scale, 10.0 * scale, 10.0 * scale]);
 
+        let out_tris = vec![out_t0, out_t1];
+        let out_bounds = src_model.render_bounds.scaled(scale);
         let out_model = ValidatedModel {
             checksum: 0x2222,
             mdl_flags: 0x11,
@@ -661,10 +780,18 @@ mod tests {
             material_smd_names: vec!["rope_b".to_owned(), "rope_a".to_owned()],
             material_flags: vec![0, 0],
             material_candidates: vec![],
-            triangles: vec![out_t0, out_t1],
-            render_bounds: src_model.render_bounds.scaled(scale),
+            triangles: out_tris.clone(),
+            render_bounds: out_bounds,
             winding_agreed: 2,
             winding_checked: 2,
+            lods: vec![RenderLod {
+                lod_index: 0,
+                switch_point: 0.0,
+                triangles: out_tris,
+                render_bounds: out_bounds,
+                winding_agreed: 2,
+                winding_checked: 2,
+            }],
         };
         let out_phy = ValidatedPhy {
             checksum: 0x2222,
@@ -687,7 +814,7 @@ mod tests {
     #[test]
     fn rejects_flipped_winding_and_single_hull_fallback_and_flag_drift() {
         let (sm, sp, mut om, op) = sample_pair(0.5);
-        om.triangles[0].verts.swap(1, 2); // flipped winding
+        om.lods[0].triangles[0].verts.swap(1, 2); // flipped winding
         assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
 
         let (sm, sp, om, mut op) = sample_pair(0.5);
@@ -706,6 +833,210 @@ mod tests {
         let (sm, sp, om, mut op) = sample_pair(0.5);
         op.hulls[0].verts[0][0] += 0.25;
         assert!(verify_validated_pair(&sm, &sp, "rh_scaled/rope_0123456789abcdef.mdl", 0.5, &om, &op).is_err());
+    }
+
+    #[test]
+    fn multi_lod_pair_verifies_every_lod_and_rejects_lod_drift_or_flattening() {
+        let scale = 0.89;
+        let (mut sm, sp, mut om, op) = sample_pair(scale);
+        let make_tri = |z: f64, mat: &str, s: f64| RenderTriangle {
+            material_smd_name: mat.to_owned(),
+            verts: [
+                RenderVertex {
+                    pos: [0.0, 0.0, z * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [8.0 * s, 0.0, z * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [1.0, 0.0],
+                },
+                RenderVertex {
+                    pos: [0.0, 8.0 * s, z * s],
+                    nrm: [0.0, 0.0, 1.0],
+                    uv: [0.5, 1.0],
+                },
+            ],
+        };
+        let b1 = Aabb { min: [0.0, 0.0, 4.0], max: [8.0, 8.0, 4.0] };
+        let b2 = Aabb { min: [0.0, 0.0, 8.0], max: [8.0, 8.0, 8.0] };
+        sm.lods.push(RenderLod {
+            lod_index: 1,
+            switch_point: 15.0,
+            triangles: vec![make_tri(4.0, "rope_a", 1.0)],
+            render_bounds: b1,
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+        sm.lods.push(RenderLod {
+            lod_index: 2,
+            switch_point: 40.0,
+            triangles: vec![make_tri(8.0, "rope_b", 1.0)],
+            render_bounds: b2,
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+        om.lods.push(RenderLod {
+            lod_index: 1,
+            switch_point: 15.0,
+            triangles: vec![make_tri(4.0, "rope_a", scale)],
+            render_bounds: b1.scaled(scale),
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+        om.lods.push(RenderLod {
+            lod_index: 2,
+            switch_point: 40.0,
+            triangles: vec![make_tri(8.0, "rope_b", scale)],
+            render_bounds: b2.scaled(scale),
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+
+        let name = "rh_scaled/rope_0123456789abcdef.mdl";
+        verify_validated_pair(&sm, &sp, name, scale, &om, &op)
+            .expect("valid 3-LOD scaled output must pass");
+
+        // Flattened to 1 LOD must fail
+        let mut flat = om.clone();
+        flat.lods.truncate(1);
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &flat, &op).is_err());
+
+        // Switchpoint drift on LOD 2 must fail
+        let mut bad_sp = om.clone();
+        bad_sp.lods[2].switch_point = 42.0;
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_sp, &op).is_err());
+
+        // Flipped winding on LOD 2 must fail even when LOD 0 and LOD 1 match
+        let mut bad_wind = om.clone();
+        bad_wind.lods[2].triangles[0].verts.swap(1, 2);
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_wind, &op).is_err());
+
+        // UV drift on LOD 1 must fail
+        let mut bad_uv = om.clone();
+        bad_uv.lods[1].triangles[0].verts[0].uv[0] += 0.05;
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_uv, &op).is_err());
+
+        // Material drift on LOD 2 must fail
+        let mut bad_mat = om.clone();
+        bad_mat.lods[2].triangles[0].material_smd_name = "rope_a".to_owned();
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_mat, &op).is_err());
+    }
+
+    #[test]
+    fn allows_dropping_only_unused_declared_source_material_and_rejects_drift() {
+        let scale = 0.5;
+        let name = "rh_scaled/rope_0123456789abcdef.mdl";
+        let (mut sm, sp, mut om, op) = sample_pair(scale);
+
+        // Source declares two materials (`prop_bochenok` + unused `van_ruchka`), while all
+        // triangles across LODs reference only `prop_bochenok`.
+        sm.material_smd_names = vec!["prop_bochenok".to_owned(), "van_ruchka".to_owned()];
+        sm.material_flags = vec![0x02, 0x04];
+        for tri in &mut sm.triangles {
+            tri.material_smd_name = "prop_bochenok".to_owned();
+        }
+        for tri in &mut sm.lods[0].triangles {
+            tri.material_smd_name = "prop_bochenok".to_owned();
+        }
+        for tri in &mut om.triangles {
+            tri.material_smd_name = "prop_bochenok".to_owned();
+        }
+        for tri in &mut om.lods[0].triangles {
+            tri.material_smd_name = "prop_bochenok".to_owned();
+        }
+
+        // Compiler naturally drops unused `van_ruchka`, preserving `prop_bochenok` + exact flags.
+        om.material_smd_names = vec!["prop_bochenok".to_owned()];
+        om.material_flags = vec![0x02];
+        verify_validated_pair(&sm, &sp, name, scale, &om, &op)
+            .expect("dropping an unused declared source material must pass");
+
+        // Keeping both with exact flags also passes.
+        let mut kept = om.clone();
+        kept.material_smd_names = vec!["prop_bochenok".to_owned(), "van_ruchka".to_owned()];
+        kept.material_flags = vec![0x02, 0x04];
+        verify_validated_pair(&sm, &sp, name, scale, &kept, &op)
+            .expect("preserving both declared materials with matching flags must pass");
+
+        // Altered flag on preserved used material must fail.
+        let mut bad_used_flag = om.clone();
+        bad_used_flag.material_flags = vec![0x03];
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_used_flag, &op).is_err());
+
+        // Altered flag on preserved unused material must fail.
+        let mut bad_unused_flag = kept.clone();
+        bad_unused_flag.material_flags = vec![0x02, 0x05];
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_unused_flag, &op).is_err());
+
+        // Unexpected material replacing the dropped unused material must fail.
+        let mut unexpected = om.clone();
+        unexpected.material_smd_names = vec!["prop_bochenok".to_owned(), "other_mat".to_owned()];
+        unexpected.material_flags = vec![0x02, 0x04];
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &unexpected, &op).is_err());
+
+        // Duplicate output material row must fail.
+        let mut dup = om.clone();
+        dup.material_smd_names = vec!["prop_bochenok".to_owned(), "PROP_BOCHENOK".to_owned()];
+        dup.material_flags = vec![0x02, 0x02];
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &dup, &op).is_err());
+
+        // cdmaterials drift must still fail even when unused material is dropped.
+        let mut bad_cd = om.clone();
+        bad_cd.cdmaterials.pop();
+        assert!(verify_validated_pair(&sm, &sp, name, scale, &bad_cd, &op).is_err());
+
+        // Dropping the material used in LOD 0 while keeping only the unused one must fail.
+        let mut dropped_used = om.clone();
+        dropped_used.material_smd_names = vec!["van_ruchka".to_owned()];
+        dropped_used.material_flags = vec![0x04];
+        let err = verify_validated_pair(&sm, &sp, name, scale, &dropped_used, &op)
+            .expect_err("dropping a material used in LOD 0 must fail");
+        assert!(
+            err.contains("prop_bochenok"),
+            "error should identify dropped LOD 0 material, got: {err}"
+        );
+
+        // A material used ONLY in LOD 1 (not LOD 0) MUST NOT be dropped.
+        let mut lod1_src_tri = sm.lods[0].triangles[0].clone();
+        lod1_src_tri.material_smd_name = "van_ruchka".to_owned();
+        let lod1_bounds = Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [10.0, 10.0, 0.0],
+        };
+        sm.lods.push(RenderLod {
+            lod_index: 1,
+            switch_point: 20.0,
+            triangles: vec![lod1_src_tri],
+            render_bounds: lod1_bounds,
+            winding_agreed: 1,
+            winding_checked: 1,
+        });
+
+        let mut lod1_out_tri = om.lods[0].triangles[1].clone();
+        lod1_out_tri.material_smd_name = "van_ruchka".to_owned();
+        let lod1_out = RenderLod {
+            lod_index: 1,
+            switch_point: 20.0,
+            triangles: vec![lod1_out_tri],
+            render_bounds: lod1_bounds.scaled(scale),
+            winding_agreed: 1,
+            winding_checked: 1,
+        };
+        om.lods.push(lod1_out.clone());
+
+        let err = verify_validated_pair(&sm, &sp, name, scale, &om, &op)
+            .expect_err("dropping a material used in LOD 1 must fail");
+        assert!(
+            err.contains("van_ruchka"),
+            "error should identify dropped LOD 1 material, got: {err}"
+        );
+
+        let mut kept_multi_lod = kept;
+        kept_multi_lod.lods.push(lod1_out);
+        verify_validated_pair(&sm, &sp, name, scale, &kept_multi_lod, &op)
+            .expect("preserving LOD 1 material with matching flags must pass");
     }
 
     #[test]

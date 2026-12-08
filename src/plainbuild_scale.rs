@@ -486,19 +486,113 @@ fn verify_vmt_closure(
     res
 }
 
+fn is_non_generated_source(norm_model: &str, original_name: &str) -> bool {
+    fn strip_lead(mut s: &str) -> &str {
+        loop {
+            if let Some(rest) = s.strip_prefix('/') {
+                s = rest;
+            } else if let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            } else {
+                return s;
+            }
+        }
+    }
+
+    let norm = normalize(norm_model);
+    if !norm.starts_with("models/")
+        || !safe_rel(&norm)
+        || norm.starts_with(SLOTS_PREFIX)
+        || norm.starts_with(SCALED_PREFIX)
+    {
+        return false;
+    }
+    let orig = normalize(original_name);
+    let mut orig_rel = strip_lead(orig.trim());
+    if let Some(rest) = orig_rel.strip_prefix("models/") {
+        orig_rel = strip_lead(rest);
+    }
+    orig_rel != "rh_slots"
+        && !orig_rel.starts_with("rh_slots/")
+        && orig_rel != "rh_scaled"
+        && !orig_rel.starts_with("rh_scaled/")
+}
+
+/// Maps each material slot in `model.material_candidates` (aligned by index with
+/// `model.material_smd_names`) to whether any triangle across all validated source LODs uses it.
+/// Returns `None` if usage data is unavailable or inconsistent so callers fail closed.
+fn used_material_slots(model: &qa_prop_variant::validate::ValidatedModel) -> Option<Vec<bool>> {
+    let n = model.material_candidates.len();
+    if n == 0 || n != model.material_smd_names.len() || model.lods.is_empty() {
+        return None;
+    }
+    let mut slot_by_name: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (idx, smd_name) in model.material_smd_names.iter().enumerate() {
+        let low = smd_name.to_ascii_lowercase();
+        if low.is_empty() || low.trim() != low.as_str() || slot_by_name.insert(low, idx).is_some() {
+            return None;
+        }
+    }
+    let mut used = vec![false; n];
+    for (expected_lod, lod) in model.lods.iter().enumerate() {
+        if lod.lod_index != expected_lod || lod.triangles.is_empty() {
+            return None;
+        }
+        for tri in &lod.triangles {
+            let key = tri.material_smd_name.to_ascii_lowercase();
+            let &idx = slot_by_name.get(&key)?;
+            used[idx] = true;
+        }
+    }
+    for tri in &model.triangles {
+        let key = tri.material_smd_name.to_ascii_lowercase();
+        let &idx = slot_by_name.get(&key)?;
+        used[idx] = true;
+    }
+    if used.iter().any(|&u| u) {
+        Some(used)
+    } else {
+        None
+    }
+}
+
+fn is_genuinely_absent_root_vmt(frozen: &FrozenSource<'_>, cands: &[String]) -> bool {
+    if cands.is_empty() {
+        return false;
+    }
+    cands.iter().all(|cand| {
+        let clean = normalize(cand)
+            .trim_start_matches("materials/")
+            .trim_end_matches(".vmt")
+            .to_string();
+        let rel = format!("materials/{clean}.vmt");
+        !clean.is_empty()
+            && !clean.ends_with('/')
+            && safe_rel(&rel)
+            && !frozen.own.contains_key(&rel)
+            && !frozen.vfs.exists(&rel)
+    })
+}
+
 /// Certifies that every material referenced by `model` resolves cleanly to a readable VMT and
 /// complete VTF/include closure in the frozen build sources, without silently redefining PBR or
-/// conditional materials.
+/// conditional materials. On non-`rh_slots`/non-`rh_scaled` sources, a genuinely absent root VMT
+/// may be skipped only for an unused material slot (no triangles in any validated source LOD).
 fn verify_model_material_closure(
     frozen: &mut FrozenSource<'_>,
+    norm_model: &str,
     model: &qa_prop_variant::validate::ValidatedModel,
 ) -> Result<(), String> {
     if model.material_candidates.is_empty() {
         return Err("у модели нет материалов".into());
     }
+    let allow_skip_unused_missing = is_non_generated_source(norm_model, &model.original_name);
+    let used_slots = allow_skip_unused_missing
+        .then(|| used_material_slots(model))
+        .flatten();
     let mut stack = HashSet::new();
     let mut verified = HashSet::new();
-    for (raw_name, cands) in &model.material_candidates {
+    for (idx, (raw_name, cands)) in model.material_candidates.iter().enumerate() {
         let resolved = cands.iter().find_map(|cand| {
             let clean = normalize(cand)
                 .trim_start_matches("materials/")
@@ -508,6 +602,14 @@ fn verify_model_material_closure(
             (safe_rel(&rel) && frozen.exists(&rel)).then_some(clean)
         });
         let Some(mat) = resolved else {
+            if used_slots.as_ref().is_some_and(|u| !u[idx])
+                && is_genuinely_absent_root_vmt(frozen, cands)
+            {
+                crate::wlog!(
+                    "scaled prop skipping absent unused material {raw_name:?} for {norm_model}"
+                );
+                continue;
+            }
             return Err(format!("не найден материал «{raw_name}»"));
         };
         verify_vmt_closure(frozen, &mat, 0, &mut stack, &mut verified)?;
@@ -1017,6 +1119,45 @@ fn compile_variant_isolated_in(
         Err(why) => return VariantBuildOutcome::Fallback(why),
     };
 
+    let Some(src_dir) = paths.qc_path.parent() else {
+        return VariantBuildOutcome::Fallback("некорректное имя временного файла модели".into());
+    };
+    let mut staged_names: HashSet<String> = [
+        prepared.qc_filename.as_str(),
+        prepared.ref_smd_filename.as_str(),
+        prepared.phys_smd_filename.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_ascii_lowercase)
+    .collect();
+    for (lod_name, lod_smd) in prepared.lod_smd_files() {
+        let single_normal = matches!(
+            Path::new(lod_name).components().collect::<Vec<_>>().as_slice(),
+            [std::path::Component::Normal(_)]
+        );
+        if lod_name.is_empty()
+            || lod_name == "."
+            || lod_name == ".."
+            || !lod_name.is_ascii()
+            || lod_name.bytes().any(|b| b.is_ascii_control())
+            || lod_name.contains(['/', '\\', '\0', ':'])
+            || !single_normal
+            || !staged_names.insert(lod_name.to_ascii_lowercase())
+        {
+            return VariantBuildOutcome::Fallback("некорректное имя временного файла модели".into());
+        }
+        let lod_path = src_dir.join(lod_name);
+        if lod_path.to_str().is_none() || native_path_len(&lod_path) > LEGACY_WIN_MAX_FILE_PATH {
+            return VariantBuildOutcome::Fallback(
+                "слишком длинный путь во временной папке для studiomdl++.exe".into(),
+            );
+        }
+        if let Err(e) = write_new_plain_file(&lod_path, lod_smd.as_bytes()) {
+            crate::wlog!("scaled prop write {}: {e}", lod_path.display());
+            return VariantBuildOutcome::Fallback("не удалось записать исходники модели".into());
+        }
+    }
+
     if st.lock().unwrap().cancelled {
         return VariantBuildOutcome::Cancelled;
     }
@@ -1203,7 +1344,7 @@ fn build_verified_variant(
         }
     };
 
-    if let Err(e) = verify_model_material_closure(frozen, &prepared.source_model) {
+    if let Err(e) = verify_model_material_closure(frozen, norm_model, &prepared.source_model) {
         crate::wlog!("scaled prop material closure failed for {norm_model}: {e}");
         return VariantBuildOutcome::Fallback(format!("не удалось проверить материалы ({e})"));
     }
@@ -2414,6 +2555,235 @@ mod tests {
         assert!(verify_vmt_closure(&mut frozen, "models/test/dxcond", 0, &mut stack, &mut verified).is_err());
         assert!(verify_vmt_closure(&mut frozen, "models/test/platcond", 0, &mut stack, &mut verified).is_err());
         assert!(verify_vmt_closure(&mut frozen, "models/test/does_not_exist", 0, &mut stack, &mut verified).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn dummy_tri(mat: &str) -> qa_prop_variant::validate::RenderTriangle {
+        let v = qa_prop_variant::validate::RenderVertex {
+            pos: [0.0, 0.0, 0.0],
+            nrm: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        qa_prop_variant::validate::RenderTriangle {
+            material_smd_name: mat.to_string(),
+            verts: [v.clone(), v.clone(), v],
+        }
+    }
+
+    fn dummy_validated_model(
+        original_name: &str,
+        material_smd_names: &[&str],
+        material_candidates: &[(&str, &[&str])],
+        lod_mats: &[&[&str]],
+    ) -> qa_prop_variant::validate::ValidatedModel {
+        let bounds = qa_prop_variant::validate::Aabb {
+            min: [-10.0, -10.0, 0.0],
+            max: [10.0, 10.0, 20.0],
+        };
+        let lods: Vec<qa_prop_variant::validate::RenderLod> = lod_mats
+            .iter()
+            .enumerate()
+            .map(|(lod_index, mats)| {
+                let triangles: Vec<_> = mats.iter().map(|m| dummy_tri(m)).collect();
+                qa_prop_variant::validate::RenderLod {
+                    lod_index,
+                    switch_point: if lod_index == 0 {
+                        0.0
+                    } else {
+                        (lod_index as f64) * 25.0
+                    },
+                    triangles,
+                    render_bounds: bounds,
+                    winding_agreed: mats.len(),
+                    winding_checked: mats.len(),
+                }
+            })
+            .collect();
+        let triangles = lods
+            .first()
+            .map(|l| l.triangles.clone())
+            .unwrap_or_default();
+        qa_prop_variant::validate::ValidatedModel {
+            checksum: 1,
+            mdl_flags: 0x0010,
+            original_name: original_name.to_string(),
+            bone_name: "static_prop".to_string(),
+            bodypart_name: "body".to_string(),
+            sequence_name: "idle".to_string(),
+            mdl_surfaceprop: Some("wood".to_string()),
+            mdl_hull_bounds: bounds,
+            cdmaterials: vec!["models/test/".to_string()],
+            material_smd_names: material_smd_names.iter().map(|s| (*s).to_string()).collect(),
+            material_flags: vec![0; material_candidates.len()],
+            material_candidates: material_candidates
+                .iter()
+                .map(|(raw, cands)| {
+                    (
+                        (*raw).to_string(),
+                        cands.iter().map(|c| (*c).to_string()).collect(),
+                    )
+                })
+                .collect(),
+            triangles,
+            render_bounds: bounds,
+            winding_agreed: lod_mats.first().map_or(0, |m| m.len()),
+            winding_checked: lod_mats.first().map_or(0, |m| m.len()),
+            lods,
+        }
+    }
+
+    #[test]
+    fn model_material_closure_skips_genuinely_absent_unused_root_vmt_only_when_proven_unused() {
+        let root = std::env::temp_dir().join(format!("rh_scale_unused_mat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mat_dir = root.join("materials/models/test");
+        std::fs::create_dir_all(&mat_dir).unwrap();
+
+        let mut valid_vtf = vec![0u8; 64];
+        valid_vtf[0..4].copy_from_slice(b"VTF\0");
+        std::fs::write(mat_dir.join("prop_bochenok.vtf"), &valid_vtf).unwrap();
+        std::fs::write(
+            mat_dir.join("prop_bochenok.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/prop_bochenok\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("miss_vtf.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/missing_tex\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("pbr.vmt"),
+            "\"PBR_Model\"\n{\n\t\"$basetexture\" \"models/test/prop_bochenok\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mat_dir.join("dxcond.vmt"),
+            "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/test/prop_bochenok\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"models/test/pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(root.clone())]);
+        let snap: super::super::Snapshot = Vec::new();
+        let mut frozen = FrozenSource::new(&vfs, &snap);
+        let barrel_path = "models/props/st_bochka_wood_open_01.mdl";
+
+        // 1. Barrel shape: row 0 (van_ruchka) unused & genuinely absent, row 1 (prop_bochenok) used & valid
+        //    (case-insensitive match between material_smd_names and RenderTriangle.material_smd_name).
+        let barrel = dummy_validated_model(
+            "props/st_bochka_wood_open_01.mdl",
+            &["van_ruchka", "prop_bochenok"],
+            &[
+                ("van_ruchka", &["models/test/van_ruchka"]),
+                ("prop_bochenok", &["models/test/prop_bochenok"]),
+            ],
+            &[&["PROP_BOCHENOK", "prop_bochenok"]],
+        );
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &barrel).is_ok());
+
+        // 2. If row 0 is used in a higher LOD (LOD1), absent root VMT must fail closed.
+        let used_in_lod1 = dummy_validated_model(
+            "props/st_bochka_wood_open_01.mdl",
+            &["van_ruchka", "prop_bochenok"],
+            &[
+                ("van_ruchka", &["models/test/van_ruchka"]),
+                ("prop_bochenok", &["models/test/prop_bochenok"]),
+            ],
+            &[&["prop_bochenok"], &["van_ruchka"]],
+        );
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &used_in_lod1).is_err());
+
+        // 3. Used material with missing VMT, missing VTF, PBR, or DX conditional still fails closed.
+        for (smd, cand) in [
+            ("absent_used", "models/test/absent_used"),
+            ("miss_vtf", "models/test/miss_vtf"),
+            ("pbr", "models/test/pbr"),
+            ("dxcond", "models/test/dxcond"),
+        ] {
+            let broken_used = dummy_validated_model(
+                "props/st_bochka_wood_open_01.mdl",
+                &["van_ruchka", smd],
+                &[
+                    ("van_ruchka", &["models/test/van_ruchka"]),
+                    (smd, &[cand]),
+                ],
+                &[&[smd]],
+            );
+            assert!(
+                verify_model_material_closure(&mut frozen, barrel_path, &broken_used).is_err(),
+                "used material {smd} must still fail closure"
+            );
+        }
+
+        // 4. Existing broken/PBR/conditional VMT on an unused slot is NOT absent -> still fails closed.
+        let unused_existing_pbr = dummy_validated_model(
+            "props/st_bochka_wood_open_01.mdl",
+            &["pbr", "prop_bochenok"],
+            &[
+                ("pbr", &["models/test/pbr"]),
+                ("prop_bochenok", &["models/test/prop_bochenok"]),
+            ],
+            &[&["prop_bochenok"]],
+        );
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &unused_existing_pbr).is_err());
+
+        // 5. Unreadable root VMT in own snapshot is NOT genuinely absent -> fails closed.
+        let unreadable_snap: super::super::Snapshot = vec![(
+            "materials/models/test/van_ruchka.vmt".to_string(),
+            Err("permission denied".to_string()),
+        )];
+        let mut frozen_unreadable = FrozenSource::new(&vfs, &unreadable_snap);
+        assert!(verify_model_material_closure(&mut frozen_unreadable, barrel_path, &barrel).is_err());
+
+        // 6. Generated rh_slots / rh_scaled sources never skip absent unused materials (by path or original_name).
+        assert!(
+            verify_model_material_closure(
+                &mut frozen,
+                "models/rh_slots/st_bochka_wood_open_01_deadbeef0001.mdl",
+                &barrel,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_model_material_closure(
+                &mut frozen,
+                "models/rh_scaled/st_bochka_wood_open_01_deadbeef0001.mdl",
+                &barrel,
+            )
+            .is_err()
+        );
+        let mut orig_slots = barrel.clone();
+        orig_slots.original_name = "rh_slots/st_bochka_wood_open_01_deadbeef0001.mdl".to_string();
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &orig_slots).is_err());
+
+        // 7. Unavailable/inconsistent usage fails closed.
+        let mut no_lods = barrel.clone();
+        no_lods.lods.clear();
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &no_lods).is_err());
+
+        let mut empty_lod = barrel.clone();
+        empty_lod.lods[0].triangles.clear();
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &empty_lod).is_err());
+
+        let mut mismatched_names = barrel.clone();
+        mismatched_names.material_smd_names.pop();
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &mismatched_names).is_err());
+
+        let mut unknown_tri_mat = barrel.clone();
+        unknown_tri_mat.lods[0].triangles.push(dummy_tri("unknown_mat"));
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &unknown_tri_mat).is_err());
+
+        let unsafe_cand = dummy_validated_model(
+            "props/st_bochka_wood_open_01.mdl",
+            &["van_ruchka", "prop_bochenok"],
+            &[
+                ("van_ruchka", &["../van_ruchka"]),
+                ("prop_bochenok", &["models/test/prop_bochenok"]),
+            ],
+            &[&["prop_bochenok"]],
+        );
+        assert!(verify_model_material_closure(&mut frozen, barrel_path, &unsafe_cand).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

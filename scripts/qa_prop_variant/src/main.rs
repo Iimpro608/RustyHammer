@@ -205,13 +205,15 @@ fn run(cli: CliArgs) -> Result<(), String> {
 
     // Build all outputs completely in memory before touching disk.
     let ref_smd = export::build_reference_smd(&validated_model, cli.scale);
+    let lod_smds = export::build_extra_lod_smds(&validated_model, &out_name, cli.scale);
     let phys_smd = export::build_collision_smd(&validated_model, &validated_phy, cli.scale);
-    let qc_text = export::build_qc(
+    let qc_text = export::build_qc_with_lods(
         &validated_model,
         &validated_phy,
         &out_name,
         &ref_smd_filename,
         &phys_smd_filename,
+        &lod_smds,
     );
     let report_text = export::build_report(
         &cli.input_stem,
@@ -226,6 +228,9 @@ fn run(cli: CliArgs) -> Result<(), String> {
 
     prepare_fresh_out_dir(&cli.out_dir)?;
     write_new_file(&cli.out_dir.join(&ref_smd_filename), &ref_smd)?;
+    for lod in &lod_smds {
+        write_new_file(&cli.out_dir.join(&lod.filename), &lod.smd_text)?;
+    }
     write_new_file(&cli.out_dir.join(&phys_smd_filename), &phys_smd)?;
     write_new_file(&cli.out_dir.join(&qc_filename), &qc_text)?;
     write_new_file(&cli.out_dir.join(&report_filename), &report_text)?;

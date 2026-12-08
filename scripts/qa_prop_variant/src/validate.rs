@@ -4,7 +4,11 @@ use source_mdl::{GeometryOptions, StudioModel};
 
 const STUDIOHDR_SIZE: usize = 408;
 const STUDIOHDR_FLAGS_STATIC_PROP: i32 = 0x0010;
+const STUDIOHDR_FLAGS_HASSHADOWLOD: i32 = 0x0040;
+const STUDIOHDR_FLAGS_USE_SHADOWLOD_MATERIALS: i32 = 0x0100;
 const STUDIO_ALLZEROS: i32 = 0x0020;
+const MAX_LODS: usize = 8;
+const MAX_TOTAL_RENDER_TRIANGLES: usize = 250_000;
 const MAX_WORLD_COORD: f64 = 65_536.0;
 const MAX_MODELNAME_BYTES: usize = 63;
 pub const EDITOR_VARIANT_SUBDIR: &str = "rh_scaled";
@@ -76,6 +80,16 @@ pub struct RenderTriangle {
 }
 
 #[derive(Clone, Debug)]
+pub struct RenderLod {
+    pub lod_index: usize,
+    pub switch_point: f64,
+    pub triangles: Vec<RenderTriangle>,
+    pub render_bounds: Aabb,
+    pub winding_agreed: usize,
+    pub winding_checked: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidatedModel {
     pub checksum: i32,
     pub mdl_flags: i32,
@@ -93,6 +107,7 @@ pub struct ValidatedModel {
     pub render_bounds: Aabb,
     pub winding_agreed: usize,
     pub winding_checked: usize,
+    pub lods: Vec<RenderLod>,
 }
 
 #[derive(Clone, Debug)]
@@ -530,6 +545,258 @@ fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
     }
 }
 
+fn validate_lod_counts_and_fixups(
+    vvd_num_lods: i32,
+    vtx_num_lods: i32,
+    vvd_num_fixups: i32,
+) -> Result<usize, String> {
+    if !(1..=MAX_LODS as i32).contains(&vvd_num_lods) {
+        return Err(format!(
+            "VVD has unsupported LOD count {vvd_num_lods} (expected 1..={MAX_LODS})"
+        ));
+    }
+    if !(1..=MAX_LODS as i32).contains(&vtx_num_lods) {
+        return Err(format!(
+            "DX90.VTX has unsupported LOD count {vtx_num_lods} (expected 1..={MAX_LODS})"
+        ));
+    }
+    if vvd_num_lods != vtx_num_lods {
+        return Err(format!(
+            "LOD count mismatch: VVD has {vvd_num_lods} vs DX90.VTX has {vtx_num_lods}"
+        ));
+    }
+    if vvd_num_fixups < 0 {
+        return Err(format!("VVD has negative fixup count {vvd_num_fixups}"));
+    }
+    if vvd_num_lods > 1 && vvd_num_fixups != 0 {
+        return Err(format!(
+            "multi-LOD VVD with fixups is not supported (numLODs={vvd_num_lods}, numFixups={vvd_num_fixups})"
+        ));
+    }
+    Ok(vvd_num_lods as usize)
+}
+
+fn validate_lod_switch_points(raw_switch_distances: &[f32]) -> Result<Vec<f64>, String> {
+    if raw_switch_distances.is_empty() || raw_switch_distances.len() > MAX_LODS {
+        return Err(format!(
+            "unsupported VTX LOD switchpoint count {} (expected 1..={MAX_LODS})",
+            raw_switch_distances.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(raw_switch_distances.len());
+    for (lod_idx, &raw) in raw_switch_distances.iter().enumerate() {
+        let sp = raw as f64;
+        if !sp.is_finite() {
+            return Err(format!("VTX LOD {lod_idx} has non-finite switchPoint {sp}"));
+        }
+        if sp < 0.0 {
+            return Err(format!(
+                "unsupported shadow/hardware LOD {lod_idx} with negative switchPoint {sp}"
+            ));
+        }
+        if lod_idx == 0 {
+            if sp != 0.0 {
+                return Err(format!(
+                    "VTX LOD 0 has non-zero switchPoint {sp} (expected 0)"
+                ));
+            }
+            out.push(0.0);
+        } else {
+            let prev = out[lod_idx - 1];
+            if sp <= 0.0 || sp <= prev {
+                return Err(format!(
+                    "VTX LOD {lod_idx} has invalid non-increasing switchPoint {sp} (previous={prev})"
+                ));
+            }
+            out.push(sp);
+        }
+    }
+    Ok(out)
+}
+
+fn check_cumulative_triangle_cap(
+    existing_tris: usize,
+    lod_tris: usize,
+    cap: usize,
+    lod_index: usize,
+) -> Result<usize, String> {
+    let total = existing_tris
+        .checked_add(lod_tris)
+        .ok_or_else(|| format!("LOD {lod_index} cumulative render triangle count overflow"))?;
+    if total > cap {
+        return Err(format!(
+            "cumulative render triangle count {total} exceeds cap of {cap} at LOD {lod_index}"
+        ));
+    }
+    Ok(total)
+}
+
+fn extract_render_lod(
+    sm: &StudioModel,
+    lod_index: usize,
+    switch_point: f64,
+    mat_smd_by_index: &HashMap<usize, String>,
+    existing_tris: usize,
+) -> Result<RenderLod, String> {
+    let opts = GeometryOptions {
+        lod: lod_index,
+        ..GeometryOptions::default()
+    };
+    let mat_refs = sm
+        .material_references(&opts)
+        .map_err(|e| format!("LOD {lod_index}: source-mdl material_references failed: {e}"))?;
+    let geo = sm
+        .geometry(&opts)
+        .map_err(|e| format!("LOD {lod_index}: source-mdl geometry extraction failed: {e}"))?
+        .into_ccw();
+
+    let mut lod_tri_count = 0usize;
+    for (mi, gm) in geo.meshes.iter().enumerate() {
+        if gm.indices.is_empty() {
+            continue;
+        }
+        if gm.indices.len() % 3 != 0 {
+            return Err(format!(
+                "LOD {lod_index} mesh #{mi} index count {} is not a multiple of 3",
+                gm.indices.len()
+            ));
+        }
+        lod_tri_count = lod_tri_count
+            .checked_add(gm.indices.len() / 3)
+            .ok_or_else(|| format!("LOD {lod_index} triangle count overflow"))?;
+        check_cumulative_triangle_cap(
+            existing_tris,
+            lod_tri_count,
+            MAX_TOTAL_RENDER_TRIANGLES,
+            lod_index,
+        )?;
+    }
+    if lod_tri_count == 0 {
+        return Err(format!("LOD {lod_index} has no renderable triangles"));
+    }
+
+    let mut triangles = Vec::with_capacity(lod_tri_count);
+    let mut render_bounds = Aabb::empty();
+    let mut winding_agreed = 0usize;
+    let mut winding_checked = 0usize;
+    let mut used_materials = HashSet::new();
+
+    for (mi, gm) in geo.meshes.iter().enumerate() {
+        if gm.indices.is_empty() {
+            continue;
+        }
+        if gm.material.path_candidates.is_empty() {
+            return Err(format!(
+                "LOD {lod_index} mesh #{mi} has empty material path_candidates"
+            ));
+        }
+        if let Some(mref) = mat_refs.get(mi) {
+            if mref.path_candidates.is_empty() || mref.index != gm.material.index {
+                return Err(format!(
+                    "LOD {lod_index} mesh #{mi} material reference mismatch (mesh index={}, ref index={})",
+                    gm.material.index, mref.index
+                ));
+            }
+        }
+        let mat_name = mat_smd_by_index
+            .get(&gm.material.index)
+            .ok_or_else(|| {
+                format!(
+                    "LOD {lod_index} mesh #{mi} references out-of-range material index {}",
+                    gm.material.index
+                )
+            })?
+            .clone();
+        used_materials.insert(gm.material.index);
+
+        for tri in gm.indices.chunks_exact(3) {
+            let mut raw_pos = [[0.0_f64; 3]; 3];
+            let mut raw_nrm = [[0.0_f64; 3]; 3];
+            let mut raw_uv = [[0.0_f64; 2]; 3];
+            for (k, &idx) in tri.iter().enumerate() {
+                let v = geo.vertices.get(idx as usize).ok_or_else(|| {
+                    format!(
+                        "LOD {lod_index} mesh #{mi} vertex index {idx} out of bounds (vertices={})",
+                        geo.vertices.len()
+                    )
+                })?;
+                let p = [v.position[0] as f64, v.position[1] as f64, v.position[2] as f64];
+                let n = [v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64];
+                let uv = [v.uv[0] as f64, v.uv[1] as f64];
+                if !p.iter().all(|c| c.is_finite() && c.abs() <= MAX_WORLD_COORD) {
+                    return Err(format!(
+                        "LOD {lod_index} mesh #{mi} vertex {idx} has invalid position {p:?}"
+                    ));
+                }
+                if !n.iter().all(|c| c.is_finite()) {
+                    return Err(format!(
+                        "LOD {lod_index} mesh #{mi} vertex {idx} has non-finite normal {n:?}"
+                    ));
+                }
+                if !uv.iter().all(|c| c.is_finite() && c.abs() <= 1e4) {
+                    return Err(format!(
+                        "LOD {lod_index} mesh #{mi} vertex {idx} has invalid UV {uv:?}"
+                    ));
+                }
+                raw_pos[k] = p;
+                raw_nrm[k] = n;
+                raw_uv[k] = uv;
+                render_bounds.expand(p);
+            }
+
+            let face_cross = cross3(sub3(raw_pos[1], raw_pos[0]), sub3(raw_pos[2], raw_pos[0]));
+            let face_nrm = normalize3(face_cross);
+
+            let mut verts = Vec::with_capacity(3);
+            let mut avg_nrm = [0.0_f64; 3];
+            for k in 0..3 {
+                let nrm = normalize3(raw_nrm[k])
+                    .or(face_nrm)
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                avg_nrm[0] += nrm[0];
+                avg_nrm[1] += nrm[1];
+                avg_nrm[2] += nrm[2];
+                verts.push(RenderVertex {
+                    pos: raw_pos[k],
+                    nrm,
+                    uv: raw_uv[k],
+                });
+            }
+
+            if let Some(fnrm) = face_nrm {
+                winding_checked += 1;
+                if dot3(fnrm, avg_nrm) > 0.0 {
+                    winding_agreed += 1;
+                }
+            }
+
+            let [v0, v1, v2]: [RenderVertex; 3] = verts.try_into().unwrap();
+            triangles.push(RenderTriangle {
+                material_smd_name: mat_name.clone(),
+                verts: [v0, v1, v2],
+            });
+        }
+    }
+
+    if triangles.is_empty() || used_materials.is_empty() {
+        return Err(format!("LOD {lod_index} has no renderable triangles"));
+    }
+    if !render_bounds.is_valid() || render_bounds.max_extent() < 1e-4 {
+        return Err(format!(
+            "LOD {lod_index} render mesh bounds are invalid or degenerate"
+        ));
+    }
+
+    Ok(RenderLod {
+        lod_index,
+        switch_point,
+        triangles,
+        render_bounds,
+        winding_agreed,
+        winding_checked,
+    })
+}
+
 pub fn validate_and_extract_model(
     mdl: &[u8],
     vvd: &[u8],
@@ -571,6 +838,11 @@ pub fn validate_and_extract_model(
     let flags = i32_at(mdl, 152).unwrap();
     if (flags & STUDIOHDR_FLAGS_STATIC_PROP) == 0 {
         return Err("MDL does not have STATIC_PROP flag set".to_owned());
+    }
+    if (flags & (STUDIOHDR_FLAGS_HASSHADOWLOD | STUDIOHDR_FLAGS_USE_SHADOWLOD_MATERIALS)) != 0 {
+        return Err(format!(
+            "shadow LOD models are not supported (MDL flags=0x{flags:x})"
+        ));
     }
     if physics_only(mdl) {
         return Err(
@@ -827,15 +1099,18 @@ pub fn validate_and_extract_model(
         ));
     }
     let vvd_num_lods = i32_at(vvd, 12).unwrap();
-    if vvd_num_lods != 1 {
+    if !(1..=MAX_LODS as i32).contains(&vvd_num_lods) {
         return Err(format!(
-            "VVD has {vvd_num_lods} LODs; extra LODs are not supported and will not be silently discarded"
+            "VVD has unsupported LOD count {vvd_num_lods} (expected 1..={MAX_LODS})"
         ));
     }
-    let vvd_lod0_verts = i32_at(vvd, 16).unwrap();
-    if vvd_lod0_verts < 3 {
-        return Err(format!("VVD has too few LOD0 vertices ({vvd_lod0_verts})"));
+    for lod in 0..vvd_num_lods as usize {
+        let vvd_lod_verts = i32_at(vvd, 16 + lod * 4).unwrap();
+        if vvd_lod_verts < 3 {
+            return Err(format!("VVD has too few LOD{lod} vertices ({vvd_lod_verts})"));
+        }
     }
+    let vvd_num_fixups = i32_at(vvd, 48).unwrap();
 
     // 3. Raw DX90.VTX v7 header validation
     if vtx.len() < 36 {
@@ -861,11 +1136,7 @@ pub fn validate_and_extract_model(
         ));
     }
     let vtx_num_lods = i32_at(vtx, 20).unwrap();
-    if vtx_num_lods != 1 {
-        return Err(format!(
-            "DX90.VTX has {vtx_num_lods} LODs; extra LODs are not supported and will not be silently discarded"
-        ));
-    }
+    let num_lods = validate_lod_counts_and_fixups(vvd_num_lods, vtx_num_lods, vvd_num_fixups)?;
     let vtx_num_bodyparts = i32_at(vtx, 28).unwrap();
     if vtx_num_bodyparts != 1 {
         return Err(format!(
@@ -873,13 +1144,25 @@ pub fn validate_and_extract_model(
         ));
     }
     let mat_rep_off = i32_at(vtx, 24).unwrap();
+    if mat_rep_off < 0 {
+        return Err(format!(
+            "invalid negative VTX materialReplacementListOffset {mat_rep_off}"
+        ));
+    }
     if mat_rep_off > 0 {
-        let num_repl = i32_at(vtx, mat_rep_off as usize)
-            .ok_or_else(|| format!("VTX materialReplacementListOffset {mat_rep_off} out of bounds"))?;
-        if num_repl != 0 {
-            return Err(format!(
-                "VTX LOD material replacements are not supported (found {num_repl})"
-            ));
+        let base = mat_rep_off as usize;
+        for lod in 0..num_lods {
+            let entry_off = base
+                .checked_add(lod * 8)
+                .ok_or_else(|| format!("VTX materialReplacementListOffset {mat_rep_off} overflow"))?;
+            let num_repl = i32_at(vtx, entry_off).ok_or_else(|| {
+                format!("VTX materialReplacementList[{lod}] at {entry_off} out of bounds")
+            })?;
+            if num_repl != 0 {
+                return Err(format!(
+                    "VTX LOD {lod} material replacements are not supported (found {num_repl})"
+                ));
+            }
         }
     }
 
@@ -901,12 +1184,53 @@ pub fn validate_and_extract_model(
             sm.mdl().skins.len()
         ));
     }
-    if sm.vtx().lod_count != 1 {
+    if (sm.vvd().lod_count as usize) != num_lods {
         return Err(format!(
-            "source-mdl reports {} LODs; extra LODs are not supported and will not be silently discarded",
+            "source-mdl VVD LOD count mismatch (header={num_lods}, source-mdl={})",
+            sm.vvd().lod_count
+        ));
+    }
+    if num_lods > 1 && !sm.vvd().fixups.is_empty() {
+        return Err(format!(
+            "multi-LOD VVD with fixups is not supported (lod_count={num_lods}, fixups={})",
+            sm.vvd().fixups.len()
+        ));
+    }
+    if sm.vtx().lod_count != num_lods {
+        return Err(format!(
+            "source-mdl VTX LOD count mismatch (header={num_lods}, source-mdl={})",
             sm.vtx().lod_count
         ));
     }
+    for (lod_idx, replacements) in sm.vtx().material_replacements.iter().enumerate() {
+        if !replacements.is_empty() {
+            return Err(format!(
+                "VTX LOD {lod_idx} material replacements are not supported (found {})",
+                replacements.len()
+            ));
+        }
+    }
+    if sm.vtx().body_parts.len() != 1 {
+        return Err(format!(
+            "source-mdl VTX reports {} bodyparts (expected 1)",
+            sm.vtx().body_parts.len()
+        ));
+    }
+    if sm.vtx().body_parts[0].models.len() != 1 {
+        return Err(format!(
+            "source-mdl VTX reports {} models in bodypart 0 (expected 1)",
+            sm.vtx().body_parts[0].models.len()
+        ));
+    }
+    let vtx_lods = &sm.vtx().body_parts[0].models[0].lods;
+    if vtx_lods.len() != num_lods {
+        return Err(format!(
+            "source-mdl VTX model LOD count {} differs from header lod_count {num_lods}",
+            vtx_lods.len()
+        ));
+    }
+    let raw_switch_distances: Vec<f32> = vtx_lods.iter().map(|l| l.switch_distance).collect();
+    let switch_points = validate_lod_switch_points(&raw_switch_distances)?;
     if sm.mdl().materials.is_empty() {
         return Err("source-mdl reports zero materials".to_owned());
     }
@@ -917,15 +1241,6 @@ pub fn validate_and_extract_model(
             sm.mdl().materials.len()
         ));
     }
-
-    let opts = GeometryOptions::default();
-    let mat_refs = sm
-        .material_references(&opts)
-        .map_err(|e| format!("source-mdl material_references failed: {e}"))?;
-    let geo = sm
-        .geometry(&opts)
-        .map_err(|e| format!("source-mdl geometry extraction failed: {e}"))?
-        .into_ccw();
 
     // 5. Resolve original material names and cdmaterials cleanly
     let mut cdmaterials = raw_cdtextures;
@@ -973,115 +1288,24 @@ pub fn validate_and_extract_model(
         material_candidates.push((raw_name.clone(), candidates));
     }
 
-    // 6. Extract render triangles, verify indices, normals, UVs, bounds, and material refs
-    let mut triangles = Vec::new();
-    let mut render_bounds = Aabb::empty();
-    let mut winding_agreed = 0usize;
-    let mut winding_checked = 0usize;
-    let mut used_materials = HashSet::new();
-
-    for (mi, gm) in geo.meshes.iter().enumerate() {
-        if gm.indices.is_empty() {
-            continue;
-        }
-        if gm.indices.len() % 3 != 0 {
-            return Err(format!(
-                "mesh #{mi} index count {} is not a multiple of 3",
-                gm.indices.len()
-            ));
-        }
-        if gm.material.path_candidates.is_empty() {
-            return Err(format!("mesh #{mi} has empty material path_candidates"));
-        }
-        if let Some(mref) = mat_refs.get(mi) {
-            if mref.path_candidates.is_empty() || mref.index != gm.material.index {
-                return Err(format!(
-                    "mesh #{mi} material reference mismatch (mesh index={}, ref index={})",
-                    gm.material.index, mref.index
-                ));
-            }
-        }
-        let mat_name = mat_smd_by_index
-            .get(&gm.material.index)
-            .ok_or_else(|| {
-                format!(
-                    "mesh #{mi} references out-of-range material index {}",
-                    gm.material.index
-                )
-            })?
-            .clone();
-        used_materials.insert(gm.material.index);
-
-        for tri in gm.indices.chunks_exact(3) {
-            let mut raw_pos = [[0.0_f64; 3]; 3];
-            let mut raw_nrm = [[0.0_f64; 3]; 3];
-            let mut raw_uv = [[0.0_f64; 2]; 3];
-            for (k, &idx) in tri.iter().enumerate() {
-                let v = geo.vertices.get(idx as usize).ok_or_else(|| {
-                    format!(
-                        "mesh #{mi} vertex index {idx} out of bounds (vertices={})",
-                        geo.vertices.len()
-                    )
-                })?;
-                let p = [v.position[0] as f64, v.position[1] as f64, v.position[2] as f64];
-                let n = [v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64];
-                let uv = [v.uv[0] as f64, v.uv[1] as f64];
-                if !p.iter().all(|c| c.is_finite() && c.abs() <= MAX_WORLD_COORD) {
-                    return Err(format!("mesh #{mi} vertex {idx} has invalid position {p:?}"));
-                }
-                if !n.iter().all(|c| c.is_finite()) {
-                    return Err(format!("mesh #{mi} vertex {idx} has non-finite normal {n:?}"));
-                }
-                if !uv.iter().all(|c| c.is_finite() && c.abs() <= 1e4) {
-                    return Err(format!("mesh #{mi} vertex {idx} has invalid UV {uv:?}"));
-                }
-                raw_pos[k] = p;
-                raw_nrm[k] = n;
-                raw_uv[k] = uv;
-                render_bounds.expand(p);
-            }
-
-            let face_cross = cross3(sub3(raw_pos[1], raw_pos[0]), sub3(raw_pos[2], raw_pos[0]));
-            let face_nrm = normalize3(face_cross);
-
-            let mut verts = Vec::with_capacity(3);
-            let mut avg_nrm = [0.0_f64; 3];
-            for k in 0..3 {
-                let nrm = normalize3(raw_nrm[k])
-                    .or(face_nrm)
-                    .unwrap_or([0.0, 0.0, 1.0]);
-                avg_nrm[0] += nrm[0];
-                avg_nrm[1] += nrm[1];
-                avg_nrm[2] += nrm[2];
-                verts.push(RenderVertex {
-                    pos: raw_pos[k],
-                    nrm,
-                    uv: raw_uv[k],
-                });
-            }
-
-            if let Some(fnrm) = face_nrm {
-                winding_checked += 1;
-                if dot3(fnrm, avg_nrm) > 0.0 {
-                    winding_agreed += 1;
-                }
-            }
-
-            let [v0, v1, v2]: [RenderVertex; 3] = verts.try_into().unwrap();
-            triangles.push(RenderTriangle {
-                material_smd_name: mat_name.clone(),
-                verts: [v0, v1, v2],
-            });
-        }
+    // 6. Extract render triangles per LOD, verify indices, normals, UVs, bounds, and material refs
+    let mut lods = Vec::with_capacity(num_lods);
+    let mut total_tris = 0usize;
+    for (lod_idx, &switch_point) in switch_points.iter().enumerate() {
+        let lod = extract_render_lod(&sm, lod_idx, switch_point, &mat_smd_by_index, total_tris)?;
+        total_tris = check_cumulative_triangle_cap(
+            total_tris,
+            lod.triangles.len(),
+            MAX_TOTAL_RENDER_TRIANGLES,
+            lod_idx,
+        )?;
+        lods.push(lod);
     }
 
-    if triangles.is_empty() || used_materials.is_empty() {
-        return Err("model has no renderable triangles".to_owned());
-    }
-    if !render_bounds.is_valid() || render_bounds.max_extent() < 1e-4 {
-        return Err("render mesh bounds are invalid or degenerate".to_owned());
-    }
-
+    let triangles = lods[0].triangles.clone();
+    let render_bounds = lods[0].render_bounds;
+    let winding_agreed = lods[0].winding_agreed;
+    let winding_checked = lods[0].winding_checked;
     Ok(ValidatedModel {
         checksum: mdl_checksum,
         mdl_flags: flags,
@@ -1099,6 +1323,7 @@ pub fn validate_and_extract_model(
         render_bounds,
         winding_agreed,
         winding_checked,
+        lods,
     })
 }
 
@@ -1151,5 +1376,43 @@ mod tests {
         assert!(build_editor_output_model_name("models/props/a.mdl", "short", "props/a.mdl").is_err());
         assert!(build_editor_output_model_name("models/props/a.mdl", "zzzzzzzzzzzzzzzz", "props/a.mdl").is_err());
         assert!(build_editor_output_model_name("models/rh_scaled/a_0123456789abcdef.mdl", digest, "rh_scaled/a_0123456789abcdef.mdl").is_err());
+    }
+
+    #[test]
+    fn lod_count_and_fixup_validation_enforces_range_match_and_multi_lod_nofixups() {
+        assert_eq!(validate_lod_counts_and_fixups(1, 1, 0).unwrap(), 1);
+        assert_eq!(validate_lod_counts_and_fixups(1, 1, 2).unwrap(), 1);
+        assert_eq!(validate_lod_counts_and_fixups(3, 3, 0).unwrap(), 3);
+        assert_eq!(validate_lod_counts_and_fixups(8, 8, 0).unwrap(), 8);
+
+        assert!(validate_lod_counts_and_fixups(0, 0, 0).is_err());
+        assert!(validate_lod_counts_and_fixups(9, 9, 0).is_err());
+        assert!(validate_lod_counts_and_fixups(3, 1, 0).is_err());
+        assert!(validate_lod_counts_and_fixups(3, 3, 1).is_err());
+        assert!(validate_lod_counts_and_fixups(1, 1, -1).is_err());
+    }
+
+    #[test]
+    fn lod_switchpoint_validation_rejects_shadow_nonfinite_and_non_increasing() {
+        assert_eq!(validate_lod_switch_points(&[0.0]).unwrap(), vec![0.0]);
+        assert_eq!(
+            validate_lod_switch_points(&[0.0, 45.0, 65.0]).unwrap(),
+            vec![0.0, 45.0, 65.0]
+        );
+
+        assert!(validate_lod_switch_points(&[]).is_err());
+        assert!(validate_lod_switch_points(&[10.0]).is_err());
+        assert!(validate_lod_switch_points(&[0.0, -1.0]).is_err());
+        assert!(validate_lod_switch_points(&[0.0, f32::NAN]).is_err());
+        assert!(validate_lod_switch_points(&[0.0, f32::INFINITY]).is_err());
+        assert!(validate_lod_switch_points(&[0.0, 45.0, 45.0]).is_err());
+        assert!(validate_lod_switch_points(&[0.0, 65.0, 45.0]).is_err());
+    }
+
+    #[test]
+    fn cumulative_triangle_cap_rejects_overflow_and_excess() {
+        assert_eq!(check_cumulative_triangle_cap(476, 396, 1000, 1).unwrap(), 872);
+        assert!(check_cumulative_triangle_cap(872, 296, 1000, 2).is_err());
+        assert!(check_cumulative_triangle_cap(usize::MAX, 1, MAX_TOTAL_RENDER_TRIANGLES, 1).is_err());
     }
 }

@@ -2607,6 +2607,7 @@ mod tests {
         qa_prop_variant::validate::ValidatedModel {
             checksum: 1,
             mdl_flags: 0x0010,
+            empty_explicit_hitbox_set: None,
             original_name: original_name.to_string(),
             bone_name: "static_prop".to_string(),
             bodypart_name: "body".to_string(),

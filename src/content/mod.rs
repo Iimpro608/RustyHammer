@@ -2083,6 +2083,12 @@ fn swap_material(world: &mut World, old: &str, new: &str, sky: bool) -> Result<u
     }
     let n = solids.len() + ents.len();
     if n > 0 {
+        if !solids.is_empty() {
+            crate::collab::client::allow_edit(world)?;
+            if !crate::brushes::ensure_material(world, new) {
+                return Err(format!("не удалось загрузить материал {new}"));
+            }
+        }
         crate::editor::apply_mixed_stroke(world, "Своя текстура", ents, solids, None)?;
     }
     Ok(n)
@@ -4295,6 +4301,162 @@ mod tests {
         clear_shared_state();
         drop(tabs_guard);
         drop(_lib_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn swap_material_registers_new_brush_material_and_rejects_missing_vmt_cleanly() {
+        let d = std::env::temp_dir().join(format!("rh_swap_mat_brush_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let pack_dir = d.join("pack");
+        std::fs::create_dir_all(pack_dir.join("materials/mytex_t")).unwrap();
+
+        let vtf_old = vtf::encode(&image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 120, 80, 255]))).bytes;
+        let vtf_new = vtf::encode(&image::RgbaImage::from_pixel(32, 32, image::Rgba([80, 140, 200, 255]))).bytes;
+        std::fs::write(pack_dir.join("materials/mytex_t/facade.vtf"), &vtf_old).unwrap();
+        std::fs::write(
+            pack_dir.join("materials/mytex_t/facade.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"mytex_t/facade\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(pack_dir.join("materials/mytex_t/facade_2.vtf"), &vtf_new).unwrap();
+        std::fs::write(
+            pack_dir.join("materials/mytex_t/facade_2.vmt"),
+            "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"mytex_t/facade_2\"\n\t\"$surfaceprop\" \"brick\"\n\t\">=DX120\"\n\t{\n\t\t\"$fallbackmaterial\" \"mytex_t/facade_2_pbr\"\n\t}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pack_dir.join("materials/mytex_t/facade_2_pbr.vmt"),
+            "\"PBR_Brush\"\n{\n\t\"$basetexture\" \"mytex_t/facade_2\"\n\t\"$mraotexture\" \"dev/default_mrao\"\n\t\"$surfaceprop\" \"brick\"\n}\n",
+        )
+        .unwrap();
+
+        let vfs = std::sync::Arc::new(Vfs::build(&[crate::vfs::Source::Folder(pack_dir.clone())]));
+
+        let mut next_id = 10u64;
+        let mut fresh = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let solid_a = crate::brushedit::box_solid([0.0, 0.0, 0.0], [64.0, 64.0, 128.0], "mytex_t/facade", &mut fresh);
+        let id_a = crate::brushedit::key_id(&solid_a).unwrap();
+        let solid_b = crate::brushedit::box_solid([128.0, 0.0, 0.0], [192.0, 64.0, 128.0], "mytex_t/facade", &mut fresh);
+        let id_b = crate::brushedit::key_id(&solid_b).unwrap();
+        let vmf = format!(
+            "versioninfo\n{{\n}}\nworld\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n\t\"skyname\" \"old_sky\"\n{solid_a}{solid_b}}}\nentity\n{{\n\t\"id\" \"50\"\n\t\"classname\" \"infodecal\"\n\t\"origin\" \"0 0 0\"\n\t\"texture\" \"mytex_t/entity_only\"\n}}\n"
+        );
+        let doc = crate::doc::Doc::from_text(d.join("map.vmf"), vmf).unwrap();
+
+        let mut ctx = crate::scene::BrushCtx::default();
+        ctx.known.insert("mytex_t/facade".into());
+        ctx.sizes.insert("mytex_t/facade".into(), (16, 16));
+        let mut pieces = Vec::new();
+        let mut geo = Vec::new();
+        for id in [id_a, id_b] {
+            let text = doc.solid(id).unwrap();
+            let owner = doc.solid_owner(id).unwrap().clone();
+            let parsed = crate::brushedit::parse(text).unwrap();
+            let mut map = HashMap::new();
+            crate::scene::mesh_solid(&parsed, &ctx, &mut map, &mut crate::scene::MeshCount::default());
+            assert!(!map.is_empty());
+            pieces.push((id, map.into_iter().collect()));
+            geo.push((crate::scene::solid_geo(&parsed), crate::brushedit::key(text), owner));
+        }
+        let brush_set = crate::scene::BrushSet { ctx, pieces, static_tris: Vec::new(), geo };
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut mats = Assets::<crate::render::WfMaterial>::default();
+        let mut lib = crate::assets::Lib::new(vfs.clone(), &mut images, &mut meshes, &mut mats);
+        let mut st = crate::scene::Stats::default();
+        let init_batch = crate::scene::build_assets(
+            &vfs,
+            &[],
+            &["mytex_t/facade".into()],
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            false,
+            None,
+            &mut st,
+        );
+        lib.upload(init_batch, &mut images, &mut meshes, &mut mats);
+        assert!(lib.mats.contains_key("mytex_t/facade"));
+        assert!(!lib.mats.contains_key("mytex_t/facade_2"));
+
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        world.insert_resource(images);
+        world.insert_resource(meshes);
+        world.insert_resource(mats);
+        world.insert_resource(lib);
+        world.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 1,
+            saved_revision: 1,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        world.insert_resource(isolated_app_paths(&d));
+        world.insert_resource(crate::settings::Settings::default());
+        world.init_resource::<crate::brushes::BrushSel>();
+        world.init_resource::<crate::editor::Selection>();
+        world.init_resource::<crate::editor::History>();
+        world.init_resource::<crate::editor::Ents>();
+        world.init_resource::<crate::editor::ViewState>();
+        crate::brushes::install(&mut world, brush_set);
+        world.resource_mut::<crate::brushes::BrushSel>().ids.insert(id_a);
+
+        // Missing new VMT fails cleanly before committing: old assignment, geometry, history and selection remain intact.
+        let err = swap_material(&mut world, "mytex_t/facade", "mytex_t/missing_vmt", false).unwrap_err();
+        assert!(err.contains("mytex_t/missing_vmt"), "{err}");
+        assert_eq!(world.resource::<Editor>().revision, 1);
+        assert!(world.resource::<crate::editor::History>().undo.is_empty());
+        for id in [id_a, id_b] {
+            assert!(world.resource::<Editor>().doc.solid(id).unwrap().contains("mytex_t/facade"));
+            assert!(!world.resource::<Editor>().doc.solid(id).unwrap().contains("mytex_t/missing_vmt"));
+            let faces = world.resource::<crate::brushes::Brushes>().faces(id).unwrap();
+            assert!(faces.iter().any(|(k, a)| k.0 == "mytex_t/facade" && !a.idx.is_empty()));
+        }
+
+        // Valid unregistered new VMT is registered before applying: both selected and unselected solids stay meshed and drawn.
+        let swapped = swap_material(&mut world, "mytex_t/facade", "mytex_t/facade_2", false).unwrap();
+        assert_eq!(swapped, 2);
+        assert!(world.resource::<crate::assets::Lib>().mats.contains_key("mytex_t/facade_2"));
+        assert_eq!(crate::brushes::tex_size(&world, "mytex_t/facade_2"), (32, 32));
+        assert!(world.resource::<crate::brushes::BrushSel>().ids.contains(&id_a));
+        for id in [id_a, id_b] {
+            assert!(world.resource::<Editor>().doc.solid(id).unwrap().contains("mytex_t/facade_2"));
+            let faces = world.resource::<crate::brushes::Brushes>().faces(id).unwrap();
+            assert!(
+                faces.iter().any(|(k, a)| k.0 == "mytex_t/facade_2" && !a.idx.is_empty()),
+                "solid {id} must keep non-empty meshed faces after swap"
+            );
+        }
+        let new_mat_handle = world.resource::<crate::assets::Lib>().mats.get("mytex_t/facade_2").unwrap().id();
+        let mut q = world.query::<(&Mesh3d, &MeshMaterial3d<crate::render::WfMaterial>)>();
+        let drawn_with_new = q.iter(&world).filter(|(_, m)| m.0.id() == new_mat_handle).count();
+        assert_eq!(drawn_with_new, 2, "both swapped solids must have spawned render meshes");
+
+        // Pure entity and sky swaps do not require brush material registration.
+        let ent_swapped = swap_material(&mut world, "mytex_t/entity_only", "mytex_t/entity_only_2", false).unwrap();
+        assert_eq!(ent_swapped, 1);
+        assert_eq!(
+            world.resource::<Editor>().doc.get(50).and_then(|e| e.get("texture")),
+            Some("mytex_t/entity_only_2")
+        );
+        assert!(!world.resource::<crate::assets::Lib>().mats.contains_key("mytex_t/entity_only_2"));
+
+        let sky_swapped = swap_material(&mut world, "skybox/old_sky", "skybox/new_sky", true).unwrap();
+        assert_eq!(sky_swapped, 1);
+        assert_eq!(world.resource::<Editor>().doc.world_key("skyname").as_deref(), Some("new_sky"));
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

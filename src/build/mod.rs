@@ -169,6 +169,7 @@ pub struct Grab {
 struct HandCache {
     key: String,
     at: V2,
+    hit: ([f64; 3], V2),
     found: Result<(handbuilt::Outline, V2), String>,
 }
 
@@ -196,6 +197,8 @@ pub struct BuildUi {
     /// Walls put up by hand: blocks Shift+click added to the outline or took out of it.
     pub felt_add: Vec<u64>,
     pub felt_skip: Vec<u64>,
+    /// The blocks of the outline last shown.
+    felt_shown: Vec<u64>,
     /// The room last aimed at among walls put up by hand: its point and the height it was traced at.
     hand_at: Option<(V2, f64)>,
     hand_cache: Option<HandCache>,
@@ -401,6 +404,7 @@ impl Default for BuildUi {
             fill_ok: None,
             felt_add: Vec::new(),
             felt_skip: Vec::new(),
+            felt_shown: Vec::new(),
             hand_at: None,
             hand_cache: None,
             hand_note: None,
@@ -2506,7 +2510,7 @@ fn hand_roof(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let mut pl = plan(parts, &gone, all)?;
     let mut note: Vec<String> = handbuilt::words(&o).into_iter().collect();
     if changed {
-        note.push("Двускатная встаёт только на прямоугольный дом или буквой Г или Т — здесь вальмовая".into());
+        note.push("Двускатная встаёт только на прямоугольный дом или буквой Г или Т — здесь скаты на все стороны".into());
     }
     pl.note = (!note.is_empty()).then(|| note.join(". "));
     pl.felt = Some((o.clone(), handbuilt::lines(&blocks, &o, o.foot, zb)));
@@ -3320,6 +3324,7 @@ fn show_ghost(world: &mut World, p: &Plan) {
         let h = world.resource_mut::<Assets<Mesh>>().add(mesh);
         world.spawn((Mesh3d(h), MeshMaterial3d::<WfMaterial>(m), Transform::IDENTITY, aabb, GhostMesh));
     }
+    world.resource_mut::<BuildUi>().felt_shown = p.felt.as_ref().map(|f| f.0.taken.clone()).unwrap_or_default();
     let mut g = world.resource_mut::<GhostLines>();
     g.lines = lines;
     g.felt = p.felt.as_ref().map(|f| f.1.iter().map(|(a, b)| (Vec3::from_array(to_bevy(*a)), Vec3::from_array(to_bevy(*b)))).collect()).unwrap_or_default();
@@ -4360,16 +4365,21 @@ fn hand_hit(world: &World, f: &Frame) -> Option<([f64; 3], V2)> {
 }
 
 /// The room among walls put up by hand the pointer is in; looked for again only when the pointer leaves it,
-/// the map changes or the person narrows the blocks.
-fn hand_room(world: &mut World, f: &Frame) -> Option<Result<(handbuilt::Outline, V2), String>> {
-    let (hit, toward) = hand_hit(world, f)?;
+/// the map changes or the person narrows the blocks. With Shift held the pointer goes to a wall to pick it:
+/// the room stays the one it was aimed at.
+fn hand_room(world: &mut World, f: &Frame, hold: bool) -> Option<Result<(handbuilt::Outline, V2), String>> {
+    let held = world.resource::<BuildUi>().hand_cache.as_ref().filter(|_| hold).map(|c| c.hit);
+    let (hit, toward) = match held {
+        Some(h) => h,
+        None => hand_hit(world, f)?,
+    };
     let want = felt_want(world);
     let key = format!("{want:?}|{}|{}", world.resource::<Editor>().revision, (hit[2] / 16.0).round());
     let p = [hit[0], hit[1]];
     if let Some(c) = &world.resource::<BuildUi>().hand_cache {
         let same = c.key == key
             && match &c.found {
-                Ok((o, _)) => room::inside(&o.outer, p),
+                Ok((o, _)) => held.is_some() || room::inside(&o.outer, p),
                 Err(_) => len2(sub2(c.at, p)) < 24.0,
             };
         if same {
@@ -4378,7 +4388,7 @@ fn hand_room(world: &mut World, f: &Frame) -> Option<Result<(handbuilt::Outline,
     }
     let blocks = handbuilt::blocks_near(world, p, 3200.0);
     let found = handbuilt::around(&blocks, p, hit[2], Some(toward), &want);
-    world.resource_mut::<BuildUi>().hand_cache = Some(HandCache { key, at: p, found: found.clone() });
+    world.resource_mut::<BuildUi>().hand_cache = Some(HandCache { key, at: p, hit: (hit, toward), found: found.clone() });
     Some(found)
 }
 
@@ -4399,8 +4409,8 @@ fn felt_toggle(world: &mut World, f: &Frame) {
     let Some((_, ray)) = f.ray.filter(|_| !f.over_ui) else { return };
     let (o, d) = ray_src(&ray);
     let Some((id, _)) = world.get_resource::<crate::brushes::Brushes>().and_then(|b| b.pick_any(o, d)) else { return };
-    let taken = world.resource::<BuildUi>().hand_cache.as_ref().and_then(|c| c.found.as_ref().ok()).map(|(o, _)| o.taken.clone()).unwrap_or_default();
     let mut u = world.resource_mut::<BuildUi>();
+    let taken = u.felt_shown.clone();
     if let Some(i) = u.felt_skip.iter().position(|x| *x == id) {
         u.felt_skip.remove(i);
     } else if let Some(i) = u.felt_add.iter().position(|x| *x == id) {
@@ -4473,7 +4483,7 @@ fn roof_frame(world: &mut World, f: Frame, typing: bool) {
     }
     // walls of the house tool first; any other blocks round the pointer when it is in no such room
     let built_at = roof_point(world, &f);
-    let hand = if built_at.is_none() { hand_room(world, &f) } else { None };
+    let hand = if built_at.is_none() { hand_room(world, &f, shift) } else { None };
     let hand_ok = hand.as_ref().and_then(|h| h.as_ref().ok()).map(|(o, q)| (*q, o.level));
     world.resource_mut::<BuildUi>().hand_at = hand_ok;
     let hand_err = hand.as_ref().and_then(|h| h.as_ref().err()).filter(|e| e.as_str() != handbuilt::NONE).cloned();
@@ -5216,9 +5226,10 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         None
     };
     // outside every room of the house tool, the room round the pointer among any blocks
+    let shift = world.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftLeft) || world.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftRight);
     let walls: Vec<Wall> = walls_of(&world.resource::<BuiltCache>().parts).into_iter().map(|x| x.1).collect();
     let hand = match &pending {
-        Some(Pending::Fill(p)) if draw.is_none() && room::loops_at(&walls, *p).is_empty() => hand_room(world, &f),
+        Some(Pending::Fill(p)) if draw.is_none() && room::loops_at(&walls, *p).is_empty() => hand_room(world, &f, shift),
         _ => None,
     };
     let hand_ok = hand.as_ref().and_then(|h| h.as_ref().ok()).map(|(o, q)| (*q, o.level));
@@ -5229,7 +5240,6 @@ fn area_frame(world: &mut World, f: Frame, kind: Kind, draw: Option<Draw>) {
         (Some(Err(_)), Some(Pending::Fill(_))) => None,
         (_, p) => p,
     };
-    let shift = world.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftLeft) || world.resource::<ButtonInput<KeyCode>>().pressed(KeyCode::ShiftRight);
     if shift && draw.is_none() && grab.is_none() && !matches!(kind, Kind::Room | Kind::Found) && (f.left_down || f.left_up) {
         if f.left_up {
             felt_toggle(world, &f);

@@ -475,8 +475,9 @@ pub fn find(blocks: &[Block], p: V2, z: f64, want: &Want) -> Result<Outline, Str
             None if forced => b.plan(),
             None => continue,
         };
-        // a block the point is inside is under or over it: a floor, a roof, the ground
-        if s.len() < 3 || in_convex(&s, p, 0.5) {
+        // a block the point is inside is under or over it: a floor, a roof, the ground; one it only touches
+        // is the wall the pointer is on
+        if s.len() < 3 || in_convex(&s, p, -0.5) {
             continue;
         }
         walls.push((i, s));
@@ -991,8 +992,8 @@ pub fn blocks_near(world: &bevy::prelude::World, p: V2, r: f64) -> Vec<Block> {
 }
 
 /// The outline round a point, looked for a little above the height it points at, then under it (it points
-/// at a top laid over the walls), and past it along `toward` (it points at the top of a wall). A closed
-/// outline wins over an open one.
+/// at a top laid over the walls), and past it along `toward` (it points at a wall). A closed outline from
+/// any of them wins over an open one.
 pub fn around(blocks: &[Block], at: V2, z: f64, toward: Option<V2>, want: &Want) -> Result<(Outline, V2), String> {
     let mut pts = vec![at];
     if let Some(d) = toward.filter(|d| len2(*d) > 0.5) {
@@ -1016,9 +1017,6 @@ pub fn around(blocks: &[Block], at: V2, z: f64, toward: Option<V2>, want: &Want)
                     }
                 }
             }
-        }
-        if open.is_some() {
-            break;
         }
     }
     open.ok_or(err)
@@ -1286,6 +1284,14 @@ mod tests {
         assert!(find(&bs, [100.0, 200.0], 30.0, &w).unwrap().open);
         let w = Want { only: vec![1, 2, 3, 4], ..Default::default() };
         assert_eq!(find(&bs, [100.0, 200.0], 30.0, &w).unwrap().taken, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn pointing_at_a_wall_from_outside_finds_the_room_behind_it() {
+        let bs = vec![bx(1, 0.0, 0.0, 400.0, 12.0, 144.0), bx(2, 388.0, 0.0, 400.0, 300.0, 144.0), bx(3, 0.0, 288.0, 400.0, 300.0, 144.0), bx(4, 0.0, 0.0, 12.0, 300.0, 144.0)];
+        // the ray meets the outer face of the south wall, looking north
+        let (o, _) = around(&bs, [200.0, 0.0], 90.0, Some([0.0, 1.0]), &no_want()).unwrap();
+        assert!(!o.open && o.taken == vec![1, 2, 3, 4], "{:?} {:?}", o.inner, o.taken);
     }
 
     #[test]

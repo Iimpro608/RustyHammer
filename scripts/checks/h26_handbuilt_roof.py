@@ -158,10 +158,15 @@ def click_build(e, kind, at):
     i = info(e)
     print(f'   {kind} over {at}: fill={i["fill"]} note={i.get("note")!r} error={i["error"]!r}', flush=True)
     print(f'   hint: {i["hint"]}', flush=True)
+    LAST_FELT.clear()
+    LAST_FELT.update(i.get('felt') or {})
     e.inp({'click': 'left'}, frames=8)
     new = F.until(lambda: [p for p in parts_of(e, kind) if p['ent'] not in before], 10.0, 0.25)
     check(bool(new) and e.status()['undo'] == u0 + 1, f'{kind}: one click builds it as one step (undo {u0} -> {e.status()["undo"]})')
     return new[0] if new else None
+
+
+LAST_FELT = {}
 
 
 def look(e, c, d=900, h=900):
@@ -261,7 +266,8 @@ def fresh():
         e.settle(6)
         look(e, (0, 0), 1100, 1300)
         rect_ids = []
-        for a, b in [((-256, -208), (256, -192)), ((-256, 192), (256, 208)), ((-256, -192), (-240, 192)), ((240, -192), (256, 192))]:
+        # the side walls first, then the front and back ones a little short of them, as one lays them by eye
+        for a, b in [((-256, -208), (-240, 208)), ((240, -208), (256, 208)), ((-224, -208), (224, -192)), ((-224, 192), (224, 208))]:
             new = drag_block(e, a, b, Z)
             check(len(new) == 1, f'rect: a block pulled {a}..{b}: {new}')
             rect_ids += new
@@ -276,8 +282,7 @@ def fresh():
         print(e.shot('rect_walls'))
         tool(e, 'Пол')
         fl = click_build(e, 'floor', (0, 0, Z))
-        i = info(e)
-        felt = i.get('felt') or {}
+        felt = dict(LAST_FELT)
         check(felt.get('taken') and sorted(felt['taken']) == sorted(rect_ids) and not felt.get('open'), f'rect: the four pulled blocks are the walls, closed ({felt.get("taken")}, open {felt.get("open")})')
         if fl:
             a = sum(abs(area(p['poly'])) for p in parts_of(e, 'floor'))
@@ -286,11 +291,10 @@ def fresh():
             check(abs(fl['z'][1] - (Z + 4)) < 0.6, f'rect: the floor stands on the ground ({fl["z"]})')
         print(e.shot('rect_floor'))
         tool(e, 'Крыша')
-        e.click('build:roof:hip', frames=6)
+        e.click('build:roof:1', frames=6)
         roof = click_build(e, 'roof', (0, 0, Z))
         if roof:
-            felt = info(e).get('felt') or felt
-            assert_roof(e, 'rect hip', roof, felt, rw)
+            assert_roof(e, 'rect hip', roof, LAST_FELT, rw)
         look(e, (0, 0), 900, 700)
         print(e.shot('rect_roof'))
         # undo takes the roof back in one step, the floor stays
@@ -298,11 +302,11 @@ def fresh():
         undo(e)
         check(len(parts_of(e, 'roof')) == n_roof - 1 and len(parts_of(e, 'floor')) == 1, f'rect: Ctrl+Z takes the roof away, the floor stays')
         tool(e, 'Крыша')
-        e.click('build:roof:gable', frames=6)
+        e.click('build:roof:0', frames=6)
         roof = click_build(e, 'roof', (0, 0, Z))
         if roof:
             check(roof['shape'] == 'gable', f'rect: a gable on four separate blocks ({roof["shape"]})')
-            assert_roof(e, 'rect gable', roof, info(e).get('felt') or felt, rw)
+            assert_roof(e, 'rect gable', roof, LAST_FELT, rw)
         print(e.shot('rect_gable'))
 
         # -------------------------------------------------- an L of separate blocks, the corners overlapping
@@ -323,12 +327,19 @@ def fresh():
         print(e.shot('l_walls'))
         tool(e, 'Пол')
         click_build(e, 'floor', (O[0] - 200, O[1] - 150, Z))
+        tool(e, 'Потолок')
+        ce = click_build(e, 'ceiling', (O[0] - 200, O[1] - 150, Z))
+        if ce:
+            check(abs(ce['z'][1] - (Z + 160 - 1)) < 0.6, f'L: the ceiling lies under the wall tops ({ce["z"]})')
+            a = sum(abs(area(p['poly'])) for p in parts_of(e, 'ceiling'))
+            inner = (LAST_FELT).get('inner') or []
+            check(abs(a - abs(area(inner))) < 0.02 * abs(area(inner)) + 8, f'L: the ceiling covers the room ({a:.0f} of {abs(area(inner)):.0f})')
         tool(e, 'Крыша')
-        e.click('build:roof:gable', frames=6)
+        e.click('build:roof:0', frames=6)
         roof = click_build(e, 'roof', (O[0] - 200, O[1] - 150, Z))
         if roof:
             check(roof['shape'] == 'gable' and len(roof['poly']) == 6, f'L: a gable over the L ({roof["shape"]}, {len(roof["poly"])} corners)')
-            assert_roof(e, 'L gable', roof, info(e).get('felt') or {}, lw)
+            assert_roof(e, 'L gable', roof, LAST_FELT, lw)
         look(e, (O[0], O[1]), 1000, 800)
         print(e.shot('l_roof'))
 
@@ -351,28 +362,28 @@ def fresh():
         tool(e, 'Пол')
         click_build(e, 'floor', (mid[0], mid[1], Z))
         tool(e, 'Крыша')
-        e.click('build:roof:gable', frames=6)
+        e.click('build:roof:0', frames=6)
         hover(e, (mid[0], mid[1], Z))
         i = info(e)
-        check(bool(i.get('note')) and 'вальмов' in (i.get('note') or ''), f'wing: a gable is not for this outline, and it is said ({i.get("note")!r})')
+        check(bool(i.get('note')) and 'на все стороны' in (i.get('note') or ''), f'wing: a gable is not for this outline, and it is said ({i.get("note")!r})')
         check(i.get('felt_lines', 0) > 0, f'wing: the walls taken and the outline are drawn ({i.get("felt_lines")} lines)')
         print(e.shot('wing_preview'))
         # Shift+click on a wall leaves it out: the outline is open there and says so; again, it is back
         wq = px(e, ((P[0][0] + P[1][0]) / 2, (P[0][1] + P[1][1]) / 2, Z + 140))[0]
-        e.inp({'move': wq}, {'wait': 3}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, {'wait': 4}, frames=6)
+        e.inp({'key_down': 'Shift'}, {'wait': 2}, {'move': wq}, {'wait': 3}, {'click': 'left'}, {'wait': 2}, {'key_up': 'Shift'}, {'wait': 4}, frames=6)
         i = info(e)
         check(len(i.get('felt_skip') or []) == 1, f'wing: Shift+click took a block out ({i.get("felt_skip")})')
         hover(e, (mid[0], mid[1], Z))
         i = info(e)
         print(e.shot('wing_skip'))
         check((i.get('felt') or {}).get('open') and 'контур замкнут' in (i.get('note') or ''), f'wing: without that wall the outline is open and said ({i.get("note")!r})')
-        e.inp({'move': wq}, {'wait': 3}, {'key_down': 'Shift'}, {'click': 'left'}, {'key_up': 'Shift'}, {'wait': 4}, frames=6)
+        e.inp({'key_down': 'Shift'}, {'wait': 2}, {'move': wq}, {'wait': 3}, {'click': 'left'}, {'wait': 2}, {'key_up': 'Shift'}, {'wait': 4}, frames=6)
         check(not (info(e).get('felt_skip') or []), 'wing: a second Shift+click puts it back')
         roof = click_build(e, 'roof', (mid[0], mid[1], Z))
         if roof:
             check(roof['shape'] == 'hip' and len(roof['poly']) == 7, f'wing: a hip over the slanted outline ({roof["shape"]}, {len(roof["poly"])} corners)')
             check(abs(roof['z'] - (Z + 170)) < 0.6, f'wing: the roof stands on the highest wall top ({roof["z"]})')
-            assert_roof(e, 'wing hip', roof, info(e).get('felt') or {}, aw)
+            assert_roof(e, 'wing hip', roof, LAST_FELT, aw)
         look(e, mid, 1300, 900)
         print(e.shot('wing_roof'))
 
@@ -415,7 +426,7 @@ def owner(src):
             e.call(cmd='camera', pos=[at[0] + 300, at[1] - 1300, 1300], ang=[45, 100])
             e.settle(10)
             tool(e, 'Крыша')
-            e.click('build:roof:hip', frames=6)
+            e.click('build:roof:1', frames=6)
             hover(e, at)
             i = info(e)
             felt = i.get('felt') or {}
@@ -426,7 +437,7 @@ def owner(src):
                 roof = click_build(e, 'roof', at)
                 if roof:
                     ws = wall_blocks(e, [t for t in felt.get('taken') or []][:40])
-                    assert_roof(e, 'owner hip', roof, info(e).get('felt') or felt, ws)
+                    assert_roof(e, 'owner hip', roof, LAST_FELT, ws)
                     print(e.shot('main_roof'))
                     e.call(cmd='camera', pos=[-2700, -2300, 700], ang=[25, 45])
                     e.settle(10)

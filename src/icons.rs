@@ -334,6 +334,7 @@ icon_table! {
     Locked "ui_locked" 14 "Нельзя выбрать или изменить";
     // optimisation
     OptHidden "opt_hidden" 24 "Невидимые грани закрасить «пустотой»";
+    OptOverlap "opt_overlap" 24 "Блоки друг в друге: обрезать спрятанное, убрать лишнее";
     OptDetail "opt_detail" 24 "Мелкие блоки в стенах сделать деталью";
     OptPortal "opt_portal" 24 "Портал в двери: за закрытой дверью не рисовать";
     OptFade "opt_fade" 24 "Дальность: мелкие вещи пропадают вдали";

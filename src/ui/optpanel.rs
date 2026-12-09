@@ -42,6 +42,8 @@ fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actio
     ui.separator();
     cordon(ui, ready, actions, cordons, icons);
     ui.separator();
+    crate::opt::overlap::panel(ui, ready, rev, actions);
+    ui.separator();
     crate::opt::hidden::panel(ui, ready, rev, actions);
     ui.separator();
     crate::opt::detail::panel(ui, ready, rev, actions);
@@ -55,6 +57,7 @@ fn body(ui: &mut egui::Ui, st: &Settings, ready: bool, out: &mut Vec<Cmd>, actio
 
 /// The actions of the mode, with what each does in a line; `key` names the panel tool that looks.
 const ACTIONS: &[(Cmd, Option<&str>, Icon, &str, &str)] = &[
+    (Cmd::OptOverlap, Some("overlap"), Icon::OptOverlap, "Блоки друг в друге", "обрезать спрятанные части блоков и убрать лишние блоки"),
     (Cmd::OptHidden, Some("hidden"), Icon::OptHidden, "Невидимые грани", "закрасить «пустотой» стороны блоков, которых игрок не увидит"),
     (Cmd::OptDetail, Some("detail"), Icon::OptDetail, "Мелкие блоки — в детали", "ящики, ступени, балки в стенах: карта считается проще"),
     (Cmd::OptPortal, Some("portal"), Icon::OptPortal, "Порталы в дверях", "за закрытой дверью игра не рисует комнату"),

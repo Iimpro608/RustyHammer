@@ -9,6 +9,7 @@ pub mod fix;
 pub mod hidden;
 pub mod lod;
 pub mod nav;
+pub mod overlap;
 pub mod portal;
 pub mod props;
 pub mod summary;
@@ -230,6 +231,7 @@ pub fn shown() -> bool {
 pub fn add(app: &mut App) {
     app.init_resource::<OptState>().add_systems(Update, (forget_other_map, drive).chain()).add_systems(EguiPrimaryContextPass, window_system);
     hidden::add(app);
+    overlap::add(app);
     detail::add(app);
     portal::add(app);
     fade::add(app);
@@ -250,6 +252,7 @@ fn forget_other_map(world: &mut World, mut seen: Local<Option<u64>>) {
         return;
     }
     hidden::forget();
+    overlap::forget();
     detail::forget();
     fade::forget();
     portal::forget();
@@ -1632,6 +1635,9 @@ pub struct OptReq {
     pub index: Option<usize>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// overlap_show / overlap_fix / overlap_fix_all: which kind of place (into, inside, twin).
+    #[serde(default)]
+    pub kind: Option<String>,
     /// nav_path: where NavGen.exe is.
     #[serde(default)]
     pub path: Option<String>,
@@ -1657,6 +1663,9 @@ fn piece_json(p: &Piece, r: &Row, m: Measure) -> Value {
 pub fn op(world: &mut World, req: OptReq) -> Result<Value, String> {
     if req.op.starts_with("hidden") {
         return hidden::op(world, &req.op, req.index, req.on);
+    }
+    if req.op.starts_with("overlap") {
+        return overlap::op(world, &req.op, req.kind.as_deref(), req.index);
     }
     if req.op == "summary" {
         return summary::op(world, &req.op);

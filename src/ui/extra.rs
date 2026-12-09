@@ -128,6 +128,7 @@ pub fn ui_command(world: &mut World, c: Cmd) -> bool {
     }
     let opt = match c {
         Cmd::OptHidden => Some("hidden"),
+        Cmd::OptOverlap => Some("overlap"),
         Cmd::OptDetail => Some("detail"),
         Cmd::OptPortal => Some("portal"),
         Cmd::OptFade => Some("fade"),

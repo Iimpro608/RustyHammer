@@ -251,6 +251,11 @@ pub struct SculptUi {
     pub strength: f32,
     /// Things standing on the changed ground go up and down with it.
     pub follow: bool,
+    /// Blocks stop the brush: ground behind a wall, seen from where the stroke began, is not changed. Kept in
+    /// the settings file; `walls_read` once it was taken from there, `walls_save` while a change waits to be written.
+    pub walls: bool,
+    pub walls_read: bool,
+    pub walls_save: Option<bool>,
     pub falloff: Falloff,
     pub mirror: Mirror,
     /// «Выровнять» and «Площадка» go to this height instead of the one the stroke began at; `level_pick`: the next
@@ -330,6 +335,9 @@ impl Default for SculptUi {
             radius: 256.0,
             strength: 35.0,
             follow: true,
+            walls: true,
+            walls_read: false,
+            walls_save: None,
             falloff: Falloff::Smooth,
             mirror: Mirror::Off,
             level_z: None,
@@ -387,6 +395,10 @@ pub struct Stroke {
     pub id: Option<u64>,
     /// Brush centre on the terrain, Source space.
     pub at: Option<V3>,
+    /// Where the press began: the side of the blocks the stroke works on.
+    pub from: Option<V3>,
+    /// Footprints of the blocks met during the press, by block id.
+    feet: HashMap<u64, Option<crate::blockwall::Foot>>,
     flatten: f64,
     /// Patch -> its vertices when the stroke reached it, for things that follow the ground.
     before: HashMap<usize, Vec<V3>>,
@@ -621,6 +633,8 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         let level = world.resource::<UiState>().terrain.level_z;
         let mut s = world.resource_mut::<Stroke>();
         s.flatten = level.unwrap_or(c[2]);
+        s.from = Some(c);
+        s.feet.clear();
         s.before.clear();
         s.last = None;
         s.dabs = 0;
@@ -672,18 +686,52 @@ fn eyedrop(world: &mut World, i: usize, c: V3) {
     }
 }
 
+/// The blocks that may stop a dab at `c` whose press began at `from`, with the mirror copies of both.
+fn dab_walls(world: &mut World, c: V3, from: V3, r: f64, mirror: Mirror) -> crate::blockwall::Walls {
+    let mid = ground_mid(world.resource::<Terrain>()).unwrap_or([c[0], c[1]]);
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (q, m) in mirror.copies(c[0], c[1], mid).into_iter().map(|q| (q, r)).chain(mirror.copies(from[0], from[1], mid).into_iter().map(|q| (q, 0.0))) {
+        for k in 0..2 {
+            lo[k] = lo[k].min(q[k] - m);
+            hi[k] = hi[k].max(q[k] + m);
+        }
+    }
+    let mut cache = std::mem::take(&mut world.resource_mut::<Stroke>().feet);
+    let w = crate::blockwall::gather(world, lo, hi, &mut cache);
+    world.resource_mut::<Stroke>().feet = cache;
+    w
+}
+
 /// Brush centres (with mirror copies), candidate patches, and per-patch vertex reach mask for a dab at `c`.
-fn brush_reach(t: &mut Terrain, under: usize, c: V3, r: f64, band: f64, mirror: Mirror) -> ([f64; 2], Vec<(usize, V3)>, Vec<usize>, Vec<Vec<bool>>) {
+/// With `walls`, a vertex is reached only when it can be seen past the blocks from where the press began (the
+/// matching mirror copy of `from` for a copy of the brush), at the height the press found it.
+#[allow(clippy::too_many_arguments)]
+fn brush_reach(
+    t: &mut Terrain,
+    under: usize,
+    c: V3,
+    r: f64,
+    band: f64,
+    mirror: Mirror,
+    walls: Option<(&crate::blockwall::Walls, V3)>,
+    before: &HashMap<usize, Vec<V3>>,
+) -> ([f64; 2], Vec<(usize, V3)>, Vec<usize>, Vec<Vec<bool>>) {
     // the brush and its mirror copies, each on the floor under it; a vertex takes the nearest copy, so where
     // the copies overlap at the axis the ground is not worked twice
     let mid = ground_mid(t).unwrap_or([c[0], c[1]]);
     let mut centres: Vec<(usize, V3)> = vec![(under, c)];
-    for q in mirror.copies(c[0], c[1], mid).into_iter().skip(1) {
+    let from_copies = walls.map(|(_, f)| mirror.copies(f[0], f[1], mid)).unwrap_or_default();
+    let mut starts: Vec<V3> = walls.map(|(_, f)| vec![f]).unwrap_or_default();
+    for (j, q) in mirror.copies(c[0], c[1], mid).into_iter().enumerate().skip(1) {
         if centres.iter().any(|(_, o)| (o[0] - q[0]).abs() < 1.0 && (o[1] - q[1]).abs() < 1.0) {
             continue;
         }
         if let Some((i, z)) = floor_at(t, q[0], q[1], c[2]) {
             centres.push((i, [q[0], q[1], z]));
+            if let (Some((_, f)), Some(s)) = (walls, from_copies.get(j)) {
+                let z = floor_at(t, s[0], s[1], f[2]).map_or(f[2], |x| x.1);
+                starts.push([s[0], s[1], z]);
+            }
         }
     }
     let mut surf: Vec<usize> = Vec::new();
@@ -700,12 +748,17 @@ fn brush_reach(t: &mut Terrain, under: usize, c: V3, r: f64, band: f64, mirror: 
     let reaches: Vec<Vec<bool>> = surf
         .iter()
         .map(|&pi| {
+            let n = t.patches[pi].pos.len();
             t.patches[pi]
                 .pos
                 .iter()
-                .map(|v| {
-                    let (d, cc) = centres.iter().map(|(_, cc)| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-                    d < r && (v[2] - cc[2]).abs() <= band && !covered(t, &surf, pi, *v, cc[2])
+                .enumerate()
+                .map(|(k, v)| {
+                    let (d, cc, ci) = centres.iter().enumerate().map(|(ci, (_, cc))| (((v[0] - cc[0]).powi(2) + (v[1] - cc[1]).powi(2)).sqrt(), *cc, ci)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                    d < r
+                        && (v[2] - cc[2]).abs() <= band
+                        && !covered(t, &surf, pi, *v, cc[2])
+                        && walls.is_none_or(|(w, _)| w.open(starts[ci], [v[0], v[1], base_of(before, pi, n, k).unwrap_or(v[2])]))
                 })
                 .collect()
         })
@@ -750,7 +803,13 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     };
     let mut stopped = false;
     let band = r + 64.0;
-    let (mid, centres, surf, reaches) = world.resource_scope(|_, mut t: Mut<Terrain>| brush_reach(&mut t, under, c, r, band, ui.mirror));
+    // decided before the edit is made, so what goes to the other editors of a shared map is already masked
+    let walls = ui.walls.then(|| {
+        let from = world.resource::<Stroke>().from.unwrap_or(c);
+        (dab_walls(world, c, from, r, ui.mirror), from)
+    });
+    let walls = walls.as_ref().filter(|(w, _)| !w.is_empty()).map(|(w, f)| (w, *f));
+    let (mid, centres, surf, reaches) = world.resource_scope(|_, mut t: Mut<Terrain>| brush_reach(&mut t, under, c, r, band, ui.mirror, walls, &before));
     let mut paint_to = std::mem::take(&mut world.resource_mut::<Stroke>().paint_to);
     let mut upgraded = if paint { world.resource::<Stroke>().upgraded_blends.clone() } else { HashMap::new() };
     let (pairs, extras, vfs, own_dir) = if paint {
@@ -1299,6 +1358,7 @@ pub(crate) fn finish(world: &mut World) {
     let (id, before) = {
         let mut s = world.resource_mut::<Stroke>();
         s.allow = HashMap::new();
+        s.feet = HashMap::new();
         (s.id.take(), std::mem::take(&mut s.before))
     };
     match world.get_resource_mut::<Terrain>() {
@@ -1429,7 +1489,17 @@ fn rim(p: &Patch) -> Vec<V3> {
 }
 
 /// The brush circle laid on the ground, with a dashed one where its strength halves.
-fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, shapes: Option<Res<crate::shapes::Shapes>>, mut g: Gizmos<BrushRing>, mut shade: Gizmos<BrushShade>) {
+#[allow(clippy::too_many_arguments)]
+fn ring(
+    ui: Option<Res<UiState>>,
+    stroke: Res<Stroke>,
+    t: Option<Res<Terrain>>,
+    shapes: Option<Res<crate::shapes::Shapes>>,
+    brushes: Option<Res<crate::brushes::Brushes>>,
+    ed: Option<Res<Editor>>,
+    mut g: Gizmos<BrushRing>,
+    mut shade: Gizmos<BrushShade>,
+) {
     let (Some(ui), Some(t)) = (ui, t) else { return };
     if ui.tool != crate::ui::Tool::Terrain {
         return;
@@ -1455,17 +1525,45 @@ fn ring(ui: Option<Res<UiState>>, stroke: Res<Stroke>, t: Option<Res<Terrain>>, 
         Some(m) => ui.terrain.mirror.copies(c[0], c[1], m),
         None => vec![[c[0], c[1]]],
     };
+    // the part of the circle behind a block, as seen from where the press began (or the brush, before it), dimmed
+    let walls = match (&brushes, ui.terrain.walls) {
+        (Some(b), true) => {
+            let from = stroke.from.filter(|_| stroke.id.is_some()).unwrap_or(c);
+            let lo = [(c[0] - r).min(from[0]), (c[1] - r).min(from[1])];
+            let hi = [(c[0] + r).max(from[0]), (c[1] + r).max(from[1])];
+            Some((crate::blockwall::gather_from(b, ed.as_deref(), lo, hi, &mut HashMap::new()), from)).filter(|(w, _)| !w.is_empty())
+        }
+        _ => None,
+    };
     for (i, q) in copies.iter().enumerate() {
         let cz = if i == 0 { c[2] } else { t.height_at(q[0], q[1], c[2]).unwrap_or(c[2]) };
         let col = if i == 0 { col } else { col.with_alpha(0.6) };
         let n = 72;
-        let on_ground = |rr: f64, k: usize| {
+        let ground = |rr: f64, k: usize| {
             let ang = k as f64 / n as f64 * std::f64::consts::TAU;
             let (x, y) = (q[0] + rr * ang.cos(), q[1] + rr * ang.sin());
-            let z = t.height_at(x, y, cz).unwrap_or(cz);
-            Vec3::from_array(to_bevy([x, y, z + 3.0]))
+            [x, y, t.height_at(x, y, cz).unwrap_or(cz)]
         };
-        two_tone(&mut g, &mut shade, (0..=n).map(|k| on_ground(r, k)).collect(), col);
+        let on_ground = |rr: f64, k: usize| {
+            let p = ground(rr, k);
+            Vec3::from_array(to_bevy([p[0], p[1], p[2] + 3.0]))
+        };
+        match (&walls, i) {
+            (Some((w, from)), 0) => {
+                let open: Vec<bool> = (0..=n).map(|k| w.open(*from, ground(r, k))).collect();
+                let mut k = 0;
+                while k < n {
+                    let mut e = k + 1;
+                    while e < n && open[e] == open[k] {
+                        e += 1;
+                    }
+                    let pts: Vec<Vec3> = (k..=e).map(|j| on_ground(r, j)).collect();
+                    two_tone(&mut g, &mut shade, pts, if open[k] { col } else { col.with_alpha(0.25 * col.alpha()) });
+                    k = e;
+                }
+            }
+            _ => two_tone(&mut g, &mut shade, (0..=n).map(|k| on_ground(r, k)).collect(), col),
+        }
         // the inner ring dashed rather than faint: a faint line is the first to vanish on light ground
         for k in (0..n).step_by(2) {
             two_tone(&mut g, &mut shade, vec![on_ground(r * half, k), on_ground(r * half, k + 1)], col.with_alpha(0.85 * col.alpha()));

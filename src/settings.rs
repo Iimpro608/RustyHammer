@@ -131,6 +131,8 @@ pub struct Settings {
     pub stick: bool,
     /// While a drag or a placement is held the camera still flies, turns and zooms.
     pub move_while_placing: bool,
+    /// «Рельеф»: blocks stop the brush, the ground behind a wall is not changed.
+    pub brush_walls: bool,
     /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
     /// except when the editor is driven through the control port, so checks of other things see them opaque.
     pub fade_panels: Option<bool>,
@@ -206,6 +208,7 @@ impl Default for Settings {
             big_stay_closed: false,
             stick: true,
             move_while_placing: true,
+            brush_walls: true,
             fade_panels: None,
             lang: None,
         }

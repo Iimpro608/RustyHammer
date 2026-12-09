@@ -253,6 +253,7 @@ fn make_plan(world: &mut World, faces: Vec<(usize, Vec<f64>)>) -> (Vec<Change>, 
 /// The brush circle at `c`: the patches it reaches and how much of each vertex it paints.
 fn circle(world: &mut World, under: usize, c: V3, r: f64) -> Vec<(usize, Vec<f64>)> {
     let band = r + 64.0;
+    let walls = crate::blockwall::near(world, [c[0] - r, c[1] - r], [c[0] + r, c[1] + r]);
     world.resource_scope(|_, mut t: Mut<Terrain>| {
         let surf = t.surface(under, c, r);
         surf.iter()
@@ -263,7 +264,7 @@ fn circle(world: &mut World, under: usize, c: V3, r: f64) -> Vec<(usize, Vec<f64
                     .iter()
                     .map(|v| {
                         let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-                        if d < r && (v[2] - c[2]).abs() <= band && !crate::sculpt::covered(&t, &surf, pi, *v, c[2]) {
+                        if d < r && (v[2] - c[2]).abs() <= band && !crate::sculpt::covered(&t, &surf, pi, *v, c[2]) && walls.as_ref().is_none_or(|w| w.open(c, *v)) {
                             // full strength over the inner half, fading to the rim
                             1.0 - ramp(r * 0.5, r, d)
                         } else {

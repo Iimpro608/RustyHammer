@@ -981,6 +981,11 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
     let mut found_level = 0.0;
     let clock = std::time::Instant::now();
     let mut times: Vec<(&'static str, u64)> = Vec::new();
+    // a level patch's sloped rim is seen from the nearest point of its outline, so it does not run on behind a wall
+    let rim_walls = match (spec.what, o) {
+        (What::Flat, Outline::Area { poly }) => crate::blockwall::near(world, [b[0] - 1024.0, b[1] - 1024.0], [b[2] + 1024.0, b[3] + 1024.0]).filter(|w| !w.is_empty()).map(|w| (w, poly)),
+        _ => None,
+    };
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         // the ground the last build changed goes back first
@@ -1146,6 +1151,11 @@ fn shape_ground(world: &mut World, spec: &Spec, o: &Outline, level: Option<f64>,
                     }
                 } else if s >= 0.0 {
                     level
+                } else if rim_walls.as_ref().is_some_and(|(w, poly)| {
+                    let e = crate::blockwall::on_ring(poly, v[0], v[1]);
+                    !w.open([e[0], e[1], level], v)
+                }) {
+                    z
                 } else {
                     z + (level - z) * smooth(-blend, 0.0, s)
                 };

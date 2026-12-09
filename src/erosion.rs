@@ -126,7 +126,7 @@ fn key(v: V3) -> (i64, i64) {
 }
 
 /// The field under the brush circle at `c`: every vertex of the reached ground, each spot once.
-fn field(t: &mut Terrain, under: usize, c: V3, r: f64) -> (Field, Vec<(i64, i64)>) {
+fn field(t: &mut Terrain, under: usize, c: V3, r: f64, walls: Option<&crate::blockwall::Walls>) -> (Field, Vec<(i64, i64)>) {
     let band = r + 64.0;
     let reach = r * 1.25;
     let surf = t.surface(under, c, reach);
@@ -138,7 +138,7 @@ fn field(t: &mut Terrain, under: usize, c: V3, r: f64) -> (Field, Vec<(i64, i64)
         let p = &t.patches[pi];
         for (k, v) in p.pos.iter().enumerate() {
             let d = ((v[0] - c[0]).powi(2) + (v[1] - c[1]).powi(2)).sqrt();
-            if d > reach || (v[2] - c[2]).abs() > band || crate::sculpt::covered(t, &surf, pi, *v, c[2]) {
+            if d > reach || (v[2] - c[2]).abs() > band || crate::sculpt::covered(t, &surf, pi, *v, c[2]) || walls.is_some_and(|w| !w.open(c, *v)) {
                 continue;
             }
             let kk = key(*v);
@@ -197,8 +197,10 @@ pub fn viewport(world: &mut World, under: Option<usize>, at: Option<V3>, over_ui
 }
 
 pub fn start(world: &mut World, under: usize, c: V3, r: f64, steps: usize) {
+    let reach = r * 1.25;
+    let walls = crate::blockwall::near(world, [c[0] - reach, c[1] - reach], [c[0] + reach, c[1] + reach]);
     let (f, keys, rev) = world.resource_scope(|_, mut t: Mut<Terrain>| {
-        let (f, keys) = field(&mut t, under, c, r);
+        let (f, keys) = field(&mut t, under, c, r, walls.as_ref());
         (f, keys, t.rev)
     });
     let cancel = Arc::new(AtomicBool::new(false));

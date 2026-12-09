@@ -119,6 +119,7 @@ mod mirror;
 mod screen;
 mod rope;
 mod sculpt;
+mod blockwall;
 mod water;
 mod groundsel;
 mod groundadd;

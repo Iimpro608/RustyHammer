@@ -336,7 +336,14 @@ pub fn lay_ramp(world: &mut World, under: usize, a: V3, c: V3, w: f64) -> usize 
     let mid = [(a[0] + c[0]) / 2.0, (a[1] + c[1]) / 2.0, (a[2] + c[2]) / 2.0];
     let reach = ((a[0] - c[0]).powi(2) + (a[1] - c[1]).powi(2)).sqrt() / 2.0 + w;
     let band = (a[2] - c[2]).abs() / 2.0 + w + 64.0;
-    let n = reshape(world, under, mid, reach, band, "Склон", |v| ramp_at(a, c, w, v[0], v[1]).map(|(z, f)| v[2] + (z - v[2]) * f));
+    // the ramp's sides are seen from its middle line
+    let walls = crate::blockwall::near(world, [mid[0] - reach, mid[1] - reach], [mid[0] + reach, mid[1] + reach]);
+    let n = reshape(world, under, mid, reach, band, "Склон", |v| {
+        if walls.as_ref().is_some_and(|wl| !wl.open(crate::blockwall::on_segment(a, c, v[0], v[1]), v)) {
+            return None;
+        }
+        ramp_at(a, c, w, v[0], v[1]).map(|(z, f)| v[2] + (z - v[2]) * f)
+    });
     let mut s = world.resource_mut::<Shapes>();
     s.ramps += 1;
     s.moved = n;
@@ -349,7 +356,11 @@ pub fn lay_ramp(world: &mut World, under: usize, a: V3, c: V3, w: f64) -> usize 
 /// «Штамп» `shape` at `c`, turned `yaw` degrees, radius `r`, height from `strength` as on the card.
 pub fn lay_stamp(world: &mut World, under: usize, c: V3, shape: Stamp, yaw: f64, r: f64, strength: f64) -> usize {
     let h = stamp_height(r, strength);
+    let walls = crate::blockwall::near(world, [c[0] - r, c[1] - r], [c[0] + r, c[1] + r]);
     let n = reshape(world, under, c, r, r + h + 64.0, "Штамп", |v| {
+        if walls.as_ref().is_some_and(|w| !w.open(c, v)) {
+            return None;
+        }
         let dz = stamp_dz(shape, yaw, r, h, v[0] - c[0], v[1] - c[1]);
         (dz.abs() > 1e-6).then_some(v[2] + dz)
     });
@@ -397,6 +408,8 @@ pub fn lay_ditch(world: &mut World, pts: &[V3], r: f64, strength: f64) -> usize 
     let hi = line.iter().fold([f64::MIN; 2], |b, v| [b[0].max(v[0] + reach), b[1].max(v[1] + reach)]);
     let band = h + 128.0;
     let near = Near::new(&line, half);
+    // each side of the ditch is seen from its middle line
+    let walls = crate::blockwall::near(world, lo, hi);
     let mut before: HashMap<usize, Vec<V3>> = HashMap::new();
     let mut moved = 0;
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
@@ -413,6 +426,9 @@ pub fn lay_ditch(world: &mut World, pts: &[V3], r: f64, strength: f64) -> usize 
                     .map(|v| {
                         let (d, i) = near.at(v[0], v[1])?;
                         if d >= half || (v[2] - line[i][2]).abs() > band || crate::sculpt::covered(&t, &surf, pi, *v, line[i][2]) {
+                            return None;
+                        }
+                        if walls.as_ref().is_some_and(|w| !w.open(line[i], *v)) {
                             return None;
                         }
                         Some(v[2] + ditch_dz(r, h, d))

@@ -945,6 +945,37 @@ pub fn model_kind_plan(
     Ok(PropModePlan { class: cls.to_string(), kv: (!kv.is_empty()).then_some(kv) })
 }
 
+/// [`still_conflict`] for a thing whose name only rope ends use (`rope_name`, see
+/// [`crate::rope::rope_only_name`]): that name is not a reason to refuse «Неподвижная», an end on a thing
+/// that stands still needs no parent.
+pub fn still_conflict_for(e: &Ent, rope_name: bool) -> Option<StillConflict> {
+    if !rope_name {
+        return still_conflict(e);
+    }
+    let mut bare = e.clone();
+    bare.remove("targetname");
+    still_conflict(&bare)
+}
+
+/// [`model_kind_plan`] for a thing whose name only rope ends use: «Неподвижная» drops that name too, and the
+/// ends let go of it as a parent in the same step ([`crate::rope::follow`]); the ropes stay where they hang.
+pub fn model_kind_plan_for(
+    e: &Ent,
+    rope_name: bool,
+    info: &crate::scene::ModelInfo,
+    phy: Option<bool>,
+    target: usize,
+) -> Result<PropModePlan, &'static str> {
+    if !rope_name || target != 0 {
+        return model_kind_plan(e, info, phy, target);
+    }
+    let mut bare = e.clone();
+    bare.remove("targetname");
+    let mut plan = model_kind_plan(&bare, info, phy, 0)?;
+    plan.kv.get_or_insert_with(serde_json::Map::new).insert("targetname".into(), serde_json::Value::Null);
+    Ok(plan)
+}
+
 /// What is wrong with a spawn at `origin` (Source units, the feet), if anything.
 pub fn spawn_trouble(world: &World, origin: [f32; 3]) -> Option<SpawnTrouble> {
     let brushes = world.get_resource::<crate::brushes::Brushes>();

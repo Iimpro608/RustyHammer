@@ -9567,6 +9567,7 @@
 "Каждое исправление — один шаг отмены.": "Each fix is one undo step.",
 "обрезать спрятанные части блоков и убрать лишние блоки": "trim the hidden parts of blocks and remove extra blocks",
 "Друг в друге": "Inside each other",
-"Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее": "Find blocks that go into one another: trim what is hidden, remove what is extra"
+"Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее": "Find blocks that go into one another: trim what is hidden, remove what is extra",
+"Подвижной её сделала привязка верёвки. Выберите «Неподвижная»: верёвка останется на месте.": "A rope attached to it made it movable. Choose «Неподвижная»: the rope stays where it is."
 }
 }

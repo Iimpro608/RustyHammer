@@ -54,8 +54,67 @@ pub fn kind_of_material(m: &str) -> Option<&'static Kind> {
 /// Things that move in the game: a rope end on one of them is parented to it.
 const MOVING: &[&str] = &[
     "func_door", "func_door_rotating", "func_movelinear", "func_rotating", "func_tracktrain", "func_train", "func_rot_button", "func_button", "func_physbox",
-    "prop_dynamic", "prop_dynamic_override", "prop_physics", "prop_physics_multiplayer", "prop_door_rotating",
+    "prop_physics", "prop_physics_override", "prop_physics_multiplayer", "prop_door_rotating",
 ];
+
+/// Whether a thing moves in the game, so that an end on it must be parented to it. A prop_dynamic stands
+/// where it is put unless it rides on a parent of its own; an end on it is a fixed point in the world like
+/// one on a wall, and giving it a name for the rope would only take away its «Неподвижная» mode.
+pub fn moves(h: &Head) -> bool {
+    let class = h.class().to_ascii_lowercase();
+    if MOVING.contains(&class.as_str()) {
+        return true;
+    }
+    matches!(class.as_str(), "prop_dynamic" | "prop_dynamic_override") && h.get("parentname").is_some_and(|p| !p.trim().is_empty())
+}
+
+/// The name of thing `id` when nothing on the map uses it but rope ends: what older versions of the editor
+/// gave a model a rope was put on. `None` when the thing has no name, no rope is on it or by that name, or
+/// anything else (a wire, a key of another thing) may reach it.
+pub fn rope_only_name(doc: &Doc, id: u64) -> Option<String> {
+    let me = doc.head(id)?;
+    let name = me.get("targetname").map(str::trim).filter(|n| !n.is_empty())?.to_string();
+    let low = name.to_ascii_lowercase();
+    let mut roped = false;
+    for (hid, h) in doc.heads() {
+        if hid == id {
+            continue;
+        }
+        let node = is_node_head(&h);
+        if node && on_of_head(&h).is_some_and(|(t, _)| t == id) {
+            roped = true;
+        }
+        if h.conn.to_ascii_lowercase().contains(&low) {
+            return None;
+        }
+        for (k, v) in &h.kv {
+            let k = k.to_ascii_lowercase();
+            if matches!(k.as_str(), "id" | "classname" | "targetname" | "origin" | "angles") || k == crate::mech::NAME_KEY {
+                continue;
+            }
+            let v = v.trim().to_ascii_lowercase();
+            let hit = v == low || v.strip_suffix('*').is_some_and(|w| low.starts_with(w));
+            if !hit {
+                continue;
+            }
+            if node && k == "parentname" {
+                roped = true;
+                continue;
+            }
+            return None;
+        }
+    }
+    roped.then_some(name)
+}
+
+fn is_node_head(h: &Head) -> bool {
+    h.class().eq_ignore_ascii_case(START) || h.class().eq_ignore_ascii_case(NODE)
+}
+
+fn on_of_head(h: &Head) -> Option<(u64, [f64; 3])> {
+    let v: Vec<f64> = h.get(ON_KEY)?.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+    (v.len() == 4 && v.iter().all(|x| x.is_finite())).then(|| (v[0] as u64, [v[1], v[2], v[3]]))
+}
 
 pub fn is_node(e: &Ent) -> bool {
     e.class().eq_ignore_ascii_case(START) || e.class().eq_ignore_ascii_case(NODE)
@@ -739,7 +798,7 @@ struct OnThings {
     heads: Vec<(u64, Head, Head)>,
 }
 
-fn put_on(doc: &Doc, node: &mut Ent, at: [f64; 3], on: Option<u64>, things: &mut OnThings) {
+fn put_on(doc: &Doc, names: &mut crate::mech::Names, node: &mut Ent, at: [f64; 3], on: Option<u64>, things: &mut OnThings) {
     // a parent the node had of its own (a rope of another map) stays; one this editor gave goes with the thing
     let ours = node.get(ON_KEY).is_some();
     let Some((tid, a)) = on.filter(|t| doc.get(*t).is_some_and(|e| !is_node(e)) || doc.is_brush_ent(*t)).and_then(|t| anchor(doc, t).map(|a| (t, a))) else {
@@ -750,8 +809,7 @@ fn put_on(doc: &Doc, node: &mut Ent, at: [f64; 3], on: Option<u64>, things: &mut
         return;
     };
     node.set(ON_KEY, format!("{tid} {} {} {}", fmtn(at[0] - a[0]), fmtn(at[1] - a[1]), fmtn(at[2] - a[2])));
-    let class = doc.head(tid).map(|h| h.class().to_ascii_lowercase()).unwrap_or_default();
-    if !MOVING.contains(&class.as_str()) {
+    if !doc.head(tid).is_some_and(|h| moves(&h)) {
         if ours {
             node.remove("parentname");
         }
@@ -765,7 +823,8 @@ fn put_on(doc: &Doc, node: &mut Ent, at: [f64; 3], on: Option<u64>, things: &mut
         None => {
             let Some(before) = doc.head(tid) else { return };
             let mut h = before.clone();
-            let n = crate::mech::ensure_name(doc, tid, &mut h);
+            // names given in this same edit are taken too: two things named at once must not share one
+            let n = crate::mech::ensure_name_among(names, &mut h);
             if h != before {
                 if let Some(e) = doc.get(tid) {
                     let mut e = e.clone();
@@ -844,7 +903,7 @@ pub fn make(world: &mut World, pts: &[[f64; 3]], key: &str, on: &[Option<u64>], 
                 e.set(MARK, k.key);
                 e.set(crate::mech::NAME_KEY, plain.clone());
             }
-            put_on(doc, &mut e, *p, on.get(i).copied().flatten(), &mut things);
+            put_on(doc, &mut names, &mut e, *p, on.get(i).copied().flatten(), &mut things);
             nodes.push((ids[i], Some(e)));
         }
         (nodes, things, ids)
@@ -972,7 +1031,7 @@ pub fn points(world: &mut World, id: u64, pts: &[[f64; 3]], on: Option<&[Option<
             let was_on = r.on.get(i).copied().flatten();
             let now_on = on.and_then(|o| o.get(i).copied()).unwrap_or(was_on);
             if dist(origin(&before), *p) > 0.01 || now_on != was_on || i >= r.ids.len() {
-                put_on(doc, &mut e, *p, now_on, &mut things);
+                put_on(doc, &mut names, &mut e, *p, now_on, &mut things);
             }
             ents.push((nid, before, e));
             ids.push(nid);
@@ -1167,7 +1226,7 @@ fn attach(doc: &Doc, e: &mut Ent, tid: u64, a: [f64; 3]) {
     let p = origin(e);
     e.set(ON_KEY, format!("{tid} {} {} {}", fmtn(p[0] - a[0]), fmtn(p[1] - a[1]), fmtn(p[2] - a[2])));
     let h = doc.head(tid);
-    let moving = h.as_ref().is_some_and(|h| MOVING.contains(&h.class().to_ascii_lowercase().as_str()));
+    let moving = h.as_ref().is_some_and(moves);
     match h.as_ref().and_then(|h| h.get("targetname")).filter(|n| moving && !n.is_empty()) {
         Some(n) => e.set("parentname", n),
         None => e.remove("parentname"),
@@ -1219,7 +1278,7 @@ pub fn follow(world: &mut World, mut seen: Local<u64>) {
                     n.set("origin", fmt3(want));
                 }
                 let h = doc.head(tid);
-                let moving = h.as_ref().is_some_and(|h| MOVING.contains(&h.class().to_ascii_lowercase().as_str()));
+                let moving = h.as_ref().is_some_and(moves);
                 match h.as_ref().and_then(|h| h.get("targetname")).filter(|t| moving && !t.is_empty()) {
                     Some(t) if n.get("parentname") != Some(t) => n.set("parentname", t),
                     None if n.get("parentname").is_some() => n.remove("parentname"),
@@ -1366,6 +1425,7 @@ pub fn add(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::ecs::system::RunSystemOnce;
 
     fn map(extra: &str) -> Doc {
         let node = |id: u32, class: &str, name: &str, next: &str, at: &str| {
@@ -1682,5 +1742,172 @@ mod tests {
         assert_eq!(e(0).get("NextKey"), Some(n[1].as_str()));
         assert_eq!(e(1).get("NextKey"), Some(n[2].as_str()));
         assert_eq!(e(2).get("NextKey"), None);
+    }
+
+    fn prop(id: u32, class: &str, at: &str, more: &str) -> String {
+        format!("entity\n{{\n\t\"id\" \"{id}\"\n\t\"classname\" \"{class}\"\n\t\"angles\" \"0 90 0\"\n\t\"model\" \"models/woodenboat.mdl\"\n\t\"origin\" \"{at}\"\n{more}}}\n")
+    }
+
+    fn edit_world(doc: Doc) -> World {
+        let mut world = World::new();
+        let bvh = Arc::new(crate::pick::Bvh::new(Vec::new()));
+        world.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 0,
+            saved_revision: 0,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        world.init_resource::<crate::editor::Selection>();
+        world.init_resource::<crate::editor::Ents>();
+        world.init_resource::<crate::editor::ViewState>();
+        world.init_resource::<crate::editor::History>();
+        world.init_resource::<crate::brushes::BrushSel>();
+        world.init_resource::<crate::brushes::BrushView>();
+        world.init_resource::<crate::tools::Groups>();
+        world
+    }
+
+    fn node_on(world: &World, thing: u64) -> Ent {
+        let doc = &world.resource::<Editor>().doc;
+        doc.points().find(|(_, e)| is_node(e) && on_of(e).is_some_and(|(t, _)| t == thing)).map(|(_, e)| e.clone()).unwrap()
+    }
+
+    #[test]
+    fn a_rope_on_still_things_leaves_them_untouched() {
+        let boat = prop(8, "prop_dynamic", "0 0 0", "\t\"DefaultAnim\" \"\"\n\t\"RandomAnimation\" \"0\"\n");
+        let ring = prop(9, "prop_dynamic_override", "200 0 0", "\t\"rh_still\" \"1\"\n\t\"RandomAnimation\" \"0\"\n");
+        let rock = prop(10, "prop_static", "400 0 0", "");
+        let mut world = edit_world(doc_of(&[boat, ring, rock]));
+        let before: Vec<Ent> = [8, 9, 10].iter().map(|i| world.resource::<Editor>().doc.get(*i).cloned().unwrap()).collect();
+        make(&mut world, &[[10.0, 0.0, 40.0], [200.0, 0.0, 10.0], [400.0, 0.0, 30.0]], "rope", &[Some(8), Some(9), Some(10)], None).unwrap();
+        let doc = &world.resource::<Editor>().doc;
+        for (i, id) in [8u64, 9, 10].iter().enumerate() {
+            assert_eq!(doc.get(*id), Some(&before[i]), "thing {id} changed");
+        }
+        assert!(crate::things::is_still_override(doc.get(9).unwrap()));
+        for id in [8, 9, 10] {
+            let n = node_on(&world, id);
+            assert_eq!(n.get("parentname"), None, "end on {id}");
+        }
+    }
+
+    #[test]
+    fn an_end_is_parented_only_to_its_own_moving_thing() {
+        let a = prop(8, "prop_physics", "0 0 0", "");
+        let b = prop(9, "prop_physics", "300 0 0", "");
+        let still = prop(10, "prop_dynamic", "600 0 0", "");
+        let riding = prop(11, "prop_dynamic", "900 0 0", "\t\"targetname\" \"boat\"\n\t\"parentname\" \"train\"\n");
+        let mut world = edit_world(doc_of(&[a, b, still, riding]));
+        let pts = [[0.0, 0.0, 40.0], [300.0, 0.0, 40.0], [600.0, 0.0, 40.0], [900.0, 0.0, 40.0]];
+        make(&mut world, &pts, "rope", &[Some(8), Some(9), Some(10), Some(11)], None).unwrap();
+        let doc = &world.resource::<Editor>().doc;
+        let name = |id: u64| doc.get(id).and_then(|e| e.get("targetname")).map(str::to_string);
+        let (na, nb) = (name(8).unwrap(), name(9).unwrap());
+        // both named in one edit, and not alike: a shared name would parent one end to the other thing
+        assert_ne!(na.to_ascii_lowercase(), nb.to_ascii_lowercase());
+        assert_eq!(node_on(&world, 8).get("parentname"), Some(na.as_str()));
+        assert_eq!(node_on(&world, 9).get("parentname"), Some(nb.as_str()));
+        assert_eq!(name(10), None);
+        assert_eq!(node_on(&world, 10).get("parentname"), None);
+        assert_eq!(node_on(&world, 11).get("parentname"), Some("boat"));
+    }
+
+    /// The boat of the report: a prop_dynamic named only by the rope, a stationary ring given the same name in
+    /// the same edit, and both ends parented to that name.
+    fn named_by_rope() -> Doc {
+        doc_of(&[
+            prop(8, "prop_dynamic", "0 0 0", "\t\"DefaultAnim\" \"\"\n\t\"RandomAnimation\" \"0\"\n\t\"spawnflags\" \"0\"\n\t\"rh_name\" \"Модель 1\"\n\t\"targetname\" \"model_1\"\n"),
+            prop(9, "prop_dynamic_override", "200 0 0", "\t\"RandomAnimation\" \"0\"\n\t\"spawnflags\" \"0\"\n\t\"rh_still\" \"1\"\n\t\"rh_name\" \"Модель 1\"\n\t\"targetname\" \"model_1\"\n"),
+            node(2, START, "verevka_2", "verevka_2_2", "10 0 40", "\t\"rh_rope_on\" \"8 10 0 40\"\n\t\"parentname\" \"model_1\"\n"),
+            node(3, NODE, "verevka_2_2", "", "200 0 10", "\t\"rh_rope_on\" \"9 0 0 10\"\n\t\"parentname\" \"model_1\"\n"),
+        ])
+    }
+
+    fn boat_info() -> crate::scene::ModelInfo {
+        crate::scene::ModelInfo {
+            ok: true,
+            static_prop: false,
+            physics_only: false,
+            pose_preview: crate::model::PosePreview::Matched,
+            skins: 1,
+            min: Vec3::splat(-1.0),
+            max: Vec3::splat(1.0),
+            rest_lift: 0.0,
+            tris: 1,
+            lods: 1,
+            card_share: 0.0,
+            error: None,
+            textures: vec![],
+            part_tex: vec![],
+        }
+    }
+
+    #[test]
+    fn a_name_only_ropes_use_is_found_and_a_real_one_is_kept() {
+        let d = named_by_rope();
+        assert_eq!(rope_only_name(&d, 8).as_deref(), Some("model_1"));
+        assert_eq!(rope_only_name(&d, 9).as_deref(), Some("model_1"));
+        // a wire to it, or no rope at all: the name is the map's
+        let relay = "entity\n{\n\t\"id\" \"12\"\n\t\"classname\" \"logic_relay\"\n\t\"origin\" \"0 0 0\"\n\tconnections\n\t{\n\t\t\"OnTrigger\" \"model_1,Kill,,0,-1\"\n\t}\n}\n";
+        let wired = doc_of(&[prop(8, "prop_dynamic", "0 0 0", "\t\"targetname\" \"model_1\"\n"), node(2, START, "a", "b", "0 0 40", "\t\"rh_rope_on\" \"8 0 0 40\"\n"), node(3, NODE, "b", "", "90 0 40", ""), relay.to_string()]);
+        assert_eq!(rope_only_name(&wired, 8), None);
+        let lone = doc_of(&[prop(8, "prop_dynamic", "0 0 0", "\t\"targetname\" \"model_1\"\n")]);
+        assert_eq!(rope_only_name(&lone, 8), None);
+    }
+
+    #[test]
+    fn a_roped_model_switches_to_still_and_keeps_its_ropes() {
+        let mut world = edit_world(named_by_rope());
+        let boat = world.resource::<Editor>().doc.get(8).cloned().unwrap();
+        let rope_name = rope_only_name(&world.resource::<Editor>().doc, 8).is_some();
+        assert_eq!(crate::things::still_conflict(&boat), Some(crate::things::StillConflict::Named));
+        assert_eq!(crate::things::still_conflict_for(&boat, rope_name), None);
+        let plan = crate::things::model_kind_plan_for(&boat, rope_name, &boat_info(), Some(true), 0).unwrap();
+        assert_eq!(plan.class, "prop_dynamic_override");
+        let mut e = boat.clone();
+        e.set("classname", plan.class.clone());
+        for (k, v) in plan.kv.unwrap() {
+            match v {
+                serde_json::Value::Null => e.remove(&k),
+                v => e.set(&k, v.as_str().unwrap().to_string()),
+            }
+        }
+        crate::editor::apply(&mut world, "Свойства", vec![(8, Some(e))]).unwrap();
+        world.run_system_once(follow).unwrap();
+        let doc = &world.resource::<Editor>().doc;
+        let now = doc.get(8).unwrap();
+        assert!(crate::things::is_still_override(now), "{now:?}");
+        assert_eq!((now.get("angles"), now.get("origin")), (Some("0 90 0"), Some("0 0 0")));
+        for (id, on) in [(2u64, 8u64), (3, 9)] {
+            let n = doc.get(id).unwrap();
+            assert_eq!(on_of(n).map(|o| o.0), Some(on), "the end stays on its thing");
+            assert_eq!(n.get("parentname"), None, "a still thing is no parent");
+        }
+        assert_eq!(ropes(doc)[0].pts[0], [10.0, 0.0, 40.0]);
+        // the ring the same edit once named can come back to «Неподвижная» the same way
+        assert_eq!(rope_only_name(doc, 9).as_deref(), Some("model_1"));
+        // one undo step takes the switch and the ends back together
+        crate::editor::undo(&mut world, false);
+        let doc = &world.resource::<Editor>().doc;
+        assert_eq!(doc.get(3).unwrap().get("parentname"), Some("model_1"));
+        assert_eq!(doc.get(8).unwrap().class(), "prop_dynamic");
+    }
+
+    #[test]
+    fn what_moves_in_the_game() {
+        let h = |kv: &[(&str, &str)]| Head { kv: kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), conn: String::new() };
+        assert!(moves(&h(&[("classname", "prop_physics")])));
+        assert!(moves(&h(&[("classname", "func_door")])));
+        assert!(!moves(&h(&[("classname", "prop_static")])));
+        assert!(!moves(&h(&[("classname", "prop_dynamic")])));
+        assert!(!moves(&h(&[("classname", "prop_dynamic_override"), ("rh_still", "1")])));
+        assert!(moves(&h(&[("classname", "prop_dynamic"), ("parentname", "cart")])));
     }
 }

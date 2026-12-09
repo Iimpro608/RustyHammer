@@ -381,6 +381,19 @@ pub(crate) fn ensure_name(doc: &Doc, id: u64, h: &mut Head) -> String {
     t
 }
 
+/// [`ensure_name`] with names already handed out in the same edit, so two things named at once differ.
+pub(crate) fn ensure_name_among(names: &mut Names, h: &mut Head) -> String {
+    if let Some(n) = h.get("targetname").filter(|n| !n.is_empty()) {
+        return n.to_string();
+    }
+    let plain = h.get(NAME_KEY).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| names.next_plain(word_of(h)));
+    names.shown.insert(plain.clone());
+    let t = names.unique(&translit(&plain));
+    h.set(NAME_KEY, plain);
+    h.set("targetname", t.clone());
+    t
+}
+
 /// The names rows to `ids` aim at, giving names where needed: a thing with a name keeps it, the unnamed ones
 /// share one new name so that one row reaches them all. `heads` holds the things' heads and gets the names.
 fn shared_names(doc: &Doc, ids: &[u64], heads: &mut [(u64, Head)]) -> Vec<String> {

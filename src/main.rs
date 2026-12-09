@@ -138,6 +138,7 @@ mod slots;
 mod erosion;
 mod trail;
 mod texture;
+mod thumbq;
 mod idle;
 mod tabs;
 mod tools;

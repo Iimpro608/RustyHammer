@@ -9606,6 +9606,18 @@
 "очень крупно@рисунок": "very large",
 "Рисунок уже такого размера: ничего не изменилось": "The picture is already this size: nothing changed",
 "Размер рисунка {}: {}": "Picture size {0}: {1}",
-"размер рисунка: нужно число больше нуля": "picture size: a number above zero is needed"
+"размер рисунка: нужно число больше нуля": "picture size: a number above zero is needed",
+"Это будет уже другая текстура: перетащите эту же картинку в окно ещё раз и выберите «{}»": "That would be a different texture: drag the same picture into the window again and choose “{0}”",
+"У земли, смешанной со второй картинкой, нет карт поверхности, объёма и блеска. Чтобы они были, нажмите «Не смешивать» ниже.": "Ground blended with a second picture has no surface maps, depth or shine. To have them, press “Don’t blend” below.",
+"Убрать «{}» из каталога?": "Remove “{0}” from the catalogue?",
+"Она пропадёт из каталога текстур на всех картах. Там, где она уже лежит, ничего не изменится. Файлы не удаляются: вернуть можно в окне текстур через «Показать убранные».": "It disappears from the texture catalogue on every map. Where it is already used, nothing changes. No files are deleted: bring it back in the texture window with “Show removed”.",
+"Убрать из каталога": "Remove from catalogue",
+"Убрать из каталога…": "Remove from catalogue…",
+"Вернуть в каталог": "Return to catalogue",
+"Не убирать": "Keep it",
+"Показать убранные ({})": "Show removed ({0})",
+"Текстура убрана из каталога текстур: снова показать её там": "The texture was removed from the texture catalogue: show it there again",
+"Текстура пропадёт из каталога текстур на всех картах. Там, где она уже лежит, останется как есть. Файлы не удаляются": "The texture disappears from the texture catalogue on every map. Where it is already used, it stays as it is. No files are deleted",
+"наклейку и небо из сделанной текстуры не сделать: перетащите картинку в окно ещё раз": "a made texture can’t become a decal or a sky: drag the picture into the window again"
 }
 }

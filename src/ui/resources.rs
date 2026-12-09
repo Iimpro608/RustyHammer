@@ -563,28 +563,32 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 tone_choice(ui, &mut edit.tone, card.note.as_deref());
                 return;
             }
-            // what a made texture is for stays as it was: another use is another texture
-            if card.editing.is_none() {
-                ui.label("Для чего");
-                ui.horizontal_wrapped(|ui| {
-                    for (u, code, label, tip) in [
-                        (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
-                        (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
-                        (Use::Ground, "ground", "Земля", "Текстура для земли: красьте ею кистью «Краска»"),
-                        (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
-                    ] {
-                        let on = edit.usage == u;
-                        let b = ui.add(egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
-                        theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
-                        if b.on_hover_text(crate::cmds::fill(tip)).clicked() {
-                            edit.usage = u;
-                            if u == Use::Ground && edit.surface == "rock" {
-                                edit.surface = "dirt".into();
-                            }
+            ui.label("Для чего");
+            ui.horizontal_wrapped(|ui| {
+                for (u, code, label, tip) in [
+                    (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
+                    (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
+                    (Use::Ground, "ground", "Земля", "Текстура для земли: красьте ею кистью «Краска»"),
+                    (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
+                ] {
+                    let on = edit.usage == u;
+                    // a made wall and ground swap in place; a sticker or a sky is another texture
+                    let free = card.editing.is_none() || content::use_switchable(card.usage, u);
+                    let b = ui.add_enabled(free, egui::Button::new(egui::RichText::new(label).size(15.0).color(if on { Color32::BLACK } else { theme::TEXT })).fill(if on { ACCENT } else { theme::SURFACE }).min_size(vec2(140.0, 36.0)));
+                    theme::mark(ui.ctx(), format!("card:use:{code}"), b.rect);
+                    let b = if free {
+                        b.on_hover_text(crate::cmds::fill(tip))
+                    } else {
+                        b.on_disabled_hover_text(format!("Это будет уже другая текстура: перетащите эту же картинку в окно ещё раз и выберите «{label}»"))
+                    };
+                    if b.clicked() {
+                        edit.usage = u;
+                        if u == Use::Ground && edit.surface == "rock" {
+                            edit.surface = "dirt".into();
                         }
                     }
-                });
-            }
+                }
+            });
             if edit.usage == Use::Wall {
                 ui.add_space(6.0);
                 ui.label("Как ляжет на грань");
@@ -635,7 +639,12 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                     anim_choice(ui, &mut edit);
                 }
             }
-            if edit.usage == Use::Wall {
+            if edit.usage == Use::Ground && edit.second.is_some() {
+                ui.add_space(6.0);
+                let r = ui.add(egui::Label::new(theme::faint("У земли, смешанной со второй картинкой, нет карт поверхности, объёма и блеска. Чтобы они были, нажмите «Не смешивать» ниже.")).wrap());
+                theme::mark(ui.ctx(), "card:set:blend_note", r.rect);
+            }
+            if content::takes_set(edit.usage, &edit.second) {
                 set_choice(ui, card.id, &mut edit.set, card.set_size_note, card.set_locked);
                 ui.add_space(4.0);
                 if card.set_locked {
@@ -782,6 +791,28 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             ui.colored_label(theme::ERROR, e);
         }
         ui.add_space(10.0);
+        let ask_id = egui::Id::new(("card_archive_ask", card.id));
+        let own = card.editing.as_deref().map(|m| (m, content::mine_state(m))).filter(|(_, (authored, _))| *authored);
+        let asking = own.is_some_and(|(_, (_, archived))| !archived) && ui.ctx().data(|d| d.get_temp::<bool>(ask_id).unwrap_or(false));
+        if let (true, Some((m, _))) = (asking, own) {
+            ui.label(egui::RichText::new(format!("Убрать «{}» из каталога?", edit.title.trim())).strong());
+            ui.add(egui::Label::new(theme::dim("Она пропадёт из каталога текстур на всех картах. Там, где она уже лежит, ничего не изменится. Файлы не удаляются: вернуть можно в окне текстур через «Показать убранные».")).wrap());
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Убрать из каталога").size(15.0)).min_size(vec2(140.0, 36.0)));
+                theme::mark(ui.ctx(), "card:archive:yes", b.rect);
+                if b.clicked() {
+                    push(&mut actions, json!({"cmd": "assets", "op": "archive_mine", "material": m, "archived": true}));
+                    cancel = true;
+                }
+                let b = ui.add(egui::Button::new(egui::RichText::new("Не убирать").size(15.0)).min_size(vec2(100.0, 36.0)));
+                theme::mark(ui.ctx(), "card:archive:no", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(ask_id));
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             let ready = !edit.title.trim().is_empty();
             let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new(if card.editing.is_some() { "Сохранить" } else { "Создать" }).size(16.0)).min_size(vec2(140.0, 36.0)));
@@ -792,6 +823,23 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             cancel = b.clicked();
             if waiting > 1 {
                 ui.label(theme::faint(format!("ещё ждут: {}", waiting - 1)));
+            }
+            if let Some((m, (_, archived))) = own {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if archived {
+                        let b = ui.add(egui::Button::new("Вернуть в каталог")).on_hover_text("Текстура убрана из каталога текстур: снова показать её там");
+                        theme::mark(ui.ctx(), "card:restore", b.rect);
+                        if b.clicked() {
+                            push(&mut actions, json!({"cmd": "assets", "op": "archive_mine", "material": m, "archived": false}));
+                        }
+                    } else {
+                        let b = ui.add(egui::Button::new("Убрать из каталога…")).on_hover_text("Текстура пропадёт из каталога текстур на всех картах. Там, где она уже лежит, останется как есть. Файлы не удаляются");
+                        theme::mark(ui.ctx(), "card:archive", b.rect);
+                        if b.clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(ask_id, true));
+                        }
+                    }
+                });
             }
         });
     });

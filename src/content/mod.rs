@@ -1106,6 +1106,30 @@ pub fn can_edit(material: &str) -> bool {
     yes
 }
 
+/// The card makes an ordinary texture: a wall, or ground with nothing to blend with. Only these take surface maps.
+pub fn takes_set(usage: Use, second: &Option<Second>) -> bool {
+    usage == Use::Wall || (usage == Use::Ground && second.is_none())
+}
+
+/// What a made texture may turn into under its own name. A sticker and a sky live in folders of their own and
+/// are made another way: changing to or from them is a new texture.
+pub fn use_switchable(from: Use, to: Use) -> bool {
+    from == to || (matches!(from, Use::Wall | Use::Ground) && matches!(to, Use::Wall | Use::Ground))
+}
+
+/// (authored in «Мои текстуры», hidden from the catalogue) for a material, cheap enough for every frame.
+pub fn mine_state(material: &str) -> (bool, bool) {
+    let Some(key) = library::mine_material_key(material) else { return (false, false) };
+    let c = library::mine_catalog();
+    (c.on && c.authored.contains(&key), c.archived.contains(&key))
+}
+
+/// Whether the surface maps of an own texture can be changed again, and the kept pictures they were made from.
+fn reopened_set(dir: &Path, m: &str, look: &import::Look) -> (bool, Option<import::TexMaps>) {
+    let locked = matches!(look.usage, Use::Wall | Use::Ground) && import::set_sources_missing(dir, m);
+    (locked, if look.has_set && !locked { import::kept_set(dir, m) } else { None })
+}
+
 /// Opens the card of an own texture again, set as it was made.
 fn edit_own(material: &str) -> Result<Value, String> {
     let m = normalize(material).trim_start_matches("materials/").to_string();
@@ -1127,8 +1151,7 @@ fn edit_own(material: &str) -> Result<Value, String> {
             import::look_of_material(&pack.dir, &vmt, &m)
         }
     };
-    let set_locked = look.usage == Use::Wall && import::set_sources_missing(&pack.dir, &m);
-    let set = if look.has_set && !set_locked { import::kept_set(&pack.dir, &m) } else { None };
+    let (set_locked, set) = reopened_set(&pack.dir, &m, &look);
     let image = import::remake_source(&pack.dir, &m).ok_or("картинки этой текстуры нет")?;
     let second = match look.usage {
         Use::Ground => look.second_texture.clone().map(Second::Texture).or_else(|| import::remake_source(&pack.dir, &format!("{m}_b")).map(Second::Image)),
@@ -1192,20 +1215,21 @@ fn look_of_card(card: &Card) -> import::Look {
         usage: card.usage,
         surface: card.surface.clone(),
         clear: card.clear,
-        glow: card.glow,
-        relief: card.relief.then_some(card.depth),
-        shiny: card.shiny,
+        glow: card.glow && card.usage != Use::Ground,
+        // a blended ground has no relief or shine of its own
+        relief: (card.relief && (card.usage != Use::Ground || card.second.is_none())).then_some(card.depth),
+        shiny: card.shiny && (card.usage != Use::Ground || card.second.is_none()),
         grain: card.grain,
-        motion: card.motion,
-        fps: card.anim.job().map(|a| a.fps),
-        more: card.anim.job().map(|a| a.frames.len() as u32),
+        motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion },
+        fps: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)).map(|a| a.fps),
+        more: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)).map(|a| a.frames.len() as u32),
         second_texture: match &card.second {
-            Some(Second::Texture(t)) => Some(t.clone()),
+            Some(Second::Texture(t)) if card.usage == Use::Ground => Some(t.clone()),
             _ => None,
         },
         copy_of: card.copy_of.clone(),
         tone: card.copy_of.as_ref().map(|_| card.tone),
-        has_set: card.usage == Use::Wall && (card.set_locked || card.set.as_ref().is_some_and(|s| !s.is_empty())),
+        has_set: takes_set(card.usage, &card.second) && (card.set_locked || card.set.as_ref().is_some_and(|s| !s.is_empty())),
     }
 }
 
@@ -1492,6 +1516,29 @@ fn save_material_held(
     }
 }
 
+/// What a card makes on disk.
+fn job_of_card(card: &Card, material: String) -> MaterialJob {
+    MaterialJob {
+        image: card.image.clone(),
+        material,
+        // ground without a second picture is an ordinary texture: «Краска» blends it with what the ground has
+        usage: if card.usage == Use::Ground && card.second.is_none() { Use::Wall } else { card.usage },
+        second: card.second.clone().filter(|_| card.usage == Use::Ground),
+        surface: card.surface.clone(),
+        clear: card.clear,
+        glow: card.glow && card.usage != Use::Ground,
+        relief: card.relief.then_some(card.depth),
+        shiny: card.shiny,
+        grain: card.grain,
+        motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion },
+        sides: card.sides.clone(),
+        anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)),
+        copy: None,
+        set: card.set.clone().filter(|s| takes_set(card.usage, &card.second) && !s.is_empty()),
+        preserve_from: None,
+    }
+}
+
 /// Makes the material of the first card on a worker thread.
 fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let Some(vfs) = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()) else { return Err("Сначала откройте карту".into()) };
@@ -1541,26 +1588,7 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     }
     // a card made while another map was opened still becomes a texture, but is not painted onto that map
     let epoch = world.get_resource::<Editor>().map(|e| e.doc.epoch);
-    let job = MaterialJob {
-        image: card.image.clone(),
-        material: material.clone(),
-        // ground without a second picture is an ordinary texture: «Краска» blends it with what the ground has
-        usage: if card.usage == Use::Ground && card.second.is_none() { Use::Wall } else { card.usage },
-        second: card.second.clone(),
-        surface: card.surface.clone(),
-        clear: card.clear,
-        glow: card.glow,
-        relief: card.relief.then_some(card.depth),
-        shiny: card.shiny,
-        grain: card.grain,
-        motion: if card.usage == Use::Ground { import::Motion::Still } else { card.motion },
-        sides: card.sides.clone(),
-        anim: card.anim.job().filter(|_| matches!(card.usage, Use::Wall | Use::Sticker)),
-        copy: None,
-        set: card.set.clone().filter(|s| card.usage == Use::Wall && !s.is_empty()),
-        preserve_from: None,
-    };
-    let mut job = job;
+    let mut job = job_of_card(&card, material.clone());
     if card.copy_of.is_some() && card.editing.is_some() {
         // a copy made before keeps its own material text: the game it came from may be switched off since
         job.copy = Some(import::CopyJob { vmt: None, tone: card.tone });
@@ -2618,8 +2646,10 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             if let Some(t) = title {
                 c.title = t;
             }
-            // what a made texture is for stays: a wall becoming a sticker is a new texture
-            if let (Some(u), None) = (usage, &c.editing) {
+            if let Some(u) = usage {
+                if c.editing.is_some() && !use_switchable(c.usage, u) {
+                    return Err("наклейку и небо из сделанной текстуры не сделать: перетащите картинку в окно ещё раз".into());
+                }
                 c.usage = u;
             }
             if let Some(x) = surface {
@@ -3719,6 +3749,89 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("materials/mytex_t/live_lock_normalh.vtf")).unwrap(), merged_nh);
         assert!(std::fs::read_to_string(dir.join("materials/mytex_t/live_lock_pbr.vmt")).unwrap().contains("\"$surfaceprop\" \"brick\""));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ground_without_blend_keeps_surface_maps_and_opens_back_as_ground() {
+        let dir = std::env::temp_dir().join(format!("rh_ground_set_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let col = dir.join("col.png");
+        let nor = dir.join("nor.png");
+        let ao = dir.join("ao.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([120, 100, 70, 255])).save(&col).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([128, 128, 255, 255])).save(&nor).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&ao).unwrap();
+        let m = "mytex_t/mud";
+        let mut card = Card {
+            id: 1,
+            image: col.clone(),
+            title: "mud".into(),
+            usage: Use::Ground,
+            second: None,
+            surface: "dirt".into(),
+            fit: false,
+            clear: Clear::None,
+            glow: true,
+            relief: false,
+            depth: crate::content::vtf::RELIEF_DEFAULT,
+            shiny: false,
+            grain: true,
+            motion: crate::content::import::Motion::Still,
+            size: Some((16, 16)),
+            alpha: false,
+            error: None,
+            editing: None,
+            copy_of: None,
+            tone: crate::content::recolor::Tone::default(),
+            note: None,
+            anim: CardAnim::default(),
+            sides: Vec::new(),
+            set: Some(crate::content::import::TexMaps { normal: Some(nor), ao: Some(ao), ..Default::default() }),
+            set_size_note: false,
+            set_locked: false,
+        };
+        let job = job_of_card(&card, m.into());
+        assert_eq!(job.usage, Use::Wall, "unblended ground is an ordinary texture");
+        assert!(job.set.is_some() && !job.glow);
+        crate::content::import::make_material(&dir, &job).unwrap();
+        let vmt = std::fs::read_to_string(dir.join(format!("materials/{m}.vmt"))).unwrap();
+        assert!(vmt.contains("_normal") || vmt.contains("_pbr"), "{vmt}");
+
+        // the note kept in pack.json, read back the way the card reads it
+        let look = look_of_card(&card);
+        let look: crate::content::import::Look = serde_json::from_str(&serde_json::to_string(&look).unwrap()).unwrap();
+        assert_eq!((look.usage, look.has_set, look.glow, look.second_texture.as_deref()), (Use::Ground, true, false, None));
+        let (locked, set) = reopened_set(&dir, m, &look);
+        let set = set.expect("the kept maps come back");
+        assert!(!locked && set.normal.is_some() && set.ao.is_some());
+
+        // blended with a second texture the same name becomes a blend, and the maps go
+        card.editing = Some(m.into());
+        card.second = Some(Second::Texture("nature/grass01".into()));
+        card.set = Some(set);
+        let job = job_of_card(&card, m.into());
+        assert_eq!(job.usage, Use::Ground);
+        assert!(job.set.is_none());
+        crate::content::import::remake_material(&dir, &job).unwrap();
+        let vmt = std::fs::read_to_string(dir.join(format!("materials/{m}.vmt"))).unwrap();
+        assert!(vmt.contains("WorldVertexTransition") && vmt.contains("nature/grass01"), "{vmt}");
+        assert!(!dir.join(format!("materials/{m}_pbr.vmt")).exists() && !dir.join(crate::content::import::set_rel(m)).exists());
+        let look = look_of_card(&card);
+        assert_eq!((look.usage, look.has_set, look.second_texture.as_deref()), (Use::Ground, false, Some("nature/grass01")));
+        assert_eq!(reopened_set(&dir, m, &look), (false, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_wall_and_ground_switch_in_place() {
+        assert!(use_switchable(Use::Wall, Use::Ground) && use_switchable(Use::Ground, Use::Wall));
+        assert!(use_switchable(Use::Sticker, Use::Sticker));
+        for (a, b) in [(Use::Wall, Use::Sticker), (Use::Ground, Use::Sky), (Use::Sticker, Use::Wall), (Use::Sky, Use::Ground)] {
+            assert!(!use_switchable(a, b), "{a:?} -> {b:?}");
+        }
+        assert!(takes_set(Use::Wall, &None) && takes_set(Use::Ground, &None));
+        assert!(!takes_set(Use::Ground, &Some(Second::Texture("nature/grass01".into()))) && !takes_set(Use::Sticker, &None));
     }
 
     #[test]

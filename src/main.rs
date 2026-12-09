@@ -61,6 +61,7 @@ mod ground;
 mod groundgrid;
 mod hidden;
 mod daylight;
+mod discord;
 mod env;
 mod eyes;
 mod foliage;
@@ -726,11 +727,16 @@ fn main() {
     kit::add(&mut app);
     repeat::add(&mut app);
     pivot::add(&mut app);
+    // a check driven through the control port leaves the owner's Discord alone
+    if control_port.is_none() {
+        discord::add(&mut app);
+    }
     #[cfg(feature = "licensed")]
     license::add(&mut app);
     }
     // an error exit is never the owner's choice (lost device, failed load): unsaved work goes to the crash copy
     let failed = app.run().is_error();
+    discord::shutdown();
     // the next window to start keeps the tab list
     tabs::release();
     if failed {

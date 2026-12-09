@@ -54,6 +54,8 @@ const ITEMS: &[Item] = &[
     it("general", "layers_pinned", "Слои всегда на экране", "Переключатели слоёв остаются маленьким окном над картой", "слои окно"),
     it("general", "collab_name", "Онлайн · имя в комнате", "Это имя видят участники комнаты", "онлайн править вместе общая правка имя сеть"),
     it("general", "collab_addr", "Онлайн · адрес комнаты", "Этот адрес подставляется при входе в комнату друга", "онлайн править вместе общая правка адрес сервер сеть"),
+    it("general", "discord", "Показывать статус в Discord", "Друзья в Discord видят, что вы в Rusty Hammer и чем заняты. Discord должен быть открыт на этом компьютере", "discord дискорд статус профиль друзья"),
+    it("general", "discord_map", "Показывать имя карты", "В статусе Discord видно имя открытой карты", "discord дискорд статус карта имя название"),
     it("picture", "preset", "Качество картинки", "Сразу задаёт дальность и тени ламп; ниже можно поправить по отдельности", "пресет низко средне высоко графика"),
     it("picture", "draw_distance", "Дальность прорисовки", "", "далеко видно горизонт"),
     it("picture", "foliage_distance", "Деревья и кусты до", "0 — рисовать все", "растения лес трава"),
@@ -372,6 +374,12 @@ fn control(ui: &mut egui::Ui, field: &str, s: &mut Settings, zoom: &mut f32, bin
             let shown = if s.library_dir.trim().is_empty() { "Документы\\RustyHammer\\packs".to_string() } else { s.library_dir.clone() };
             let r = ui.add(egui::Label::new(shown).truncate());
             theme::mark(ui.ctx(), mark, r.rect);
+        }
+        "discord" => {
+            prop::switch(ui, &mark, &mut s.discord, "");
+        }
+        "discord_map" => {
+            ui.add_enabled_ui(s.discord, |ui| prop::switch(ui, &mark, &mut s.discord_map, ""));
         }
         "collab_name" | "collab_addr" => {
             let v = if field == "collab_name" { &mut s.collab_name } else { &mut s.collab_addr };

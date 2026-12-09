@@ -139,6 +139,10 @@ pub struct Settings {
     /// «Порядок» and «Показывать» of the material window, as `faces::MatOrder::code` and `MatShow::code` give them.
     pub mat_order: String,
     pub mat_show: String,
+    /// «Rusty Hammer» and what is being done, in the Discord profile.
+    pub discord: bool,
+    /// The status names the open map by its file name.
+    pub discord_map: bool,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -215,6 +219,8 @@ impl Default for Settings {
             fade_panels: None,
             mat_order: String::new(),
             mat_show: String::new(),
+            discord: true,
+            discord_map: true,
             lang: None,
         }
     }
@@ -529,6 +535,7 @@ mod tests {
         assert_eq!(s.fps_limit, 60);
         assert_eq!(s.fov, 62.0);
         assert!(s.material_relief);
+        assert!(s.discord && s.discord_map, "the Discord status is on until turned off");
     }
 
     #[test]

@@ -427,7 +427,7 @@ fn launch_game(gmod: &std::path::Path, map: &str) -> Result<String, String> {
         Ok(format!("карта {map} открывается в запущенной игре"))
     } else {
         Command::new("cmd").args(["/C", "start", "", &format!("steam://run/4000//+map {map}/")]).spawn().map_err(|e| e.to_string())?;
-        Ok(format!("Steam запускает Garry's Mod с картой {map}"))
+        Ok("Steam запускает игру с этой картой".to_string())
     }
 }
 
@@ -1082,7 +1082,7 @@ fn addons_said(ui: &mut egui::Ui, a: &Value) {
     let s = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     if n > 0 {
         let text = format!(
-            "Из дополнений в карту положено: {} из {}, {}. У друга без этих дополнений карта будет выглядеть так же.",
+            "В карту положено {} из {}, {} — друзьям эти дополнения не нужны.",
             crate::names::count(n, "файл", "файла", "файлов"),
             crate::names::count(from.len(), "дополнения", "дополнений", "дополнений"),
             crate::content::mb(count(a.get("bytes")))
@@ -1173,18 +1173,23 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let win = crate::ui::theme::fit_window(ctx, egui::Window::new(title).constrain_to(crate::ui::theme::work_rect()).id(egui::Id::new("wf_build_job")).open(&mut open).collapsible(true).resizable(false).default_width(440.0).anchor(corner, off), egui::Id::new("wf_build_job")).show(ctx, |ui| {
         ui.set_width(440.0);
         let el = job.started.elapsed().as_secs_f64();
+        // a finished build keeps only what the user acts on: where the files went and the steps are a hover away
+        let brief = !running && ok;
         ui.horizontal(|ui| {
             if running {
                 ui.spinner();
             }
             let tail = header_tail(&st, el, running);
-            ui.label(format!("{} · {}{tail}", mode_label(&job.mode), secs(if running { el } else { st.done.values().sum::<f64>().max(0.0).max(if st.finished.is_some() { 0.0 } else { el }) })));
+            let r = ui.label(format!("{} · {}{tail}", mode_label(&job.mode), secs(if running { el } else { st.done.values().sum::<f64>().max(0.0).max(if st.finished.is_some() { 0.0 } else { el }) })));
+            if brief && !st.why.is_empty() {
+                r.on_hover_text(&st.why);
+            }
         });
-        if !st.why.is_empty() {
-            ui.label(theme::faint(&st.why));
+        if !brief && !st.why.is_empty() {
+            ui.add(egui::Label::new(theme::faint(&st.why)).wrap());
         }
-        if let Some(n) = &st.game_name {
-            let r = ui.add(egui::Label::new(theme::dim(game_name_words(n))).wrap());
+        if let Some(n) = st.game_name.as_ref().filter(|_| !brief) {
+            let r = ui.add(egui::Label::new(theme::dim(format!("Имя карты в игре: {n}"))).wrap()).on_hover_text(game_name_words(n));
             theme::mark(ui.ctx(), "job:game_name", r.rect);
         }
         for r in &st.reused {
@@ -1194,11 +1199,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             let r = ui.label(theme::faint(area_words(a)));
             theme::mark(ui.ctx(), "job:area", r.rect);
         }
-        if let Some((n, warn)) = &st.note {
+        if let Some((n, warn)) = st.note.as_ref().filter(|(_, warn)| *warn || !brief) {
             let r = ui.label(if *warn { egui::RichText::new(n).size(12.5).color(theme::WARN) } else { theme::dim(n) });
             theme::mark(ui.ctx(), "job:note", r.rect);
         }
-        for s in &st.stages {
+        for s in st.stages.iter().filter(|_| !brief) {
             // after a failure the steps that never began say nothing: the error and its lines get the room
             if !running && st.error.is_some() && !st.done.contains_key(s) && st.current.as_deref() != Some(s.as_str()) {
                 continue;
@@ -1384,11 +1389,13 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                 }
             }
             if f.get("installed").and_then(|x| x.as_str()).is_some() {
+                ui.label(theme::dim("Открыть в игре — команда для консоли:"));
                 ui.horizontal(|ui| {
-                    ui.label(format!("В игре: консоль →  map {map}"));
                     if ui.small_button("Копировать").clicked() {
                         copy = Some(format!("map {map}"));
                     }
+                    // a long name is cut with «…» instead of pushing the window wider; the whole of it is on hover
+                    ui.add(egui::Label::new(egui::RichText::new(format!("map {map}")).monospace().size(12.5)).truncate()).on_hover_text(format!("map {map}"));
                 });
                 if f.get("replaced").and_then(|x| x.as_bool()) == Some(true) {
                     let text = format!("Карта в игре заменена новой. У кого уже есть прошлая {map}.bsp, пусть удалит её из папок garrysmod/maps и garrysmod/download/maps — иначе у них останется старая.");

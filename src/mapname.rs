@@ -271,7 +271,9 @@ mod tests {
         assert!(n.len() <= KEEP + 5, "{n}");
         assert_ne!(n, game_name(&format!("{long} 2")));
         let safe_long = "a".repeat(60);
-        assert_eq!(game_name(&safe_long).len(), KEEP + 5);
+        assert_eq!(game_name(&safe_long), safe_long);
+        assert_eq!(game_name(&"a".repeat(70)).len(), KEEP + 5);
+        assert_eq!(game_name("_harbor"), "_harbor");
         assert!(game_name("()").starts_with("map_"));
         assert!(game_name("😀").starts_with("map_"));
         assert!(game_name("con").starts_with("con_"));

@@ -30,6 +30,9 @@ pub struct StartUi {
     sel: usize,
     /// The card under the mouse last frame: moving onto another card chooses it.
     hover: Option<usize>,
+    /// The arrows moved the choice: the list scrolls to it once. The mouse chooses without scrolling,
+    /// or a card taller than the visible strip would be pulled up and down under the pointer.
+    follow: bool,
 }
 
 /// The emblem as a texture of exactly the drawn pixel size: egui has no mipmaps, and a 256 px
@@ -837,11 +840,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         if up {
             st.sel = if sel <= cols { 0 } else { sel - cols };
         }
+        st.follow |= st.sel != sel;
         if enter && s.recent[st.sel].path.exists() {
             actions.push(Action::App(AppReq::Open { path: s.recent[st.sel].path.clone(), force: false }));
         }
     }
 
+    // taken even with the lower cards hidden: a short window must not scroll to an old choice once it grows
+    let follow = std::mem::take(&mut st.follow);
     let list = s.recent.clone();
     let mut outs: Vec<(usize, CardOut)> = Vec::new();
     let big = egui::Rect::from_min_size(body.min, egui::vec2(body.width(), big_h));
@@ -855,14 +861,14 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         ui.scope_builder(egui::UiBuilder::new().max_rect(grid), |ui| {
             let mut sa = egui::ScrollArea::vertical().id_salt("recent_grid").auto_shrink([false, false]).max_height(grid.height());
             // keep the chosen card in view when the arrows move below the fold
-            if sel > 0 {
+            if sel > 0 && follow {
                 let row = (sel - 1) / cols;
                 let off = ui.data(|d| d.get_temp::<f32>(egui::Id::new("recent_grid_off")).unwrap_or(0.0));
                 let (t, b) = (row as f32 * (ch + gap), row as f32 * (ch + gap) + ch);
                 if t < off {
                     sa = sa.vertical_scroll_offset(t);
                 } else if b > off + grid.height() {
-                    sa = sa.vertical_scroll_offset(b - grid.height());
+                    sa = sa.vertical_scroll_offset((b - grid.height()).min(t));
                 }
             }
             let o = sa.show(ui, |ui| {
@@ -884,7 +890,10 @@ fn recent_grid(ui: &mut egui::Ui, st: &mut StartUi, set: &IconSet, s: &mut Sessi
         });
     }
     let hovered = outs.iter().find(|(_, o)| o.hovered).map(|(k, _)| *k);
-    if hovered.is_some() && hovered != st.hover {
+    // only a moving pointer chooses: a list scrolled by the arrows or the wheel brings another card under a resting
+    // one, and that must not take the choice the arrows just made
+    let moved = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+    if moved && hovered.is_some() && hovered != st.hover {
         st.sel = hovered.unwrap_or(0);
     }
     st.hover = hovered;

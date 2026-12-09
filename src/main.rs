@@ -83,6 +83,7 @@ mod perf;
 mod pick;
 mod mapname;
 mod plainbuild;
+mod proplight;
 mod gameview;
 mod gaps;
 mod bounds;

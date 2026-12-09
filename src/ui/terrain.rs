@@ -151,7 +151,17 @@ pub fn label(
     mut td: ResMut<crate::disp_new::TerrainDraw>,
     disp: Res<crate::disp_make::DispUi>,
     shapes: Res<crate::shapes::Shapes>,
+    settings: Option<Res<crate::settings::Settings>>,
 ) -> Result {
+    // «Блоки останавливают кисть» lives in the settings file: read once, written back when the card changes it
+    if let Some(on) = u.terrain.walls_save.take() {
+        let mut m = serde_json::Map::new();
+        m.insert("brush_walls".into(), serde_json::Value::Bool(on));
+        actions.push(crate::actions::Action::Settings { set: Some(m) });
+    } else if let Some(s) = settings.as_ref().filter(|_| !u.terrain.walls_read) {
+        u.terrain.walls = s.brush_walls;
+        u.terrain.walls_read = true;
+    }
     let ctx = contexts.ctx_mut()?.clone();
     if let Some(b) = &brushes {
         crate::disp_stale::modal(&ctx, b, &mut actions);
@@ -159,7 +169,7 @@ pub fn label(
     if actions.ui_report.is_object() {
         let t = &u.terrain;
         actions.ui_report["terrain_tool"] = serde_json::json!({
-            "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow,
+            "brush": t.brush.code(), "radius": t.radius, "strength": t.strength, "follow": t.follow, "walls": t.walls,
             "paint_second": t.paint_second, "pair": t.pair.as_ref().map(|p| serde_json::json!([p.1, p.2])),
             "at": stroke.at, "stroking": stroke.id.is_some(), "dabs": stroke.dabs, "smoothing": stroke.smoothing,
             "swatch": t.swatch, "swatches": t.swatches, "hard": t.hard, "ask": t.ask, "ask_square": t.ask.as_ref().and(crate::sculpt::rim_box(&t.ask_rim)), "allow": t.allow, "note": t.note, "pick_other": t.pick_other, "auto_roles": t.auto_roles,
@@ -298,6 +308,10 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
     }
     prop::section(ui, "Ещё");
     prop::check(ui, "Вещи", "То, что стояло на изменённой земле, поднимается и опускается вместе с ней", "terrain:follow", &mut u.terrain.follow, "идут за землёй");
+    let w = prop::check(ui, "Блоки", "Земля за стеной или другим блоком, если смотреть оттуда, где начат мазок, не меняется", "terrain:walls", &mut u.terrain.walls, "останавливают кисть");
+    if w.changed() {
+        u.terrain.walls_save = Some(u.terrain.walls);
+    }
     prop::note(ui, "Мазок — один шаг отмены · Shift — сгладить");
     prop::buttons(ui, |ui| {
         let n = ui.button("Новый рельеф…").on_hover_text("Нарисовать прямоугольник новой земли, которую можно лепить");
@@ -309,6 +323,11 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
         theme::mark(ui.ctx(), "terrain:water", b.rect);
         if b.clicked() {
             u.terrain.create_water = true;
+        }
+        let f = ui.button("Площадка по точкам…").on_hover_text(crate::cmds::fill("{mouse:left} по углам на земле — земля внутри станет ровной"));
+        theme::mark(ui.ctx(), "terrain:flat_points", f.rect);
+        if f.clicked() {
+            u.extra.cmds.push(crate::cmds::Cmd::FlatPoints);
         }
     });
 }

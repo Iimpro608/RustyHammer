@@ -296,6 +296,13 @@ fn lay(world: &mut World) {
     let mut note: Option<String> = bare;
     let mut replaced: Vec<String> = Vec::new();
     let band = width / 2.0 + 128.0;
+    // each side of the path is seen from its middle line
+    let walls = {
+        let reach = width / 2.0 + (width / 2.0).max(64.0);
+        let lo = samples.iter().fold([f64::MAX; 2], |b, v| [b[0].min(v[0] - reach), b[1].min(v[1] - reach)]);
+        let hi = samples.iter().fold([f64::MIN; 2], |b, v| [b[0].max(v[0] + reach), b[1].max(v[1] + reach)]);
+        crate::blockwall::near(world, lo, hi)
+    };
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let (mut shaped, mut tinted) = (BTreeSet::new(), BTreeSet::new());
         let surf_v: Vec<usize> = surf.iter().copied().collect();
@@ -309,7 +316,7 @@ fn lay(world: &mut World) {
                     .map(|v| {
                         let (d, i) = nearest(&samples, v[0], v[1]);
                         let reach = width / 2.0 + (width / 2.0).max(64.0);
-                        (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i])).then_some((d, i))
+                        (d < reach && (v[2] - goal[i]).abs() < band && !crate::sculpt::covered(&t, &surf_v, pi, *v, goal[i]) && walls.as_ref().is_none_or(|w| w.open(samples[i], *v))).then_some((d, i))
                     })
                     .collect()
             })

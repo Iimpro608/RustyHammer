@@ -531,6 +531,8 @@ pub struct BlendLayer {
     pub pbr_bump: Option<String>,
     /// `$mraotexture` from the base's `PBR_Brush` fallback.
     pub mrao: Option<String>,
+    /// `$parallax` depth and center of the base's `PBR_Brush` fallback (its `pbr_bump` alpha is then a height).
+    pub parallax: Option<crate::material::Dx12Parallax>,
 }
 
 impl BlendLayer {
@@ -541,6 +543,19 @@ impl BlendLayer {
     pub fn has_pbr(&self) -> bool {
         clean_val(&self.mrao).is_some_and(|m| !m.eq_ignore_ascii_case(DEFAULT_MRAO))
     }
+
+    /// The height controls when this layer's companion normal map is its own height map.
+    fn pbr_height(&self) -> Option<crate::material::Dx12Parallax> {
+        (self.has_pbr() && clean_val(&self.pbr_bump).is_some()).then_some(self.parallax).flatten()
+    }
+}
+
+/// `$parallax` for a two-layer companion: only when both layers carry their own height map, since the game reads
+/// one depth for both and any other layer's normal alpha (the flat map's zero, a shine mask) would show as height.
+/// Different depths take the shallower layer's depth and center, so neither layer is pushed past what it was made for.
+fn blend_parallax(a: &BlendLayer, b: &BlendLayer) -> Option<crate::material::Dx12Parallax> {
+    let (pa, pb) = (a.pbr_height()?, b.pbr_height()?);
+    Some(if pb.depth < pa.depth { pb } else { pa })
 }
 
 /// Fallback MRAO texture shipped by shaderapidx12 itself for layers without an MRAO map.
@@ -586,8 +601,8 @@ pub fn blend_shine(a: Option<Shine>, b: Option<Shine>, has_bump: bool) -> Option
     }
 }
 
-/// Renders a `PBR_Brush` companion blend VMT from its resolved field values (no `$parallax` or `$bumptransform`
-/// in blends: `PBR_Brush` has no `$bumptransform` parameters).
+/// Renders a `PBR_Brush` companion blend VMT from its resolved field values (no `$bumptransform` in blends:
+/// `PBR_Brush` has no `$bumptransform` parameters). `parallax` is the depth and center as written.
 #[allow(clippy::too_many_arguments)]
 fn pbr_blend_vmt(
     a: &str,
@@ -600,6 +615,7 @@ fn pbr_blend_vmt(
     bump_b: Option<&str>,
     mrao_a: &str,
     mrao_b: &str,
+    parallax: Option<(&str, &str)>,
 ) -> String {
     let mut p = format!(
         "\"PBR_Brush\"\r\n{{\r\n\t\"$basetexture\" \"{a}\"\r\n\t\"$surfaceprop\" \"{sa}\"\r\n\t\"$basetexture2\" \"{b}\"\r\n\t\"$surfaceprop2\" \"{sb}\"\r\n"
@@ -618,7 +634,11 @@ fn pbr_blend_vmt(
     }
     // DEFAULT_MRAO is shipped by shaderapidx12 and absent from map files; $mraotexture/$mraotexture2
     // are not in TEX_KEYS so packing ignores it and never reports it as missing.
-    p.push_str(&format!("\t\"$mraotexture\" \"{mrao_a}\"\r\n\t\"$mraotexture2\" \"{mrao_b}\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n}}\r\n"));
+    p.push_str(&format!("\t\"$mraotexture\" \"{mrao_a}\"\r\n\t\"$mraotexture2\" \"{mrao_b}\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n"));
+    if let Some((depth, center)) = parallax {
+        p.push_str(&format!("\t\"$parallax\" \"1\"\r\n\t\"$parallaxdepth\" \"{depth}\"\r\n\t\"$parallaxcenter\" \"{center}\"\r\n"));
+    }
+    p.push_str("}\r\n");
     p
 }
 
@@ -706,7 +726,9 @@ pub fn blend_vmt_of(a: &BlendLayer, b: &BlendLayer, flat_normal: Option<&str>, p
         let nb = pbr_normal(b, flat_normal, &mut uses_flat);
         let ma = clean_val(&a.mrao).filter(|m| !m.eq_ignore_ascii_case(DEFAULT_MRAO)).unwrap_or(DEFAULT_MRAO);
         let mb = clean_val(&b.mrao).filter(|m| !m.eq_ignore_ascii_case(DEFAULT_MRAO)).unwrap_or(DEFAULT_MRAO);
-        Some(pbr_blend_vmt(&a.tex, &a.surface, &b.tex, &b.surface, xa, xb, na, nb, ma, mb))
+        let px = blend_parallax(a, b).map(|px| (px.depth.to_string(), px.center.to_string()));
+        let px = px.as_ref().map(|(d, c)| (d.as_str(), c.as_str()));
+        Some(pbr_blend_vmt(&a.tex, &a.surface, &b.tex, &b.surface, xa, xb, na, nb, ma, mb, px))
     } else {
         None
     };
@@ -774,9 +796,9 @@ fn read_pbr_slot_with(
     as_written: &impl Fn(&str) -> Option<(String, Vec<crate::kv::Node>)>,
     expanded: &impl Fn(&str) -> Option<(String, Vec<crate::kv::Node>)>,
     exists: &impl Fn(&str) -> bool,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<crate::material::Dx12Parallax>) {
     let Some((_, raw)) = as_written(mat) else {
-        return (None, None);
+        return (None, None, None);
     };
     let fallback = raw
         .iter()
@@ -791,13 +813,13 @@ fn read_pbr_slot_with(
                 .and_then(clean_mat)
         });
     let Some(fallback) = fallback else {
-        return (None, None);
+        return (None, None, None);
     };
     let Some((shader, params)) = expanded(&fallback) else {
-        return (None, None);
+        return (None, None, None);
     };
     if shader != "pbr_brush" {
-        return (None, None);
+        return (None, None, None);
     }
     let get = |k: &str| params.iter().rev().find(|n| n.key.eq_ignore_ascii_case(k)).and_then(|n| n.str());
     let (k_bump, k_mrao) = if second { ("$bumpmap2", "$mraotexture2") } else { ("$bumpmap", "$mraotexture") };
@@ -805,10 +827,14 @@ fn read_pbr_slot_with(
         .and_then(clean_tex)
         .filter(|t| !t.eq_ignore_ascii_case(DEFAULT_MRAO) && exists(&crate::material::vtf_path(t)));
     if mrao.is_none() {
-        return (None, None);
+        return (None, None, None);
     }
     let pbr_bump = get(k_bump).and_then(clean_tex).filter(|t| exists(&crate::material::vtf_path(t)));
-    (pbr_bump, mrao)
+    let parallax = pbr_bump
+        .is_some()
+        .then(|| crate::material::parse_dx12_parallax_controls(get("$parallax"), get("$parallaxdepth"), get("$parallaxcenter")))
+        .flatten();
+    (pbr_bump, mrao, parallax)
 }
 
 /// Reads layer 1 (or layer 2 when `second` is true on a blend) of a material, with patches and DirectX
@@ -862,8 +888,8 @@ fn read_layer_slot_with(
     } else {
         None
     };
-    let (pbr_bump, mrao) = read_pbr_slot_with(mat, second, as_written, expanded, exists);
-    Some(BlendLayer { tex, surface, transform, bump, bump_transform, ssbump, shine, pbr_bump, mrao })
+    let (pbr_bump, mrao, parallax) = read_pbr_slot_with(mat, second, as_written, expanded, exists);
+    Some(BlendLayer { tex, surface, transform, bump, bump_transform, ssbump, shine, pbr_bump, mrao, parallax })
 }
 
 fn read_layer_slot(vfs: &crate::vfs::Vfs, mat: &str, second: bool) -> Option<BlendLayer> {
@@ -1440,6 +1466,7 @@ fn parse_own_pbr_blend(text: &str) -> Option<OwnPbrBlendParsed<'_>> {
     let (mut bump_a, mut bump_b) = (None, None);
     let (mut mrao_a, mut mrao_b) = (None, None);
     let mut has_env = false;
+    let (mut px_on, mut px_depth, mut px_center) = (false, None, None);
     for &line in &lines[6..lines.len() - 1] {
         let (k, v) = exact_kv_line(line)?;
         if !non_empty(v) {
@@ -1453,6 +1480,9 @@ fn parse_own_pbr_blend(text: &str) -> Option<OwnPbrBlendParsed<'_>> {
             "$mraotexture" if mrao_a.is_none() => mrao_a = Some(v),
             "$mraotexture2" if mrao_b.is_none() => mrao_b = Some(v),
             "$envmap" if !has_env && v == "env_cubemap" => has_env = true,
+            "$parallax" if !px_on && v == "1" => px_on = true,
+            "$parallaxdepth" if px_depth.is_none() => px_depth = Some(v),
+            "$parallaxcenter" if px_center.is_none() => px_center = Some(v),
             _ => return None,
         }
     }
@@ -1463,7 +1493,12 @@ fn parse_own_pbr_blend(text: &str) -> Option<OwnPbrBlendParsed<'_>> {
     if mrao_a.eq_ignore_ascii_case(DEFAULT_MRAO) && mrao_b.eq_ignore_ascii_case(DEFAULT_MRAO) {
         return None;
     }
-    let expected = pbr_blend_vmt(a, sa, b, sb, xa, xb, bump_a, bump_b, mrao_a, mrao_b);
+    let parallax = match (px_on, px_depth, px_center) {
+        (true, Some(d), Some(c)) => Some((d, c)),
+        (false, None, None) => None,
+        _ => return None,
+    };
+    let expected = pbr_blend_vmt(a, sa, b, sb, xa, xb, bump_a, bump_b, mrao_a, mrao_b, parallax);
     if expected.replace("\r\n", nl) != text {
         return None;
     }
@@ -2589,7 +2624,7 @@ mod tests {
         let old_path = root.join(format!("materials/{old_mat}.vmt"));
         let old_pbr_path = root.join(format!("materials/{old_mat}_pbr.vmt"));
         let old_col = blend_vmt("nature/grass", "grass", "mine/brick", "brick");
-        let unlinked_pbr = pbr_blend_vmt("nature/grass", "grass", "mine/brick", "brick", None, None, Some("rh_demo/flat_normal"), Some("mine/brick_normal"), DEFAULT_MRAO, "mine/other_mrao");
+        let unlinked_pbr = pbr_blend_vmt("nature/grass", "grass", "mine/brick", "brick", None, None, Some("rh_demo/flat_normal"), Some("mine/brick_normal"), DEFAULT_MRAO, "mine/other_mrao", None);
         write(old_path.clone(), old_col.as_bytes());
         write(old_pbr_path.clone(), unlinked_pbr.as_bytes());
 
@@ -3279,6 +3314,158 @@ mod tests {
             assert!(out.pbr.is_none());
             assert!(out.text.starts_with("\"WorldVertexTransition\"") && out.text.contains(&format!("\"$basetexture2\" \"{}\"", y.tex)), "{}", out.text);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn height_layer(tex: &str, depth: f32, center: f32) -> BlendLayer {
+        let mut l = BlendLayer::plain(tex, "concrete");
+        l.bump = Some(format!("{tex}_normal"));
+        l.pbr_bump = Some(format!("{tex}_normalh"));
+        l.mrao = Some(format!("{tex}_mrao"));
+        l.parallax = Some(crate::material::Dx12Parallax { depth, center });
+        l
+    }
+
+    #[test]
+    fn blend_of_two_height_layers_keeps_parallax_in_companion() {
+        let a = height_layer("mine/tiles", 0.03, 0.5);
+        let b = height_layer("mine/stones", 0.03, 0.5);
+        let out = blend_vmt_of(&a, &b, Some("rh_m/flat_normal"), Some("rh_m/blend_pbr"));
+        let p = out.pbr.expect("companion");
+        assert!(p.ends_with("\t\"$envmap\" \"env_cubemap\"\r\n\t\"$parallax\" \"1\"\r\n\t\"$parallaxdepth\" \"0.03\"\r\n\t\"$parallaxcenter\" \"0.5\"\r\n}\r\n"), "{p}");
+        assert!(!out.text.contains("$parallax"), "the stock blend has no height: {}", out.text);
+        // the written companion reads back as the editor's own, and the preview takes both heights
+        let parsed = parse_own_pbr_blend(&p).expect("own companion");
+        assert_eq!((parsed.bump_a, parsed.bump_b), (Some("mine/tiles_normalh"), Some("mine/stones_normalh")));
+        assert!(is_own_pbr_blend_for("rh_m/blend_pbr", &p, || Some(out.text.clone())));
+        assert!(parse_own_pbr_blend(&p.replace("\"$parallaxcenter\" \"0.5\"\r\n", "")).is_none(), "a half-written height block is not ours");
+
+        // different depths: the shallower layer's depth and center
+        let deep = height_layer("mine/stones", 0.06, 0.3);
+        let shallow = height_layer("mine/tiles", 0.02, 0.6);
+        for (x, y) in [(&deep, &shallow), (&shallow, &deep)] {
+            let p = blend_vmt_of(x, y, None, Some("rh_m/blend_pbr")).pbr.unwrap();
+            assert!(p.contains("\t\"$parallaxdepth\" \"0.02\"\r\n\t\"$parallaxcenter\" \"0.6\"\r\n"), "{p}");
+        }
+
+        // one layer without its own height map (no $parallax, plain ground, or no PBR normal): no height at all
+        let mut no_px = height_layer("mine/stones", 0.03, 0.5);
+        no_px.parallax = None;
+        let mut no_pbr_bump = height_layer("mine/stones", 0.03, 0.5);
+        no_pbr_bump.pbr_bump = None;
+        let grass = BlendLayer::plain("nature/grass", "grass");
+        for other in [&no_px, &no_pbr_bump, &grass] {
+            let p = blend_vmt_of(&a, other, Some("rh_m/flat_normal"), Some("rh_m/blend_pbr")).pbr.unwrap();
+            assert!(!p.contains("$parallax"), "{p}");
+            assert!(parse_own_pbr_blend(&p).is_some());
+        }
+
+        // height is part of the blend's name, so a blend written before it gets a new file
+        assert_ne!(
+            blend_leaf_for(&a, &b, "mine/tiles", "mine/stones", Some("rh_m/flat_normal"), true),
+            blend_leaf_for(&a, &no_px, "mine/tiles", "mine/stones", Some("rh_m/flat_normal"), true)
+        );
+    }
+
+    #[test]
+    fn read_layer_takes_parallax_from_the_pbr_companion() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_readpx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, data: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let vtf = flat_normal_vtf();
+        for t in ["mine/a", "mine/a_normalh", "mine/a_mrao"] {
+            let p = dir.join(format!("materials/{t}.vtf"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, &vtf).unwrap();
+        }
+        let stock = |m: &str| format!("\"LightmappedGeneric\"\n{{\n\t\"$basetexture\" \"mine/a\"\n\t\">=DX120\"\n\t{{\n\t\t\"$fallbackmaterial\" \"{m}_pbr\"\n\t}}\n}}\n");
+        let pbr = |extra: &str| format!("\"PBR_Brush\"\n{{\n\t\"$basetexture\" \"mine/a\"\n\t\"$bumpmap\" \"mine/a_normalh\"\n\t\"$mraotexture\" \"mine/a_mrao\"\n{extra}}}\n");
+        write("materials/mine/px.vmt", &stock("mine/px"));
+        write("materials/mine/px_pbr.vmt", &pbr("\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.04\"\n\t\"$parallaxcenter\" \"0.25\"\n"));
+        write("materials/mine/def.vmt", &stock("mine/def"));
+        write("materials/mine/def_pbr.vmt", &pbr("\t\"$parallax\" \"1\"\n"));
+        write("materials/mine/flat.vmt", &stock("mine/flat"));
+        write("materials/mine/flat_pbr.vmt", &pbr(""));
+        write("materials/mine/bad.vmt", &stock("mine/bad"));
+        write("materials/mine/bad_pbr.vmt", &pbr("\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"5\"\n"));
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+        let px = |m: &str| read_layer(&vfs, m).unwrap().parallax;
+        assert_eq!(px("mine/px"), Some(crate::material::Dx12Parallax { depth: 0.04, center: 0.25 }));
+        assert_eq!(
+            px("mine/def"),
+            Some(crate::material::Dx12Parallax { depth: crate::material::DEFAULT_DX12_PARALLAX_DEPTH, center: crate::material::DEFAULT_DX12_PARALLAX_CENTER })
+        );
+        assert_eq!(px("mine/flat"), None);
+        assert_eq!(px("mine/bad"), None, "an out-of-range depth is not carried into a blend");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_blend_without_height_upgrades_to_one_with_parallax() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_upgrade_px_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let proj = dir.join("proj");
+        let root = proj.join("content");
+        let write = |p: std::path::PathBuf, data: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let vtf = flat_normal_vtf();
+        for m in ["mine/tiles", "mine/stones"] {
+            for t in ["", "_normal", "_normalh", "_mrao"] {
+                write(game.join(format!("materials/{m}{t}.vtf")), &vtf);
+            }
+            write(
+                game.join(format!("materials/{m}.vmt")),
+                format!("\"LightmappedGeneric\"\n{{\n\t\"$basetexture\" \"{m}\"\n\t\"$surfaceprop\" \"concrete\"\n\t\"$bumpmap\" \"{m}_normal\"\n\t\">=DX120\"\n\t{{\n\t\t\"$fallbackmaterial\" \"{m}_pbr\"\n\t}}\n}}\n").as_bytes(),
+            );
+            write(
+                game.join(format!("materials/{m}_pbr.vmt")),
+                format!("\"PBR_Brush\"\n{{\n\t\"$basetexture\" \"{m}\"\n\t\"$bumpmap\" \"{m}_normalh\"\n\t\"$mraotexture\" \"{m}_mrao\"\n\t\"$envmap\" \"env_cubemap\"\n\t\"$parallax\" \"1\"\n\t\"$parallaxdepth\" \"0.03\"\n\t\"$parallaxcenter\" \"0.5\"\n}}\n").as_bytes(),
+            );
+        }
+        write(proj.join("demo.rhproj"), b"{\"name\":\"demo\"}\n");
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(game.clone())]);
+        let mut la = read_layer(&vfs, "mine/tiles").unwrap();
+        let mut lb = read_layer(&vfs, "mine/stones").unwrap();
+        assert!(la.parallax.is_some() && lb.parallax.is_some());
+        la.parallax = None;
+        lb.parallax = None;
+
+        // a blend as the editor wrote it before heights went into blends
+        let old_mat = "rh_demo/blend_tiles_stones_001122";
+        let old_pbr_mat = format!("{old_mat}_pbr");
+        let old = blend_vmt_of(&la, &lb, Some("rh_demo/flat_normal"), Some(&old_pbr_mat));
+        let old_pbr = old.pbr.clone().unwrap();
+        assert!(!old_pbr.contains("$parallax"));
+        let old_path = root.join(format!("materials/{old_mat}.vmt"));
+        let old_pbr_path = root.join(format!("materials/{old_pbr_mat}.vmt"));
+        write(old_path.clone(), old.text.as_bytes());
+        write(old_pbr_path.clone(), old_pbr.as_bytes());
+
+        let map_path = proj.join("test.vmf");
+        let vmf = "world\n{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n}\n".to_string();
+        write(map_path.clone(), vmf.as_bytes());
+        vfs.set_project(Some(root.clone()));
+        let mut world = test_world(map_path, vmf, vfs);
+        world.init_resource::<Palette>();
+
+        let new_mat = upgrade_stale_blend(&mut world, old_mat).unwrap().expect("a blend without height is stale");
+        let new_norm = new_mat.to_ascii_lowercase();
+        assert_ne!(new_norm, old_mat);
+        assert_eq!(std::fs::read_to_string(&old_path).unwrap(), old.text, "the old blend stays as it was");
+        assert_eq!(std::fs::read_to_string(&old_pbr_path).unwrap(), old_pbr);
+        let new_stock = std::fs::read_to_string(root.join(format!("materials/{new_norm}.vmt"))).unwrap();
+        let new_pbr = std::fs::read_to_string(root.join(format!("materials/{new_norm}_pbr.vmt"))).unwrap();
+        assert_eq!(new_stock.replace(&format!("{new_norm}_pbr"), "X"), old.text.replace(&old_pbr_mat, "X"), "only the companion changes");
+        assert!(new_pbr.contains("\t\"$bumpmap\" \"mine/tiles_normalh\"\r\n") && new_pbr.contains("\t\"$bumpmap2\" \"mine/stones_normalh\"\r\n"), "{new_pbr}");
+        assert!(new_pbr.contains("\t\"$parallax\" \"1\"\r\n\t\"$parallaxdepth\" \"0.03\"\r\n\t\"$parallaxcenter\" \"0.5\"\r\n"), "{new_pbr}");
+        assert_eq!(upgrade_stale_blend(&mut world, &new_norm).unwrap(), None, "the new blend is up to date");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

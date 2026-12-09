@@ -1117,6 +1117,9 @@ pub struct FaceUi {
     vfs_ptr: usize,
     /// Own materials seen on the previous revision, so removing a project override evicts its cached local thumbnail.
     own_seen: HashSet<String>,
+    /// Materials that answer each word of the query by meaning («кирпич» → brick/…), one bit per word; for
+    /// (query, list length).
+    meant: Option<((String, usize), HashMap<String, u64>)>,
 }
 
 /// Folders of materials that never go on a brush.
@@ -1586,6 +1589,33 @@ fn archived_badge(p: &egui::Painter, r: egui::Rect) {
     p.galley(rr.min + egui::vec2(4.0, 1.0), g, theme::TEXT);
 }
 
+/// Which materials mean each word of the query, worked out once per query: the list is filtered every frame.
+fn meant_materials(f: &mut FaceUi, vfs: &Vfs) {
+    let q = f.query.trim().to_lowercase();
+    let n = f.list(vfs).len();
+    if f.meant.as_ref().is_none_or(|(k, _)| k.0 != q || k.1 != n) {
+        let d = crate::findwords::dict();
+        let query = crate::findwords::Query::new(&q, d);
+        let alts: Vec<_> = query.words.iter().map(|w| w.alternatives(d)).collect();
+        let mut m = HashMap::new();
+        if query.words.iter().any(|w| w.has_meaning()) {
+            for name in f.list(vfs) {
+                let title = crate::content::material_title(name).unwrap_or_default();
+                let mut bits = 0u64;
+                for (k, (w, a)) in query.words.iter().zip(&alts).enumerate().take(64) {
+                    if w.has_meaning() && (w.in_text(d, a, name) || (!title.is_empty() && w.in_text(d, a, &title))) {
+                        bits |= 1 << k;
+                    }
+                }
+                if bits != 0 {
+                    m.insert(name.clone(), bits);
+                }
+            }
+        }
+        f.meant = Some(((q, n), m));
+    }
+}
+
 fn collect_browser_list(
     f: &mut FaceUi,
     v: &FaceView,
@@ -1594,6 +1624,11 @@ fn collect_browser_list(
     show_archived: bool,
 ) -> (Vec<String>, Vec<String>, usize, usize) {
     let words: Vec<String> = f.query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    meant_materials(f, vfs);
+    // held out of `f` while the list is read through it, put back at the end
+    let held = f.meant.take();
+    let none = HashMap::new();
+    let meant = held.as_ref().map_or(&none, |(_, m)| m);
     let pack = f.pack.clone();
     let from = |n: &str| -> bool {
         let r = format!("materials/{n}.vmt");
@@ -1610,7 +1645,9 @@ fn collect_browser_list(
         vfs.exists(&r)
             && (show_archived || !is_archived_mine(vfs, mine, n))
             && (for_model || !n.starts_with("models/"))
-            && words.iter().all(|w| n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str())))
+            && words.iter().enumerate().all(|(k, w)| {
+                n.contains(w.as_str()) || crate::content::material_title(n).is_some_and(|t| t.to_lowercase().contains(w.as_str())) || meant.get(n).is_some_and(|m| m & (1 << k.min(63)) != 0)
+            })
             && from(n)
     };
     let mut own: Vec<String> = f
@@ -1639,6 +1676,7 @@ fn collect_browser_list(
         let all: Vec<String> = f.list(vfs).iter().filter(|n| hit(n) && !seen.contains(*n)).take(4000).cloned().collect();
         list.extend(all);
     }
+    f.meant = held;
     (list, own, first, n_own)
 }
 
@@ -2400,7 +2438,10 @@ mod tests {
         // Search also hides archived card unless show_archived is enabled.
         f.query = "kirpich".into();
         let (q_normal, _, _, _) = collect_browser_list(&mut f, &v, &vfs, &mine, false);
-        assert_eq!(q_normal, vec!["mytex_1/kirpich_2".to_string()]);
+        assert!(!q_normal.iter().any(|n| n == "mytex_1/kirpich"), "{q_normal:?}");
+        assert!(q_normal.iter().any(|n| n == "mytex_1/kirpich_2"), "{q_normal:?}");
+        // «kirpich» is кирпич in Latin letters: brick materials answer it by meaning
+        assert!(q_normal.iter().any(|n| n == "brick/wall"), "{q_normal:?}");
         let (q_arch, _, _, _) = collect_browser_list(&mut f, &v, &vfs, &mine, true);
         assert_eq!(q_arch.first().map(String::as_str), Some("mytex_1/kirpich"));
         assert!(q_arch.iter().any(|n| n == "mytex_1/kirpich_2"));

@@ -321,8 +321,13 @@ fn elided(ui: &egui::Ui, s: &str, size: f32, w: f32, col: Color32) -> std::sync:
 }
 
 /// Tooltip body of a catalogue model: name, file, tags.
-fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet, action: &str) {
+fn model_tip(ui: &mut egui::Ui, cat: &Catalog, path: &str, set: &icons::IconSet, action: &str, query: &str) {
     ui.label(egui::RichText::new(cat.display(path)).strong());
+    // a model shown for what it is rather than for its name says what matched
+    if let Some(w) = cat.why(path, query) {
+        let r = ui.label(theme::faint(w));
+        theme::mark(ui.ctx(), "tip:why", r.rect);
+    }
     ui.label(theme::dim(path));
     if let Some(i) = cat.item(path) {
         ui.label(theme::dim(format!("{} · {}", i.cat_label, if i.static_prop { "prop_static" } else { "prop_dynamic, нет $staticprop" })));
@@ -1005,6 +1010,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
     let mut kit_edit: Option<(String, String, bool)> = None;
     let mut kit_new_for: Option<String> = None;
     let replace_for = u.browser.replace_for;
+    let query = u.browser.search.clone();
     let mut area = egui::ScrollArea::vertical().id_salt(if big { "cat_scroll_big" } else { "cat_scroll" }).auto_shrink([false, false]);
     if big && std::mem::take(&mut u.browser.big_top) {
         area = area.vertical_scroll_offset(0.0);
@@ -1035,7 +1041,7 @@ fn catalog_grid(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: 
                     theme::mark(ui.ctx(), if big { format!("big:{k}") } else { format!("model:{k}") }, resp.rect);
                     let what = if replace_for { "Нажмите — заменить выбранное" } else if scatter || foliage { "Нажмите — в кисть, {mouse:right} — ещё" } else { "Нажмите — поставить, {mouse:right} — ещё" };
                     let resp = resp.on_hover_ui(|ui| {
-                        model_tip(ui, cat, path, set, what);
+                        model_tip(ui, cat, path, set, what, &query);
                         theme::mark(ui.ctx(), "tip:model", ui.min_rect());
                     });
                     if !big {
@@ -1288,12 +1294,17 @@ fn map_list(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, cat: &mut
             None => u.browser.map_groups.clone(),
         };
         let q = if expr.is_some() || u.browser.expr_error.is_some() { String::new() } else { q };
+        let d = crate::findwords::dict();
+        let query = crate::findwords::Query::new(&q, d);
+        let alts: Vec<_> = query.words.iter().map(|w| w.alternatives(d)).collect();
         for (k, g) in u.browser.map_shown.iter().enumerate() {
             let text_ok = q.is_empty()
                 || g.title.to_lowercase().contains(&q)
                 || g.sub.to_lowercase().contains(&q)
-                || g.model.as_ref().is_some_and(|m| cat.haystack(m).contains(&q))
-                || g.ids.iter().any(|id| id.to_string() == q);
+                || g.model.as_ref().is_some_and(|m| cat.haystack(m).contains(&q) || cat.answers(m, &q, &query))
+                || g.ids.iter().any(|id| id.to_string() == q)
+                // a light or a game object by the meaning of its name: «light» finds «Лампа»
+                || (g.model.is_none() && query.words.iter().zip(&alts).all(|(w, a)| w.in_text(d, a, &format!("{} {}", g.title, g.sub))));
             if !text_ok {
                 continue;
             }

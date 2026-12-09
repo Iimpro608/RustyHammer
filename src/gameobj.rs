@@ -125,10 +125,16 @@ pub fn search<'a>(f: &'a crate::fgd::Fgd, q: &str) -> Vec<&'a crate::fgd::Class>
         .filter_map(|c| {
             let name = format!("{} {}", c.name.to_lowercase(), crate::names::class_ru(&c.name).to_lowercase());
             let desc = c.desc.to_lowercase();
-            if !words.iter().all(|w| word_in(&name, w) || word_in(&desc, w)) {
+            if !words.iter().all(|w| word_in(&name, w) || word_in(&desc, w) || crate::findwords::text_means(&name, w)) {
                 return None;
             }
-            let rank = if words.iter().all(|w| word_in(&name, w)) { if words.first().is_some_and(|w| name.starts_with(w.as_str())) { 0 } else { 1 } } else { 2 };
+            let rank = if words.iter().all(|w| word_in(&name, w)) {
+                if words.first().is_some_and(|w| name.starts_with(w.as_str())) { 0 } else { 1 }
+            } else if words.iter().all(|w| word_in(&name, w) || crate::findwords::text_means(&name, w)) {
+                2
+            } else {
+                3
+            };
             Some((rank, c))
         })
         .collect();

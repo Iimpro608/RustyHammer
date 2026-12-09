@@ -45,6 +45,7 @@ mod buildjob;
 mod buildnav;
 mod lessons;
 mod catalog;
+mod findwords;
 mod content;
 mod kit;
 mod carry;

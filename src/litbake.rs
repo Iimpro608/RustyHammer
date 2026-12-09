@@ -86,6 +86,8 @@ pub struct Baked {
     pub pages: Vec<Vec<u32>>,
     pub faces: Vec<LmFace>,
     by_mat: HashMap<String, Vec<usize>>,
+    /// Materials the build holds without a lightmap on any face (water, sky): the game lights them itself.
+    no_lightmap: HashSet<String>,
     /// Displacement vertex positions (rounded) → (displacement, u, v); a point on the edge between two
     /// displacements is a vertex of both.
     disp_at: HashMap<[i32; 3], DispAt>,
@@ -226,6 +228,7 @@ impl Baked {
             by_mat.entry(canon_material(bsp.material(f))).or_default().push(faces.len());
             faces.push(lf);
         }
+        let no_lightmap = set.faces.iter().map(|f| canon_material(bsp.material(f))).filter(|m| !by_mat.contains_key(m)).collect();
         // displacements: vertex positions as the engine builds them, corner 0 at the start position
         let mut disp_at: HashMap<[i32; 3], DispAt> = HashMap::new();
         let mut disps = Vec::new();
@@ -263,7 +266,7 @@ impl Baked {
         }
         let static_props = bsp.static_props.iter().map(|p| (p.model.to_ascii_lowercase(), key3(sv(p.origin)))).collect();
         let light_origins = set.worldlights.iter().filter(|l| matches!(l.kind, LightType::Point | LightType::Spot)).map(|l| key3(sv(l.origin))).collect();
-        Ok(Baked { path: path.to_path_buf(), built, bsp, pages, faces, by_mat, disp_at, disps, static_props, light_origins, luxels })
+        Ok(Baked { path: path.to_path_buf(), built, bsp, pages, faces, by_mat, no_lightmap, disp_at, disps, static_props, light_origins, luxels })
     }
 
     pub fn set(&self) -> &LightSet {
@@ -356,6 +359,8 @@ fn area(p: &Poly) -> f32 {
 }
 
 const EPS: f32 = 0.05;
+/// uv_b of a surface the build has, but without a lightmap; wf.wgsl gives it the fast light, unhatched.
+const NO_LIGHTMAP: [f32; 2] = [-2.0, -2.0];
 
 impl Baked {
     /// Re-cuts a world mesh along the compiled faces so every piece samples its own lightmap, as in game.
@@ -369,6 +374,7 @@ impl Baked {
             .get(&canon_material(material))
             .map(|v| v.iter().copied().filter(|&i| overlap(&self.faces[i], lo, hi)).collect())
             .unwrap_or_default();
+        let no_lightmap = self.no_lightmap.contains(&canon_material(material));
         let mut unbaked_planes: HashSet<[i32; 4]> = HashSet::new();
         let tris = m.idx.chunks_exact(3);
         for t in tris {
@@ -396,6 +402,11 @@ impl Baked {
                     }
                 }
             };
+            if no_lightmap {
+                let poly: Poly = vec![(p[0], Vec3::X), (p[1], Vec3::Y), (p[2], Vec3::Z)];
+                emit(&poly, &|_, _| NO_LIGHTMAP, &mut out);
+                continue;
+            }
             // displacement: all three corners on the same compiled displacement
             // the one all three share: corners on a border between two belong to both
             let dl = [self.disp_lookup(p[0]), self.disp_lookup(p[1]), self.disp_lookup(p[2])];

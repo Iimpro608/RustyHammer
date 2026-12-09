@@ -521,12 +521,15 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
         let view_z = dot(vec4<f32>(view.view_from_world[0].z, view.view_from_world[1].z, view.view_from_world[2].z, view.view_from_world[3].z), in.world_position);
         let tag = get_tag(in.instance_index);
         var baked = false;
+        // in the build, but the game keeps no lightmap for it (water)
+        var no_lightmap = false;
         light = vec3<f32>(0.0);
         if (p.flags.w > 0.5) {
             light = vec3<f32>(1.0);
             baked = true;
         } else if (mode > 0.5 && mode < 1.5) {
 #ifdef VERTEX_UVS_B
+            no_lightmap = in.uv_b.x < -1.5;
             if (in.uv_b.x >= 0.0) {
                 let layer = floor(in.uv_b.x);
                 light = textureSampleLevel(lm_tex, lm_smp, vec2<f32>(in.uv_b.x - layer, in.uv_b.y), i32(layer), 0.0).rgb;
@@ -581,7 +584,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) front: bool) -> @location(0
             // light level overlay: the light that falls on the surface, albedo left out
             rgb = heat(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
         }
-        if (mode > 0.5 && mode < 1.5 && !baked && hatch) {
+        if (mode > 0.5 && mode < 1.5 && !baked && !no_lightmap && hatch) {
             // not in the last build: faint diagonal hatching in world space
             let s = fract((wp.x + wp.y + wp.z) / 48.0);
             rgb = mix(rgb, vec3<f32>(0.55, 0.25, 0.65) * max(dot(rgb, vec3<f32>(0.33)), 0.04), select(0.0, 0.35, s < 0.5));

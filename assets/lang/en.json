@@ -54,6 +54,16 @@
 "куском|кусками|кусками": "piece|pieces"
 },
 "text": {
+"На стартовом экране": "On the start screen",
+"Строит карту": "Building a map",
+"Собирает карту": "Compiling the map",
+"Строит вместе с друзьями": "Building together with friends",
+"Показывать статус в Discord": "Show status in Discord",
+"Друзья в Discord видят, что вы в Rusty Hammer и чем заняты. Discord должен быть открыт на этом компьютере": "Friends in Discord see that you are in Rusty Hammer and what you are doing. Discord has to be open on this computer",
+"discord дискорд статус профиль друзья": "discord status profile friends presence",
+"Показывать имя карты": "Show the map name",
+"В статусе Discord видно имя открытой карты": "The Discord status shows the name of the open map",
+"discord дискорд статус карта имя название": "discord status map name title",
 "Снимок…": "Snapshot…",
 "Сохраняю… записываю правки": "Saving… writing edits",
 "Готовлю рабочую копию карты…": "Preparing the map’s working copy…",

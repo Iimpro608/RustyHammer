@@ -2000,8 +2000,7 @@ pub fn share(world: &mut World) {
 pub fn card(ui: &mut egui::Ui, t: &mut crate::sculpt::SculptUi) {
     use crate::ui::{prop, theme};
     if t.swatches.is_empty() {
-        prop::note(ui, "У земли этой карты нет смесей текстур — палитры нет");
-        return;
+        prop::note(ui, "У этой земли пока одна текстура. Нажмите «Другая…» и выберите вторую — ей можно будет красить");
     }
     let ctx = ui.ctx().clone();
     // four to a row, the name in up to two lines under the picture

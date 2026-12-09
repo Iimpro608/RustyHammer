@@ -299,7 +299,7 @@ pub fn options(ui: &mut egui::Ui, u: &mut UiState) {
                 });
             }
             Some((_, a, None)) => {
-                prop::warn_plain(ui, format!("Здесь одна текстура («{}») — смешивать не с чем", crate::paint::name_of(a)));
+                prop::note(ui, format!("Здесь одна текстура («{}»): вторую добавляет «Другая…» выше", crate::paint::name_of(a)));
             }
             None => {
                 prop::note(ui, "Наведите кисть на землю — здесь появятся её две текстуры");

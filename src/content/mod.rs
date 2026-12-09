@@ -88,6 +88,30 @@ pub fn material_title(m: &str) -> Option<String> {
         .or_else(|| library::note_of(&m).map(|n| n.title).filter(|t| !t.is_empty()))
 }
 
+/// [`material_title`] of every material that has one, keyed by the lowercase name, for lists that look up
+/// thousands of names at once.
+pub fn material_titles() -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in shared().entries.iter().filter(|e| e.kind == Kind::Material) {
+        let k = e.name.to_ascii_lowercase();
+        // the first entry of a name decides, as in material_title; one without a title leaves it to the packs
+        if seen.insert(k.clone()) {
+            if let Some(t) = &e.title {
+                out.insert(k, t.clone());
+            }
+        }
+    }
+    for p in library::packs().iter().filter(|p| p.m.on) {
+        for (m, n) in &p.m.textures {
+            if !n.title.is_empty() {
+                out.entry(m.clone()).or_insert_with(|| n.title.clone());
+            }
+        }
+    }
+    out
+}
+
 /// A name the owner reads for a file of the folder. A names file that cannot be read is left as it is (the name is
 /// skipped): rewriting it would lose every other name in it.
 pub(crate) fn set_title(root: &Path, rel: &str, title: &str) {

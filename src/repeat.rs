@@ -303,6 +303,18 @@ pub fn op(world: &mut World, count: Option<u32>, ring: bool, pick: Option<bool>,
         return Ok(r);
     }
     let n = state().more;
+    again(world, n, has_brushes)
+}
+
+/// One more copy the way the last one was moved, when the outlines of the next copies are on screen: the same
+/// key that made the copy goes on with the row.
+pub fn again_once(world: &mut World) -> Option<ActionResult> {
+    let ready = again_ready(world, &state());
+    let has_brushes = world.get_resource::<crate::brushes::BrushSel>().is_some_and(|b| !b.ids.is_empty());
+    ready.then(|| again(world, 1, has_brushes))
+}
+
+fn again(world: &mut World, n: u32, has_brushes: bool) -> ActionResult {
     if has_brushes {
         let chain = {
             let s = state();

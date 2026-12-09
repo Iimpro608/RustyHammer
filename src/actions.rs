@@ -2431,6 +2431,7 @@ fn execute(world: &mut World, p: Pending) -> Option<Job> {
             }
             Ok(r)
         })(),
+        Action::Duplicate { ids: None, offset: None } if crate::repeat::shown(world).again => crate::repeat::again_once(world).unwrap_or_else(|| Err("Нечего повторить".into())),
         Action::Duplicate { ids, offset } => (|| {
             let ids = target_ids(world, &ids)?;
             let off = match offset {

@@ -387,6 +387,19 @@ pub fn pair_of<'a>(pairs: &'a [Pair], mat: &str) -> Option<&'a Pair> {
     pairs.iter().find(|p| p.mat.eq_ignore_ascii_case(mat))
 }
 
+/// The texture of a ground lying under one ordinary material, no blend: the first other texture painted onto it
+/// needs a blend of the two made, with this one kept.
+pub fn lone_texture(vfs: &crate::vfs::Vfs, pairs: &[Pair], mat: &str) -> Option<String> {
+    if pair_of(pairs, mat).is_some() {
+        return None;
+    }
+    let d = crate::material::resolve(vfs, &crate::vfs::normalize(mat));
+    if !d.found || d.shader.contains("worldvertextransition") {
+        return None;
+    }
+    texture_of(vfs, mat)
+}
+
 /// `allow`: (swatch, texture it may replace) the owner agreed to.
 pub fn plan(pairs: &[Pair], mat: &str, alpha: &[f64], s: &str, allow: &[(String, String)]) -> Plan {
     plan_for(pairs, mat, alpha, s, allow, |_, _| true)

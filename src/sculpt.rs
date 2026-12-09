@@ -431,6 +431,8 @@ pub struct Stroke {
     no_blend: BTreeSet<(String, String)>,
     /// Own blends checked for freshness during this stroke: normalized old material -> replacement if stale.
     upgraded_blends: HashMap<String, Option<String>>,
+    /// Materials met this stroke that are no blend: normalized name -> the one texture they show, if any.
+    lone: HashMap<String, Option<String>>,
     /// The button went down in the view and is still held: the stroke begins as soon as the brush is on the ground,
     /// so a press just off its edge is not lost.
     armed: bool,
@@ -628,6 +630,7 @@ pub fn viewport(world: &mut World, ray: Option<Ray3d>, over_ui: bool, pressed: b
         s.paint_to.clear();
         s.no_blend.clear();
         s.upgraded_blends.clear();
+        s.lone.clear();
         // a note belongs to the stroke that left ground unpainted
         world.resource_mut::<UiState>().terrain.note = None;
         let level = world.resource::<UiState>().terrain.level_z;
@@ -893,7 +896,17 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     let mut ask_rim: Vec<V3> = Vec::new();
     let mut note: Option<String> = None;
     let mut make: BTreeSet<(String, String)> = BTreeSet::new();
+    // the material a kept texture comes from, so its blend layer keeps that material's surface maps and tiling
+    let mut keep_mat: HashMap<String, String> = HashMap::new();
     let no_blend = world.resource::<Stroke>().no_blend.clone();
+    let mut lone = if paint { std::mem::take(&mut world.resource_mut::<Stroke>().lone) } else { HashMap::new() };
+    if let (true, Some(v)) = (paint && ui.swatch.is_some(), vfs.as_deref()) {
+        let t = world.resource::<Terrain>();
+        for &pi in &surf {
+            let m = &t.patches[pi].material;
+            lone.entry(crate::vfs::normalize(m)).or_insert_with(|| crate::paint::lone_texture(v, &pairs, m));
+        }
+    }
     let touched = world.resource_scope(|_, mut t: Mut<Terrain>| {
         let mut changed = BTreeSet::new();
         if t.patches.len() != allow_of {
@@ -934,6 +947,27 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
                     Some(to) => *to,
                     None => {
                         let fresh = |m: &str| upgraded.get(&crate::vfs::normalize(m)).and_then(|x| x.clone());
+                        // ground under one plain material: it moves to the blend of its texture and the swatch
+                        if let Some(own) = lone.get(&crate::vfs::normalize(&p.material)).and_then(|x| x.clone()) {
+                            if own == *sw {
+                                paint_to.insert(pi, None);
+                                continue;
+                            }
+                            let q = pairs.iter().find(|q| (q.a == own && q.b == *sw && same_slot(q, true)) || (q.b == own && q.a == *sw && same_slot(q, false)));
+                            let Some(q) = q else {
+                                if !no_blend.contains(&(own.clone(), sw.clone())) {
+                                    keep_mat.entry(own.clone()).or_insert_with(|| p.material.clone());
+                                    make.insert((own, sw.clone()));
+                                } else {
+                                    paint_to.insert(pi, None);
+                                }
+                                continue;
+                            };
+                            let first = q.a == own;
+                            p.material = fresh(&q.mat).unwrap_or_else(|| q.mat.clone());
+                            p.alpha.iter_mut().for_each(|a| *a = if first { 0.0 } else { 255.0 });
+                            any = true;
+                        }
                         let planned = match crate::paint::plan_for(&pairs, &p.material, &p.alpha, sw, &ui.allow, &same_slot) {
                             crate::paint::Plan::Alpha(to) => match fresh(&p.material) {
                                 Some(mat) => crate::paint::Plan::Swap { mat, flip: false, to },
@@ -1088,6 +1122,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
     });
     {
         let mut st = world.resource_mut::<Stroke>();
+        st.lone = lone;
         st.paint_to = paint_to;
         st.allow = allow;
     }
@@ -1101,7 +1136,7 @@ pub fn dab(world: &mut World, under: usize, c: V3, dt: f64) {
         world.resource_mut::<UiState>().terrain.wheel_said = Some((format!("Здесь предел одного нажатия. Отпустите кнопку и нажмите снова, чтобы {more}"), Instant::now()));
     }
     for (keep, with) in make {
-        if let Err(e) = crate::paint::make_blend_from(world, &keep, None, &with, ui.swatch_mat.as_deref()) {
+        if let Err(e) = crate::paint::make_blend_from(world, &keep, keep_mat.get(&keep).map(String::as_str), &with, ui.swatch_mat.as_deref()) {
             world.resource_mut::<Stroke>().no_blend.insert((keep, with));
             note = Some(e);
         }

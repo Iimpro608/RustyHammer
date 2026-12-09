@@ -9628,6 +9628,25 @@
 "Показать убранные ({})": "Show removed ({0})",
 "Текстура убрана из каталога текстур: снова показать её там": "The texture was removed from the texture catalogue: show it there again",
 "Текстура пропадёт из каталога текстур на всех картах. Там, где она уже лежит, останется как есть. Файлы не удаляются": "The texture disappears from the texture catalogue on every map. Where it is already used, it stays as it is. No files are deleted",
-"наклейку и небо из сделанной текстуры не сделать: перетащите картинку в окно ещё раз": "a made texture can’t become a decal or a sky: drag the picture into the window again"
+"наклейку и небо из сделанной текстуры не сделать: перетащите картинку в окно ещё раз": "a made texture can’t become a decal or a sky: drag the picture into the window again",
+"Удалить «{}» совсем?": "Delete “{0}” for good?",
+"Файлы текстуры удалятся с этого компьютера. На этой и на других картах всё, где она лежит, станет фиолетово-чёрной шахматкой. Вернуть её будет нельзя.": "The texture’s files will be deleted from this computer. On this and other maps, everything that uses it turns into a purple-and-black checkerboard. It can’t be brought back.",
+"Она лежит на открытой карте — мест: {}. Они сразу станут шахматкой.": "It is used on the open map — places: {0}. They will turn into a checkerboard at once.",
+"Удалить совсем": "Delete for good",
+"Удалить совсем…": "Delete for good…",
+"Удалить текстуру совсем?": "Delete the texture for good?",
+"Файлы текстуры удалятся с компьютера. Там, где она лежит, станет фиолетово-чёрная шахматка": "The texture’s files will be deleted from the computer. Where it is used, a purple-and-black checkerboard appears",
+"Во время совместной работы текстуру не удалить: она уже у товарищей": "A texture can’t be deleted while working together: your teammates already have it",
+"Во время совместной работы текстуру не удалить: она уже у товарищей. Удалите её, когда карта будет только у вас": "A texture can’t be deleted while working together: your teammates already have it. Delete it when the map is yours alone",
+"Небо так не удаляется: оно сделано из шести картинок и стоит у всей карты": "A sky can’t be deleted this way: it is made of six pictures and belongs to the whole map",
+"удалить совсем можно только текстуру из «Моих текстур»": "only a texture from “My textures” can be deleted for good",
+"На эту текстуру опирается другая ваша текстура — сначала удалите ту": "Another of your textures is built on this one — delete that one first",
+"{}; часть файлов текстуры не вернулась на место и лежит в {}": "{0}; some of the texture’s files didn’t go back and are in {1}",
+"текстура не удалилась: {}": "the texture wasn’t deleted: {0}",
+"Текстура «{}» удалена. Там, где она лежала, теперь фиолетово-чёрная шахматка": "Texture “{0}” deleted. Where it was used, there is now a purple-and-black checkerboard",
+"некорректное имя материала": "invalid material name",
+"набор «Мои текстуры» не найден": "the “My textures” pack was not found",
+"набор «Мои текстуры» выключен": "the “My textures” pack is turned off",
+"это не материал из «Моих текстур»": "this is not a material from “My textures”"
 }
 }

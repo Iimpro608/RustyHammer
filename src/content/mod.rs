@@ -2395,6 +2395,7 @@ fn drive(world: &mut World, mut frame: Local<u64>, mut last_usage: Local<Option<
         s.needs = needs;
         s.needs_for = map_key;
     }
+    crate::paint::tidy_unused_blends(world);
     if let Some(p) = PICKED.lock().unwrap().take() {
         // the dialog may outlive the right to change the map: made a viewer meanwhile
         if !p.is_empty() && crate::collab::client::viewer(world) {

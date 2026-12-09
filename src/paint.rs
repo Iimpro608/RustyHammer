@@ -2111,6 +2111,94 @@ pub fn op(world: &mut World, r: &crate::disp_make::DispReq) -> crate::actions::A
     }
 }
 
+// ------------------------------------------------------------------------------------------ automatic blends
+
+/// A ground blend the painter wrote by itself: `<folder>/blend_…` whose text is exactly what [`blend_vmt_of`]
+/// writes. Hand-made blends and the ready grounds of «Новая карта» (`ground_*`) are not.
+pub fn is_auto_blend(material: &str, read_vmt: impl FnOnce(&str) -> Option<String>) -> bool {
+    let m = crate::vfs::normalize(material);
+    let m = m.trim_start_matches("materials/").trim_end_matches(".vmt");
+    let Some((dir, leaf)) = m.split_once('/') else { return false };
+    if dir.is_empty() || leaf.contains('/') || !leaf.starts_with("blend_") || is_pbr_mat(m) {
+        return false;
+    }
+    read_vmt(m).is_some_and(|t| parse_own_blend(&t, &format!("{m}_pbr")).is_some())
+}
+
+/// Files of automatic blends in the map's own folder that nothing of `doc` carries: each blend and its own
+/// `_pbr` companion. Flat normals, ready grounds and anything written by hand are never among them.
+fn unused_auto_blend_files(root: &Path, own_dir: &str, doc: &crate::doc::Doc) -> Vec<std::path::PathBuf> {
+    let dir = root.join("materials").join(own_dir);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return Vec::new() };
+    if !meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let mut used: std::collections::HashSet<String> = crate::content::refs(doc).materials.into_keys().collect();
+    used.extend(doc_ground_materials(doc).into_iter().map(|m| crate::vfs::normalize(&m)));
+    let mut out = Vec::new();
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort();
+    for p in files {
+        let plain = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
+        let (Some(stem), true) = (p.file_stem().map(|s| s.to_string_lossy().to_string()), plain && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vmt"))) else { continue };
+        let name = crate::vfs::normalize(&format!("{own_dir}/{stem}"));
+        if used.contains(&name) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        if !is_auto_blend(&name, |_| Some(text.clone())) {
+            continue;
+        }
+        let pbr = p.with_file_name(format!("{stem}_pbr.vmt"));
+        let pbr_plain = std::fs::symlink_metadata(&pbr).is_ok_and(|m| m.file_type().is_file());
+        if pbr_plain && std::fs::read_to_string(&pbr).is_ok_and(|t| is_own_pbr_blend_for(&format!("{name}_pbr"), &t, || Some(text.clone()))) {
+            out.push(pbr);
+        }
+        out.push(p);
+    }
+    out
+}
+
+/// Once per opened map, while its undo history is still empty: automatic blends of its own folder that it no longer
+/// carries are deleted. Not while working together, where the server holds the files.
+pub fn tidy_unused_blends(world: &mut World) {
+    static SEEN: Mutex<Option<(std::path::PathBuf, u64)>> = Mutex::new(None);
+    let Some(key) = world.get_resource::<crate::editor::Editor>().map(|e| (e.doc.path.clone(), e.doc.opened)) else { return };
+    {
+        let mut seen = SEEN.lock().unwrap();
+        if seen.as_ref() == Some(&key) {
+            return;
+        }
+        *seen = Some(key);
+    }
+    let fresh = world.get_resource::<crate::editor::History>().is_some_and(|h| h.undo.is_empty() && h.redo.is_empty());
+    if !fresh || crate::collab::client::shared() || crate::collab::client::active(world) {
+        return;
+    }
+    tidy_unused_blends_now(world);
+}
+
+fn tidy_unused_blends_now(world: &mut World) -> usize {
+    let Ok((root, own_dir)) = crate::groundsel::map_own_dir(world, "") else { return 0 };
+    let files = match world.get_resource::<crate::editor::Editor>() {
+        Some(ed) => unused_auto_blend_files(&root, &own_dir, &ed.doc),
+        None => return 0,
+    };
+    let gone = files.iter().filter(|p| std::fs::remove_file(p).is_ok()).count();
+    if gone > 0 {
+        crate::wlog!("краска: убрано неиспользуемых смесей земли: {gone} в {}", root.join("materials").join(&own_dir).display());
+        let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
+        if vfs.as_ref().and_then(|v| v.project_root()).is_some_and(|r| crate::content::same_path(&r, &root)) {
+            if world.contains_resource::<Palette>() {
+                crate::content::rescan(world);
+            } else if let Some(v) = vfs {
+                v.rescan_project();
+            }
+        }
+    }
+    gone
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3279,6 +3367,63 @@ mod tests {
             assert!(out.pbr.is_none());
             assert!(out.text.starts_with("\"WorldVertexTransition\"") && out.text.contains(&format!("\"$basetexture2\" \"{}\"", y.tex)), "{}", out.text);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod auto_blend_tests {
+    use super::*;
+
+    fn disp_on(id: u64, material: &str) -> String {
+        let b = crate::water::box_text(id, &[id + 1, id + 2, id + 3, id + 4, id + 5, id + 6], [0.0, 0.0, -64.0], [512.0, 512.0, 0.0], material, "\n");
+        crate::disp_make::with_disp_rows(&b, 0, 2, None).unwrap()
+    }
+
+    #[test]
+    fn unused_automatic_blends_go_and_used_hand_made_and_ready_grounds_stay() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_tidy_blends_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("content");
+        let own = root.join("materials/rh_demo");
+        std::fs::create_dir_all(&own).unwrap();
+        let w = |leaf: &str, text: &str| std::fs::write(own.join(format!("{leaf}.vmt")), text).unwrap();
+        let used = "blend_used_111111";
+        w(used, &blend_vmt("nature/grass", "grass", "mine/brick", "brick"));
+        let unused = "blend_unused_222222";
+        let la = BlendLayer::plain("nature/grass", "grass");
+        let mut lb = BlendLayer::plain("mine/brick", "brick");
+        lb.bump = Some("mine/brick_n".into());
+        lb.pbr_bump = Some("mine/brick_nh".into());
+        lb.mrao = Some("mine/brick_mrao".into());
+        let out = blend_vmt_of(&la, &lb, Some("rh_demo/flat_normal"), Some(&format!("rh_demo/{unused}_pbr")));
+        let pbr = out.pbr.clone().expect("a layer with MRAO gives a companion");
+        w(unused, &out.text);
+        w(&format!("{unused}_pbr"), &pbr);
+        let old = "blend_old_333333";
+        w(old, &blend_vmt("nature/grass", "grass", "nature/dirt", "dirt"));
+        // the same text by hand, one key more: not the painter's
+        let hand = "blend_hand_444444";
+        w(hand, &blend_vmt("nature/grass", "grass", "nature/dirt", "dirt").replace("}\r\n", "\t\"$detail\" \"x\"\r\n}\r\n"));
+        w("ground_sand", &blend_vmt("nature/sand", "sand", "nature/dirt", "dirt"));
+        std::fs::write(own.join("flat_normal.vtf"), b"flat").unwrap();
+
+        let vmf = format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}}}\n", disp_on(20, &format!("RH_DEMO/{}", used.to_ascii_uppercase())));
+        let doc = crate::doc::Doc::from_text(dir.join("demo.vmf"), vmf).unwrap();
+
+        assert!(is_auto_blend(&format!("rh_demo/{unused}"), |_| Some(out.text.clone())));
+        assert!(!is_auto_blend("rh_demo/ground_sand", |_| std::fs::read_to_string(own.join("ground_sand.vmt")).ok()));
+        assert!(!is_auto_blend(&format!("rh_demo/{hand}"), |_| std::fs::read_to_string(own.join(format!("{hand}.vmt"))).ok()));
+
+        let files = unused_auto_blend_files(&root, "rh_demo", &doc);
+        for p in &files {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!(!own.join(format!("{unused}.vmt")).exists() && !own.join(format!("{unused}_pbr.vmt")).exists() && !own.join(format!("{old}.vmt")).exists(), "{files:?}");
+        for stays in [format!("{used}.vmt"), format!("{hand}.vmt"), "ground_sand.vmt".into(), "flat_normal.vtf".into()] {
+            assert!(own.join(&stays).is_file(), "{stays} must stay");
+        }
+        assert!(unused_auto_blend_files(&root, "rh_demo", &doc).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

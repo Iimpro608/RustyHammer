@@ -1134,6 +1134,8 @@ pub struct FaceUi {
     vfs_ptr: usize,
     /// Own materials seen on the previous revision, so removing a project override evicts its cached local thumbnail.
     own_seen: HashSet<String>,
+    /// Ground blends the painter wrote by itself, read with `all`: never offered in the window.
+    auto_blends: HashSet<String>,
     /// Materials that answer each word of the query by meaning («кирпич» → brick/…), one bit per word; for
     /// (query, list length).
     meant: Option<((String, usize), HashMap<String, u64>)>,
@@ -1203,12 +1205,19 @@ impl FaceUi {
             self.thumb_used.retain(|n, _| thumbs.contains_key(n));
         }
         if self.all.is_empty() {
-            self.all = vfs
+            let read = |m: &str| vfs.read(&format!("materials/{m}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned());
+            let names: Vec<String> = vfs
                 .list("materials/")
                 .into_iter()
                 .filter_map(|p| p.strip_suffix(".vmt").map(|s| s.trim_start_matches("materials/").to_string()))
                 .filter(|n| n.starts_with("models/") || !NOT_BRUSH.iter().any(|x| n.starts_with(x)))
-                .filter(|n| !crate::content::import::is_pbr_part(n, |b| vfs.read(&format!("materials/{b}.vmt")).map(|d| String::from_utf8_lossy(&d).into_owned())))
+                .collect();
+            self.auto_blends = names.iter().filter(|n| crate::paint::is_auto_blend(n, read)).map(|n| crate::vfs::normalize(n)).collect();
+            let auto = &self.auto_blends;
+            self.all = names
+                .into_iter()
+                .filter(|n| !auto.contains(&crate::vfs::normalize(n)))
+                .filter(|n| !crate::content::import::is_pbr_part(n, read))
                 .collect();
             self.own_seen = self
                 .all
@@ -1918,6 +1927,7 @@ fn build_browser_list(
         let r = format!("materials/{n}.vmt");
         shows(n)
             && vfs.exists(&r)
+            && !f.auto_blends.contains(&crate::vfs::normalize(n))
             && (show_archived || !is_archived_mine(vfs, mine, n))
             && (for_model || !n.starts_with("models/"))
             && words.iter().enumerate().all(|(k, w)| {
@@ -2722,6 +2732,31 @@ mod tests {
         assert!(list.iter().any(|n| n == "own/hand"), "{list:?}");
         assert!(list.iter().any(|n| n == "own/hand_pbr"), "hand-written _pbr must stay visible: {list:?}");
         assert!(list.iter().any(|n| n == "own/tuned_pbr"), "hand-tuned allowed-keys _pbr must stay visible: {list:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browser_never_offers_blends_the_painter_wrote_but_keeps_hand_made_and_ready_grounds() {
+        let dir = std::env::temp_dir().join(format!("wf_faces_auto_blend_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = dir.join("materials/rh_demo");
+        std::fs::create_dir_all(&own).unwrap();
+        let auto = crate::paint::blend_vmt("nature/grass", "grass", "nature/dirt", "dirt");
+        std::fs::write(own.join("blend_auto_111111.vmt"), &auto).unwrap();
+        std::fs::write(own.join("blend_hand.vmt"), auto.replace("}\r\n", "\t\"$detail\" \"x\"\r\n}\r\n")).unwrap();
+        std::fs::write(own.join("ground_sand.vmt"), crate::paint::blend_vmt("nature/sand", "sand", "nature/dirt", "dirt")).unwrap();
+        let vfs = Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+        let mut f = FaceUi::default();
+        let list = f.list(&vfs).to_vec();
+        assert!(!list.iter().any(|n| n == "rh_demo/blend_auto_111111"), "{list:?}");
+        assert!(list.iter().any(|n| n == "rh_demo/blend_hand") && list.iter().any(|n| n == "rh_demo/ground_sand"), "{list:?}");
+        let mine = crate::content::library::MineCatalog::default();
+        for show in MatShow::ALL {
+            f.show = show;
+            let v = FaceView { map_mats: vec!["rh_demo/blend_auto_111111".into(), "rh_demo/ground_sand".into()], ..Default::default() };
+            let l = build_browser_list(&mut f, &v, &vfs, &mine, false);
+            assert!(!l.list.iter().any(|n| n == "rh_demo/blend_auto_111111"), "{show:?}: {:?}", l.list);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

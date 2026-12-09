@@ -293,6 +293,142 @@ pub fn set_mine_archived(material: &str, archived: bool) -> Result<bool, String>
     Ok(changed)
 }
 
+/// Every folder from `home` down to `rel` is a plain folder, not a link or junction.
+fn plain_dir(home: &Path, rel: &str) -> bool {
+    let mut cur = home.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let std::path::Component::Normal(part) = comp else { return false };
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_dir() && !is_link_or_junction(&cur) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Files of the authored «Мои текстуры» material `key` that go when it is deleted for good: its material, the part
+/// textures named after it, our own DX12 companion, the pictures it was made from. Part names that are materials
+/// of their own, a hand-written companion and anything another material of the pack names stay. Err when another
+/// material of the pack is built on this one.
+fn mine_delete_plan(home: &Path, key: &str) -> Result<Vec<String>, String> {
+    use super::import;
+    let vmt_rel = format!("materials/{key}.vmt");
+    let mut mat_files = vec![vmt_rel.clone()];
+    let pbr_rel = format!("materials/{key}_pbr.vmt");
+    if std::fs::read_to_string(home.join(&pbr_rel)).is_ok_and(|t| import::is_own_pbr_vmt_for(key, &t)) {
+        mat_files.push(pbr_rel);
+    }
+    for suf in std::iter::once("").chain(import::PART_SUFFIXES.iter().copied().filter(|s| *s != "_pbr")) {
+        let part = format!("{key}{suf}");
+        let rel = format!("materials/{part}.vtf");
+        let own_material = !suf.is_empty() && home.join(format!("materials/{part}.vmt")).exists();
+        if !own_material && home.join(&rel).is_file() {
+            mat_files.push(rel);
+        }
+    }
+    let entry = super::Entry { rel: vmt_rel.clone(), kind: super::Kind::Material, files: mat_files.clone(), bytes: 0, name: key.to_string(), title: None };
+    let keep = super::keep_on_remove(home, &[], &[], &entry);
+    if keep.contains(&vmt_rel) {
+        return Err("На эту текстуру опирается другая ваша текстура — сначала удалите ту".into());
+    }
+    let mut out: Vec<String> = mat_files.into_iter().filter(|f| !keep.contains(f) && !is_link_or_junction(&home.join(f))).collect();
+
+    let push_files_in = |dir_rel: &str, stem: Option<&str>, out: &mut Vec<String>| {
+        if !plain_dir(home, dir_rel) {
+            return;
+        }
+        let mut found: Vec<String> = std::fs::read_dir(home.join(dir_rel))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && !is_link_or_junction(p))
+            .filter(|p| stem.is_none_or(|s| p.file_stem().is_some_and(|x| x.to_string_lossy() == s)))
+            .filter_map(|p| p.file_name().map(|n| format!("{dir_rel}/{}", n.to_string_lossy())))
+            .collect();
+        found.sort();
+        out.extend(found);
+    };
+    let second = format!("{key}_b");
+    let pictures = std::iter::once(key).chain((!home.join(format!("materials/{second}.vmt")).exists()).then_some(second.as_str()));
+    for m in pictures {
+        let rel = format!("{}/{m}", import::SOURCES);
+        let (dir, stem) = rel.rsplit_once('/').unwrap_or((import::SOURCES, m));
+        push_files_in(dir, Some(stem), &mut out);
+    }
+    push_files_in(&import::frames_rel(key), None, &mut out);
+    push_files_in(&import::set_rel(key), None, &mut out);
+    Ok(out)
+}
+
+/// Deletes one authored material of «Мои текстуры» for good (see [`mine_delete_plan`]) and its note in pack.json.
+/// The files step aside first and come back if any of them will not go. Returns the paths deleted.
+pub fn delete_mine(material: &str) -> Result<Vec<String>, String> {
+    let key = mine_material_key(material).ok_or("некорректное имя материала")?;
+    if key.starts_with("skybox/") {
+        return Err("Небо так не удаляется: оно сделано из шести картинок и стоит у всей карты".into());
+    }
+    let p = get(MINE).ok_or("набор «Мои текстуры» не найден")?;
+    if !p.m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let _lock = lock_now(&p.dir)?;
+    let mut m = current(&p)?;
+    if !m.on {
+        return Err("набор «Мои текстуры» выключен".into());
+    }
+    let vmt = p.dir.join(format!("materials/{key}.vmt"));
+    let authored = m.textures.keys().any(|k| mine_material_key(k).as_deref() == Some(key.as_str()));
+    if !vmt.is_file() || is_link_or_junction(&vmt) || !authored {
+        return Err("это не материал из «Моих текстур»".into());
+    }
+    let plan = mine_delete_plan(&p.dir, &key)?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let aside_root = p.dir.join(".delete");
+    let aside = aside_root.join(format!("{}-{nanos}", std::process::id()));
+    let mut moved: Vec<&String> = Vec::new();
+    let mut step = || -> Result<(), String> {
+        for rel in &plan {
+            let from = p.dir.join(rel);
+            let to = aside.join(rel);
+            if let Some(d) = to.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            std::fs::rename(&from, &to).map_err(|e| format!("{}: {e}", from.display()))?;
+            moved.push(rel);
+        }
+        Ok(())
+    };
+    if let Err(e) = step() {
+        let stuck: Vec<&&String> = moved.iter().filter(|rel| std::fs::rename(aside.join(rel), p.dir.join(rel)).is_err()).collect();
+        if !stuck.is_empty() {
+            return Err(format!("{}; часть файлов текстуры не вернулась на место и лежит в {}", e, aside.display()));
+        }
+        let _ = std::fs::remove_dir_all(&aside);
+        let _ = std::fs::remove_dir(&aside_root);
+        return Err(format!("текстура не удалилась: {}", e));
+    }
+    m.textures.retain(|k, _| mine_material_key(k).as_deref() != Some(key.as_str()));
+    m.archived.retain(|k| mine_material_key(k).as_deref() != Some(key.as_str()));
+    m.changed = now();
+    count_into(&mut m, &files_of(&p.dir));
+    let saved = save_manifest(&p.dir, &m);
+    let _ = std::fs::remove_dir_all(&aside);
+    let _ = std::fs::remove_dir(&aside_root);
+    for d in [super::import::frames_rel(&key), super::import::set_rel(&key)] {
+        if plain_dir(&p.dir, &d) {
+            let _ = std::fs::remove_dir(p.dir.join(d));
+        }
+    }
+    reload();
+    // the files are gone either way: a note left in pack.json names nothing and is skipped by the catalogue
+    if let Err(e) = saved {
+        crate::wlog!("наборы: {e}");
+    }
+    Ok(plan)
+}
+
 fn save_manifest(dir: &Path, m: &Manifest) -> Result<(), String> {
     let t = serde_json::to_string_pretty(m).map_err(|e| e.to_string())? + "\n";
     // whole or not at all: a reader never meets half a file
@@ -1977,6 +2113,70 @@ mod tests {
         assert!(mine_catalog().archived.contains(&id1));
         note_held(&mine.dir, &id1, TexNote { title: "Кирпич".into(), ..Default::default() }).unwrap();
         assert!(!mine_catalog().archived.contains(&id1));
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn delete_mine_takes_its_files_and_note_and_leaves_shared_handwritten_and_other_textures() {
+        let d = tmp("mine_delete");
+        let lib = d.join("lib");
+        let _guard = hold_root(lib.clone());
+        let (mine, folder) = ensure_mine().unwrap();
+        let a = format!("{folder}/kamen");
+        let b = format!("{folder}/derevo");
+        let c = format!("{folder}/patched");
+        let w = |rel: String, bytes: &[u8]| write_file(&mine.dir, &rel, bytes).unwrap();
+        w(format!("materials/{a}.vmt"), format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{a}\"\r\n\t\"$bumpmap\" \"{a}_normal\"\r\n\t\">=DX120\"\r\n\t{{\r\n\t\t\"$fallbackmaterial\" \"{a}_pbr\"\r\n\t}}\r\n}}\r\n").as_bytes());
+        w(format!("materials/{a}.vtf"), b"a");
+        w(format!("materials/{a}_normal.vtf"), b"a_nor");
+        w(format!("materials/{a}_mrao.vtf"), b"a_mrao");
+        w(format!("materials/{a}_b.vtf"), b"a_b");
+        w(format!("materials/{a}_pbr.vmt"), b"\"PBR_Brush\"\r\n{\r\n\t\"$basetexture\" \"by/hand\"\r\n}\r\n");
+        w(format!("sources/{a}.png"), b"pic");
+        w(format!("sources/{a}.jpg"), b"old pic");
+        w(format!("sources/{a}_b.png"), b"pic b");
+        w(format!("sources/{a}.frames/001.png"), b"f1");
+        w(format!("sources/{a}.set/normal.png"), b"n");
+        w(format!("sources/{a}.set/slots.txt"), b"normal\n");
+        // another texture of the pack takes kamen_mrao as its second picture
+        w(format!("materials/{b}.vmt"), format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{b}\"\r\n\t\"$basetexture2\" \"{a}_mrao\"\r\n}}\r\n").as_bytes());
+        w(format!("materials/{b}.vtf"), b"b");
+        w(format!("sources/{b}.png"), b"pic of b");
+        set_texture(MINE, &a, TexNote { title: "Камень".into(), ..Default::default() }).unwrap();
+        set_texture(MINE, &b, TexNote { title: "Дерево".into(), ..Default::default() }).unwrap();
+        assert!(set_mine_archived(&a, true).unwrap());
+
+        assert!(delete_mine("skybox/mytex_x_nebo").is_err());
+        assert!(delete_mine("../evil").is_err());
+        assert!(delete_mine(&format!("{folder}/nothing")).is_err());
+
+        let removed = delete_mine(&a).unwrap();
+        for gone in [format!("materials/{a}.vmt"), format!("materials/{a}.vtf"), format!("materials/{a}_normal.vtf"), format!("materials/{a}_b.vtf"), format!("sources/{a}.png"), format!("sources/{a}.jpg"), format!("sources/{a}_b.png"), format!("sources/{a}.frames/001.png"), format!("sources/{a}.set/normal.png"), format!("sources/{a}.set/slots.txt")] {
+            assert!(!mine.dir.join(&gone).exists(), "{gone} stays");
+            assert!(removed.contains(&gone), "{gone} not reported: {removed:?}");
+        }
+        assert!(!mine.dir.join(format!("sources/{a}.frames")).exists() && !mine.dir.join(format!("sources/{a}.set")).exists());
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{a}_mrao.vtf"))).unwrap(), b"a_mrao", "named by another texture");
+        assert!(mine.dir.join(format!("materials/{a}_pbr.vmt")).is_file(), "a hand-written companion is not ours to delete");
+        assert_eq!(std::fs::read(mine.dir.join(format!("materials/{b}.vtf"))).unwrap(), b"b");
+        assert_eq!(std::fs::read(mine.dir.join(format!("sources/{b}.png"))).unwrap(), b"pic of b");
+        assert!(mine.dir.join(format!("materials/{b}.vmt")).is_file());
+        assert!(!mine.dir.join(".delete").exists());
+
+        reload();
+        let p = get(MINE).unwrap();
+        assert!(!p.m.textures.contains_key(&a) && p.m.textures.contains_key(&b));
+        assert!(p.m.archived.is_empty());
+        let cat = mine_catalog();
+        assert!(!cat.authored.contains(&a) && cat.authored.contains(&b));
+        assert!(delete_mine(&a).is_err(), "gone already");
+
+        // a texture another one is built on stays whole
+        w(format!("materials/{c}.vmt"), format!("\"patch\"\r\n{{\r\n\t\"include\" \"materials/{b}.vmt\"\r\n\t\"insert\"\r\n\t{{\r\n\t\t\"$surfaceprop\" \"wood\"\r\n\t}}\r\n}}\r\n").as_bytes());
+        assert!(delete_mine(&b).is_err());
+        assert!(mine.dir.join(format!("materials/{b}.vmt")).is_file() && mine.dir.join(format!("materials/{b}.vtf")).is_file());
 
         drop(_guard);
         let _ = std::fs::remove_dir_all(&d);

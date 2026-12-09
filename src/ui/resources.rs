@@ -813,6 +813,32 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             });
             return;
         }
+        let delete_id = egui::Id::new(("card_delete_ask", card.id));
+        let together = crate::collab::client::shared();
+        let deleting = !together && own.is_some() && ui.ctx().data(|d| d.get_temp::<bool>(delete_id).unwrap_or(false));
+        if let (true, Some((m, _))) = (deleting, own) {
+            ui.label(egui::RichText::new(format!("Удалить «{}» совсем?", edit.title.trim())).strong());
+            ui.add(egui::Label::new(theme::dim(content::DELETE_MINE_WARNING)).wrap());
+            if let Some(n) = content::things_with(m).filter(|n| *n > 0) {
+                let w = ui.label(egui::RichText::new(format!("Она лежит на открытой карте — мест: {}. Они сразу станут шахматкой.", n)).color(theme::WARN));
+                theme::mark(ui.ctx(), "card:delete:used", w.rect);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let b = ui.add(egui::Button::new(egui::RichText::new("Удалить совсем").size(15.0).color(theme::ERROR)).min_size(vec2(140.0, 36.0)));
+                theme::mark(ui.ctx(), "card:delete:yes", b.rect);
+                if b.clicked() {
+                    push(&mut actions, json!({"cmd": "assets", "op": "delete_mine", "material": m}));
+                    ui.ctx().data_mut(|d| d.remove::<bool>(delete_id));
+                }
+                let b = ui.add(egui::Button::new(egui::RichText::new("Не удалять").size(15.0)).min_size(vec2(100.0, 36.0)));
+                theme::mark(ui.ctx(), "card:delete:no", b.rect);
+                if b.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ui.ctx().data_mut(|d| d.remove::<bool>(delete_id));
+                }
+            });
+            return;
+        }
         ui.horizontal(|ui| {
             let ready = !edit.title.trim().is_empty();
             let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new(if card.editing.is_some() { "Сохранить" } else { "Создать" }).size(16.0)).min_size(vec2(140.0, 36.0)));
@@ -826,6 +852,14 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
             }
             if let Some((m, (_, archived))) = own {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let b = ui
+                        .add_enabled(!together, egui::Button::new(egui::RichText::new("Удалить совсем…").color(theme::ERROR)))
+                        .on_hover_text("Файлы текстуры удалятся с компьютера. Там, где она лежит, станет фиолетово-чёрная шахматка")
+                        .on_disabled_hover_text("Во время совместной работы текстуру не удалить: она уже у товарищей");
+                    theme::mark(ui.ctx(), "card:delete", b.rect);
+                    if b.clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(delete_id, true));
+                    }
                     if archived {
                         let b = ui.add(egui::Button::new("Вернуть в каталог")).on_hover_text("Текстура убрана из каталога текстур: снова показать её там");
                         theme::mark(ui.ctx(), "card:restore", b.rect);

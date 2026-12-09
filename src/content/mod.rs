@@ -360,6 +360,8 @@ pub struct Usage {
     pub pack_files: BTreeMap<String, BTreeSet<String>>,
     /// Switched-off packs that hold files the map misses: folder name, name, things.
     pub off: Vec<(String, String, Vec<u64>)>,
+    /// Material the map names → how many things carry it.
+    pub things: BTreeMap<String, usize>,
     pub key: Option<(u64, u64, u64)>,
 }
 
@@ -814,6 +816,7 @@ pub fn usage(vfs: &Vfs, r: &Refs, entries: &[Entry]) -> Usage {
         deps(&format!("sound/{s}"), BTreeSet::new(), ids, &mut u);
     }
     u.packs = by_pack.into_iter().map(|(id, (name, ids))| (id, name, ids.into_iter().collect())).collect();
+    u.things = r.materials.iter().map(|(m, ids)| (m.clone(), ids.len().max(1))).collect();
     let mut off: BTreeMap<String, (String, BTreeSet<u64>)> = BTreeMap::new();
     for m in &u.missing {
         let rel = match m.kind {
@@ -861,6 +864,16 @@ pub fn workshop_report() -> workshop::Report {
 /// Keeps the counts fresh while a window that shows them is open.
 pub fn watch() {
     shared().watched = Some(Instant::now());
+}
+
+/// What «Удалить совсем» of an own texture does, said in its confirmation wherever it is asked.
+pub const DELETE_MINE_WARNING: &str = "Файлы текстуры удалятся с этого компьютера. На этой и на других картах всё, где она лежит, станет фиолетово-чёрной шахматкой. Вернуть её будет нельзя.";
+
+/// How many things of the open map carry `material`, as last counted; asking keeps the count fresh.
+pub fn things_with(material: &str) -> Option<usize> {
+    watch();
+    let s = shared();
+    s.usage.key.map(|_| s.usage.things.get(&normalize(material)).copied().unwrap_or(0))
 }
 
 fn path_key(p: &Path) -> String {
@@ -1309,6 +1322,64 @@ fn copy_stock(world: &mut World, material: &str) -> Result<Value, String> {
         id
     };
     Ok(json!({"card": id, "copy_of": m}))
+}
+
+/// «Удалить совсем» of an own texture: its files leave «Мои текстуры», the map keeps naming it and shows the
+/// missing look. Nothing goes into the undo history: the map is not changed and the files do not come back.
+fn delete_mine(world: &mut World, material: &str) -> Result<Value, String> {
+    let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone()).ok_or("Сначала откройте карту")?;
+    let m = library::mine_material_key(material).ok_or("некорректное имя материала")?;
+    // the server keeps every file it was sent: teammates would go on seeing it and the map would get it back
+    if crate::collab::client::shared() {
+        return Err("Во время совместной работы текстуру не удалить: она уже у товарищей. Удалите её, когда карта будет только у вас".into());
+    }
+    if m.starts_with("skybox/") {
+        return Err("Небо так не удаляется: оно сделано из шести картинок и стоит у всей карты".into());
+    }
+    let rel = format!("materials/{m}.vmt");
+    if vfs.library_pack(&rel).as_ref().map(|(id, _)| id.as_str()) != Some(library::MINE) {
+        return Err("удалить совсем можно только текстуру из «Моих текстур»".into());
+    }
+    if MAKING.lock().unwrap().contains(&m) {
+        return Err("Эта текстура ещё делается".into());
+    }
+    let title = library::note_of(&m).map(|n| n.title).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| m.rsplit('/').next().unwrap_or(&m).to_string());
+    let removed = library::delete_mine(&m)?;
+    shared().cards.retain(|c| c.editing.as_deref() != Some(m.as_str()));
+    remount(world);
+    let vtfs: Vec<String> = removed.iter().filter(|f| f.ends_with(".vtf")).cloned().collect();
+    if let Some(mut lib) = world.get_resource_mut::<crate::assets::Lib>() {
+        lib.invalidate_tex_files(&vtfs);
+    }
+    let still_in_vfs = vfs.exists(&rel);
+    if still_in_vfs {
+        redraw_material(world, &m);
+    } else {
+        draw_missing(world, &m);
+    }
+    crate::faces::on_material_removed(world, &m, still_in_vfs);
+    refresh_usage(world, true);
+    if let Some(mut a) = world.get_resource_mut::<Actions>() {
+        a.last_ui = Some(format!("Текстура «{}» удалена. Там, где она лежала, теперь фиолетово-чёрная шахматка", title));
+    }
+    Ok(json!({"material": m, "removed": removed}))
+}
+
+/// The cached look of a material whose files are gone, made again in place: blocks, stickers and model parts that
+/// hold it show the missing checker at once, as after the map is opened again.
+fn draw_missing(world: &mut World, m: &str) {
+    if !world.get_resource::<crate::assets::Lib>().is_some_and(|l| l.has_material(m)) {
+        return;
+    }
+    crate::brushes::forget_material(world, m);
+    world.resource_scope(|world, mut lib: Mut<crate::assets::Lib>| {
+        world.resource_scope(|world, mut images: Mut<Assets<Image>>| {
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                let mut mats = world.resource_mut::<Assets<crate::render::WfMaterial>>();
+                lib.reload_one(m, &mut images, &mut meshes, &mut mats);
+            });
+        });
+    });
 }
 
 /// The view draws a texture made again: its pictures are read anew, the faces that show it take the new look.
@@ -2553,6 +2624,8 @@ pub enum AssetsReq {
         material: String,
         archived: bool,
     },
+    /// Deletes a personal «Мои текстуры» material and its files for good; whatever carries it shows the missing look.
+    DeleteMine { material: String },
     /// Explorer at the folder or at one resource.
     Reveal {
         #[serde(default)]
@@ -2831,6 +2904,7 @@ pub fn execute(world: &mut World, req: AssetsReq) -> Result<Value, String> {
             }
             Ok(json!({"material": m, "archived": archived, "changed": changed}))
         }
+        AssetsReq::DeleteMine { material } => delete_mine(world, &material),
         AssetsReq::Reveal { rel } => {
             let root = shared().root.clone().ok_or("нет папки ресурсов")?;
             std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -3885,6 +3959,8 @@ mod tests {
         assert!(matches!(r2, AssetsReq::Remove { ref rel, root: Some(ref p) } if rel == "materials/own/a.vmt" && p == Path::new("proj/content")));
         let a: AssetsReq = serde_json::from_str(r#"{"op":"archive_mine","material":"mytex_1/wall","archived":true}"#).unwrap();
         assert!(matches!(a, AssetsReq::ArchiveMine { ref material, archived: true } if material == "mytex_1/wall"));
+        let d: AssetsReq = serde_json::from_str(r#"{"op":"delete_mine","material":"mytex_1/wall"}"#).unwrap();
+        assert!(matches!(d, AssetsReq::DeleteMine { ref material } if material == "mytex_1/wall"));
         assert!(crate::collab::client::unshared_action(&crate::actions::Action::Assets(r1)).is_none());
         assert!(crate::collab::client::unshared_action(&crate::actions::Action::Assets(a)).is_none());
     }

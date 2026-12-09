@@ -779,7 +779,7 @@ pub(crate) fn on_material_removed(world: &mut World, material: &str, still_in_vf
     if let Some(mut f) = world.get_resource_mut::<FaceUi>() {
         f.thumbs.remove(&m);
         f.all.clear();
-        if matches!(&f.pending_action, Some(PendingMatAction::RemoveProject { material, .. } | PendingMatAction::ArchiveMine { material, .. }) if *material == m) {
+        if matches!(&f.pending_action, Some(PendingMatAction::RemoveProject { material, .. } | PendingMatAction::ArchiveMine { material, .. } | PendingMatAction::DeleteMine { material, .. }) if *material == m) {
             f.pending_action = None;
         }
         if !still_in_vfs {
@@ -1067,6 +1067,12 @@ enum PendingMatAction {
         vfs_ptr: usize,
         pick_ctx: PickContext,
     },
+    DeleteMine {
+        material: String,
+        title: String,
+        vfs_ptr: usize,
+        pick_ctx: PickContext,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1145,6 +1151,7 @@ impl FaceUi {
         match &self.pending_action {
             Some(PendingMatAction::ArchiveMine { .. }) => Some("archive_mine"),
             Some(PendingMatAction::RemoveProject { .. }) => Some("remove_project"),
+            Some(PendingMatAction::DeleteMine { .. }) => Some("delete_mine"),
             None => None,
         }
     }
@@ -1630,6 +1637,11 @@ fn pending_valid(
                 && proj.root.as_deref().is_some_and(|r| crate::content::same_path(r, root))
                 && matches!(tile_action(material, vfs, f.bare, viewer, mine, proj), Some(TileAction::RemoveProject { rel: cur_rel, used: 0 }) if cur_rel == *rel)
         }
+        PendingMatAction::DeleteMine { material, vfs_ptr, pick_ctx, .. } => {
+            *vfs_ptr == cur_vfs
+                && *pick_ctx == cur_ctx
+                && matches!(tile_action(material, vfs, f.bare, viewer, mine, proj), Some(TileAction::ArchiveMine | TileAction::RestoreMine))
+        }
     }
 }
 
@@ -2106,6 +2118,37 @@ fn confirm_mat_action(
                     }
                 });
             }
+            PendingMatAction::DeleteMine { material, title, .. } => {
+                ui.label(egui::RichText::new("Удалить текстуру совсем?").strong().size(16.0));
+                ui.add_space(4.0);
+                let shown = if title.eq_ignore_ascii_case(material) {
+                    format!("«{material}»")
+                } else {
+                    format!("«{title}» ({material})")
+                };
+                ui.label(shown);
+                ui.add(egui::Label::new(theme::dim(crate::content::DELETE_MINE_WARNING)).wrap());
+                if let Some(n) = crate::content::things_with(material).filter(|n| *n > 0) {
+                    let w = ui.label(egui::RichText::new(format!("Она лежит на открытой карте — мест: {}. Они сразу станут шахматкой.", n)).color(theme::WARN));
+                    theme::mark(ui.ctx(), "mat:delete:used", w.rect);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let yes = ui.button(egui::RichText::new("Удалить совсем").color(theme::ERROR));
+                    theme::mark(ui.ctx(), "mat:delete:yes", yes.rect);
+                    if yes.clicked() {
+                        if pending_valid(&pending, f, v, vfs, viewer, mine, proj) {
+                            actions.push(Action::Assets(crate::content::AssetsReq::DeleteMine { material: material.clone() }));
+                        }
+                        done = true;
+                    }
+                    let no = ui.button("Отмена");
+                    theme::mark(ui.ctx(), "mat:delete:no", no.rect);
+                    if no.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        done = true;
+                    }
+                });
+            }
         }
     });
     if done {
@@ -2422,32 +2465,50 @@ fn tile_menu(
                 ui.close();
             }
         }
-        Some(TileAction::RemoveProject { rel, used }) => {
-            if *used > 0 {
-                let b = ui.add_enabled(false, egui::Button::new("Удалить материал")).on_disabled_hover_text("Материал используется на карте — сначала уберите его оттуда");
-                theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
-                let w = ui.label(egui::RichText::new("Используется на карте — сначала уберите со всех граней и моделей").size(12.0).color(theme::WARN));
-                theme::mark(ui.ctx(), "mat:menu:remove_used", w.rect);
-            } else {
-                let b = ui.button("Удалить материал");
-                theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
-                if b.clicked() {
-                    if let Some(root) = proj.root.clone() {
-                        let pick_ctx = PickContext::now(f, v);
-                        f.pending_action = Some(PendingMatAction::RemoveProject {
-                            material: name.to_string(),
-                            rel: rel.clone(),
-                            title: title.to_string(),
-                            root,
-                            vfs_ptr: Arc::as_ptr(vfs) as usize,
-                            pick_ctx,
-                        });
-                    }
-                    ui.close();
+        _ => {}
+    }
+    if matches!(act, Some(TileAction::ArchiveMine | TileAction::RestoreMine)) {
+        let together = crate::collab::client::shared();
+        let b = ui
+            .add_enabled(!together, egui::Button::new(egui::RichText::new("Удалить совсем…").color(theme::ERROR)))
+            .on_hover_text("Файлы текстуры удалятся с компьютера. Там, где она лежит, станет фиолетово-чёрная шахматка")
+            .on_disabled_hover_text("Во время совместной работы текстуру не удалить: она уже у товарищей");
+        theme::mark(ui.ctx(), "mat:menu:delete", b.rect);
+        if b.clicked() {
+            let pick_ctx = PickContext::now(f, v);
+            f.pending_action = Some(PendingMatAction::DeleteMine {
+                material: name.to_string(),
+                title: title.to_string(),
+                vfs_ptr: Arc::as_ptr(vfs) as usize,
+                pick_ctx,
+            });
+            ui.close();
+        }
+    }
+    if let Some(TileAction::RemoveProject { rel, used }) = act {
+        if *used > 0 {
+            let b = ui.add_enabled(false, egui::Button::new("Удалить материал")).on_disabled_hover_text("Материал используется на карте — сначала уберите его оттуда");
+            theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
+            let w = ui.label(egui::RichText::new("Используется на карте — сначала уберите со всех граней и моделей").size(12.0).color(theme::WARN));
+            theme::mark(ui.ctx(), "mat:menu:remove_used", w.rect);
+        } else {
+            let b = ui.button("Удалить материал");
+            theme::mark(ui.ctx(), "mat:menu:remove", b.rect);
+            if b.clicked() {
+                if let Some(root) = proj.root.clone() {
+                    let pick_ctx = PickContext::now(f, v);
+                    f.pending_action = Some(PendingMatAction::RemoveProject {
+                        material: name.to_string(),
+                        rel: rel.clone(),
+                        title: title.to_string(),
+                        root,
+                        vfs_ptr: Arc::as_ptr(vfs) as usize,
+                        pick_ctx,
+                    });
                 }
+                ui.close();
             }
         }
-        None => {}
     }
     let b = ui.button("Скопировать название");
     theme::mark(ui.ctx(), "mat:menu:copy_name", b.rect);

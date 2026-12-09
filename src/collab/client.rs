@@ -845,7 +845,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
                 // own textures: made, changed, painted or taken out of the map's folder
                 A::Import { .. } | A::Card { .. } | A::Create { .. } | A::EditOwn { .. } | A::CopyStock { .. } | A::PastePicture { .. } |
                 // «Окна» makes its pictures in «Мои текстуры» on first use; the workshop switch is a key of the map
-                A::PickPicture | A::Pick | A::PickResult { .. } | A::Remove { .. } | A::ArchiveMine { .. } | A::Windows { .. } | A::PackWorkshop { .. } => true,
+                A::PickPicture | A::Pick | A::PickResult { .. } | A::Remove { .. } | A::ArchiveMine { .. } | A::DeleteMine { .. } | A::Windows { .. } | A::PackWorkshop { .. } => true,
                 A::State | A::Shared | A::Packs | A::PacksWindow { .. } | A::PackAdd { .. } | A::PackPick { .. } | A::PackOn { .. } |
                 A::PackRename { .. } | A::PackRemove { .. } | A::PackExport { .. } | A::PackReveal { .. } | A::ShareMap { .. } |
                 A::ShareResult { .. } | A::Receive { .. } | A::PackRoot { .. } | A::Cancel { .. } | A::Reveal { .. } => false,
@@ -4167,7 +4167,7 @@ mod tests {
         for g in [G::Mirrors, G::Screens, G::CameraLook { camera: 3 }, G::ScreenSelect { brush: 2 }] {
             assert!(!viewer_action(&w, &Action::Game(g.clone())), "{g:?}");
         }
-        for a in [A::Import { paths: vec![] }, A::Create { id: None }, A::EditOwn { material: "m".into() }, A::CopyStock { material: "m".into() }, A::Remove { rel: "r".into(), root: None }, A::ArchiveMine { material: "m".into(), archived: true }, A::Windows { take: false }, A::PackWorkshop { on: true }] {
+        for a in [A::Import { paths: vec![] }, A::Create { id: None }, A::EditOwn { material: "m".into() }, A::CopyStock { material: "m".into() }, A::Remove { rel: "r".into(), root: None }, A::ArchiveMine { material: "m".into(), archived: true }, A::DeleteMine { material: "m".into() }, A::Windows { take: false }, A::PackWorkshop { on: true }] {
             assert!(viewer_action(&w, &Action::Assets(a.clone())), "{a:?}");
         }
         for a in [A::State, A::Packs, A::Reveal { rel: None }] {

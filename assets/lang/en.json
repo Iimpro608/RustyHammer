@@ -9594,6 +9594,18 @@
 "Можно перетащить сюда вторую картинку": "You can drag a second picture here",
 "Не смешивать": "Don’t blend",
 "она в «Мои текстуры»: на карте красьте ею землю кистью «Краска» → «Другая…»": "it’s in “My textures”: on a map, paint the ground with it via the “Paint” brush → “Other…”",
-"она в палитре кисти «Краска» у земли — красьте": "it’s in the ground’s “Paint” brush palette — go ahead and paint"
+"она в палитре кисти «Краска» у земли — красьте": "it’s in the ground’s “Paint” brush palette — go ahead and paint",
+"Размер рисунка земли…": "Ground picture size…",
+"Размер рисунка земли": "Ground picture size",
+"Размер рисунка": "Picture size",
+"Насколько крупно лежит рисунок материала на выбранной земле. ×2 — вдвое крупнее обычного": "How large the material's picture lies on the selected ground. ×2 is twice the usual size",
+"разный": "mixed",
+"мелко@рисунок": "small",
+"обычно@рисунок": "usual",
+"крупно@рисунок": "large",
+"очень крупно@рисунок": "very large",
+"Рисунок уже такого размера: ничего не изменилось": "The picture is already this size: nothing changed",
+"Размер рисунка {}: {}": "Picture size {0}: {1}",
+"размер рисунка: нужно число больше нуля": "picture size: a number above zero is needed"
 }
 }

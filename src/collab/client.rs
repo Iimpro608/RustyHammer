@@ -760,7 +760,7 @@ pub fn viewer_cmd(world: &World, c: crate::cmds::Cmd) -> bool {
         ToolMove | ToolRotate | ToolPlace | ToolLight | ToolThing | ToolScatter | ToolFoliage | ToolErase | ToolFaces | ToolTerrain |
         ToolBuild | ToolBlock | ToolVertex | ToolClip | ToolBevel | ToolHole | ToolCutout | ToolShapeCut | ToolModelCut | ToolCut | ToolLadder | ToolDecal |
         Hollow | MergeBrushes | SubtractBrush | JoinBrushes | ReachBrush | EdgeStrip | ToWorld | TieEntity | Ground | Align | MirrorX | MirrorY | MirrorZ |
-        GroundMaterial | GroundDelete | GroundLay | GroundAdd |
+        GroundMaterial | GroundScale | GroundDelete | GroundLay | GroundAdd |
         AlignXMin | AlignXMid | AlignXMax | AlignYMin | AlignYMid | AlignYMax | AlignZMin | SpreadX | SpreadY | Duplicate |
         Paste | Cut | Delete | Group | Ungroup | RandomYaw | RandomScale | Natural | Replace | WaterCreate | WaterPoints | FlatPoints |
         FencePoints | RoadPoints | TerrainNew | TerrainImage | Cordon | FileImport | Save => true,
@@ -799,7 +799,7 @@ pub fn viewer_action(world: &World, a: &crate::actions::Action) -> bool {
         // choosing ground and the windows' own switches stay here; a new material, removing, laying, sizing or adding
         // ground and the crossing between tiers change the map
         GroundSel(r) => {
-            matches!(r.op.as_str(), "material" | "delete" | "lay" | "size" | "link" | "add_own")
+            matches!(r.op.as_str(), "material" | "scale" | "delete" | "lay" | "size" | "link" | "add_own")
                 || (r.op == "add" && !r.dry)
                 || (matches!(r.op.as_str(), "ask_delete" | "lay_open" | "add_open" | "add_mouse") && r.on != Some(false))
         }

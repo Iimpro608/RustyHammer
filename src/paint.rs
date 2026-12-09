@@ -1848,7 +1848,7 @@ pub fn set_material_sized(text: &str, side: usize, mat: &str, factor: impl Fn(&s
 }
 
 /// "[x y z shift] scale" with the texture coordinate it gives multiplied by `m`.
-fn rescale_axis(v: &str, m: f64) -> Option<String> {
+pub(crate) fn rescale_axis(v: &str, m: f64) -> Option<String> {
     let (vec, scale) = v.trim().strip_prefix('[')?.split_once(']')?;
     let n: Vec<f64> = vec.split_whitespace().map(|t| t.parse().ok()).collect::<Option<_>>()?;
     let scale: f64 = scale.trim().parse().ok()?;

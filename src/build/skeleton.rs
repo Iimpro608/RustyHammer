@@ -28,7 +28,16 @@ const EPS: f64 = 1e-7;
 /// The slopes of an outline (counter-clockwise, simple), each with the side it rises from. Errors when the
 /// sweep does not close up.
 pub fn faces(outline: &[V2]) -> Result<Vec<Face>, String> {
+    faces_weighted(outline, &vec![1.0; outline.len()])
+}
+
+/// As [`faces`], side `i` moving in at speed `w[i]`. A side at speed 0 stays where it is and has no face: its
+/// neighbours' slopes run on to it, which makes it a gable end.
+pub fn faces_weighted(outline: &[V2], w: &[f64]) -> Result<Vec<Face>, String> {
     let n = outline.len();
+    if w.len() != n {
+        return Err("крыша: контур не обходится против часовой".into());
+    }
     if n < 3 || area(outline) <= 0.0 {
         return Err("крыша: контур не обходится против часовой".into());
     }
@@ -53,7 +62,7 @@ pub fn faces(outline: &[V2]) -> Result<Vec<Face>, String> {
         let m = lp.len();
         let speed: Vec<V2> = (0..m).map(|i| {
             let (a, b) = (lp[(i + m - 1) % m].side, lp[i].side);
-            velocity(nrm[a], nrm[b])
+            velocity(nrm[a], w[a], nrm[b], w[b])
         }).collect();
         // the next event
         let mut s = f64::MAX;
@@ -83,7 +92,7 @@ pub fn faces(outline: &[V2]) -> Result<Vec<Face>, String> {
                 }
                 let e = lp[k].side;
                 let gap = dot2(sub2(lp[i].p, lp[k].p), nrm[e]);
-                let den = 1.0 - dot2(speed[i], nrm[e]);
+                let den = w[e] - dot2(speed[i], nrm[e]);
                 if den <= 1e-12 || gap < -tol {
                     continue;
                 }
@@ -120,13 +129,21 @@ pub fn faces(outline: &[V2]) -> Result<Vec<Face>, String> {
     Ok(join(outline, &dir, &nrm, swept, tol))
 }
 
-/// Speed of a corner between sides with inward normals `a` and `b`, both moving in at one speed.
-fn velocity(a: V2, b: V2) -> V2 {
-    let den = 1.0 + dot2(a, b);
-    if den < 1e-9 {
-        return [0.0, 0.0];
+/// Speed of a corner between sides with inward normals `a` and `b` moving in at speeds `wa` and `wb`.
+fn velocity(a: V2, wa: f64, b: V2, wb: f64) -> V2 {
+    if (wa - wb).abs() < 1e-12 {
+        let den = 1.0 + dot2(a, b);
+        if den < 1e-9 {
+            return [0.0, 0.0];
+        }
+        return mul2(add2(a, b), wa / den);
     }
-    mul2(add2(a, b), 1.0 / den)
+    // v·a = wa, v·b = wb
+    let det = cross2(a, b);
+    if det.abs() < 1e-9 {
+        return mul2(add2(a, b), (wa + wb) / 4.0);
+    }
+    mul2(sub2(mul2([b[1], -b[0]], wa), mul2([a[1], -a[0]], wb)), 1.0 / det)
 }
 
 /// Corners on top of each other merged, and corners where the outline turns straight back (a spike: the

@@ -2443,13 +2443,11 @@ fn hand_roof(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let parts = &world.resource::<BuiltCache>().parts;
     let (blocks, o) = handbuilt::of_request(world, r)?;
     let at = r.at.ok_or("at")?;
-    let n = o.inner.len();
-    let wt = o.sides.iter().filter(|s| !s.guessed).map(|s| s.thick).fold(0.0, f64::max).clamp(4.0, 48.0);
-    let mut rect = handbuilt::grow(&o.inner, &vec![wt / 2.0; n]);
+    let (mut rect, mut tops, wt) = handbuilt::roof_outline(&o);
+    let n = rect.len();
     if !roof::fits_any(&rect) {
         return Err("не вышло обвести стены для крыши: выделите блоки стен и наведите ещё раз".into());
     }
-    let mut tops: Vec<f64> = o.sides.iter().map(|s| s.top).collect();
     // from the lowest corner, so a stored side means the same edge every time
     let first = (0..n).min_by(|&i, &j| (rect[i][1], rect[i][0]).partial_cmp(&(rect[j][1], rect[j][0])).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0);
     rect.rotate_left(first);
@@ -2465,6 +2463,7 @@ fn hand_roof(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let side = match r.idx {
         Some(s) => s,
         None if shape == "shed" => (0..n).min_by(|&i, &j| seg_dist(at, rect[i], rect[(i + 1) % n]).0.total_cmp(&seg_dist(at, rect[j], rect[(j + 1) % n]).0)).unwrap_or(0) + u.roof_turn,
+        None if shape == "gable" && !roof::ridged_exact(&rect) => u.roof_turn,
         None if n == 4 => (if len2(sub2(rect[1], rect[0])) >= len2(sub2(rect[2], rect[1])) { 0 } else { 1 }) + u.roof_turn,
         None => u.roof_turn,
     } % n.max(1);
@@ -2510,7 +2509,7 @@ fn hand_roof(world: &World, r: &HouseReq) -> Result<Plan, String> {
     let mut pl = plan(parts, &gone, all)?;
     let mut note: Vec<String> = handbuilt::words(&o).into_iter().collect();
     if changed {
-        note.push("Двускатная встаёт только на прямоугольный дом или буквой Г или Т — здесь скаты на все стороны".into());
+        note.push("Здесь двускатная не встаёт: у дома нет торца под фронтон, поставлены скаты на все стороны".into());
     }
     pl.note = (!note.is_empty()).then(|| note.join(". "));
     pl.felt = Some((o.clone(), handbuilt::lines(&blocks, &o, o.foot, zb)));

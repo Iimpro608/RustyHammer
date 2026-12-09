@@ -792,7 +792,7 @@
 "Стены не сходятся — контур замкнут по их краям": "The walls do not meet — the outline is closed along their ends",
 "Одной стены нет — там контур замкнут по прямой": "One wall is missing — the outline is closed with a straight line there",
 "Стен нет на {} сторонах — там контур замкнут по прямой": "No walls on {0} sides — the outline is closed with straight lines there",
-"Двускатная встаёт только на прямоугольный дом или буквой Г или Т — здесь скаты на все стороны": "A gable roof goes only on a rectangular, L- or T-shaped house — here the roof slopes to every side",
+"Здесь двускатная не встаёт: у дома нет торца под фронтон, поставлены скаты на все стороны": "A gable roof does not fit here: the house has no end for a gable, so the roof slopes to every side",
 "не вышло обвести стены: выделите блоки стен и наведите ещё раз": "could not trace the walls: select the wall blocks and hover again",
 "не вышло обвести стены для крыши: выделите блоки стен и наведите ещё раз": "could not trace the walls for a roof: select the wall blocks and hover again",
 "над комнатой под верхом стен уже лежит потолок": "a ceiling already lies over the room under the wall tops",

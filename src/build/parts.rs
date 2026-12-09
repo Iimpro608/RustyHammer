@@ -210,6 +210,7 @@ pub fn format(b: &Built) -> String {
                 }
                 + &if r.glass.is_empty() { String::new() } else { format!(" mg={}", clean(&r.glass)) }
                 + &if r.frame.is_empty() { String::new() } else { format!(" mf={}", clean(&r.frame)) }
+                + &if r.tops.is_empty() { String::new() } else { format!(" wz={}", r.tops.iter().map(|t| fmt(*t)).collect::<Vec<_>>().join(",")) }
         }
     };
     if let Some(g) = &b.group {
@@ -350,6 +351,11 @@ pub fn parse(s: &str) -> Option<Built> {
                 },
                 glass: get("mg").unwrap_or("").into(),
                 frame: get("mf").unwrap_or("").into(),
+                // tops of the walls under each side, when they are not all at the roof's foot
+                tops: match get("wz") {
+                    Some(v) => nums(v).filter(|t| t.iter().all(|x| x.is_finite())).unwrap_or_default(),
+                    None => Vec::new(),
+                },
             })
         }
         _ => return None,
@@ -408,6 +414,7 @@ mod tests {
                 holes: vec![crate::build::roof::RoofHole { kind: "window".into(), fx: 0.25, fy: 0.5, w: 40.0, l: 48.0 }, crate::build::roof::RoofHole { kind: "dormer".into(), fx: 0.75, fy: 0.3125, w: 72.0, l: 56.0 }],
                 glass: "GLASS/GLASSWINDOW001A".into(),
                 frame: String::new(),
+                tops: vec![144.0, 120.0, 144.0, 130.5],
             }),
             group: Some("r2".into()),
         };

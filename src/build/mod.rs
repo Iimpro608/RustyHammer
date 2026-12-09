@@ -4386,8 +4386,29 @@ fn hand_room(world: &mut World, f: &Frame, hold: bool) -> Option<Result<(handbui
             return Some(c.found.clone());
         }
     }
+    // The search rasters the walls round the point several times over: it waits for the pointer to rest and
+    // then leaves the frames alone for a few times as long as it took.
+    static PACE: std::sync::Mutex<Option<(V2, std::time::Instant, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    let go = {
+        let mut pace = PACE.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, since, free) = pace.get_or_insert((p, now, now));
+        if len2(sub2(*at, p)) > 4.0 {
+            *at = p;
+            *since = now;
+        }
+        now.duration_since(*since).as_secs_f64() >= 0.12 && now >= *free
+    };
+    if !go {
+        let stale = world.resource::<BuildUi>().hand_cache.as_ref().filter(|c| c.key == key).map(|c| c.found.clone());
+        return Some(stale.unwrap_or_else(|| Err(handbuilt::NONE.to_string())));
+    }
     let blocks = handbuilt::blocks_near(world, p, 3200.0);
     let found = handbuilt::around(&blocks, p, hit[2], Some(toward), &want);
+    let took = now.elapsed();
+    if let Some(pace) = PACE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        pace.2 = std::time::Instant::now() + took * 4;
+    }
     world.resource_mut::<BuildUi>().hand_cache = Some(HandCache { key, at: p, hit: (hit, toward), found: found.clone() });
     Some(found)
 }

@@ -9567,6 +9567,18 @@
 "Каждое исправление — один шаг отмены.": "Each fix is one undo step.",
 "обрезать спрятанные части блоков и убрать лишние блоки": "trim the hidden parts of blocks and remove extra blocks",
 "Друг в друге": "Inside each other",
-"Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее": "Find blocks that go into one another: trim what is hidden, remove what is extra"
+"Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее": "Find blocks that go into one another: trim what is hidden, remove what is extra",
+"Размер рисунка земли…": "Ground picture size…",
+"Размер рисунка земли": "Ground picture size",
+"Размер рисунка": "Picture size",
+"Насколько крупно лежит рисунок материала на выбранной земле. ×2 — вдвое крупнее обычного": "How large the material's picture lies on the selected ground. ×2 is twice the usual size",
+"разный": "mixed",
+"мелко@рисунок": "small",
+"обычно@рисунок": "usual",
+"крупно@рисунок": "large",
+"очень крупно@рисунок": "very large",
+"Рисунок уже такого размера: ничего не изменилось": "The picture is already this size: nothing changed",
+"Размер рисунка {}: {}": "Picture size {0}: {1}",
+"размер рисунка: нужно число больше нуля": "picture size: a number above zero is needed"
 }
 }

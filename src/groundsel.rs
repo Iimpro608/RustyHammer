@@ -142,7 +142,7 @@ fn wanted(world: &mut World, r: &GroundReq) -> Result<String, String> {
 
 #[derive(Deserialize, Default, Clone, Debug)]
 pub struct GroundReq {
-    /// info, select (brush; all; add), clear, material (ground or material, painted), ask_delete (on), delete,
+    /// info, select (brush; all; add), clear, material (ground or material, painted), scale, ask_delete (on), delete,
     /// lay_open (on), lay (ground or material).
     pub op: String,
     #[serde(default)]
@@ -161,6 +161,9 @@ pub struct GroundReq {
     pub painted: Option<bool>,
     #[serde(default)]
     pub on: Option<bool>,
+    /// scale: the texture scale of the ground's picture, u and v alike (0.25 is the usual one).
+    #[serde(default)]
+    pub scale: Option<f64>,
     /// size: the piece's new low and high corners across, in units (whole squares are kept).
     #[serde(default)]
     pub lo: Option<[f64; 2]>,
@@ -206,6 +209,8 @@ pub struct GroundView {
     pub base: String,
     /// Selected squares in another material: put there by the brush.
     pub other: usize,
+    /// The texture scale all selected squares share; None when they differ.
+    pub scale: Option<f64>,
     /// Points of base squares the brush painted away from the base.
     pub dabs: usize,
     /// A sky box floor closes the map under the ground.
@@ -486,7 +491,7 @@ pub fn command(world: &mut World, c: Cmd) -> bool {
     let only_ground = selected(world) && world.resource::<Selection>().ids.is_empty() && world.get_resource::<crate::brushes::BrushSel>().is_none_or(|s| s.ids.is_empty());
     let push = |world: &mut World, op: &str| world.resource_mut::<Actions>().push(Action::GroundSel(GroundReq { op: op.into(), ..Default::default() }));
     match c {
-        Cmd::GroundSelect | Cmd::GroundMaterial => {
+        Cmd::GroundSelect | Cmd::GroundMaterial | Cmd::GroundScale => {
             world.resource_mut::<Actions>().push(Action::GroundSel(GroundReq { op: "select".into(), all: true, ..Default::default() }));
             crate::ui::open_card(world);
         }
@@ -532,6 +537,12 @@ pub fn op(world: &mut World, r: GroundReq) -> ActionResult {
             let m = wanted(world, &r)?;
             let painted = r.painted.unwrap_or(world.resource::<GroundSel>().painted_too);
             set_material(world, &m, painted)?;
+        }
+        "scale" => {
+            if !selected(world) {
+                return Err("выберите землю".into());
+            }
+            set_scale(world, r.scale.ok_or("scale: число")?)?;
         }
         "painted" => world.resource_mut::<GroundSel>().painted_too = r.on.unwrap_or(true),
         "ask_delete" => {
@@ -634,7 +645,7 @@ fn info(world: &World) -> Value {
     let v = &g.view;
     json!({
         "ids": g.ids.iter().collect::<Vec<_>>(), "count": g.ids.len(), "seed": g.seed, "whole": v.whole, "sheet": v.sheet, "all": v.all,
-        "base": v.base, "other": v.other, "dabs": v.dabs, "sealed": v.sealed, "can_lay": v.can_lay,
+        "base": v.base, "other": v.other, "scale": v.scale, "dabs": v.dabs, "sealed": v.sealed, "can_lay": v.can_lay,
         "lo": v.lo, "hi": v.hi, "ask": g.ask, "lay": g.lay, "painted_too": g.painted_too, "note": g.note,
         "piece": v.piece.map(|(l, h)| json!({"lo": l, "hi": h})), "sizing": crate::groundsize::state(world), "room": v.room, "tiers": v.tiers,
         "adding": crate::groundadd::state(world),
@@ -687,6 +698,108 @@ fn set_material(world: &mut World, material: &str, painted: bool) -> Result<(), 
     let name = crate::app::newmap::preset_of(material).map_or_else(|| crate::ui::matrow::short(material), |g| g.label.to_string());
     say(world, format!("Материал «{name}»: {}", crate::names::count(n, "кусок", "куска", "кусков")));
     Ok(())
+}
+
+/// The texture scale a new face gets: the card's «обычно», ×1.
+pub const SCALE_NORMAL: f64 = 0.25;
+/// The card's ready sizes of the picture, as texture scales.
+const SCALES: [(&str, f64); 4] = [("мелко", 0.125), ("обычно", SCALE_NORMAL), ("крупно", 0.5), ("очень крупно", 1.0)];
+const SCALE_MIN: f64 = 0.02;
+const SCALE_MAX: f64 = 8.0;
+
+/// The `uaxis` and `vaxis` scales of every displaced side of a brush text.
+fn disp_scales(text: &str) -> Vec<(f64, f64)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let num = |v: &str| v.rsplit(']').next()?.trim().parse::<f64>().ok();
+    crate::disp_make::side_spans(&lines)
+        .iter()
+        .filter(|s| s.disp.is_some())
+        .filter_map(|s| {
+            let get = |key: &str| lines[s.start..=s.end.min(lines.len() - 1)].iter().find_map(|l| crate::disp_make::kv(l).filter(|(k, _)| *k == key).and_then(|(_, v)| num(v)));
+            Some((get("uaxis")?, get("vaxis")?))
+        })
+        .collect()
+}
+
+/// The scale the brushes' displaced sides share, None when they differ (or u and v differ on one).
+fn common_scale<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<f64> {
+    let mut out: Option<f64> = None;
+    for (u, v) in texts.into_iter().flat_map(disp_scales) {
+        if (u - v).abs() > 1e-4 || out.is_some_and(|o| (o - u).abs() > 1e-4) {
+            return None;
+        }
+        out = Some(u);
+    }
+    out
+}
+
+/// The brush text with the texture of every displaced side at `scale`, u and v alike; other sides are left as they
+/// are. Each shift is multiplied with the coordinate, so the picture grows about the same point of the world on every
+/// patch and neighbours that met before still meet.
+fn with_disp_scale(text: &str, scale: f64) -> String {
+    let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut lines: Vec<String> = text.split(nl).map(|l| l.to_string()).collect();
+    let spans: Vec<(usize, usize)> = {
+        let v: Vec<&str> = lines.iter().map(|l| l.as_str()).collect();
+        crate::disp_make::side_spans(&v).iter().filter(|s| s.disp.is_some()).map(|s| (s.start, s.end.min(v.len() - 1))).collect()
+    };
+    for (a, b) in spans {
+        for l in &mut lines[a..=b] {
+            let Some((k, v)) = crate::disp_make::kv(l).map(|(k, v)| (k.to_string(), v.to_string())) else { continue };
+            if k != "uaxis" && k != "vaxis" {
+                continue;
+            }
+            let Some(old) = v.rsplit(']').next().and_then(|s| s.trim().parse::<f64>().ok()).filter(|s| s.abs() > 1e-9) else { continue };
+            if (old - scale).abs() < 1e-9 {
+                continue;
+            }
+            if let Some(n) = crate::paint::rescale_axis(&v, old / scale) {
+                let indent = l[..l.len() - l.trim_start().len()].to_string();
+                *l = format!("{indent}\"{k}\" \"{n}\"");
+            }
+        }
+    }
+    lines.join(nl)
+}
+
+/// The picture on the selected ground at texture scale `scale`, one undo step.
+fn set_scale(world: &mut World, scale: f64) -> Result<(), String> {
+    let ids = world.resource::<GroundSel>().ids.clone();
+    if ids.is_empty() {
+        return Err("выберите землю".into());
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("размер рисунка: нужно число больше нуля".into());
+    }
+    let scale = scale.clamp(SCALE_MIN, SCALE_MAX);
+    let solids: Vec<(u64, Option<String>, SolidOwner)> = {
+        let ed = world.resource::<Editor>();
+        ids.iter()
+            .filter_map(|id| {
+                let text = ed.doc.solid(*id)?;
+                let owner = ed.doc.solid_owner(*id)?.clone();
+                let new = with_disp_scale(text, scale);
+                (new != text).then_some((*id, Some(new), owner))
+            })
+            .collect()
+    };
+    if solids.is_empty() {
+        say(world, "Рисунок уже такого размера: ничего не изменилось".into());
+        return Ok(());
+    }
+    let n = solids.len();
+    crate::editor::apply_mixed_stroke(world, "Размер рисунка земли", Vec::new(), solids, None)?;
+    say(world, format!("Размер рисунка {}: {}", scale_words(scale), crate::names::count(n, "кусок", "куска", "кусков")));
+    Ok(())
+}
+
+/// A texture scale in the card's words: «×2 (крупно)», «×1,5».
+fn scale_words(scale: f64) -> String {
+    let x = format!("×{}", crate::names::num(scale / SCALE_NORMAL, 2));
+    match SCALES.iter().find(|(_, s)| (s - scale).abs() < 1e-6) {
+        Some((w, _)) => format!("{x} ({})", crate::lang::tr_in(w, "рисунок")),
+        None => x,
+    }
 }
 
 /// The most common material of the patches and the most common blend on them.
@@ -947,6 +1060,9 @@ fn refresh_view(world: &mut World, force: bool) {
             v.hi = hi;
         }
         v.base = base;
+    }
+    if let Some(ed) = world.get_resource::<Editor>() {
+        v.scale = common_scale(ids.iter().filter_map(|id| ed.doc.solid(*id)));
     }
     let plan = lay_plan(world);
     v.sealed = plan.is_some();
@@ -1260,6 +1376,8 @@ pub fn card(ui: &mut egui::Ui, set: &IconSet, actions: &mut Actions, cmds: &mut 
             let r = ui.label(theme::faint("Кистью здесь ничего не закрашено: сменится вся земля."));
             theme::mark(ui.ctx(), "ground:painted_note", r.rect);
         }
+        ui.add_space(6.0);
+        scale_row(ui, actions, v.scale);
         if let Some(n) = &s.note {
             let r = ui.label(theme::dim(n.as_str()));
             theme::mark(ui.ctx(), "ground:note", r.rect);
@@ -1343,6 +1461,56 @@ fn size_rows(ui: &mut egui::Ui, actions: &mut Actions, lo: [f64; 2], hi: [f64; 2
         "Земля растёт и сжимается целыми кусками по {}, чтобы края сходились без щелей. Холмы и краска остаются. Любой край можно тянуть мышью — {{mouse:drag}} за жёлтый квадрат на краю.",
         crate::app::newmap::metres(step)
     ))));
+}
+
+/// «Размер рисунка»: how large the ground's picture is, as times the usual size, with the ready sizes beside it.
+/// The number goes when it is let go, so one change is one undo step.
+fn scale_row(ui: &mut egui::Ui, actions: &mut Actions, cur: Option<f64>) {
+    let (lo, hi) = (SCALE_MIN / SCALE_NORMAL, SCALE_MAX / SCALE_NORMAL);
+    let scaled = move |x: f64| {
+        let s = x.clamp(lo, hi) * SCALE_NORMAL;
+        cur.is_none_or(|c| (c - s).abs() > 1e-6).then(|| Action::GroundSel(GroundReq { op: "scale".into(), scale: Some(s), ..Default::default() }))
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        let r = ui.label("Размер рисунка").on_hover_text("Насколько крупно лежит рисунок материала на выбранной земле. ×2 — вдвое крупнее обычного");
+        theme::mark(ui.ctx(), "ground:scale:label", r.rect);
+        let id = egui::Id::new("ground_scale_edit");
+        let held = ui.ctx().data(|d| d.get_temp::<f64>(id));
+        let shown = cur.map_or(1.0, |c| c / SCALE_NORMAL);
+        let mut m = held.unwrap_or(shown);
+        let mixed = cur.is_none() && held.is_none();
+        let dv = egui::DragValue::new(&mut m).speed(0.02).range(lo..=hi).max_decimals(2).custom_formatter(move |x, _| {
+            if mixed { crate::lang::tr("разный").into_owned() } else { format!("×{}", crate::ui::typing::comma(x, 2, "")) }
+        });
+        let parse = |t: &str| crate::ui::typing::parse_comma("")(t.trim().trim_start_matches(['×', 'x', 'X']));
+        let t = crate::ui::typing::num(ui, crate::ui::typing::Owner::Map, id.with("typed"), dv, move || crate::ui::typing::comma(shown, 2, ""), parse, scaled);
+        theme::mark(ui.ctx(), "ground:scale:value", t.resp.rect);
+        if !t.typing {
+            if t.resp.changed() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, m));
+            }
+            if t.resp.drag_stopped() {
+                ui.ctx().data_mut(|d| d.remove::<f64>(id));
+                if let Some(act) = scaled(m) {
+                    actions.push(act);
+                }
+            } else if !t.resp.dragged() {
+                ui.ctx().data_mut(|d| d.remove::<f64>(id));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+        for (word, s) in SCALES {
+            let on = cur.is_some_and(|c| (c - s).abs() < 1e-6);
+            let b = ui.selectable_label(on, crate::lang::tr_in(word, "рисунок").into_owned()).on_hover_text(format!("×{}", crate::names::num(s / SCALE_NORMAL, 2)));
+            theme::mark(ui.ctx(), format!("ground:scale:{s}"), b.rect);
+            if b.clicked() && !on {
+                actions.push(Action::GroundSel(GroundReq { op: "scale".into(), scale: Some(s), ..Default::default() }));
+            }
+        }
+    });
 }
 
 const MIN_M: f64 = 9.0;
@@ -1506,6 +1674,90 @@ mod tests {
         assert_eq!(lit_tile("nature/grassfloor002a"), (Some(GROUNDS.len()), Some("nature/grassfloor002a")));
         assert_eq!(lit_tile(""), (None, None));
         assert_eq!(CUSTOM, "custom");
+    }
+
+    /// A ground brush: a displaced top at `scale` with shifts, and a plain bottom side.
+    fn ground_solid(id: u64, scale: &str) -> String {
+        format!(
+            "\tsolid\n\t{{\n\t\t\"id\" \"{id}\"\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{a}\"\n\t\t\t\"plane\" \"(0 0 0) (0 512 0) (512 512 0)\"\n\t\t\t\"material\" \"NATURE/BLENDGRASSGRAVEL001A\"\n\t\t\t\"uaxis\" \"[1 0 0 16] {scale}\"\n\t\t\t\"vaxis\" \"[0 -1 0 -8] {scale}\"\n\t\t\t\"rotation\" \"0\"\n\t\t\tdispinfo\n\t\t\t{{\n\t\t\t\t\"power\" \"2\"\n\t\t\t\tdistances\n\t\t\t\t{{\n\t\t\t\t\t\"row0\" \"0 0 0 0 0\"\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t\tside\n\t\t{{\n\t\t\t\"id\" \"{b}\"\n\t\t\t\"plane\" \"(0 512 -64) (0 0 -64) (512 0 -64)\"\n\t\t\t\"material\" \"TOOLS/TOOLSNODRAW\"\n\t\t\t\"uaxis\" \"[1 0 0 16] 0.25\"\n\t\t\t\"vaxis\" \"[0 -1 0 -8] 0.25\"\n\t\t}}\n\t}}\n",
+            a = id * 10 + 1,
+            b = id * 10 + 2
+        )
+    }
+
+    #[test]
+    fn picture_size_rewrites_only_the_displaced_sides_scales() {
+        let t = ground_solid(5, "0.25");
+        let n = with_disp_scale(&t, 0.5);
+        // texel = p·axis / scale + shift: the shift goes with the coordinate, so a point of the world keeps its place
+        // in the picture relative to the others and neighbouring patches still meet
+        assert!(n.contains("\"uaxis\" \"[1 0 0 8] 0.5\""), "{n}");
+        assert!(n.contains("\"vaxis\" \"[0 -1 0 -4] 0.5\""), "{n}");
+        // the bottom side keeps its own
+        assert_eq!(n.matches("\"uaxis\" \"[1 0 0 16] 0.25\"").count(), 1, "{n}");
+        assert_eq!(n.matches("\"vaxis\" \"[0 -1 0 -8] 0.25\"").count(), 1, "{n}");
+        let changed: Vec<(&str, &str)> = t.lines().zip(n.lines()).filter(|(a, b)| a != b).collect();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        assert_eq!(t.lines().count(), n.lines().count());
+        // the same scale again is no change; CRLF text keeps its line ends
+        assert_eq!(with_disp_scale(&n, 0.5), n);
+        let crlf = t.replace('\n', "\r\n");
+        assert_eq!(with_disp_scale(&crlf, 0.5), n.replace('\n', "\r\n"));
+        // the world point that sits at texel 0 stays there on any patch: -shift * scale
+        let world0 = |s: &str| {
+            let (v, sc) = s.split_once("\"uaxis\" \"[").unwrap().1.split_once('"').unwrap().0.split_once(']').unwrap();
+            -v.split_whitespace().nth(3).unwrap().parse::<f64>().unwrap() * sc.trim().parse::<f64>().unwrap()
+        };
+        let odd = ground_solid(6, "0.4");
+        assert!((world0(&with_disp_scale(&odd, 1.0)) - world0(&odd)).abs() < 1e-6);
+        assert!((world0(&n) - world0(&t)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn picture_size_shows_mixed_when_pieces_differ() {
+        let (a, b, c) = (ground_solid(5, "0.25"), ground_solid(6, "0.25"), ground_solid(7, "0.5"));
+        assert_eq!(common_scale([a.as_str(), b.as_str()]), Some(0.25));
+        assert_eq!(common_scale([a.as_str(), c.as_str()]), None);
+        // u and v apart on one piece is mixed too
+        let uv = a.replacen("[0 -1 0 -8] 0.25", "[0 -1 0 -8] 0.5", 1);
+        assert_eq!(common_scale([uv.as_str()]), None);
+        // the plain bottom sides do not count
+        assert_eq!(common_scale([c.as_str()]), Some(0.5));
+        assert_eq!(scale_words(0.5), "×2 (крупно)");
+        assert_eq!(scale_words(0.375), "×1,5");
+    }
+
+    #[test]
+    fn picture_size_is_one_undo_step() {
+        let map = format!("world\n{{\n\t\"id\" \"1\"\n\t\"classname\" \"worldspawn\"\n{}{}}}\n", ground_solid(5, "0.25"), ground_solid(6, "0.5"));
+        let doc = crate::doc::Doc::from_text("map.vmf".into(), map).unwrap();
+        let before = doc.render();
+        let mut w = World::new();
+        let bvh = std::sync::Arc::new(crate::pick::Bvh::new(Vec::new()));
+        w.insert_resource(Editor {
+            doc,
+            world_bvh: bvh.clone(),
+            water_bvh: bvh,
+            revision: 0,
+            saved_revision: 0,
+            touched: Default::default(),
+            found: Default::default(),
+            unrecorded: None,
+            forget: Vec::new(),
+            recorded: Default::default(),
+            opened_recorded: None,
+        });
+        w.init_resource::<crate::editor::History>();
+        let mut g = GroundSel::default();
+        g.ids.extend([5, 6]);
+        w.insert_resource(g);
+        set_scale(&mut w, 1.0).unwrap();
+        let after = w.resource::<Editor>().doc.render();
+        assert_ne!(after, before);
+        assert_eq!(common_scale([5u64, 6].iter().map(|id| w.resource::<Editor>().doc.solid(*id).unwrap())), Some(1.0));
+        assert_eq!(w.resource::<crate::editor::History>().undo.len(), 1);
+        assert_eq!(crate::editor::undo(&mut w, false).as_deref(), Some("Размер рисунка земли"));
+        assert_eq!(w.resource::<Editor>().doc.render(), before);
     }
 
     #[test]

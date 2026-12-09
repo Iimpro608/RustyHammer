@@ -844,6 +844,184 @@ fn trace(blocks: &[Block], walls: &[(usize, Vec<V2>)], seen: &[usize], p: V2, z:
     Ok(Some(Outline { inner, outer, sides, taken, foot, top, low, doors, open, level: z }))
 }
 
+/// Sides within this of the building's own square directions are set exactly square.
+const SNAP_DEG: f64 = 5.0;
+/// Neighbouring sides closer than this to one line are one side.
+const MERGE_DEG: f64 = 3.0;
+
+/// A side as a line: a point on it, its direction, its length, and the sides of the traced outline it stands for.
+#[derive(Clone, Debug)]
+struct Line {
+    a: V2,
+    d: V2,
+    len: f64,
+    src: Vec<usize>,
+}
+
+/// Corners where neighbouring lines cross; two lines running the same way are joined by a step through the
+/// point `at` they last met at.
+fn corners(ls: &[Line], at: &[V2]) -> Option<(Vec<V2>, Vec<Option<usize>>)> {
+    let n = ls.len();
+    let mut pts = Vec::with_capacity(n);
+    let mut of = Vec::with_capacity(n);
+    for i in 0..n {
+        let (p, q) = (&ls[(i + n - 1) % n], &ls[i]);
+        match meet(p.a, p.d, q.a, q.d) {
+            Some(x) => {
+                pts.push(x);
+                of.push(Some(i));
+            }
+            None => {
+                let x = at[i];
+                let on = |l: &Line| add2(l.a, mul2(l.d, dot2(sub2(x, l.a), l.d)));
+                pts.push(on(p));
+                of.push(None);
+                pts.push(on(q));
+                of.push(Some(i));
+            }
+        }
+    }
+    (pts.len() >= 3).then_some((pts, of))
+}
+
+/// The walls' centre line of a house put up by hand, tidied for a roof: steps shorter than `jog` (walls of
+/// unequal thickness in one row, blocks overlapping at a corner) taken out along the longer wall's line,
+/// neighbouring sides within a few degrees of one line made one, and sides within a few degrees of the
+/// building's own square directions (those of its longest wall) set exactly square to them, so a house a
+/// little out of true takes the gable of a rectangle, an L or a T at whatever angle it stands. Really slanted
+/// sides keep their line. Also returns, per side, the sides of `p` it stands for (none for a step put in
+/// between two parallel walls). `p` comes back unchanged when the tidied outline would not be simple or would
+/// move a corner further than `jog` and a little more.
+pub fn square_up(p: &[V2], jog: f64) -> (Vec<V2>, Vec<Vec<usize>>) {
+    let n = p.len();
+    let same = (p.to_vec(), (0..n).map(|i| vec![i]).collect::<Vec<_>>());
+    if n < 3 || area(p) <= 0.0 {
+        return same;
+    }
+    let mut ls: Vec<Line> = (0..n)
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            Line { a: mul2(add2(a, b), 0.5), d: unit2(sub2(b, a)), len: len2(sub2(b, a)), src: vec![i] }
+        })
+        .collect();
+    // the building's square directions: its longest side's, averaged over the sides near them
+    let quarter = |d: V2| {
+        let a = d[1].atan2(d[0]) * 4.0;
+        [a.cos(), a.sin()]
+    };
+    let Some(long) = ls.iter().max_by(|x, y| x.len.total_cmp(&y.len)).map(|l| quarter(l.d)) else { return same };
+    let near = (4.0 * SNAP_DEG).to_radians().cos();
+    let sum = ls.iter().filter(|l| dot2(quarter(l.d), long) > near).fold([0.0, 0.0], |s, l| add2(s, mul2(quarter(l.d), l.len)));
+    let base = sum[1].atan2(sum[0]) / 4.0;
+    for l in &mut ls {
+        let a = l.d[1].atan2(l.d[0]);
+        let k = ((a - base) / std::f64::consts::FRAC_PI_2).round();
+        let sq = base + k * std::f64::consts::FRAC_PI_2;
+        if (a - sq).abs() <= SNAP_DEG.to_radians() {
+            l.d = [sq.cos(), sq.sin()];
+        }
+    }
+    // walls facing one way a step out of one line (the two shoulders of a T) go onto the longer one's line
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&x, &y| ls[y].len.total_cmp(&ls[x].len));
+    for (k, &j) in order.iter().enumerate() {
+        let (aj, dj) = (ls[j].a, ls[j].d);
+        let line = order[..k].iter().map(|&i| (ls[i].a, ls[i].d)).find(|(a, d)| dot2(*d, dj) > 1.0 - 1e-12 && cross2(*d, sub2(aj, *a)).abs() <= jog);
+        if let Some((a, d)) = line {
+            ls[j].a = add2(a, mul2(d, dot2(sub2(aj, a), d)));
+        }
+    }
+    // the last place each pair of neighbours met
+    let mut at: Vec<V2> = p.to_vec();
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        if guard > 4 * n + 8 || ls.len() < 3 {
+            return same;
+        }
+        let k = ls.len();
+        // two neighbours on about one line: the longer one's
+        let merge = (0..k).find(|&i| {
+            let (a, b) = (&ls[i], &ls[(i + 1) % k]);
+            dot2(a.d, b.d) > MERGE_DEG.to_radians().cos() && {
+                let (l, s) = if a.len >= b.len { (a, b) } else { (b, a) };
+                cross2(l.d, sub2(s.a, l.a)).abs() <= jog + s.len / 2.0 * MERGE_DEG.to_radians().sin()
+            }
+        });
+        if let Some(i) = merge {
+            let j = (i + 1) % k;
+            let (a, b) = (ls[i].clone(), ls[j].clone());
+            let mut m = if a.len >= b.len { a.clone() } else { b.clone() };
+            m.len = a.len + b.len;
+            m.src = a.src.iter().chain(&b.src).copied().collect();
+            ls[i] = m;
+            ls.remove(j);
+            at.remove(j);
+            continue;
+        }
+        let Some((pts, of)) = corners(&ls, &at) else { return same };
+        // a side shorter than a step: its neighbours meet, or run on as one line, over it
+        let m = pts.len();
+        let seg = |i: usize| {
+            let s = of.iter().position(|x| *x == Some(i)).unwrap_or(0);
+            (pts[s], pts[(s + 1) % m])
+        };
+        for (i, l) in ls.iter_mut().enumerate() {
+            let (a, b) = seg(i);
+            l.len = len2(sub2(b, a));
+        }
+        let short = (0..k).filter(|&i| ls[i].len < jog).min_by(|&x, &y| ls[x].len.total_cmp(&ls[y].len)).filter(|&i| {
+            let (pv, nx) = (&ls[(i + k - 1) % k], &ls[(i + 1) % k]);
+            let (a, b) = seg(i);
+            let mid = mul2(add2(a, b), 0.5);
+            match meet(pv.a, pv.d, nx.a, nx.d) {
+                Some(x) => len2(sub2(x, mid)) <= 2.0 * jog,
+                None => dot2(pv.d, nx.d) > 0.0 && cross2(pv.d, sub2(nx.a, pv.a)).abs() <= jog,
+            }
+        });
+        if let Some(i) = short {
+            let src = ls[i].src.clone();
+            let h = (i + k - 1) % k;
+            ls[h].src.extend(src);
+            ls.remove(i);
+            at.remove(i);
+            continue;
+        }
+        let q = pts;
+        if q.len() < 3 || area(&q) <= 0.0 || !is_simple(&q) {
+            return same;
+        }
+        let reach = jog * 1.5 + 4.0;
+        let far = q.iter().any(|v| (0..n).map(|i| super::geom::seg_dist(*v, p[i], p[(i + 1) % n]).0).fold(f64::MAX, f64::min) > reach);
+        if far {
+            return same;
+        }
+        // the side leaving corner `s` is the line `of[s]` names; a step put in stands for no side of `p`
+        let src = of.iter().map(|x| x.map(|i| ls[i].src.clone()).unwrap_or_default()).collect();
+        return (q, src);
+    }
+}
+
+/// The line a roof stands on over a house put up by hand: the walls' centre line at the thickest wall's
+/// thickness, tidied by [`square_up`]; the top of the walls under each of its sides; that thickness.
+pub fn roof_outline(o: &Outline) -> (Vec<V2>, Vec<f64>, f64) {
+    let wt = o.sides.iter().filter(|s| !s.guessed).map(|s| s.thick).fold(0.0, f64::max).clamp(4.0, 48.0);
+    let (rect, src) = square_up(&grow(&o.inner, &vec![wt / 2.0; o.inner.len()]), (wt * 1.25).clamp(8.0, 48.0));
+    let n = rect.len();
+    // a side standing for several walls is carried up to the highest of them, so no band goes into a wall
+    let mut tops: Vec<f64> = src.iter().map(|s| s.iter().map(|&i| o.sides[i].top).fold(f64::MIN, f64::max)).collect();
+    let high = tops.iter().copied().fold(f64::MIN, f64::max);
+    for i in 0..n {
+        if src[i].is_empty() {
+            tops[i] = tops[(i + n - 1) % n].max(tops[(i + 1) % n]);
+            if tops[i] == f64::MIN {
+                tops[i] = high;
+            }
+        }
+    }
+    (rect, tops, wt)
+}
+
 /// Two runs on one line: nearly the same way and a few units apart at most (blocks set a little out of line).
 fn same_line(a: V2, d: V2, b: V2, e: V2) -> bool {
     dot2(d, e) > (2.5f64).to_radians().cos() && cross2(d, sub2(b, a)).abs() <= 4.0
@@ -1356,6 +1534,191 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A block over the plan rectangle [x0, x1] × [y0, y1] turned `deg` about the origin.
+    fn rbx(id: u64, x0: f64, y0: f64, x1: f64, y1: f64, z1: f64, deg: f64) -> Block {
+        Block::prism(id, &[[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|q| rot(q, deg)), 0.0, z1)
+    }
+
+    /// The roof the tool puts over a house found among blocks, and whether the kind asked for had to change.
+    fn hand_roof_of(o: &Outline, shape: &str, turn: usize) -> (super::super::roof::Roof, bool) {
+        use super::super::roof;
+        let (rect, tops, wt) = roof_outline(o);
+        let kind = roof::kind_for(&rect, shape);
+        let n = rect.len();
+        let side = if kind == "gable" && !roof::ridged_exact(&rect) {
+            turn
+        } else if n == 4 {
+            (if len2(sub2(rect[1], rect[0])) >= len2(sub2(rect[2], rect[1])) { 0 } else { 1 }) + turn
+        } else {
+            turn
+        };
+        let zb = tops.iter().copied().fold(f64::MIN, f64::max);
+        let r = roof::Roof {
+            shape: kind.into(),
+            rect,
+            side: side % n,
+            zb,
+            pitch: 30.0,
+            over: 16.0,
+            thick: 8.0,
+            wt,
+            fill: true,
+            stop: vec![],
+            roof: "R".into(),
+            under: "U".into(),
+            edge: "E".into(),
+            out: "O".into(),
+            inn: "I".into(),
+            attic: "open".into(),
+            holes: vec![],
+            glass: String::new(),
+            frame: String::new(),
+            tops: if tops.iter().all(|t| (t - zb).abs() < 0.5) { vec![] } else { tops },
+        };
+        (r, kind != shape)
+    }
+
+    /// Every brush valid; the distinct planes of the roof's top; the fill brushes (wall material, standing
+    /// above the wall tops).
+    fn roof_planes(r: &super::super::roof::Roof) -> (Vec<[f64; 3]>, usize) {
+        let b = super::super::roof::roof_brushes(r).unwrap_or_else(|e| panic!("{e}"));
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        let mut fills = 0;
+        for sides in &b {
+            let (_, t) = super::super::geom::solid_text(sides, "\n", &mut || 1);
+            let solid = crate::brushedit::parse(&t).expect("parses");
+            let faces = crate::brush::solid_faces(&solid).0;
+            assert_eq!(faces.len(), sides.len(), "every side is a face");
+            for f in &faces {
+                let m = &sides[f.side_index].mat;
+                if m == "R" && !normals.iter().any(|n| (n[0] - f.normal[0]).abs() + (n[1] - f.normal[1]).abs() + (n[2] - f.normal[2]).abs() < 3e-3) {
+                    normals.push(f.normal);
+                }
+            }
+            let top = faces.iter().flat_map(|f| f.verts.iter().map(|v| v[2])).fold(f64::MIN, f64::max);
+            if sides.iter().any(|x| x.mat == "O") && top > r.zb + 8.0 {
+                fills += 1;
+            }
+        }
+        (normals, fills)
+    }
+
+    fn square_cornered(p: &[V2]) -> bool {
+        let n = p.len();
+        (0..n).all(|i| dot2(unit2(sub2(p[(i + 1) % n], p[i])), unit2(sub2(p[(i + 2) % n], p[(i + 1) % n]))).abs() < 1e-9)
+    }
+
+    #[test]
+    fn unequal_walls_with_overlapping_corners_take_an_exact_gable() {
+        for deg in [0.0, 17.0, 45.0] {
+            // the south wall in two blocks 16 and 12 thick, the north one 20 thick and running past the
+            // corners, the west 12 thick overlapping both, the east 20 thick
+            let bs = vec![
+                rbx(1, -256.0, -200.0, 0.0, -184.0, 128.0, deg),
+                rbx(2, 0.0, -200.0, 256.0, -188.0, 128.0, deg),
+                rbx(3, -270.0, 180.0, 270.0, 200.0, 128.0, deg),
+                rbx(4, -256.0, -210.0, -244.0, 205.0, 128.0, deg),
+                rbx(5, 236.0, -200.0, 256.0, 200.0, 128.0, deg),
+            ];
+            let o = find(&bs, rot([10.0, 20.0], deg), 24.0, &no_want()).unwrap_or_else(|e| panic!("{deg}°: {e}"));
+            let (r, changed) = hand_roof_of(&o, "gable", 0);
+            assert!(!changed, "{deg}°: no note, a gable: {:?}", r.rect);
+            assert_eq!(r.rect.len(), 4, "{deg}°: {:?}", r.rect);
+            assert!(square_cornered(&r.rect), "{deg}°: {:?}", r.rect);
+            // the ridge along the long walls, in the house's own turned frame
+            let long = (0..4).map(|i| sub2(r.rect[(i + 1) % 4], r.rect[i])).max_by(|a, b| len2(*a).total_cmp(&len2(*b))).unwrap();
+            assert!(cross2(unit2(long), rot([1.0, 0.0], deg)).abs() < 1e-9, "{deg}°: {long:?}");
+            let (normals, fills) = roof_planes(&r);
+            assert_eq!(normals.len(), 2, "{deg}°: two slopes");
+            for n in &normals {
+                assert!(dot2([n[0], n[1]], rot([1.0, 0.0], deg)).abs() < 1e-3, "{deg}°: a slope falls toward an end: {n:?}");
+            }
+            assert!(fills >= 2, "{deg}°: the two gable ends are closed: {fills}");
+            // the roof covers every block
+            let eave = grow(&r.rect, &vec![r.wt / 2.0 + r.over; 4]);
+            for b in &bs {
+                for q in b.plan() {
+                    assert!(super::super::room::inside(&eave, q), "{deg}°: wall corner {q:?} out from under the roof");
+                }
+            }
+            // the ridge turned goes across
+            let (t, _) = hand_roof_of(&o, "gable", 1);
+            let (tn, _) = roof_planes(&t);
+            assert_eq!(tn.len(), 2);
+            for n in &tn {
+                assert!(dot2([n[0], n[1]], rot([0.0, 1.0], deg)).abs() < 1e-3, "{deg}° turned: {n:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn l_and_t_a_little_out_of_true_take_an_exact_gable() {
+        // corners moved 2–3° off square, and one wall in two blocks of unequal thickness
+        let l = [[0.0, 0.0], [600.0, 22.0], [600.0, 250.0], [250.0, 250.0], [262.0, 500.0], [0.0, 500.0]];
+        let t = [[0.0, 0.0], [700.0, 0.0], [700.0, 232.0], [470.0, 220.0], [470.0, 560.0], [230.0, 560.0], [222.0, 220.0], [0.0, 220.0]];
+        for (name, pts, at, want) in [("L", l.to_vec(), [100.0, 100.0], 6), ("T", t.to_vec(), [350.0, 300.0], 8)] {
+            for deg in [0.0, 17.0] {
+                let pts: Vec<V2> = pts.iter().map(|q| rot(*q, deg)).collect();
+                let n = pts.len();
+                let mut bs: Vec<Block> = (1..n).map(|i| wall(i as u64 + 1, pts[i], pts[(i + 1) % n], 12.0, 150.0)).collect();
+                let mid = mul2(add2(pts[0], pts[1]), 0.5);
+                bs.push(wall(20, pts[0], mid, 12.0, 150.0));
+                bs.push(wall(21, mid, pts[1], 16.0, 150.0));
+                let o = find(&bs, rot(at, deg), 30.0, &no_want()).unwrap_or_else(|e| panic!("{name} {deg}°: {e}"));
+                let (r, changed) = hand_roof_of(&o, "gable", 0);
+                assert!(!changed && super::super::roof::ridged_exact(&r.rect), "{name} {deg}°: {:?} from {:?}", r.rect, o.inner);
+                assert_eq!(r.rect.len(), want, "{name} {deg}°");
+                let (normals, _) = roof_planes(&r);
+                assert_eq!(normals.len(), 4, "{name} {deg}°: two slopes on each wing");
+            }
+        }
+    }
+
+    #[test]
+    fn slanted_wing_and_trapezoid_from_blocks_take_a_gable() {
+        let pier = [[-2433.0, -532.0], [-2433.0, -1354.0], [-2538.0, -1459.0], [-2318.0, -1680.0], [-2188.0, -1549.0], [-1921.0, -1549.0], [-1921.0, -532.0]];
+        let trap = [[0.0, 0.0], [500.0, 0.0], [420.0, 300.0], [60.0, 300.0]];
+        for (name, pts, at) in [("pier", pier.to_vec(), [-2150.0, -1000.0]), ("trapezoid", trap.to_vec(), [250.0, 150.0])] {
+            let n = pts.len();
+            let bs: Vec<Block> = (0..n).map(|i| wall(i as u64 + 1, pts[i], pts[(i + 1) % n], 12.0, 146.0)).collect();
+            let o = find(&bs, at, 40.0, &no_want()).unwrap();
+            let (r, changed) = hand_roof_of(&o, "gable", 0);
+            assert!(!changed, "{name}: a gable, no note");
+            // the slanted sides kept their line
+            assert_eq!(r.rect.len(), n, "{name}: {:?}", r.rect);
+            let (normals, fills) = roof_planes(&r);
+            let ends = super::super::roof::gable_ends(&r.rect, 0);
+            assert_eq!(ends.len(), 2, "{name}: {ends:?}");
+            // one slope per side that is not an end: none falls toward an end
+            assert_eq!(normals.len(), n - 2, "{name}: {normals:?}");
+            for e in &ends {
+                let d = unit2(sub2(r.rect[(e + 1) % n], r.rect[*e]));
+                let out = [d[1], -d[0]];
+                assert!(normals.iter().all(|m| dot2([m[0], m[1]], out) < 0.99 * (m[0] * m[0] + m[1] * m[1]).sqrt()), "{name}: a slope over end {e}");
+            }
+            assert!(fills >= 2, "{name}: the gable ends are closed: {fills}");
+        }
+    }
+
+    #[test]
+    fn really_slanted_sides_are_not_squared() {
+        // a trapezoid's sides 15° off square keep their lines
+        let slanted = vec![[0.0, 0.0], [500.0, 0.0], [420.0, 300.0], [60.0, 300.0]];
+        assert!(near_poly(&square_up(&slanted, 15.0).0, &slanted, 1e-6));
+        // one wall 10° off a rectangle stays so; the 2° one is set square
+        let p = vec![[0.0, 0.0], [500.0, 0.0], [500.0 + 300.0 * (10f64).to_radians().tan(), 300.0], [0.0, 300.0]];
+        let (q, _) = square_up(&p, 15.0);
+        assert!(!square_cornered(&q), "{q:?}");
+        let p = vec![[0.0, 0.0], [500.0, 0.0], [500.0 + 300.0 * (2f64).to_radians().tan(), 300.0], [0.0, 300.0]];
+        let (q, src) = square_up(&p, 15.0);
+        assert!(square_cornered(&q) && q.len() == 4, "{q:?}");
+        assert_eq!(src, vec![vec![0], vec![1], vec![2], vec![3]]);
+        let pier = vec![[-2427.0, -538.0], [-2427.0, -1356.0], [-2530.0, -1459.0], [-2318.0, -1670.0], [-2186.0, -1543.0], [-1927.0, -1543.0], [-1927.0, -538.0]];
+        let (q, _) = square_up(&pier, 15.0);
+        assert_eq!(q.len(), 7);
+        assert!(near_poly(&q, &pier, 4.0), "{q:?}");
     }
 
     #[test]

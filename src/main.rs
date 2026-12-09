@@ -84,6 +84,7 @@ mod pick;
 mod mapname;
 mod plainbuild;
 mod proplight;
+mod shortmat;
 mod gameview;
 mod gaps;
 mod bounds;

@@ -2541,6 +2541,24 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                 }
                 None => text,
             };
+            // only vbsp++ is told where else to look for materials
+            let (text, short_files) = match vfs.as_deref().filter(|_| is_pp(&setup.tools[0])) {
+                Some(v) => crate::shortmat::stage(text, &setup.name, &|m| crate::material::param(v, m, "$envmap"), &|m| {
+                    v.read(&format!("materials/{}.vmt", crate::vfs::normalize(m).trim_start_matches("materials/").trim_end_matches(".vmt")))
+                }),
+                None => (text, Vec::new()),
+            };
+            if !short_files.is_empty() {
+                let root = work.path().join(".rh_short");
+                let wrote = short_files.iter().try_for_each(|(rel, bytes)| {
+                    let p = root.join(rel);
+                    std::fs::create_dir_all(p.parent().unwrap_or(&root)).and_then(|_| std::fs::write(&p, bytes))
+                });
+                match wrote {
+                    Ok(()) => setup.search.push(root),
+                    Err(e) => crate::wlog!("короткие имена материалов для сборки: {e}"),
+                }
+            }
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(None) => -1,
                 Ok(Some(_scaled_static_props)) => {
@@ -2588,6 +2606,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                                 // `slot_search_lease` outlive `stand_in`, `build` (compilers + packing),
                                 // and `drop(view)` before being dropped
                                 let view = stand_in(&st, &mut setup, &work);
+                                packed_extra.extend(short_files);
                                 let code = build(&st, &setup, &source, sky_room, &work, &base, &m, gentle, &own, &packed_extra, vfs.as_deref(), &held, target.as_deref(), game_root.as_deref(), nav_follows, &expected);
                                 drop(view);
                                 drop(search_lease);

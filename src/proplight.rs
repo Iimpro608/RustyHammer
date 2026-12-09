@@ -255,10 +255,13 @@ pub fn stage(path: &std::path::Path, text: String, plan: &Plan) -> Result<String
     for (id, at) in &plan.lift {
         let Some(mut e) = doc.get(*id).cloned() else { continue };
         let name = format!("rh_lighting_{id}");
+        // info_lighting lives in the compilers only, for prop_static; a prop that is an entity in the game
+        // looks its point up there, so it needs one that is still in the map
+        let class = if e.class().eq_ignore_ascii_case("prop_static") { "info_lighting" } else { "info_target" };
         e.set("lightingorigin", name.clone());
         doc.put(*id, Some(e))?;
         let point = crate::doc::Ent {
-            kv: vec![("classname".into(), "info_lighting".into()), ("targetname".into(), name), ("origin".into(), crate::doc::fmt_vec3(at.to_array()))],
+            kv: vec![("classname".into(), class.into()), ("targetname".into(), name), ("origin".into(), crate::doc::fmt_vec3(at.to_array()))],
             subs: String::new(),
         };
         let nid = doc.alloc_id();
@@ -336,7 +339,7 @@ mod tests {
         let d = crate::doc::Doc::from_text("x.vmf".into(), out.clone()).unwrap();
         assert_eq!(d.get(7).and_then(|e| e.get("lightingorigin")), Some("rh_lighting_7"));
         assert_eq!(d.get(8).and_then(|e| e.get("disableshadows")), Some("1"));
-        let (_, li) = d.points().find(|(_, e)| e.class() == "info_lighting").expect("info_lighting");
+        let (_, li) = d.points().find(|(_, e)| e.class() == "info_target").expect("info_target");
         assert_eq!(li.get("targetname"), Some("rh_lighting_7"));
         assert_eq!(li.vec3("origin"), Some([-2890.0, -786.0, -33.5]));
         // nothing to do: the text as it was

@@ -286,7 +286,8 @@ fn ring_frame(world: &World) -> RingFrame {
             for id in s.ids.iter().chain(&s.carried_solids).take(4000) {
                 let yaw_only = brushes
                     .and_then(|b| b.info.get(id))
-                    .map_or_else(|| ed.doc.solid(*id).is_some_and(crate::brushedit::has_disp), |i| i.geo.disp || i.geo.water);
+                    .map_or_else(|| ed.doc.solid(*id).is_some_and(crate::brushedit::has_disp), |i| i.geo.disp || i.geo.water)
+                    || ed.doc.solid_owner(*id).is_some_and(|o| crate::modeldoor::is_controller_solid(&ed.doc, *id, o));
                 if yaw_only {
                     return RingFrame::YawOnly;
                 }
@@ -299,7 +300,7 @@ fn ring_frame(world: &World) -> RingFrame {
             if view.is_some_and(|v| v.hidden.contains(id)) || !ed.doc.is_point(*id) {
                 continue;
             }
-            if ed.doc.get(*id).is_some_and(yaw_only_ent) {
+            if ed.doc.get(*id).is_some_and(yaw_only_ent) || crate::modeldoor::controller_of(&ed.doc, *id).is_some() {
                 return RingFrame::YawOnly;
             }
         }
@@ -309,7 +310,7 @@ fn ring_frame(world: &World) -> RingFrame {
     let mut first = None;
     for id in sel.ids.iter().take(4000) {
         let Some(e) = ed.doc.get(*id) else { continue };
-        if yaw_only_ent(e) {
+        if yaw_only_ent(e) || crate::modeldoor::controller_of(&ed.doc, *id).is_some() {
             return RingFrame::YawOnly;
         }
         first.get_or_insert_with(|| e.vec3("angles").unwrap_or([0.0; 3]));

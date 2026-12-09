@@ -477,6 +477,7 @@ pub fn word_of(h: &Head) -> &'static str {
         "lift" => "Лифт",
         "bridge" => "Мост",
         "turn" => "Поворотная часть",
+        "model_door" => "Дверь из модели",
         _ if h.class().eq_ignore_ascii_case("func_rot_button") => "Рычаг",
         _ if h.class().eq_ignore_ascii_case("prop_static") => "Модель",
         _ => kind_of(h.class()).word(),
@@ -1381,6 +1382,19 @@ pub enum MechReq {
         id: u64,
         axis: String,
     },
+    /// Convert a model prop into a physical edge-hinged door (`side`: 0 left, 1 right).
+    ModelDoor {
+        #[serde(rename = "ent")]
+        id: u64,
+        #[serde(default)]
+        side: usize,
+    },
+    /// Switch left/right physical hinge on a converted model door (`ent`: model or controller id).
+    ModelDoorHinge {
+        #[serde(rename = "ent")]
+        id: u64,
+        side: usize,
+    },
 }
 
 fn yes() -> bool {
@@ -1443,6 +1457,9 @@ pub fn moved_heads(world: &World, list: Vec<Moving>, m: &crate::brushedit::Rigid
     let mut out = Vec::new();
     let mut tilted = false;
     for mv in list {
+        if crate::modeldoor::is_controller(&mv.head) {
+            continue;
+        }
         let mut h = mv.head.clone();
         if mv.whole {
             tilted |= carry_keys(&mut h, m);
@@ -1742,6 +1759,9 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             Ok(v)
         }
         MechReq::Hinge { id, at } => {
+            if world.resource::<Editor>().doc.head(id).is_some_and(|h| crate::modeldoor::is_controller(&h)) {
+                return crate::modeldoor::set_hinge(world, id, at);
+            }
             let (_, bx) = brushes_of(world, id);
             let (lo, hi) = bx.ok_or("у этой вещи нет блоков")?;
             let hs = hinges(lo, hi);
@@ -1807,6 +1827,8 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
             Ok(json!(crate::mechcount::counts_for(&ix, id).iter().map(crate::mechcount::count_json).collect::<Vec<_>>()))
         }
         MechReq::Axis { id, axis } => crate::mechspin::set_axis(world, id, crate::mechspin::axis_of(&axis).ok_or("axis: x, y, z")?),
+        MechReq::ModelDoor { id, side } => crate::modeldoor::convert(world, id, side),
+        MechReq::ModelDoorHinge { id, side } => crate::modeldoor::set_hinge(world, id, side),
         MechReq::Select { id, focus } => {
             if world.resource::<Editor>().doc.head(id).is_none() {
                 return Err(format!("нет вещи {id}"));
@@ -1822,9 +1844,22 @@ pub fn action(world: &mut World, r: MechReq) -> ActionResult {
 
 /// Selects a thing: a point entity, or the brushes of a brush entity.
 pub fn select_entity(world: &mut World, id: u64) {
-    let point = world.resource::<Editor>().doc.is_point(id);
+    let (point, door_solid) = {
+        let doc = &world.resource::<Editor>().doc;
+        (doc.is_point(id), crate::modeldoor::solid_of_model(doc, id))
+    };
     if point {
-        world.resource_mut::<crate::brushes::BrushSel>().ids.clear();
+        if let Some(sid) = door_solid {
+            if world.contains_resource::<crate::brushes::Brushes>() {
+                crate::brushes::select(world, vec![sid], false, Some(sid), None);
+            } else if let Some(mut bs) = world.get_resource_mut::<crate::brushes::BrushSel>() {
+                bs.ids = [sid].into_iter().collect();
+                bs.seed = Some(sid);
+                bs.reach = None;
+            }
+        } else {
+            world.resource_mut::<crate::brushes::BrushSel>().ids.clear();
+        }
         world.resource_mut::<crate::editor::Selection>().ids = [id].into_iter().collect();
     } else {
         let (ids, _) = brushes_of(world, id);
@@ -2043,7 +2078,14 @@ fn zone(world: &mut World, a: [f64; 3], b: [f64; 3], once: bool) -> ActionResult
 pub struct Preview(pub Option<(u64, std::time::Instant, f32)>);
 
 fn preview_secs(world: &World, id: u64) -> Option<f32> {
-    let h = world.resource::<Editor>().doc.head(id)?;
+    let doc = &world.resource::<Editor>().doc;
+    let h = doc.head(id)?;
+    if let Some(ctrl_id) = crate::modeldoor::controller_of(doc, id).or_else(|| crate::modeldoor::is_controller(&h).then_some(id)) {
+        let ch = doc.head(ctrl_id)?;
+        let speed = num(&ch, "speed", 100.0).max(1.0);
+        let len = num(&ch, "distance", 90.0).abs();
+        return Some(((len / speed) as f32).clamp(0.4, 4.0));
+    }
     if h.class().eq_ignore_ascii_case("func_breakable") {
         return Some(0.9);
     }
@@ -2124,6 +2166,8 @@ pub struct Lines {
     /// The ghost is a prop door's model box: it stands at the door's origin, turned by its yaw.
     prop: bool,
     ghost_yaw: f64,
+    /// Oriented local-to-world transform for a converted model door's collision/leaf prism.
+    ghost_xf: Option<crate::brushedit::Rigid>,
     /// The ghosts break apart instead of moving, coloured by what they are made of.
     burst: Option<Color>,
     /// The other leaf of a pair plays its own motion beside the first.
@@ -2369,6 +2413,7 @@ fn prepare(world: &mut World) {
             let v = crate::mechcount::counter_target(ix, t);
             if v.is_empty() { vec![t] } else { v }
         };
+        let md_ctrl = crate::modeldoor::controller_of(&world.resource::<Editor>().doc, id);
         let mut pairs: Vec<(u64, u64)> = ix.links(id).iter().flat_map(|k| k.targets.iter().flat_map(|t| past(*t)).map(move |t| (id, t))).collect();
         for (f, _) in ix.incoming(id) {
             if crate::mechcount::counter_target(ix, f).is_empty() {
@@ -2377,6 +2422,17 @@ fn prepare(world: &mut World) {
         }
         for c in crate::mechcount::counts_for(ix, id) {
             pairs.extend(c.sources.iter().map(|s| (s.0, id)));
+        }
+        if let Some(cid) = md_ctrl {
+            pairs.extend(ix.links(cid).iter().flat_map(|k| k.targets.iter().flat_map(|t| past(*t)).map(move |t| (cid, t))));
+            for (f, _) in ix.incoming(cid) {
+                if crate::mechcount::counter_target(ix, f).is_empty() {
+                    pairs.push((f, cid));
+                }
+            }
+            for c in crate::mechcount::counts_for(ix, cid) {
+                pairs.extend(c.sources.iter().map(|s| (s.0, cid)));
+            }
         }
         pairs.extend(picked.iter().map(|s| (*s, id)));
         pairs.sort_unstable();
@@ -2415,7 +2471,7 @@ fn prepare(world: &mut World) {
                 }
             };
             // a leaf of a pair is set from the pair's card for both: no grip that moves one
-            l.end = end.filter(|_| partner.is_none()).map(|kind| End { id, c: grip(&kind), kind });
+            l.end = end.filter(|_| partner.is_none() && !crate::modeldoor::is_controller(&h)).map(|kind| End { id, c: grip(&kind), kind });
             if let Some((c, r)) = spin_axis(&h, lo, hi) {
                 l.rings = Some((id, c, r, crate::mechspin::axis(&h)));
             }
@@ -2452,10 +2508,36 @@ fn prepare(world: &mut World) {
                 None => {}
             }
         }
+        if l.hinge.is_none() {
+            let md_hinge = {
+                let doc = &world.resource::<Editor>().doc;
+                let lib = world.get_resource::<crate::assets::Lib>();
+                crate::modeldoor::pair_geo(doc, id, |m| lib.and_then(|l| l.models.get(m)).map(|r| r.info.clone())).and_then(|(cid, _, geo)| {
+                    let ch = doc.head(cid)?;
+                    let o = num3(&ch, "origin");
+                    Some((bevy([o[0], o[1], geo.z_span[0]]), bevy([o[0], o[1], geo.z_span[1]])))
+                })
+            };
+            l.hinge = md_hinge;
+        }
     }
     if let Some((pid, _, _)) = world.resource::<Preview>().0 {
+        let md_preview = {
+            let doc = &world.resource::<Editor>().doc;
+            let lib = world.get_resource::<crate::assets::Lib>();
+            crate::modeldoor::pair_geo(doc, pid, |m| lib.and_then(|l| l.models.get(m)).map(|r| r.info.clone())).and_then(|(cid, _, geo)| {
+                let ch = doc.head(cid)?;
+                let o = num3(&ch, "origin");
+                let deg = num(&ch, "distance", 90.0) * if flags(&ch) & SF_ROT_REVERSE != 0 { -1.0 } else { 1.0 };
+                Some((geo, o, deg))
+            })
+        };
         let h = world.resource::<Editor>().doc.head(pid);
-        if let Some(h) = h {
+        if let Some((geo, o, deg)) = md_preview {
+            l.ghosts.push((geo.local_lo, geo.local_hi));
+            l.ghost_xf = Some(geo.xf);
+            l.ghost_motion = Some(Motion::Turn(o, 0, deg));
+        } else if let Some(h) = h {
             if h.class().eq_ignore_ascii_case("prop_door_rotating") {
                 let model = h.get("model").unwrap_or(crate::build::leaf::DOOR_MODEL).to_string();
                 let bx = world.get_resource::<crate::assets::Lib>().and_then(|lib| crate::build::leaf::model_box(&lib.vfs, &model));
@@ -2614,6 +2696,10 @@ fn draw(mut g: Gizmos<MechGizmos>, l: Res<Lines>, pv: Res<Preview>, u: Option<Re
             Motion::Turn(o, _, deg) if l.prop => {
                 // a prop door: its model box stands at its origin, turned by its yaw
                 edges(&mut g, *lo, *hi, |p| turn([o[0] + p[0], o[1] + p[1], o[2] + p[2]], o, 0, yaw + deg * s as f64), ghost)
+            }
+            Motion::Turn(o, axis, deg) if l.ghost_xf.is_some() => {
+                let xf = l.ghost_xf.unwrap();
+                edges(&mut g, *lo, *hi, |p| turn(xf.point(p), o, axis, deg * s as f64), ghost)
             }
             Motion::Turn(o, axis, deg) => edges(&mut g, *lo, *hi, |p| turn(p, o, axis, deg * s as f64), ghost),
         }

@@ -616,12 +616,35 @@ pub fn group(world: &mut World, ids: &[u64], ungroup: bool) -> ActionResult {
         let doc = &world.resource::<Editor>().doc;
         ids.iter().copied().filter(|id| member_sig(doc, *id).is_some()).collect()
     };
+    if !ungroup {
+        let doc = &world.resource::<Editor>().doc;
+        for id in uniq.clone() {
+            if let Some((mid, _, sid)) = crate::modeldoor::is_pair_member(doc, id) {
+                uniq.push(mid);
+                uniq.push(sid);
+            }
+        }
+    }
     uniq.sort_unstable();
     uniq.dedup();
     if !ungroup && uniq.len() < 2 {
         return Err("a group needs at least two entities".into());
     }
     let mut g = world.remove_resource::<Groups>().unwrap_or_default();
+    if ungroup {
+        let blocked = {
+            let doc = &world.resource::<Editor>().doc;
+            uniq.iter().any(|id| {
+                g.of.get(id)
+                    .and_then(|k| g.list.get(k))
+                    .is_some_and(|members| crate::modeldoor::is_pair_group(doc, members))
+            })
+        };
+        if blocked {
+            world.insert_resource(g);
+            return Err(crate::modeldoor::UNGROUP_REFUSAL.into());
+        }
+    }
     let before = (g.list.clone(), g.of.clone());
     for id in &uniq {
         if let Some(k) = g.of.get(id).copied() {

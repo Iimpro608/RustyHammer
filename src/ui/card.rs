@@ -49,6 +49,8 @@ pub struct CardUi {
     /// «Материалы модели»: a small picture of a material, and whether it was made for brushes.
     mat_pics: HashMap<String, Option<egui::TextureHandle>>,
     mat_brush: HashMap<String, bool>,
+    /// Last copied key-value row mark and timestamp for brief copy confirmation.
+    copied_kv: Option<(String, std::time::Instant)>,
 }
 
 impl CardUi {
@@ -167,7 +169,12 @@ pub fn panel(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: CardC
             }
             return;
         }
-        if sel.ids.len() > 1 || c.brush.is_some_and(|b| b.count > 0) {
+        let solo_model_door = sel.ids.len() == 1
+            && c.brush.is_some_and(|b| {
+                let mid = *sel.ids.iter().next().unwrap();
+                crate::modeldoor::is_pair_selection(&ed.doc, mid, &b.ids)
+            });
+        if sel.ids.len() > 1 || (c.brush.is_some_and(|b| b.count > 0) && !solo_model_door) {
             multi(ui, u, actions, ed, &c);
             return;
         }
@@ -422,7 +429,8 @@ fn more_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, c: &Car
             theme::mark(ui.ctx(), "card:class", r.rect);
         }
         if let Some(e) = e {
-            egui::CollapsingHeader::new("Все ключи").default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, true));
+            let hdr = egui::CollapsingHeader::new("Все ключи").default_open(false).show(ui, |ui| kv_table(ui, u, actions, e, true));
+            theme::mark(ui.ctx(), "card:more:all_keys", hdr.header_response.rect);
         }
     });
 }
@@ -535,7 +543,8 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
     let door = lc == "prop_door_rotating";
     // specialized props (doors, ragdolls, vehicles, detail props...) keep their own class and behavior
     let regular_prop = crate::things::is_regular_prop_class(&lc);
-    if let (Some(m), Some(info), true) = (&model, &info, regular_prop) {
+    let is_model_door = crate::modeldoor::controller_of(&ed.doc, id).is_some();
+    if let (Some(m), Some(info), true, false) = (&model, &info, regular_prop, is_model_door) {
         theme::rule(ui);
         super::things::model_kind(ui, u, actions, e, m, info);
     }
@@ -610,7 +619,7 @@ fn single(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor
         }
         _ => {}
     }
-    super::mech::point_block(ui, u, actions, ed, id);
+    super::mech::point_block(ui, u, actions, ed, id, info.as_ref());
     crate::objhist::card_section(ui, &mut u.hist, &u.icons, actions);
 }
 
@@ -991,6 +1000,224 @@ fn sound_block(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, id: u6
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KvCols {
+    key_w: f32,
+    val_w: f32,
+    actions_w: f32,
+    btn: f32,
+    gap: f32,
+    btn_gap: f32,
+}
+
+/// Bounded available width for key-value rows, clamped to the visible clip area
+/// so rows cannot widen the parent layout or scroll viewport.
+fn kv_avail_width(ui: &egui::Ui) -> f32 {
+    let clip_w = (ui.clip_rect().right() - ui.cursor().left()).max(0.0);
+    ui.available_width().min(clip_w).max(0.0)
+}
+
+/// Isolated child `Ui` at `rect` whose clip rect is bounded horizontally to `rect` and vertically
+/// to `parent_clip`, without allocating or growing the parent `Ui`.
+fn kv_clipped_child(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    rect: Rect,
+    layout: egui::Layout,
+    parent_clip: Rect,
+) -> egui::Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id_salt)
+            .max_rect(rect)
+            .layout(layout),
+    );
+    let horiz = Rect::from_min_max(
+        egui::pos2(rect.min.x, parent_clip.min.y),
+        egui::pos2(rect.max.x, parent_clip.max.y),
+    );
+    child.set_clip_rect(parent_clip.intersect(horiz));
+    child
+}
+
+/// Column widths measured from outer available width before laying out rows, so value inputs keep
+/// majority width and copy/remove buttons stay reachable on narrow side panels and scaled UI.
+fn kv_cols(total_w: f32) -> KvCols {
+    let btn = 18.0;
+    let btn_gap = 2.0;
+    let gap = 6.0;
+    let actions_w = btn * 2.0 + btn_gap;
+    let avail = total_w.max(150.0);
+    let inner = (avail - actions_w - gap * 2.0).max(96.0);
+    let key_w = (inner * 0.34).clamp(58.0, 112.0).min((inner * 0.42).max(52.0));
+    let val_w = (inner - key_w).max(56.0);
+    KvCols { key_w, val_w, actions_w, btn, gap, btn_gap }
+}
+
+/// Column widths for the "new key" row, aligned to outer available width.
+fn new_key_cols(total_w: f32) -> (f32, f32, f32, f32) {
+    let btn = 18.0;
+    let gap = 6.0;
+    let avail = total_w.max(150.0);
+    let inner = (avail - btn - gap * 2.0).max(108.0);
+    let key_w = (inner * 0.36).clamp(58.0, 112.0).min((inner * 0.44).max(52.0));
+    let val_w = (inner - key_w).max(56.0);
+    (key_w, val_w, btn, gap)
+}
+
+fn kv_row_bg(row_idx: usize) -> Color32 {
+    if row_idx % 2 == 1 { Color32::from_white_alpha(7) } else { Color32::TRANSPARENT }
+}
+
+fn kv_readonly_value(ui: &mut egui::Ui, width: f32, text: &str, muted: bool, tip: &str) -> egui::Response {
+    let inner_w = (width - 8.0).max(40.0);
+    let frame = egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::LINE))
+        .corner_radius(3)
+        .inner_margin(egui::Margin::symmetric(4, 2))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            let col = if muted { TEXT_DIM } else { TEXT };
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(col)).truncate())
+        });
+    frame.response.union(frame.inner).on_hover_text(tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kv_row_shell(
+    ui: &mut egui::Ui,
+    icons: &icons::IconSet,
+    row_w: f32,
+    cols: KvCols,
+    row_idx: usize,
+    prefix: &str,
+    raw_key: &str,
+    readonly: bool,
+    copy_text: Option<&str>,
+    del_tip: &str,
+    recent_copy: Option<&str>,
+    did_copy: &mut Option<(String, String)>,
+    value_ui: impl FnOnce(&mut egui::Ui, f32, &mut Option<(String, String)>) -> egui::Response,
+) -> bool {
+    let kl = raw_key.to_ascii_lowercase();
+    let (cap, key_tip) = names::key_caption_and_tip(raw_key);
+    let copy_mark = format!("{prefix}:copy:{kl}");
+    let copied = recent_copy == Some(copy_mark.as_str());
+    let can_copy = copy_text.is_some_and(|s| !s.is_empty());
+    let mut removed = false;
+
+    let start = ui.cursor().min;
+    let pad_y = 2.0_f32;
+    let content_y = start.y + pad_y;
+    let max_h = ui.available_height().clamp(200.0, 4096.0);
+    let parent_clip = ui.clip_rect();
+    let bg = kv_row_bg(row_idx);
+    let bg_idx = (bg != Color32::TRANSPARENT).then(|| ui.painter().add(egui::Shape::Noop));
+
+    let row_max_rect = Rect::from_min_size(start, vec2(row_w, max_h));
+    let mut row_ui = kv_clipped_child(
+        ui,
+        ("kv_row", prefix, raw_key, row_idx),
+        row_max_rect,
+        egui::Layout::top_down(egui::Align::LEFT),
+        parent_clip,
+    );
+    let row_clip = row_ui.clip_rect();
+
+    let key_rect = Rect::from_min_size(egui::pos2(start.x, content_y), vec2(cols.key_w, max_h));
+    let mut key_ui = kv_clipped_child(
+        &mut row_ui,
+        "key",
+        key_rect,
+        egui::Layout::top_down(egui::Align::LEFT),
+        row_clip,
+    );
+    key_ui.set_min_width(cols.key_w);
+    key_ui.set_max_width(cols.key_w);
+    let rt = match &cap {
+        Some(ru) => egui::RichText::new(ru).size(12.0).color(TEXT),
+        None => theme::dim(raw_key).size(12.0),
+    };
+    let key_r = key_ui.add(egui::Label::new(rt).wrap()).on_hover_text(key_tip);
+    theme::mark(key_ui.ctx(), format!("{prefix}:key:{kl}"), key_r.rect);
+    let key_h = key_ui.min_rect().height();
+
+    let val_x = start.x + cols.key_w + cols.gap;
+    let val_rect = Rect::from_min_size(egui::pos2(val_x, content_y), vec2(cols.val_w, 20.0));
+    let mut val_ui = kv_clipped_child(
+        &mut row_ui,
+        "val",
+        val_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        row_clip,
+    );
+    val_ui.set_min_width(cols.val_w);
+    val_ui.set_max_width(cols.val_w);
+    let val_r = value_ui(&mut val_ui, cols.val_w, did_copy);
+    theme::mark(val_ui.ctx(), format!("{prefix}:val:{kl}"), val_r.rect);
+    if can_copy {
+        if let Some(txt) = copy_text {
+            let txt_owned = txt.to_string();
+            let cm = copy_mark.clone();
+            val_r.context_menu(|ui| {
+                if ui.button("Копировать").clicked() {
+                    *did_copy = Some((cm, txt_owned.clone()));
+                    ui.close();
+                }
+            });
+        }
+    }
+    let val_h = val_ui.min_rect().height();
+
+    let act_x = val_x + cols.val_w + cols.gap;
+    let act_rect = Rect::from_min_size(egui::pos2(act_x, content_y), vec2(cols.actions_w, 20.0));
+    let mut act_ui = kv_clipped_child(
+        &mut row_ui,
+        "act",
+        act_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        row_clip,
+    );
+    act_ui.set_min_width(cols.actions_w);
+    act_ui.set_max_width(cols.actions_w);
+    act_ui.spacing_mut().item_spacing.x = cols.btn_gap;
+    let copy_tip = if !can_copy {
+        "Нечего копировать"
+    } else if copied {
+        "Скопировано"
+    } else {
+        "Копировать"
+    };
+    let copy_r = theme::icon_button_sized(&mut act_ui, icons, Icon::ClipCopy, copy_tip, copied, can_copy, cols.btn);
+    theme::mark(act_ui.ctx(), copy_mark.as_str(), copy_r.rect);
+    if copy_r.clicked() && can_copy {
+        if let Some(txt) = copy_text {
+            *did_copy = Some((copy_mark, txt.to_string()));
+        }
+    }
+    if readonly {
+        act_ui.allocate_space(vec2(cols.btn, cols.btn));
+    } else {
+        let del_r = theme::icon_button_sized(&mut act_ui, icons, Icon::Close, del_tip, false, true, cols.btn);
+        theme::mark(act_ui.ctx(), format!("{prefix}:del:{kl}"), del_r.rect);
+        if del_r.clicked() {
+            removed = true;
+        }
+    }
+    let act_h = act_ui.min_rect().height();
+
+    let content_h = key_h.max(val_h).max(act_h).max(20.0);
+    let row_rect = Rect::from_min_size(start, vec2(row_w, content_h + pad_y * 2.0));
+    if let Some(idx) = bg_idx {
+        ui.painter().set(idx, egui::Shape::rect_filled(row_rect, 2.0, bg));
+    }
+    theme::mark(ui.ctx(), format!("{prefix}:row:{kl}"), row_rect);
+    ui.advance_cursor_after_rect(row_rect);
+    removed
+}
+
 /// Keyvalues with Russian captions; a value edits in place and is written on Enter or whatever comes next.
 fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, all: bool) {
     let id = u.num.id;
@@ -998,34 +1225,97 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
     if !matches!(&u.card.kv, Some((i, r, _)) if *i == id && *r == rev) {
         u.card.kv = Some((id, rev, e.kv.clone()));
     }
+    let row_w = kv_avail_width(ui);
+    let cols = kv_cols(row_w);
     let skip = ["classname", "origin", "angles", "id", "hammerid"];
+    let recent_copy = u
+        .card
+        .copied_kv
+        .as_ref()
+        .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(2))
+        .map(|(m, _)| m.clone());
+    let mut did_copy: Option<(String, String)> = None;
     let mut remove: Option<String> = None;
-    if u.card.kv.as_ref().is_some_and(|(_, _, rows)| rows.iter().all(|(k, _)| skip.contains(&k.as_str()))) {
+    let mut row_idx = 0usize;
+
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if all {
+        let cls = e.class().to_string();
+        let tip = format!("classname = {cls}\nИгровой класс объекта. Меняется через настройки карточки");
+        kv_row_shell(
+            ui,
+            &u.icons,
+            row_w,
+            cols,
+            row_idx,
+            "card:kv",
+            "classname",
+            true,
+            Some(cls.as_str()),
+            "",
+            recent_copy.as_deref(),
+            &mut did_copy,
+            |ui, val_w, _| kv_readonly_value(ui, val_w, &cls, false, &tip),
+        );
+        row_idx += 1;
+    }
+
+    let has_other = u.card.kv.as_ref().is_some_and(|(_, _, rows)| rows.iter().any(|(k, _)| !skip.contains(&k.to_ascii_lowercase().as_str())));
+    if !has_other {
         ui.label(theme::faint("других ключей нет"));
-    } else {
-        egui::Grid::new(("kv", all)).num_columns(3).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
-            let Some((_, _, rows)) = u.card.kv.as_mut() else { return };
-            for (k, v) in rows.iter_mut() {
-                if skip.contains(&k.as_str()) {
-                    continue;
-                }
-                match names::key_ru(k) {
-                    Some(ru) => ui.label(egui::RichText::new(ru).size(12.5)).on_hover_text(k.as_str()),
-                    None => ui.label(theme::dim(k.as_str())),
-                };
-                // a grid column is as wide as it was last frame, so the field settles at its floor: in the narrower
-                // panel of a large interface the floor is raised so a colour (four numbers) still fits
-                let floor = if theme::zoom(ui.ctx()) > 1.0 { 120.0 } else { 80.0 };
-                let (key, was, w) = (k.clone(), v.clone(), (ui.available_width() - 24.0).max(floor));
-                super::typing::text(ui, super::typing::Owner::Ent(id), egui::Id::new(("kv", id, k.as_str())), v, |t| t.desired_width(w).font(egui::TextStyle::Small), move |t| (t != was).then(|| set_for(id, &[(key.as_str(), t.to_string())])));
-                if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать ключ {k}"), false, true, 16.0).clicked() {
-                    remove = Some(k.clone());
-                }
-                ui.end_row();
+    } else if let Some((_, _, rows)) = u.card.kv.as_ref() {
+        for (k, v) in rows {
+            let kl = k.to_ascii_lowercase();
+            if skip.contains(&kl.as_str()) {
+                continue;
             }
-        });
+            let key = k.clone();
+            let was = v.clone();
+            let val_tip = if v.is_empty() {
+                format!("{k}: пусто")
+            } else {
+                format!("{k} = {v}")
+            };
+            let del_tip = format!("Убрать ключ {k}");
+            let removed = kv_row_shell(
+                ui,
+                &u.icons,
+                row_w,
+                cols,
+                row_idx,
+                "card:kv",
+                k,
+                false,
+                Some(v.as_str()),
+                &del_tip,
+                recent_copy.as_deref(),
+                &mut did_copy,
+                |ui, val_w, _| {
+                    let te_w = (val_w - 8.0).max(40.0);
+                    let typed = super::typing::text(
+                        ui,
+                        super::typing::Owner::Ent(id),
+                        egui::Id::new(("kv", id, k.as_str())),
+                        v,
+                        |t| t.desired_width(te_w).font(egui::TextStyle::Small),
+                        move |t| (t != was).then(|| set_for(id, &[(key.as_str(), t.to_string())])),
+                    );
+                    typed.resp.on_hover_text(val_tip)
+                },
+            );
+            if removed {
+                remove = Some(k.clone());
+            }
+            row_idx += 1;
+        }
+    }
+    if let Some((mark, text)) = did_copy {
+        if crate::mapclip::put_system(&text).is_ok() {
+            u.card.copied_kv = Some((mark, std::time::Instant::now()));
+        }
     }
     if all {
+        ui.add_space(2.0);
         new_key_row(ui, u, actions);
     }
     if let Some(k) = remove {
@@ -1037,18 +1327,90 @@ fn kv_table(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, e: &Ent, 
 
 /// A new key for everything selected: name, value, Enter.
 fn new_key_row(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions) {
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut u.card.new_key).hint_text("новый ключ").desired_width(110.0).font(egui::TextStyle::Small));
-        let r = ui.add(egui::TextEdit::singleline(&mut u.card.new_val).hint_text("значение").desired_width((ui.available_width() - 30.0).max(60.0)).font(egui::TextStyle::Small));
-        let go = theme::icon_button_sized(ui, &u.icons, Icon::Place, "Добавить ключ (Enter)", false, !u.card.new_key.trim().is_empty(), 18.0).clicked()
-            || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-        let k = u.card.new_key.trim().to_string();
-        if go && !k.is_empty() && !k.eq_ignore_ascii_case("id") {
-            set_kv(actions, &[(k.as_str(), u.card.new_val.clone())]);
-            u.card.new_key.clear();
-            u.card.new_val.clear();
-        }
-    });
+    let row_w = kv_avail_width(ui);
+    let (key_w, val_w, btn, gap) = new_key_cols(row_w);
+    let start = ui.cursor().min;
+    let row_h = 22.0_f32;
+    let parent_clip = ui.clip_rect();
+
+    let row_max_rect = Rect::from_min_size(start, vec2(row_w, row_h));
+    let mut row_ui = kv_clipped_child(
+        ui,
+        "kv_new_key_row",
+        row_max_rect,
+        egui::Layout::top_down(egui::Align::LEFT),
+        parent_clip,
+    );
+    let row_clip = row_ui.clip_rect();
+
+    let key_rect = Rect::from_min_size(start, vec2(key_w, row_h));
+    let mut key_ui = kv_clipped_child(
+        &mut row_ui,
+        "key",
+        key_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        row_clip,
+    );
+    key_ui.set_min_width(key_w);
+    key_ui.set_max_width(key_w);
+    let rk = key_ui.add(
+        egui::TextEdit::singleline(&mut u.card.new_key)
+            .hint_text("новый ключ")
+            .desired_width((key_w - 8.0).max(40.0))
+            .font(egui::TextStyle::Small),
+    );
+    theme::mark(key_ui.ctx(), "card:kv:new_key", rk.rect);
+    let key_h = key_ui.min_rect().height();
+
+    let val_x = start.x + key_w + gap;
+    let val_rect = Rect::from_min_size(egui::pos2(val_x, start.y), vec2(val_w, row_h));
+    let mut val_ui = kv_clipped_child(
+        &mut row_ui,
+        "val",
+        val_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        row_clip,
+    );
+    val_ui.set_min_width(val_w);
+    val_ui.set_max_width(val_w);
+    let r = val_ui.add(
+        egui::TextEdit::singleline(&mut u.card.new_val)
+            .hint_text("значение")
+            .desired_width((val_w - 8.0).max(40.0))
+            .font(egui::TextStyle::Small),
+    );
+    theme::mark(val_ui.ctx(), "card:kv:new_val", r.rect);
+    let val_h = val_ui.min_rect().height();
+
+    let add_x = val_x + val_w + gap;
+    let add_rect = Rect::from_min_size(egui::pos2(add_x, start.y), vec2(btn, row_h));
+    let mut add_ui = kv_clipped_child(
+        &mut row_ui,
+        "add",
+        add_rect,
+        egui::Layout::left_to_right(egui::Align::Center),
+        row_clip,
+    );
+    add_ui.set_min_width(btn);
+    add_ui.set_max_width(btn);
+    let k = u.card.new_key.trim().to_string();
+    let is_class = k.eq_ignore_ascii_case("classname");
+    let allowed = !k.is_empty() && !k.eq_ignore_ascii_case("id") && !is_class;
+    let tip = if is_class { "Класс меняется через настройки карточки" } else { "Добавить ключ (Enter)" };
+    let add_r = theme::icon_button_sized(&mut add_ui, &u.icons, Icon::Place, tip, false, allowed, btn);
+    theme::mark(add_ui.ctx(), "card:kv:new_add", add_r.rect);
+    let add_h = add_ui.min_rect().height();
+
+    let go = add_r.clicked()
+        || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+    if go && allowed {
+        set_kv(actions, &[(k.as_str(), u.card.new_val.clone())]);
+        u.card.new_key.clear();
+        u.card.new_val.clear();
+    }
+
+    let actual_h = key_h.max(val_h).max(add_h).max(row_h);
+    ui.advance_cursor_after_rect(Rect::from_min_size(start, vec2(row_w, actual_h)));
 }
 
 /// One key set on all of `ids`: the things the rows were read from, even if the selection moved on meanwhile.
@@ -1078,34 +1440,110 @@ fn multi_keys(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &ed
                 }
             }
         }
-        let rows = seen.into_iter().map(|(k, (v, n, same))| (k, if same && n == ents.len() { v } else { None }, n)).collect();
+        let mut rows: Vec<(String, Option<String>, usize)> = seen.into_iter().map(|(k, (v, n, same))| (k, if same && n == ents.len() { v } else { None }, n)).collect();
+        if let Some(pos) = rows.iter().position(|(k, _, _)| k == "classname") {
+            let cls_row = rows.remove(pos);
+            rows.insert(0, cls_row);
+        }
         u.card.multi_kv = Some((rev, ids.clone(), rows));
     }
     let total = sel.ids.len();
+    let row_w = kv_avail_width(ui);
+    let cols = kv_cols(row_w);
+    let recent_copy = u
+        .card
+        .copied_kv
+        .as_ref()
+        .filter(|(_, t)| t.elapsed() < std::time::Duration::from_secs(2))
+        .map(|(m, _)| m.clone());
+    let mut did_copy: Option<(String, String)> = None;
     let mut remove: Option<String> = None;
-    egui::Grid::new("multi_kv").num_columns(3).spacing([8.0, 4.0]).striped(true).show(ui, |ui| {
-        let Some((_, _, rows)) = u.card.multi_kv.as_ref() else { return };
-        for (k, v, n) in rows {
-            match names::key_ru(k) {
-                Some(ru) => ui.label(egui::RichText::new(ru).size(12.5)).on_hover_text(k.as_str()),
-                None => ui.label(theme::dim(k.as_str())),
-            };
+
+    ui.spacing_mut().item_spacing.y = 2.0;
+    if let Some((_, _, rows)) = u.card.multi_kv.as_ref() {
+        for (row_idx, (k, v, n)) in rows.iter().enumerate() {
+            let is_class = k == "classname";
             let hint = match v {
                 Some(_) => String::new(),
                 None if *n < total => format!("есть у {n} из {total}"),
                 None => "разные".to_string(),
             };
-            let (key, was, w, all) = (k.clone(), v.clone().unwrap_or_default(), (ui.available_width() - 24.0).max(80.0), ids.clone());
-            let owner = super::typing::Owner::Ent(ids.first().copied().unwrap_or_default());
-            super::typing::text(ui, owner, egui::Id::new(("multi_kv", k.as_str())), &was.clone(), |t| t.hint_text(hint).desired_width(w).font(egui::TextStyle::Small), move |t| {
-                (t != was).then(|| if key == "classname" { Action::Set { ids: Some(all), model: None, skin: None, class: Some(t.to_string()), kv: None } } else { set_many(all, &key, t) })
-            });
-            if theme::icon_button_sized(ui, &u.icons, Icon::Close, &format!("Убрать {k} у всех выбранных"), false, true, 16.0).clicked() {
+            let val_tip = match v {
+                Some(s) if !s.is_empty() => {
+                    if is_class {
+                        format!("classname = {s}\nИгровой класс объекта. Меняется через настройки карточки")
+                    } else {
+                        format!("{k} = {s}")
+                    }
+                }
+                Some(_) => format!("{k}: пусто"),
+                None => {
+                    if is_class {
+                        "classname: у выбранных объектов разные классы".to_string()
+                    } else {
+                        format!("{k}: {hint}")
+                    }
+                }
+            };
+            let del_tip = format!("Убрать {k} у всех выбранных");
+            let removed = if is_class {
+                let shown = v.as_deref().unwrap_or(&hint);
+                kv_row_shell(
+                    ui,
+                    &u.icons,
+                    row_w,
+                    cols,
+                    row_idx,
+                    "card:multi_kv",
+                    k,
+                    true,
+                    v.as_deref(),
+                    &del_tip,
+                    recent_copy.as_deref(),
+                    &mut did_copy,
+                    |ui, val_w, _| kv_readonly_value(ui, val_w, shown, v.is_none(), &val_tip),
+                )
+            } else {
+                let (key, was, all) = (k.clone(), v.clone().unwrap_or_default(), ids.clone());
+                let owner = super::typing::Owner::Ent(ids.first().copied().unwrap_or_default());
+                kv_row_shell(
+                    ui,
+                    &u.icons,
+                    row_w,
+                    cols,
+                    row_idx,
+                    "card:multi_kv",
+                    k,
+                    false,
+                    v.as_deref(),
+                    &del_tip,
+                    recent_copy.as_deref(),
+                    &mut did_copy,
+                    |ui, val_w, _| {
+                        let te_w = (val_w - 8.0).max(40.0);
+                        let typed = super::typing::text(
+                            ui,
+                            owner,
+                            egui::Id::new(("multi_kv", k.as_str())),
+                            &was.clone(),
+                            |t| t.hint_text(hint).desired_width(te_w).font(egui::TextStyle::Small),
+                            move |t| (t != was).then(|| set_many(all, &key, t)),
+                        );
+                        typed.resp.on_hover_text(val_tip)
+                    },
+                )
+            };
+            if removed {
                 remove = Some(k.clone());
             }
-            ui.end_row();
         }
-    });
+    }
+    if let Some((mark, text)) = did_copy {
+        if crate::mapclip::put_system(&text).is_ok() {
+            u.card.copied_kv = Some((mark, std::time::Instant::now()));
+        }
+    }
+    ui.add_space(2.0);
     new_key_row(ui, u, actions);
     if let Some(k) = remove {
         let mut kv = serde_json::Map::new();
@@ -1184,7 +1622,8 @@ fn multi(ui: &mut egui::Ui, u: &mut UiState, actions: &mut Actions, ed: &editor:
     crate::repeat::card_ui(ui, &u.icons, actions);
     more_block(ui, u, actions, c, None);
     egui::CollapsingHeader::new("Числа для всех").default_open(false).show(ui, |ui| multi_numbers(ui, u, actions));
-    egui::CollapsingHeader::new("Ключи выбранных").default_open(false).show(ui, |ui| multi_keys(ui, u, actions, ed, sel));
+    let hdr = egui::CollapsingHeader::new("Ключи выбранных").default_open(false).show(ui, |ui| multi_keys(ui, u, actions, ed, sel));
+    theme::mark(ui.ctx(), "card:multi:keys", hdr.header_response.rect);
     let _ = (TEXT, ACCENT_BG);
 }
 
@@ -1203,5 +1642,22 @@ mod tests {
         let u = w.resource::<crate::ui::UiState>();
         // the next project's «custom/wall» may be another picture made for models
         assert!(u.card.mat_pics.is_empty() && u.card.mat_brush.is_empty() && u.card.sprites.is_empty());
+    }
+
+    #[test]
+    fn kv_columns_give_majority_to_value_and_keep_actions_inside_narrow_panel() {
+        for total_w in [200.0_f32, 236.0, 260.0, 308.0, 420.0] {
+            let c = super::kv_cols(total_w);
+            let sum = c.key_w + c.gap + c.val_w + c.gap + c.actions_w;
+            assert!((sum - total_w).abs() < 0.01, "total_w={total_w} sum={sum}");
+            assert!(c.val_w > c.key_w, "value must outweigh key at {total_w}: key={} val={}", c.key_w, c.val_w);
+            assert!(c.val_w >= 88.0, "value must stay usable at narrow {total_w}: val={}", c.val_w);
+            assert!(c.actions_w >= c.btn * 2.0, "both copy and remove fit at {total_w}");
+
+            let (nk, nv, btn, gap) = super::new_key_cols(total_w);
+            let nsum = nk + gap + nv + gap + btn;
+            assert!((nsum - total_w).abs() < 0.01, "new_key sum={nsum} vs {total_w}");
+            assert!(nv > nk, "new_val must outweigh new_key at {total_w}");
+        }
     }
 }

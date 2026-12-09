@@ -185,22 +185,24 @@ def directions(n):
 
 def first_hits(faces, eyes, dirs, see_through=()):
     """For each eye and direction: (material, distance rounded to 0.1) of the first face seen from its front.
-    Faces of `see_through` materials (glass) do not stop a ray: what is behind them counts as seen."""
+    Faces of `see_through` materials (glass) do not stop a ray: what is behind them counts as seen. A hit is
+    tested even-odd in the face's own plane: vbsp's t-junction fixing can leave a vertex a hair off a straight
+    edge, and a convexity test would then miss the whole face."""
     pre = []
     clear = {m.upper() for m in see_through}
     for mat, poly, n in faces:
         if _dot(n, n) < 0.5 or mat.upper() in clear:
             continue
-        d = _dot(n, poly[0])
-        edges = [(poly[k], _cross(n, _sub(poly[(k + 1) % len(poly)], poly[k]))) for k in range(len(poly))]
+        ax = max(range(3), key=lambda k: abs(n[k]))
+        u, v = [k for k in range(3) if k != ax]
         lo = [min(p[i] for p in poly) - 0.1 for i in range(3)]
         hi = [max(p[i] for p in poly) + 0.1 for i in range(3)]
-        pre.append((mat, n, d, edges, lo, hi))
+        pre.append((mat, n, _dot(n, poly[0]), [(q[u], q[v]) for q in poly], u, v, lo, hi))
     out = []
     for e in eyes:
         for r in dirs:
             best, bm = 1e18, None
-            for mat, n, d, edges, lo, hi in pre:
+            for mat, n, d, pts, u, v, lo, hi in pre:
                 dn = _dot(n, r)
                 if dn >= -1e-9:
                     continue
@@ -210,9 +212,29 @@ def first_hits(faces, eyes, dirs, see_through=()):
                 p = (e[0] + r[0] * t, e[1] + r[1] * t, e[2] + r[2] * t)
                 if not all(lo[i] <= p[i] <= hi[i] for i in range(3)):
                     continue
-                # inside the convex polygon: on the inner side of every edge (winding either way)
-                s = [_dot(_sub(p, a), c) for a, c in edges]
-                if all(x >= -1e-3 for x in s) or all(x <= 1e-3 for x in s):
+                x, y = p[u], p[v]
+                inside = False
+                for k in range(len(pts)):
+                    (x1, y1), (x2, y2) = pts[k], pts[(k + 1) % len(pts)]
+                    if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                        inside = not inside
+                if inside:
                     best, bm = t, mat
             out.append((bm, round(best, 1) if bm else None))
     return out
+
+
+def brushes(b):
+    """Every brush of the BSP as its planes (n, d), bevels left out."""
+    planes = [struct.unpack_from('<4f', b.lump(1), i * 20) for i in range(b.count(1, 20))]
+    sides = [struct.unpack_from('<Hhhh', b.lump(19), i * 8) for i in range(b.count(19, 8))]
+    out = []
+    for i in range(b.count(18, 12)):
+        first, n, _ = struct.unpack_from('<iii', b.lump(18), i * 12)
+        out.append([planes[sides[k][0]] for k in range(first, first + n) if not sides[k][3]])
+    return out
+
+
+def in_brush(bs, p, pad=2.0):
+    """`p` is inside one of the brushes or within `pad` of it: no eye for a ray test."""
+    return any(all(x * p[0] + y * p[1] + z * p[2] - d <= pad for x, y, z, d in pl) for pl in bs)

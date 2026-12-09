@@ -954,7 +954,11 @@ pub fn panel(ui: &mut egui::Ui, ready: bool, rev: (u64, u64), actions: &mut Acti
             }
         }
         if h.skipped.compiler > 0 {
-            ui.label(theme::faint(&format!("Ещё {} спрятаны за другими блоками, но их сборка убирает сама — трогать не нужно.", words_ru(h.skipped.compiler, "грань", "грани", "граней"))));
+            ui.add(egui::Label::new(theme::faint(&format!(
+                "Ещё {} спрятаны за другими блоками. У стен карты их сборка убирает сама, у деталей — не все: такие закрашивает «Сторона закрыта другим блоком» выше.",
+                words_ru(h.skipped.compiler, "грань", "грани", "граней")
+            )))
+            .wrap());
         }
         if h.skipped.overlay + h.skipped.decal > 0 {
             let n = h.skipped.overlay + h.skipped.decal;

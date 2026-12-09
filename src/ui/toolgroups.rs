@@ -180,6 +180,7 @@ pub static TOOLS: &[ToolDef] = &[
     t("world.panel", Group::Light, Cmd::WorldPanel, Icon::World, "Мир", "Ночь, луна, туман и небо всей карты", true, false),
     t("tool.thing", Group::Game, Cmd::ToolThing, Icon::GroupObjects, "Объекты", "Каталог всего, что ставят для игры: игрок, свет, вещи, существа, оружие, звук, зоны, двери — выберите и {mouse:left} по месту", true, false),
     t("opt.heavy", Group::Opt, Cmd::Heavy, Icon::Heavy, "Тяжёлое", "Что нагружает карту и как облегчить", true, false),
+    t("opt.overlap", Group::Opt, Cmd::OptOverlap, Icon::OptOverlap, "Друг в друге", "Найти блоки, которые заходят один в другой: обрезать спрятанное, убрать лишнее", true, false),
     t("opt.hidden", Group::Opt, Cmd::OptHidden, Icon::OptHidden, "Грани", "Найти стороны блоков, которых не видно, и закрасить их «пустотой»", true, false),
     t("opt.detail", Group::Opt, Cmd::OptDetail, Icon::OptDetail, "Детали", "Найти мелкие блоки в стенах и сделать их деталью: карта считается проще", true, false),
     t("opt.portal", Group::Opt, Cmd::OptPortal, Icon::OptPortal, "Порталы", "Найти двери, где портал не даст рисовать комнату за закрытой дверью", true, false),

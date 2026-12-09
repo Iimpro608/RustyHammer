@@ -136,6 +136,9 @@ pub struct Settings {
     /// The tool column and the side panel go semi-transparent while the pointer is away from them. Unset: on,
     /// except when the editor is driven through the control port, so checks of other things see them opaque.
     pub fade_panels: Option<bool>,
+    /// «Порядок» and «Показывать» of the material window, as `faces::MatOrder::code` and `MatShow::code` give them.
+    pub mat_order: String,
+    pub mat_show: String,
     /// Interface language, "ru" or "en"; unset — see `lang::initial`. Left out of the file while unset.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lang_field")]
     pub lang: Option<String>,
@@ -210,6 +213,8 @@ impl Default for Settings {
             move_while_placing: true,
             brush_walls: true,
             fade_panels: None,
+            mat_order: String::new(),
+            mat_show: String::new(),
             lang: None,
         }
     }

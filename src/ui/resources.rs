@@ -22,10 +22,10 @@ use crate::icons::{self, Icon};
 
 /// Gold-edged tag on a tile of the project's own resource.
 pub fn own_badge(p: &egui::Painter, r: Rect) {
-    let g = p.layout_no_wrap("свой".into(), egui::FontId::proportional(10.5), Color32::BLACK);
-    let rr = Rect::from_min_size(r.left_top() + vec2(3.0, 3.0), g.size() + vec2(8.0, 2.0));
-    p.rect_filled(rr, 3.0, ACCENT);
-    p.galley(rr.min + vec2(4.0, 1.0), g, Color32::BLACK);
+    let g = p.layout_no_wrap("свой".into(), egui::FontId::proportional(9.0), Color32::BLACK);
+    let rr = Rect::from_min_size(r.left_top() + vec2(4.0, 4.0), g.size() + vec2(6.0, 0.0));
+    p.rect_filled(rr, 2.0, ACCENT);
+    p.galley(rr.min + vec2(3.0, 0.0), g, Color32::BLACK);
 }
 
 // ------------------------------------------------------------------------------------------ pictures
@@ -570,7 +570,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                     for (u, code, label, tip) in [
                         (Use::Wall, "wall", "Стены и пол", "Для построек, полов, крыш: нажмите {mouse:left} по грани и выберите текстуру"),
                         (Use::Sticker, "sticker", "Наклейка или окно", "Картинка поверх стены, стену резать не нужно: окно, вывеска, пятно. Ставится инструментом «Наклейка»"),
-                        (Use::Ground, "ground", "Земля (смешивание)", "Две текстуры, которые плавно переходят друг в друга — для «Красить» на земле"),
+                        (Use::Ground, "ground", "Земля", "Текстура для земли: красьте ею кистью «Краска»"),
                         (Use::Sky, "sky", "Небо", "Небо вокруг всей карты: снимок «360°» вдвое шире своей высоты или шесть картинок сторон, перетащенных разом"),
                     ] {
                         let on = edit.usage == u;
@@ -687,8 +687,10 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                 theme::mark(ui.ctx(), "card:grain", r.rect);
             }
             if edit.usage == Use::Ground {
-                ui.add_space(8.0);
-                ui.label("С чем смешивать");
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(theme::faint("Этой текстурой можно красить землю кистью «Краска». Вторая картинка не обязательна: редактор сам смешает её с той, что уже на земле.")).wrap());
+                ui.add_space(6.0);
+                ui.label("Сразу смешать с… (не обязательно)");
                 ui.horizontal(|ui| {
                     let t = match &edit.second {
                         Some(Second::Image(p)) => {
@@ -707,7 +709,14 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
                                 ui.label(format!("с карты: {}", crate::paint::name_of(tx)));
                             }
                             None => {
-                                ui.label(egui::RichText::new("Перетащите сюда вторую картинку").color(ACCENT));
+                                ui.label(theme::faint("Можно перетащить сюда вторую картинку"));
+                            }
+                        }
+                        if edit.second.is_some() {
+                            let b = ui.small_button("Не смешивать");
+                            theme::mark(ui.ctx(), "card:second_clear", b.rect);
+                            if b.clicked() {
+                                edit.second = None;
                             }
                         }
                         let swatches: Vec<(String, String)> = palette.as_deref().map(|p| p.paired().map(|s| (s.tex.clone(), s.name.clone())).collect()).unwrap_or_default();
@@ -774,7 +783,7 @@ pub fn windows(mut contexts: EguiContexts, mut actions: ResMut<Actions>, palette
         }
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let ready = !edit.title.trim().is_empty() && (edit.usage != Use::Ground || edit.second.is_some());
+            let ready = !edit.title.trim().is_empty();
             let b = ui.add_enabled(ready, egui::Button::new(egui::RichText::new(if card.editing.is_some() { "Сохранить" } else { "Создать" }).size(16.0)).min_size(vec2(140.0, 36.0)));
             theme::mark(ui.ctx(), "card:create", b.rect);
             create = b.clicked();

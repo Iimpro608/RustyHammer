@@ -1506,10 +1506,6 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
             s.cards[k].error = Some("Дайте материалу имя".into());
             return Err("Дайте материалу имя".into());
         }
-        if c.usage == Use::Ground && c.second.is_none() {
-            s.cards[k].error = Some("Для земли выберите вторую картинку — с ней первая будет смешиваться".into());
-            return Err("для земли нужна вторая картинка".into());
-        }
         if c.editing.as_ref().is_some_and(|m| MAKING.lock().unwrap().contains(m)) {
             s.cards[k].error = Some("Эта текстура ещё делается".into());
             return Err("эта текстура ещё делается".into());
@@ -1548,7 +1544,8 @@ fn create(world: &mut World, id: Option<u64>) -> Result<Value, String> {
     let job = MaterialJob {
         image: card.image.clone(),
         material: material.clone(),
-        usage: card.usage,
+        // ground without a second picture is an ordinary texture: «Краска» blends it with what the ground has
+        usage: if card.usage == Use::Ground && card.second.is_none() { Use::Wall } else { card.usage },
         second: card.second.clone(),
         surface: card.surface.clone(),
         clear: card.clear,
@@ -2121,6 +2118,13 @@ fn swap_material(world: &mut World, old: &str, new: &str, sky: bool) -> Result<u
 /// What happens to a texture once made: onto the chosen faces, into the hand of «Наклейка», or a word where it is.
 fn after_made(world: &mut World, card: &Card, material: &str) -> String {
     match card.usage {
+        Use::Ground if card.second.is_none() => {
+            if !world.contains_resource::<Editor>() {
+                return "она в «Мои текстуры»: на карте красьте ею землю кистью «Краска» → «Другая…»".into();
+            }
+            world.resource_mut::<Actions>().push(crate::actions::Action::Disp(crate::disp_make::DispReq { op: "paint_add".into(), material: Some(material.to_string()), ..Default::default() }));
+            "она в палитре кисти «Краска» у земли — красьте".into()
+        }
         Use::Ground => "она в «Красить» у земли".into(),
         Use::Sky => {
             let name = material.trim_start_matches("skybox/").to_string();

@@ -283,8 +283,7 @@ fn bsp_path(world: &World) -> std::path::PathBuf {
     if crate::app::is_plain(world) {
         if let Some((l, _)) = crate::plainbuild::current(world) {
             let map = &world.resource::<Editor>().doc.path;
-            let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-            return crate::plainbuild::out_dir(&l, map).join(format!("{name}.bsp"));
+            return crate::plainbuild::out_dir(&l, map).join(format!("{}.bsp", crate::mapname::of(map)));
         }
     }
     let out = crate::limits::out_dir(&world.resource::<crate::AppPaths>().0);

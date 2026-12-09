@@ -2136,6 +2136,7 @@ mod tests {
             view: None,
             attics: false,
             scaled_static_props: false,
+            ascii: None,
         }
     }
 

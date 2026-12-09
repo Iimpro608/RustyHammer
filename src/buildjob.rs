@@ -75,6 +75,9 @@ pub struct CompileReq {
     /// NavGen makes the map's .nav after a good build (not for «Область»).
     #[serde(default)]
     pub nav: Option<bool>,
+    /// open_log: the log file to open.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -103,6 +106,45 @@ pub struct JobState {
     pub note: Option<(String, bool)>,
     /// Models the finished build could not load: its static copies are not in the map.
     pub lost: Vec<String>,
+    /// The map's name in the game when it differs from its file's.
+    pub game_name: Option<String>,
+    /// Where the compilers' logs of a plain build are: its work folder while it runs, the output folder after.
+    pub log_dir: Option<PathBuf>,
+}
+
+/// The line about the map's name in the game, when the file's name could not be it.
+fn game_name_words(n: &str) -> String {
+    format!("В игре карта будет называться «{n}»: в имени её файла есть буквы или знаки, которых игра не понимает. Сам файл не переименован.")
+}
+
+/// The log file of a stage: a plain build keeps them in `log_dir`, the working copy's build in its own output.
+fn stage_log(job: &Job, st: &JobState, stage: &str) -> PathBuf {
+    if let Some(d) = &st.log_dir {
+        return d.join(format!("{stage}.log"));
+    }
+    let d = std::env::var_os("WF_OUT_DIR").map(PathBuf::from).unwrap_or_else(|| crate::scene::default_paths().wf.join("build_hammer/out"));
+    let d = if job.mode == "area" { d.join("area") } else { d };
+    d.join(format!("{stage}.log"))
+}
+
+fn shown_window(world: &mut World) -> bool {
+    let mut q = world.query_filtered::<&bevy::window::Window, With<bevy::window::PrimaryWindow>>();
+    q.iter(world).next().is_some_and(|w| w.visible)
+}
+
+/// A log in Notepad; a check (WF_LAUNCH_DRY) or a hidden test window only notes what it would open.
+fn open_log_file(world: &mut World, path: &str) -> Result<Value, String> {
+    let p = PathBuf::from(path);
+    if !p.is_file() {
+        return Err(format!("Журнала сборки нет: {}", p.display()));
+    }
+    let dry = std::env::var_os("WF_LAUNCH_DRY").is_some() || !shown_window(world);
+    if !dry {
+        Command::new("notepad").arg(&p).spawn().map_err(|e| format!("Блокнот не открылся: {e}"))?;
+    }
+    crate::wlog!("журнал сборки{}: {}", if dry { " (не открывался, проверка)" } else { "" }, p.display());
+    world.resource_mut::<BuildUi>().opened_log = Some(p.display().to_string());
+    Ok(json!({"opened": p.display().to_string(), "dry": dry}))
 }
 
 /// The area line of the window, as shown.
@@ -186,11 +228,13 @@ pub struct BuildUi {
     /// «Собрать навигацию», and why it cannot be ticked here (no NavGen).
     pub nav: bool,
     pub nav_off: Option<String>,
+    /// The last log «Открыть журнал» opened (or, in a check, would have).
+    pub opened_log: Option<String>,
 }
 
 impl Default for BuildUi {
     fn default() -> Self {
-        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None }
+        Self { dialog: false, mode: "draft".into(), install: false, launch: false, gentle: false, around_selection: false, radius: 1536.0, plan: None, job: None, show_job: false, copied: None, plain: false, refused: None, nav: false, nav_off: None, opened_log: None }
     }
 }
 
@@ -715,10 +759,12 @@ fn status_json(b: &BuildUi) -> Value {
                 "running": s.current.as_ref().filter(|_| s.exit.is_none()).map(|c| running_words(&s, c).0),
                 "area": s.area.as_ref().map(area_words),
                 "note": s.note.as_ref().map(|n| &n.0),
+                "game_name": s.game_name.as_deref().map(game_name_words),
             },
+            "game_name": s.game_name,
         })
     });
-    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "nav": b.nav, "nav_off": b.nav_off, "plan": plan, "job": job})
+    json!({"dialog": b.dialog, "job_window": b.show_job, "mode": b.mode, "install": b.install, "launch": b.launch, "gentle": b.gentle, "nav": b.nav, "nav_off": b.nav_off, "plan": plan, "job": job, "opened_log": b.opened_log})
 }
 
 /// `{"cmd":"compile","op":…}`: plan (estimates per mode), start (mode, box/around/radius, spawn, install, launch),
@@ -758,7 +804,8 @@ pub fn action(world: &mut World, req: CompileReq) -> Result<Value, String> {
             open_dialog();
             Ok(json!({"dialog": true}))
         }
-        o => Err(format!("{o}: ops are plan, start, status, cancel, dialog")),
+        "open_log" => open_log_file(world, req.path.as_deref().ok_or("open_log: path")?),
+        o => Err(format!("{o}: ops are plan, start, status, cancel, dialog, open_log")),
     }
 }
 
@@ -1115,7 +1162,8 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     let mut close = false;
     let mut jumps: Vec<Value> = Vec::new();
     let mut copy = None;
-    let mut open_log = None;
+    let mut copy_error: Option<String> = None;
+    let mut open_log: Option<String> = None;
     let mut launch_now = false;
     let mut aside = false;
     // «Что тяжёлое» opens at the left of the 3D view; this window keeps clear of it at the view's bottom right
@@ -1135,6 +1183,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         if !st.why.is_empty() {
             ui.label(theme::faint(&st.why));
         }
+        if let Some(n) = &st.game_name {
+            let r = ui.add(egui::Label::new(theme::dim(game_name_words(n))).wrap());
+            theme::mark(ui.ctx(), "job:game_name", r.rect);
+        }
         for r in &st.reused {
             ui.label(theme::faint(format!("· {r}")));
         }
@@ -1147,6 +1199,10 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
             theme::mark(ui.ctx(), "job:note", r.rect);
         }
         for s in &st.stages {
+            // after a failure the steps that never began say nothing: the error and its lines get the room
+            if !running && st.error.is_some() && !st.done.contains_key(s) && st.current.as_deref() != Some(s.as_str()) {
+                continue;
+            }
             // the compiler's own step name («ComputeLeafAmbientGPU») only on hover, the line says it plainly
             let mut raw_step = None;
             ui.horizontal(|ui| {
@@ -1183,15 +1239,60 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         if let Some(e) = &st.error {
             theme::rule(ui);
             let ru = e.get("ru").and_then(|x| x.as_str()).unwrap_or("Ошибка");
-            ui.colored_label(theme::ERROR, egui::RichText::new(ru).size(13.5));
-            if let Some(line) = e.get("line").and_then(|x| x.as_str()).filter(|l| !l.is_empty()) {
-                ui.label(theme::faint(format!("из журнала: {line}")));
+            let r = ui.colored_label(theme::ERROR, egui::RichText::new(ru).size(13.5));
+            theme::mark(ui.ctx(), "job:error", r.rect);
+            let tail: Vec<&str> = e.get("tail").and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            let log = e.get("log").and_then(|x| x.as_str()).filter(|l| !l.is_empty());
+            if tail.is_empty() {
+                if let Some(line) = e.get("line").and_then(|x| x.as_str()).filter(|l| !l.is_empty()) {
+                    ui.label(theme::faint(format!("из журнала: {line}")));
+                }
+            } else {
+                ui.label(theme::dim("Последние строки журнала сборки:"));
+                let joined = tail.join("\n");
+                // a &str buffer: selectable and copyable, not editable
+                let mut text: &str = &joined;
+                let r = egui::ScrollArea::vertical()
+                    .id_salt("job_error_tail")
+                    .max_height(112.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut text).font(egui::FontId::monospace(11.5)).desired_width(f32::INFINITY).desired_rows(2)))
+                    .inner;
+                theme::mark(ui.ctx(), "job:tail", r.rect);
             }
+            ui.horizontal_wrapped(|ui| {
+                if let Some(l) = log {
+                    let r = ui.button("Открыть журнал").on_hover_text(l);
+                    theme::mark(ui.ctx(), "job:open_log", r.rect);
+                    if r.clicked() {
+                        open_log = Some(l.to_string());
+                    }
+                }
+                let r = ui.button("Скопировать ошибку").on_hover_text("Текст ошибки и последние строки журнала — в буфер обмена, чтобы вставить в сообщение.");
+                theme::mark(ui.ctx(), "job:copy_error", r.rect);
+                if r.clicked() {
+                    let mut t = ru.to_string();
+                    if !tail.is_empty() {
+                        t += &format!("\n\nПоследние строки журнала ({}):\n{}", e.get("stage").and_then(|x| x.as_str()).unwrap_or(""), tail.join("\n"));
+                    }
+                    if let Some(l) = log {
+                        t += &format!("\n\nЖурнал: {l}");
+                    }
+                    copy_error = Some(t);
+                }
+                if b.copied.is_some_and(|t| t.elapsed().as_secs_f32() < 2.5) {
+                    ui.label(theme::dim("скопировано"));
+                }
+            });
             ui.horizontal_wrapped(|ui| {
                 if let Some(at) = e.get("at").and_then(|x| x.as_array()) {
                     let p: Vec<f64> = at.iter().filter_map(|x| x.as_f64()).collect();
-                    if p.len() == 3 && ui.button("Показать место").clicked() {
-                        jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
+                    if p.len() == 3 {
+                        let r = ui.button("Показать место");
+                        theme::mark(ui.ctx(), "job:at", r.rect);
+                        if r.clicked() {
+                            jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
+                        }
                     }
                 }
                 if e.get("trail").is_some() && crate::leak::get().is_some() {
@@ -1215,8 +1316,11 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                         jumps.push(json!({"cmd": "camera", "pos": [p[0], p[1], p[2] + 64.0]}));
                     }
                 }
-                if let Some(id) = e.get("brush").and_then(|x| x.as_u64()) {
-                    if ui.button(format!("Выбрать блок {id}")).clicked() {
+                // the compilers' copy has blocks of the build's own (the sky shell): only the map's are offered
+                if let Some(id) = e.get("brush").and_then(|x| x.as_u64()).filter(|id| ed.is_none_or(|e| e.doc.solid(*id).is_some())) {
+                    let r = ui.button(format!("Выбрать блок {id}"));
+                    theme::mark(ui.ctx(), "job:brush", r.rect);
+                    if r.clicked() {
                         jumps.push(json!({"cmd": "brush", "op": "select", "ids": [id]}));
                         if let Some(c) = ed.and_then(|e| e.doc.solid(id)).map(crate::limits::solid_stats).map(|s| s.2) {
                             jumps.push(json!({"cmd": "camera", "pos": [c[0], c[1] - 256.0, c[2] + 160.0]}));
@@ -1320,9 +1424,9 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
                     ui.label(egui::RichText::new(l).size(12.0).color(theme::TEXT_DIM));
                 }
             });
-            if let Some(log) = st.current.as_deref().and_then(|s| if matches!(s, "vbsp" | "vvis" | "vrad") { Some(s) } else { None }) {
-                if ui.small_button(format!("Открыть журнал {log}")).clicked() {
-                    open_log = Some(log.to_string());
+            if let Some(stage) = st.current.as_deref().filter(|s| matches!(*s, "vbsp" | "vvis" | "vrad")) {
+                if ui.small_button(format!("Открыть журнал {stage}")).clicked() {
+                    open_log = Some(stage_log(job, &st, stage).display().to_string());
                 }
             }
         });
@@ -1358,6 +1462,12 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
         ctx.copy_text(c);
         b.copied = Some(Instant::now());
     }
+    if let Some(t) = copy_error {
+        match crate::mapclip::put_system(&t) {
+            Ok(()) => b.copied = Some(Instant::now()),
+            Err(e) => crate::wlog!("ошибка сборки не скопирована: {e}"),
+        }
+    }
     if launch_now {
         if let Some(j) = b.job.as_mut() {
             j.launch = true;
@@ -1366,13 +1476,8 @@ fn job_window(ctx: &egui::Context, b: &mut BuildUi, actions: &mut Actions, ed: O
     for j in jumps {
         push(actions, j);
     }
-    if let Some(stage) = open_log {
-        push(actions, json!({"cmd": "compile", "op": "status"}));
-        let dir = std::env::var_os("WF_OUT_DIR").map(PathBuf::from);
-        if let Some(d) = dir.or_else(|| Some(crate::scene::default_paths().wf.join("build_hammer/out"))).filter(|d| d.is_dir()) {
-            let d = if b.job.as_ref().is_some_and(|j| j.mode == "area") { d.join("area") } else { d };
-            let _ = Command::new("notepad").arg(d.join(format!("{stage}.log"))).spawn();
-        }
+    if let Some(path) = open_log {
+        push(actions, json!({"cmd": "compile", "op": "open_log", "path": path}));
     }
     if cancel {
         if let Some(j) = b.job.as_ref() {

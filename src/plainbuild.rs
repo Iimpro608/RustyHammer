@@ -60,6 +60,8 @@ pub struct Setup {
     pub attics: bool,
     /// The staged VMF has at least one `prop_static` with a valid non-unit `uniformscale`.
     pub scaled_static_props: bool,
+    /// The work folder through an ASCII path, when its own is not one (see `mapname`).
+    pub ascii: Option<Arc<crate::mapname::Alias>>,
 }
 
 /// A part of the editor's roofs in the map's text, however its key and value are spaced.
@@ -591,10 +593,10 @@ pub fn setup(l: &Located, map: &Path) -> Result<Setup, Vec<Missing>> {
     if !miss.is_empty() {
         return Err(miss);
     }
-    let name = map.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
+    let name = crate::mapname::of(map);
     let out = out_dir(l, map);
     let [a, b, c]: [PathBuf; 3] = tools.try_into().map_err(|_| Vec::new())?;
-    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false, scaled_static_props: false })
+    Ok(Setup { game: game.unwrap(), tools: [a, b, c], search, skipped, out, name, tie_key: String::new(), view: None, attics: false, scaled_static_props: false, ascii: None })
 }
 
 /// The open map's project and what a build would use.
@@ -612,11 +614,12 @@ fn is_pp(exe: &Path) -> bool {
 fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> Vec<String> {
     let pp = is_pp(&setup.tools[stage]);
     let threads = if gentle { gentle_threads() } else { THREADS.into() };
+    let to = |p: &Path| setup.ascii.as_ref().map_or_else(|| p.to_path_buf(), |a| a.map(p)).display().to_string();
     let game = if pp { &setup.game } else { setup.view.as_ref().unwrap_or(&setup.game) };
-    let mut a = vec!["-threads".to_string(), threads, "-game".into(), game.display().to_string()];
+    let mut a = vec!["-threads".to_string(), threads, "-game".into(), to(game)];
     if pp && !setup.search.is_empty() {
         a.push("-insert_search_path".into());
-        a.push(setup.search.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(","));
+        a.push(setup.search.iter().map(|p| to(p)).collect::<Vec<_>>().join(","));
     }
     if stage == 0 && pp && setup.scaled_static_props {
         a.push("-staticpropformat".into());
@@ -638,8 +641,18 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
     if stage == 2 && pp {
         a.push("-noskyboxrecurse".into());
     }
-    a.push(base.display().to_string());
+    a.push(to(base));
     a
+}
+
+/// The work folder through an ASCII path when its own has other letters: vbsp++ does not open the map there.
+fn reach(setup: &mut Setup, work: &Path) -> Result<(), String> {
+    if crate::mapname::compiler_safe(work) {
+        return Ok(());
+    }
+    let a = crate::mapname::Alias::of(work).map_err(|e| crate::mapname::alias_failed(&setup.out, &e))?;
+    setup.ascii = Some(Arc::new(a));
+    Ok(())
 }
 
 /// vbsp alone on `vmf`, the BSP and vbsp.log beside it: for check builds that only need the geometry lumps.
@@ -648,6 +661,9 @@ pub fn vbsp_only(setup: &Setup, vmf: &Path) -> Result<(i32, Vec<String>), String
     let text = std::fs::read_to_string(vmf).map_err(|e| format!("{}: {e}", vmf.display()))?;
     setup.scaled_static_props = has_scaled_static_prop(&text);
     let base = vmf.with_extension("");
+    if let Some(d) = vmf.parent() {
+        reach(&mut setup, d)?;
+    }
     let st = Arc::new(Mutex::new(JobState::default()));
     let log = vmf.parent().map(|d| d.join("vbsp.log")).unwrap_or_else(|| PathBuf::from("vbsp.log"));
     let requested_v11 = setup.scaled_static_props && is_pp(&setup.tools[0]);
@@ -707,6 +723,7 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
     let text = world.resource::<Editor>().doc.render();
     let sky_room = crate::sky3d::room_box(world);
     let work = new_work(&setup.out, &setup.game)?;
+    reach(&mut setup, &work)?;
     let slot: HoleSlot = Arc::new(Mutex::new(None));
     let out = slot.clone();
     HOLE_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -785,12 +802,85 @@ pub fn hole_test(world: &World) -> Result<HoleSlot, String> {
     Ok(slot)
 }
 
+/// Lines vbsp stops on without the word «error» in them.
+const STOPS: [&str; 9] = ["no such file or directory", "unexpected end of file", "bad normal", "unbounded volume", "mixed face contents", "max_map_", "plane with no normal", "invalid plane", "has no sides"];
+
+/// `**** ERROR ****` and the like: the message is on the next line.
+fn banner(l: &str) -> bool {
+    let core = l.trim_matches(|c: char| c == '*' || c == '-' || c == '=' || c.is_whitespace());
+    core.is_empty() || core.eq_ignore_ascii_case("error")
+}
+
 fn fatal(line: &str) -> bool {
     if is_static_prop_format_error(line) {
         return true;
     }
     let l = line.to_ascii_lowercase();
-    (l.contains("leaked") || l.contains("error") || l.contains("exceeded") || l.contains("too many")) && !l.contains("warning") && !l.contains("culling") && !l.contains("deleted.")
+    if STOPS.iter().any(|k| l.contains(k)) {
+        return true;
+    }
+    (l.contains("leaked") || l.contains("error") || l.contains("exceeded") || l.contains("too many")) && !l.contains("warning") && !l.contains("culling") && !l.contains("deleted.") && !banner(&l)
+}
+
+/// The block id vbsp names in «Brush 12: FloatPlane: bad normal».
+fn brush_of(line: &str) -> Option<u64> {
+    line.trim().strip_prefix("Brush ")?.split(':').next()?.trim().parse().ok()
+}
+
+/// The point vbsp names in «BSP node with unbounded volume (material: <none>, near 256 -65536 272)», when it is
+/// inside the engine's world.
+fn near_of(line: &str) -> Option<[f64; 3]> {
+    let rest = line.split(" near ").nth(1)?;
+    let v: Vec<f64> = rest.trim_end_matches([')', '.']).split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+    (v.len() == 3 && v.iter().all(|x| x.abs() <= 16384.0)).then(|| [v[0], v[1], v[2]])
+}
+
+/// The file in «File C:\…\map.vmf, line 1: No such file or directory».
+fn file_of(line: &str) -> Option<&str> {
+    let r = line.trim().strip_prefix("File ")?;
+    Some(r.rsplit_once(", line ").map_or(r, |(f, _)| f).trim())
+}
+
+/// A limit's name in words: «MAX_MAP_ENTITIES» is too many things.
+fn limit_words(line: &str) -> Option<String> {
+    let up = line.to_ascii_uppercase();
+    let at = up.find("MAX_MAP_")?;
+    let key: String = up[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let what = match &key["MAX_MAP_".len()..] {
+        "ENTITIES" => "вещей",
+        "BRUSHES" => "блоков",
+        "BRUSHSIDES" => "сторон блоков",
+        "PLANES" => "плоскостей",
+        "VERTS" => "вершин",
+        "FACES" | "ORIGFACES" => "граней",
+        "TEXINFO" => "раскладок текстур",
+        "TEXDATA" | "TEXDATA_STRING_DATA" | "TEXDATA_STRING_TABLE" => "текстур",
+        "OVERLAYS" | "WATEROVERLAYS" => "наклеек",
+        "LIGHTS" | "WORLDLIGHTS" => "источников света",
+        "ENTSTRING" => "текста у вещей",
+        "DISPINFO" | "DISP_VERTS" | "DISP_TRIS" => "земли",
+        "LIGHTING" => "света",
+        _ => return Some(key),
+    };
+    Some(format!("слишком много {what}, {key}"))
+}
+
+/// The compiler's last lines that say something: no banner, settings or progress, at most `n`.
+pub fn tail(lines: &[String], n: usize) -> Vec<String> {
+    let noise = |l: &String| {
+        let x = l.to_ascii_lowercase();
+        x.starts_with("cpu:")
+            || x.starts_with("gamedir:")
+            || x.starts_with("---")
+            || x.starts_with("breadworks")
+            || x.starts_with("valve software")
+            || x.starts_with("parsing gamedata")
+            || x.starts_with("locating gamedata")
+            || x.contains("...1...2...")
+            || banner(&x)
+    };
+    let v: Vec<String> = lines.iter().filter(|l| !noise(l)).cloned().collect();
+    v[v.len().saturating_sub(n)..].to_vec()
 }
 
 /// Compiler messages in plain words: a piece of the line (lowercase) and what it means and what to do. `{}` is
@@ -805,12 +895,25 @@ const SAID: &[(&str, &str)] = &[
         "Модель {} не может стоять неподвижной вещью (prop_static): она сделана для физики. Сборка её выбросила — поставьте её как физическую (prop_physics) или динамическую (prop_dynamic).",
     ),
     ("error loading studio model", "Нет модели {}: её файла нет ни в игре, ни в подключённом содержимом. Сборка её выбросила — поставьте другую модель или добавьте её файлы."),
-    ("texture axis perpendicular", "У стороны блока сбита раскладка текстуры. Выделите блок и заново примените материал."),
-    ("has no sides", "В карте есть пустой блок без сторон — его не собрать. Удалите его: номер блока — в строке журнала."),
-    ("plane with no normal", "В карте есть испорченный блок (сторона без направления). Удалите его и нарисуйте заново."),
-    ("invalid plane", "В карте есть испорченный блок (неверная сторона). Удалите его и нарисуйте заново."),
     ("max_map_", LIMIT_HIT),
+    ("texture axis perpendicular", "У стороны {brush} сбита раскладка текстуры. Выделите блок и заново примените материал."),
+    ("has no sides", "В карте есть пустой блок без сторон{brush_n} — его не собрать. Нажмите «Выбрать блок» и удалите его."),
+    ("no visible sides", "У {brush} нет ни одной видимой стороны, сборка его не берёт. Удалите этот блок."),
+    ("plane with no normal", "У {brush} испорчена сторона: у неё нет направления. Нажмите «Выбрать блок», удалите его и нарисуйте заново."),
+    ("bad normal", "У {brush} испорчена сторона: три её точки лежат на одной прямой, и у стороны нет направления. Нажмите «Выбрать блок», удалите его и нарисуйте заново."),
+    ("invalid plane", "У {brush} испорчена сторона. Нажмите «Выбрать блок», удалите его и нарисуйте заново."),
+    ("mixed face contents", "У {brush} стороны разного рода: часть из них — вода или другой особый материал, часть — обычный. Нажмите «Выбрать блок» и дайте всем его сторонам один материал."),
+    (
+        "unbounded volume",
+        "В карте есть испорченный блок, который сборка не может замкнуть{brush_n}. Обычно это блок без сторон или с перекрученными сторонами. Нажмите «Выбрать блок» или «Показать место», удалите этот блок и нарисуйте заново.",
+    ),
+    ("unexpected end of file", "Файл карты, который получили программы сборки, обрывается на середине: {}. Сохраните карту и соберите снова; если ошибка повторится, нажмите «Скопировать ошибку» и пришлите текст разработчикам."),
+    (
+        "no such file or directory",
+        "Программа сборки не смогла открыть файл {}. Так бывает, когда в пути к нему есть русские буквы или точки в имени, или когда папку не дают читать. Проверьте, что папка сборки в «Настройки сборки» существует и в неё можно писать.",
+    ),
     ("exceeded", LIMIT_HIT),
+    ("too many", LIMIT_HIT),
     ("out of memory", "Программе сборки не хватило памяти. Закройте лишние программы или соберите «Область» вместо всей карты."),
     ("couldn't open", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
     ("error opening", "Программа сборки не смогла открыть файл: {}. Проверьте, что карта сохранена и папка сборки доступна."),
@@ -835,13 +938,26 @@ fn named(line: &str) -> String {
 /// The plain sentence for a compiler line, when it is one we know. `tie` is the key bound to «Сделать деталью» in
 /// the active key table, empty when none is (the default table has none).
 pub fn say_line(line: &str, tie: &str) -> Option<String> {
+    say_line_about(line, tie, None)
+}
+
+/// As `say_line`, with the block the error is about when the line itself does not name it.
+fn say_line_about(line: &str, tie: &str, brush: Option<u64>) -> Option<String> {
     let l = line.to_ascii_lowercase();
     if let Some(m) = missing_material(line) {
         return Some(format!("Программы сборки не нашли материал «{m}»: на поверхностях с ним не будет света. Проверьте, что его файлы есть в игре или в папке карты."));
     }
     let (_, ru) = SAID.iter().find(|(k, _)| l.contains(k))?;
-    let ru = ru.replace("{tie}", &if tie.is_empty() { String::new() } else { format!(", клавиша {tie}") });
-    Some(if ru.contains("{}") { ru.replace("{}", &format!("«{}»", named(line))) } else { ru })
+    let brush = brush_of(line).or(brush);
+    let ru = ru
+        .replace("{tie}", &if tie.is_empty() { String::new() } else { format!(", клавиша {tie}") })
+        .replace("{brush}", &brush.map_or("одного из блоков".to_string(), |b| format!("блока №{b}")))
+        .replace("{brush_n}", &brush.map(|b| format!(" (блок №{b})")).unwrap_or_default());
+    if !ru.contains("{}") {
+        return Some(ru);
+    }
+    let what = if ru == LIMIT_HIT { limit_words(line).unwrap_or_else(|| named(line)) } else { file_of(line).map(|f| format!("«{f}»")).unwrap_or_else(|| format!("«{}»", named(line))) };
+    Some(ru.replace("{}", &what))
 }
 
 /// vbsp dropping a model the editor does read («Error loading studio model», or «Bad geometry on» when its .vvd or
@@ -939,8 +1055,19 @@ fn explain(stage: &str, lines: &[String], base: &Path, tie: &str) -> Value {
 
 fn explain_with_format(stage: &str, lines: &[String], _base: &Path, tie: &str, requested_v11: bool) -> Value {
     let first = lines.iter().find(|l| fatal(l)).cloned().unwrap_or_default();
-    let mut e = json!({"stage": stage, "line": first});
-    if lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked")) {
+    let mut e = json!({"stage": stage, "line": first, "tail": tail(lines, 12)});
+    let leaked = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
+    let limit = first.to_ascii_lowercase().contains("max_map_");
+    // the block a stop is about: on its own line, or on a warning before it («no visible sides» before
+    // «unbounded volume»); a limit's line names whatever block vbsp read last
+    let brush = if limit || leaked || first.is_empty() { None } else { brush_of(&first).or_else(|| lines.iter().take_while(|l| **l != first).filter_map(|l| brush_of(l)).last()) };
+    if let Some(b) = brush {
+        e["brush"] = json!(b);
+    }
+    if let Some(p) = near_of(&first).filter(|_| !leaked) {
+        e["at"] = json!(p);
+    }
+    if leaked {
         // an areaportal leak is not a hole to the void: the portal does not close its doorway, the map is sealed
         let portal = lines.iter().any(|l| l.to_ascii_lowercase().contains("areaportal leak"));
         let brush = lines.iter().find_map(|l| l.split("Brush ").nth(1).and_then(|r| r.split(':').next()).filter(|_| l.contains("areaportal")).map(str::to_string));
@@ -977,7 +1104,7 @@ fn explain_with_format(stage: &str, lines: &[String], _base: &Path, tie: &str, r
             }
         }
         e["ru"] = json!(UNSUPPORTED_STATIC_PROP_FORMAT_ERR);
-    } else if let Some(ru) = say_line(&first, tie) {
+    } else if let Some(ru) = say_line_about(&first, tie, brush) {
         // the first fatal line, the one `line` shows: later errors often follow from it
         if ru.contains("«Лимиты движка»") {
             e["limits"] = json!(true);
@@ -993,9 +1120,13 @@ fn explain_with_format(stage: &str, lines: &[String], _base: &Path, tie: &str, r
     } else if first.contains("material") || first.contains("Material") {
         e["ru"] = json!(format!("Нет материала: {first}"));
     } else if !first.is_empty() {
-        e["ru"] = json!(format!("Сборка {} остановилась на строке «{first}». Эту ошибку редактор пока не объясняет — откройте журнал сборки; если карта открыта из другого редактора, сначала проверьте её там.", stage_word(stage)));
+        e["ru"] = json!(format!("Сборка {} остановилась на строке «{first}». Эту ошибку редактор пока не объясняет: её последние строки — ниже, весь журнал откроет кнопка «Открыть журнал». Если карта открыта из другого редактора, сначала проверьте её там.", stage_word(stage)));
+    } else if let Some(last) = tail(lines, 1).pop() {
+        // no line looks like an error: the last thing it said is where it stopped
+        e["ru"] = json!(format!("Сборка {} остановилась без сообщения об ошибке, последней была строка «{last}». Последние строки — ниже, весь журнал откроет кнопка «Открыть журнал».", stage_word(stage)));
+        e["line"] = json!(last);
     } else {
-        e["ru"] = json!(format!("Сборка {} завершилась с ошибкой, не сказав почему. Откройте журнал сборки — последние строки покажут, где она остановилась.", stage_word(stage)));
+        e["ru"] = json!(format!("Сборка {} завершилась с ошибкой, не сказав почему: программа не написала ни строки. Соберите ещё раз; если повторится, проверьте в «Настройки сборки», что программы сборки найдены.", stage_word(stage)));
     }
     e
 }
@@ -2211,6 +2342,12 @@ fn no_room(out: &Path, e: &std::io::Error) -> String {
     format!("В папку сборки {} не записать ({why}). Выберите другую: «Настройки сборки» → «Другая папка…».", out.display())
 }
 
+/// The map's name in the game when it is not the file's own, for the build window.
+pub fn renamed(map: &Path, name: &str) -> Option<String> {
+    let stem = map.file_stem()?.to_string_lossy().to_lowercase();
+    (stem != name).then(|| name.to_string())
+}
+
 /// vbsp's log of the published `<name>.bsp`, beside it.
 pub fn vbsp_log_name(name: &str) -> String {
     format!("{name}.vbsp.log")
@@ -2281,6 +2418,10 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         }
     }
     let work = new_work(&setup.out, &setup.game)?;
+    if let Err(e) = reach(&mut setup, &work) {
+        close_work(work, &setup.out, &setup.name);
+        return Err(e);
+    }
     let base = work.join(&setup.name);
     if parts(&base.with_extension("vmf")) == parts(&source) {
         close_work(work, &setup.out, &setup.name);
@@ -2331,6 +2472,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         let mut s = state.lock().unwrap();
         s.estimate = saved_times(&setup.out, &mode, &stages);
         s.stages = stages;
+        s.game_name = renamed(&source, &setup.name);
+        s.log_dir = Some(work.path().to_path_buf());
         s.why = match &target {
             Some(t) => format!("в папку {}, затем в игру: {}", setup.out.display(), t.display()),
             None => format!("в папку {}", setup.out.display()),
@@ -2431,7 +2574,8 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
             drop(slot_search_lease);
             close_work(work, &setup.out, &setup.name);
             let mut s = st.lock().unwrap();
-            let how = if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
+            s.log_dir = Some(setup.out.clone());
+            let how =if s.cancelled { "отменена".to_string() } else if code == 0 { "готова".to_string() } else { format!("не удалась, код {code}") };
             crate::wlog!("сборка «{m}» {how}{}", s.error.as_ref().and_then(|e| e.get("ru")).and_then(|x| x.as_str()).map(|e| format!(": {e}")).unwrap_or_default());
             s.exit = Some(code);
         })
@@ -2727,6 +2871,8 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
                 let bad = lines.iter().any(|l| l.to_ascii_lowercase().contains("leaked"));
                 if code != 0 || bad || (k == 0 && !base.with_extension("bsp").is_file()) {
                     let mut e = explain_with_format(stage, &lines, base, &setup.tie_key, requested_v11);
+                    // where close_work puts it when the build ends
+                    e["log"] = json!(setup.out.join(format!("{stage}.log")).display().to_string());
                     if bad {
                         let lin = std::fs::read_to_string(base.with_extension("lin")).ok();
                         let vmf = std::fs::read_to_string(base.with_extension("vmf")).ok();
@@ -2792,7 +2938,7 @@ fn build(st: &Arc<Mutex<JobState>>, setup: &Setup, source: &Path, sky_room: Opti
     if let Some(ru) = unlit(&vmf, &light, &vbsp_lines) {
         let line = vbsp_lines.iter().find(|l| missing_material(l).is_some()).cloned().unwrap_or_default();
         crate::wlog!("свет не посчитан: {ru}");
-        st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line}));
+        st.lock().unwrap().error = Some(json!({"stage": "vrad", "ru": ru, "line": line, "log": setup.out.join("vrad.log").display().to_string()}));
         return 1;
     }
     // the model copies of «Материалы модели» and generated scaled static prop variants go in first: the walk below
@@ -3435,6 +3581,77 @@ mod tests {
         let lines: Vec<String> = ["MAX_MAP_BRUSHES exceeded", "Error opening x.prt"].iter().map(|s| s.to_string()).collect();
         let e = explain("vbsp", &lines, Path::new("C:/none/x"), "");
         assert!(e["ru"].as_str().unwrap().contains("Лимиты движка") && e["limits"] == true, "{e}");
+    }
+
+    fn said(lines: &[&str]) -> Value {
+        let head = ["Breadworks - vbsp++ (Oct 26 2026)", "CPU: AMD Ryzen 7 9800X3D 8-Core Processor (6 threads)", "---------------", "gamedir: c:\\program files (x86)\\steam\\steamapps\\common\\GarrysMod\\garrysmod\\", "---------------"];
+        let all: Vec<String> = head.iter().chain(lines).map(|s| s.to_string()).collect();
+        explain("vbsp", &all, Path::new("C:/none/x"), "")
+    }
+
+    // the lines are vbsp++'s own, from maps broken on purpose
+    #[test]
+    fn stops_without_the_word_error_are_explained() {
+        let e = said(&[r"File C:\maps\out\.rh_build\1-2-0\obschaya_karta-копия-20261209-0, line 1: No such file or directory"]);
+        let ru = e["ru"].as_str().unwrap();
+        assert!(ru.contains("не смогла открыть файл «C:\\maps\\out\\.rh_build\\1-2-0\\obschaya_karta-копия-20261209-0»"), "{ru}");
+        assert!(!ru.contains("не сказав почему"), "{ru}");
+        assert_eq!(e["tail"].as_array().unwrap().len(), 1, "{e}");
+
+        let e = said(&[r"Loading C:\m\bad.vmf", "Brush 2: FloatPlane: bad normal", "Side 0", "Texture: DEV/DEV_MEASUREGENERIC01"]);
+        assert_eq!(e["brush"], 2, "{e}");
+        assert!(e["ru"].as_str().unwrap().contains("блока №2"), "{e}");
+        assert_eq!(e["line"], "Brush 2: FloatPlane: bad normal");
+        let tail: Vec<&str> = e["tail"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
+        assert_eq!(tail, [r"Loading C:\m\bad.vmf", "Brush 2: FloatPlane: bad normal", "Side 0", "Texture: DEV/DEV_MEASUREGENERIC01"]);
+
+        let e = said(&["Brush 77: no visible sides on brush", "Brush 77: no visible sides on brush", "ProcessBlock:        0...1...2...3...4...5...6...7...8...9...10 (0.0 s)", "BSP node with unbounded volume (material: <none>, near -16392 16392 100015).", "Check suspicious brushes near this coordinate"]);
+        assert_eq!(e["brush"], 77, "{e}");
+        assert!(e.get("at").is_none(), "a point beyond the world is no place to go: {e}");
+        assert!(e["ru"].as_str().unwrap().contains("(блок №77)"), "{e}");
+        let e = said(&["BSP node with unbounded volume (material: <none>, near 256 -512 272)."]);
+        assert_eq!(e["at"], json!([256.0, -512.0, 272.0]), "{e}");
+        assert!(e.get("brush").is_none());
+
+        let e = said(&[r"File C:\m\cut.vmf, line 184: unexpected end of file", "fixing up env_cubemap materials on brush sides..."]);
+        assert!(e["ru"].as_str().unwrap().contains("обрывается на середине"), "{e}");
+
+        let e = said(&["Brush 7: num_entities == MAX_MAP_ENTITIES", "Side 5", "Texture: DEV/DEV_MEASUREGENERIC01"]);
+        let ru = e["ru"].as_str().unwrap();
+        assert!(ru.contains("слишком много вещей, MAX_MAP_ENTITIES") && e["limits"] == true, "{ru}");
+        assert!(e.get("brush").is_none(), "the block of a limit is whichever vbsp read last: {e}");
+
+        let e = said(&["Brush 5: mixed face contents", "Side 2"]);
+        assert!(e["ru"].as_str().unwrap().contains("стороны разного рода") && e["brush"] == 5, "{e}");
+        assert!(said(&["************ ERROR ************", "Brush 9: plane with no normal"])["ru"].as_str().unwrap().contains("блока №9"));
+    }
+
+    #[test]
+    fn a_build_with_output_and_no_error_line_says_its_last_line() {
+        let e = said(&["Building Physics collision data..."]);
+        let ru = e["ru"].as_str().unwrap();
+        assert!(ru.contains("«Building Physics collision data...»") && !ru.contains("не сказав почему"), "{ru}");
+        let e = explain("vbsp", &[], Path::new("C:/none/x"), "");
+        assert!(e["ru"].as_str().unwrap().contains("не сказав почему"), "{e}");
+        // the banner alone is no output
+        let e = said(&[]);
+        assert!(e["ru"].as_str().unwrap().contains("не сказав почему"), "{e}");
+    }
+
+    #[test]
+    fn a_leak_offers_no_block_of_a_warning() {
+        let e = said(&["Brush 4: no visible sides on brush", "**** leaked ****", "Entity info_player_start (0.00 0.00 16.00) leaked!", "--- MAP LEAKED ---"]);
+        assert!(e.get("brush").is_none() && e["ru"].as_str().unwrap().contains("дыра"), "{e}");
+    }
+
+    #[test]
+    fn the_staged_map_and_the_game_take_an_ascii_name() {
+        let p = Path::new(r"C:\Users\user\Documents\RustyHammer\maps\obschaya_karta\obschaya_karta-копия-20261209-030918(test).vmf");
+        let n = crate::mapname::of(p);
+        assert!(n.is_ascii() && !n.contains(['(', ')', ' ', '.']), "{n}");
+        assert_eq!(renamed(p, &n), Some(n.clone()));
+        assert_eq!(renamed(Path::new("C:/maps/Castle.vmf"), "castle"), None);
+        assert_eq!(vbsp_log_name(&n), format!("{n}.vbsp.log"));
     }
 
     #[test]
@@ -4533,6 +4750,7 @@ mod tests {
             view: Some(PathBuf::from("C:/out/.rh_build/1/.rh_game")),
             attics: false,
             scaled_static_props: false,
+            ascii: None,
         };
         let game_of = |k: usize| {
             let a = args(&setup, k, "draft", Path::new("C:/out/.rh_build/1/a"), false);
@@ -4558,6 +4776,7 @@ mod tests {
             view: None,
             attics: false,
             scaled_static_props: false,
+            ascii: None,
         };
         let fast = |s: &Setup, mode: &str| args(s, 2, mode, Path::new("C:/b"), false).contains(&"-fast".to_string());
         assert!(fast(&setup, "draft") && fast(&setup, "area") && !fast(&setup, "full"));
@@ -4767,6 +4986,7 @@ mod tests {
             view: None,
             attics: false,
             scaled_static_props: false,
+            ascii: None,
         };
         let base = Path::new("C:/out/.rh_build/1/a");
         // default unscaled maps omit -staticpropformat on every stage

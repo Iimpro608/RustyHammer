@@ -80,6 +80,7 @@ mod outline;
 mod owner;
 mod perf;
 mod pick;
+mod mapname;
 mod plainbuild;
 mod gameview;
 mod gaps;

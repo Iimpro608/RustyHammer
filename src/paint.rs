@@ -3203,4 +3203,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Textures imported as «Стены и пол» (with and without light-and-relief maps), game textures and a model's
+    /// material all go onto the ground through «Другая…»: each gives a layer, and any two make a blend.
+    #[test]
+    fn wall_textures_with_and_without_pbr_make_ground_blends() {
+        let dir = std::env::temp_dir().join(format!("rh_paint_wallpbr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |rel: &str, data: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        };
+        let vtf = flat_normal_vtf();
+        for t in ["mine/a", "mine/a_normal", "mine/a_mrao", "mine/b", "mine/b_normalh", "mine/b_mrao", "mine/plain", "nature/grass", "models/crate"] {
+            let p = dir.join(format!("materials/{t}.vtf"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, &vtf).unwrap();
+        }
+        let own_pbr = |m: &str, bump: &str| {
+            write(
+                &format!("materials/{m}.vmt"),
+                &format!("\"LightmappedGeneric\"\r\n{{\r\n\t\"$basetexture\" \"{m}\"\r\n\t\"$surfaceprop\" \"concrete\"\r\n\t\">=DX120\"\r\n\t{{\r\n\t\t\"$fallbackmaterial\" \"{m}_pbr\"\r\n\t}}\r\n}}\r\n"),
+            );
+            write(
+                &format!("materials/{m}_pbr.vmt"),
+                &format!("\"PBR_Brush\"\r\n{{\r\n\t\"$basetexture\" \"{m}\"\r\n\t\"$bumpmap\" \"{m}{bump}\"\r\n\t\"$mraotexture\" \"{m}_mrao\"\r\n\t\"$envmap\" \"env_cubemap\"\r\n\t\"$surfaceprop\" \"concrete\"\r\n}}\r\n"),
+            );
+        };
+        own_pbr("mine/a", "_normal");
+        own_pbr("mine/b", "_normalh");
+        write("materials/mine/plain.vmt", "\"LightmappedGeneric\"\r\n{\r\n\t\"$basetexture\" \"mine/plain\"\r\n\t\"$surfaceprop\" \"dirt\"\r\n}\r\n");
+        write("materials/nature/grass.vmt", "\"LightmappedGeneric\"\n{\n\t\"$basetexture\" \"nature/grass\"\n\t\"$surfaceprop\" \"grass\"\n}\n");
+        write("materials/models/crate.vmt", "\"VertexLitGeneric\"\n{\n\t\"$basetexture\" \"models/crate\"\n}\n");
+        let vfs = crate::vfs::Vfs::build(&[crate::vfs::Source::Folder(dir.clone())]);
+
+        for m in ["mine/a", "mine/b", "mine/plain", "nature/grass", "models/crate"] {
+            assert_eq!(texture_of(&vfs, m).as_deref(), Some(m), "{m} can go into the ground palette");
+        }
+        let a = read_layer(&vfs, "mine/a").unwrap();
+        let b = read_layer(&vfs, "mine/b").unwrap();
+        let plain = read_layer(&vfs, "mine/plain").unwrap();
+        let grass = read_layer(&vfs, "nature/grass").unwrap();
+        let crate_ = read_layer(&vfs, "models/crate").unwrap();
+        assert!(a.has_pbr() && b.has_pbr() && !plain.has_pbr() && !grass.has_pbr() && !crate_.has_pbr());
+
+        // light-and-relief with light-and-relief: both layers keep their maps in the companion
+        let out = blend_vmt_of(&a, &b, Some("own/flat"), Some("own/blend_pbr"));
+        let pbr = out.pbr.expect("PBR companion");
+        assert!(pbr.contains("\"$mraotexture\" \"mine/a_mrao\"") && pbr.contains("\"$mraotexture2\" \"mine/b_mrao\""), "{pbr}");
+        assert!(pbr.contains("\"$bumpmap\" \"mine/a_normal\"") && pbr.contains("\"$bumpmap2\" \"mine/b_normalh\""), "{pbr}");
+        assert!(out.text.contains("$fallbackmaterial"));
+
+        // with a game texture: the game one gets the default MRAO
+        let out = blend_vmt_of(&grass, &a, Some("own/flat"), Some("own/blend_pbr"));
+        let pbr = out.pbr.expect("PBR companion");
+        assert!(pbr.contains(&format!("\"$mraotexture\" \"{DEFAULT_MRAO}\"")) && pbr.contains("\"$mraotexture2\" \"mine/a_mrao\""), "{pbr}");
+
+        // plain own on game ground, and a model's material: an ordinary blend without a companion
+        for (x, y) in [(&grass, &plain), (&grass, &crate_)] {
+            let out = blend_vmt_of(x, y, Some("own/flat"), Some("own/blend_pbr"));
+            assert!(out.pbr.is_none());
+            assert!(out.text.starts_with("\"WorldVertexTransition\"") && out.text.contains(&format!("\"$basetexture2\" \"{}\"", y.tex)), "{}", out.text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

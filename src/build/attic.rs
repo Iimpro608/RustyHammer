@@ -122,7 +122,7 @@ mod tests {
             out: "O".into(),
             inn: "I".into(),
             attic: attic.into(),
-            holes: vec![], glass: String::new(), frame: String::new(),
+            holes: vec![], glass: String::new(), frame: String::new(), tops: vec![],
         }
     }
 

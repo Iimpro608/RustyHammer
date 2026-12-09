@@ -638,6 +638,12 @@ fn args(setup: &Setup, stage: usize, mode: &str, base: &Path, gentle: bool) -> V
         (2, _) => a.extend(["-both", "-final", "-smooth", "45"].map(String::from)),
         _ => {}
     }
+    // without it vrad marks every static prop "no per-vertex lighting" and the game lights each from one point:
+    // a boat half under a pier came out black beside planks in the lamplight. vrad++ bakes it on the video card
+    // in no time (89 props: under 0.1 s); the game's own vrad does it on the processor, so only in a full build
+    if stage == 2 && (pp || !matches!(mode, "draft" | "area")) {
+        a.push("-StaticPropLighting".into());
+    }
     if stage == 2 && pp {
         a.push("-noskyboxrecurse".into());
     }
@@ -2451,6 +2457,7 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
         }
     }
     let (copies, slot_files, slot_props, slot_notes) = slot_copies(world);
+    let prop_light = crate::proplight::gather(world);
     let slot_search_lease = match stage_slot_copies(&setup, &source, work.path(), &copies, &slot_files) {
         Ok(Some((root, lease))) => {
             setup.search.push(root);
@@ -2514,6 +2521,25 @@ fn begin(world: &mut World, req: &CompileReq, area: Option<(Vec<[f32; 6]>, [f32;
                     close_work(work, &setup.out, &setup.name);
                     return;
                 }
+            };
+            let text = match &prop_light {
+                Some(input) => {
+                    let plan = crate::proplight::plan(input, &crate::proplight::illum_reader(vfs.as_deref()));
+                    match crate::proplight::say(&plan) {
+                        None => text,
+                        Some(line) => match crate::proplight::stage(&source, text.clone(), &plan) {
+                            Ok(t) => {
+                                st.lock().unwrap().lines.push(line);
+                                t
+                            }
+                            Err(e) => {
+                                crate::wlog!("свет моделей для сборки: {e}");
+                                text
+                            }
+                        },
+                    }
+                }
+                None => text,
             };
             let code = match prepare(&st, &source, text, area, &base) {
                 Ok(None) => -1,
@@ -4800,6 +4826,29 @@ mod tests {
         assert!(a.contains(&"-ldr".to_string()) && a.windows(2).any(|w| w[0] == "-bounce" && w[1] == "2") && a.contains(&"-maxchop".to_string()), "{a:?}");
         // vvis stays quick
         assert!(args(&setup, 1, "draft", Path::new("C:/b"), false).contains(&"-fast".to_string()));
+    }
+
+    #[test]
+    fn static_props_get_their_vertex_light_baked() {
+        let mut setup = Setup {
+            game: PathBuf::from("C:/game/garrysmod"),
+            tools: ["C:/game/bin/vbsp.exe", "C:/game/bin/vvis.exe", "C:/game/bin/vrad.exe"].map(PathBuf::from),
+            search: vec![],
+            skipped: vec![],
+            out: PathBuf::from("C:/out"),
+            name: "a".into(),
+            tie_key: String::new(),
+            view: None,
+            attics: false,
+            scaled_static_props: false,
+            ascii: None,
+        };
+        let baked = |s: &Setup, stage: usize, mode: &str| args(s, stage, mode, Path::new("C:/b"), false).contains(&"-StaticPropLighting".to_string());
+        // the game's own vrad: on the processor, only when the light is meant to be final
+        assert!(baked(&setup, 2, "full") && !baked(&setup, 2, "draft") && !baked(&setup, 2, "area"));
+        setup.tools[2] = PathBuf::from("C:/tpp/vrad++.exe");
+        assert!(baked(&setup, 2, "full") && baked(&setup, 2, "draft") && baked(&setup, 2, "area"));
+        assert!(!baked(&setup, 0, "full") && !baked(&setup, 1, "full"));
     }
 
     /// A .gma of version 3 with `files` under the names given.

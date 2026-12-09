@@ -1421,7 +1421,7 @@ fn map_fog(doc: &crate::doc::Doc) -> (bool, bool) {
 
 /// One record per drawn model, and the MeshTag on its parts pointing at it.
 /// A model's `$illumposition` (studiohdr_t, after the eye position), in Bevy model space.
-fn illum_position(b: &[u8]) -> Option<Vec3> {
+pub(crate) fn illum_position(b: &[u8]) -> Option<Vec3> {
     if b.get(0..4) != Some(b"IDST") {
         return None;
     }
@@ -1462,7 +1462,8 @@ fn start_props(world: &mut World) {
         illum.clear();
         world.resource_mut::<Lit>().illum_vfs = vfs_id;
     }
-    let roots: Vec<(u64, Entity, Vec3)> = {
+    let scene = crate::proplight::Scene::of(world);
+    let roots: Vec<(u64, Entity, Vec3, Option<(Vec3, Vec3)>)> = {
         let ents = world.resource::<Ents>();
         let ed = world.resource::<crate::editor::Editor>();
         let vfs = world.get_resource::<crate::assets::Lib>().map(|l| l.vfs.clone());
@@ -1478,7 +1479,10 @@ fn start_props(world: &mut World) {
                     let ip = *illum.entry(m.clone()).or_insert_with(|| vfs.as_ref().and_then(|v| v.read(&m)).and_then(|b| illum_position(&b)));
                     Some(crate::editor::ent_transform(d).transform_point(ip?))
                 });
-                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5)))
+                // the build moves the lighting point of a model lit from under water, inside a block or from the
+                // shade under most of it (proplight.rs): the view takes the same point
+                let moved = ed.doc.get(r.id).is_some_and(|d| d.class().to_ascii_lowercase().starts_with("prop_") && d.get("lightingorigin").is_none_or(|v| v.trim().is_empty()));
+                Some((r.id, e, at.unwrap_or((p.lo + p.hi) * 0.5), moved.then_some((p.lo, p.hi))))
             })
             .collect()
     };
@@ -1506,8 +1510,20 @@ fn start_props(world: &mut World) {
     let (tx, rx) = mpsc::channel();
     crate::bg::spawn(move || {
         use rayon::prelude::*;
-        let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| roots.par_iter().map(|(_, _, c)| bake.prop_record(litbake::src(*c), &bvh)).collect());
-        let _ = tx.send(PropsDone { roots: roots.into_iter().map(|(id, e, _)| (id, e)).collect(), recs, props_changed, lights_changed });
+        let recs: Vec<[f32; PROP_REC]> = crate::bg::low_pool().install(|| {
+            roots
+                .par_iter()
+                .map(|(_, _, c, bx)| {
+                    let at = litbake::src(*c);
+                    let moved = bx.and_then(|(lo, hi)| {
+                        let (a, b) = (litbake::src(lo), litbake::src(hi));
+                        scene.lighting_point(at, a.min(b), a.max(b))
+                    });
+                    bake.prop_record(moved.unwrap_or(at), &bvh)
+                })
+                .collect()
+        });
+        let _ = tx.send(PropsDone { roots: roots.into_iter().map(|(id, e, _, _)| (id, e)).collect(), recs, props_changed, lights_changed });
     });
     world.resource_mut::<Lit>().props_job = Some((Mutex::new(rx), key));
 }
@@ -2015,7 +2031,7 @@ fn status_light(l: &Lit) -> String {
             let cut = l.shadow_cap.filter(|c| l.cap_probe.is_none() && *c < n);
             let shadows = match (moon, n, cut) {
                 (false, _, _) => "теней нет".to_string(),
-                (true, 0, _) => "тени только от луны".to_string(),
+                (true, 0, _) => "тени только от луны: лампы светят сквозь вещи".to_string(),
                 (true, n, None) => format!("тени от луны и {n} {}", lamps(n)),
                 (true, n, Some(0)) => format!("тени только от луны: с тенями {n} {} кадр был слишком долгим", lamps(n)),
                 (true, n, Some(c)) => format!("тени от луны и {c} {} из {n}: с большим числом кадр слишком долгий", lamps(c)),
@@ -2101,7 +2117,7 @@ mod tests {
     #[test]
     fn the_fast_view_says_which_shadows_are_on() {
         let mut l = Lit { mode: Mode::Fast, quality: 2, ..Default::default() };
-        assert!(status_light(&l).starts_with("тени только от луны · 0 источников"), "{}", status_light(&l));
+        assert!(status_light(&l).starts_with("тени только от луны: лампы светят сквозь вещи · 0 источников"), "{}", status_light(&l));
         let lamp = crate::litbake::DocLight { id: 0, origin: Vec3::ZERO, spot: false, intensity: Vec3::ONE, attn: [0.0, 0.0, 1.0], radius: 0.0, dir: Vec3::Z, stopdot: 0.0, stopdot2: 0.0, exponent: 0.0, fade: (0.0, 0.0) };
         l.lights = vec![lamp; 6];
         assert!(status_light(&l).starts_with("тени от луны и 4 ближних ламп ·"), "{}", status_light(&l));
